@@ -20,7 +20,7 @@ use rgit_core::{
     write::{CommitRequest, RefFormat, Signature},
 };
 
-use crate::common::{Result, fsck, git, git_command};
+use crate::common::{Result, git, git_command};
 
 fn sig(seconds: i64) -> Signature {
     Signature {
@@ -182,7 +182,26 @@ fn explicit_pull_scopes_to_target_branch_only() -> Result {
     git(&remote, &["checkout", "-q", "main"])?;
     let new_main = commit_file(&remote, "base.txt", "main-v2\n", 1_700_002_000)?;
 
-    // Explicit `pull origin main` must only advance `main` and `refs/remotes/origin/main`.
+    // Also configure an explicit forced tag refspec pointing to an unrelated branch;
+    // explicit `pull origin main` must NOT fetch/update it, whereas implicit `pull` must.
+    git(&remote, &["checkout", "-q", "feat/00"])?;
+    git(
+        &remote,
+        &["tag", "-a", "-m", "unrelated-v1", "unrelated_tag"],
+    )?;
+    git(&remote, &["checkout", "-q", "main"])?;
+    git(
+        &client,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/tags/unrelated_tag:refs/tags/unrelated_tag",
+        ],
+    )?;
+
+    // Explicit `pull origin main` must only advance `main` and `refs/remotes/origin/main`,
+    // and must NOT fetch configured unrelated tag tracking refspecs.
     let repo = TransportRepository::discover(&client)?;
     transport::pull(
         &repo,
@@ -203,14 +222,23 @@ fn explicit_pull_scopes_to_target_branch_only() -> Result {
         rev_parse(&client, "refs/remotes/origin/feat/15")?,
         before_feat15
     );
+    assert!(
+        !git_command(&client)
+            .args(["rev-parse", "--verify", "refs/tags/unrelated_tag"])
+            .output()?
+            .status
+            .success(),
+        "explicit pull must not fetch configured tag tracking refspec"
+    );
     let fetch_head = fs::read_to_string(client.join(".git/FETCH_HEAD"))?;
     assert_eq!(fetch_head.lines().count(), 1, "FETCH_HEAD: {fetch_head}");
     assert!(fetch_head.contains("branch 'main'"));
     fsck_strict_full(&client)?;
 
-    // Implicit `pull` (no explicit branch) still updates configured tracking branches.
+    // Implicit `pull` (no explicit branch) still updates configured tracking branches and tags.
     let new_main2 = commit_file(&remote, "base.txt", "main-v3\n", 1_700_003_000)?;
     let expected_feat0 = rev_parse(&remote, "refs/heads/feat/00")?;
+    let expected_tag = rev_parse(&remote, "refs/tags/unrelated_tag")?;
     transport::pull(
         &repo,
         None,
@@ -224,8 +252,160 @@ fn explicit_pull_scopes_to_target_branch_only() -> Result {
         rev_parse(&client, "refs/remotes/origin/feat/00")?,
         expected_feat0
     );
+    assert_eq!(rev_parse(&client, "refs/tags/unrelated_tag")?, expected_tag);
     fsck_strict_full(&client)?;
     Ok(())
+}
+
+/// In-process `SshRunner` that drives `transport::server::upload_pack` over
+/// memory channels and records every client wire byte so tests can inspect
+/// the exact `have` lines emitted by `Peer::Network`.
+struct RecordingUploadPackRunner {
+    remote_dir: PathBuf,
+    sent_wire: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(chunk) if chunk.is_empty() => continue,
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = (self.buf.len() - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+struct ChannelWriter {
+    tx: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    log: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if let Some(log) = &self.log
+            && let Ok(mut guard) = log.lock()
+        {
+            guard.extend_from_slice(data);
+        }
+        let Some(tx) = &self.tx else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "channel closed",
+            ));
+        };
+        tx.send(data.to_vec())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "peer closed"))?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct RecordingUploadSession {
+    writer: ChannelWriter,
+    reader: ChannelReader,
+    server: Option<std::thread::JoinHandle<std::result::Result<(), transport::Error>>>,
+}
+
+impl std::io::Read for RecordingUploadSession {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(out)
+    }
+}
+
+impl std::io::Write for RecordingUploadSession {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.writer.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl transport::SshSession for RecordingUploadSession {
+    fn finish(mut self: Box<Self>) -> std::io::Result<()> {
+        self.writer.tx = None;
+        if let Some(handle) = self.server.take() {
+            handle
+                .join()
+                .map_err(|_| std::io::Error::other("upload-pack thread panicked"))?
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RecordingUploadSession {
+    fn drop(&mut self) {
+        self.writer.tx = None;
+        if let Some(handle) = self.server.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl transport::SshRunner for RecordingUploadPackRunner {
+    fn open(
+        &self,
+        _target: &transport::SshTarget,
+        service: transport::SshService,
+        _settings: &transport::SshSettings,
+        _cancellation: &transport::Cancellation,
+    ) -> std::io::Result<Box<dyn transport::SshSession>> {
+        assert_eq!(service, transport::SshService::Upload);
+        let (c2s_tx, c2s_rx) = std::sync::mpsc::channel();
+        let (s2c_tx, s2c_rx) = std::sync::mpsc::channel();
+        let dir = self.remote_dir.clone();
+        let server = std::thread::spawn(move || {
+            let repo = Repository::discover(&dir)?;
+            let mut input = ChannelReader {
+                rx: c2s_rx,
+                buf: Vec::new(),
+                pos: 0,
+            };
+            let mut output = ChannelWriter {
+                tx: Some(s2c_tx),
+                log: None,
+            };
+            transport::server::upload_pack(
+                &repo,
+                transport::server::Protocol::V2,
+                transport::server::ServiceMode::Stateful,
+                &mut input,
+                &mut output,
+            )
+        });
+        Ok(Box::new(RecordingUploadSession {
+            writer: ChannelWriter {
+                tx: Some(c2s_tx),
+                log: Some(self.sent_wire.clone()),
+            },
+            reader: ChannelReader {
+                rx: s2c_rx,
+                buf: Vec::new(),
+                pos: 0,
+            },
+            server: Some(server),
+        }))
+    }
 }
 
 #[test]
@@ -244,66 +424,159 @@ fn large_ref_repo_prioritizes_head_and_updated_tips_in_haves() -> Result {
     git(&remote, &["commit", "-q", "-m", "base"])?;
     let base = rev_parse(&remote, "HEAD")?;
 
-    // Create 600 branches sorting alphabetically BEFORE `z_active` (>512 network cap and >128 old cap).
-    let mut stdin_lines = String::new();
-    for i in 0..600 {
-        stdin_lines.push_str(&format!("create refs/heads/a_{i:04} {base}\n"));
+    // Create 601 DISTINCT commit OIDs via fast-import (>128 old local cap AND >512 network cap).
+    let mut fi = String::new();
+    for i in 0..601 {
+        let msg = format!("branch-tip-{i:04}");
+        fi.push_str(&format!(
+            "commit refs/heads/b_{i:04}\n\
+             committer Bench <bench@example.invalid> {} +0000\n\
+             data {}\n{msg}\n\
+             from {base}\n",
+            1_700_000_100 + i,
+            msg.len()
+        ));
     }
-    stdin_lines.push_str(&format!("create refs/heads/z_active {base}\n"));
-    let mut updater = git_command(&remote)
-        .args(["update-ref", "--stdin"])
+    fi.push_str("done\n");
+    let mut importer = git_command(&remote)
+        .args(["fast-import", "--quiet"])
         .stdin(std::process::Stdio::piped())
         .spawn()?;
     use std::io::Write;
-    updater
+    importer
         .stdin
         .take()
         .ok_or("stdin")?
-        .write_all(stdin_lines.as_bytes())?;
-    assert!(updater.wait()?.success());
-    git(&remote, &["checkout", "-q", "z_active"])?;
+        .write_all(fi.as_bytes())?;
+    assert!(importer.wait()?.success());
+
+    // Pick the branch whose commit OID is the lexicographically LARGEST among all 601
+    // distinct tips! Because `prior_tips` and `tips` are sorted `BTreeSet<Oid>`, any
+    // unprioritized `.take(128)` or `.take(512)` is guaranteed to truncate this OID!
+    let refs_out = String::from_utf8(
+        git(
+            &remote,
+            &[
+                "for-each-ref",
+                "--format=%(objectname) %(refname:short)",
+                "refs/heads/b_*",
+            ],
+        )?
+        .stdout,
+    )?;
+    let (active_old_oid, active_branch) = refs_out
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .max_by(|(oid_a, _), (oid_b, _)| oid_a.cmp(oid_b))
+        .map(|(oid, name)| (oid.to_owned(), name.to_owned()))
+        .ok_or("no branches created")?;
+    assert_eq!(refs_out.lines().count(), 601);
+
+    git(&remote, &["checkout", "-q", &active_branch])?;
+    git(&remote, &["pack-refs", "--all"])?;
     git(&remote, &["repack", "-adq"])?;
 
-    let client = root.join("client");
+    // Clone two clients: one for implicit Peer::Local fetch, one for Peer::Network fetch.
+    let client_local = root.join("client-local");
     transport::clone(
         remote.as_os_str().as_encoded_bytes(),
-        &client,
+        &client_local,
         false,
         true,
         &Options::default(),
     )?;
-    git(&client, &["repack", "-adq"])?;
-    let known: BTreeSet<Vec<u8>> = pack_indexes(&client)?
-        .iter()
-        .flat_map(|p| pack_idx_oids(p, 20).unwrap_or_default())
-        .collect();
-    let before = pack_indexes(&client)?;
+    git(&client_local, &["pack-refs", "--all"])?;
+    git(&client_local, &["repack", "-adq"])?;
 
-    // Advance only `z_active` by 1 commit changing 1 file.
-    let new_tip = commit_file(&remote, "pkg/d00/file_00.txt", "updated\n", 1_700_010_000)?;
-
-    let repo = TransportRepository::discover(&client)?;
-    reset_have_closure_counters();
-    reset_validation_counters();
-    transport::pull(
-        &repo,
-        Some(b"origin"),
-        Some(b"z_active"),
-        PullPolicy::FastForwardOnly,
-        &commit_req("pull", 1_700_010_100),
+    let client_net = root.join("client-net");
+    transport::clone(
+        remote.as_os_str().as_encoded_bytes(),
+        &client_net,
+        false,
+        true,
         &Options::default(),
     )?;
-    let (new_records, overlap) = count_new_pack_records(&client, &before, &known, 20)?;
-    assert_eq!(rev_parse(&client, "HEAD")?, new_tip);
-    assert!(
-        new_records <= 6,
-        "z_active should not be truncated out of haves; got {new_records} records (overlap={overlap})"
-    );
-    assert_eq!(
-        overlap, 0,
-        "incremental pull must not re-send packed objects"
-    );
-    fsck_strict_full(&client)?;
+    git(&client_net, &["pack-refs", "--all"])?;
+    git(&client_net, &["repack", "-adq"])?;
+    git(
+        &client_net,
+        &["remote", "set-url", "origin", "ssh://test.invalid/repo.git"],
+    )?;
+
+    // Advance ONLY the max-OID active branch by 1 commit changing 1 file.
+    let new_tip = commit_file(&remote, "pkg/d00/file_00.txt", "updated\n", 1_700_010_000)?;
+
+    // 1. Implicit Peer::Local `fetch origin` (all 601 distinct prior_tips eligible!).
+    {
+        let known: BTreeSet<Vec<u8>> = pack_indexes(&client_local)?
+            .iter()
+            .flat_map(|p| pack_idx_oids(p, 20).unwrap_or_default())
+            .collect();
+        let before = pack_indexes(&client_local)?;
+        let repo = TransportRepository::discover(&client_local)?;
+        reset_have_closure_counters();
+        reset_validation_counters();
+        transport::fetch(&repo, b"origin", &Options::default())?;
+        let (new_records, overlap) = count_new_pack_records(&client_local, &before, &known, 20)?;
+        assert_eq!(
+            rev_parse(
+                &client_local,
+                &format!("refs/remotes/origin/{active_branch}")
+            )?,
+            new_tip
+        );
+        assert!(
+            new_records <= 6,
+            "implicit local fetch should prioritize max-OID HEAD/updated tip; got {new_records} records (overlap={overlap})"
+        );
+        assert_eq!(
+            overlap, 0,
+            "incremental local fetch must not re-send packed objects"
+        );
+        fsck_strict_full(&client_local)?;
+    }
+
+    // 2. Implicit Peer::Network `fetch origin` via in-process SSH upload-pack:
+    //    601 distinct refs > 512 cap; verify `have <active_old_oid>` IS sent on the wire
+    //    (not truncated!) and only <= 6 pack records are transferred!
+    {
+        let known: BTreeSet<Vec<u8>> = pack_indexes(&client_net)?
+            .iter()
+            .flat_map(|p| pack_idx_oids(p, 20).unwrap_or_default())
+            .collect();
+        let before = pack_indexes(&client_net)?;
+        let wire_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opts = Options {
+            ssh_runner: Some(Box::new(RecordingUploadPackRunner {
+                remote_dir: remote.clone(),
+                sent_wire: wire_log.clone(),
+            })),
+            ..Default::default()
+        };
+        let repo = TransportRepository::discover(&client_net)?;
+        transport::fetch(&repo, b"origin", &opts)?;
+        let (new_records, overlap) = count_new_pack_records(&client_net, &before, &known, 20)?;
+        assert_eq!(
+            rev_parse(&client_net, &format!("refs/remotes/origin/{active_branch}"))?,
+            new_tip
+        );
+        let wire_text = String::from_utf8_lossy(&wire_log.lock().map_err(|_| "wire log poisoned")?)
+            .into_owned();
+        let expected_have = format!("have {active_old_oid}\n");
+        assert!(
+            wire_text.contains(&expected_have),
+            "Peer::Network truncated max-OID HEAD/updated tip ({active_old_oid}) out of 512-cap haves!"
+        );
+        assert!(
+            new_records <= 6,
+            "Peer::Network fetch should send O(1) pack records; got {new_records} (overlap={overlap})"
+        );
+        assert_eq!(
+            overlap, 0,
+            "Peer::Network incremental fetch must not re-send packed objects"
+        );
+        fsck_strict_full(&client_net)?;
+    }
     Ok(())
 }
 
@@ -401,19 +674,34 @@ fn shallow_local_fetch_pull_and_push_matrix_sha1_and_sha256() -> Result {
         )?;
         git(&rx_matching, &["repack", "-adq"])?;
 
-        // 4. Ghost/missing shallow boundary entry on receiver (fail-safe fallback).
+        // 4. Ghost/missing shallow boundary entry on a REAL shallow receiver
+        //    (must clear haves and disable common_tips before fetching!).
         let rx_ghost = root.join("rx-ghost");
-        transport::clone(
+        transport::clone_with(
             server.as_os_str().as_encoded_bytes(),
             &rx_ghost,
-            false,
-            true,
+            CloneOptions {
+                bare: false,
+                checkout: true,
+                no_hardlinks: false,
+                depth: NonZeroU32::new(4),
+                cut: ShallowCut::default(),
+                single_branch: true,
+                branch: None,
+                filter: None,
+                bundle_uri: None,
+                ref_format: RefFormat::Files,
+                references: &[],
+                dissociate: false,
+            },
             &Options::default(),
         )?;
+        git(&rx_ghost, &["repack", "-adq"])?;
+        let existing_cut = fs::read_to_string(rx_ghost.join(".git/shallow"))?;
         let ghost_oid = "a".repeat(oid_len * 2);
         fs::write(
             rx_ghost.join(".git/shallow"),
-            format!("{}\n{ghost_oid}\n", commits[5]),
+            format!("{existing_cut}{ghost_oid}\n"),
         )?;
 
         // 5. Partial/promisor shallow receiver (must NOT assume full closure from haves).
@@ -493,12 +781,31 @@ fn shallow_local_fetch_pull_and_push_matrix_sha1_and_sha256() -> Result {
             fsck_strict_full(rx)?;
         }
 
-        // Verify (4) ghost shallow entry still succeeds safely and passes fsck.
+        // Verify (4) ghost shallow entry falsifies BOTH guards:
+        // - `available.len() != previous.len()` clears `haves` (`have_closure_counters().calls == 0`)
+        // - `available == previous` disables `common_tips` (`validation_counters().published == 0`)
         {
             let repo = TransportRepository::discover(&rx_ghost)?;
+            reset_have_closure_counters();
+            reset_validation_counters();
             transport::fetch(&repo, b"origin", &Options::default())?;
+            let hc = have_closure_counters();
+            let vc = validation_counters();
+            assert_eq!(
+                hc.calls, 0,
+                "{hash}/rx-ghost: ghost boundary must clear haves before fetch"
+            );
+            assert_eq!(
+                vc.published, 0,
+                "{hash}/rx-ghost: ghost boundary must disable common_tips shortcut"
+            );
             assert_eq!(rev_parse(&rx_ghost, "refs/remotes/origin/main")?, c11);
-            fsck(&rx_ghost)?;
+            let updated_shallow = fs::read_to_string(rx_ghost.join(".git/shallow"))?;
+            assert!(
+                !updated_shallow.contains(&ghost_oid),
+                "{hash}/rx-ghost: ghost OID should be pruned from .git/shallow"
+            );
+            fsck_strict_full(&rx_ghost)?;
         }
 
         // Verify (5) partial/promisor shallow receiver fetches cleanly.

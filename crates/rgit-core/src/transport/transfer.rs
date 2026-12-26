@@ -544,7 +544,8 @@ fn fetch_with_heads(
                 listed.push(reference);
             }
         } else if !prefetch && reference.name.starts_with(b"refs/tags/") {
-            if requested.is_empty()
+            if !explicit
+                && requested.is_empty()
                 && specs
                     .iter()
                     .any(|spec| spec.destination(&reference.name).is_some())
@@ -760,27 +761,53 @@ fn fetch_with_heads(
         // shallow boundary is present locally and unchanged before trusting
         // these haves. Always include HEAD and explicitly updated ref tips
         // first so large multi-thousand-ref repos never truncate the active
-        // branch out of haves.
+        // branch out of haves, and verify each candidate exists locally as a
+        // commit so a dangling local ref cannot exclude a server-known object.
+        let db = repo.inner.local_object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        let mut offer_commit = |id: rgit_kernel::oid::Oid| -> Result<(), Error> {
+            options.cancellation.check()?;
+            if haves.contains(&id) {
+                return Ok(());
+            }
+            let kind = match reader.packed_kind(id)? {
+                Some(kind) => kind,
+                None => match reader.read(id) {
+                    Ok(object) => object.kind,
+                    Err(crate::store::Error::MissingObject(missing)) if missing == id => {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.into()),
+                },
+            };
+            if kind == rgit_kernel::oid::ObjectKind::Commit {
+                haves.insert(id);
+            }
+            Ok(())
+        };
         if let Some(head) = repo.inner.head_id()? {
-            haves.insert(head);
+            offer_commit(head)?;
         }
         for entry in updates.values() {
             if let RefExpectation::MustEqual(id) = entry.expected {
-                haves.insert(id.oid());
+                offer_commit(id.oid())?;
             }
         }
-        haves.extend(prior_tips.iter().copied().take(4_096));
+        for &id in prior_tips.iter().take(4_096) {
+            offer_commit(id)?;
+        }
         if branch.is_some() {
             // Pulling a new tracking branch can still share the current
             // branch's history. Offer published local tips just as for a
             // network peer, retaining the receiver's snapshot validation.
-            haves.extend(
-                local
-                    .iter()
-                    .filter(|(name, _)| name.starts_with(b"refs/heads/"))
-                    .map(|(_, id)| id.oid())
-                    .take(4_096),
-            );
+            for id in local
+                .iter()
+                .filter(|(name, _)| name.starts_with(b"refs/heads/"))
+                .map(|(_, id)| id.oid())
+                .take(4_096)
+            {
+                offer_commit(id)?;
+            }
         }
     } else if !noop && !refs.is_empty() && matches!(peer, Peer::Network(..)) {
         // Prefer HEAD and the tips of changed branches before arbitrary branch

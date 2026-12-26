@@ -2617,11 +2617,16 @@ pub(super) fn have_closure_for_wants<D: std::borrow::Borrow<crate::store::odb::O
             }
         }
 
+        const SKEW_SLOP: usize = 8;
         let mut popped_interesting: Vec<(Oid, Oid, Vec<Oid>)> = Vec::new();
         let mut visited_general = 0usize;
-        while (interesting_live > 0 || uninteresting_prop > 0)
+        let mut skew_slop = SKEW_SLOP;
+        while (interesting_live > 0
+            || uninteresting_prop > 0
+            || (!popped_interesting.is_empty() && skew_slop > 0 && !heap.is_empty()))
             && visited_general < GENERAL_COMMIT_LIMIT
         {
+            let in_slop_pass = interesting_live == 0 && uninteresting_prop == 0;
             let Some((_, pushed_tag, cid)) = heap.pop() else {
                 break;
             };
@@ -2638,6 +2643,9 @@ pub(super) fn have_closure_for_wants<D: std::borrow::Borrow<crate::store::odb::O
                 }
                 (UNINTERESTING_QUEUED | UNINTERESTING_PROP, Some(UNINTERESTING_QUEUED)) => {
                     state.insert(cid, UNINTERESTING_POPPED);
+                    if in_slop_pass {
+                        skew_slop = skew_slop.saturating_sub(1);
+                    }
                     true
                 }
                 _ => continue,
@@ -2684,6 +2692,7 @@ pub(super) fn have_closure_for_wants<D: std::borrow::Borrow<crate::store::odb::O
                         Some(INTERESTING_POPPED) => {
                             state.insert(p, UNINTERESTING_QUEUED);
                             excluded.insert(p);
+                            skew_slop = SKEW_SLOP;
                             if let PeeledMeta::Commit(_, pt, pp, pts) =
                                 read_peeled_meta(reader, hash, p, None)?
                             {
@@ -3487,6 +3496,90 @@ mod tests {
                         "{format}/{label}: want reachable from have should be excluded despite clock skew"
                     );
                 }
+            }
+
+            // 6. Phase 1b clock-skew slop when wants hit a root or shallow boundary
+            //    whose committer timestamp is GREATER than the have's timestamp!
+            //    Case A: root `b` (ts=1_700_005_000), child `h` (ts=1_700_004_990),
+            //    child `w` (ts=1_700_005_010):
+            //      - wants={b}, haves={h}: `b` must be excluded (0 objects sent!).
+            //      - wants={w}, haves={h}, boundaries={b}: `b` must be painted
+            //        UNINTERESTING and its unchanged tree excluded!
+            {
+                let skew_dir = tempfile::tempdir()?;
+                let sroot = skew_dir.path();
+                git(
+                    sroot,
+                    &[
+                        "init",
+                        "-q",
+                        "-b",
+                        "main",
+                        &format!("--object-format={format}"),
+                    ],
+                )?;
+                fs::create_dir_all(sroot.join("unchanged"))?;
+                fs::write(sroot.join("unchanged/keep.txt"), b"keep\n")?;
+                fs::write(sroot.join("active.txt"), b"root-v0\n")?;
+                git(sroot, &["add", "."])?;
+                git_at(sroot, &["commit", "-q", "-m", "root-b"], 1_700_005_000)?;
+                let b_oid = rev(sroot, "HEAD")?;
+                let keep_tree = rev(sroot, "HEAD:unchanged")?;
+
+                // `have` commit with LOWER timestamp than its parent `b`!
+                git(sroot, &["checkout", "-q", "-b", "have-branch"])?;
+                fs::write(sroot.join("active.txt"), b"have-v1\n")?;
+                git(sroot, &["add", "active.txt"])?;
+                git_at(sroot, &["commit", "-q", "-m", "skewed-have"], 1_700_004_990)?;
+                let h_oid = rev(sroot, "HEAD")?;
+
+                // `want` commit on sibling branch with HIGHER timestamp than `b`.
+                git(
+                    sroot,
+                    &[
+                        "checkout",
+                        "-q",
+                        "-b",
+                        "want-branch",
+                        &ObjectId::from(b_oid).to_string(),
+                    ],
+                )?;
+                fs::write(sroot.join("active.txt"), b"want-v2\n")?;
+                git(sroot, &["add", "active.txt"])?;
+                git_at(sroot, &["commit", "-q", "-m", "want-w"], 1_700_005_010)?;
+                let w_oid = rev(sroot, "HEAD")?;
+
+                let srepo = Repository::discover(sroot)?;
+                let sdb = srepo.inner.local_object_database()?;
+                let mut sreader = ReadSession::new(&sdb);
+
+                // Case A1: wants = {root b}, haves = {skewed child h}
+                let excl_root = have_closure_for_wants(
+                    &mut sreader,
+                    hash,
+                    &BTreeSet::from([b_oid]),
+                    &BTreeSet::from([h_oid]),
+                    &Boundaries::new(),
+                    &cancel,
+                )?;
+                assert!(
+                    excl_root.contains(&b_oid),
+                    "{format}: skewed have (ts=4990) must still exclude parent root (ts=5000)"
+                );
+
+                // Case A2: wants = {w}, haves = {skewed h}, boundaries = {b}
+                let excl_shallow = have_closure_for_wants(
+                    &mut sreader,
+                    hash,
+                    &BTreeSet::from([w_oid]),
+                    &BTreeSet::from([h_oid]),
+                    &BTreeSet::from([b_oid]),
+                    &cancel,
+                )?;
+                assert!(
+                    excl_shallow.contains(&b_oid) && excl_shallow.contains(&keep_tree),
+                    "{format}: skewed have must paint shallow boundary b and exclude its unchanged subtree"
+                );
             }
         }
         Ok(())

@@ -736,18 +736,18 @@ fn dst_shallow_boundary_faults_and_transitions() -> Result {
         );
     }
 
-    // 2. Dangling local branch ref (missing target OID) on shallow receiver:
-    //    must not cause an unsound exclusion or corrupt healthy branches.
+    // 2. Dangling local branch ref pointing to a REAL commit present on the
+    //    server (specifically `c9`, the incoming tip being pulled on `main`!):
+    //    without local ODB presence filtering, `Peer::Local` would offer `c9`
+    //    in `haves`, the server would exclude `c9`, and quarantine validation
+    //    would fail the pull of healthy `main`.
     {
         let rx = root.join("dangling-have");
         shallow_clone(&server, &rx, 3, false)?;
-        fs::write(
-            rx.join(".git/refs/heads/broken_local"),
-            format!("{}\n", "1".repeat(40)),
-        )?;
         fs::write(server.join("active.txt"), b"v9\n")?;
         git(&server, &["add", "active.txt"])?;
         let c9 = commit_at(&server, "c9", 1_700_001_000, false)?;
+        fs::write(rx.join(".git/refs/heads/broken_local"), format!("{c9}\n"))?;
 
         let repo = TransportRepository::discover(&rx)?;
         transport::pull(
@@ -1049,7 +1049,7 @@ fn scaling_shallow_local_pull_and_have_closure_o1_probes() -> Result {
         "have_closure Phase 1b commits visited must stay O(1) on 1-commit divergence: {diverged_commits_visited:?}"
     );
     assert!(
-        diverged_commits_visited[2] <= 8,
+        diverged_commits_visited[2] <= 16,
         "have_closure Phase 1b visited too many commits: {diverged_commits_visited:?}"
     );
     Ok(())
