@@ -119,8 +119,16 @@ impl AttributeCache {
         let Some(setting) = setting else {
             return Ok(());
         };
-        let value = setting
-            .entry
+        self.configure_entry(repo, &setting.entry, setting.protected())
+    }
+
+    pub(crate) fn configure_entry(
+        &mut self,
+        repo: &Repository,
+        entry: &super::config::Entry,
+        protected: bool,
+    ) -> Result<(), Error> {
+        let value = entry
             .value
             .as_deref()
             .ok_or(Error::Malformed("missing core.attributesFile value"))?;
@@ -129,7 +137,7 @@ impl AttributeCache {
         } else {
             let path = config_stack::interpolate_path(value, config_stack::home().as_deref())?;
             let root = repo.work_dir().unwrap_or_else(|| repo.git_dir());
-            if setting.protected() && path.is_absolute() {
+            if protected && path.is_absolute() {
                 config_stack::read_file(&path, METADATA_LIMIT)?
             } else {
                 let relative = if path.is_absolute() {

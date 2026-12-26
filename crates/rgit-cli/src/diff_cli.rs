@@ -418,6 +418,7 @@ impl DiffArgs {
             content: ContentDiff {
                 anchors: &anchors,
                 textconv_drivers: &[],
+                config_settings: None,
                 indent_heuristic: (self.extra.indent_heuristic || self.extra.no_indent_heuristic)
                     .then_some(self.extra.indent_heuristic),
                 reverse_prefixes: self.extra.reverse,
@@ -486,6 +487,7 @@ impl DiffArgs {
             .filter_map(|e| e.subsection.as_deref())
             .collect();
         request.content.textconv_drivers = &textconv_drivers;
+        request.content.config_settings = Some(&settings);
         let setting = |key: &[u8]| {
             crate::external_git::setting(&settings, b"diff", None, key).map(|s| &s.entry)
         };

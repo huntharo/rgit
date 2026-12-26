@@ -2908,9 +2908,9 @@ For `check-attr`, the lowest-priority explicit source is
 external file. Repository-selected paths must stay under the anchored
 worktree or bare repository. Per-directory `.gitattributes` overrides that
 source and common `info/attributes` wins per attribute. Top-level macros
-expand when set. `--source`, global `--attr-source=<tree-ish>` for this
-command, `GIT_ATTR_SOURCE` and `attr.tree` select a tree for the
-per-directory files. `--cached` takes precedence over a valid source.
+expand when set. `--source`, global `--attr-source=<tree-ish>` (and
+`--attr-source <tree-ish>`), `GIT_ATTR_SOURCE` and `attr.tree` select a tree
+for the per-directory files. `--cached` takes precedence over a valid source.
 An invalid explicit source fails. A named `builtin_objectmode` query
 reports the worktree mode or, with `--cached`, the stage-zero index mode.
 `core.ignoreCase` also applies to the attribute patterns when set with
@@ -4029,19 +4029,27 @@ Git selects no line that holds malformed UTF-8, and rgit still does. As in
 C Git, the heading is cut to 80 bytes, loses trailing blanks and ends before
 the first malformed UTF-8 sequence.
 
-As in C Git, heading attributes come from the worktree's `.gitattributes`
-files, tracked or not, and from `info/attributes`. A comparison that reads
-the index (`diff`, `diff --cached`, `diff <commit>`) also uses an index
-`.gitattributes` entry whose worktree file is missing. A comparison of two
-trees does not. A bare repository reads only `info/attributes`, and a
-`.gitattributes` file that exists only in a compared commit never applies.
-An attribute file that cannot be read (a symbolic link, a directory, an
-oversized or unreadable file) holds no rules for headings. C Git also warns
-about some of these. `core.attributesFile` in any configuration, drivers defined outside the
-repository's configuration, `attr.tree` and `GIT_ATTR_SOURCE` are not
-consulted, and `--attr-source` is refused. Only `diff` applies drivers:
-`diff-tree -p` uses the default rule, and `show`, `log -p` and
-`format-patch` print no heading text.
+As in C Git 2.46+ / 2.56.0, diff attributes (`diff`, `-diff`, `diff=<driver>`)
+come from `core.attributesFile`, `.gitattributes` files, and `info/attributes`
+in increasing precedence (PWR-1008). Without an explicit tree source, worktree
+`.gitattributes` files apply (with index `.gitattributes` entries standing in
+for missing worktree files only in comparisons that read the index), and a bare
+repository consults `info/attributes` and `core.attributesFile` without
+implicitly reading `HEAD` (matching upstream Git's revert of the Git 2.43.0
+bare-repo `HEAD` default). Global `--attr-source=<tree-ish>` (or
+`--attr-source <tree-ish>`), `GIT_ATTR_SOURCE`, and `attr.tree` (in that
+precedence order) read per-directory `.gitattributes` regular blobs from the
+selected tree instead of the worktree or index, ignoring symlink, directory,
+and gitlink `.gitattributes` entries and traversing only ancestor directories
+along the diffed paths. An unresolvable explicit `--attr-source` or
+`GIT_ATTR_SOURCE` fails with exit 128 when attributes are consulted, while an
+unresolvable `attr.tree` falls back cleanly and a valid non-tree object uses an
+empty attribute tree. Driver settings (`diff.<driver>.xfuncname`, `funcname`,
+and `binary`) are read from the full configuration stack, including `-c`
+overrides. An attribute file that cannot be read (a symbolic link, a directory,
+an oversized or unreadable file) holds no rules for headings. C Git also warns
+about some of these. Only `diff` applies drivers: `diff-tree -p` uses the
+default rule, and `show`, `log -p` and `format-patch` print no heading text.
 
 `--ignore-cr-at-eol` ignores one CR before LF and preserves other
 whitespace and unterminated lines. `--ignore-blank-lines` drops a change of

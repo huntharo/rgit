@@ -2145,9 +2145,12 @@ fn check_attr(
     let mut cached = false;
     let mut separator = None;
     let mut positional = Vec::new();
-    let mut source = rgit_core::environment::var_os("GIT_ATTR_SOURCE")
-        .map(|arg| os_bytes(&arg).map(|bytes| bytes.to_vec()))
-        .transpose()?;
+    let mut source = match rgit_core::store::discover::Selection::explicit_attr_source() {
+        Some(value) => Some(value),
+        None => rgit_core::environment::var_os("GIT_ATTR_SOURCE")
+            .map(|arg| os_bytes(&arg).map(|bytes| bytes.to_vec()))
+            .transpose()?,
+    };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if separator.is_none() {
