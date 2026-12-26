@@ -1,4 +1,8 @@
 //! ASCII layout of the active parent lanes for topologically ordered commits.
+//!
+//! A lane sits at an even cell of a row, and an edge between two lanes
+//! passes through the odd cell between them. The rules were derived from
+//! drawings that C Git prints for generated histories.
 
 use std::collections::{HashMap, HashSet};
 
@@ -7,128 +11,231 @@ use rgit_core::ObjectId;
 #[derive(Default)]
 pub(crate) struct Graph {
     lanes: Vec<ObjectId>,
-    // Parent lanes that were moving left on the preceding collapse row.
-    descending: HashSet<ObjectId>,
+    /// Lanes that the last row moved to the left.
+    left: HashSet<ObjectId>,
+    /// Lanes that the last row moved to the right.
+    right: HashSet<ObjectId>,
+    /// Lanes right of a merge commit whose edges are in the last row.
+    merged: HashSet<ObjectId>,
     #[cfg(test)]
     work: usize,
 }
 
 pub(crate) struct Row {
-    pub(crate) shift: Option<Vec<u8>>,
+    /// The lanes before this commit, as wide as its own rows.
+    pub(crate) above: Vec<u8>,
+    /// Rows that make room for an octopus merge before its commit.
+    pub(crate) expand: Vec<Vec<u8>>,
     pub(crate) commit: Vec<u8>,
-    pub(crate) split: Option<Vec<u8>>,
-    pub(crate) collapse: Option<Vec<u8>>,
+    /// The edges of a merge, and then the lanes that move together.
+    pub(crate) transitions: Vec<Vec<u8>>,
     pub(crate) padding: Vec<u8>,
 }
 
-impl Graph {
-    pub(crate) fn padding(&self) -> Vec<u8> {
-        lane_markers(self.lanes.len(), self.lanes.len())
-    }
+struct Edge {
+    lane: ObjectId,
+    cell: usize,
+    target: usize,
+}
 
+impl Graph {
     pub(crate) fn advance(&mut self, id: ObjectId, parents: &[ObjectId]) -> Row {
-        let column = self
-            .lanes
+        let mut lanes = std::mem::take(&mut self.lanes);
+        let waiting = lanes.len();
+        let column = lanes
             .iter()
             .position(|lane| *lane == id)
             .unwrap_or_else(|| {
-                self.lanes.push(id);
-                self.lanes.len() - 1
+                lanes.push(id);
+                lanes.len() - 1
             });
-        let old_width = self.lanes.len();
-        let old_descending = std::mem::take(&mut self.descending);
-        // Insert the parent edges at the commit column, then compact duplicate
-        // edges in their left-to-right order. Gaps in the expanded picture
-        // are drawn before continuing with the compacted lanes.
-        let expanded: Vec<_> = self.lanes[..column]
+        let after = &lanes[column + 1..];
+        let merge = parents.len() > 1;
+        // A first parent in a lane to the left takes no lane here, and
+        // neither does a last parent in the next lane to the right.
+        let to_left = merge && lanes[..column].contains(&parents[0]);
+        let arms = &parents[usize::from(to_left)..];
+        let to_right = arms.len() > 1 && arms.last() == after.first();
+        let placed = &arms[..arms.len() - usize::from(to_right)];
+
+        let slots: Vec<_> = lanes[..column]
             .iter()
-            .chain(parents)
-            .chain(&self.lanes[column + 1..])
-            .copied()
+            .chain(placed)
+            .map(|lane| Some(*lane))
+            // A root leaves an empty slot in the old picture.
+            .chain(parents.is_empty().then_some(None))
+            .chain(after.iter().map(|lane| Some(*lane)))
             .collect();
-        let mut seen = HashSet::with_capacity(expanded.len());
-        self.lanes = expanded
-            .iter()
-            .filter(|&&edge| seen.insert(edge))
-            .copied()
-            .collect();
-        let width = old_width.max(expanded.len());
-        let extra = parents.len().saturating_sub(1);
-        let shift = (extra > 0 && column + 1 < old_width).then(|| {
-            let mut row = lane_markers(column + 1, width);
-            for slot in column + 1..old_width {
-                row[2 * slot + 1] = b'\\';
+        let mut positions = HashMap::with_capacity(slots.len());
+        for lane in slots.iter().flatten() {
+            if !positions.contains_key(lane) {
+                positions.insert(*lane, positions.len());
+                self.lanes.push(*lane);
             }
-            if extra > 1 {
-                for cell in &mut row[2 * old_width..2 * (old_width + extra) - 1] {
-                    *cell = b'_';
-                }
-            }
-            row
-        });
-        let mut commit = lane_markers(column + 1, width);
-        commit[2 * column] = b'*';
-        for slot in column + 1..old_width {
-            let continues = parents.len() == 1
-                && old_descending.contains(&expanded[slot])
-                && parents.first() == expanded.get(slot);
-            commit[2 * (slot + extra)] = if continues { b'/' } else { b'|' };
         }
-        if extra >= 2 {
-            let end = 2 * (column + extra - 1);
+        let width = lanes.len().max(slots.len());
+
+        // Two arms fit below the commit. Room for more is made above it.
+        let above = if after.is_empty() {
+            0
+        } else {
+            arms.len().saturating_sub(2)
+        };
+        let below = usize::from(arms.len() > 1 && !to_right);
+        let mut expand = Vec::with_capacity(2 * above);
+        for step in 0..2 * above {
+            let mut row = lane_markers(column + 1, width);
+            for (slot, lane) in after.iter().enumerate() {
+                let still = step == 0 && !self.right.contains(lane) && !self.merged.contains(lane);
+                row[2 * (column + 1 + slot) + step] = if still { b'|' } else { b'\\' };
+            }
+            expand.push(row);
+        }
+        if above > 0 {
+            self.left.clear();
+            self.right.extend(after);
+        }
+
+        let mut commit = lane_markers(column, width);
+        commit[2 * column] = b'*';
+        if arms.len() > 2 {
+            let end = 2 * (column + arms.len() - 2);
             commit[2 * column + 1..end].fill(b'-');
             commit[end] = b'.';
         }
-        let split = (extra != 0).then(|| {
-            let mut row = lane_markers(expanded.len(), width);
-            for arm in 0..extra {
-                row[2 * (column + arm) + 1] = b'\\';
-                row[2 * (column + arm + 1)] = b' ';
-            }
-            row
-        });
-        let positions: HashMap<_, _> = self
-            .lanes
+        for (slot, lane) in after.iter().enumerate() {
+            // A lane that moves both before and after this row stays oblique.
+            let now = column + 1 + slot + above;
+            let next = now + below;
+            commit[2 * now] = if below > 0 && self.right.contains(lane) {
+                b'\\'
+            } else if below == 0 && positions[lane] < next && self.left.contains(lane) {
+                b'/'
+            } else {
+                b'|'
+            };
+        }
+
+        self.left.clear();
+        self.right.clear();
+        self.merged.clear();
+        let mut transitions = Vec::new();
+        let mut edges: Vec<_> = slots
             .iter()
             .enumerate()
-            .map(|(i, id)| (*id, i))
+            .filter_map(|(slot, lane)| {
+                lane.map(|lane| Edge {
+                    lane,
+                    cell: 2 * slot,
+                    target: 2 * positions[&lane],
+                })
+            })
             .collect();
-        let mut collapse = vec![b' '; 2 * width];
-        let mut spans = vec![0isize; 2 * width + 1];
-        let mut moved = false;
-        for (slot, edge) in expanded.iter().enumerate() {
-            // A root leaves an empty slot in the old picture.
-            let from = slot + usize::from(parents.is_empty() && slot >= column);
-            let to = positions[edge];
-            if from == to {
-                collapse[2 * to] = b'|';
-            } else {
-                moved = true;
-                self.descending.insert(*edge);
-                collapse[2 * from - 1] = b'/';
-                if from > to + 1 {
-                    spans[2 * to + 1] += 1;
-                    spans[2 * from - 1] -= 1;
+        if merge {
+            let mut row = lane_markers(column + 1, width);
+            for arm in 1..arms.len() {
+                row[2 * (column + arm) - 1] = b'\\';
+            }
+            for slot in 0..after.len() {
+                let cell = 2 * (column + 1 + slot + above);
+                if below > 0 {
+                    row[cell + 1] = b'\\';
+                } else {
+                    row[cell] = b'|';
                 }
             }
-        }
-        let mut crossed = 0;
-        for (cell, delta) in collapse.iter_mut().zip(spans) {
-            crossed += delta;
-            if crossed != 0 && *cell == b' ' {
-                *cell = b'_';
+            if to_left {
+                let mut cell = 2 * column - 1;
+                let target = 2 * positions[&parents[0]];
+                row[cell] = b'/';
+                if cell > target + 3 {
+                    run(&mut row, target + 3, cell);
+                    cell = target + 3;
+                }
+                // Between the lanes before this commit and its other arms.
+                let edge = Edge {
+                    lane: parents[0],
+                    cell,
+                    target,
+                };
+                edges.insert(edges.partition_point(|e| e.cell < cell), edge);
             }
+            if below > 0 {
+                self.right.extend(after);
+            }
+            self.right.extend(placed.iter().skip(1));
+            self.merged.extend(after);
+            transitions.push(row);
+        }
+        while edges.iter().any(|edge| edge.cell > edge.target + 1) {
+            #[cfg(test)]
+            {
+                self.work += width;
+            }
+            self.right.clear();
+            self.merged.clear();
+            let row = self.collapse(&mut edges, width);
+            transitions.push(row);
         }
         #[cfg(test)]
         {
-            self.work += old_width + parents.len() + expanded.len() + self.lanes.len() + width;
+            self.work += lanes.len() + parents.len() + slots.len() + self.lanes.len() + width;
         }
         Row {
-            shift,
+            above: lane_markers(waiting, width),
+            expand,
             commit,
-            split,
-            collapse: moved.then_some(collapse),
+            transitions,
             padding: lane_markers(self.lanes.len(), width),
+        }
+    }
+
+    /// Move every edge one step to the left. The leftmost one that is still
+    /// far away covers the distance in one horizontal run.
+    fn collapse(&mut self, edges: &mut Vec<Edge>, width: usize) -> Vec<u8> {
+        self.left.clear();
+        let mut row = vec![b' '; 2 * width];
+        let mut cells = vec![None; 2 * width];
+        for edge in edges.iter().filter(|edge| edge.cell == edge.target) {
+            cells[edge.cell] = Some(edge.lane);
+            row[edge.cell] = b'|';
+        }
+        let mut first = true;
+        edges.retain_mut(|edge| {
+            if edge.cell == edge.target {
+                return true;
+            }
+            let mut cell = edge.cell - 1;
+            if cells[cell].is_some_and(|lane| lane != edge.lane) {
+                cell = cell.saturating_sub(1).max(edge.target);
+            }
+            if cells[cell] == Some(edge.lane) {
+                return false;
+            }
+            edge.cell = cell;
+            cells[cell] = Some(edge.lane);
+            if cell == edge.target {
+                row[cell] = b'|';
+                return true;
+            }
+            row[cell] = b'/';
+            self.left.insert(edge.lane);
+            if first && cell > edge.target + 3 {
+                run(&mut row, edge.target + 3, cell);
+                edge.cell = edge.target + 3;
+            }
+            first = false;
+            true
+        });
+        row
+    }
+}
+
+/// Draw a horizontal run through the empty cells from `start` to `end`.
+fn run(row: &mut [u8], start: usize, end: usize) {
+    for cell in &mut row[start..end] {
+        if *cell == b' ' {
+            *cell = b'_';
         }
     }
 }

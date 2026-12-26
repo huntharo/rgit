@@ -110,7 +110,7 @@ impl DecodedLayer<'_> {
 }
 
 mod walk;
-pub(crate) use walk::WalkGraph;
+pub(crate) use walk::{Parents, WalkGraph};
 
 /// Dense 1-bit-per-row bitset over `WalkGraph` `u32` commit positions.
 #[derive(Clone, Default)]

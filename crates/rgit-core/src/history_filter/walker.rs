@@ -1,0 +1,757 @@
+//! The lazily bounded commit walk behind `log`.
+//!
+//! Topological order needs to know that every child of a commit was shown
+//! first. Reading the whole history answers that, but so do the generation
+//! numbers of a commit-graph: a child always ranks above its parents, so
+//! only commits ranked above the next candidate can still point at it. The
+//! walk explores that far and no further. Range exclusions use the same
+//! frontier.
+
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
+    hash::Hash,
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use super::{Change, Changes, TreeChanges};
+use crate::{
+    Error, GraphLimits, IndexEntry, ObjectId, ObjectKind,
+    inspection::{IdMap, InspectionObjects, decode_tree, store_corrupt},
+    log_show::{Commit, HistoryOptions},
+    pathspec::Pathspecs,
+    rename::Rename,
+    rev_list::Order,
+    store::{
+        HashKind,
+        commit_graph::{BitSet, MAX_LEVEL, Parents, WalkGraph},
+    },
+};
+
+fn limit_exceeded() -> Error {
+    store_corrupt("History query limit exceeded")
+}
+
+/// A commit that the commit-graph file does not list.
+struct Loose {
+    id: ObjectId,
+    tree: ObjectId,
+    parents: Vec<u32>,
+    time: i64,
+    rank: u64,
+}
+
+/// Commit-graph rows, followed by the reachable commits newer than the file.
+/// The file is closed under parents, so no row leads back to a loose commit.
+pub(super) struct LogGraph<'g> {
+    rows: &'g WalkGraph,
+    base: u32,
+    loose: Vec<Loose>,
+    slots: IdMap<u32>,
+}
+
+impl<'g> LogGraph<'g> {
+    pub(super) fn new(rows: &'g WalkGraph) -> Self {
+        Self {
+            rows,
+            base: rows.len() as u32,
+            loose: Vec::new(),
+            slots: IdMap::default(),
+        }
+    }
+
+    pub(super) fn is_indexed(&self, id: ObjectId) -> bool {
+        self.rows.position(id.oid()).is_some()
+    }
+
+    /// The position of `id`, after making room for a loose commit.
+    fn admit(&mut self, id: ObjectId) -> u32 {
+        if let Some(pos) = self.rows.position(id.oid()) {
+            return pos;
+        }
+        let next = self.base + self.loose.len() as u32;
+        let pos = *self.slots.entry(id).or_insert(next);
+        if pos == next {
+            self.loose.push(Loose {
+                id,
+                tree: id,
+                parents: Vec::new(),
+                time: 0,
+                rank: 0,
+            });
+        }
+        pos
+    }
+
+    /// Read the loose commits behind `roots`, keeping only their links.
+    pub(super) fn load(
+        &mut self,
+        roots: &[ObjectId],
+        objects: &mut InspectionObjects,
+        hash: HashKind,
+        limits: GraphLimits,
+    ) -> Result<Vec<u32>, Error> {
+        let positions = roots.iter().map(|&id| self.admit(id)).collect();
+        let mut next = 0;
+        let mut edges = 0usize;
+        while let Some(&Loose { id, .. }) = self.loose.get(next) {
+            if next >= limits.max_commits {
+                return Err(limit_exceeded());
+            }
+            let (kind, data) = objects.read(id)?;
+            if kind != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual: kind,
+                });
+            }
+            let commit = Commit::parse(&data, hash)?;
+            edges = edges.saturating_add(commit.parents.len());
+            if edges > limits.max_parent_links {
+                return Err(limit_exceeded());
+            }
+            let parents = commit.parents.iter().map(|&id| self.admit(id)).collect();
+            self.loose[next] = Loose {
+                id,
+                tree: commit.tree,
+                parents,
+                time: commit.committer.seconds,
+                rank: 0,
+            };
+            next += 1;
+        }
+        self.rank_loose()?;
+        Ok(positions)
+    }
+
+    /// Rank loose commits above every row and each one above its parents.
+    fn rank_loose(&mut self) -> Result<(), Error> {
+        let slot = |pos: u32, base: u32| pos.checked_sub(base).map(|slot| slot as usize);
+        let mut children = vec![0u32; self.loose.len()];
+        for parent in self.loose.iter().flat_map(|commit| &commit.parents) {
+            if let Some(slot) = slot(*parent, self.base) {
+                children[slot] += 1;
+            }
+        }
+        let mut ready: Vec<_> = (0..self.loose.len())
+            .filter(|&slot| children[slot] == 0)
+            .collect();
+        let mut ranked = 0;
+        while let Some(next) = ready.pop() {
+            self.loose[next].rank = u64::MAX - ranked;
+            ranked += 1;
+            for parent in &self.loose[next].parents {
+                if let Some(slot) = slot(*parent, self.base) {
+                    children[slot] -= 1;
+                    if children[slot] == 0 {
+                        ready.push(slot);
+                    }
+                }
+            }
+        }
+        if ranked != self.loose.len() as u64 {
+            return Err(Error::GraphCycle);
+        }
+        Ok(())
+    }
+
+    fn loose(&self, pos: u32) -> Option<&Loose> {
+        self.loose.get(pos.checked_sub(self.base)? as usize)
+    }
+
+    fn len(&self) -> usize {
+        self.base as usize + self.loose.len()
+    }
+
+    pub(super) fn id(&self, pos: u32) -> ObjectId {
+        self.loose(pos)
+            .map_or_else(|| self.rows.id(pos).into(), |commit| commit.id)
+    }
+
+    pub(super) fn time(&self, pos: u32) -> i64 {
+        self.loose(pos)
+            .map_or_else(|| self.rows.time(pos), |commit| commit.time)
+    }
+
+    pub(super) fn tree(&self, pos: u32) -> Result<ObjectId, Error> {
+        match self.loose(pos) {
+            Some(commit) => Ok(commit.tree),
+            None => Ok(self.rows.tree(pos)?.into()),
+        }
+    }
+
+    pub(super) fn parents(&self, pos: u32) -> Parents<'_> {
+        self.loose(pos).map_or_else(
+            || self.rows.parents(pos),
+            |commit| Parents::Many(&commit.parents),
+        )
+    }
+
+    /// Strictly greater than the rank of every parent.
+    fn rank(&self, pos: u32) -> Result<u64, Error> {
+        match self.loose(pos) {
+            Some(commit) => Ok(commit.rank),
+            None => Ok(self.rows.rank(pos)?),
+        }
+    }
+
+    /// Whether the changed-path filter rules out every requested path.
+    pub(super) fn unchanged(&self, pos: u32) -> bool {
+        pos < self.base && self.rows.unchanged(pos)
+    }
+
+    /// Saturated levels tie, so they cannot order a walk.
+    fn saturated(&self, pos: u32) -> bool {
+        pos < self.base && !self.rows.uses_v2() && self.rows.level(pos) == MAX_LEVEL
+    }
+}
+
+enum Ready {
+    /// The latest arrival first, which keeps a line of history together.
+    Stack(Vec<u32>),
+    /// The newest first, then in order of arrival.
+    Newest(BinaryHeap<(i64, Reverse<usize>, u32)>),
+}
+
+pub(super) struct WalkOptions<'a> {
+    pub(super) order: Order,
+    pub(super) first_parent: bool,
+    pub(super) since: Option<i64>,
+    pub(super) use_bloom: bool,
+    /// Paths that simplify the history. `--follow` has none.
+    pub(super) specs: Option<&'a Pathspecs<'a>>,
+    pub(super) hash: HashKind,
+    pub(super) limits: GraphLimits,
+}
+
+pub(super) struct Walker<'a> {
+    pub(super) graph: LogGraph<'a>,
+    pub(super) changes: TreeChanges,
+    options: WalkOptions<'a>,
+    damaged: &'a AtomicBool,
+    visited: BitSet,
+    rows: usize,
+    edges: usize,
+    /// Commits whose links are still unread, highest rank first.
+    frontier: BinaryHeap<(u64, u32)>,
+    queued: BitSet,
+    excluded: BitSet,
+    ranged: bool,
+    /// Children not shown yet, for orders that wait for them.
+    children: HashMap<u32, u32>,
+    ready: Ready,
+    admitted: BitSet,
+    serial: usize,
+    /// Which tip first reached a commit, when there are several.
+    sources: Option<HashMap<u32, usize>>,
+    decisions: HashMap<u32, (bool, Vec<u32>)>,
+    simplified: HashMap<u32, Option<u32>>,
+}
+
+impl<'a> Walker<'a> {
+    /// `None` when stored generations cannot order this history.
+    pub(super) fn new(
+        graph: LogGraph<'a>,
+        changes: TreeChanges,
+        damaged: &'a AtomicBool,
+        options: WalkOptions<'a>,
+        tips: &[u32],
+        excludes: &[u32],
+    ) -> Result<Option<Self>, Error> {
+        let bits = graph.len();
+        let waits = options.order != Order::Default;
+        if (waits || !excludes.is_empty())
+            && tips.iter().chain(excludes).any(|&pos| graph.saturated(pos))
+        {
+            return Ok(None);
+        }
+        let mut walker = Self {
+            visited: BitSet::with_bits(bits),
+            queued: BitSet::with_bits(bits),
+            excluded: BitSet::with_bits(bits),
+            admitted: BitSet::with_bits(bits),
+            ready: if options.order == Order::Topo {
+                Ready::Stack(Vec::new())
+            } else {
+                Ready::Newest(BinaryHeap::new())
+            },
+            graph,
+            changes,
+            options,
+            damaged,
+            rows: 0,
+            edges: 0,
+            frontier: BinaryHeap::new(),
+            ranged: !excludes.is_empty(),
+            children: HashMap::new(),
+            serial: 0,
+            sources: (tips.len() > 1)
+                .then(|| tips.iter().enumerate().map(|(i, &pos)| (pos, i)).collect()),
+            decisions: HashMap::new(),
+            simplified: HashMap::new(),
+        };
+        for &pos in excludes {
+            walker.exclude(pos)?;
+        }
+        let mut heads = Vec::with_capacity(tips.len());
+        if waits {
+            let mut oldest = u64::MAX;
+            for &pos in tips {
+                walker.enqueue(pos)?;
+                oldest = oldest.min(walker.graph.rank(pos)?);
+            }
+            walker.settle(oldest)?;
+        }
+        for &pos in tips {
+            if !walker.leaves_range(pos)? && !walker.children.contains_key(&pos) {
+                heads.push(pos);
+            }
+        }
+        if walker.options.order == Order::Topo {
+            heads.sort_by_key(|&pos| walker.graph.time(pos));
+        }
+        for pos in heads {
+            walker.admit(pos)?;
+        }
+        Ok(Some(walker))
+    }
+
+    fn waits(&self) -> bool {
+        self.options.order != Order::Default
+    }
+
+    fn too_old(&self, pos: u32) -> bool {
+        let since = self.options.since;
+        since.is_some_and(|since| self.graph.time(pos) < since)
+    }
+
+    fn visit(&mut self, pos: u32) -> Result<(), Error> {
+        if self.damaged.load(Ordering::Relaxed) {
+            return Err(store_corrupt("damaged commit-graph"));
+        }
+        if self.visited.insert(pos) {
+            crate::store::bump_graph_visited_nodes();
+            self.rows += 1;
+            self.edges = self.edges.saturating_add(self.graph.parents(pos).len());
+            if self.rows > self.options.limits.max_commits
+                || self.edges > self.options.limits.max_parent_links
+            {
+                return Err(limit_exceeded());
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue(&mut self, pos: u32) -> Result<(), Error> {
+        if self.queued.insert(pos) {
+            self.frontier.push((self.graph.rank(pos)?, pos));
+        }
+        Ok(())
+    }
+
+    fn exclude(&mut self, pos: u32) -> Result<(), Error> {
+        if self.excluded.insert(pos) {
+            self.enqueue(pos)?;
+        }
+        Ok(())
+    }
+
+    /// Read the links of every known commit ranked above `rank`. Afterwards
+    /// a commit of that rank has all its children counted, and it is known
+    /// whether the range excludes it.
+    fn settle(&mut self, rank: u64) -> Result<(), Error> {
+        while let Some(&(top, pos)) = self.frontier.peek()
+            && top > rank
+        {
+            self.frontier.pop();
+            self.visit(pos)?;
+            if self.excluded.contains(pos) {
+                for parent in self.graph.parents(pos).to_vec() {
+                    self.exclude(parent)?;
+                }
+            } else if self.waits() && !self.too_old(pos) {
+                for parent in self.decide(pos)?.1 {
+                    *self.children.entry(parent).or_default() += 1;
+                    self.enqueue(parent)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_excluded(&mut self, pos: u32) -> Result<bool, Error> {
+        if !self.ranged {
+            return Ok(false);
+        }
+        if !self.excluded.contains(pos) {
+            self.settle(self.graph.rank(pos)?)?;
+        }
+        Ok(self.excluded.contains(pos))
+    }
+
+    /// Whether the walk ends before `pos`.
+    pub(super) fn leaves_range(&mut self, pos: u32) -> Result<bool, Error> {
+        Ok(self.too_old(pos) || self.is_excluded(pos)?)
+    }
+
+    fn admit(&mut self, pos: u32) -> Result<(), Error> {
+        if !self.admitted.insert(pos) {
+            return Ok(());
+        }
+        let time = if self.options.order == Order::AuthorDate {
+            let (_, data) = self.changes.objects.read(self.graph.id(pos))?;
+            Commit::parse(&data, self.options.hash)?.author.seconds
+        } else {
+            self.graph.time(pos)
+        };
+        match &mut self.ready {
+            Ready::Stack(stack) => stack.push(pos),
+            Ready::Newest(heap) => {
+                self.serial += 1;
+                heap.push((time, Reverse(self.serial), pos));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn next(&mut self) -> Result<Option<u32>, Error> {
+        let next = match &mut self.ready {
+            Ready::Stack(stack) => stack.pop(),
+            Ready::Newest(heap) => heap.pop().map(|(_, _, pos)| pos),
+        };
+        if let Some(pos) = next {
+            self.visit(pos)?;
+        }
+        Ok(next)
+    }
+
+    /// Which tip led to `pos`.
+    pub(super) fn source(&self, pos: u32) -> usize {
+        self.sources
+            .as_ref()
+            .and_then(|sources| sources.get(&pos).copied())
+            .unwrap_or_default()
+    }
+
+    /// Continue from `pos`, which was just taken, to the parents it follows.
+    pub(super) fn advance(&mut self, pos: u32, follow: &[u32]) -> Result<(), Error> {
+        let source = self.source(pos);
+        for &parent in follow {
+            if self.waits() {
+                self.settle(self.graph.rank(parent)?)?;
+            }
+            if self.leaves_range(parent)? {
+                continue;
+            }
+            if let Some(sources) = &mut self.sources {
+                sources.entry(parent).or_insert(source);
+            }
+            if self.waits() {
+                let waiting = self
+                    .children
+                    .get_mut(&parent)
+                    .ok_or_else(|| store_corrupt("Missing commit parent edge"))?;
+                *waiting -= 1;
+                if *waiting != 0 {
+                    continue;
+                }
+                self.children.remove(&parent);
+            }
+            self.admit(parent)?;
+        }
+        Ok(())
+    }
+
+    /// Whether to show `pos`, and which parents the walk follows from it.
+    pub(super) fn decide(&mut self, pos: u32) -> Result<(bool, Vec<u32>), Error> {
+        let raw = self.graph.parents(pos);
+        let mut parents = raw.to_vec();
+        let single = raw.len() == 1;
+        if self.options.first_parent {
+            parents.truncate(1);
+        }
+        let Some(specs) = self.options.specs else {
+            return Ok((true, parents));
+        };
+        if let Some(cached) = self.decisions.get(&pos) {
+            return Ok(cached.clone());
+        }
+        let result = if single && self.options.use_bloom && self.graph.unchanged(pos) {
+            (false, parents)
+        } else {
+            let tree = self.graph.tree(pos)?;
+            if parents.is_empty() {
+                let show = !self.changes.between_with(None, tree, specs)?.is_empty();
+                (show, parents)
+            } else {
+                let mut same = None;
+                for &parent in &parents {
+                    let old = self.graph.tree(parent)?;
+                    let changes = self.changes.between_with(Some(old), tree, specs)?;
+                    if changes.is_empty() {
+                        same = Some(parent);
+                        break;
+                    }
+                }
+                match same {
+                    Some(parent) => (false, vec![parent]),
+                    None => (true, parents),
+                }
+            }
+        };
+        self.decisions.insert(pos, result.clone());
+        Ok(result)
+    }
+
+    /// The nearest shown commit behind each followed parent. One outside
+    /// the range ends the search and is kept.
+    pub(super) fn rewritten_parents(&mut self, follow: &[u32]) -> Result<Vec<u32>, Error> {
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        for &parent in follow {
+            let mut current = parent;
+            let mut chain = Vec::new();
+            let destination = loop {
+                if self.is_excluded(current)? {
+                    break Some(current);
+                }
+                if self.too_old(current) {
+                    break None;
+                }
+                if let Some(&destination) = self.simplified.get(&current) {
+                    break destination;
+                }
+                self.visit(current)?;
+                match self.decide(current)? {
+                    (true, _) => break Some(current),
+                    (false, next) => {
+                        let [next] = next[..] else { break None };
+                        if chain.len() >= self.graph.len() {
+                            return Err(store_corrupt("Cyclic simplified commit history"));
+                        }
+                        chain.push(current);
+                        current = next;
+                    }
+                }
+            };
+            self.simplified
+                .extend(chain.into_iter().map(|pos| (pos, destination)));
+            if let Some(pos) = destination
+                && seen.insert(pos)
+            {
+                result.push(pos);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Read a commit. `None` when it disagrees with its commit-graph row.
+    pub(super) fn commit(&mut self, pos: u32) -> Result<Option<Vec<u8>>, Error> {
+        let (kind, data) = self.changes.objects.read(self.graph.id(pos))?;
+        if kind != ObjectKind::Commit {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Commit,
+                actual: kind,
+            });
+        }
+        let commit = Commit::parse(&data, self.options.hash)?;
+        let parents = self.graph.parents(pos);
+        let agrees = commit.committer.seconds == self.graph.time(pos)
+            && commit.tree == self.graph.tree(pos)?
+            && commit
+                .parents
+                .iter()
+                .copied()
+                .eq(parents.iter().map(|&parent| self.graph.id(parent)));
+        Ok(agrees.then_some(data))
+    }
+
+    /// The commit-graph rows whose content this walk relied on.
+    pub(super) fn visited_rows(&self) -> Vec<u32> {
+        let mut rows = self.visited.set_positions();
+        rows.truncate(rows.partition_point(|&pos| pos < self.graph.base));
+        rows
+    }
+}
+
+/// Where a path came from: its rename or copy source, that source's entry,
+/// and whether the source was copied.
+pub(super) type Origin = (Rename, IndexEntry, bool);
+
+/// The path that `--follow` shows at each commit still to come. A rename
+/// changes it for one parent only, and it never prunes the walk. A commit
+/// whose children were all filtered out takes `current`, the path that the
+/// last commit left behind.
+pub(super) struct Follow<K> {
+    first: Rc<[u8]>,
+    current: Rc<[u8]>,
+    pending: HashMap<K, Rc<[u8]>>,
+}
+
+pub(super) struct FollowStep {
+    pub(super) path: Rc<[u8]>,
+    /// Set when the first parent holds the path under another name.
+    pub(super) origin: Option<Origin>,
+    /// Whether the path is the same in the first parent.
+    pub(super) unchanged: bool,
+}
+
+impl FollowStep {
+    /// Show the path as renamed or copied from its origin.
+    pub(super) fn apply(self, pair: &mut Changes, detected: &mut BTreeMap<Vec<u8>, Rename>) {
+        if let Some((rename, source, copied)) = self.origin
+            && let Some(row) = pair.get_mut(&*self.path)
+        {
+            row.before = Some(source);
+            row.copied = copied;
+            detected.insert(self.path.to_vec(), rename);
+        }
+    }
+}
+
+impl<K: Copy + Eq + Hash> Follow<K> {
+    pub(super) fn new(path: &[u8]) -> Self {
+        let first: Rc<[u8]> = path.into();
+        Self {
+            current: first.clone(),
+            first,
+            pending: HashMap::new(),
+        }
+    }
+
+    /// Pass the path of `id` on to `parents`. `untouched` promises that the
+    /// first path is the same in the only parent.
+    pub(super) fn step(
+        &mut self,
+        changes: &mut TreeChanges,
+        (id, tree): (K, ObjectId),
+        parents: &[(K, ObjectId)],
+        untouched: bool,
+        options: &HistoryOptions<'_>,
+    ) -> Result<FollowStep, Error> {
+        let track = self
+            .pending
+            .remove(&id)
+            .unwrap_or_else(|| self.current.clone());
+        self.current = track.clone();
+        let mut step = FollowStep {
+            path: track.clone(),
+            origin: None,
+            unchanged: false,
+        };
+        let untouched = untouched && track == self.first;
+        for (index, &(parent, old)) in parents.iter().enumerate() {
+            let mut path = track.clone();
+            if untouched || changes.same_entry(old, tree, &track)? {
+                step.unchanged |= index == 0;
+            } else if let Some(Change {
+                before: None,
+                after: Some(added),
+                ..
+            }) = changes
+                .between(Some(old), tree, &[track.to_vec()])?
+                .get(&*track)
+                && let Some(origin) = changes.follow_origin(
+                    old,
+                    tree,
+                    added,
+                    options.similarity.copies.unwrap_or(50),
+                )?
+            {
+                path = origin.0.from.as_slice().into();
+                if index == 0 {
+                    step.origin = Some(origin);
+                }
+            }
+            if parents.len() == 1 {
+                self.current = path.clone();
+            }
+            self.pending.insert(parent, path);
+        }
+        Ok(step)
+    }
+}
+
+/// Entries that lead to the followed paths in recently read trees.
+/// Neighboring commits share most of their trees.
+#[derive(Default)]
+pub(super) struct PathMemo {
+    paths: Vec<Vec<u8>>,
+    recent: EntryMemo,
+    older: EntryMemo,
+}
+
+type TreeSlot = Option<(rgit_kernel::tree::TreeMode, ObjectId)>;
+type EntryMemo = HashMap<(ObjectId, usize, usize), TreeSlot>;
+
+impl TreeChanges {
+    /// Whether both trees hold the same thing at `path`. False is only a
+    /// hint: compare the trees to learn what changed.
+    pub(super) fn same_entry(
+        &mut self,
+        old: ObjectId,
+        new: ObjectId,
+        path: &[u8],
+    ) -> Result<bool, Error> {
+        use rgit_kernel::tree::TreeMode;
+        // Leave everything a pathspec could read differently to its matcher.
+        if path.is_empty() || path[0] == b':' || path.iter().any(|b| b"*?[\\".contains(b)) {
+            return Ok(false);
+        }
+        let (mut old, mut new) = (old, new);
+        let mut start = 0;
+        while old != new {
+            let end = path[start..]
+                .iter()
+                .position(|&byte| byte == b'/')
+                .map_or(path.len(), |len| start + len);
+            let before = self.tree_slot(old, path, start..end)?;
+            let after = self.tree_slot(new, path, start..end)?;
+            if before == after {
+                return Ok(true);
+            }
+            let (Some((TreeMode::Tree, a)), Some((TreeMode::Tree, b))) = (before, after) else {
+                return Ok(false);
+            };
+            if end == path.len() {
+                return Ok(false);
+            }
+            (old, new, start) = (a, b, end + 1);
+        }
+        Ok(true)
+    }
+
+    fn tree_slot(
+        &mut self,
+        tree: ObjectId,
+        path: &[u8],
+        name: std::ops::Range<usize>,
+    ) -> Result<TreeSlot, Error> {
+        // Two generations bound the memory for any length of history.
+        const GENERATION: usize = 1 << 14;
+        let known = self.memo.paths.iter().position(|known| known == path);
+        let index = known.unwrap_or(self.memo.paths.len());
+        if known.is_none() {
+            self.memo.paths.push(path.to_vec());
+        }
+        let key = (tree, index, name.start);
+        if let Some(&slot) = self.memo.recent.get(&key) {
+            return Ok(slot);
+        }
+        let slot = if let Some(&slot) = self.memo.older.get(&key) {
+            slot
+        } else {
+            let data = self.read_tree(tree)?;
+            decode_tree(&data, tree.kind())?
+                .into_iter()
+                .find(|entry| entry.name == &path[name.clone()])
+                .map(|entry| (entry.mode, entry.oid.into()))
+        };
+        if self.memo.recent.len() >= GENERATION {
+            self.memo.older = std::mem::take(&mut self.memo.recent);
+        }
+        self.memo.recent.insert(key, slot);
+        Ok(slot)
+    }
+}
