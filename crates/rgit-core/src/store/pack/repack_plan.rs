@@ -896,7 +896,7 @@ impl<'a> PlannedPack<'a> {
         };
         let intra_budgets = RoleDepthBudgets::with_max_depth(intra_max_depth);
 
-        if n >= 4096 {
+        if n >= 64 {
             let _ =
                 read.prepare_bulk_transfer_budgeted(budgets.main_walk_delta_cache_bytes, 65_536);
         }
@@ -1148,6 +1148,7 @@ impl<'a> PlannedPack<'a> {
         if !head_edges.is_empty() {
             raw_hist_edges.push(head_edges);
         }
+        head_arena.finish_interning();
         drop(head_diff_pairs);
 
         // Promote regular-file blobs touched in the first-parent window `HEAD..HEAD~32`.
@@ -3519,7 +3520,9 @@ fn walk_tree_iterative<D: std::borrow::Borrow<ObjectDatabase>>(
                         name_len: entry.name.len(),
                     });
                 }
-            } else if let Some(idx) = oid_index.get(entry.oid) {
+            } else if entry.mode != TreeMode::Gitlink
+                && let Some(idx) = oid_index.get(entry.oid)
+            {
                 if from_head
                     && let Some(r) = roles.as_deref_mut()
                     && matches!(

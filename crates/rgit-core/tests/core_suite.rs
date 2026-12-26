@@ -30,6 +30,7 @@ mod init_add_failpoints;
 mod merge_identity_gating;
 mod odb_pack_window_perf;
 mod pack_repack_engine;
+mod pack_repack_engine_audit;
 mod reftable_interop;
 mod reftable_lifecycle;
 mod status_diff_parallel_bloom_perf;
