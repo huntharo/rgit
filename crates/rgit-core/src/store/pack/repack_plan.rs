@@ -134,8 +134,9 @@ impl PlannerBudgets {
         };
 
         let delta_total = (budget / 8).clamp(2 * 1024 * 1024, 192 * 1024 * 1024);
-        let worker_delta_cache_bytes = if pool_size > 0 {
-            let mut per = (delta_total / pool_size).clamp(1024 * 1024, 24 * 1024 * 1024);
+        let worker_delta_cache_bytes = if let Some(per_worker) = delta_total.checked_div(pool_size)
+        {
+            let mut per = per_worker.clamp(1024 * 1024, 24 * 1024 * 1024);
             if let Some(wm) = cfg.window_memory_bytes.filter(|&w| w > 0) {
                 per = per.min(wm.max(256 * 1024));
             }
@@ -145,8 +146,8 @@ impl PlannerBudgets {
         };
 
         let main_walk_delta_cache_bytes = (budget / 16).clamp(1024 * 1024, 64 * 1024 * 1024);
-        let stage4_lru_bytes = if pool_size > 0 {
-            (budget / 16 / pool_size).clamp(1024 * 1024, 16 * 1024 * 1024)
+        let stage4_lru_bytes = if let Some(per_worker) = (budget / 16).checked_div(pool_size) {
+            per_worker.clamp(1024 * 1024, 16 * 1024 * 1024)
         } else {
             (budget / 16).clamp(1024 * 1024, 32 * 1024 * 1024)
         };
@@ -1593,6 +1594,8 @@ impl<'a> PlannedPack<'a> {
         }
 
         // 3. Multi-core fused per-group Read + Sketch + Kernel `plan_group` + Delta + Deflate.
+        #[cfg(test)]
+        let delta_bytes_total = AtomicUsize::new(0);
         let shared = Mutex::new(SharedStage3 {
             store: PayloadStore::with_threshold(staging, budgets.payload_spill_threshold),
             slots: vec![EncodedSlot::EMPTY; n],
@@ -1670,6 +1673,8 @@ impl<'a> PlannedPack<'a> {
                 }
             }
             flush_batch(&shared, &mut batch, &recency)?;
+            #[cfg(test)]
+            delta_bytes_total.fetch_add(ws.lru.delta_bytes, Ordering::Relaxed);
         } else {
             let next_unit = AtomicUsize::new(0);
             let has_err = AtomicBool::new(false);
@@ -1686,6 +1691,8 @@ impl<'a> PlannedPack<'a> {
             let next_unit_ref = &next_unit;
             let has_err_ref = &has_err;
             let first_err_ref = &first_err;
+            #[cfg(test)]
+            let delta_bytes_ref = &delta_bytes_total;
             let group_lru_bytes = budgets.group_lru_bytes;
 
             std::thread::scope(|scope| {
@@ -1822,6 +1829,8 @@ impl<'a> PlannedPack<'a> {
                                 *guard = Some(err);
                             }
                         }
+                        #[cfg(test)]
+                        delta_bytes_ref.fetch_add(ws.lru.delta_bytes, Ordering::Relaxed);
                     });
                 }
             });
@@ -2010,6 +2019,8 @@ impl<'a> PlannedPack<'a> {
                             read,
                         )?;
                     }
+                    #[cfg(test)]
+                    delta_bytes_total.fetch_add(ws.lru.delta_bytes, Ordering::Relaxed);
                 } else {
                     let next_child = AtomicUsize::new(1);
                     let has_err = AtomicBool::new(false);
@@ -2023,6 +2034,8 @@ impl<'a> PlannedPack<'a> {
                     let has_err_ref = &has_err;
                     let first_err_ref = &first_err;
                     let results_ref = &results;
+                    #[cfg(test)]
+                    let delta_bytes_ref = &delta_bytes_total;
                     let stage4_lru_bytes = budgets.stage4_lru_bytes;
                     let target_kind_val = *target_kind;
 
@@ -2081,6 +2094,8 @@ impl<'a> PlannedPack<'a> {
                                 {
                                     guard.extend(local_wins);
                                 }
+                                #[cfg(test)]
+                                delta_bytes_ref.fetch_add(ws.lru.delta_bytes, Ordering::Relaxed);
                             });
                         }
                     });
@@ -2194,6 +2209,13 @@ impl<'a> PlannedPack<'a> {
             .map_err(crate::store::Error::from)?;
         drop(emission_nodes);
         drop(final_parents);
+
+        #[cfg(test)]
+        {
+            let total = delta_bytes_total.load(Ordering::Relaxed);
+            crate::store::pack::write::DELTA_BYTES
+                .with(|work| work.set(work.get().saturating_add(total)));
+        }
 
         Ok(Self {
             remaining,
@@ -2937,6 +2959,8 @@ struct RawObjectLru {
     order: VecDeque<u32>,
     bytes: usize,
     max_bytes: usize,
+    #[cfg(test)]
+    delta_bytes: usize,
 }
 
 impl RawObjectLru {
@@ -2946,6 +2970,8 @@ impl RawObjectLru {
             order: VecDeque::new(),
             bytes: 0,
             max_bytes,
+            #[cfg(test)]
+            delta_bytes: 0,
         }
     }
 
@@ -3051,6 +3077,15 @@ impl RawObjectLru {
                     kind, hash, &obj.data, None, tgt_data, limit, scratch, out,
                 )
                 .map_err(crate::store::Error::from)?;
+                #[cfg(test)]
+                {
+                    let stats = scratch.last_stats();
+                    self.delta_bytes = self.delta_bytes.saturating_add(
+                        stats.prefix_suffix_bytes
+                            + stats.index_entries_built
+                            + stats.byte_comparisons,
+                    );
+                }
                 return Ok(ok);
             }
         }
@@ -3077,6 +3112,13 @@ impl RawObjectLru {
                 out,
             )
             .map_err(crate::store::Error::from)?;
+            #[cfg(test)]
+            {
+                let stats = scratch.last_stats();
+                self.delta_bytes = self.delta_bytes.saturating_add(
+                    stats.prefix_suffix_bytes + stats.index_entries_built + stats.byte_comparisons,
+                );
+            }
             let after = entry.prepared.mem_bytes();
             (ok, after.saturating_sub(before))
         };
