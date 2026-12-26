@@ -10888,6 +10888,18 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w55_log_scale_mbt.rs::seeded_bounded_graph_lanes_match_git"
+    },
+    "REQ-MERGE-928": {
+      "statement": "Library merge and merge recovery gate commit identity exclusively on outcomes that create a commit, refusing missing identity before any repository mutation and preserving crash-safe recovery without commit identity across non-committing outcomes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/merge_identity_gating.rs::merge_identity_gating_matrix_and_clean_refusal"
+    },
+    "REQ-MERGE-999": {
+      "statement": "Merge modes that do not create a commit (--no-commit, --no-ff --no-commit, --squash, conflicted stops, fast-forward merges, up-to-date merges, and --abort) succeed without configured author/committer identity across SHA-1 and SHA-256, while merges that create a commit fail cleanly before mutating objects, markers, index, worktree, or HEAD.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_identity_gating.rs::merge_identity_gating_matches_git_across_modes"
     }
   }
 }

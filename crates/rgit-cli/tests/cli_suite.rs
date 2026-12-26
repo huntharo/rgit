@@ -107,6 +107,7 @@ mod log_status_p1_matrix;
 mod ls_files_mainline_graph;
 mod maintenance;
 mod mega_repo_scale;
+mod merge_identity_gating;
 mod merge_p0_matrix;
 mod merge_rebase_p2_matrix;
 mod merge_strategies_and_power_cmds;

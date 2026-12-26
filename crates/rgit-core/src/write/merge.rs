@@ -292,6 +292,78 @@ pub struct MergeSettings {
     pub allow_unrelated_histories: bool,
 }
 
+/// Author and committer signatures required only when an integration creates a
+/// commit object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitIdentity {
+    pub author: Signature,
+    pub committer: Signature,
+}
+
+/// Integration request whose commit identity is optional until a commit object
+/// is actually needed.
+///
+/// Operations that do not create a commit (`--no-commit`, `--squash`,
+/// conflicted stops, fast-forwards, up-to-date merges, and `--abort`) succeed
+/// when `commit` is `None`. Any path that would create a commit fails cleanly
+/// with [`MissingCommitIdentity`] before mutating the repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeRequest {
+    pub message: Vec<u8>,
+    pub commit: Option<CommitIdentity>,
+    /// Committer identity for reflog entries on non-commit ref moves (such as
+    /// fast-forward merges). When `None`, falls back to `commit.committer` or
+    /// `LocalRepository::log_identity()`.
+    pub reflog_committer: Option<Signature>,
+    pub allow_empty: bool,
+}
+
+impl From<&CommitRequest> for MergeRequest {
+    fn from(request: &CommitRequest) -> Self {
+        Self {
+            message: request.message.clone(),
+            commit: Some(CommitIdentity {
+                author: request.author.clone(),
+                committer: request.committer.clone(),
+            }),
+            reflog_committer: Some(request.committer.clone()),
+            allow_empty: request.allow_empty,
+        }
+    }
+}
+
+/// A merge or recovery path needed to create a commit, but no commit identity
+/// was provided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MissingCommitIdentity;
+
+impl std::fmt::Display for MissingCommitIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "author identity unknown: set user.name and user.email in the repository config",
+        )
+    }
+}
+
+impl std::error::Error for MissingCommitIdentity {}
+
+impl From<MissingCommitIdentity> for Error {
+    fn from(error: MissingCommitIdentity) -> Self {
+        boxed(error)
+    }
+}
+
+impl Error {
+    /// Whether this error indicates that a merge or recovery path needed a
+    /// commit identity that was not supplied.
+    pub fn is_missing_commit_identity(&self) -> bool {
+        let Self::Other(cause) = self else {
+            return false;
+        };
+        cause.downcast_ref::<MissingCommitIdentity>().is_some()
+    }
+}
+
 /// Cherry-pick and revert options that persist across a stopped sequence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplayOptions {
@@ -376,7 +448,7 @@ impl Repository {
         allow_shallow: bool,
         tracked_ff: bool,
     ) -> Result<(), Error> {
-        let history = History::open_integration(self, request, allow_shallow)?;
+        let history = History::open_integration(self, &MergeRequest::from(request), allow_shallow)?;
         if tracked_ff || allow_shallow && self.is_shallow()? {
             // The fetched target determines which paths can be overwritten.
             // Use merge's overlap checks for those paths, including the
@@ -486,6 +558,33 @@ impl Repository {
         targets: &[&[u8]],
         policy: MergePolicy,
         request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+        verifier: Option<&mut crate::signing::Verifier<'_>>,
+        settings: &MergeSettings,
+        on_fast_forward: &mut dyn FnMut(ObjectId, ObjectId),
+    ) -> Result<HistoryOutcome, Error> {
+        self.merge_heads_with_request(
+            targets,
+            policy,
+            &MergeRequest::from(request),
+            hooks,
+            verifier,
+            settings,
+            on_fast_forward,
+        )
+    }
+
+    /// Merge with an optional commit identity. Operations that do not create a
+    /// commit (`--no-commit`, `--squash`, conflicted stops, fast-forwards, and
+    /// up-to-date merges) succeed without `request.commit`; any path that would
+    /// create a commit fails cleanly with [`MissingCommitIdentity`] before
+    /// mutating the repository.
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_heads_with_request(
+        &self,
+        targets: &[&[u8]],
+        policy: MergePolicy,
+        request: &MergeRequest,
         hooks: Option<CommitHooks<'_>>,
         verifier: Option<&mut crate::signing::Verifier<'_>>,
         settings: &MergeSettings,
@@ -1156,8 +1255,47 @@ impl Repository {
         sequence: Option<&dyn Runner>,
         signing: crate::signing::Signing,
     ) -> Result<HistoryOutcome, Error> {
+        self.recover_history_internal(
+            kind,
+            action,
+            &MergeRequest::from(request),
+            hooks,
+            sequence,
+            signing,
+        )
+    }
+
+    /// Recover a merge (`--continue` or `--abort`) with an optional commit
+    /// identity. `--abort` and non-committing recoveries (interrupted squash or
+    /// fast-forward) succeed when `request.commit` is `None`; committing a
+    /// stopped merge requires `request.commit`.
+    pub fn recover_merge_with_request(
+        &self,
+        action: HistoryAction,
+        request: &MergeRequest,
+        hooks: Option<CommitHooks<'_>>,
+    ) -> Result<HistoryOutcome, Error> {
+        self.recover_history_internal(
+            HistoryKind::Merge,
+            action,
+            request,
+            hooks,
+            None,
+            crate::signing::Signing::Config,
+        )
+    }
+
+    fn recover_history_internal(
+        &self,
+        kind: HistoryKind,
+        action: HistoryAction,
+        request: &MergeRequest,
+        hooks: Option<CommitHooks<'_>>,
+        sequence: Option<&dyn Runner>,
+        signing: crate::signing::Signing,
+    ) -> Result<HistoryOutcome, Error> {
         let mut history = if kind == HistoryKind::Rebase {
-            let mut h = History::open_for_commit(self, request)?;
+            let mut h = History::open_checked(self, request.clone(), false)?;
             h.enable_sparse()?;
             h
         } else if kind == HistoryKind::Merge {
@@ -1165,7 +1303,7 @@ impl Repository {
             // the worktree guard. Grafts and replacements remain forbidden.
             History::open_integration(self, request, true)?
         } else {
-            History::open_for_commit(self, request)?
+            History::open_checked(self, request.clone(), false)?
         };
         history.hooks = hooks;
         history.sequence = sequence;
@@ -1499,7 +1637,7 @@ struct History<'a> {
     repo: &'a Repository,
     local: LocalRepository,
     db: ObjectDatabase,
-    request: &'a CommitRequest,
+    request: MergeRequest,
     hooks: Option<CommitHooks<'a>>,
     sparse: Option<SparseWorking<'a>>,
     signer: Option<crate::signing::Signer<'a>>,
@@ -1819,22 +1957,22 @@ impl<'a> History<'a> {
         Ok(())
     }
 
-    fn open(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
+    fn open(repo: &'a Repository, request: &CommitRequest) -> Result<Self, Error> {
         repo.refuse_unsupported_commit_config()?;
         Self::open_for_commit(repo, request)
     }
 
-    fn open_projected(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
-        Self::open_integration(repo, request, false)
+    fn open_projected(repo: &'a Repository, request: &CommitRequest) -> Result<Self, Error> {
+        Self::open_integration(repo, &MergeRequest::from(request), false)
     }
 
     fn open_integration(
         repo: &'a Repository,
-        request: &'a CommitRequest,
+        request: &MergeRequest,
         allow_shallow: bool,
     ) -> Result<Self, Error> {
         repo.refuse_unsupported_commit_config()?;
-        let mut history = Self::open_checked(repo, request, allow_shallow)?;
+        let mut history = Self::open_checked(repo, request.clone(), allow_shallow)?;
         history.enable_sparse()?;
         Ok(history)
     }
@@ -1909,20 +2047,25 @@ impl<'a> History<'a> {
         Ok(local)
     }
 
-    fn open_for_commit(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
-        Self::open_checked(repo, request, false)
+    fn open_for_commit(repo: &'a Repository, request: &CommitRequest) -> Result<Self, Error> {
+        Self::open_checked(repo, MergeRequest::from(request), false)
     }
 
     fn open_checked(
         repo: &'a Repository,
-        request: &'a CommitRequest,
+        request: MergeRequest,
         allow_shallow: bool,
     ) -> Result<Self, Error> {
         let _fsync = repo.enter_fsync_policy()?;
         repo.inspection_execution_policy()?;
         repo.refuse_unsupported_commit_encoding()?;
-        validate_signature(&request.author)?;
-        validate_signature(&request.committer)?;
+        if let Some(identity) = &request.commit {
+            validate_signature(&identity.author)?;
+            validate_signature(&identity.committer)?;
+        }
+        if let Some(committer) = &request.reflog_committer {
+            validate_signature(committer)?;
+        }
         if request.message.contains(&0) {
             return Err(WorkflowError::Malformed("integration message").into());
         }
@@ -1953,6 +2096,107 @@ impl<'a> History<'a> {
             early: None,
             _fsync,
         })
+    }
+
+    fn require_commit_identity(&self) -> Result<&CommitIdentity, Error> {
+        self.request
+            .commit
+            .as_ref()
+            .ok_or_else(|| MissingCommitIdentity.into())
+    }
+
+    fn commit_request(&self) -> Result<CommitRequest, Error> {
+        let identity = self.require_commit_identity()?;
+        Ok(CommitRequest {
+            message: self.request.message.clone(),
+            author: identity.author.clone(),
+            committer: identity.committer.clone(),
+            allow_empty: self.request.allow_empty,
+        })
+    }
+
+    fn prepared_commit(&self, message: Vec<u8>) -> PreparedCommit {
+        PreparedCommit {
+            message,
+            identity: self.request.commit.clone(),
+            allow_empty: self.request.allow_empty,
+        }
+    }
+
+    fn reflog_signature(&self) -> Result<Signature, Error> {
+        if let Some(committer) = &self.request.reflog_committer {
+            return Ok(committer.clone());
+        }
+        if let Some(identity) = &self.request.commit {
+            return Ok(identity.committer.clone());
+        }
+        self.local.log_identity()
+    }
+
+    fn create_reflogs(&self) -> Result<bool, Error> {
+        if self
+            .repo
+            .config_cow("core.logallrefupdates")
+            .is_some_and(|value| value.eq_ignore_ascii_case(b"always"))
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .repo
+            .config_bool("core.logallrefupdates")?
+            .unwrap_or(!self.repo.is_bare()))
+    }
+
+    fn will_log_ref(&self, expected: &Head, next: &Head) -> Result<bool, Error> {
+        if self.create_reflogs()? {
+            return Ok(true);
+        }
+        let branch = match (expected, next) {
+            (Head::Branch(name), _) | (_, Head::Branch(name)) => Some(name.as_slice()),
+            _ => None,
+        };
+        if let Some(stack) = self.local.store.transport_reftable().map_err(boxed)? {
+            let Some(table) = stack.snapshot().map_err(boxed)? else {
+                return Ok(false);
+            };
+            let has_log = |name: &[u8]| -> Result<bool, Error> {
+                let start = table
+                    .logs
+                    .partition_point(|entry| entry.key.as_slice() < name);
+                for entry in &table.logs[start..] {
+                    let (candidate, _) =
+                        crate::reftable::split_log_key(&entry.key).map_err(boxed)?;
+                    if candidate != name {
+                        break;
+                    }
+                    if matches!(entry.record, crate::reftable::Record::Log(Some(_))) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            if has_log(HEAD)? {
+                return Ok(true);
+            }
+            return match branch {
+                Some(name) => has_log(name),
+                None => Ok(false),
+            };
+        }
+        if self.local.git.lstat(&join(b"logs", HEAD))?.is_some() {
+            return Ok(true);
+        }
+        Ok(match branch {
+            Some(name) => self.local.common.lstat(&join(b"logs", name))?.is_some(),
+            None => false,
+        })
+    }
+
+    fn will_create_commit(&self, state: &State, prepared: &Prepared) -> bool {
+        let conflict = !prepared.plan.stages.is_empty();
+        let squash = state.squash;
+        let deferred = self.stop_before_commit && !prepared.merge_heads.is_empty();
+        !deferred && !squash && !conflict && !state.no_commit && prepared.request.is_some()
     }
 
     // A linear prefix on the incoming side totally orders its commits.
@@ -2416,6 +2660,13 @@ impl<'a> History<'a> {
 
     fn preflight_state(&self, state: &State) -> Result<(), Error> {
         state.encode()?;
+        self.create_reflogs()?;
+        if state.fast_forward
+            && !state.squash
+            && self.will_log_ref(&state.original_head, &state.original_head)?
+        {
+            self.reflog_signature()?;
+        }
         if !self.local.store.format().reftable {
             preflight_path(&self.local.git, b"logs/HEAD")?;
             if let Head::Branch(name) = &state.original_head {
@@ -2430,9 +2681,19 @@ impl<'a> History<'a> {
     }
 
     fn begin(&self, state: &mut State, early: Option<Early>) -> Result<HistoryOutcome, Error> {
-        // Refuse overlaps and planning limits before even taking the
-        // worktree lock. install rechecks the snapshot and observed paths.
+        // Refuse overlaps, planning limits, and missing commit or reflog
+        // identity before taking the worktree lock or writing any
+        // objects/markers. install rechecks the snapshot and observed paths.
         let plan = self.prepare(state, early)?;
+        if self.will_create_commit(state, &plan) {
+            self.require_commit_identity()?;
+        }
+        if state.fast_forward
+            && !state.squash
+            && self.will_log_ref(&state.original_head, &state.original_head)?
+        {
+            self.reflog_signature()?;
+        }
         let guard = self.local.worktrees_lock()?;
         self.no_operation()?;
         self.local
@@ -2653,19 +2914,15 @@ impl<'a> History<'a> {
         let mut known_trees: Vec<_> = current.tree_ids().collect();
         let (plan, request, merge_heads) =
             if state.kind == HistoryKind::Merge && state.ours_strategy {
-                let mut request = self.request.clone();
-                request.message = state.message.clone();
                 (
                     IntegrationPlan::clean(ours.clone()),
-                    Some(request),
+                    Some(self.prepared_commit(state.message.clone())),
                     state.todo.clone(),
                 )
             } else if state.kind == HistoryKind::Merge && state.todo.len() > 1 {
-                let mut request = self.request.clone();
-                request.message = state.message.clone();
                 (
                     self.octopus_plan(state, ours, &state.todo, &state.label)?,
-                    Some(request),
+                    Some(self.prepared_commit(state.message.clone())),
                     state.todo.clone(),
                 )
             } else if let Some(Control::Merge {
@@ -2679,7 +2936,7 @@ impl<'a> History<'a> {
                 for label in labels {
                     heads.push(state.label_id(label)?);
                 }
-                let mut request = self.request.clone();
+                let mut request = self.commit_request()?;
                 request.message = if let Some(original) = original {
                     let original = read_commit(&self.db, *original)?;
                     request.author = commit_author(&original.data)?;
@@ -2693,7 +2950,7 @@ impl<'a> History<'a> {
                 let joined_label = labels.join(&b' ');
                 (
                     self.octopus_plan(state, ours, &heads, &joined_label)?,
-                    Some(request),
+                    Some(PreparedCommit::from_commit(request)),
                     heads,
                 )
             } else if moving {
@@ -2705,7 +2962,9 @@ impl<'a> History<'a> {
                     IntegrationPlan::clean(moved.leaves),
                     if state.replaying_root() && !reuse_pick {
                         let change = replay_change(&self.db, state.kind, target, state.mainline)?;
-                        Some(self.replay_request(state, change)?)
+                        Some(PreparedCommit::from_commit(
+                            self.replay_request(state, change)?,
+                        ))
                     } else {
                         None
                     },
@@ -2713,16 +2972,19 @@ impl<'a> History<'a> {
                 )
             } else {
                 let (base, theirs, request, merge_heads) = if state.kind == HistoryKind::Merge {
-                    let mut request = self.request.clone();
-                    request.message = state.message.clone();
-                    (None, Some(target), request, vec![target])
+                    (
+                        None,
+                        Some(target),
+                        self.prepared_commit(state.message.clone()),
+                        vec![target],
+                    )
                 } else if let Some(Control::Merge {
                     labels,
                     original,
                     edit,
                 }) = state.control()
                 {
-                    let mut request = self.request.clone();
+                    let mut request = self.commit_request()?;
                     request.message = if let Some(original) = original {
                         let original = read_commit(&self.db, *original)?;
                         request.author = commit_author(&original.data)?;
@@ -2733,14 +2995,19 @@ impl<'a> History<'a> {
                     if *edit {
                         request.message = self.edited_message(&request.message)?;
                     }
-                    (None, Some(target), request, vec![target])
+                    (
+                        None,
+                        Some(target),
+                        PreparedCommit::from_commit(request),
+                        vec![target],
+                    )
                 } else {
                     let change = replay_change(&self.db, state.kind, target, state.mainline)?;
                     let (base, theirs) = (change.base, change.theirs);
                     (
                         base,
                         theirs,
-                        self.replay_request(state, change)?,
+                        PreparedCommit::from_commit(self.replay_request(state, change)?),
                         Vec::new(),
                     )
                 };
@@ -3005,7 +3272,8 @@ impl<'a> History<'a> {
     }
 
     fn replay_request(&self, state: &State, change: ReplayChange) -> Result<CommitRequest, Error> {
-        let mut request = change.request(self.request);
+        let base = self.commit_request()?;
+        let mut request = change.request(&base);
         if state.replay.origin {
             let origin = state.todo[state.position].to_hex()?;
             let trailers = crate::trailers::message_trailers(&request.message, &Default::default());
@@ -3122,11 +3390,19 @@ impl<'a> History<'a> {
         let squash = state.squash;
         let deferred = self.stop_before_commit && !merge_heads.is_empty();
         let automatic = !conflict && !squash && !deferred && !merge_heads.is_empty();
+        if !deferred && !squash && !conflict && !state.no_commit && request.is_some() {
+            self.require_commit_identity()?;
+        }
         if automatic
             && self.merge_signoff
             && let Some(commit) = &mut request
         {
-            commit.message = crate::trailers::signoff(&commit.message, &commit.committer);
+            let committer = &commit
+                .identity
+                .as_ref()
+                .ok_or(MissingCommitIdentity)?
+                .committer;
+            commit.message = crate::trailers::signoff(&commit.message, committer);
         }
         let merge_hooks = if automatic {
             self.hooks.as_ref().filter(|options| {
@@ -3200,11 +3476,14 @@ impl<'a> History<'a> {
                 EmptyChoice::Keep
             } {
                 EmptyChoice::Drop => Some(state.current),
-                EmptyChoice::Keep => Some(
-                    self.write_commit(state, worktree, &merge_heads, request)?
-                        .id
-                        .oid(),
-                ),
+                EmptyChoice::Keep => {
+                    let commit = request.to_commit_request()?;
+                    Some(
+                        self.write_commit(state, worktree, &merge_heads, &commit)?
+                            .id
+                            .oid(),
+                    )
+                }
                 EmptyChoice::Stop => {
                     empty_stop = true;
                     None
@@ -3471,6 +3750,9 @@ impl<'a> History<'a> {
 
     fn manual_merge_message(&self, state: &State, supplied: &[u8]) -> Result<Vec<u8>, Error> {
         let message = self.merge_message(state, supplied)?;
+        // Refuse missing commit identity before invoking commit hooks or
+        // writing trees/commits, but after confirming HEAD and resolved index.
+        self.require_commit_identity()?;
         self.repo
             .commit_hook_message(self.hooks.as_ref(), &message, false, true, None)
     }
@@ -3616,7 +3898,7 @@ impl<'a> History<'a> {
         let tree = self.indexed(&snapshot)?;
         let merging = matches!(state.control(), Some(Control::Merge { .. }));
         let mut request = if state.kind == HistoryKind::Merge || merging {
-            self.request.clone()
+            self.commit_request()?
         } else {
             self.replay_request(
                 state,
@@ -3807,13 +4089,13 @@ impl<'a> History<'a> {
         let common = &self.local.common;
         let mut head_lock = self.local.store.lock_ref(git, HEAD)?;
         self.local.check_head(expected, Some(old))?;
-        let signature = &self.request.committer;
         let message = b"rgit history integration";
         let branch = match (expected, next) {
             (Head::Branch(name), _) | (_, Head::Branch(name)) => Some(name),
             _ => None,
         };
         let branch_old = branch_base.unwrap_or(old);
+        let create_logs = self.create_reflogs()?;
 
         if let Some(stack) = self.local.store.transport_reftable().map_err(boxed)? {
             let value = |head: &Head| match head {
@@ -3825,20 +4107,58 @@ impl<'a> History<'a> {
                 expected: Some(value(expected)),
                 value: value(next),
             }];
-            let log = |name: Vec<u8>, previous: Oid| LogChange {
-                name,
-                value: Some(LogUpdate {
-                    old: previous.as_bytes().to_vec(),
-                    new: new.as_bytes().to_vec(),
-                    name: signature.name.clone(),
-                    email: signature.email.clone(),
-                    seconds: u64::try_from(signature.seconds).unwrap_or_default(),
-                    offset_hhmm: ((signature.offset_minutes / 60) * 100
-                        + signature.offset_minutes % 60) as i16,
-                    message: message.to_vec(),
-                }),
+            let snapshot = (!create_logs)
+                .then(|| stack.snapshot().map_err(boxed))
+                .transpose()?
+                .flatten();
+            let should_log = |name: &[u8]| -> Result<bool, Error> {
+                if create_logs {
+                    return Ok(true);
+                }
+                let Some(table) = &snapshot else {
+                    return Ok(false);
+                };
+                let start = table
+                    .logs
+                    .partition_point(|entry| entry.key.as_slice() < name);
+                for entry in &table.logs[start..] {
+                    let (candidate, _) =
+                        crate::reftable::split_log_key(&entry.key).map_err(boxed)?;
+                    if candidate != name {
+                        break;
+                    }
+                    if matches!(entry.record, crate::reftable::Record::Log(Some(_))) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             };
-            let mut logs = vec![log(HEAD.to_vec(), old)];
+            let log_head = should_log(HEAD)?;
+            let mut logs = Vec::new();
+            let mut signature = None;
+            let mut push_log = |name: Vec<u8>, previous: Oid| -> Result<(), Error> {
+                let sig = match &signature {
+                    Some(sig) => sig,
+                    None => signature.insert(self.reflog_signature()?),
+                };
+                logs.push(LogChange {
+                    name,
+                    value: Some(LogUpdate {
+                        old: previous.as_bytes().to_vec(),
+                        new: new.as_bytes().to_vec(),
+                        name: sig.name.clone(),
+                        email: sig.email.clone(),
+                        seconds: u64::try_from(sig.seconds).unwrap_or_default(),
+                        offset_hhmm: ((sig.offset_minutes / 60) * 100 + sig.offset_minutes % 60)
+                            as i16,
+                        message: message.to_vec(),
+                    }),
+                });
+                Ok(())
+            };
+            if log_head {
+                push_log(HEAD.to_vec(), old)?;
+            }
             let mut checks = Vec::new();
             if let Some(name) = branch {
                 let attached = matches!(next, Head::Branch(_));
@@ -3861,8 +4181,8 @@ impl<'a> History<'a> {
                             if attached { new } else { branch_old }.as_bytes().to_vec(),
                         ),
                     });
-                    if attached {
-                        logs.push(log(name.clone(), branch_old));
+                    if attached && should_log(name)? {
+                        push_log(name.clone(), branch_old)?;
                     }
                 }
             }
@@ -3878,10 +4198,22 @@ impl<'a> History<'a> {
         }
 
         let packed = self.local.store.lock_ref(common, b"packed-refs")?;
-        create_ref_dirs(git, b"logs/HEAD")?;
+        let log_head = create_logs || git.lstat(&join(b"logs", HEAD))?.is_some();
+        let log_branch = match branch {
+            Some(name) => create_logs || common.lstat(&join(b"logs", name))?.is_some(),
+            None => false,
+        };
+        let signature = (log_head || log_branch)
+            .then(|| self.reflog_signature())
+            .transpose()?;
+        if log_head {
+            create_ref_dirs(git, b"logs/HEAD")?;
+        }
         let mut branch_lock = if let Some(name) = branch {
             create_ref_dirs(common, name)?;
-            create_ref_dirs(common, &join(b"logs", name))?;
+            if log_branch {
+                create_ref_dirs(common, &join(b"logs", name))?;
+            }
             let actual = self.local.direct_ref(name)?;
             let expectation = if branch_base.is_some() && actual == Some(new) {
                 new
@@ -3903,21 +4235,37 @@ impl<'a> History<'a> {
             head_lock.confirm_ownership()?;
             packed.confirm_ownership()?;
             lock.confirm_ownership()?;
-            self.local
-                .append_log(common, name, Some(branch_old), new, signature, message)?;
-            if expected == next {
+            let mut logged = false;
+            if log_branch && let Some(signature) = &signature {
+                self.local
+                    .append_log(common, name, Some(branch_old), new, signature, message)?;
+                logged = true;
+            }
+            if expected == next
+                && log_head
+                && let Some(signature) = &signature
+            {
                 self.local
                     .append_log(git, HEAD, Some(old), new, signature, message)?;
+                logged = true;
             }
-            publish_logged(lock)?;
+            if logged {
+                publish_logged(lock)?;
+            } else {
+                lock.publish_synced()?;
+            }
         }
         if expected != next {
             head_lock.write_all(&next.encode()?)?;
             head_lock.sync_content()?;
             head_lock.confirm_ownership()?;
-            self.local
-                .append_log(git, HEAD, Some(old), new, signature, message)?;
-            publish_logged(head_lock)?;
+            if log_head && let Some(signature) = &signature {
+                self.local
+                    .append_log(git, HEAD, Some(old), new, signature, message)?;
+                publish_logged(head_lock)?;
+            } else {
+                head_lock.publish_synced()?;
+            }
         }
         Ok(())
     }
@@ -4235,7 +4583,7 @@ impl<'a> History<'a> {
             });
         }
         let log = RefLog {
-            committer: self.request.committer.clone(),
+            committer: self.reflog_signature()?,
             message: b"rewritten during rebase".to_vec(),
         };
         self.repo.edit_refs(&edits, &log, || {
@@ -4491,6 +4839,9 @@ impl<'a> History<'a> {
         if !(restored || publishing || (head == expected && id == state.current)) {
             return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
         }
+        if !restored && self.will_log_ref(&head, &state.original_head)? {
+            self.reflog_signature()?;
+        }
         self.restore(state, state.original)?;
         self.repo.rerere_clear()?;
         if !restored {
@@ -4569,6 +4920,35 @@ fn discard<T: Send + 'static>(value: T) {
     }
 }
 
+struct PreparedCommit {
+    message: Vec<u8>,
+    identity: Option<CommitIdentity>,
+    allow_empty: bool,
+}
+
+impl PreparedCommit {
+    fn from_commit(request: CommitRequest) -> Self {
+        Self {
+            message: request.message,
+            identity: Some(CommitIdentity {
+                author: request.author,
+                committer: request.committer,
+            }),
+            allow_empty: request.allow_empty,
+        }
+    }
+
+    fn to_commit_request(&self) -> Result<CommitRequest, Error> {
+        let identity = self.identity.as_ref().ok_or(MissingCommitIdentity)?;
+        Ok(CommitRequest {
+            message: self.message.clone(),
+            author: identity.author.clone(),
+            committer: identity.committer.clone(),
+            allow_empty: self.allow_empty,
+        })
+    }
+}
+
 struct Prepared {
     planned_trees: Option<super::commit::TreePlan>,
     checkout: Checkout,
@@ -4576,7 +4956,7 @@ struct Prepared {
     bytes: Vec<u8>,
     plan: IntegrationPlan,
     target: Oid,
-    request: Option<CommitRequest>,
+    request: Option<PreparedCommit>,
     merge_heads: Vec<Oid>,
 }
 

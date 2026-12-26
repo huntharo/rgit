@@ -598,19 +598,31 @@ fn packed_subtree_refusals_preserve_index_and_head() -> Result {
             let index = fs::read(root.join(".git/index"))?;
             let out = crate::support::rgit(root, args)?;
             assert!(!out.status.success(), "{args:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.contains("identity unknown"),
+                "{args:?} failed for missing identity instead of worktree/object refusal: {stderr}"
+            );
             assert_eq!(head, git(root, &["rev-parse", "HEAD"])?.stdout);
             assert_eq!(index, fs::read(root.join(".git/index"))?);
             Ok(())
         };
-        // An equal size is not evidence of equal bytes, even outside the delta.
+        // An equal size is not evidence of equal bytes: squash retains the
+        // full-worktree check even outside the delta, and a clean two-head
+        // merge checks overlapping paths in the delta without needing identity.
         fs::write(&unchanged, b"edited\n")?;
-        refuse(&["merge", "--no-ff", "--no-commit", "main"])?;
+        refuse(&["merge", "--squash", "main"])?;
         assert_eq!(fs::read(&unchanged)?, b"edited\n");
         git(root, &["restore", "unchanged/file"])?;
-        fs::write(root.join("incoming/file"), b"staged\n")?;
+        let incoming = root.join("incoming/file");
+        fs::write(&incoming, b"edited\n")?;
+        refuse(&["merge", "--no-ff", "--no-commit", "main"])?;
+        assert_eq!(fs::read(&incoming)?, b"edited\n");
+        git(root, &["restore", "incoming/file"])?;
+        fs::write(&incoming, b"staged\n")?;
         git(root, &["add", "incoming/file"])?;
         refuse(&["checkout", "--detach", "main"])?;
-        assert_eq!(fs::read(root.join("incoming/file"))?, b"staged\n");
+        assert_eq!(fs::read(&incoming)?, b"staged\n");
         git(root, &["reset", "--hard", "HEAD"])?;
         #[cfg(unix)]
         {
