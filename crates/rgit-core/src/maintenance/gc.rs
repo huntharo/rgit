@@ -159,7 +159,7 @@ pub(super) fn gc(
     input.scan_keeps(storage, repack, |name| keep.as_deref() == Some(name))?;
     // A pack retired during an inventory retry may already have been visited.
     // Use only objects still present in the final inventory.
-    packed.links.retain(|id, _| input.packed_ids.contains(id));
+    packed.links.retain(|id, _| input.is_packed(id));
     packed.commits.retain(|id, _| packed.links.contains_key(id));
     // Check the original roots before expiring anything, including linked
     // worktrees and entries that may need to be opened from a sparse index.
@@ -190,7 +190,7 @@ pub(super) fn gc(
         let mut reachable_selected: BTreeSet<_> = reachable
             .links
             .keys()
-            .filter(|id| input.packed_ids.contains(id) || input.loose.contains_key(id))
+            .filter(|id| input.is_packed(id) || input.loose.contains_key(id))
             .copied()
             .collect();
         input.exclude_pack(&mut reachable_selected, keep.as_deref());
@@ -220,7 +220,7 @@ pub(super) fn gc(
             reachable
                 .links
                 .keys()
-                .filter(|id| input.packed_ids.contains(id) || input.loose.contains_key(id))
+                .filter(|id| input.is_packed(id) || input.loose.contains_key(id))
                 .copied(),
         );
         // Preserve reachability if a concurrent writer names an expired object
@@ -329,7 +329,7 @@ fn check_stale_commit_graph(
         if reachable.links.contains_key(&id) {
             continue;
         }
-        let present = if input.packed_ids.contains(&id) || input.loose.contains_key(&id) {
+        let present = if input.is_packed(&id) || input.loose.contains_key(&id) {
             true
         } else {
             match reader
