@@ -490,6 +490,36 @@ fn fast_forward_respects_log_all_ref_updates_without_commit_identity() -> Result
         assert_eq!(head_log.lines().count(), head_lines_before + 1);
         assert_eq!(main_log.lines().count(), main_lines_before + 1);
         fsck(root2)?;
+
+        // Invalid fallback reflog identity (empty user.name) fails cleanly
+        // BEFORE mutating ORIG_HEAD, journal, worktree, or index.
+        let dir3 = tempfile::tempdir()?;
+        let root3 = dir3.path();
+        init_fixture(root3, format)?;
+        git(root3, &["config", "user.name", ""])?;
+        let before_snap = tree_snapshot(root3)?;
+        let repo3 = Repository::discover_integration(root3)?;
+        let Err(err) = repo3.merge_heads_with_request(
+            &[b"ff_ahead"],
+            MergePolicy::FastForwardOnly,
+            &no_identity_request(),
+            None,
+            None,
+            &MergeSettings::default(),
+            &mut |_, _| {},
+        ) else {
+            return Err("invalid fallback reflog identity must fail".into());
+        };
+        assert!(
+            matches!(err, Error::UnsupportedCapability(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            tree_snapshot(root3)?,
+            before_snap,
+            "{format}: invalid fallback reflog identity mutated repository"
+        );
+        fsck(root3)?;
     }
     Ok(())
 }
@@ -699,6 +729,49 @@ mod failpoint_recovery {
             );
             assert!(!root.join(".git/MERGE_HEAD").exists());
             assert!(!root.join("feat.txt").exists());
+            fsck(root)?;
+        }
+
+        // Interrupted fast-forward after ref move (`!restored` in abort):
+        // invalid fallback reflog identity fails BEFORE restore() mutates
+        // the worktree or index.
+        {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            init_fixture(root, "sha1")?;
+            let tag = spawn_child("integration.after-ref", "ff_no_id", root)?;
+            assert_eq!(tag, "INJECTED:integration.after-ref");
+
+            git(root, &["config", "user.name", ""])?;
+            let interrupted_snap = tree_snapshot(root)?;
+            let repo = Repository::discover_integration(root)?;
+            let Err(err) =
+                repo.recover_merge_with_request(HistoryAction::Abort, &no_identity_request(), None)
+            else {
+                return Err("abort with invalid fallback reflog identity must fail".into());
+            };
+            assert!(
+                matches!(err, Error::UnsupportedCapability(_)),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                tree_snapshot(root)?,
+                interrupted_snap,
+                "failed abort mutated worktree/index before move_head"
+            );
+
+            // Clearing the bad config lets abort complete cleanly without commit identity.
+            git(root, &["config", "--unset", "user.name"])?;
+            let repo2 = Repository::discover_integration(root)?;
+            assert_eq!(
+                repo2.recover_merge_with_request(
+                    HistoryAction::Abort,
+                    &no_identity_request(),
+                    None
+                )?,
+                HistoryOutcome::Complete
+            );
+            assert!(!root.join("ff.txt").exists());
             fsck(root)?;
         }
         Ok(())

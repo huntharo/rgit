@@ -594,3 +594,104 @@ fn partial_identity_env_fails_cleanly_only_when_committing() -> Result {
     assert!(actual.path().join(".git/MERGE_HEAD").exists());
     Ok(())
 }
+
+#[test]
+fn cli_log_all_ref_updates_overrides_and_invalid_reflog_identity_preflight() -> Result {
+    // 1. `-c core.logAllRefUpdates=always` succeeds on a fast-forward merge
+    // without identity and creates reflogs even when the repo has no logs yet.
+    {
+        let Some((expected, actual, home)) = pair("sha1", "files")? else {
+            return Ok(());
+        };
+        for dir in [expected.path(), actual.path()] {
+            git(dir, &["config", "core.logAllRefUpdates", "false"])?;
+            fs::remove_dir_all(dir.join(".git/logs"))?;
+        }
+        let g_out = git_no_id(
+            expected.path(),
+            home.path(),
+            true,
+            &["-c", "core.logAllRefUpdates=always", "merge", "ff_ahead"],
+        )?;
+        let r_out = rgit_no_id(
+            actual.path(),
+            home.path(),
+            &["-c", "core.logAllRefUpdates=always", "merge", "ff_ahead"],
+        )?;
+        assert_eq!(g_out.status.code(), Some(0), "git: {g_out:?}");
+        assert_eq!(r_out.status.code(), Some(0), "rgit: {r_out:?}");
+        assert!(actual.path().join(".git/logs/HEAD").exists());
+        assert!(actual.path().join(".git/logs/refs/heads/main").exists());
+        assert_same_merge_state(
+            expected.path(),
+            actual.path(),
+            true,
+            true,
+            "-c core.logAllRefUpdates=always",
+        )?;
+    }
+
+    // 2. `-c core.logAllRefUpdates=false` overrides repo `core.logAllRefUpdates=always`
+    // and skips creating reflogs when none exist yet.
+    {
+        let Some((expected, actual, home)) = pair("sha1", "files")? else {
+            return Ok(());
+        };
+        for dir in [expected.path(), actual.path()] {
+            git(dir, &["config", "core.logAllRefUpdates", "always"])?;
+            fs::remove_dir_all(dir.join(".git/logs"))?;
+        }
+        let g_out = git_no_id(
+            expected.path(),
+            home.path(),
+            true,
+            &["-c", "core.logAllRefUpdates=false", "merge", "ff_ahead"],
+        )?;
+        let r_out = rgit_no_id(
+            actual.path(),
+            home.path(),
+            &["-c", "core.logAllRefUpdates=false", "merge", "ff_ahead"],
+        )?;
+        assert_eq!(g_out.status.code(), Some(0), "git: {g_out:?}");
+        assert_eq!(r_out.status.code(), Some(0), "rgit: {r_out:?}");
+        assert!(!actual.path().join(".git/logs").exists());
+        assert_same_merge_state(
+            expected.path(),
+            actual.path(),
+            true,
+            true,
+            "-c core.logAllRefUpdates=false overriding always",
+        )?;
+    }
+
+    // 3. Invalid fallback reflog identity (empty or angle-bracketed committer
+    // name) on a fast-forward merge with reflogs enabled fails cleanly BEFORE
+    // mutating ORIG_HEAD, journal, worktree, or index.
+    for bad_name in ["", "<<<>>>"] {
+        let Some((_, actual, home)) = pair("sha1", "files")? else {
+            return Ok(());
+        };
+        let before = full_tree_snapshot(actual.path())?;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+        cmd.arg("-C").arg(actual.path());
+        strip_identity_env(&mut cmd, home.path());
+        cmd.env("GIT_COMMITTER_NAME", bad_name)
+            .args(["merge", "ff_ahead"]);
+        let out = run_rgit_or_spawn(&mut cmd, &[])?;
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "bad_name={bad_name:?} expected 128: {out:?}"
+        );
+        assert_eq!(
+            full_tree_snapshot(actual.path())?,
+            before,
+            "bad_name={bad_name:?} mutated repository before failing"
+        );
+        git(
+            actual.path(),
+            &["fsck", "--strict", "--no-dangling", "--no-progress"],
+        )?;
+    }
+    Ok(())
+}

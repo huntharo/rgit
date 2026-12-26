@@ -2136,7 +2136,7 @@ impl<'a> History<'a> {
     fn create_reflogs(&self) -> Result<bool, Error> {
         if self
             .repo
-            .config_value("core.logallrefupdates")
+            .config_cow("core.logallrefupdates")
             .is_some_and(|value| value.eq_ignore_ascii_case(b"always"))
         {
             return Ok(true);
@@ -2145,6 +2145,51 @@ impl<'a> History<'a> {
             .repo
             .config_bool("core.logallrefupdates")?
             .unwrap_or(!self.repo.is_bare()))
+    }
+
+    fn will_log_ref(&self, expected: &Head, next: &Head) -> Result<bool, Error> {
+        if self.create_reflogs()? {
+            return Ok(true);
+        }
+        let branch = match (expected, next) {
+            (Head::Branch(name), _) | (_, Head::Branch(name)) => Some(name.as_slice()),
+            _ => None,
+        };
+        if let Some(stack) = self.local.store.transport_reftable().map_err(boxed)? {
+            let Some(table) = stack.snapshot().map_err(boxed)? else {
+                return Ok(false);
+            };
+            let has_log = |name: &[u8]| -> Result<bool, Error> {
+                let start = table
+                    .logs
+                    .partition_point(|entry| entry.key.as_slice() < name);
+                for entry in &table.logs[start..] {
+                    let (candidate, _) =
+                        crate::reftable::split_log_key(&entry.key).map_err(boxed)?;
+                    if candidate != name {
+                        break;
+                    }
+                    if matches!(entry.record, crate::reftable::Record::Log(Some(_))) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            if has_log(HEAD)? {
+                return Ok(true);
+            }
+            return match branch {
+                Some(name) => has_log(name),
+                None => Ok(false),
+            };
+        }
+        if self.local.git.lstat(&join(b"logs", HEAD))?.is_some() {
+            return Ok(true);
+        }
+        Ok(match branch {
+            Some(name) => self.local.common.lstat(&join(b"logs", name))?.is_some(),
+            None => false,
+        })
     }
 
     fn will_create_commit(&self, state: &State, prepared: &Prepared) -> bool {
@@ -2616,6 +2661,12 @@ impl<'a> History<'a> {
     fn preflight_state(&self, state: &State) -> Result<(), Error> {
         state.encode()?;
         self.create_reflogs()?;
+        if state.fast_forward
+            && !state.squash
+            && self.will_log_ref(&state.original_head, &state.original_head)?
+        {
+            self.reflog_signature()?;
+        }
         if !self.local.store.format().reftable {
             preflight_path(&self.local.git, b"logs/HEAD")?;
             if let Head::Branch(name) = &state.original_head {
@@ -2630,12 +2681,18 @@ impl<'a> History<'a> {
     }
 
     fn begin(&self, state: &mut State, early: Option<Early>) -> Result<HistoryOutcome, Error> {
-        // Refuse overlaps, planning limits, and missing commit identity before
-        // taking the worktree lock or writing any objects/markers. install
-        // rechecks the snapshot and observed paths.
+        // Refuse overlaps, planning limits, and missing commit or reflog
+        // identity before taking the worktree lock or writing any
+        // objects/markers. install rechecks the snapshot and observed paths.
         let plan = self.prepare(state, early)?;
         if self.will_create_commit(state, &plan) {
             self.require_commit_identity()?;
+        }
+        if state.fast_forward
+            && !state.squash
+            && self.will_log_ref(&state.original_head, &state.original_head)?
+        {
+            self.reflog_signature()?;
         }
         let guard = self.local.worktrees_lock()?;
         self.no_operation()?;
@@ -4781,6 +4838,9 @@ impl<'a> History<'a> {
         let restored = head == state.original_head && id == state.original;
         if !(restored || publishing || (head == expected && id == state.current)) {
             return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
+        }
+        if !restored && self.will_log_ref(&head, &state.original_head)? {
+            self.reflog_signature()?;
         }
         self.restore(state, state.original)?;
         self.repo.rerere_clear()?;
