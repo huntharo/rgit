@@ -949,7 +949,8 @@ pub(super) fn indexed(entries: &[StoredEntry]) -> Result<Tree, Error> {
     indexed_projection(entries, false)
 }
 
-/// Stage-zero leaves plus the set of paths that still have conflict stages.
+/// Stage-zero leaves for rm's content checks, plus paths with conflict stages.
+/// The caller selects and encodes the retained rows from the original index.
 pub(super) fn indexed_with_conflicts(
     entries: &[StoredEntry],
 ) -> Result<(Tree, BTreeSet<Vec<u8>>), Error> {
@@ -959,13 +960,6 @@ pub(super) fn indexed_with_conflicts(
         if entry.stage != 0 {
             conflicted.insert(entry.path.clone());
             continue;
-        }
-        if entry.assume_valid
-            || entry.skip_worktree
-            || entry.intent_to_add
-            || entry.mode == 0o160000
-        {
-            return Err(Error::UnsupportedCapability("special index entries"));
         }
         map.insert(
             entry.path.to_vec(),

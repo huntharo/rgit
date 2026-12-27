@@ -1,6 +1,6 @@
 //! Anchored tracked-file removal and renaming.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     Error,
@@ -13,10 +13,10 @@ use crate::{
 use super::{
     branch::{LocalRepository, WorkflowError, is_parent, join, missing, parents, sync_parent},
     failpoint,
-    restore::{PathspecNoMatch, prepare_index_bytes, prepare_index_with},
+    restore::{PathspecNoMatch, prepare_index_bytes},
     switch::{
-        Checkout, IndexSnapshot, Tree, check_content, encode_index_with, indexed_gitlinks,
-        indexed_projection, indexed_with_conflicts, require_identity, validate_names,
+        Checkout, IndexSnapshot, Tree, check_content, encode_index_with, indexed_projection,
+        indexed_with_conflicts, require_identity, validate_names,
     },
 };
 
@@ -102,7 +102,7 @@ impl LocalRepository {
         let wt = self.workdir()?;
         let projection = super::sparse_checkout::SparseWorking::for_local(self)?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let state = snapshot.decode_for_projection(self, projection.is_some())?;
+        let mut state = snapshot.decode_for_projection(self, projection.is_some())?;
         let (indexed, conflicted) = if projection.is_some() {
             (indexed_projection(&state.entries, true)?, BTreeSet::new())
         } else {
@@ -112,6 +112,7 @@ impl LocalRepository {
         let mut hits = vec![false; specs.len()];
         let mut skipped_hits = hits.clone();
         let mut paths = BTreeSet::new();
+        let mut intent = BTreeSet::new();
         let mut skipped = BTreeSet::new();
         let mut rules = projection.as_ref().map(|p| p.rules()).transpose()?;
         let mut leading = None;
@@ -126,6 +127,12 @@ impl LocalRepository {
             if !sparse && (row.skip_worktree || !in_cone) {
                 compiled.matches_marking(&row.path, &mut skipped_hits)?;
             } else if let Some(found) = compiled.matches_marking(&row.path, &mut hits)? {
+                if row.mode == 0o160000 {
+                    return Err(Error::UnsupportedCapability("rm submodule"));
+                }
+                if row.intent_to_add {
+                    intent.insert(row.path.as_slice());
+                }
                 if found.kind == MatchKind::Leading {
                     leading.get_or_insert(found.item);
                 }
@@ -174,6 +181,11 @@ impl LocalRepository {
         let mut materialized = BTreeSet::new();
         let mut unmerged = BTreeSet::new();
         for path in &paths {
+            // An intent row has no staged content to lose. Only --cached
+            // leaves its (possibly nonempty) worktree file untouched.
+            if cached && intent.contains(path.as_slice()) {
+                continue;
+            }
             let exists = wt.lstat(path)?.is_some();
             // Like Git, removing a conflicted path resolves it without a content check.
             if conflicted.contains(path) {
@@ -209,6 +221,7 @@ impl LocalRepository {
                 outside,
             });
         }
+        super::index::smudge_racy_entries(&mut state, snapshot.bytes().is_some(), None);
         let next = state
             .entries
             .iter()
@@ -302,8 +315,18 @@ impl LocalRepository {
         let to = to.strip_suffix(b"/").unwrap_or(to);
         validate_path(from)?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let state = snapshot.decode(self)?;
-        let mut index = indexed_gitlinks(&state.entries, false)?;
+        let mut state = snapshot.decode(self)?;
+        if state.entries.iter().any(|row| row.stage != 0) {
+            return Err(Error::UnmergedIndex);
+        }
+        // A rename changes the key, not the staged row. In particular, a
+        // tree projection would discard all three per-entry index flags.
+        super::index::smudge_racy_entries(&mut state, snapshot.bytes().is_some(), None);
+        let mut index = state
+            .entries
+            .into_iter()
+            .map(|mut row| (std::mem::take(&mut row.path), row))
+            .collect::<BTreeMap<_, _>>();
         let source = wt
             .lstat(from)?
             .ok_or_else(|| WorkflowError::ChangedPath(from.to_vec()))?;
@@ -396,7 +419,22 @@ impl LocalRepository {
         if preview.is_some() {
             return Ok(());
         }
-        let lock = prepare_index_with(self, &snapshot, Some(&index), &state.resolve_undo.records)?;
+        state.entries = index
+            .into_iter()
+            .map(|(path, mut row)| {
+                row.path = path;
+                row
+            })
+            .collect();
+        let bytes = crate::index_ext::policy::finish_with(
+            &self.store,
+            &self.git,
+            snapshot.bytes(),
+            super::index::encode_index(&state)?,
+            crate::SplitRequest::Config,
+            crate::UntrackedRequest::Config,
+        )?;
+        let lock = prepare_index_bytes(self, &snapshot, Some(&bytes))?;
         failpoint("mv.before-worktree")?;
         snapshot.confirm(&self.git)?;
         lock.confirm_ownership()?;

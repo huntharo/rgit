@@ -281,9 +281,8 @@ use crate::signing::{Signer, Signing};
 impl Repository {
     /// Write the current index as tree objects; refuses unmerged entries.
     ///
-    /// Every entry is checked before any object is written: conflict stages
-    /// ([`Error::UnmergedIndex`]), intent-to-add entries and gitlinks are
-    /// refused, and each blob must be present ([`Error::MissingObject`]).
+    /// Intent-to-add rows have no staged content. Gitlinks name commits in
+    /// another repository. Only staged blobs must exist in this object store.
     pub fn write_tree_from_index(&self) -> Result<ObjectId, Error> {
         let _fsync = self.enter_fsync_policy()?;
         let anchors = RefAnchors::open(self)?;
@@ -328,9 +327,10 @@ impl Repository {
             return Ok(None);
         };
         if super::object::failpoint_active()
+            || !index.fully_staged()
             || !index
                 .iter()
-                .all(|entry| entry.stage == 0 && check_index_entry(entry, hash).is_ok())
+                .all(|entry| check_index_entry(entry, hash).is_ok())
         {
             return Ok(None);
         }
@@ -1483,16 +1483,8 @@ fn check_index_entry(
     entry: crate::store::index::EntryRef<'_>,
     hash: HashKind,
 ) -> Result<(), Error> {
-    if entry.intent_to_add {
-        return Err(Error::UnsupportedCapability("intent-to-add index entries"));
-    }
     match entry.mode {
-        0o100644 | 0o100755 | 0o120000 => {}
-        0o160000 => {
-            return Err(Error::UnsupportedCapability(
-                "gitlink (submodule) index entries",
-            ));
-        }
+        0o100644 | 0o100755 | 0o120000 | 0o160000 => {}
         _ => {
             return Err(Error::UnsupportedCapability(
                 "sparse directory index entries",
