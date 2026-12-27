@@ -8,10 +8,11 @@ use std::{
 
 use crate::{
     DiffChange, DiffReport, DiffRequest, Error, IndexEntry, ObjectId, ObjectKind, Rename,
+    Repository,
     diff::{DiffPair, Version, rename_stat_path, report_pair},
     diff_plumbing::{DiffEndpoint, RawDiff},
     fsx::{Anchor, Hardening, Kind, Root},
-    log_show::HistoryDiff,
+    log_show::{Abbreviations, HistoryDiff},
     store::HashKind,
     write::hash_object,
 };
@@ -35,6 +36,36 @@ pub fn diff_no_index_with_hash(
     right: &Path,
     request: &DiffRequest<'_>,
     hash: HashKind,
+) -> Result<DiffReport, Error> {
+    compare(directory, left, right, request, hash, None)
+}
+
+impl Repository {
+    /// Compare filesystem paths using this repository's hash and unique
+    /// prefixes, including for blobs that haven't been written to the ODB.
+    pub fn diff_no_index(
+        &self,
+        directory: &Path,
+        left: &Path,
+        right: &Path,
+        request: &DiffRequest<'_>,
+    ) -> Result<DiffReport, Error> {
+        let ids = request
+            .content
+            .abbreviation
+            .map(|n| self.abbreviations((!request.content.auto_abbrev).then_some(n)))
+            .transpose()?;
+        compare(directory, left, right, request, self.object_hash(), ids)
+    }
+}
+
+fn compare(
+    directory: &Path,
+    left: &Path,
+    right: &Path,
+    request: &DiffRequest<'_>,
+    hash: HashKind,
+    mut abbreviations: Option<Abbreviations>,
 ) -> Result<DiffReport, Error> {
     if crate::fsx::HARDENING != Hardening::Anchored {
         return Err(Error::UnsupportedCapability("anchored standalone diff"));
@@ -139,7 +170,15 @@ pub fn diff_no_index_with_hash(
             unhashed: false,
         };
         let display = rename_stat_path(&from, &to);
-        let stat = report_pair(&mut report, &pair, display, status, request, None, None)?;
+        let stat = report_pair(
+            &mut report,
+            &pair,
+            display,
+            status,
+            request,
+            None,
+            abbreviations.as_mut(),
+        )?;
         selected |= matches;
         let (status_path, other_path) = match status {
             b'R' | b'A' => (&to, &from),
