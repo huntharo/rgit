@@ -69,7 +69,12 @@ fn blame_visible_authors_dates_and_abbreviations() -> Result {
                 compare(root, &args)?;
             }
         }
-        for abbrev in ["core.abbrev=13", "core.abbrev=no"] {
+        for abbrev in [
+            "core.abbrev=13",
+            "core.abbrev=no",
+            "core.abbrev=false",
+            "core.abbrev=OFF",
+        ] {
             for range in ["1,1", "1,25"] {
                 compare(
                     root,
@@ -261,6 +266,38 @@ fn grep_perl_assertions_backrefs_and_priority() -> Result {
         let out = rgit(root, &["grep", "-P", pat])?;
         assert_eq!(out.status.code(), Some(128), "{pat}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported capability"));
+    }
+    Ok(())
+}
+
+#[test]
+fn clustered_patterns_and_perl_capture_state() -> Result {
+    let dir = fixture()?;
+    let root = dir.path();
+    fs::write(root.join("patterns"), "aba\nab\na\naa\na{,2}\nß\nS\n(\n)\n")?;
+    git(root, &["add", "patterns"])?;
+    for flag in ["-Fe", "-nFe"] {
+        for literal in ["(", ")"] {
+            compare(root, &["grep", flag, literal, "--", "patterns"])?;
+        }
+    }
+    for (flag, pattern, expected) in [
+        ("-P", r"^(a|b\1){2}$", "patterns:aba\npatterns:aa\n"),
+        ("-P", r"^a{,2}$", "patterns:a\npatterns:aa\n"),
+        ("-Pi", r"^[A-Z]$", "patterns:a\npatterns:S\n"),
+    ] {
+        let args = ["grep", flag, pattern, "--", "patterns"];
+        let actual = rgit(root, &args)?;
+        assert!(actual.status.success(), "{actual:?}");
+        assert_eq!(String::from_utf8(actual.stdout)?, expected);
+        let reference = git_command(root).args(args).output()?;
+        if String::from_utf8_lossy(&reference.stderr).contains("Perl-compatible")
+            || pattern == "^a{,2}$" && reference.stdout == b"patterns:a{,2}\n"
+        {
+            eprintln!("Installed Git lacks this PCRE2 feature, checked pinned bytes for {pattern}");
+        } else {
+            compare(root, &args)?;
+        }
     }
     Ok(())
 }

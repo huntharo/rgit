@@ -102,7 +102,7 @@ fn number(text: &[u8], rust: bool) -> usize {
     } else {
         run(text, |c| c.is_ascii_digit() || c == b'.')
     };
-    if rust && text.get(len) == Some(&b'.') {
+    if rust && text.get(len) == Some(&b'.') && text.get(len + 1) != Some(&b'.') {
         len += 1 + run(&text[len + 1..], digits);
     }
     if !hex && matches!(text.get(len), Some(b'e' | b'E')) {

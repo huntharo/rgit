@@ -673,8 +673,8 @@ fn format_patch(
             &repo,
             &series,
             &patches,
-            first_parent,
-            tip,
+            (first_parent, tip),
+            &settings,
             committer,
             headers,
         )?;
@@ -1043,8 +1043,8 @@ fn diffstat(stats: Vec<rgit_core::log_show::FileStat>, patch: &[u8]) -> Result<V
     pretty::diff_stat(
         &mut bytes,
         &CommitDiff {
-            patch: Vec::new(),
             stats,
+            ..Default::default()
         },
         false,
         pretty::StatLimits {
@@ -1060,8 +1060,8 @@ fn cover_letter(
     repo: &Repository,
     series: &Series,
     patches: &[MailPatch],
-    first_parent: Option<rgit_core::ObjectId>,
-    tip: rgit_core::ObjectId,
+    (first_parent, tip): (Option<rgit_core::ObjectId>, rgit_core::ObjectId),
+    settings: &[rgit_core::store::config_stack::Setting],
     committer: &rgit_core::write::Signature,
     thread: Vec<u8>,
 ) -> Result<Vec<u8>> {
@@ -1112,7 +1112,7 @@ fn cover_letter(
         }
     }
     bytes.push(b'\n');
-    let (stats, patch) = repo.series_diff(first_parent, tip)?;
+    let (stats, patch) = repo.series_diff_with_settings(first_parent, tip, Some(settings))?;
     bytes.extend_from_slice(&diffstat(stats, &patch)?);
     bytes.push(b'\n');
     if let Some(base) = &series.base {

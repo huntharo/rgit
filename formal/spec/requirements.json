@@ -10798,6 +10798,42 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave3_diff_patch.rs::plain_mail_needs_only_the_recorded_author"
     },
+    "REQ-PARITY-708": {
+      "statement": "Show applies paths before ordinary commit output and combines explicit patches with raw or statistics formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_diff_patch.rs::show_selects_ordinary_commits_before_rendering_each_format"
+    },
+    "REQ-PARITY-709": {
+      "statement": "Combined diffs preserve first-parent statistics, rename paths, tree selection, binary attributes and path-limited commit selection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_diff_patch.rs::combined_selection_binary_attributes_and_native_rename_fields"
+    },
+    "REQ-PARITY-710": {
+      "statement": "Format-patch applies rename configuration to patch mail and cover letters.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_diff_patch.rs::mail_rename_config_controls_patch_and_cover"
+    },
+    "REQ-PARITY-711": {
+      "statement": "Limited author-date walks with commit graphs honor packed and kept object exclusions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_dag_log_cli.rs::bounded_author_walk_excludes_packed_and_kept_commits"
+    },
+    "REQ-PARITY-712": {
+      "statement": "Log computes directory statistics from the changes selected by pickaxe and follow.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_dag_log_cli.rs::dirstat_uses_pickaxe_and_follow_pairs"
+    },
+    "REQ-PARITY-713": {
+      "statement": "Grep preserves clustered literal patterns, last completed captures, omitted repeat minima and single-scalar range comparisons.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_grep_blame.rs::clustered_patterns_and_perl_capture_state"
+    },
     "REQ-PERF-690": {
       "statement": "Tree reads stay bounded per mail patch and per combined parent as the number of edited siblings grows.",
       "tier": "os_oracle",

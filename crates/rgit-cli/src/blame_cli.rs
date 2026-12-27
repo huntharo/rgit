@@ -380,7 +380,13 @@ fn blame_inner(
                     Some(raw) if raw.eq_ignore_ascii_case(b"auto") => Some(None),
                     // With "no", a boundary marker precedes the full ID.
                     // With -l, it replaces the first digit instead.
-                    Some(raw) if raw.eq_ignore_ascii_case(b"no") => None,
+                    Some(raw)
+                        if [b"no".as_slice(), b"off", b"false"]
+                            .iter()
+                            .any(|v| raw.eq_ignore_ascii_case(v)) =>
+                    {
+                        None
+                    }
                     Some(raw) => {
                         let n =
                             usize::try_from(rgit_core::store::config_query::parse_integer(raw)?)?;

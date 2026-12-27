@@ -1351,7 +1351,14 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                 )
             )
             || command.is_none() && arg == "-c"
-            || command.as_deref() == Some("grep") && (arg == "-e" || arg == "--regexp")
+            || command.as_deref() == Some("grep")
+                && (arg == "--regexp"
+                    || arg
+                        .to_str()
+                        .and_then(|s| s.strip_prefix('-')?.strip_suffix('e'))
+                        .is_some_and(|flags| {
+                            flags.bytes().all(|b| b"hHPaIGnilLcFEvwo".contains(&b))
+                        }))
         {
             global_value = true;
         } else if arg == "--" {

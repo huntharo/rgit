@@ -153,6 +153,13 @@ fn word(c: char, unicode: bool) -> bool {
         }
 }
 
+// A range consumes one scalar. Whole-string case expansions (e.g. ß → SS)
+// cannot contribute individual letters to a range.
+fn single(mut mapping: impl Iterator<Item = char>) -> Option<char> {
+    let first = mapping.next()?;
+    mapping.next().is_none().then_some(first)
+}
+
 impl Class {
     fn accepts(&self, c: char, unicode: bool) -> bool {
         self.items.iter().any(|item| match *item {
@@ -164,8 +171,10 @@ impl Class {
                         && (contains(c.to_ascii_lowercase())
                             || contains(c.to_ascii_uppercase())
                             || unicode
-                                && (c.to_lowercase().any(contains)
-                                    || c.to_uppercase().any(contains)))
+                                && (single(c.to_lowercase()).is_some_and(contains)
+                                    || c != 'ı' && single(c.to_uppercase()).is_some_and(contains)
+                                    || c == 'K' && contains('K')
+                                    || c == 'ſ' && contains('s')))
             }
             Item::Category(k) => {
                 let hit = match k.to_ascii_lowercase() {
@@ -197,6 +206,7 @@ enum Inst {
     Reference(usize, bool, usize),
     Split(usize, usize),
     Save(usize, usize),
+    Close(usize, usize, usize),
     Progress(usize, usize, usize),
     Look {
         start: usize,
@@ -325,9 +335,13 @@ impl Compiler {
                 start
             }
             Expr::Group(sub, slot) => {
-                let end = self.add(Inst::Save(slot * 2 + 1, next));
-                let body = self.emit(sub, end, reg)?;
-                self.add(Inst::Save(slot * 2, body))
+                // Backreferences see the last completed capture until close.
+                if reg >= 48 {
+                    return Err(invalid());
+                }
+                let end = self.add(Inst::Close(slot * 2, reg, next));
+                let body = self.emit(sub, end, reg + 1)?;
+                self.add(Inst::Save(reg, body))
             }
             Expr::Repeat(sub, min, max, lazy) => {
                 let split = |body, exit| {
@@ -469,6 +483,15 @@ impl Machine<'_> {
                     reg[*slot] = at;
                     Some(*next)
                 }
+                Inst::Close(slot, pending, next) => {
+                    if self.stack.len() > base {
+                        self.push(Frame::Undo(*slot, reg[*slot]))?;
+                        self.push(Frame::Undo(slot + 1, reg[slot + 1]))?;
+                    }
+                    reg[*slot] = reg[*pending];
+                    reg[slot + 1] = at;
+                    Some(*next)
+                }
                 Inst::Progress(slot, repeat, exit) => {
                     Some(if reg[*slot] == at { *exit } else { *repeat })
                 }
@@ -597,6 +620,28 @@ mod tests {
                 re.find(subject.as_bytes(), true, false, &mut 10000)?,
                 Some(span),
                 "{pat}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_ranges_require_single_scalar_folds() -> Result<(), Error> {
+        let re = Regex::compile(b"^[A-Z]$", true, true)?;
+        for (c, hit) in [
+            ('S', true),
+            ('s', true),
+            ('ſ', true),
+            ('K', true),
+            ('ß', false),
+            ('ﬀ', false),
+            ('İ', false),
+        ] {
+            assert_eq!(
+                re.find(c.to_string().as_bytes(), true, false, &mut 1000)?
+                    .is_some(),
+                hit,
+                "{c}"
             );
         }
         Ok(())

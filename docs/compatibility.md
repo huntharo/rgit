@@ -716,7 +716,7 @@ different parent line than C Git. `blame.markIgnoredLines` and
 `ignored` and `unblamable` lines. `blame.blankBoundary`, `blame.showRoot`,
 `blame.showEmail` and `blame.date` set the matching defaults. Human blame
 uses the effective `core.abbrev` unless overridden by `-l` or `--abbrev`.
-With `core.abbrev=no` a boundary caret precedes the full ID, up to a
+With `core.abbrev=no`, `false` or `off`, a boundary caret precedes the full ID, up to a
 64-column limit. With `-l` the caret takes the place of one digit.
 Author and line-number widths depend on the selected lines, including
 for `-e -t -L`. Line alignment follows `--diff-algorithm`, then `--minimal`, then
@@ -4122,7 +4122,9 @@ dates. `%(trailers)` displays the final trailer block. Each `key=` implies
 `only`, so a later `only=false` preserves text such as a cherry-pick origin
 line. The formatter also accepts `unfold`, `keyonly`, `valueonly`,
 `separator=` and `key_value_separator=`. `log --dirstat` uses the directory
-modes and thresholds described below and yields to name listings. Unknown
+modes and thresholds described below and yields to name listings. It counts
+the selected changes after pickaxe filtering and follows renamed paths across
+commits. Unknown
 options exit 128 for `show` and `log`, 129 for `diff` and `grep` (PWR-1017).
 `--abbrev=<n>` sets a minimum unique abbreviation, and `--no-abbrev-commit`
 prints a full ID in an `--oneline` header. `--date=` supports `default`,
@@ -4131,7 +4133,9 @@ prints a full ID in an `--oneline` header. `--date=` supports `default`,
 the corresponding author or committer timestamp. `show <rev>:<path>`
 prints blob bytes or immediate tree entries. Commit output can select
 `--no-patch` (`-s`), `--stat`, `--numstat`, `--shortstat`, `--name-only`
-or `--name-status`. Combined merge diffs remain outside this surface.
+or `--name-status`. For ordinary commits `show -p` appends the patch to
+statistics or raw output. A pathspec selects the commit even with `-s`.
+See [Combined diffs](#combined-diffs) for merge output.
 
 `diff` supports those statistics and name outputs plus `--raw`, `-U<n>`
 (`--unified=<n>`), `-w`, `-b`, `--ignore-space-at-eol`, `--ignore-cr-at-eol`,
@@ -4226,11 +4230,12 @@ overrides them and `core.attributesFile` supplies defaults. Conversion
 refuses unsafe metadata reads and retains the existing filter execution
 and required-driver policies.
 
-`diff` and `format-patch` use driver headings, including configured
-`xfuncname` expressions. Mail output shares a changed-tree walk for
-the patch and diffstat, limits the stat to 72 columns and folds long
-sender addresses (PWR-1014). Ordinary `diff-tree -p` uses the default
-rule. Ordinary `show` and `log -p` print no heading text.
+`diff`, ordinary `show` patches and `format-patch` use driver headings,
+including configured `xfuncname` expressions. Mail output shares a
+changed-tree walk for the patch and diffstat, limits the stat to 72 columns
+and folds long sender addresses (PWR-1014). `diff.renames=false` shows
+deletions and additions in both individual messages and the cover letter.
+Ordinary `diff-tree -p` uses the default rule. `log -p` prints no heading text.
 
 `--ignore-cr-at-eol` ignores one CR before LF and preserves other
 whitespace and unterminated lines. `--ignore-blank-lines` drops a change of
@@ -4312,7 +4317,8 @@ patch. `--color-moved` classifies lines within each displayed patch.
 `blame --first-parent` follows the mainline in forward and reverse history.
 
 `grep -P`, `--perl-regexp` and `grep.patternType=perl` use an internal
-ordered matcher. It accepts grouping, alternation, greedy and lazy repeats,
+ordered matcher. It accepts grouping, alternation, greedy and lazy repeats
+(including `{,n}`),
 positive and negative lookahead and fixed-width lookbehind, captures and
 backreferences `\1` through `\9`, word boundaries, bracket ranges, `\w`,
 `\s`, `\d` and their complements, and inline `(?i)` and `(?-i)` switches.
@@ -4722,7 +4728,12 @@ a path that differs from every parent. Dense output suppresses a run
 that simply chooses between two variants. Name and raw listings use
 the path intersection. Later parents need only visit directories that
 can contain remaining candidates, unless rename detection needs other
-paths (PWR-1016).
+paths (PWR-1016). First-parent statistics can include paths that match
+another parent. NUL-delimited rename counts preserve both pathnames.
+Combined patches honor per-path binary attributes. `--find-object` matches
+any side of a combined row. Depth limits can expose tree entries in raw and
+name output. A combined patch containing a tree entry or requesting copy
+or rewrite detection is refused.
 
 Unmerged worktree paths print Git's dense combined patch (`diff --cc`,
 the default, or `diff -c`) of the worktree against the "ours" and "theirs"

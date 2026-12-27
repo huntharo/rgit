@@ -1044,7 +1044,7 @@ fn combined_output(
     options: &TreeDiffOptions<'_>,
     output: &DiffOutput,
     dense: bool,
-    shortstat: bool,
+    show: Option<&crate::daily::ShowTargets>,
 ) -> Result<Option<Vec<u8>>> {
     use rgit_core::{BStr, DiffSource, diff_options::ContentDiff, log_show::HistoryDiff};
     let ids: Vec<_> = parents.iter().map(ToString::to_string).collect();
@@ -1054,24 +1054,17 @@ fn combined_output(
     let out = &mut listing;
     let names_only = summary.name_only || summary.name_status;
     let patch = output.format.patch || dense && !output.stats() && !summary.raw;
-    if names_only && (options.show_trees || options.find_object.is_some()) {
-        for (path, codes) in repo.combined_listing(rev, &names, options)? {
-            if summary.name_status {
-                out.extend_from_slice(&codes);
-                out.push(if summary.nul { 0 } else { b'\t' });
-            }
-            write_entry_path(out, &path, summary.nul, false)?;
-        }
-        return Ok(Some(listing));
-    }
-    let rows = if !output.stats() || names_only || summary.raw || patch || !options.paths.is_empty()
-    {
-        repo.combined_rows(rev, &names, options.paths, options.renames)?
+    let select_commit = show.is_some() && !options.paths.is_empty();
+    let rows = if !output.stats() || names_only || summary.raw || patch || select_commit {
+        repo.combined_rows_with_options(rev, &names, options)?
     } else {
         Vec::new()
     };
-    if !options.paths.is_empty() && rows.is_empty() {
+    if select_commit && rows.is_empty() {
         return Ok(None);
+    }
+    if show.is_some_and(|targets| targets.no_patch) {
+        return Ok(Some(listing));
     }
     if names_only || summary.raw || !patch && !output.stats() {
         let mut abbrev = output
@@ -1107,35 +1100,43 @@ fn combined_output(
         }
     }
     if output.stats() {
-        let stats = repo
-            .diff_with_options(
-                DiffSource::Trees(names[0], rev),
-                options.paths,
-                HistoryDiff::Stat,
-                options.renames,
-            )?
-            .1
-            .stats;
+        let stats =
+            if options.show_trees || options.max_depth.is_some() || options.find_object.is_some() {
+                let diff = repo.diff_tree(
+                    TreeDiffInput::Trees(names[0], rev),
+                    &TreeDiffOptions {
+                        stats: false,
+                        ..*options
+                    },
+                )?;
+                repo.pair_diff(&diff.rows, HistoryDiff::Stat, ContentDiff::default())?
+                    .stats
+            } else {
+                repo.diff_with_options(
+                    DiffSource::Trees(names[0], rev),
+                    options.paths,
+                    HistoryDiff::Stat,
+                    options.renames,
+                )?
+                .1
+                .stats
+            };
         let raw = std::mem::take(out);
         if summary.numstat {
             for stat in &stats {
                 crate::pretty::numstat_counts(out, stat)?;
-                if summary.nul {
-                    write_entry_path(out, &stat.path, true, false)?;
-                } else {
-                    crate::pretty::stat_path(out, stat.from.as_deref(), &stat.path)?;
-                    out.push(b'\n');
-                }
+                numstat_path(out, stat.from.as_deref(), &stat.path, summary.nul)?;
             }
         }
-        if shortstat {
+        if show.is_some_and(|targets| targets.shortstat) {
             crate::pretty::shortstat(out, &stats)?;
         } else if summary.stat {
             crate::pretty::diff(
                 out,
                 &CommitDiff {
                     stats,
-                    patch: Vec::new(),
+
+                    ..Default::default()
                 },
             )?;
         }
@@ -1188,12 +1189,13 @@ pub(crate) fn show_combined(
         &entry.display_parents,
         &TreeDiffOptions {
             paths,
+            recursive: true,
             renames: Some(50),
             ..Default::default()
         },
         &output,
-        args.combined.cc,
-        args.targets.shortstat,
+        !args.combined.full,
+        Some(&args.targets),
     )
 }
 
@@ -1251,7 +1253,7 @@ fn diff_tree(
                 &options,
                 &args.output,
                 args.input.cc,
-                false,
+                None,
             )?
             .unwrap_or_default();
             !listing.is_empty()
@@ -1443,8 +1445,9 @@ impl DiffOutput {
 
 pub(crate) fn show_pairs(
     repo: &Repository,
-    revision: &rgit_core::BStr,
+    entry: &rgit_core::log_show::HistoryEntry,
     args: &crate::daily::Show,
+    paths: &[Vec<u8>],
     out: &mut Vec<u8>,
 ) -> Result<()> {
     use rgit_core::log_show::HistoryDiff;
@@ -1460,35 +1463,51 @@ pub(crate) fn show_pairs(
             ..Default::default()
         },
     };
-    let rows = repo
-        .diff_tree(
-            TreeDiffInput::Commit(revision),
-            &TreeDiffOptions {
-                recursive: true,
-                root: true,
-                stats: output.stats(),
-                renames: Some(50),
-                similarity: args.similarity.options()?,
+    if entry.display_parents.len() > 1 {
+        return Ok(());
+    }
+    let base = entry
+        .display_parents
+        .first()
+        .copied()
+        .unwrap_or_else(|| ObjectId::empty_tree(repo.object_hash()));
+    let style = match (output.stats(), args.binary() || args.combined.patch) {
+        (true, true) => HistoryDiff::StatPatch,
+        (true, false) => HistoryDiff::Stat,
+        (false, true) => HistoryDiff::Patch,
+        (false, false) => HistoryDiff::None,
+    };
+    let report = repo.diff_report(
+        rgit_core::DiffSource::TreesById(base, entry.id),
+        paths,
+        &rgit_core::DiffRequest {
+            relative: b"",
+            pickaxe: Default::default(),
+            style,
+            renames: Some(50),
+            similarity: args.similarity.options()?,
+            content: rgit_core::diff_options::ContentDiff {
+                binary: args.binary(),
+                abbreviation: output.format.abbrev,
+                auto_abbrev: args.pretty.abbrev().is_none(),
                 ..Default::default()
             },
-        )?
-        .rows;
+            filter: &Default::default(),
+            order: Default::default(),
+            raw: true,
+            check: false,
+            dirstat_changes: false,
+            submodule: rgit_core::submodule::SubmoduleFormat::Short,
+            ignore_submodules: None,
+            whitespace: None,
+            combined: Default::default(),
+        },
+    )?;
+    let rows = report.raw;
     if rows.is_empty() {
         return Ok(());
     }
-    let patch = if args.binary() {
-        repo.pair_diff(
-            &rows,
-            HistoryDiff::Patch,
-            rgit_core::diff_options::ContentDiff {
-                binary: true,
-                ..Default::default()
-            },
-        )?
-        .patch
-    } else {
-        Vec::new()
-    };
+    let patch = report.diff.patch;
     if !out.is_empty() {
         out.push(b'\n');
     }
@@ -1499,6 +1518,20 @@ pub(crate) fn show_pairs(
         }
     }
     out.extend_from_slice(&patch);
+    Ok(())
+}
+
+fn numstat_path(out: &mut impl Write, from: Option<&[u8]>, path: &[u8], nul: bool) -> Result<()> {
+    if nul {
+        if let Some(from) = from {
+            out.write_all(b"\0")?;
+            write_entry_path(out, from, true, false)?;
+        }
+        write_entry_path(out, path, true, false)?;
+    } else {
+        crate::pretty::stat_path(out, from, path)?;
+        out.write_all(b"\n")?;
+    }
     Ok(())
 }
 
@@ -1523,18 +1556,7 @@ fn print_diff_output(
             } else {
                 write!(out, "{}\t{}\t", stat.insertions, stat.deletions)?;
             }
-            if output.summary.nul
-                && let Some(from) = &row.from
-            {
-                out.write_all(b"\0")?;
-                write_entry_path(out, from, true, false)?;
-                write_entry_path(out, &row.path, true, false)?;
-            } else if output.summary.nul {
-                write_entry_path(out, &stat.path, true, false)?;
-            } else {
-                crate::pretty::stat_path(out, stat.from.as_deref(), &stat.path)?;
-                out.write_all(b"\n")?;
-            }
+            numstat_path(out, row.from.as_deref(), &row.path, output.summary.nul)?;
         }
     }
     if output.summary.stat {
@@ -1542,8 +1564,8 @@ fn print_diff_output(
         crate::pretty::diff(
             out,
             &CommitDiff {
-                patch: Vec::new(),
                 stats,
+                ..Default::default()
             },
         )?;
     }

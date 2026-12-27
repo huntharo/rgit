@@ -380,6 +380,13 @@ fn assert_bounded_rss(root: &Path, args: &[&str]) -> Result {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assert_rss_below(root: &Path, args: &[&str], mib: u64) -> Result {
+    let kib = peak_rss_kib(root, args)?;
+    assert!((1..mib * 1024).contains(&kib), "{kib} KiB");
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn peak_rss_kib(root: &Path, args: &[&str]) -> Result<u64> {
     let probe = r#"import resource, subprocess, sys
 subprocess.run(sys.argv[1:], check=True, stdout=subprocess.DEVNULL)
 print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.platform == 'darwin' else 1))"#;
@@ -395,8 +402,7 @@ print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.pla
     );
     let kib = std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()?;
     eprintln!("{args:?} peak {kib} KiB");
-    assert!((1..mib * 1024).contains(&kib), "{kib} KiB");
-    Ok(())
+    Ok(kib)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -689,6 +695,26 @@ fn whole_add_uses_ordered_index() -> Result {
 
 #[test]
 fn incremental_transfer_reads_common_record_once() -> Result {
+    // The Linux debug image alone can move peak RSS by several MiB across
+    // builds. Compare the same two operations at two payload sizes, keeping
+    // the permitted growth below half the ordinary 16 MiB pack cache.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let small = common_record_transfer(1)?;
+        let large = common_record_transfer(24)?;
+        for ((op, base), peak) in ["fetch", "push"].into_iter().zip(small).zip(large) {
+            assert!(
+                peak < base + 8 * 1024,
+                "{op} grew from {base} to {peak} KiB"
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    common_record_transfer(24)?;
+    Ok(())
+}
+
+fn common_record_transfer(payload_mib: usize) -> Result<[u64; 2]> {
     use rgit_core::store::odb::{odb_perf_counters, reset_odb_perf_counters};
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
@@ -696,7 +722,11 @@ fn incremental_transfer_reads_common_record_once() -> Result {
     // Keep the compressed record larger than the ordinary 16 MiB window
     // cache without requiring random data or an expensive deflate pass.
     const MIB: usize = 1024 * 1024;
-    fs::File::create(root.join("large"))?.set_len((24 * MIB) as u64)?;
+    fs::File::create(root.join("large"))?.set_len((payload_mib * MIB) as u64)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut peaks = [0; 2];
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let peaks = [0; 2];
     git(root, &["add", "large"])?;
     git(root, &["commit", "-qm", "common"])?;
     git(root, &["-c", "pack.compression=0", "repack", "-adq"])?;
@@ -724,24 +754,28 @@ fn incremental_transfer_reads_common_record_once() -> Result {
             if round == 0 {
                 reset_odb_perf_counters();
                 let work = measured_work(&cwd, args)?;
-                assert_eq!(work.streamed_blob_bytes, 24 * MIB);
-                let bytes = odb_perf_counters().pack_window_bytes;
-                assert!(
-                    (24 * MIB..30 * MIB).contains(&bytes),
-                    "{args:?} read {bytes}"
-                );
+                if payload_mib == 24 {
+                    assert_eq!(work.streamed_blob_bytes, 24 * MIB);
+                    let bytes = odb_perf_counters().pack_window_bytes;
+                    assert!(
+                        (24 * MIB..30 * MIB).contains(&bytes),
+                        "{args:?} read {bytes}"
+                    );
+                }
             } else {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
-                    // Ubuntu's debug CLI peaks near 43 MiB even for the
-                    // compressed streaming fixture. Leave less headroom
-                    // than the 16 MiB window cache this test guards against.
+                    let peak = peak_rss_kib(&cwd, args)?;
                     let limit = if cfg!(all(target_os = "linux", debug_assertions)) {
-                        52
+                        64
                     } else {
                         32
                     };
-                    assert_rss_below(&cwd, args, limit)?;
+                    assert!(
+                        (1..limit * 1024).contains(&peak),
+                        "{args:?} peak {peak} KiB"
+                    );
+                    peaks[usize::from(dir == ".")] = peak;
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 measured_work(&cwd, args)?;
@@ -753,7 +787,7 @@ fn incremental_transfer_reads_common_record_once() -> Result {
             );
         }
     }
-    Ok(())
+    Ok(peaks)
 }
 
 #[test]

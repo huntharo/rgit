@@ -165,7 +165,7 @@ pub struct Log {
 #[derive(Args)]
 #[group(skip)]
 struct ShowDiffMode {
-    #[arg(long, group = "show_paths")]
+    #[arg(long)]
     remerge_diff: bool,
     #[arg(long,conflicts_with_all=["no_patch","shortstat","name_only","name_status","remerge_diff"])]
     binary: bool,
@@ -182,19 +182,9 @@ struct ShowDiffMode {
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct ShowCombined {
-    #[arg(
-        short = 'c',
-        group = "show_paths",
-        conflicts_with = "remerge_diff",
-        overrides_with = "cc"
-    )]
-    full: bool,
-    #[arg(
-        long,
-        group = "show_paths",
-        conflicts_with = "remerge_diff",
-        overrides_with = "full"
-    )]
+    #[arg(short = 'c', conflicts_with = "remerge_diff", overrides_with = "cc")]
+    pub(crate) full: bool,
+    #[arg(long, conflicts_with = "remerge_diff", overrides_with = "full")]
     pub(crate) cc: bool,
     #[arg(short = 'p', long, overrides_with = "no_patch")]
     pub(crate) patch: bool,
@@ -212,10 +202,10 @@ pub(crate) struct ShowTargets {
     #[arg(long, group = "show_diff")]
     pub(crate) name_status: bool,
     #[arg(short = 's', long, group = "show_diff")]
-    no_patch: bool,
+    pub(crate) no_patch: bool,
     #[arg(default_value = "HEAD")]
     revision: OsString,
-    #[arg(last = true, requires = "show_paths")]
+    #[arg(last = true)]
     paths: Vec<OsString>,
 }
 
@@ -627,7 +617,7 @@ pub fn run(
                     Ok(LineTrace::new(path, &input[..colon])?)
                 })
                 .transpose()?;
-            let diff = if args.mode.stat && args.mode.patch {
+            let mut diff = if args.mode.stat && args.mode.patch {
                 HistoryDiff::StatPatch
             } else if args.mode.stat {
                 HistoryDiff::Stat
@@ -675,11 +665,15 @@ pub fn run(
                 && !args.mode.name_only
                 && !args.mode.name_status
             {
+                let mode = crate::diff_cli::Dirstat::parse(params)?;
+                diff = HistoryDiff::Dirstat {
+                    mode: mode.mode(),
+                    stat: args.mode.stat,
+                    patch: matches!(diff, HistoryDiff::Patch | HistoryDiff::StatPatch),
+                };
                 format.dirstat = Some(Box::new(pretty::LogDirstat {
-                    mode: crate::diff_cli::Dirstat::parse(params)?,
-                    paths: paths.clone(),
-                    first_parent: walk.first_parent,
-                    similarity: args.similarity.options()?,
+                    mode,
+                    show_stat: args.mode.stat,
                 }));
             }
             let mut history = repo.history_filtered_with_mailmap(
@@ -776,7 +770,11 @@ pub fn run(
             let diff = if args.mode.binary || args.mode.raw {
                 HistoryDiff::None
             } else if args.mode.stat || args.targets.shortstat || args.mode.numstat {
-                HistoryDiff::Stat
+                if args.combined.patch {
+                    HistoryDiff::StatPatch
+                } else {
+                    HistoryDiff::Stat
+                }
             } else if args.targets.name_only {
                 HistoryDiff::NameOnly
             } else if args.targets.name_status {
@@ -801,16 +799,20 @@ pub fn run(
                 .show_signature
                 .then(|| signing_cli::verifier(&repo, &launcher, gpg::Trust::Undefined))
                 .transpose()?;
-            let mut shown = repo.show_object_with_similarity(
+            let combined_mode = args.combined.full
+                || args.combined.cc
+                || !args.targets.paths.is_empty() && !args.mode.remerge_diff;
+            let paths = crate::investigation::pathspecs(&repo, directory, &args.targets.paths)?;
+            let mut shown = repo.show_object_with_paths(
                 os_bytes(&args.targets.revision)?,
                 diff,
                 format.decorations(Decorate::No),
                 args.pretty.abbrev(),
                 args.similarity.options()?,
+                if combined_mode { &paths } else { &[] },
             )?;
             let mut combined = None;
-            if (args.combined.full || args.combined.cc) && !args.targets.no_patch {
-                let paths = crate::investigation::pathspecs(&repo, directory, &args.targets.paths)?;
+            if combined_mode && (!args.targets.no_patch || !paths.is_empty()) {
                 for object in &shown {
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object
                         && entry.display_parents.len() > 1
@@ -820,11 +822,13 @@ pub fn run(
                         if combined.is_none() {
                             return Ok(Some(0));
                         }
+                        if args.targets.no_patch {
+                            combined = None;
+                        }
                     }
                 }
             }
             if args.mode.remerge_diff && diff == HistoryDiff::Patch {
-                let paths = crate::investigation::pathspecs(&repo, directory, &args.targets.paths)?;
                 for object in &mut shown {
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object
                         && let Some(patch) = repo.remerge_patch(entry.id, &paths)?
@@ -865,8 +869,9 @@ pub fn run(
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object {
                         crate::tree_plumbing_cli::show_pairs(
                             &repo,
-                            rgit_core::BStr::new(entry.id.to_string().as_bytes()),
+                            entry,
                             args,
+                            &paths,
                             &mut output,
                         )?;
                     }

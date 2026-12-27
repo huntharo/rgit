@@ -926,6 +926,7 @@ impl Repository {
         count: Option<usize>,
         settings: Option<&[crate::store::config_stack::Setting]>,
     ) -> Result<Vec<MailPatch>, Error> {
+        let renames = self.mail_renames(settings)?;
         let mut reader = ObjectReader::new(self)?;
         let revision: Option<&[u8]> = revision.map(AsRef::as_ref);
         let range = revision.and_then(|rev| {
@@ -987,7 +988,7 @@ impl Repository {
                 ));
             }
             let parent = commit.parents.first().copied();
-            let (stats, patch) = self.mail_diff(parent, commit.tree, settings)?;
+            let (stats, patch) = self.mail_diff(parent, commit.tree, settings, renames)?;
             if stats.iter().any(|stat| stat.binary_sizes.is_some()) {
                 return Err(Error::UnsupportedCapability("format-patch binary changes"));
             }
@@ -1033,7 +1034,41 @@ impl Repository {
         base: Option<ObjectId>,
         tip: ObjectId,
     ) -> Result<(Vec<FileStat>, Vec<u8>), Error> {
-        self.mail_diff(base, tip, None)
+        self.series_diff_with_settings(base, tip, None)
+    }
+
+    pub fn series_diff_with_settings(
+        &self,
+        base: Option<ObjectId>,
+        tip: ObjectId,
+        settings: Option<&[crate::store::config_stack::Setting]>,
+    ) -> Result<(Vec<FileStat>, Vec<u8>), Error> {
+        self.mail_diff(base, tip, settings, self.mail_renames(settings)?)
+    }
+
+    fn mail_renames(
+        &self,
+        settings: Option<&[crate::store::config_stack::Setting]>,
+    ) -> Result<Option<u8>, Error> {
+        let enabled = if let Some(entry) = settings
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .map(|s| &s.entry)
+            .find(|e| {
+                e.section.as_ref() == b"diff" && e.subsection.is_none() && e.name == b"renames"
+            }) {
+            entry
+                .value
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(b"copies"))
+                || entry.boolean()?
+        } else {
+            self.config_value("diff.renames")
+                .is_some_and(|v| v.eq_ignore_ascii_case(b"copies"))
+                || self.config_bool("diff.renames")?.unwrap_or(true)
+        };
+        Ok(enabled.then_some(50))
     }
 
     fn mail_diff(
@@ -1041,6 +1076,7 @@ impl Repository {
         base: Option<ObjectId>,
         tip: ObjectId,
         settings: Option<&[crate::store::config_stack::Setting]>,
+        renames: Option<u8>,
     ) -> Result<(Vec<FileStat>, Vec<u8>), Error> {
         // A single tree-pair walk prunes equal subtrees and shares blob reads
         // and line alignment between the diffstat and the mail body.
@@ -1049,7 +1085,7 @@ impl Repository {
             crate::DiffSource::TreesById(before, tip),
             &[],
             HistoryDiff::StatPatch,
-            Some(50),
+            renames,
             crate::diff_options::ContentDiff {
                 config_settings: settings,
                 ..Default::default()

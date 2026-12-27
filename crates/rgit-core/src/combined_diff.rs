@@ -448,41 +448,93 @@ impl crate::Repository {
         parents: &[&crate::BStr],
         options: &crate::diff_plumbing::TreeDiffOptions<'_>,
     ) -> Result<Vec<CombinedPath>, crate::Error> {
+        Ok(self
+            .combined_rows_with_options(result, parents, options)?
+            .into_iter()
+            .map(|row| (row.path().to_vec(), row.statuses().collect()))
+            .collect())
+    }
+
+    /// Depth-limited walks may emit trees. Preserve all endpoints until
+    /// intersection so a match on any parent selects the complete record.
+    pub fn combined_rows_with_options(
+        &self,
+        result: &crate::BStr,
+        parents: &[&crate::BStr],
+        options: &crate::diff_plumbing::TreeDiffOptions<'_>,
+    ) -> Result<Vec<CombinedRow>, crate::Error> {
         use crate::diff_plumbing::{TreeDiffInput, TreeDiffOptions};
-        let mut matches = std::collections::BTreeSet::new();
-        let mut common = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        if !options.show_trees
+            && options.max_depth.is_none()
+            && !options.similarity.active()
+            && options.recursive
+        {
+            let mut rows = self.combined_rows(result, parents, options.paths, options.renames)?;
+            if let Some(id) = options.find_object {
+                rows.retain(|row| {
+                    row.parents
+                        .iter()
+                        .chain([&row.result])
+                        .flatten()
+                        .any(|e| e.id == id)
+                });
+            }
+            return Ok(rows);
+        }
+        if !(2..=32).contains(&parents.len()) {
+            return Err(crate::Error::UnsupportedCapability(
+                "combined diff needs two to 32 parents",
+            ));
+        }
+        if options.similarity.active() {
+            return Err(crate::Error::UnsupportedCapability(
+                "combined copy and rewrite detection",
+            ));
+        }
+        let mut common = std::collections::BTreeMap::<Vec<u8>, CombinedRow>::new();
         for (index, parent) in parents.iter().enumerate() {
             let diff = self.diff_tree(
                 TreeDiffInput::Trees(parent, result),
                 &TreeDiffOptions {
-                    recursive: options.recursive,
-                    show_trees: options.show_trees,
-                    paths: options.paths,
-                    ..Default::default()
+                    find_object: None,
+                    stats: false,
+                    ..*options
                 },
             )?;
             for row in diff.rows {
-                if options
-                    .find_object
-                    .is_some_and(|id| row.old.iter().chain(&row.new).any(|e| e.id == id))
-                {
-                    matches.insert(row.path.clone());
-                }
+                let old = row
+                    .old
+                    .map(|e| e.entry(row.from.as_deref().unwrap_or(&row.path)));
                 if index == 0 {
-                    common.insert(row.path, vec![row.status]);
-                } else if let Some(codes) = common.get_mut(&row.path) {
-                    codes.push(row.status);
+                    let result = row.new.map(|e| e.entry(&row.path));
+                    common.insert(
+                        row.path,
+                        CombinedRow {
+                            parents: vec![old],
+                            result,
+                        },
+                    );
+                } else if let Some(record) = common.get_mut(&row.path) {
+                    record.parents.push(old);
                 }
             }
-            common.retain(|_, codes| codes.len() == index + 1);
+            common.retain(|_, row| row.parents.len() == index + 1);
             if common.is_empty() {
                 break;
             }
         }
-        if options.find_object.is_some() {
-            common.retain(|path, _| matches.contains(path));
-        }
-        Ok(common.into_iter().collect())
+        Ok(common
+            .into_values()
+            .filter(|row| {
+                options.find_object.is_none_or(|id| {
+                    row.parents
+                        .iter()
+                        .chain([&row.result])
+                        .flatten()
+                        .any(|e| e.id == id)
+                })
+            })
+            .collect())
     }
 
     /// Intersect changed leaves across parents without expanding unchanged
@@ -663,8 +715,26 @@ impl crate::Repository {
             Some(content.abbreviation.unwrap_or(usize::MAX))
         })?;
         let null = crate::ObjectId::null(self.object_hash());
+        let mut attributes = crate::diff_options::heading::Headings::new(
+            self,
+            content.textconv_drivers,
+            content.config_settings,
+            Vec::new(),
+            false,
+        );
         let mut out = Vec::new();
         for row in rows {
+            if row
+                .parents
+                .iter()
+                .chain([&row.result])
+                .flatten()
+                .any(|entry| entry.mode == 0o040000)
+            {
+                return Err(crate::Error::UnsupportedCapability(
+                    "combined patch for tree entries",
+                ));
+            }
             let path = row.path();
             let current = row.result.as_ref();
             let sides = &row.parents;
@@ -681,9 +751,10 @@ impl crate::Repository {
                 Some(entry) => crate::diff::diff_blob(&mut objects, entry)?.data,
                 None => Vec::new(),
             };
-            let binary = data
-                .iter()
-                .any(|side| content.is_binary(side, &result_data));
+            let binary = attributes.for_path(path)?.binary.unwrap_or_else(|| {
+                data.iter()
+                    .any(|side| content.is_binary(side, &result_data))
+            });
             let combined_sides: Vec<_> = data.iter().map(|data| CombinedSide { data }).collect();
             let hunks = if binary {
                 Vec::new()

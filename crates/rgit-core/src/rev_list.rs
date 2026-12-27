@@ -325,6 +325,9 @@ impl RevListOptions {
     fn bounded_author_order(&self) -> bool {
         self.order == Order::AuthorDate
             && self.max_count.is_some()
+            // Pack exclusions are applied by QueryWalk::select.
+            && !self.unpacked
+            && !self.no_kept_objects
             && !self.objects
             && !self.no_walk
             && !self.maximal_only

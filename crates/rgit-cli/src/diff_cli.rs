@@ -1071,8 +1071,8 @@ impl DiffArgs {
                     pretty::diff_stat(
                         out,
                         &rgit_core::log_show::CommitDiff {
-                            patch: Vec::new(),
                             stats: stats.clone(),
+                            ..Default::default()
                         },
                         false,
                         limits,
@@ -1370,8 +1370,8 @@ impl DiffArgs {
                 pretty::diff_colored(
                     out,
                     &rgit_core::log_show::CommitDiff {
-                        patch: Vec::new(),
                         stats: report.diff.stats.clone(),
+                        ..Default::default()
                     },
                     color,
                 )?;
@@ -1725,12 +1725,7 @@ pub(crate) struct Dirstat {
     limit: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DirstatMode {
-    Changes,
-    Lines,
-    Files,
-}
+use rgit_core::log_show::DirstatMode;
 
 impl Dirstat {
     pub(crate) fn parse(spec: &str) -> Result<Self> {
@@ -1766,31 +1761,46 @@ impl Dirstat {
         Ok(dirstat)
     }
 
+    pub(crate) fn mode(&self) -> DirstatMode {
+        self.mode
+    }
+
     pub(crate) fn write(&self, out: &mut impl Write, report: &DiffReport) -> Result<()> {
+        self.write_parts(
+            out,
+            &report.damage,
+            report
+                .raw
+                .iter()
+                .filter_map(|row| Some((row.path.as_slice(), row.stat.as_ref()?))),
+        )
+    }
+
+    pub(crate) fn write_parts<'a>(
+        &self,
+        out: &mut impl Write,
+        damage: &'a [(Vec<u8>, usize)],
+        stats: impl Iterator<Item = (&'a [u8], &'a rgit_core::log_show::FileStat)>,
+    ) -> Result<()> {
         use std::collections::BTreeMap;
         let entries: Vec<(&[u8], usize)> = match self.mode {
-            DirstatMode::Changes => report
-                .damage
+            DirstatMode::Changes => damage
                 .iter()
                 .map(|(path, damage)| (path.as_slice(), *damage))
                 .collect(),
-            DirstatMode::Lines => report
-                .raw
-                .iter()
-                .filter_map(|row| {
-                    let stat = row.stat.as_ref()?;
+            DirstatMode::Lines => stats
+                .map(|(path, stat)| {
                     // Git counts 64 bytes of a binary file as one line.
                     let lines = match stat.binary_sizes {
                         Some(_) if stat.unchanged_binary => 0,
                         Some((old, new)) => old.saturating_add(new).div_ceil(64),
                         None => stat.insertions + stat.deletions,
                     };
-                    Some((row.path.as_slice(), lines))
+                    (path, lines)
                 })
                 .collect(),
             // Only changed content counts: neither a new mode nor a new name.
-            DirstatMode::Files => report
-                .damage
+            DirstatMode::Files => damage
                 .iter()
                 .map(|(path, _)| (path.as_slice(), 1))
                 .collect(),

@@ -115,6 +115,7 @@ fn word_diff_tracks_each_file_driver_and_preserves_deleted_whitespace() -> Resul
             "print(\"1x%lx\", 0xeeUL);\n",
             "fmt.c",
         ),
+        ("0..10\n0..=10\n0.10\n", "0..20\n0..=20\n0.20\n", "range.rs"),
         ("let n = 32u32;\n", "let n = 64u32;\n", "integer.rs"),
         ("\t\tfoo();\n", "\t\tbar();\n", "last.c"),
     ] {
@@ -328,5 +329,115 @@ fn plain_mail_needs_only_the_recorded_author() -> Result {
         .output()?;
     assert!(actual.status.success(), "{actual:?}");
     assert_eq!(actual.stdout, expected.stdout);
+    Ok(())
+}
+
+#[test]
+fn show_selects_ordinary_commits_before_rendering_each_format() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    for value in ["old", "new"] {
+        fs::write(root.join("a"), format!("{value}\n"))?;
+        fs::write(root.join("b"), format!("second {value}\n"))?;
+        commit(root, value)?;
+        for flag in ["--cc", "-c"] {
+            for mode in ["--name-only", "--stat", "--raw", "-p", "-s"] {
+                for path in ["a", "missing"] {
+                    same(root, &["show", flag, mode, "HEAD", "--", path])?;
+                }
+            }
+        }
+        for mode in ["--stat", "--numstat", "--shortstat", "--raw"] {
+            same(root, &["show", "-p", mode, "HEAD"])?;
+            same(root, &["show", mode, "-p", "HEAD", "--", "a"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn combined_selection_binary_attributes_and_native_rename_fields() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    merge_fixture(root, "sha1", 2)?;
+    let id = object(root, &["rev-parse", "HEAD:nested/resolution"])?;
+    let parent = object(root, &["rev-parse", "HEAD^2:nested/resolution"])?;
+    for flag in ["--cc", "-c"] {
+        for mode in ["--stat", "--numstat"] {
+            same(root, &["diff-tree", flag, mode, "HEAD", "--", "one-side"])?;
+            same(root, &["show", flag, mode, "HEAD", "--", "one-side"])?;
+        }
+        for path in ["one-side", "missing", "nested"] {
+            same(root, &["show", flag, "-s", "HEAD", "--", path])?;
+        }
+        for oid in [&id, &parent] {
+            for mode in ["-p", "--raw", "--name-status"] {
+                same(
+                    root,
+                    &[
+                        "diff-tree",
+                        flag,
+                        mode,
+                        &format!("--find-object={oid}"),
+                        "HEAD",
+                    ],
+                )?;
+            }
+        }
+        same(root, &["diff-tree", flag, "-M", "--numstat", "-z", "HEAD"])?;
+    }
+    let depth = ["diff-tree", "-c", "--raw", "--max-depth=0", "HEAD"];
+    let probe = crate::support::git_command(root).args(depth).output()?;
+    if probe.status.success() {
+        same(root, &depth)?;
+    } else {
+        assert!(String::from_utf8_lossy(&probe.stderr).contains("max-depth"));
+        eprintln!("Installed Git lacks --max-depth");
+    }
+    fs::write(root.join(".gitattributes"), "nested/resolution -diff\n")?;
+    for args in [
+        vec!["show", "--cc", "HEAD"],
+        vec!["diff-tree", "-c", "-p", "HEAD"],
+    ] {
+        same(root, &args)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn mail_rename_config_controls_patch_and_cover() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    fs::write(root.join("old"), "unchanged\n")?;
+    commit(root, "base")?;
+    git(root, &["mv", "old", "new"])?;
+    commit(root, "rename")?;
+    git(root, &["config", "diff.renames", "false"])?;
+    for override_value in [None, Some("diff.renames=false"), Some("diff.renames=true")] {
+        let mut args = Vec::new();
+        if let Some(setting) = override_value {
+            args.extend(["-c", setting]);
+        }
+        args.extend(["format-patch", "-1", "--stdout", "--no-signature"]);
+        same(root, &args)?;
+        args.push("--cover-letter");
+        let expected = git(root, &args)?;
+        let actual = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .current_dir(root)
+            .args(&args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+            .output()?;
+        assert!(actual.status.success(), "{actual:?}");
+        assert_eq!(
+            String::from_utf8(actual.stdout)?,
+            String::from_utf8(expected.stdout)?
+        );
+    }
     Ok(())
 }

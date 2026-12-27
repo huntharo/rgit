@@ -268,3 +268,63 @@ fn cherry_pick_marker_and_ordered_trailer_filters() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn bounded_author_walk_excludes_packed_and_kept_commits() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    git(root, &["commit", "--allow-empty", "-qm", "tip"])?;
+    git(root, &["repack", "-adq"])?;
+    git(root, &["commit-graph", "write", "--reachable"])?;
+    for file in fs::read_dir(root.join(".git/objects/pack"))? {
+        let path = file?.path();
+        if path.extension().is_some_and(|ext| ext == "pack") {
+            fs::write(path.with_extension("keep"), "retained\n")?;
+        }
+    }
+    for flag in ["--unpacked", "--no-kept-objects"] {
+        let args = ["rev-list", flag, "--author-date-order", "-n", "1", "HEAD"];
+        assert!(git(root, &args)?.stdout.is_empty());
+        compare(root, &args)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn dirstat_uses_pickaxe_and_follow_pairs() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    for folder in ["a", "b"] {
+        fs::create_dir(root.join(folder))?;
+        fs::write(root.join(folder).join("f"), format!("base {folder}\n"))?;
+    }
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    fs::write(root.join("a/f"), "base a\nword\n")?;
+    fs::write(root.join("b/f"), "independent\n")?;
+    git(root, &["commit", "-qam", "change"])?;
+    for mode in [
+        "--dirstat=files,0",
+        "--dirstat=changes,0",
+        "--dirstat=lines,0",
+    ] {
+        compare(root, &["log", "-1", "-Sword", mode])?;
+        compare(root, &["log", "-1", "-Gword", mode, "-p"])?;
+        compare(
+            root,
+            &["log", "-1", "-Sword", "--pickaxe-all", mode, "--stat"],
+        )?;
+    }
+    git(root, &["mv", "a/f", "b/renamed"])?;
+    git(root, &["commit", "-qm", "move"])?;
+    for mode in [
+        "--dirstat=files,0",
+        "--dirstat=changes,0",
+        "--dirstat=lines,0",
+    ] {
+        compare(root, &["log", "--follow", mode, "--", "b/renamed"])?;
+    }
+    Ok(())
+}

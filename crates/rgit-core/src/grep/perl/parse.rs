@@ -222,9 +222,16 @@ impl Parser<'_> {
             (1, None)
         } else if self.eat(b"?") {
             (0, Some(1))
-        } else if matches!(self.input, [b'{', b'0'..=b'9', ..]) {
+        } else if matches!(
+            self.input,
+            [b'{', b'0'..=b'9', ..] | [b'{', b',', b'0'..=b'9', ..]
+        ) {
             self.take()?;
-            let min = self.number()?;
+            let min = if self.input.starts_with(b",") {
+                0
+            } else {
+                self.number()?
+            };
             let max = if self.eat(b",") {
                 if self.input.starts_with(b"}") {
                     None
