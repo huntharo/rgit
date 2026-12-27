@@ -358,6 +358,8 @@ struct DiffSummaries {
     summary: bool,
     #[arg(long, conflicts_with = "diff_exclusive", num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "PARAMS")]
     dirstat: Option<String>,
+    #[arg(long, conflicts_with = "diff_exclusive", num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "PARAMS", overrides_with = "dirstat")]
+    dirstat_by_file: Option<String>,
     #[arg(
         short = 'p',
         short_alias = 'u',
@@ -455,12 +457,15 @@ impl DiffArgs {
             Some("color") => Some(WordDiff::Color),
             Some(_) => return Err("unknown word diff mode".into()),
         };
-        let dirstat = self
-            .summaries
-            .dirstat
-            .as_deref()
-            .map(Dirstat::parse)
-            .transpose()?;
+        let dirstat = if let Some(params) = &self.summaries.dirstat_by_file {
+            Some(Dirstat::parse(&format!("files,{params}"))?)
+        } else {
+            self.summaries
+                .dirstat
+                .as_deref()
+                .map(Dirstat::parse)
+                .transpose()?
+        };
         let summaries = self.summaries.stat.is_some()
             || self.summaries.numstat
             || self.summaries.shortstat
@@ -952,6 +957,24 @@ impl DiffArgs {
             {
                 return self.tree_listing(repo, source, &paths, depth.unwrap_or(-1), &request, out);
             }
+            // Tree pairs already carry both identities. A pure file count
+            // needs classification, but no per-pair line or byte statistics.
+            if matches!(source, DiffSource::Trees(..) | DiffSource::TreesById(..))
+                && style == HistoryDiff::Stat
+                && dirstat
+                    .as_ref()
+                    .is_some_and(|d| d.mode == DirstatMode::Files)
+                && self.summaries.stat.is_none()
+                && !self.summaries.numstat
+                && !self.summaries.shortstat
+            {
+                request.style = HistoryDiff::Dirstat {
+                    mode: DirstatMode::Files,
+                    stat: false,
+                    patch: false,
+                };
+                request.raw |= self.summaries.summary;
+            }
             let report = match repo.diff_report(source, &paths, &request) {
                 Ok(report) => report,
                 Err(rgit_core::Error::UnsupportedCapability("combined conflict patches"))
@@ -1120,6 +1143,7 @@ impl DiffArgs {
             && !self.summaries.numstat
             && !self.summaries.patch
             && self.summaries.dirstat.is_none()
+            && self.summaries.dirstat_by_file.is_none()
             && !self.output.raw;
         Ok(u8::from(
             (self.output.quiet
@@ -1563,6 +1587,7 @@ impl DiffArgs {
                 && !self.summaries.numstat
                 && !self.summaries.summary
                 && self.summaries.dirstat.is_none()
+                && self.summaries.dirstat_by_file.is_none()
                 && !word_diff)
         {
             if color && !report.diff.patch.is_empty() {

@@ -30,6 +30,41 @@ fn history(hash: &str) -> Result<tempfile::TempDir> {
 }
 
 #[test]
+fn recursive_pairs_and_directory_statistics() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = history(hash)?;
+        let root = dir.path();
+        for packed in [false, true] {
+            if packed {
+                git(root, &["repack", "-ad"])?;
+            }
+            for args in [
+                &["diff-tree", "-r", "-M", "--diff-filter=R", "HEAD"][..],
+                &["diff-tree", "-r", "-t", "--name-status", "HEAD"],
+                &[
+                    "diff-tree",
+                    "-r",
+                    "-C",
+                    "--find-copies-harder",
+                    "--name-status",
+                    "HEAD",
+                ],
+                &["diff", "--dirstat=files,10", "HEAD~", "HEAD"],
+                &["diff", "--dirstat=files,0,cumulative", "HEAD~..HEAD"],
+                &["diff", "--dirstat-by-file=0", "HEAD~", "HEAD"],
+                &["diff", "--dirstat=changes,0", "HEAD~", "HEAD"],
+                &["diff", "--dirstat=lines,0", "HEAD~", "HEAD"],
+                &["diff", "--dirstat=files,0", "--no-renames", "HEAD~", "HEAD"],
+                &["diff", "--numstat", "--dirstat=files,0", "HEAD~", "HEAD"],
+            ] {
+                same(root, args)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn revision_masks_compose_in_argument_order() -> Result {
     let dir = history("sha1")?;
     let root = dir.path();

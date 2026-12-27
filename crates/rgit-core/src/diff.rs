@@ -686,7 +686,15 @@ impl Repository {
         }
         let request = &options;
         let DiffRequest { style, renames, .. } = *request;
-        let payload = style != HistoryDiff::None || request.check;
+        let count_files = matches!(
+            style,
+            HistoryDiff::Dirstat {
+                mode: crate::log_show::DirstatMode::Files,
+                stat: false,
+                patch: false,
+            }
+        ) && matches!(source, Trees(..) | TreesById(..));
+        let payload = style != HistoryDiff::None && !count_files || request.check;
         let patch = matches!(style, HistoryDiff::Patch | HistoryDiff::StatPatch);
         let inspect_lines = request.check
             || request.pickaxe.object.is_some()
@@ -1297,6 +1305,12 @@ impl Repository {
                 rename.from = relative_name(&rename.from, request.relative).to_vec();
             }
             let shown = change.path.as_slice();
+            // An exact move or chmod changes metadata only. One-sided
+            // entries count even for empty blobs. Pair inexact renames first
+            // so that only the destination contributes to its directory.
+            if count_files && old_entry.map(|e| e.id) != new_entry.map(|e| e.id) {
+                report.damage.push(([prefix, shown].concat(), 1));
+            }
             let gitlink_only = old_entry.is_none_or(|entry| entry.mode == GITLINK)
                 && new_entry.is_none_or(|entry| entry.mode == GITLINK)
                 && (old_entry.is_some() || new_entry.is_some());
