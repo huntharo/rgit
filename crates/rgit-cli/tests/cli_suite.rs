@@ -219,6 +219,7 @@ mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;
 mod wave26_28_dst_scaling_audit;
+mod wave3_attr_source_worktree;
 mod wave3_dag_log_cli;
 mod wave3_diff_patch;
 mod wave6_dst;

@@ -54,6 +54,7 @@ mod w54_scalar_url_parse;
 mod w54_transport_dst_mbt;
 mod w55_log_scaling;
 mod wave26_28_mbt;
+mod wave3_attr_source_worktree;
 mod wave3_dag_log;
 mod wave3_diff_patch;
 mod wave3_grep_blame;

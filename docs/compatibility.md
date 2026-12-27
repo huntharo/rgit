@@ -4199,10 +4199,17 @@ and `binary`) are read from the full configuration stack, including `-c`
 overrides. An unsupported `core.attributesFile` path (such as a repo-local path
 escaping the repository) is refused explicitly, while a missing or unreadable
 attribute file (a symbolic link, a directory, an oversized or unreadable file)
-holds no rules for headings. C Git also warns about some of these. For
-worktree-side diffs, conversion attributes (`text`, `eol`, `crlf`, `filter` and
-`ident`) still consult the worktree snapshot rather than the selected attribute
-tree. Only `diff` applies drivers: `diff-tree -p` uses the default rule, and
+holds no rules for headings. C Git also warns about some of these.
+
+When comparing the worktree with the index (`diff`) or a tree (`diff <tree>`),
+the same source selection and precedence govern `text`, `eol`, `crlf`, `ident`,
+`working-tree-encoding` and `filter` before comparing file contents. The
+selected tree replaces only the per-directory rules. `info/attributes` still
+overrides them and `core.attributesFile` supplies defaults. Conversion
+refuses unsafe metadata reads and retains the existing filter execution
+and required-driver policies.
+
+Only `diff` applies drivers: `diff-tree -p` uses the default rule, and
 `show`, `log -p` and `format-patch` print no heading text.
 
 `--ignore-cr-at-eol` ignores one CR before LF and preserves other

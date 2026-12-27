@@ -10744,6 +10744,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/diff_attr_tree_scaling.rs::bare_attr_tree_lookup_is_o_depth_independent_of_total_directories"
     },
+    "REQ-PARITY-684": {
+      "statement": "Index-to-worktree and tree-to-worktree diffs apply text, eol, crlf, ident and working-tree-encoding from --attr-source, GIT_ATTR_SOURCE or attr.tree with C Git patch output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_attr_source_worktree.rs::worktree_conversion_sources_match_git"
+    },
+    "REQ-PARITY-685": {
+      "statement": "Worktree diff conversion honors info/attributes over selected tree rules over core.attributesFile, rejects unresolved explicit selectors, falls back for unresolved attr.tree and masks per-directory rules for non-tree objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_attr_source_worktree.rs::worktree_conversion_precedence_and_fallback_match_git"
+    },
+    "REQ-PARITY-686": {
+      "statement": "Worktree diff refuses a missing required clean filter only on paths selected by the effective attribute source.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_attr_source_worktree.rs::selected_filter_fails_closed_only_for_matching_files"
+    },
+    "REQ-PERF-684": {
+      "statement": "Worktree conversion reads only ancestor trees and attribute blobs, with constant object reads across 1, 10 and 100 files in one directory.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave3_attr_source_worktree.rs::worktree_conversion_reads_each_selected_ancestor_once"
+    },
+    "REQ-PERF-685": {
+      "statement": "A worktree diff across 32 sibling directories using a configured packed attribute tree reads one root tree and one subtree per sibling as it converts 512 files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave3_attr_source_worktree.rs::worktree_conversion_uses_configured_tree_across_siblings"
+    },
     "REQ-PERF-740": {
       "statement": "A worktree patch performs the same number of directory scans, opens and stats for any number of tracked files, and a constant number for each file that it touches.",
       "tier": "os_oracle",

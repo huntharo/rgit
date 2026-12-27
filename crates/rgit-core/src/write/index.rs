@@ -28,7 +28,7 @@ use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::conversion::{Config as ConversionConfig, Conversion, index_preserves_crlf};
-use crate::inspection::{IndexState, Stat, StoredEntry, Time};
+use crate::inspection::{IndexState, InspectionObjects, Stat, StoredEntry, Time};
 use crate::store::attributes::Attribute;
 
 use crate::fsx::{Anchor, Kind, Meta};
@@ -3967,8 +3967,177 @@ fn has_git_marker(wt: &Anchor, directory: &[u8]) -> Result<bool, Error> {
 /// Largest `.gitignore`/`.gitattributes` file accepted (as for status).
 const METADATA_LIMIT: u64 = 8 * 1024 * 1024;
 
+/// Only worktree diffs can opt into a tree or a configured attributes file.
+/// AttributeCache applies the configured, per-directory and info rules as a
+/// single stack (including macro expansion). Delay revision lookup until the
+/// first path actually needs attributes.
+struct DiffAttributes {
+    cache: crate::store::attributes::AttributeCache,
+    revision: Option<(Vec<u8>, bool)>,
+    tree: Option<ConversionTree>,
+}
+
+impl DiffAttributes {
+    fn configured(
+        repo: &Repository,
+        settings: Option<&[crate::store::config_stack::Setting]>,
+        ignorecase: bool,
+    ) -> Result<Option<Self>, Error> {
+        let explicit = crate::store::discover::Selection::explicit_attr_source().or_else(|| {
+            crate::environment::var_os("GIT_ATTR_SOURCE")
+                .map(|value| value.as_encoded_bytes().to_vec())
+        });
+        let mut cache = crate::store::attributes::AttributeCache::default();
+        cache.ignore_case = Some(ignorecase);
+        let (configured, file) = if let Some(settings) = settings {
+            let setting = |section: &[u8], name: &[u8]| {
+                settings.iter().rev().find(|s| {
+                    s.entry.subsection.is_none()
+                        && s.entry.section.as_ref() == section
+                        && s.entry.name == name
+                })
+            };
+            if let Some(setting) = setting(b"core", b"ignorecase") {
+                cache.ignore_case = Some(setting.entry.boolean()?);
+            }
+            let file = setting(b"core", b"attributesfile");
+            cache.configure(&repo.inner, file)?;
+            (
+                setting(b"attr", b"tree").and_then(|s| s.entry.value.clone()),
+                file.is_some(),
+            )
+        } else {
+            let overrides = crate::config_overrides();
+            let file = overrides
+                .as_deref()
+                .and_then(|config| config.get(b"core", None, b"attributesfile"))
+                .map(|entry| (entry, true))
+                .or_else(|| {
+                    repo.config_entry("core.attributesfile")
+                        .map(|(_, entry)| (entry, false))
+                });
+            if let Some((entry, protected)) = file {
+                cache.configure_entry(&repo.inner, entry, protected)?;
+            }
+            (repo.config_bytes("attr.tree"), file.is_some())
+        };
+        let revision = explicit.map(|rev| (rev, true)).or_else(|| {
+            configured
+                .filter(|rev| !rev.is_empty())
+                .map(|rev| (rev, false))
+        });
+        Ok((file || revision.is_some()).then_some(Self {
+            cache,
+            revision,
+            tree: None,
+        }))
+    }
+
+    fn resolve(
+        &mut self,
+        repo: &Repository,
+        common: &Anchor,
+        objects: &mut Option<InspectionObjects>,
+    ) -> Result<(), Error> {
+        let Some((revision, explicit)) = self.revision.take() else {
+            return Ok(());
+        };
+        let git = repo.git_dir_anchor()?;
+        let id = match repo.inspection_revision(&git, common, BStr::new(&revision)) {
+            Ok(id) if !revision.is_empty() => id,
+            _ if !explicit => return Ok(()),
+            _ => {
+                return Err(crate::inspection::store_corrupt(
+                    "bad --attr-source or GIT_ATTR_SOURCE",
+                ));
+            }
+        };
+        let reader = match objects {
+            Some(reader) => reader,
+            None => objects.insert(InspectionObjects::new(repo, common)?),
+        };
+        let root = match reader.tree_id(id, repo.object_hash()) {
+            Ok(root) => Some(root),
+            Err(Error::UnexpectedKind { .. }) => None,
+            Err(_) if !explicit => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        // A resolved non-tree masks worktree and index rules too.
+        self.cache.index_only = true;
+        self.tree = Some(ConversionTree {
+            root,
+            children: HashMap::new(),
+        });
+        Ok(())
+    }
+}
+
+/// AttributeCache visits parents before children and caches rules and misses.
+/// Index the immediate subtrees once per visited directory. A lookup in a wide
+/// sibling set never reopens or decodes its parent.
+struct ConversionTree {
+    root: Option<ObjectId>,
+    children: HashMap<Vec<u8>, HashMap<Vec<u8>, ObjectId>>,
+}
+
+impl ConversionTree {
+    fn read(
+        &mut self,
+        objects: &mut InspectionObjects,
+        name: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        use rgit_kernel::tree::TreeMode;
+        let (directory, _) = split_parent_leaf(name);
+        let tree = if directory.is_empty() {
+            self.root
+        } else {
+            let (parent, leaf) = split_parent_leaf(directory);
+            self.children
+                .get(parent)
+                .and_then(|entries| entries.get(leaf))
+                .copied()
+        };
+        let Some(id) = tree else { return Ok(None) };
+        let (kind, data) = objects.read(id)?;
+        if kind != ObjectKind::Tree {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Tree,
+                actual: kind,
+            });
+        }
+        let mut children = HashMap::new();
+        let mut attributes = None;
+        for entry in crate::inspection::decode_tree(&data, id.kind())? {
+            match entry.mode {
+                TreeMode::Tree => {
+                    children.insert(entry.name.to_vec(), entry.oid.into());
+                }
+                TreeMode::File | TreeMode::Executable if entry.name == b".gitattributes" => {
+                    attributes = Some(entry.oid.into());
+                }
+                TreeMode::File | TreeMode::Executable | TreeMode::Symlink | TreeMode::Gitlink => {}
+            }
+        }
+        if !children.is_empty() {
+            self.children.insert(directory.to_vec(), children);
+        }
+        let Some(id) = attributes else {
+            return Ok(None);
+        };
+        let (kind, bytes) = objects.read(id)?;
+        if kind != ObjectKind::Blob {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Blob,
+                actual: kind,
+            });
+        }
+        Ok(Some(bytes))
+    }
+}
+
 /// Anchored metadata retained for the duration of one operation.
 pub(crate) struct MetadataSnapshot {
+    diff: Option<Box<DiffAttributes>>,
     fold: bool,
     scanned: HashSet<Vec<u8>>,
     files: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -3979,12 +4148,80 @@ pub(crate) struct MetadataSnapshot {
 }
 
 impl MetadataSnapshot {
+    pub(crate) fn for_worktree_diff(
+        repo: &Repository,
+        settings: Option<&[crate::store::config_stack::Setting]>,
+        ignorecase: bool,
+    ) -> Result<Option<Self>, Error> {
+        let diff = DiffAttributes::configured(repo, settings, ignorecase)?;
+        if diff.is_none()
+            || repo.config_value("core.attributesfile").is_none()
+            || repo.config_value("core.excludesfile").is_some()
+        {
+            repo.inspection_execution_policy()?;
+        } else if !crate::filter::enabled() {
+            // Only the custom attribute file refusal is lifted for this
+            // anchored reader. Preserve the inspection execution policy.
+            for config in std::iter::once(repo.inner.config()).chain(repo.inner.worktree_config()) {
+                if config.entries().iter().any(|entry| {
+                    entry.section.as_ref() == b"filter"
+                        && matches!(entry.name.as_slice(), b"clean" | b"smudge" | b"process")
+                }) {
+                    return Err(Error::UnsupportedCapability(
+                        "external conversion filters require an execution grant",
+                    ));
+                }
+            }
+        }
+        let Some(diff) = diff else { return Ok(None) };
+        let mut snapshot = Self::new(ignorecase, None, None);
+        snapshot.diff = Some(Box::new(diff));
+        Ok(Some(snapshot))
+    }
+
+    pub(crate) fn has_diff_attributes(&self) -> bool {
+        self.diff.is_some()
+    }
+
+    pub(crate) fn conversion_attributes(
+        &mut self,
+        repo: &Repository,
+        common: &Anchor,
+        objects: &mut Option<InspectionObjects>,
+        path: &[u8],
+        indexed: &BTreeMap<Vec<u8>, crate::IndexEntry>,
+    ) -> Result<BTreeMap<Vec<u8>, Attribute>, Error> {
+        let Some(diff) = &mut self.diff else {
+            return self.attributes(path);
+        };
+        crate::status::record_attribute_lookup();
+        diff.resolve(repo, common, objects)?;
+        let (attributes, _) = diff.cache.query(&repo.inner, path, false, |name| {
+            if let Some(tree) = &mut diff.tree {
+                let reader = objects.as_mut().ok_or(crate::store::Error::Malformed(
+                    "missing attribute tree reader",
+                ))?;
+                return Ok(tree.read(reader, name)?);
+            }
+            let Some(entry) = indexed.get(name) else {
+                return Ok(None);
+            };
+            let reader = match objects {
+                Some(reader) => reader,
+                None => objects.insert(InspectionObjects::new(repo, common)?),
+            };
+            Ok(Some(crate::diff::diff_blob(reader, entry)?.data))
+        })?;
+        Ok(attributes)
+    }
+
     pub(crate) fn new(
         fold: bool,
         info_exclude: Option<Vec<u8>>,
         info_attributes: Option<Vec<u8>>,
     ) -> Self {
         Self {
+            diff: None,
             fold,
             scanned: HashSet::new(),
             files: BTreeMap::new(),
@@ -4335,7 +4572,8 @@ impl MetadataSnapshot {
     }
 
     pub(crate) fn is_scanned(&self, directory: &[u8]) -> bool {
-        self.scanned.contains(directory)
+        // A diff-specific attribute cache loads its own sources on demand.
+        self.diff.is_some() || self.scanned.contains(directory)
     }
 
     /// An anchored walk established that this directory cannot contain

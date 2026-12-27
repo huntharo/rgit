@@ -722,7 +722,10 @@ impl Repository {
             };
             new = after;
         } else {
-            self.inspection_execution_policy()?;
+            let worktree_source = matches!(source, IndexToWorktree | TreeToWorktree(_));
+            if !worktree_source {
+                self.inspection_execution_policy()?;
+            }
             // Keep tree-to-worktree expansion overlapped with index decoding.
             // Cached diffs need only the root until the index is available.
             let (view, baseline) =
@@ -759,16 +762,23 @@ impl Repository {
                         .map(EntryRef::to_index_entry),
                 );
             }
-            if matches!(source, IndexToWorktree | TreeToWorktree(_)) {
+            if worktree_source {
                 old = entries;
                 let anchor = self.worktree_anchor()?;
                 // Share status's held-directory metadata walk. Opening each
                 // ancestor from the root for every leaf directory dominated
                 // warm APFS diffs even when no tracked file was opened.
-                let mut worktree = WorktreeRead::new_lazy(
+                let ignorecase = self.config_bool("core.ignorecase")?.unwrap_or(false);
+                let mut worktree = WorktreeRead::new_lazy_with_snapshot(
                     self,
                     &anchor,
                     &common,
+                    ignorecase,
+                    MetadataSnapshot::for_worktree_diff(
+                        self,
+                        request.content.config_settings,
+                        ignorecase,
+                    )?,
                     (0..view.len())
                         .filter(|&pos| view.path(pos).ends_with(b".gitattributes"))
                         .filter_map(|pos| view.get(pos))
@@ -895,7 +905,7 @@ impl Repository {
                         && entry.mode != GITLINK
                     {
                         worktree.ensure_diff_metadata(entry.path)?;
-                        let attrs = worktree.snapshot.attributes(entry.path)?;
+                        let attrs = worktree.attributes(entry.path)?;
                         if let Some(binary) = binary_attribute(attrs.get(b"diff".as_slice())) {
                             binary_overrides.insert(entry.path.to_vec(), binary);
                         }
@@ -2634,23 +2644,39 @@ impl<'a> WorktreeRead<'a> {
         ignorecase: bool,
         candidates: impl IntoIterator<Item = IndexEntry>,
     ) -> Result<Self, Error> {
+        Self::new_lazy_with_snapshot(repo, anchor, common, ignorecase, None, candidates)
+    }
+
+    fn new_lazy_with_snapshot(
+        repo: &'a Repository,
+        anchor: &'a Anchor,
+        common: &'a Anchor,
+        ignorecase: bool,
+        snapshot: Option<MetadataSnapshot>,
+        candidates: impl IntoIterator<Item = IndexEntry>,
+    ) -> Result<Self, Error> {
         let mut objects = None;
         crate::write::failpoint("inspect.before-info-read")?;
-        let (exclude, attributes) = read_info_metadata(common)?;
-        let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
-        snapshot.read_directory(anchor, b"")?;
         // Only `.gitattributes` rows matter; callers may pass any rows.
         let indexed_attributes: BTreeMap<_, _> = candidates
             .into_iter()
             .filter(indexed_attributes)
             .map(|entry| (entry.path.clone(), entry))
             .collect();
-        if let Some(entry) = indexed_attributes.get(b".gitattributes".as_slice())
-            && snapshot.bytes(&entry.path).is_none()
-        {
-            let blob = diff_blob(objects.insert(InspectionObjects::new(repo, common)?), entry)?;
-            snapshot.insert(entry.path.clone(), blob.data);
-        }
+        let snapshot = if let Some(snapshot) = snapshot {
+            snapshot
+        } else {
+            let (exclude, attributes) = read_info_metadata(common)?;
+            let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
+            snapshot.read_directory(anchor, b"")?;
+            if let Some(entry) = indexed_attributes.get(b".gitattributes".as_slice())
+                && snapshot.bytes(&entry.path).is_none()
+            {
+                let blob = diff_blob(objects.insert(InspectionObjects::new(repo, common)?), entry)?;
+                snapshot.insert(entry.path.clone(), blob.data);
+            }
+            snapshot
+        };
         Ok(Self {
             anchor,
             repo,
@@ -2719,6 +2745,19 @@ impl<'a> WorktreeRead<'a> {
         Ok(())
     }
 
+    fn attributes(&mut self, path: &[u8]) -> Result<BTreeMap<Vec<u8>, Attribute>, Error> {
+        let Some(lazy) = &self.lazy else {
+            return self.snapshot.attributes(path);
+        };
+        self.snapshot.conversion_attributes(
+            self.repo,
+            self.common,
+            &mut self.objects,
+            path,
+            &lazy.indexed_attributes,
+        )
+    }
+
     /// A deletion still needs diff attributes. The anchored walk stops at
     /// the first absent parent, so only index rules can apply below it.
     fn ensure_diff_metadata(&mut self, path: &[u8]) -> Result<(), Error> {
@@ -2743,7 +2782,10 @@ impl<'a> WorktreeRead<'a> {
             return Ok(());
         };
         let directory = &path[..end];
-        if lazy.last_ensured.as_slice() == directory || lazy.ensured.contains(directory) {
+        if lazy.last_ensured.as_slice() == directory
+            || lazy.ensured.contains(directory)
+            || self.snapshot.has_diff_attributes()
+        {
             return Ok(());
         }
         let mut read = Vec::new();
@@ -2924,7 +2966,7 @@ impl<'a> WorktreeRead<'a> {
         {
             return Ok(false);
         }
-        let attrs = self.snapshot.attributes(path)?;
+        let attrs = self.attributes(path)?;
         Ok(!matches!(
             attrs.get(b"filter".as_slice()),
             Some(Attribute::Set | Attribute::Value(_))
@@ -2967,7 +3009,7 @@ impl<'a> WorktreeRead<'a> {
         {
             return Ok(Check::Serial(None));
         }
-        let attrs = self.snapshot.attributes(path)?;
+        let attrs = self.attributes(path)?;
         if matches!(
             attrs.get(b"filter".as_slice()),
             Some(Attribute::Value(_) | Attribute::Set)
@@ -3292,7 +3334,7 @@ impl<'a> WorktreeRead<'a> {
         expected_len: u64,
         entry: EntryRef<'_>,
     ) -> Result<(Vec<u8>, Option<&'static str>), Error> {
-        let attrs = self.snapshot.attributes(entry.path)?;
+        let attrs = self.attributes(entry.path)?;
         let conversion = crate::conversion::Conversion::new(self.conversion, &attrs)?;
         let mut data = std::mem::take(&mut self.read_buffer);
         crate::fsx::read_regular_into(file, expected_len, &mut data)?;
