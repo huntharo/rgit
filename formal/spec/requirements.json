@@ -9711,6 +9711,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/grep_attrs_and_parallel.rs::parallel_high_match_order_matches_git"
     },
+    "REQ-PARITY-1000": {
+      "statement": "Mixed revision ranges and named bundle tips produce the same advertisements, prerequisites and object sets as C Git for both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::bundle_range_advertisements_and_pack_objects"
+    },
+    "REQ-PARITY-1001": {
+      "statement": "Incremental verification checks pack integrity with bounded local object probes independent of prerequisite history depth.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_bundle_archive_tag_stash.rs::verify_probes_only_prerequisites_as_history_grows"
+    },
+    "REQ-PARITY-1002": {
+      "statement": "Tar member modes match C Git for the default, explicit numeric and Unix user masks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::archive_tar_header_modes"
+    },
+    "REQ-PARITY-1003": {
+      "statement": "Tag message line counts and alignment match C Git, and unknown tag and stash push options return 129.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::tag_annotations_and_usage"
+    },
+    "REQ-PARITY-1004": {
+      "statement": "Staged stash recovery preserves unrelated edits and publishes the same index and worktree snapshots as C Git before cleanup.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::staged_save_recovery_matches_git_trees_at_each_cut"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",

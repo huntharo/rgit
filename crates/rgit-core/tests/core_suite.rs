@@ -58,4 +58,5 @@ mod wave3_attr_source_worktree;
 mod wave3_dag_log;
 mod wave3_diff_patch;
 mod wave3_grep_blame;
+mod wave4_bundle_archive_tag_stash;
 mod wave4_sequencer_worktree;
