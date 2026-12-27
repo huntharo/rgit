@@ -2389,31 +2389,23 @@ fn run_in_directory(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<u8> {
-    if matches!(
-        cli.command,
-        Command::Core(CoreCommand::Switch(_) | CoreCommand::Reset(_))
-            | Command::Workflow(WorkflowCommand::Checkout(_) | WorkflowCommand::Merge(_))
-            | Command::Patch(patch_cli::PatchCommand::Apply(_))
-    ) {
-        return rgit_core::write::LocalRepository::with_checkout_directory(&directory, || {
-            run_command(cli, directory.clone(), out, err)
-        })?;
-    }
-    if matches!(
-        cli.command,
-        Command::Core(CoreCommand::Status(_))
-            | Command::Workflow(WorkflowCommand::Add(_))
-            | Command::Listing(ergonomics_cli::ListingCommand::LsFiles(_))
-    ) || matches!(&cli.command, Command::MetadataQuery(meta) if meta.is_check_ignore())
-    {
-        rgit_core::store::ignore::with_config(
-            directory.clone(),
-            cli.options.config_overrides.clone(),
-            || run_command(cli, directory, out, err),
-        )
-    } else {
-        run_command(cli, directory, out, err)
-    }
+    rgit_core::write::LocalRepository::with_checkout_directory(directory.clone(), || {
+        if matches!(
+            cli.command,
+            Command::Core(CoreCommand::Status(_))
+                | Command::Workflow(WorkflowCommand::Add(_))
+                | Command::Listing(ergonomics_cli::ListingCommand::LsFiles(_))
+        ) || matches!(&cli.command, Command::MetadataQuery(meta) if meta.is_check_ignore())
+        {
+            rgit_core::store::ignore::with_config(
+                directory.clone(),
+                cli.options.config_overrides.clone(),
+                || run_command(cli, directory, out, err),
+            )
+        } else {
+            run_command(cli, directory, out, err)
+        }
+    })
 }
 
 fn run_command(

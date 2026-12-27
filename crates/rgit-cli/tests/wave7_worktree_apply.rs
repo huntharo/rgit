@@ -251,26 +251,37 @@ fn merge_actions_match_git_in_both_logs() -> Result {
 #[cfg(all(feature = "failpoints", debug_assertions))]
 #[test]
 fn publishing_recovery_keeps_the_octopus_action_once() -> Result {
-    for (hash, refs) in [("sha1", "files"), ("sha256", "reftable")] {
-        let dir = init(hash, refs)?;
-        let root = dir.path();
-        merge_fixture(root)?;
-        let args = ["merge", "-m", "custom", "feat", "extra"];
-        git(root, &args)?;
-        let expected = merge_logs(root)?;
-        git(root, &["reset", "--hard", "-q", "base"])?;
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
-            .current_dir(root)
-            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("RGIT_FAILPOINT", "integration.after-index:error")
-            .args(args)
-            .output()?;
-        assert!(!out.status.success(), "{out:?}");
-        assert_ne!(merge_logs(root)?, expected);
-        ok(root, &["merge", "--continue"])?;
-        assert_eq!(merge_logs(root)?, expected);
-        git(root, &["fsck", "--strict"])?;
+    use crate::lifecycle_support::crash::crash;
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let dir = init(hash, refs)?;
+            let root = dir.path();
+            merge_fixture(root)?;
+            let args = ["merge", "-m", "custom", "feat", "extra"];
+            git(root, &args)?;
+            let expected = merge_logs(root)?;
+            for cut in ["integration.after-index", "integration.after-ref"] {
+                git(root, &["reset", "--hard", "-q", "base"])?;
+                let history =
+                    |name| git(root, &["reflog", "show", "--format=%gs", name]).map(|o| o.stdout);
+                let before = [history("HEAD")?, history("main")?];
+                crash(root, &args, cut)?;
+                assert_eq!(
+                    merge_logs(root)? == expected,
+                    cut == "integration.after-ref",
+                    "{hash} {refs} {cut}"
+                );
+                ok(root, &["merge", "--continue"])?;
+                for (i, name) in ["HEAD", "main"].into_iter().enumerate() {
+                    assert_eq!(
+                        history(name)?,
+                        [expected[i].as_slice(), &before[i]].concat(),
+                        "{hash} {refs} {cut} {name}"
+                    );
+                }
+                git(root, &["fsck", "--strict"])?;
+            }
+        }
     }
     Ok(())
 }
@@ -441,19 +452,18 @@ fn apply_recovery_uses_only_the_original_selection() -> Result {
     for hash in ["sha1", "sha256"] {
         let dir = patch_fixture(hash)?;
         let root = dir.path();
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
-            .current_dir(root)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
-            .env("RGIT_FAILPOINT", "apply.worktree-published:error")
-            .args([
+        crate::lifecycle_support::crash::crash(
+            root,
+            &[
                 "apply",
                 "--index",
+                "--exclude=dir/deep/*",
                 "--include=dir/y.txt",
+                "--exclude=*",
                 ".git/selection.patch",
-            ])
-            .output()?;
-        assert_eq!(out.status.code(), Some(128), "{out:?}");
+            ],
+            "apply.worktree-published",
+        )?;
         assert!(root.join(".git/rgit-apply").is_file());
         assert_eq!(fs::read(root.join("dir/y.txt"))?, b"new dir/y.txt\n");
         fs::write(root.join("a.txt"), b"edit after interruption\n")?;
@@ -521,5 +531,130 @@ fn checkout_directory_is_scoped_to_one_invocation() -> Result {
     ok(root, &["switch", "dirside"])?;
     ok(root, &["switch", "main"])?;
     assert!(!root.join("item").exists());
+    Ok(())
+}
+
+#[test]
+fn directory_to_file_preserves_the_invocation_directory_before_writes() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash, "files")?;
+        let root = dir.path();
+        fs::write(root.join("item"), b"file")?;
+        git(root, &["add", "item"])?;
+        git(root, &["commit", "-qm", "file"])?;
+        git(root, &["switch", "-qc", "nested"])?;
+        fs::remove_file(root.join("item"))?;
+        fs::create_dir_all(root.join("item/sub"))?;
+        fs::write(root.join("item/sub/tracked"), b"leaf")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "directory"])?;
+        let index = fs::read(root.join(".git/index"))?;
+        for cwd in ["item", "item/sub"] {
+            for command in ["checkout", "switch"] {
+                let out = rgit(&root.join(cwd), &[command, "main"])?;
+                assert_eq!(out.status.code(), Some(1), "{hash} {cwd} {command} {out:?}");
+                assert_eq!(fs::read(root.join("item/sub/tracked"))?, b"leaf");
+                assert_eq!(fs::read(root.join(".git/index"))?, index);
+                assert!(!root.join(".git/checkout-projection.rgit").exists());
+                assert_eq!(
+                    git(root, &["branch", "--show-current"])?.stdout,
+                    b"nested\n"
+                );
+            }
+        }
+        ok(root, &["switch", "main"])?;
+        assert_eq!(fs::read(root.join("item"))?, b"file");
+    }
+    Ok(())
+}
+
+#[test]
+fn seeded_projection_merge_and_filter_oracle() -> Result {
+    use crate::w50_read_hotspot_audit::{SplitMix64, runs};
+    for seed in 0..runs(2)? {
+        let mut rng = SplitMix64(0xb701 + seed);
+        let hash = ["sha1", "sha256"][seed as usize % 2];
+        let dir = patch_fixture(hash)?;
+        let root = dir.path();
+        let rules = [
+            "--include=*.txt",
+            "--exclude=dir/*",
+            "--include=x.h",
+            "--exclude=*.h",
+            "--include=dir/?eep/*",
+            "--include=*",
+        ];
+        let mut apply = vec!["apply", "--numstat"];
+        for _ in 0..2 + rng.below(6) {
+            apply.push(rules[rng.below(rules.len())]);
+        }
+        apply.push(".git/selection.patch");
+        crate::support::same(root, &apply)?;
+
+        let replace = rng.chance(50);
+        if replace {
+            fs::write(root.join("item"), b"file")?;
+            git(root, &["add", "item"])?;
+            git(root, &["commit", "-qm", "file"])?;
+            fs::remove_file(root.join("item"))?;
+        }
+        dirside(root)?;
+        let args = [if rng.chance(50) { "checkout" } else { "switch" }, "main"];
+        fs::write(root.join("a.txt"), format!("dirty {seed}"))?;
+        if rng.chance(50) {
+            git(root, &["add", "a.txt"])?;
+        }
+        let expected = git_command(root).args(args).output()?;
+        assert_eq!(expected.status.code(), Some(1), "seed={seed}");
+        assert_eq!(
+            rgit(root, &args)?.status.code(),
+            expected.status.code(),
+            "seed={seed}"
+        );
+        assert_eq!(
+            fs::read(root.join("a.txt"))?,
+            format!("dirty {seed}").as_bytes()
+        );
+        git(root, &["reset", "--hard", "-q"])?;
+        let snapshot = || -> Result<_> {
+            Ok((
+                git(root, &["ls-files", "--stage"])?.stdout,
+                [
+                    "item",
+                    "item/sub",
+                    "keep/ignored",
+                    "keep/untracked",
+                    "keep/prune",
+                ]
+                .map(|p| root.join(p).is_dir()),
+                fs::read(root.join("item")).ok(),
+                fs::read(root.join("keep/untracked/extra"))?,
+                fs::read(root.join("keep/ignored/file.ignored"))?,
+            ))
+        };
+        git(root, &args)?;
+        let expected = snapshot()?;
+        git(root, &["switch", "-q", "dirside"])?;
+        ok(root, &args)?;
+        assert_eq!(snapshot()?, expected, "seed={seed} {args:?}");
+
+        merge_fixture(root)?;
+        let mut merge = match rng.below(4) {
+            0 => vec!["merge"],
+            1 => vec!["merge", "--no-ff", "-s", "ort", "-m", "ort"],
+            2 => vec!["merge", "-s", "ours", "-m", "ours"],
+            _ => vec!["merge", "-m", "octopus", "extra"],
+        };
+        merge.push(if rng.chance(50) {
+            "feat"
+        } else {
+            "refs/heads/feat"
+        });
+        git(root, &merge)?;
+        let expected = merge_logs(root)?;
+        git(root, &["reset", "--hard", "-q", "base"])?;
+        ok(root, &merge)?;
+        assert_eq!(merge_logs(root)?, expected, "seed={seed} {merge:?}");
+    }
     Ok(())
 }

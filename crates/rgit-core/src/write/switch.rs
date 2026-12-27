@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Write},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -43,25 +44,21 @@ mod images;
 pub(super) use images::Images;
 
 thread_local! {
-    static CHECKOUT_DIRECTORY: std::cell::Cell<Option<FileId>> = const { std::cell::Cell::new(None) };
+    static CHECKOUT_DIRECTORY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 impl LocalRepository {
-    /// Keep the caller's effective working directory even if projection
-    /// empties it. A CLI invocation can have its own cwd without chdir.
-    pub fn with_checkout_directory<T>(
-        directory: &std::path::Path,
-        operation: impl FnOnce() -> T,
-    ) -> Result<T, Error> {
-        struct Restore(Option<FileId>);
+    /// Scope the effective working directory to one invocation. Open it
+    /// only for a projection that might actually remove directories.
+    pub fn with_checkout_directory<T>(directory: PathBuf, operation: impl FnOnce() -> T) -> T {
+        struct Restore(Option<PathBuf>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                CHECKOUT_DIRECTORY.set(self.0);
+                CHECKOUT_DIRECTORY.replace(self.0.take());
             }
         }
-        let id = Anchor::open(directory, Root::Worktree)?.id()?;
-        let _restore = Restore(CHECKOUT_DIRECTORY.replace(Some(id)));
-        Ok(operation())
+        let _restore = Restore(CHECKOUT_DIRECTORY.replace(Some(directory)));
+        operation()
     }
 }
 
@@ -1557,6 +1554,7 @@ const HELD_LIMIT: usize = 48;
 type Held = BTreeMap<Vec<u8>, Anchor>;
 
 pub(super) struct Checkout {
+    invocation: Option<FileId>,
     db: ObjectDatabase,
     images: Images,
     write: BTreeMap<Vec<u8>, Change>,
@@ -2194,6 +2192,7 @@ impl Checkout {
             check_attribute_config(repo)?;
         }
         let mut plan = Self {
+            invocation: None,
             db: db.checkout_reader(),
             images,
             write: BTreeMap::new(),
@@ -2941,6 +2940,26 @@ impl Checkout {
                 _ => return Err(WorkflowError::ChangedPath(path).into()),
             }
         }
+        if !self.remove.is_empty()
+            || !self.directories.is_empty()
+            || !self.replaced_modules.is_empty()
+        {
+            let id = CHECKOUT_DIRECTORY.with_borrow(|cwd| {
+                Anchor::open(cwd.as_deref().unwrap_or(Path::new(".")), Root::Worktree)?.id()
+            })?;
+            // Mandatory directory-to-file replacements run before optional
+            // pruning. Refuse them here, before unlinking even the first leaf.
+            for path in self.directories.iter().chain(self.replaced_modules.keys()) {
+                if self
+                    .observed
+                    .get(path)
+                    .is_some_and(|m| m.is_some_and(|m| m.id == id))
+                {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                }
+            }
+            self.invocation = Some(id);
+        }
         Ok(must_match)
     }
 
@@ -3326,7 +3345,7 @@ impl Checkout {
             if expected.kind != Kind::Dir
                 || self.directories.contains(path)
                 || self.gitlinks.contains(path)
-                || Some(expected.id) == CHECKOUT_DIRECTORY.get()
+                || Some(expected.id) == self.invocation
             {
                 continue;
             }
@@ -4800,6 +4819,7 @@ fn checkout_observations_share_ancestors_within_each_barrier() -> Result<(), Err
     let mut previous = None;
     for count in [10, 100, 1000] {
         let mut plan = Checkout {
+            invocation: None,
             db: ObjectDatabase::open(&root, HashKind::Sha1)?,
             images: Images::default(),
             write: BTreeMap::new(),
@@ -4852,6 +4872,7 @@ mod directory_replacement_tests {
         targets: &[Vec<u8>],
     ) -> Result<Checkout, Error> {
         Ok(Checkout {
+            invocation: None,
             db: ObjectDatabase::open(root, HashKind::Sha1)?,
             images: Images::default(),
             write: targets
