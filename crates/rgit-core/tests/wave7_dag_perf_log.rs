@@ -79,7 +79,7 @@ fn options(count: usize, order: Order, diff: HistoryDiff) -> HistoryOptions<'sta
 #[test]
 fn bounded_reverse_streaming_names_and_log_prefixes() -> Result {
     let mut totals = Vec::new();
-    for n in [10, 100] {
+    for n in [32, 64, 128, 320] {
         let dir = tempfile::tempdir()?;
         let repo = build(dir.path(), n)?;
         let head = repo.resolve(BStr::new(b"HEAD"))?;
@@ -139,14 +139,17 @@ fn bounded_reverse_streaming_names_and_log_prefixes() -> Result {
         }
         totals.push(total);
     }
-    assert!(totals[0] > 0 && totals[1] <= totals[0] * 2, "{totals:?}");
+    assert!(
+        totals[0] > 0 && totals.iter().all(|&v| v <= totals[0] * 2),
+        "{totals:?}"
+    );
     Ok(())
 }
 
 #[test]
 fn tag_distance_and_split_merge_use_independent_parent_model() -> Result {
     let mut visits = Vec::new();
-    for n in [10, 100] {
+    for n in [32, 64, 128, 320] {
         let dir = tempfile::tempdir()?;
         let repo = build(dir.path(), n)?;
         let head = repo.resolve(BStr::new(b"HEAD"))?;
@@ -190,7 +193,7 @@ fn tag_distance_and_split_merge_use_independent_parent_model() -> Result {
             assert_eq!(entry.files[0].status, b'M');
         }
     }
-    assert!(visits[0] > 0 && visits[1] <= 10 * visits[0]);
+    assert!(visits[0] > 0 && visits[3] <= 10 * visits[0]);
     Ok(())
 }
 
@@ -353,5 +356,23 @@ fn large_graph_named_pages_skip_the_graph_but_date_order_checks_it() -> Result {
             assert!(page.iter().map(|entry| entry.id).eq(ids.iter().copied()));
         }
     }
+    // Even when structural validation overlaps the checksum, a bad
+    // trailer must veto the result before exposing the first page.
+    let mut damaged = std::fs::read(&file)?;
+    *damaged.last_mut().ok_or("empty graph")? ^= 1;
+    std::fs::rename(&file, file.with_extension("saved"))?;
+    std::fs::write(&file, damaged)?;
+    let repo = Repository::discover_history(root)?;
+    assert!(
+        repo.history_with_diff_filter(
+            &[BStr::new(b"v6.18")],
+            options(5, Order::Date, HistoryDiff::None),
+            None,
+            None,
+            MergeDiff::Ordinary,
+        )
+        .is_err(),
+        "date order accepted a bad graph checksum"
+    );
     Ok(())
 }

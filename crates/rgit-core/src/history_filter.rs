@@ -1939,9 +1939,11 @@ impl Repository {
         {
             return Ok(None);
         }
-        // Path-limited walks report a damaged graph. The others can do
-        // without one.
-        let optional = anywhere && (paths.is_empty() || options.follow);
+        // Report damage for date-ordered pages regardless of graph size,
+        // just as for path-limited walks.
+        let optional = anywhere
+            && order != crate::rev_list::Order::Date
+            && (paths.is_empty() || options.follow);
         let damaged = |error: &crate::store::Error| {
             use crate::store::Error as Store;
             matches!(error, Store::Malformed("missing commit-graph chain layer"))

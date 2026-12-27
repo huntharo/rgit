@@ -234,15 +234,7 @@ impl Repository {
             let graph = if self.config_bool("core.commitgraph")? == Some(false) {
                 None
             } else {
-                match WalkGraph::load(&self.common_anchor()?.sub(b"objects")?, self.object_hash()) {
-                    Ok(graph) => graph,
-                    Err(
-                        crate::store::Error::Malformed(_)
-                        | crate::store::Error::Checksum(_)
-                        | crate::store::Error::GenerationMismatch(_),
-                    ) => None,
-                    Err(error) => return Err(error.into()),
-                }
+                WalkGraph::load(&self.common_anchor()?.sub(b"objects")?, self.object_hash())?
             };
             if let Some(graph) = graph {
                 let min = targets

@@ -263,7 +263,13 @@ impl Repository {
         }
         let mut labels = self.filtered_decorations(style, filter)?;
         for entry in history {
-            entry.decorations = labels.remove(&entry.id).unwrap_or_default();
+            // Separate merge sections share a commit and its decorations.
+            entry.decorations = if entry.diff.from_parent.is_some() {
+                labels.get(&entry.id).cloned()
+            } else {
+                labels.remove(&entry.id)
+            }
+            .unwrap_or_default();
         }
         Ok(())
     }

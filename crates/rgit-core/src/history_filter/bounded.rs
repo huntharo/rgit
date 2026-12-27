@@ -97,16 +97,8 @@ impl crate::Repository {
                     if self.has_history_overrides(&common, limits)? || objects.has_replacements() {
                         return Ok(None);
                     }
-                    let rows = match WalkGraph::load(&store, self.object_hash()) {
-                        Ok(Some(rows)) => rows,
-                        // Preserve the standard walk's optional-graph fallback.
-                        Ok(None)
-                        | Err(
-                            crate::store::Error::Malformed(_)
-                            | crate::store::Error::Checksum(_)
-                            | crate::store::Error::GenerationMismatch(_),
-                        ) => return Ok(None),
-                        Err(error) => return Err(error.into()),
+                    let Some(rows) = WalkGraph::load(&store, self.object_hash())? else {
+                        return Ok(None);
                     };
                     return self.history_walk_graph(
                         &rows,
