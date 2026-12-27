@@ -186,6 +186,49 @@ fn no_commit_then_git_reset_or_checkout_allows_other_writers() -> Result {
 }
 
 #[test]
+fn sparse_projection_remains_editable_by_git_across_cycles() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    history(root, "sha1")?;
+    fs::create_dir(root.join("sub"))?;
+    commit(root, "sub/tracked", "contents")?;
+    git(root, &["sparse-checkout", "init", "--cone"])?;
+    git(root, &["sparse-checkout", "disable"])?;
+    git(
+        root,
+        &["config", "--worktree", "test.sparseCheckout", "unrelated"],
+    )?;
+    // Simulate a duplicate written by a previous version.
+    git(
+        root,
+        &[
+            "config",
+            "--worktree",
+            "--add",
+            "core.sparseCheckout",
+            "false",
+        ],
+    )?;
+    for _ in 0..2 {
+        succeeds(root, &["sparse-checkout", "init", "--cone"])?;
+        assert!(!root.join("sub/tracked").exists());
+        for key in ["core.sparseCheckout", "core.sparseCheckoutCone"] {
+            assert_eq!(
+                git(root, &["config", "--worktree", "--get-all", key])?.stdout,
+                b"true\n"
+            );
+        }
+        git(root, &["sparse-checkout", "disable"])?;
+        assert_eq!(fs::read(root.join("sub/tracked"))?, b"contents\n");
+        assert_eq!(
+            git(root, &["config", "--worktree", "test.sparseCheckout"])?.stdout,
+            b"unrelated\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn external_reset_of_reftable_replay_requires_matching_recovery_copy() -> Result {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
