@@ -234,6 +234,7 @@ mod wave6_mbt;
 mod wave6_parity;
 mod wave6_parsers;
 mod wave6_scaling;
+mod wave6_status_restore_worktree;
 mod wave6c_audit;
 mod wave7b_audit;
 mod wave8b_audit;
