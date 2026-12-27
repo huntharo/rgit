@@ -1,5 +1,5 @@
 //! C Git oracles on both checked-out trees and standalone, index-free bare clones.
-use crate::support::{Result, git, rgit, same};
+use crate::support::{Result, git, git_command, rgit, same};
 use std::{fs, path::Path};
 
 fn init(root: &Path, hash: &str) -> Result {
@@ -122,5 +122,95 @@ fn blame_width_depends_on_visible_markers_and_object_format() -> Result {
             }
         }
     }
+    Ok(())
+}
+
+fn compare(expected: &Path, actual: &Path, args: &[&str]) -> Result {
+    let reference = git_command(expected).args(args).output()?;
+    let output = rgit(actual, args)?;
+    assert_eq!(
+        output.status.code(),
+        reference.status.code(),
+        "{args:?} {output:?}"
+    );
+    assert_eq!(output.stdout, reference.stdout, "{args:?}");
+    assert_eq!(output.stderr, reference.stderr, "{args:?}");
+    Ok(())
+}
+
+#[test]
+fn quiet_mutations_preserve_results_and_requested_output() -> Result {
+    for quiet in ["-q", "--quiet"] {
+        let reference = tempfile::tempdir()?;
+        let actual = tempfile::tempdir()?;
+        let (a, b) = (reference.path(), actual.path());
+        for root in [a, b] {
+            init(root, "sha1")?;
+            fs::write(root.join("file"), "base\n")?;
+            commit(root, "base")?;
+            git(root, &["branch", "old"])?;
+            fs::write(root.join("second"), "next\n")?;
+            commit(root, "second")?;
+            fs::write(root.join("file"), "dirty\n")?;
+        }
+        for args in [
+            &["checkout", quiet][..],
+            &["checkout", quiet, "old"],
+            &["branch", quiet],
+            &["branch", quiet, "--show-current"],
+            &["branch", quiet, "--track", "topic", "main"],
+            &["branch", quiet, "-D", "topic"],
+            &["stash", "push", quiet, "-m", "saved"],
+            &["stash", "push", quiet],
+            &["merge", quiet, "--ff-only", "--progress", "main"],
+            &["merge", quiet, "main"],
+            &["checkout", quiet, "-b", "created"],
+            &["branch", quiet, "--show-current"],
+            &["checkout", quiet, "--orphan", "unborn"],
+            &["checkout", quiet, "created"],
+        ] {
+            compare(a, b, args)?;
+        }
+        for args in [
+            &["rev-parse", "HEAD", "old", "created", "stash^{tree}"][..],
+            &["status", "--porcelain"],
+            &["branch", "--list"],
+        ] {
+            assert_eq!(git(a, args)?.stdout, git(b, args)?.stdout, "{args:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bare_quiet_branch_keeps_listing_and_errors() -> Result {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path(), "sha1")?;
+    fs::write(tmp.path().join("file"), "base")?;
+    commit(tmp.path(), "base")?;
+    let a = clone_bare(tmp.path())?;
+    let b = clone_bare(tmp.path())?;
+    for args in [
+        &["branch", "-q", "topic"][..],
+        &["branch", "--quiet"],
+        &["branch", "-q", "-d", "topic"],
+        &["merge", "-q", "main"],
+        &["checkout", "-q"],
+        &["stash", "push", "--quiet"],
+    ] {
+        compare(a.path(), b.path(), args)?;
+    }
+    // The existing deletion diagnostic spells out the full ref. Quiet
+    // must keep it, with Git's nonzero status and no standard output.
+    let args = ["branch", "--quiet", "-d", "missing"];
+    let reference = git_command(a.path()).args(args).output()?;
+    let output = rgit(b.path(), &args)?;
+    assert_eq!(output.status.code(), reference.status.code());
+    assert_eq!(output.stdout, reference.stdout);
+    assert!(!output.stderr.is_empty());
+    assert_eq!(
+        output.stderr,
+        rgit(b.path(), &["branch", "-d", "missing"])?.stderr
+    );
     Ok(())
 }

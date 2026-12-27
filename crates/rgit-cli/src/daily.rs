@@ -378,6 +378,8 @@ pub struct Stash {
 
 #[derive(Args)]
 struct StashPush {
+    #[arg(short, long)]
+    quiet: bool,
     /// Save only changes already added to the index.
     #[arg(short = 'S', long)]
     staged: bool,
@@ -1319,9 +1321,11 @@ fn stash(
                 .into());
             }
             if let Some((summary, path)) = error.staged_stash_conflict() {
-                out.write_all(b"Saved working directory and index state ")?;
-                out.write_all(summary)?;
-                out.write_all(b"\n")?;
+                if !options.quiet {
+                    out.write_all(b"Saved working directory and index state ")?;
+                    out.write_all(summary)?;
+                    out.write_all(b"\n")?;
+                }
                 return Err(crate::PathspecReport {
                     message: format!(
                         "error: {}: patch does not apply\nCannot remove worktree changes",
@@ -1362,7 +1366,11 @@ fn stash(
             message.push_str("Did you forget to 'git add'?");
             return Err(crate::PathspecReport { message, code: 128 }.into());
         }
-        if let Some(summary) = result? {
+        let saved = result?;
+        if options.quiet {
+            return Ok(());
+        }
+        if let Some(summary) = saved {
             out.write_all(b"Saved working directory and index state ")?;
             out.write_all(&summary)?;
             out.write_all(b"\n")?;
@@ -1373,7 +1381,8 @@ fn stash(
     };
     let top = &args.options;
     if args.command.is_some()
-        && (top.file.pathspec_from_file.is_some()
+        && (top.quiet
+            || top.file.pathspec_from_file.is_some()
             || top.file.pathspec_file_nul
             || top.patch
             || top.staged
