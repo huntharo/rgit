@@ -1746,6 +1746,8 @@ fn dispatch_args(
                 if error.use_stderr()
                     && subcommand_index(&argv).is_none_or(|i| {
                         global::unknown_option(&argv[..i])
+                            || (error.kind() == clap::error::ErrorKind::UnknownArgument
+                                && matches!(argv[i].to_str(), Some("diff" | "show" | "log")))
                             || matches!(
                                 argv[i].to_str(),
                                 Some(
