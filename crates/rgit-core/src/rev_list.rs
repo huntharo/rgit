@@ -550,7 +550,7 @@ impl CommitSet {
 }
 
 /// Whether a graph row repeats the date, tree and parents of its commit.
-fn row_matches(
+pub(crate) fn row_matches(
     graph: &WalkGraph,
     hash: crate::store::HashKind,
     pos: u32,

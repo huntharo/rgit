@@ -144,6 +144,10 @@ pub(crate) fn run(repo: &Repository, listing: &Listing<'_>, out: &mut impl Write
     for warning in warnings {
         use rgit_core::ref_format::RefWarning;
         let (kind, name) = match warning {
+            RefWarning::NonCommit(id, kind) => {
+                diagnostic!("error: object {id} is a {kind}, not a commit");
+                continue;
+            }
             RefWarning::BadName(name) => ("ref with broken name", name),
             RefWarning::Broken(name) => ("broken ref", name),
         };

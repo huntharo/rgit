@@ -6,6 +6,7 @@
 //! selects, filters and sorts references; and rendering evaluates each atom
 //! against one reference. Callers own presentation of the returned rows.
 
+mod divergence;
 mod width;
 pub use width::display_width;
 
@@ -36,6 +37,7 @@ impl std::error::Error for MalformedFormat {}
 
 pub enum RefWarning {
     BadName(Vec<u8>),
+    NonCommit(ObjectId, ObjectKind),
     Broken(Vec<u8>),
 }
 
@@ -1489,6 +1491,20 @@ impl Repository {
             config,
         };
 
+        // A comparison used by the sort must be available for every
+        // candidate. Otherwise defer the graph walk until after --count.
+        let sort_counts = query.sort.iter().any(|key| {
+            matches!(
+                key.atom.field,
+                Field::AheadBehind(_)
+                    | Field::Upstream(Tracking::Track { .. } | Tracking::TrackShort)
+                    | Field::Push(Tracking::Track { .. } | Tracking::TrackShort)
+            )
+        });
+        if sort_counts {
+            context.prepare_counts(query, &candidates, candidates.len(), warnings)?;
+        }
+
         // The comparator already uses the full reference name as its
         // final tie-breaker. Avoid a duplicate key allocation per row.
         // Ascending full names sort by the name itself, so they need no
@@ -1591,6 +1607,9 @@ impl Repository {
             context.objects.batch_headers(&ids, &mut context.headers)?;
         }
         let count = candidates.len().min(limit);
+        if !sort_counts {
+            context.prepare_counts(query, &candidates, count, warnings)?;
+        }
         let mut output = RefRows {
             bytes: Vec::with_capacity(count.saturating_mul(96)),
             ends: Vec::with_capacity(count),
@@ -1851,36 +1870,32 @@ impl Context<'_> {
         }
     }
 
+    fn tracking_id(&self, tracking: &[u8]) -> Result<Option<ObjectId>, Error> {
+        let other = match &self.refs {
+            Some(view) => view.exact_ref_id(tracking),
+            None => self.repo.inner.exact_ref_id(tracking),
+        };
+        match other {
+            Ok(id) => Ok(id.map(ObjectId::from)),
+            Err(crate::store::Error::MissingRef(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn track(
         &mut self,
         candidate: &Candidate<'_>,
         tracking: &[u8],
         style: Tracking,
     ) -> Result<Vec<u8>, Error> {
-        let other = match &self.refs {
-            Some(view) => view.exact_ref_id(tracking),
-            None => self.repo.inner.exact_ref_id(tracking),
-        };
-        let Some(other) = (match other {
-            Ok(id) => id,
-            Err(crate::store::Error::MissingRef(_)) => None,
-            Err(error) => return Err(error.into()),
-        }) else {
+        let Some(other) = self.tracking_id(tracking)? else {
             return Ok(match style {
                 Tracking::Track { brackets: true } => b"[gone]".to_vec(),
                 Tracking::Track { brackets: false } => b"gone".to_vec(),
                 _ => Vec::new(),
             });
         };
-        let key = (candidate.id, other.into());
-        let (ahead, behind) = match self.ahead_behind.get(&key) {
-            Some(value) => *value,
-            None => {
-                let value = self.repo.ahead_behind(candidate.id, other.into())?;
-                self.ahead_behind.insert(key, value);
-                value
-            }
-        };
+        let (ahead, behind) = self.counts((candidate.id, other))?;
         Ok(match style {
             Tracking::TrackShort => match (ahead, behind) {
                 (0, 0) => b"=".to_vec(),
@@ -1905,31 +1920,30 @@ impl Context<'_> {
         })
     }
 
+    fn destination(&self, candidate: &Candidate<'_>, push: bool) -> Option<Destination> {
+        if candidate.label.is_some() {
+            return None;
+        }
+        let branch = candidate.name.strip_prefix(b"refs/heads/")?;
+        if push {
+            return Some(self.push(branch));
+        }
+        let (remote, merge, tracking) = self.upstream(branch)?;
+        Some(Destination {
+            remote: Some(remote),
+            remote_ref: Some(merge),
+            tracking: Some(tracking),
+        })
+    }
+
     fn tracking_value(
         &mut self,
         candidate: &Candidate<'_>,
         style: Tracking,
         push: bool,
     ) -> Result<Vec<u8>, Error> {
-        let Some(branch) = candidate
-            .label
-            .is_none()
-            .then(|| candidate.name.strip_prefix(b"refs/heads/"))
-            .flatten()
-        else {
+        let Some(destination) = self.destination(candidate, push) else {
             return Ok(Vec::new());
-        };
-        let destination = if push {
-            self.push(branch)
-        } else {
-            match self.upstream(branch) {
-                Some((remote, merge, tracking)) => Destination {
-                    remote: Some(remote),
-                    remote_ref: Some(merge),
-                    tracking: Some(tracking),
-                },
-                None => return Ok(Vec::new()),
-            }
         };
         let Destination {
             remote,
@@ -2037,19 +2051,11 @@ impl Context<'_> {
                         id
                     }
                 };
-                let direct = self.direct(candidate, row)?.kind;
-                let id = match self.peeled(candidate, row)? {
-                    Some((object, id)) if object.kind == ObjectKind::Commit => id,
-                    None if direct == ObjectKind::Commit => candidate.id,
-                    _ => return Ok(Vec::new()),
-                };
-                let counts = self.ahead_behind.entry((id, base));
-                let (ahead, behind) = match counts {
-                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        *entry.insert(self.repo.ahead_behind(id, base)?)
-                    }
-                };
+                let id = self.peeled_id(candidate, row)?.unwrap_or(candidate.id);
+                if self.metadata(id)?.0 != ObjectKind::Commit {
+                    return Ok(Vec::new());
+                }
+                let (ahead, behind) = self.counts((id, base))?;
                 return Ok(format!("{ahead} {behind}").into_bytes());
             }
             Field::Head => {

@@ -44,7 +44,7 @@ struct Loose {
 
 /// Commit-graph rows, followed by the reachable commits newer than the file.
 /// The file is closed under parents, so no row leads back to a loose commit.
-pub(super) struct LogGraph<'g> {
+pub(crate) struct LogGraph<'g> {
     rows: &'g WalkGraph,
     base: u32,
     loose: Vec<Loose>,
@@ -52,7 +52,7 @@ pub(super) struct LogGraph<'g> {
 }
 
 impl<'g> LogGraph<'g> {
-    pub(super) fn new(rows: &'g WalkGraph) -> Self {
+    pub(crate) fn new(rows: &'g WalkGraph) -> Self {
         Self {
             rows,
             base: rows.len() as u32,
@@ -92,6 +92,19 @@ impl<'g> LogGraph<'g> {
         hash: HashKind,
         limits: GraphLimits,
     ) -> Result<Vec<u32>, Error> {
+        self.load_with_overrides(roots, objects, hash, limits, None)
+    }
+
+    /// Ref comparisons also share the unindexed suffix, including for
+    /// shallow repositories where the stored graph must be empty.
+    pub(crate) fn load_with_overrides(
+        &mut self,
+        roots: &[ObjectId],
+        objects: &mut InspectionObjects,
+        hash: HashKind,
+        limits: GraphLimits,
+        mut overrides: Option<&mut crate::graph::ParentOverrides>,
+    ) -> Result<Vec<u32>, Error> {
         let positions = roots.iter().map(|&id| self.admit(id)).collect();
         let mut next = 0;
         let mut edges = 0usize;
@@ -111,7 +124,11 @@ impl<'g> LogGraph<'g> {
             if edges > limits.max_parent_links {
                 return Err(limit_exceeded());
             }
-            let parents = commit.parents.iter().map(|&id| self.admit(id)).collect();
+            let parents = match overrides.as_mut() {
+                Some(cuts) => cuts.take_parents(id, commit.parents),
+                None => commit.parents,
+            };
+            let parents = parents.into_iter().map(|id| self.admit(id)).collect();
             self.loose[next] = Loose {
                 id,
                 tree: commit.tree,
@@ -123,6 +140,18 @@ impl<'g> LogGraph<'g> {
         }
         self.rank_loose()?;
         Ok(positions)
+    }
+
+    /// Entry points where the walk switches from objects to indexed edges.
+    pub(crate) fn indexed_entries<'a>(
+        &'a self,
+        roots: &'a [u32],
+    ) -> impl Iterator<Item = u32> + 'a {
+        roots
+            .iter()
+            .chain(self.loose.iter().flat_map(|node| &node.parents))
+            .copied()
+            .filter(|&pos| pos < self.base)
     }
 
     /// Rank loose commits above every row and each one above its parents.
@@ -160,7 +189,7 @@ impl<'g> LogGraph<'g> {
         self.loose.get(pos.checked_sub(self.base)? as usize)
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.base as usize + self.loose.len()
     }
 
@@ -181,7 +210,7 @@ impl<'g> LogGraph<'g> {
         }
     }
 
-    pub(super) fn parents(&self, pos: u32) -> Parents<'_> {
+    pub(crate) fn parents(&self, pos: u32) -> Parents<'_> {
         self.loose(pos).map_or_else(
             || self.rows.parents(pos),
             |commit| Parents::Many(&commit.parents),
@@ -189,7 +218,7 @@ impl<'g> LogGraph<'g> {
     }
 
     /// Strictly greater than the rank of every parent.
-    fn rank(&self, pos: u32) -> Result<u64, Error> {
+    pub(crate) fn rank(&self, pos: u32) -> Result<u64, Error> {
         match self.loose(pos) {
             Some(commit) => Ok(commit.rank),
             None => Ok(self.rows.rank(pos)?),
@@ -202,7 +231,7 @@ impl<'g> LogGraph<'g> {
     }
 
     /// Saturated levels tie, so they cannot order a walk.
-    fn saturated(&self, pos: u32) -> bool {
+    pub(crate) fn saturated(&self, pos: u32) -> bool {
         pos < self.base && !self.rows.uses_v2() && self.rows.level(pos) == MAX_LEVEL
     }
 }
