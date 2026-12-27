@@ -1,5 +1,5 @@
 //! Wave 6 Linux reproducers on independent repositories.
-use crate::support::{Result, git, same};
+use crate::support::{Result, git, rgit, same};
 use std::fs;
 
 fn history(hash: &str) -> Result<tempfile::TempDir> {
@@ -96,6 +96,94 @@ fn revision_masks_compose_in_argument_order() -> Result {
         &["rev-parse", "--sq", "^HEAD", "HEAD", "--", "--"],
     ] {
         same(root, args)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn config_edits_match_disk_bytes_and_diagnostics() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q"])?;
+    let path = root.join(".git/config");
+    let mut initial = fs::read(&path)?;
+    initial.extend_from_slice(b"# lead\n[multi] # header\n  k = v1\n; between\n  keep = x # keep\n  k = v.2\n[multi \"Case\"]\n k = v1\n[multi]\n k = v12\n k = v.2\n# end\n[other]\n x = a\n");
+    for args in [
+        &["config", "--replace-all", "multi.k", "v3"][..],
+        &["config", "--replace-all", "multi.k", "x # y", "^v1"],
+        &["config", "--replace-all", "multi.k", "v3", "!^v1"],
+        &["config", "--replace-all", "multi.k", "v3", "absent"],
+        &["config", "--replace-all", "other.new", "a b"],
+        &["config", "--replace-all", "fresh.Sub.k", " x "],
+        &[
+            "config",
+            "--fixed-value",
+            "--replace-all",
+            "multi.k",
+            "v3",
+            "v.2",
+        ],
+        &["config", "--replace-all", "multi.k", "bad", "["],
+        &["config", "--rename-section", "multi", "multi2"],
+        &[
+            "config",
+            "--rename-section",
+            "multi.Case",
+            "new.Case with dots.x",
+        ],
+        &["config", "--rename-section", "multi.case", "new"],
+        &["config", "--rename-section", "absent", "new"],
+        &["config", "--rename-section", "multi", "bad name"],
+    ] {
+        fs::write(&path, &initial)?;
+        let expected = crate::support::git_command(root).args(args).output()?;
+        let bytes = fs::read(&path)?;
+        fs::write(&path, &initial)?;
+        let actual = rgit(root, args)?;
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{args:?} {actual:?}"
+        );
+        assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+        assert_eq!(actual.stderr, expected.stderr, "{args:?}");
+        assert_eq!(fs::read(&path)?, bytes, "{args:?}");
+        assert!(!root.join(".git/config.lock").exists());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn config_edits_fail_before_rename_and_retry_cleanly() -> Result {
+    use std::process::Command;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q"])?;
+    let path = root.join(".git/config");
+    let mut initial = fs::read(&path)?;
+    initial.extend_from_slice(b"[multi]\n k = v1\n k = v2\n");
+    for args in [
+        ["config", "--replace-all", "multi.k", "v3"],
+        ["config", "--rename-section", "multi", "multi2"],
+    ] {
+        fs::write(&path, &initial)?;
+        let out = Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .current_dir(root)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("none"))
+            .env("RGIT_FAILPOINT", "config.before-publish:error")
+            .output()?;
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("injected failure"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(&path)?, initial);
+        assert!(!root.join(".git/config.lock").exists());
+        assert!(rgit(root, &args)?.status.success());
+        assert_ne!(fs::read(&path)?, initial);
     }
     Ok(())
 }

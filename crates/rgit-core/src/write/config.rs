@@ -78,20 +78,188 @@ fn append_value(config: &Config, key: &[u8], value: &[u8]) -> Result<Vec<Edit>, 
     Ok(vec![append(config, bytes)])
 }
 
+/// Select values on the parsed (unquoted, continued) value bytes.
+pub enum ConfigMatch<'a> {
+    All,
+    Pattern(&'a Pattern),
+    Fixed(&'a [u8]),
+}
+
+/// Plan one atomic edit against the preimage held by the config writer.
+pub enum ConfigEdit<'a> {
+    Append(&'a [u8], &'a [u8]),
+    ReplaceAll(&'a [u8], &'a [u8], ConfigMatch<'a>),
+    RenameSection(&'a [u8], &'a [u8]),
+}
+
+impl ConfigEdit<'_> {
+    fn plan(&self, config: &Config) -> Result<Vec<Edit>, Error> {
+        match self {
+            Self::Append(key, value) => append_value(config, key, value),
+            Self::ReplaceAll(key, value, filter) => replace_all(config, key, value, filter),
+            Self::RenameSection(old, new) => rename_section(config, old, new),
+        }
+    }
+
+    pub fn apply_file(&self, path: &std::path::Path) -> Result<bool, Error> {
+        let parent = path
+            .parent()
+            .ok_or(WorkflowError::Malformed("config parent"))?;
+        let name = path
+            .file_name()
+            .ok_or(WorkflowError::Malformed("config file name"))?;
+        let root = crate::fsx::Anchor::open(parent, crate::fsx::Root::ExplicitDiff)?;
+        edit_named(
+            &root,
+            name.as_encoded_bytes(),
+            |config| Ok((self.plan(config)?, ())),
+            |()| Ok(()),
+        )
+    }
+
+    pub fn valid_section(name: &[u8]) -> bool {
+        let (section, sub) = section_parts(name);
+        valid_name(section) && sub.is_none_or(|value| !value.iter().any(|b| b"\r\n\0".contains(b)))
+    }
+}
+
+fn section_parts(name: &[u8]) -> (&[u8], Option<&[u8]>) {
+    split_once(name, b'.').map_or((name, None), |(s, t)| (s, Some(t)))
+}
+
+/// Keep other physical lines intact, including comments between variables.
+fn line_end(raw: &[u8], at: usize) -> usize {
+    raw[at..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(raw.len(), |i| at + i + 1)
+}
+
+fn indent_start(raw: &[u8], mut at: usize) -> usize {
+    while at > 0 && matches!(raw[at - 1], b' ' | b'\t') {
+        at -= 1;
+    }
+    at
+}
+
+fn replace_all(
+    config: &Config,
+    key: &[u8],
+    value: &[u8],
+    filter: &ConfigMatch<'_>,
+) -> Result<Vec<Edit>, Error> {
+    let (section, sub, name) = split_key(key)?;
+    let raw = config.raw();
+    let mut edits = Vec::new();
+    for (entry, span) in config.entries().iter().zip(&config.variables) {
+        if !matches(entry, section, sub, name) {
+            continue;
+        }
+        let selected = match filter {
+            ConfigMatch::All => true,
+            ConfigMatch::Pattern(pattern) => pattern.matches_value(entry.value.as_deref())?,
+            ConfigMatch::Fixed(text) => entry.value.as_deref() == Some(*text),
+        };
+        if selected {
+            let start = indent_start(raw, span.start);
+            edits.push((start..line_end(raw, span.end), Vec::new()));
+        }
+    }
+    let quoted = quote(value, true)?;
+    let formatted = if value.starts_with(b" ")
+        || value.ends_with(b" ")
+        || value.iter().any(|b| matches!(b, b'#' | b';'))
+    {
+        &quoted[..]
+    } else {
+        &quoted[1..quoted.len() - 1]
+    };
+    let mut line = [b"\t".as_slice(), name, b" = ", formatted, b"\n"].concat();
+    // Git collapses matches at the position of the last one. An assignment
+    // sharing a line with its header must leave the header terminated.
+    for (range, replacement) in &mut edits {
+        if range.start > 0 && raw[range.start - 1] != b'\n' {
+            replacement.push(b'\n');
+        }
+    }
+    if let Some((_, replacement)) = edits.last_mut() {
+        replacement.append(&mut line);
+    } else if let Some((_, header)) = config
+        .headers
+        .iter()
+        .rev()
+        .find(|((s, t), _)| s.eq_ignore_ascii_case(section) && t.as_deref() == sub)
+    {
+        let end = config.variables.partition_point(|v| v.start < header.end);
+        let next = config
+            .headers
+            .partition_point(|(_, r)| r.start < header.end);
+        let bound = config.headers.get(next).map_or(raw.len(), |(_, r)| r.start);
+        let last = config.variables[end..]
+            .iter()
+            .take_while(|v| v.start < bound)
+            .last();
+        let pos = line_end(raw, last.map_or(header.end, |v| v.end));
+        if !raw[..pos].ends_with(b"\n") {
+            line.insert(0, b'\n');
+        }
+        edits.push((pos..pos, line));
+    } else {
+        edits.push(append(
+            config,
+            [header(section, sub)?, vec![b'\n'], line].concat(),
+        ));
+    }
+    Ok(edits)
+}
+
+fn rename_section(config: &Config, old: &[u8], new: &[u8]) -> Result<Vec<Edit>, Error> {
+    if !ConfigEdit::valid_section(new) {
+        return Err(WorkflowError::Malformed("section name").into());
+    }
+    let (section, sub) = section_parts(new);
+    let mut replacement = header(section, sub)?;
+    replacement.push(b'\n');
+    let raw = config.raw();
+    let (old_section, old_sub) = section_parts(old);
+    let mut edits = Vec::new();
+    for ((_, sub), span) in &config.headers {
+        // Unlike key lookup, rename-section matches the original spelling.
+        let spelling = &raw[span.start + 1..span.end - 1];
+        let matched = if spelling.contains(&b'"') {
+            spelling.split(|b| b.is_ascii_whitespace()).next() == Some(old_section)
+                && sub.as_deref() == old_sub
+        } else {
+            spelling == old
+        };
+        if !matched {
+            continue;
+        }
+        let mut end = span.end;
+        while matches!(raw.get(end), Some(b' ' | b'\t' | b'\r')) {
+            end += 1;
+        }
+        let mut bytes = replacement.clone();
+        if raw.get(end) == Some(&b'\n') {
+            end += 1;
+        } else if end < raw.len() {
+            bytes.push(b'\t');
+        }
+        let start = indent_start(raw, span.start);
+        // Adjacent inline headers can share whitespace. The previous
+        // replacement already consumes it.
+        let start = if start > 0 && raw[start - 1] == b']' {
+            span.start
+        } else {
+            start
+        };
+        edits.push((start..end, bytes));
+    }
+    Ok(edits)
+}
+
 pub fn config_file_append(path: &std::path::Path, key: &[u8], value: &[u8]) -> Result<bool, Error> {
-    let parent = path
-        .parent()
-        .ok_or(WorkflowError::Malformed("config parent"))?;
-    let name = path
-        .file_name()
-        .ok_or(WorkflowError::Malformed("config file name"))?;
-    let root = crate::fsx::Anchor::open(parent, crate::fsx::Root::ExplicitDiff)?;
-    edit_named(
-        &root,
-        name.as_encoded_bytes(),
-        |config| Ok((append_value(config, key, value)?, ())),
-        |()| Ok(()),
-    )
+    ConfigEdit::Append(key, value).apply_file(path)
 }
 
 fn change_config_at(
@@ -169,8 +337,12 @@ pub(super) fn edit_at<T>(
 
 impl crate::Repository {
     pub fn config_append(&self, key: &[u8], value: &[u8], worktree: bool) -> Result<bool, Error> {
+        self.apply_config_edit(&ConfigEdit::Append(key, value), worktree)
+    }
+
+    pub fn apply_config_edit(&self, edit: &ConfigEdit<'_>, worktree: bool) -> Result<bool, Error> {
         let _fsync = self.enter_fsync_policy()?;
-        let plan = |config: &Config| Ok((append_value(config, key, value)?, ()));
+        let plan = |config: &Config| Ok((edit.plan(config)?, ()));
         if worktree && self.inner.format().worktree_config {
             edit_named(self.inner.git_anchor(), b"config.worktree", plan, |()| {
                 Ok(())
@@ -228,7 +400,7 @@ pub fn config_file_change(
 }
 
 fn section_edits(config: &Config, name: &[u8]) -> Result<Vec<Edit>, Error> {
-    let (section, sub) = split_once(name, b'.').map_or((name, None), |(s, t)| (s, Some(t)));
+    let (section, sub) = section_parts(name);
     if !valid_name(section) {
         return Err(WorkflowError::Malformed("section name").into());
     }
