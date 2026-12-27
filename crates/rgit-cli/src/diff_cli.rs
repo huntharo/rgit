@@ -443,7 +443,7 @@ impl DiffArgs {
                         .map(|name| DiffAlgorithm::parse(name.as_bytes()))
                         .transpose()?
                 },
-                auto_abbrev: self.output.abbrev.is_none() && !self.selection.no_index,
+                auto_abbrev: self.output.abbrev.is_none(),
                 abbreviation: if self.output.full_index {
                     None
                 } else {
@@ -475,6 +475,32 @@ impl DiffArgs {
             );
         }
         let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+        let mut abbrev = self.output.abbrev;
+        if self.selection.no_index
+            && let Some(raw) = crate::external_git::setting(&settings, b"core", None, b"abbrev")
+                .and_then(|s| s.entry.value.as_deref())
+            && !raw.eq_ignore_ascii_case(b"auto")
+        {
+            let width = repo.as_ref().map_or(40, |r| r.object_hash().byte_len() * 2);
+            let n = if [b"no".as_slice(), b"false", b"off"]
+                .iter()
+                .any(|v| raw.eq_ignore_ascii_case(v))
+            {
+                width
+            } else {
+                usize::try_from(rgit_core::store::config_query::parse_integer(raw)?)?
+            };
+            if !(4..=i32::MAX as usize).contains(&n) {
+                return Err("core.abbrev length out of range".into());
+            }
+            if abbrev.is_none() {
+                abbrev = Some(n.min(width));
+                request.content.auto_abbrev = false;
+                if !self.output.full_index {
+                    request.content.abbreviation = abbrev;
+                }
+            }
+        }
         if repo.is_some() {
             crate::configure_quoting(&settings)?;
         }
@@ -619,7 +645,11 @@ impl DiffArgs {
                 .as_ref()
                 .map_or(HashKind::Sha1, Repository::object_hash);
             let compare = |req: &DiffRequest<'_>| {
-                diff_no_index_with_hash(directory, Path::new(left), Path::new(right), req, hash)
+                let (left, right) = (Path::new(left), Path::new(right));
+                match &repo {
+                    Some(repo) => repo.diff_no_index(directory, left, right, req),
+                    None => diff_no_index_with_hash(directory, left, right, req, hash),
+                }
             };
             match compare(&request) {
                 Ok(report) => (
@@ -881,7 +911,7 @@ impl DiffArgs {
                 rules,
                 palette,
             };
-            self.print(&report, hash, repo.as_ref(), out, enabled, &moved)?;
+            self.print(&report, (hash, abbrev), repo.as_ref(), out, enabled, &moved)?;
             let patch = match &patch_report {
                 Some(patch) => Some(patch.diff.patch.as_slice()),
                 None if !summaries && report.diff.stats.is_empty() => {
@@ -1283,7 +1313,7 @@ impl DiffArgs {
     fn print(
         &self,
         report: &DiffReport,
-        hash: HashKind,
+        (hash, abbrev): (HashKind, Option<usize>),
         repo: Option<&Repository>,
         out: &mut impl Write,
         color: bool,
@@ -1314,7 +1344,7 @@ impl DiffArgs {
         }
         let mut ids = repo
             .filter(|_| self.output.raw)
-            .map(|repo| repo.abbreviations(self.output.abbrev))
+            .map(|repo| repo.abbreviations(abbrev))
             .transpose()?;
         for row in &report.raw {
             if self.output.raw {
@@ -1329,7 +1359,7 @@ impl DiffArgs {
                         return Ok(ids.diff_id(oid)?);
                     }
                     let full = oid.to_string();
-                    Ok(full[..self.output.abbrev.unwrap_or(7).clamp(4, full.len())].to_owned())
+                    Ok(full[..abbrev.unwrap_or(7).clamp(4, full.len())].to_owned())
                 };
                 write!(
                     out,

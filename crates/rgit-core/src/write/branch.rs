@@ -232,11 +232,17 @@ impl LocalRepository {
     }
 
     pub(super) fn preflight(&self) -> Result<(), Error> {
-        if super::merge::integration_in_progress(&self.git, self.hash())? {
+        self.preflight_history()?;
+        if self.git.lstat(b"BISECT_START")?.is_some() {
             return Err(Error::UnsupportedCapability(
-                "in-progress history integration",
+                "in-progress repository operation",
             ));
         }
+        Ok(())
+    }
+
+    pub(super) fn preflight_history(&self) -> Result<(), Error> {
+        let residue = super::merge::check_integration_journal(&self.store)?;
         for name in [
             b"MERGE_HEAD".as_slice(),
             b"CHERRY_PICK_HEAD",
@@ -244,9 +250,8 @@ impl LocalRepository {
             b"rebase-apply",
             b"rebase-merge",
             b"sequencer",
-            b"BISECT_START",
         ] {
-            if self.git.lstat(name)?.is_some() {
+            if residue != Some(name) && self.git.lstat(name)?.is_some() {
                 return Err(Error::UnsupportedCapability(
                     "in-progress repository operation",
                 ));

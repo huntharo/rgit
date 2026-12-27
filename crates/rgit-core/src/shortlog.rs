@@ -6,11 +6,10 @@ use std::{
 };
 
 use crate::{
-    BStr, Error, GraphLimits, ObjectKind, Repository,
+    BStr, Error, ObjectKind, Repository,
     inspection::{InspectionObjects, store_corrupt},
     log_show::Commit,
     mailmap::{Contact, Mailmap},
-    rev_list::RevListOptions,
     trailers,
 };
 
@@ -62,16 +61,24 @@ impl Repository {
         mailmap: &Mailmap,
         config: &trailers::Config,
     ) -> Result<Vec<AuthorSummary>, Error> {
+        self.shortlog_grouped_limited(revisions, options, mailmap, config, None)
+    }
+
+    /// Limit commits before expanding groups or de-duplicating contacts.
+    pub fn shortlog_grouped_limited(
+        &self,
+        revisions: &[&BStr],
+        options: &ShortlogOptions<'_>,
+        mailmap: &Mailmap,
+        config: &trailers::Config,
+        max_count: Option<usize>,
+    ) -> Result<Vec<AuthorSummary>, Error> {
         let revisions = if revisions.is_empty() {
             &[BStr::new(b"HEAD")][..]
         } else {
             revisions
         };
-        let rows = self.rev_list(
-            revisions,
-            &RevListOptions::default(),
-            GraphLimits::default(),
-        )?;
+        let rows = self.shortlog_commits(revisions, max_count)?;
         let groups = if options.groups.is_empty() {
             &[Group::Author][..]
         } else {
@@ -80,18 +87,19 @@ impl Repository {
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut authors = BTreeMap::new();
+        // Summary mode discards each message immediately. Charge retained
+        // names and subjects so long histories can stream through the limit.
         let mut bytes = 0usize;
-        for row in rows.commits {
+        if rows.len() > 1024 {
+            objects.expect_long_walk();
+        }
+        for row in rows {
             let (kind, data) = objects.read(row.id)?;
             if kind != ObjectKind::Commit {
                 return Err(Error::UnexpectedKind {
                     expected: ObjectKind::Commit,
                     actual: kind,
                 });
-            }
-            bytes = bytes.saturating_add(data.len());
-            if bytes > 512 * 1024 * 1024 {
-                return Err(store_corrupt("Shortlog history limit exceeded"));
             }
             let commit = Commit::parse(&data, self.object_hash())?;
             let mut seen = HashSet::new();
@@ -146,16 +154,21 @@ impl Repository {
                 subject
             });
             for author in seen {
-                let group = authors
-                    .entry(author.clone())
-                    .or_insert_with(|| AuthorSummary {
+                let group = authors.entry(author.clone()).or_insert_with(|| {
+                    bytes = bytes.saturating_add(author.len().saturating_mul(2));
+                    AuthorSummary {
                         author,
                         count: 0,
                         subjects: Vec::new(),
-                    });
+                    }
+                });
                 group.count += 1;
                 if let Some(subject) = &subject {
+                    bytes = bytes.saturating_add(subject.len());
                     group.subjects.push(subject.clone());
+                }
+                if bytes > 512 * 1024 * 1024 {
+                    return Err(store_corrupt("Shortlog history limit exceeded"));
                 }
             }
         }

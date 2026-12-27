@@ -1242,8 +1242,31 @@ fn a_patch_is_written_under_the_rules_before_it() -> Result {
                     let temp = forks("sha1", &[&trees[0], &trees[1]])?;
                     let root = temp.path();
                     let patch = git(root, &["diff", "--binary", "b0", "b1"])?.stdout;
+                    if args.contains(&"--index") {
+                        // Force Git to verify edit.txt's contents while the
+                        // old attributes are still present. With a stat hit
+                        // Git can first load dir/.gitattributes *after* its
+                        // deletion. Which path it takes otherwise depends on
+                        // whether checkout crossed an index timestamp tick.
+                        let index = fs::File::options()
+                            .write(true)
+                            .open(root.join(".git/index"))?;
+                        index.set_modified(
+                            std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800),
+                        )?;
+                    }
                     let out = run(program, root, args, &patch)?;
                     assert!(out.status.success(), "{program}: {out:?}");
+                    let new = if before == Some(crlf) {
+                        b"new\r\n".as_slice()
+                    } else {
+                        b"new\n"
+                    };
+                    assert_eq!(
+                        fs::read(root.join(format!("{dir}new.txt")))?,
+                        new,
+                        "{program} {before:?} {after:?} {dir} {args:?}"
+                    );
                     results.push((git(root, &["ls-files", "-s"])?.stdout, listing(root)?));
                 }
                 assert_eq!(

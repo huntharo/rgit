@@ -800,6 +800,28 @@ pub(super) fn has_merge_in_range(
     Ok(false)
 }
 
+/// Prove a short, linear range without enumerating the boundary's ancestors.
+/// The caller must fall back to its normal graph walk on a merge, a root
+/// before the boundary, or a range too long for this speculative walk.
+pub(super) fn linear_range(
+    mut tip: crate::ObjectId,
+    boundary: crate::ObjectId,
+    mut parent: impl FnMut(crate::ObjectId) -> Result<Option<crate::ObjectId>, Error>,
+) -> Result<Option<Vec<crate::ObjectId>>, Error> {
+    let mut range = Vec::new();
+    while tip != boundary {
+        if range.len() == 4096 {
+            return Ok(None);
+        }
+        let Some(previous) = parent(tip)? else {
+            return Ok(None);
+        };
+        range.push(tip);
+        tip = previous;
+    }
+    Ok(Some(range))
+}
+
 pub(super) fn replay_graph(
     repo: &crate::Repository,
     db: &ObjectDatabase,

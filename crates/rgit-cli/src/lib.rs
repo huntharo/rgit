@@ -1412,6 +1412,19 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
             match command {
                 None if !text.starts_with('-') => command = Some(text.to_owned()),
+                // Optional tag line counts must be attached. Leave the next
+                // argument available as a pattern, even when it is numeric.
+                Some(ref name)
+                    if name == "tag"
+                        && text
+                            .strip_prefix('-')
+                            .and_then(|flags| flags.strip_suffix('n'))
+                            .is_some_and(|flags| {
+                                flags.bytes().all(|b| matches!(b, b'i' | b'l'))
+                            }) =>
+                {
+                    arg.push("1");
+                }
                 // Git executes refresh when the option is encountered. Later
                 // modifiers do not retroactively suppress its diagnostics.
                 Some(ref name) if name == "update-index" => match text {
@@ -1601,6 +1614,14 @@ fn normalize_format_patch(args: Vec<OsString>) -> Vec<OsString> {
     output
 }
 
+static STARTUP_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Called only from main, while the executable is still single-threaded.
+#[cfg(unix)]
+pub fn initialize_umask() {
+    STARTUP_UMASK.get_or_init(rgit_core::environment::capture_startup_umask);
+}
+
 /// Run the executable with native process arguments and streams.
 pub fn run_cli() -> ExitCode {
     ExitCode::from(execute(
@@ -1769,11 +1790,12 @@ fn dispatch_args(
                     && subcommand_index(&argv).is_none_or(|i| {
                         global::unknown_option(&argv[..i])
                             || (error.kind() == clap::error::ErrorKind::UnknownArgument
-                                && matches!(argv[i].to_str(), Some("diff")))
+                                && matches!(argv[i].to_str(), Some("diff" | "stash")))
                             || matches!(
                                 argv[i].to_str(),
                                 Some(
-                                    "ls-files"
+                                    "tag"
+                                        | "ls-files"
                                         | "ls-tree"
                                         | "update-index"
                                         | "cat-file"

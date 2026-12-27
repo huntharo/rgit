@@ -50,14 +50,26 @@ impl Repository {
 
     /// Unlike [`Repository::cherry`], commits that change nothing have no
     /// equivalent. A rebase keeps them.
-    pub(crate) fn cherry_between(
+    pub(crate) fn equivalent_replay_picks(
         &self,
         upstream: ObjectId,
         head: ObjectId,
-        limit: Option<ObjectId>,
-        verbose: bool,
-    ) -> Result<Vec<CherryCommit>, Error> {
-        self.cherry_rows(upstream, head, limit, verbose, false)
+        upstream_only: Option<&[ObjectId]>,
+        picks: &[rgit_kernel::oid::Oid],
+    ) -> Result<HashSet<ObjectId>, Error> {
+        if let Some(other) = upstream_only {
+            let mut walk = QueryWalk::new(self, GraphLimits::default())?;
+            let ours: Vec<_> = picks.iter().copied().map(ObjectId::from).collect();
+            let mut signatures = Signatures::new(self)?;
+            signatures.match_empty = false;
+            return signatures.shared(&mut walk, [other, &ours]);
+        }
+        Ok(self
+            .cherry_rows(upstream, head, None, false, false)?
+            .into_iter()
+            .filter(|row| row.equivalent)
+            .map(|row| row.id)
+            .collect())
     }
 
     fn cherry_rows(

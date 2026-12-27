@@ -44,7 +44,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit rm [--cached] [-r] [-f] [-n] [-q] [--sparse] [--ignore-unmatch] <paths>...` | Remove tracked files from the index and, by default, the worktree. |
 | `rgit mv [-n] [-f] <source> <destination>` | Move one tracked file or directory and its index entries. `-n` previews the resolved destination and tracked children without acquiring the index lock. |
 | `rgit commit --amend [--reset-author] [-q] (--no-edit\|-m <message>...)` | Replace HEAD using the index and the original commit's parents. |
-| `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. Listing also accepts `-i`, `--format`, `--sort`, `--merged`, `--no-merged`, `--contains`, `--no-contains` and `--points-at`; the filters imply `-l`. See [reference formats](#reference-formats). |
+| `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. Use `-n[<num>]` to list message lines (one by default, zero for names only). Listing also accepts `-i`, `--format`, `--sort`, `--merged`, `--no-merged`, `--contains`, `--no-contains` and `--points-at`; the filters imply `-l`. See [reference formats](#reference-formats). |
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url [--push] [--all]\|set-url\|prune [--dry-run] <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit remote show [-n] [<name>...]`, `rgit remote set-head <name> (-a\|--auto\|-d\|--delete\|<branch>)`, `rgit remote set-branches [--add] <name> <branch>...` | Report URLs, remote HEAD, tracked, new and stale branches and pull/push configuration in Git's layout; maintain `refs/remotes/<name>/HEAD` on files or reftable refs with a `remote set-head` reflog entry; replace or extend `remote.<name>.fetch` under `config.lock`. |
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
@@ -115,7 +115,14 @@ before `v1.09` and `v1.9`. Dates, sizes and parent counts sort numerically.
 for patterns that match a whole name. A pattern that names a directory of
 refs keeps its case. Use
 `%(ahead-behind:<base>)` for the two commit counts and `%(worktreepath)`
-for a checked-out branch. `%(describe)` supports `:tags[=<bool>]`,
+for a checked-out branch. Divergence and upstream or push tracking counts
+share a generation-ordered walk across distinct pairs. Invalid commit-graph
+checksums, malformed graphs and generation mismatches fall back to commit
+objects. Tracking atoms in conditional arms run only for the chosen arm,
+so rgit can omit a Git diagnostic about an invalid, unused upstream.
+With `--count`, only
+output rows need counts unless a sort key uses them. Git's non-commit
+diagnostics still cover all selected refs. `%(describe)` supports `:tags[=<bool>]`,
 `:abbrev=<n>`, `:match=<pattern>`, and `:exclude=<pattern>` with tag/walk
 caching across refs. Mailmap options (`:mailmap`, including combinations with
 `:trim` and `:localpart`) are supported on author, committer, and tagger name
@@ -465,7 +472,10 @@ attributes that exist only in the index are ignored. The index is read only
 for a gitlink patch, for `--reject`, and when an attribute or setting can
 convert a touched file (PWR-1001).
 A patch that changes `.gitattributes` writes its files under the rules that
-held before it, also as in C Git. After reading patch input, rgit reopens
+held before it. This matches Git when it verifies file contents. With a clean
+stat match, Git can first load directory attributes after deleting them and
+write LF instead of CRLF. The rgit result is independent of index age.
+After reading patch input, rgit reopens
 the repository and refuses changes to the common directory or worktree.
 On Unix, bulk publication stages new directories in batches sized for the
 descriptor limit. Cleanup checks the identities of the private directory
@@ -674,10 +684,10 @@ signature contract.
 | `bisect start [--no-checkout] [--first-parent] [--term-old=<old>] [--term-new=<new>] [<new-rev> [<old-rev>...]] [-- <pathspec>...]`, `bisect <term>\|skip [<revision>]`, `bisect terms`, `bisect run <command> [<args>...]`, `bisect reset [<commit>]`, `bisect log`, `bisect replay <file>` | Maintain a session with files or reftable refs under SHA-1 or SHA-256. The terms file has the new term on its first line and the old term on its second. `--term-good` and `--term-bad` are aliases for the old and new options. Start options are logged in the order given. `--no-checkout` records each candidate in `BISECT_HEAD` (a reftable pseudo-ref under reftable) and leaves HEAD, the index and the worktree alone; marks without a revision then name `BISECT_HEAD`. `--first-parent` (`BISECT_FIRST_PARENT`) follows only first parents. Pathspecs are stored shell-quoted in `BISECT_NAMES` and must be given from the top of the worktree. Checkout sessions refuse dirty worktrees and indexes; every session refuses concurrent locks. See [bisect modes and replay](#bisect-modes-and-replay-pwr-553). |
 | `reflog [show] [-n <count>] [--oneline] [--format=<format>] [<ref>]` and `log -g` / `log --walk-reflogs` | Walk one reflog newest first, defaulting to HEAD. Accept an ordinal starting selector and render `%gd`, `%gD`, `%gs`, `%gn` and `%ge` alongside commit fields. Graph selection, multiple refs and path filtering are outside this walk. |
 | `reflog delete [--dry-run] [--verbose] [--rewrite] [--updateref] <ref>@{<ordinal>}...` | Select by newest-first ordinal, independent of age. Uses the expiry publication protocol. Selectors apply sequentially. After an interruption check the retained log before repeating a selector because ordinals shift. |
-| `shortlog [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. |
+| `shortlog [--max-count=<n>] [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. The limit applies before grouping. A short linear range stops at its excluded ancestor even without a commit graph. |
 | `reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--stale-fix] [--dry-run] [--rewrite] [--updateref] [<ref>...]` | Apply age, reachability and connectivity policies to native reflogs. Files publish under the ref and log locks. Standalone reftable publishes the log and any changed direct ref in one stack-list replacement. |
-| `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `--remotes` (including namespace patterns), `--glob=<pattern>`, `--exclude=<pattern>`, `--max-count=N`, `-N`, `A..B`, `--not` and `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
-| `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
+| `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `--remotes` (including namespace patterns), `--glob=<pattern>`, `--exclude=<pattern>`, `--max-count=N`, `-N`, `A..B`, `--not` and `^base`. Each explicit tip's advertised name and ID come from the same lookup. An advertised annotated tag retains its target unless a prerequisite covers it, even when an exclusion names a disjoint history. Unnamed revisions contribute objects when combined with a named tip. A literal `HEAD` advertises that name. `@` advertises the current branch, or `HEAD` when detached. Incremental verification checks the object format, local prerequisite commits, pack header and checksum. Complete bundle verification and every unbundle also validate delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
+| `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar applies `tar.umask` (default `0002`, or `user` on Unix) to directories and regular files, keeping symlinks at `0777`. The Unix CLI captures the user mask at startup. Library callers must supply `ArchiveOptions.user_umask` for `user`, or archiving fails. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
 Numeric `blame -L` ranges also accept `start,+count` and `start,-count`.
@@ -1853,7 +1863,8 @@ conflict patch exclusion.
 - **Stash.** `push` and `save` take an optional message, `-u` or
   `--include-untracked`, and `-k`/`--keep-index` (the last of it and
   `--no-keep-index` wins). Keep-index records the same entry and then
-  cleans the worktree back to the index, leaving staged changes in both.
+  cleans the worktree back to the index, leaving staged changes in both
+  unless combined with `--staged`.
   `-u` excludes ignored files. `-a` or `--all` saves them with the other
   untracked files in the third parent. A push whose commit equals the current stash
   tip (same content and timestamps) adds another entry, where C Git adds
@@ -1863,6 +1874,13 @@ conflict patch exclusion.
   `--stat` or `-p` selects the requested formats. Patches use abbreviated blob IDs.
   `stash.showIncludeUntracked` and `show -u` include the third parent.
   `--only-untracked` limits output to that parent.
+  `push --staged` (`-S`) saves the index and reverses the staged patch,
+  preserving unrelated worktree edits. Like Git, `-S -k` reverses the
+  patch on disk but retains the index, so a staged addition becomes an
+  unstaged deletion as well. For a partial staged push, rgit restricts
+  cleanup to selected paths even where Git also reverses unselected
+  staged edits on disk. A clean selection creates no entry. If reversal
+  fails, the entry remains available and the worktree and index stay unchanged.
   `push -p` asks which regular text hunks to save, keeps the index by
   default and leaves the unselected edits in the worktree. It refuses
   binary files, symlinks and combinations with `-u` or `-a`. Entry selectors use `stash@{n}` or an
@@ -3312,6 +3330,9 @@ the index under their respective locks. Each file is published whole, with
 no claim of atomicity across them. Once a stopped writer is confirmed gone,
 remove only that writer’s stale locks and run `rgit sparse-checkout reapply`.
 Recovery preserves untracked data and rechecks actual content before pruning.
+Large local projections verify blobs in pack order. Projection updates
+collapse duplicate sparse settings in the worktree config so Git can still
+disable sparse checkout after a recovery or a later init.
 The journal is removed after the projection is published. Named interruption
 boundaries are `sparse-checkout.prepared`, `sparse-checkout.journaled`,
 `checkout.after-leaf`, `sparse-checkout.worktree`,
@@ -3393,8 +3414,19 @@ and `--skip` restores the index and worktree to `HEAD`. Interrupting a
 resolution at `integration.no-commit-before-advance` leaves its locks.
 See [decision 0003](decisions/0003-local-write-lifecycle.md).
 
-`revert -n` leaves `REVERT_HEAD` and the proposed message for an explicit
-commit or `revert --continue`. A manual commit can also finish a single
+A clean final `revert -n` leaves `REVERT_HEAD` and the proposed message for
+an explicit commit or `revert --continue` and retires the private journal.
+Further edits can be staged. Unmerged index entries or a conflict list
+in the message prevent adoption of an external Git revert. Abort and
+skip require a live journal.
+On reftable the loose recovery copy may be absent, but any copy must
+match the stored target before publication and removal.
+After Git resets or aborts a stopped replay, rgit checks the published
+markers before retiring stale state. An interrupted publication or a
+mismatched reftable recovery copy still blocks a new operation.
+Conflict labels for cherry-pick, revert and rebase use unique object prefixes
+with the repository's configured or automatic abbreviation.
+A manual commit can also finish a single
 conflicted cherry-pick. An empty revert exits 1 without writing a commit or
 `REVERT_HEAD`. In a sequence, `--continue` proceeds to the next item.
 
@@ -4261,7 +4293,9 @@ compares regular files, symlink targets and directory trees. Traversal never
 follows symlink entries. Files larger than 64 MiB and special files are
 refused. Empty directories have no diff entries. Unix path and content bytes
 are preserved. Inside a repository, blob IDs and rename candidates use its
-object format. Outside a repository they use SHA-1.
+object format. Patch and raw IDs honor `core.abbrev` and `--abbrev`,
+including packed-object sizing and collision checks for unstored blobs.
+Outside a repository the default is SHA-1 with seven hex digits.
 
 ### Known read differences (PWR-988)
 

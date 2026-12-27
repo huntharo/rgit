@@ -519,13 +519,16 @@ impl Repository {
                 if skip && present {
                     source.insert(entry.path.clone(), leaf);
                     paths.insert(entry.path.clone());
-                    for parent in parents(&entry.path) {
-                        if !prune.contains_key(parent) {
-                            let meta = wt
-                                .lstat(parent)?
-                                .ok_or_else(|| WorkflowError::ChangedPath(parent.to_vec()))?;
-                            prune.insert(parent.to_vec(), meta.id);
+                    // Each listed directory already has every ancestor in
+                    // the set. Siblings need just one lookup, even at depth.
+                    for parent in parents(&entry.path).rev() {
+                        if prune.contains_key(parent) {
+                            break;
                         }
+                        let meta = wt
+                            .lstat(parent)?
+                            .ok_or_else(|| WorkflowError::ChangedPath(parent.to_vec()))?;
+                        prune.insert(parent.to_vec(), meta.id);
                     }
                 } else if !skip && !present {
                     target.insert(entry.path.clone(), leaf);
@@ -548,28 +551,11 @@ impl Repository {
         if !indexed_attributes.is_empty() {
             check_attributes(&repo, None, &indexed_attributes, &paths, (&db, None))?;
         }
-        let checkout = Checkout::new(&repo, Some(wt), &source, &target, &paths, true, &db)?;
-        let mut config_output = config.raw().to_vec();
-        if config.boolean(b"core", b"sparsecheckout")? != Some(projection.enabled)
-            || config.boolean(b"core", b"sparsecheckoutcone")? != Some(projection.cone)
-        {
-            if !config_output.is_empty() && !config_output.ends_with(b"\n") {
-                config_output.push(b'\n');
-            }
-            config_output.extend_from_slice(b"[core]\n\tsparseCheckout = ");
-            config_output.extend_from_slice(boolean(projection.enabled));
-            config_output.extend_from_slice(b"\n\tsparseCheckoutCone = ");
-            config_output.extend_from_slice(boolean(projection.cone));
-            config_output.push(b'\n');
-        }
-        if config.boolean(b"index", b"sparse")?.unwrap_or(sparse) != projection.sparse {
-            if !config_output.is_empty() && !config_output.ends_with(b"\n") {
-                config_output.push(b'\n');
-            }
-            config_output.extend_from_slice(b"[index]\n\tsparse = ");
-            config_output.extend_from_slice(boolean(projection.sparse));
-            config_output.push(b'\n');
-        }
+        // Projection changes are a checkout of a known delta. Reuse the
+        // batched, pack-ordered verifier for large pure-local projections.
+        // It retains the live worktree preimage checks at every barrier.
+        let checkout = Checkout::sparse_projection(&repo, wt, &source, &target, &paths, &db)?;
+        let config_output = projection_config(&config, &projection, sparse)?;
         if config_output.len() > LIMIT {
             return Err(WorkflowError::Limit("sparse checkout config bytes").into());
         }
@@ -824,8 +810,69 @@ fn collapse_entries(
     Ok(collapsed)
 }
 
-fn boolean(value: bool) -> &'static [u8] {
-    if value { b"true" } else { b"false" }
+// Git updates these as single-valued keys. Appending a second value to
+// config.worktree makes a later Git sparse-checkout disable fail. Use the
+// parsed variable spans so comments and unrelated settings stay in place.
+fn projection_config(
+    config: &Config,
+    projection: &Projection,
+    sparse: bool,
+) -> Result<Vec<u8>, Error> {
+    let keys = [
+        (
+            b"core".as_slice(),
+            b"sparseCheckout".as_slice(),
+            projection.enabled,
+        ),
+        (b"core", b"sparseCheckoutCone", projection.cone),
+        (b"index", b"sparse", projection.sparse),
+    ];
+    let mut edits = Vec::new();
+    let mut added = Vec::new();
+    for (section, key, value) in keys {
+        let lower = key.to_ascii_lowercase();
+        let current = config.boolean(section, &lower)?;
+        let mut spans = config
+            .entries()
+            .iter()
+            .zip(&config.variables)
+            .filter_map(|(entry, span)| {
+                (entry.section.eq_ignore_ascii_case(section)
+                    && entry.subsection.is_none()
+                    && entry.name == lower)
+                    .then_some(span)
+            })
+            .rev();
+        let last = spans.next();
+        edits.extend(spans.map(|span| (span, Vec::new())));
+        if current == Some(value) || (last.is_none() && section == b"index" && sparse == value) {
+            continue;
+        }
+        let assignment = super::config::assignment(key, if value { b"true" } else { b"false" })?;
+        match last {
+            Some(span) => edits.push((span, assignment)),
+            None => {
+                added.extend(super::config::header(section, None)?);
+                added.extend_from_slice(b"\n\t");
+                added.extend(assignment);
+                added.push(b'\n');
+            }
+        }
+    }
+    let mut output = Vec::new();
+    let mut at = 0;
+    edits.sort_unstable_by_key(|(span, _)| span.start);
+    for (span, replacement) in edits {
+        output.extend_from_slice(&config.raw()[at..span.start]);
+        output.extend(replacement);
+        at = span.end;
+    }
+    output.extend_from_slice(&config.raw()[at..]);
+    if !added.is_empty() && !output.is_empty() && !output.ends_with(b"\n") {
+        output.push(b'\n');
+    }
+    output.extend(added);
+    Ok(output)
 }
 
 fn plan_projection(

@@ -31,7 +31,8 @@ use crate::{
 mod line_trace;
 mod walker;
 pub use line_trace::LineTrace;
-use walker::{Follow, FollowStep, LogGraph, Origin, PathMemo, WalkOptions, Walker};
+pub(crate) use walker::LogGraph;
+use walker::{Follow, FollowStep, Origin, PathMemo, WalkOptions, Walker};
 
 /// Commits chosen by graph-only revision options, with side and patch
 /// equivalence.

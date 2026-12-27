@@ -56,6 +56,10 @@ fn rgit_cmd(root: &Path) -> Command {
 
 fn cgit_cmd(root: &Path) -> Command {
     let mut cmd = git_command(root);
+    // Crash sweeps copy the seed repository as soon as Git exits. A
+    // detached maintenance worker can remove objects/maintenance.lock
+    // during that copy and invalidate the snapshot before the first cut.
+    cmd.args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"]);
     cmd.env("GIT_AUTHOR_NAME", "Test User")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Test User")

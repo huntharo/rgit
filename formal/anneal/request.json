@@ -11,6 +11,7 @@
       "src/commit_graph.rs",
       "src/config.rs",
       "src/dag.rs",
+      "src/dag/divergence.rs",
       "src/index.rs",
       "src/lib.rs",
       "src/merge.rs",

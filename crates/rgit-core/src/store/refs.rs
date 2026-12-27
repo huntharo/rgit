@@ -560,7 +560,7 @@ impl Repository {
         }
         let name = if name == b"@" { b"HEAD" } else { name };
         match refs.resolve_name(name) {
-            Ok(oid) => Ok(Some(oid)),
+            Ok((oid, _)) => Ok(Some(oid)),
             Err(Error::MissingRef(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -591,6 +591,17 @@ impl Repository {
         refs: &RefView<'_>,
         reader: &mut ReadSession<D>,
     ) -> Result<Oid, Error> {
+        Ok(self.resolve_named_with_refs(revision, refs, reader)?.0)
+    }
+
+    /// Return the full name chosen by the same lookup that produced the ID.
+    /// An object expression (including a peeled or relative ref) is anonymous.
+    pub(crate) fn resolve_named_with_refs<D: std::borrow::Borrow<super::odb::ObjectDatabase>>(
+        &self,
+        revision: &[u8],
+        refs: &RefView<'_>,
+        reader: &mut ReadSession<D>,
+    ) -> Result<(Oid, Option<Vec<u8>>), Error> {
         if revision.len() > REF_LIMIT {
             return Err(Error::Limit("revision name"));
         }
@@ -601,6 +612,7 @@ impl Repository {
         let (name, suffixes) = revision.split_at(end);
         let expanded = self.revision_alias(name, refs)?;
         let name = expanded.as_deref().unwrap_or(name);
+        let mut matched = None;
         let mut oid = if name.len() == self.format().hash.byte_len() * 2
             && name.iter().all(u8::is_ascii_hexdigit)
         {
@@ -608,7 +620,14 @@ impl Repository {
         } else {
             let name = if name == b"@" { b"HEAD" } else { name };
             match refs.resolve_name(name) {
-                Ok(oid) => oid,
+                Ok((oid, full)) => {
+                    if suffixes.is_empty()
+                        && (full.starts_with(b"refs/") || full.as_ref() == b"HEAD")
+                    {
+                        matched = Some(full.into_owned());
+                    }
+                    oid
+                }
                 Err(Error::MissingRef(_))
                     if (4..self.format().hash.byte_len() * 2).contains(&name.len())
                         && name.iter().all(u8::is_ascii_hexdigit) =>
@@ -622,7 +641,7 @@ impl Repository {
         };
         if suffixes.is_empty() {
             reader.read(oid)?;
-            return Ok(oid);
+            return Ok((oid, matched));
         }
         let mut suffixes = suffixes;
         let mut ancestry_budget = crate::GraphLimits::default().max_commits;
@@ -690,7 +709,7 @@ impl Repository {
                     }
                 }
                 if suffixes.is_empty() {
-                    return Ok(oid);
+                    return Ok((oid, matched));
                 }
                 continue;
             }
@@ -704,7 +723,7 @@ impl Repository {
                     reader.read(oid)?;
                     suffixes = &suffixes[end + 1..];
                     if suffixes.is_empty() {
-                        return Ok(oid);
+                        return Ok((oid, matched));
                     }
                     continue;
                 }
@@ -717,7 +736,7 @@ impl Repository {
             (oid, _) = reader.peel(oid, expected)?;
             suffixes = &suffixes[end + 1..];
             if suffixes.is_empty() {
-                return Ok(oid);
+                return Ok((oid, matched));
             }
         }
         Err(Error::Limit("revision peeling"))
@@ -1226,17 +1245,17 @@ impl<'a> RefView<'a> {
         Err(Error::Limit("symbolic reference depth"))
     }
 
-    fn resolve_name(&self, name: &[u8]) -> Result<Oid, Error> {
+    fn resolve_name<'n>(&self, name: &'n [u8]) -> Result<(Oid, Cow<'n, [u8]>), Error> {
         if root_ref(name)
             && let Some(reference) = self.follow(name)?
         {
-            return Ok(reference.oid);
+            return Ok((reference.oid, Cow::Borrowed(name)));
         }
         if name == b"HEAD" || name.starts_with(b"refs/") || qualified(name)?.is_some() {
             validate_name(name)?;
             return self
                 .follow(name)?
-                .map(|reference| reference.oid)
+                .map(|reference| (reference.oid, Cow::Borrowed(name)))
                 .ok_or_else(|| Error::MissingRef(name.to_vec()));
         }
         for prefix in [
@@ -1248,13 +1267,13 @@ impl<'a> RefView<'a> {
             let full = [prefix, name].concat();
             validate_name(&full)?;
             if let Some(reference) = self.follow(&full)? {
-                return Ok(reference.oid);
+                return Ok((reference.oid, Cow::Owned(full)));
             }
         }
         let full = [b"refs/remotes/".as_slice(), name, b"/HEAD"].concat();
         validate_name(&full)?;
         self.follow(&full)?
-            .map(|reference| reference.oid)
+            .map(|reference| (reference.oid, Cow::Owned(full)))
             .ok_or_else(|| Error::MissingRef(name.to_vec()))
     }
 }

@@ -597,13 +597,21 @@ impl Repository {
     }
 
     pub fn abbreviations(&self, length: Option<usize>) -> Result<Abbreviations, Error> {
-        let configured = self.config_value("core.abbrev");
+        let configured = self.config_cow("core.abbrev");
         let length = length.or_else(|| {
             configured
+                .as_deref()
                 .and_then(|bytes| std::str::from_utf8(bytes).ok())
                 .and_then(|value| match value {
-                    "no" => Some(usize::MAX),
-                    number => number.parse::<usize>().ok(),
+                    v if ["no", "false", "off"]
+                        .iter()
+                        .any(|word| v.eq_ignore_ascii_case(word)) =>
+                    {
+                        Some(usize::MAX)
+                    }
+                    number => crate::store::config_query::parse_integer(number.as_bytes())
+                        .ok()
+                        .and_then(|n| usize::try_from(n).ok()),
                 })
         });
         let db = self.inner.object_database()?;

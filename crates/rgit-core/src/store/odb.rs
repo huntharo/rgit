@@ -1725,9 +1725,21 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
         check()?;
         jobs.sort_unstable();
-        for (id, (_, scheduled)) in ids.iter_mut().zip(jobs) {
+        let mut previous = None;
+        let mut packed = 0;
+        let mut rewinds = 0;
+        for (id, (position, scheduled)) in ids.iter_mut().zip(jobs) {
+            if position.0 != usize::MAX {
+                packed += 1;
+                rewinds += usize::from(previous.is_some_and(|last| last > position));
+                previous = Some(position);
+            }
             *id = scheduled;
         }
+        super::count_work(|work| {
+            work.pack_ordered_objects += packed;
+            work.pack_order_rewinds += rewinds;
+        });
         Ok(())
     }
 

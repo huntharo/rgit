@@ -37,6 +37,8 @@ use super::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StashFiles {
     Tracked,
+    /// Save the index, then reverse its delta against the worktree.
+    Staged,
     Untracked,
     All,
 }
@@ -91,6 +93,8 @@ enum StashError {
     IndexConflict,
     MergeConflict(Vec<Vec<u8>>),
     NoSelection,
+    NoStagedChanges,
+    StagedConflict { summary: Vec<u8>, path: Vec<u8> },
     RecoveredCheckout,
 }
 
@@ -103,6 +107,12 @@ impl std::fmt::Display for StashError {
                 String::from_utf8_lossy(name)
             ),
             Self::NoSelection => write!(f, "No changes selected"),
+            Self::NoStagedChanges => write!(f, "No staged changes"),
+            Self::StagedConflict { path, .. } => write!(
+                f,
+                "Cannot remove worktree changes at {}",
+                String::from_utf8_lossy(path)
+            ),
             Self::IndexConflict => write!(f, "conflicts in index. Try without --index."),
             Self::MergeConflict(paths) => {
                 for (index, path) in paths.iter().enumerate() {
@@ -126,6 +136,21 @@ impl std::fmt::Display for StashError {
 }
 
 impl std::error::Error for StashError {}
+
+impl Error {
+    pub fn no_staged_changes(&self) -> bool {
+        matches!(self, Self::Other(e) if matches!(e.downcast_ref(), Some(StashError::NoStagedChanges)))
+    }
+
+    /// Summary of the published recovery entry and the path that prevented cleanup.
+    pub fn staged_stash_conflict(&self) -> Option<(&[u8], &[u8])> {
+        let Self::Other(e) = self else { return None };
+        let StashError::StagedConflict { summary, path } = e.downcast_ref()? else {
+            return None;
+        };
+        Some((summary, path))
+    }
+}
 
 impl From<StashError> for Error {
     fn from(error: StashError) -> Self {
@@ -266,6 +291,109 @@ struct Selection<'a> {
 }
 
 impl Capture {
+    // The saved tree is the index. Only overlapping paths require a patch:
+    // unchanged worktree paths can take the old leaf directly (even binary
+    // blobs and symlinks), and unstaged-only paths never enter the checkout.
+    fn remove_staged(
+        &mut self,
+        repo: &LocalRepository,
+        base: &Tree,
+        index: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        skipped: &BTreeSet<Vec<u8>>,
+    ) -> Result<Tree, Error> {
+        use crate::{
+            diff::{Version, render_patch},
+            patch_exchange::{mismatch, parse},
+        };
+        let db = repo.store.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        let mut remaining = self.tree.clone();
+        let mut budget = CONTENT_LIMIT;
+        for path in paths.iter().cloned() {
+            if skipped.contains(&path) {
+                continue;
+            }
+            let old = base.get(&path);
+            let staged = index.get(&path);
+            let current = self.tree.get(&path);
+            if staged == current {
+                if let Some(leaf) = old {
+                    if staged.is_none() && repo.workdir()?.lstat(&path)?.is_some() {
+                        return Err(mismatch(&path));
+                    }
+                    remaining.insert(path, *leaf);
+                } else {
+                    remaining.remove(&path);
+                }
+                continue;
+            }
+            let (Some(old), Some(staged), Some(current)) = (old, staged, current) else {
+                return Err(mismatch(&path));
+            };
+            if [old, staged, current]
+                .iter()
+                .any(|leaf| !matches!(leaf.mode, 0o100644 | 0o100755))
+            {
+                return Err(mismatch(&path));
+            }
+            let mode = if old.mode == staged.mode {
+                current.mode
+            } else {
+                old.mode
+            };
+            let oid = if current.oid == staged.oid {
+                old.oid
+            } else if old.oid == staged.oid {
+                current.oid
+            } else {
+                let mut version = |leaf: &Leaf| -> Result<Version, Error> {
+                    let data = reader.read(leaf.oid)?.data;
+                    if data.contains(&0) {
+                        return Err(mismatch(&path));
+                    }
+                    Ok(Version {
+                        mode: leaf.mode,
+                        id: leaf.oid.into(),
+                        data,
+                    })
+                };
+                let mut diff = Vec::new();
+                render_patch(
+                    &mut diff,
+                    &path,
+                    Some(&version(old)?),
+                    Some(&version(staged)?),
+                )?;
+                budget = budget
+                    .checked_sub(diff.len())
+                    .ok_or(WorkflowError::Limit("staged stash patch"))?;
+                let data = self
+                    .blobs
+                    .get(&current.oid)
+                    .ok_or(WorkflowError::Malformed("stash working blob"))?;
+                if data.contains(&0) {
+                    return Err(mismatch(&path));
+                }
+                let patches = parse(&diff, 1, true)?;
+                let [patch] = patches.as_slice() else {
+                    return Err(WorkflowError::Malformed("staged stash patch").into());
+                };
+                let rest = patch.edit(data, &path)?;
+                self.size = self
+                    .size
+                    .checked_add(rest.len())
+                    .filter(|&n| n <= CONTENT_LIMIT)
+                    .ok_or(WorkflowError::Limit("stash data"))?;
+                let oid = hash_object(repo.hash(), ObjectKind::Blob, &rest)?.oid();
+                self.blobs.entry(oid).or_insert(rest);
+                oid
+            };
+            remaining.insert(path, Leaf { oid, mode });
+        }
+        Ok(remaining)
+    }
+
     // Build the saved tree and its complementary worktree from the same
     // captured bytes. Never stage the user's selection in the live index.
     fn select(
@@ -638,6 +766,7 @@ impl LocalRepository {
         let entries = snapshot.decode_for_projection(self, sparse.is_some())?;
         let index = indexed_projection(&entries.entries, sparse.is_some())?;
         let baseline = self.tree(Some(base))?;
+        let staged = files == StashFiles::Staged;
         let visibility =
             SparsePaths::classify(sparse.as_ref(), wt, index.keys().chain(baseline.keys()))?;
         let db = self.store.object_database()?;
@@ -654,13 +783,24 @@ impl LocalRepository {
                 selected.insert(path.clone());
             }
         }
+        // A pathspec limits both reversal and index cleanup. Never read
+        // or reverse another path's unstaged edits. With no staged delta
+        // inspect the selection to distinguish clean from unstaged-only.
+        let staged_paths = staged
+            .then(|| {
+                let mut paths = changed_paths(&baseline, &index);
+                paths.retain(|path| selected.contains(path));
+                paths
+            })
+            .filter(|paths| !paths.is_empty());
+        let captured_paths = staged_paths.as_ref().unwrap_or(&selected);
         let mut working = Capture::new();
         let mut untouched = Tree::new();
         for entry in entries.entries {
             let path = &entry.path;
             let leaf = index[path];
             if (entry.skip_worktree && visibility.skipped.contains(path))
-                || !selected.contains(path)
+                || !captured_paths.contains(path)
             {
                 untouched.insert(entry.path, leaf);
             } else {
@@ -669,7 +809,7 @@ impl LocalRepository {
         }
         let mut extra = Capture::new();
 
-        let include_untracked = files != StashFiles::Tracked;
+        let include_untracked = matches!(files, StashFiles::Untracked | StashFiles::All);
         if include_untracked {
             for item in walk_worktree(wt)? {
                 if item.nested
@@ -700,12 +840,13 @@ impl LocalRepository {
                 return Err(Error::Other(Box::new(StashPathspecNoMatch(unmatched))));
             }
         }
+        let captured_paths = staged_paths.as_ref().unwrap_or(&selected);
         let rules = super::switch::Projection::read(
             self,
             wt,
             &index,
             &index,
-            &selected,
+            captured_paths,
             (&db, None),
             false,
         )?;
@@ -715,7 +856,7 @@ impl LocalRepository {
         working.tree.extend(untouched);
         let restrict = |tree: &Tree| -> Tree {
             tree.iter()
-                .filter(|(path, _)| selected.contains(*path))
+                .filter(|(path, _)| captured_paths.contains(*path))
                 .map(|(path, leaf)| (path.clone(), *leaf))
                 .collect()
         };
@@ -728,12 +869,39 @@ impl LocalRepository {
         if unchanged && extra.tree.is_empty() {
             return Ok(None);
         }
+        if staged && staged_paths.is_none() {
+            return Err(StashError::NoStagedChanges.into());
+        }
 
         let mut source = working.tree.clone();
         source.extend(extra.tree.clone());
         // `--keep-index` cleans the worktree back to the index instead of HEAD
         // and leaves the staged entries in place.
-        let remaining = if let Some(prompt) = prompt {
+        let mut conflict = None;
+        let remaining = if staged {
+            let remaining = match working.remove_staged(
+                self,
+                &baseline,
+                &index,
+                captured_paths,
+                &visibility.skipped,
+            ) {
+                Ok(tree) => tree,
+                Err(Error::Other(source))
+                    if source.is::<crate::patch_exchange::PatchMismatch>() =>
+                {
+                    // Like Git, publish the recovery entry but leave *both*
+                    // the worktree and the index alone on a failed reversal.
+                    conflict = source
+                        .downcast_ref::<crate::patch_exchange::PatchMismatch>()
+                        .map(|e| e.0.clone());
+                    working.tree.clone()
+                }
+                Err(error) => return Err(error),
+            };
+            working.tree = index.clone();
+            Some(remaining)
+        } else if let Some(prompt) = prompt {
             let mut remaining = working.select(self, &baseline, &selected, prompt)?;
             if keep_index {
                 for path in changed_paths(&baseline, &index) {
@@ -756,7 +924,7 @@ impl LocalRepository {
         let reset = if keep_index { &index } else { &baseline };
         let cleanup = remaining.as_ref().unwrap_or(reset);
         let mut paths = changed_paths(&source, cleanup);
-        paths.retain(|path| !visibility.skipped.contains(path) && selected.contains(path));
+        paths.retain(|path| !visibility.skipped.contains(path) && captured_paths.contains(path));
         // The index after cleanup: selected paths return to HEAD (or keep
         // their staged entries with `--keep-index`); others are untouched.
         let cleaned_index = if partial && !keep_index {
@@ -777,7 +945,7 @@ impl LocalRepository {
         };
         // Only selected paths are checked against the worktree; others keep
         // unstaged edits that are not part of this stash.
-        let (checked_index, checked_source) = if partial {
+        let (checked_index, checked_source) = if partial || staged {
             (restrict(&index), restrict(&source))
         } else {
             (index.clone(), source.clone())
@@ -801,7 +969,7 @@ impl LocalRepository {
         // worktree change (e.g. an unstaged edit back to HEAD).
         let captured = source
             .keys()
-            .filter(|path| !visibility.skipped.contains(*path) && selected.contains(*path))
+            .filter(|path| !visibility.skipped.contains(*path) && captured_paths.contains(*path))
             .cloned()
             .collect();
         Checkout::new(
@@ -860,7 +1028,10 @@ impl LocalRepository {
         }
         // Patch selection can leave complete unstaged files and the
         // complementary hunks in memory. Only persist blobs the stash uses.
-        if remaining.is_some() {
+        // Staged stashes refer exclusively to already-synced index blobs.
+        if remaining.is_none() {
+            working.install(self)?;
+        } else if !staged {
             let saved: BTreeSet<_> = working.tree.values().map(|leaf| leaf.oid).collect();
             let mut installs = crate::write::object::WriteReader::default();
             for (oid, data) in &working.blobs {
@@ -868,8 +1039,6 @@ impl LocalRepository {
                     installs.install(&self.common, self.hash(), ObjectKind::Blob, data)?;
                 }
             }
-        } else {
-            working.install(self)?;
         }
         let confirm_capture = || {
             validate_capture(
@@ -999,6 +1168,9 @@ impl LocalRepository {
             log_lock.publish_synced()?;
             super::branch::publish_logged(ref_lock)?;
             files_guards = Some((branch_lock, packed));
+        }
+        if let Some(path) = conflict {
+            return Err(StashError::StagedConflict { summary, path }.into());
         }
         let finish = || {
             failpoint("stash.after-save")?;

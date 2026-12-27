@@ -68,6 +68,9 @@ impl BundleHeader {
 struct BundleSelection {
     heads: BTreeMap<Vec<u8>, Oid>,
     head_order: Vec<Vec<u8>>,
+    // All positive revisions participate in the walk. Only named refs
+    // (including HEAD) can appear in the bundle advertisement.
+    tips: Vec<Oid>,
     exclusions: Vec<Oid>,
     max_count: Option<usize>,
     filter: Option<Filter>,
@@ -75,9 +78,30 @@ struct BundleSelection {
 
 impl Repository {
     fn bundle_selection(&self, revisions: &[Vec<u8>]) -> Result<BundleSelection, Error> {
-        let mut refs: Option<Vec<Reference>> = None;
+        // Resolve the whole argument list against one view. Opening a
+        // fresh ODB and searching packed-refs for each name makes many
+        // explicit tips much more expensive than the equivalent --branches.
+        let db = self.inner.object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let view = self.inner.open_ref_view()?;
+        let mut resolve = |name: &[u8]| -> Result<_, Error> {
+            if name.contains(&b':') {
+                return Ok((self.resolve(BStr::new(name))?.oid(), None));
+            }
+            if name == b"@" {
+                // Unlike literal HEAD, @ advertises the current branch when attached.
+                let (branch, target) = self.inner.head_in(&view)?;
+                let id = target.ok_or_else(|| crate::store::Error::MissingRef(name.to_vec()))?;
+                reader.read(id)?;
+                return Ok((id, Some(branch.unwrap_or_else(|| b"HEAD".to_vec()))));
+            }
+            Ok(self
+                .inner
+                .resolve_named_with_refs(name, &view, &mut reader)?)
+        };
         let mut heads = BTreeMap::new();
         let mut head_order = Vec::new();
+        let mut tips = Vec::new();
         let mut advertise = |name: Vec<u8>, id| {
             if heads.insert(name.clone(), id).is_none() {
                 head_order.push(name);
@@ -119,6 +143,7 @@ impl Repository {
                     if negative {
                         exclusions.push(reference.id.oid());
                     } else {
+                        tips.push(reference.id.oid());
                         advertise(reference.name, reference.id.oid());
                     }
                 }
@@ -170,44 +195,27 @@ impl Repository {
                         } else {
                             (left, right)
                         };
-                        exclusions.push(self.resolve(BStr::new(base))?.oid());
+                        exclusions.push(resolve(base)?.0);
                         name = tip;
                         exclude = false;
                     }
                     if exclude {
-                        exclusions.push(self.resolve(BStr::new(name))?.oid());
+                        exclusions.push(resolve(name)?.0);
                         continue;
                     }
-                    let id = self.resolve(BStr::new(name))?.oid();
-                    let full = if matches!(name, b"HEAD" | b"@") {
-                        b"HEAD".to_vec()
-                    } else {
-                        let refs = match &refs {
-                            Some(refs) => refs,
-                            None => refs.insert(self.references()?),
-                        };
-                        [
-                            b"".as_slice(),
-                            b"refs/",
-                            b"refs/tags/",
-                            b"refs/heads/",
-                            b"refs/remotes/",
-                        ]
-                        .into_iter()
-                        .map(|prefix| [prefix, name].concat())
-                        .find(|candidate| {
-                            refs.iter()
-                                .any(|entry| entry.name == *candidate && entry.id.oid() == id)
-                        })
-                        .ok_or(Error::UnsupportedCapability("bundle tips must name refs"))?
-                    };
-                    advertise(full, id);
+                    let (id, full) = resolve(name)?;
+                    failpoint("bundle.tip-resolved")?;
+                    tips.push(id);
+                    if let Some(full) = full {
+                        advertise(full, id);
+                    }
                 }
             }
         }
         Ok(BundleSelection {
             heads,
             head_order,
+            tips,
             exclusions,
             max_count,
             filter,
@@ -235,6 +243,7 @@ impl Repository {
         let BundleSelection {
             mut heads,
             head_order,
+            mut tips,
             exclusions,
             max_count,
             filter,
@@ -255,11 +264,12 @@ impl Repository {
         // shared with that tip but absent from the receiver's history.
         let mut boundary = Vec::new();
         if !exclusions.is_empty() || max_count.is_some() {
+            let mut commits = BTreeSet::new();
             let excluded_ids: BTreeSet<_> = exclusions.into_iter().collect();
             heads.retain(|_, id| !excluded_ids.contains(id));
-            let mut commits = BTreeSet::new();
+            tips.retain(|id| !excluded_ids.contains(id));
             let mut specs = Vec::new();
-            for id in head_order.iter().filter_map(|name| heads.get(name)) {
+            for id in &tips {
                 let (target, object) = reader.peel(*id, None)?;
                 if object.kind == ObjectKind::Commit && commits.insert(target) {
                     specs.push(ObjectId::from(target).to_string());
@@ -288,19 +298,26 @@ impl Repository {
                     commits.remove(&commit.id.oid());
                 }
                 heads.retain(|_, id| !commits.contains(id));
+                tips.retain(|id| !commits.contains(id));
                 boundary.extend(listing.boundary.into_iter().map(|id| id.oid()));
             }
+        }
+        if heads.is_empty() {
+            return Err(store_corrupt("Refusing to create empty bundle."));
         }
         let excluded = closure(
             hash,
             &mut reader,
             boundary.clone(),
-            &mut WalkChecks::default(),
+            &mut WalkChecks {
+                boundary_only: true,
+                ..WalkChecks::default()
+            },
         )?;
-        if heads.is_empty() {
-            return Err(store_corrupt("Cannot create an empty bundle"));
-        }
-        let pending = heads.values().copied().map(|id| (id, None)).collect();
+        // A tag can outlive the exclusion of its peeled commit. Only a
+        // declared boundary guarantees that a receiver has that target.
+        // Otherwise walk the tag's links, even on a disjoint history.
+        let pending = tips.into_iter().map(|id| (id, None)).collect();
         let mut pack = Pack::new();
         let mut done = BTreeMap::new();
         walk(
@@ -357,10 +374,31 @@ impl Repository {
         Ok(output)
     }
 
-    /// Check the header, prerequisite closure, checksum, deltas and connectivity.
+    /// Check the transport envelope and local prerequisites. Incremental
+    /// verification needs no walk below the advertised commits: a receiver
+    /// may have just unbundled them without publishing a single ref. Full
+    /// delta and link validation always precedes installation in unbundle.
     pub fn verify_bundle(&self, mut file: File) -> Result<BundleHeader, Error> {
         let header = BundleHeader::read(&mut file)?;
-        self.decode_bundle(&header, file, None)?;
+        if header.prerequisites.is_empty() {
+            self.decode_bundle(&header, file, None)?;
+            return Ok(header);
+        }
+        if header.hash != self.object_hash() {
+            return Err(Error::UnsupportedCapability(
+                "bundle object format differs from repository",
+            ));
+        }
+        let db = self.inner.local_object_database()?;
+        let mut reader = ReadSession::new(&db);
+        for id in &header.prerequisites {
+            let commit = reader.read(id.oid())?;
+            if commit.kind != ObjectKind::Commit {
+                return Err(store_corrupt("Bundle prerequisite is not a commit"));
+            }
+            links(header.hash, &commit).map_err(boxed)?;
+        }
+        verify_pack_envelope(&mut file, header.hash)?;
         Ok(header)
     }
 
@@ -538,6 +576,35 @@ impl Repository {
     }
 }
 
+fn verify_pack_envelope(file: &mut File, hash: HashKind) -> Result<(), Error> {
+    let width = hash.byte_len();
+    let len = file
+        .metadata()?
+        .len()
+        .saturating_sub(file.stream_position()?);
+    let body = len
+        .checked_sub(width as u64 + rgit_kernel::pack::HEADER_LEN)
+        .filter(|_| len <= MAX_PACK)
+        .ok_or_else(|| store_corrupt("Invalid bundle pack length"))?;
+    let mut prefix = [0; 12];
+    file.read_exact(&mut prefix)?;
+    let count = u32::from_be_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]);
+    if !prefix.starts_with(HEADER)
+        || count as usize > MAX_OBJECTS
+        || u64::from(count) > body / 9
+        || (body == 0) != (count == 0)
+    {
+        return Err(store_corrupt("Invalid bundle pack header"));
+    }
+    let digest = checksum(hash, prefix.as_slice().chain(Read::by_ref(file).take(body)))?;
+    let mut trailer = [0; 32];
+    file.read_exact(&mut trailer[..width])?;
+    if digest.as_bytes() != &trailer[..width] || file.read(&mut trailer[..1])? != 0 {
+        return Err(store_corrupt("Bundle pack checksum mismatch"));
+    }
+    Ok(())
+}
+
 fn default_head(revision: &[u8]) -> &[u8] {
     if revision.is_empty() {
         b"HEAD"
@@ -581,7 +648,8 @@ fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
     let mut hash = HashKind::Sha1;
     let mut explicit_hash = false;
     let mut filter = None;
-    let mut prerequisites = BTreeSet::new();
+    let mut prerequisites = Vec::new();
+    let mut seen_prerequisites = BTreeSet::new();
     let mut heads = Vec::new();
     let mut names = BTreeSet::new();
     loop {
@@ -646,9 +714,10 @@ fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
         }
         let name = &row[split + 1..];
         if prerequisite {
-            if !heads.is_empty() || !prerequisites.insert(id) {
+            if !heads.is_empty() || !seen_prerequisites.insert(id) {
                 return Err(malformed());
             }
+            prerequisites.push(id);
         } else {
             if (name != b"HEAD" && validate_refname(name).is_err()) || !names.insert(name.to_vec())
             {
@@ -666,7 +735,7 @@ fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
     Ok(BundleHeader {
         hash,
         filter,
-        prerequisites: prerequisites.into_iter().collect(),
+        prerequisites,
         heads,
     })
 }
@@ -691,6 +760,9 @@ fn check_cancel(cancellation: Option<&Cancellation>) -> Result<(), Error> {
 struct WalkChecks<'a> {
     filter: Option<&'a Filter>,
     omit_present: bool,
+    // When planning a range, mark just the boundary snapshots. Installation
+    // retains the full closure check before any object enters quarantine.
+    boundary_only: bool,
     cancellation: Option<&'a Cancellation>,
     omitted: BTreeMap<Oid, ObjectKind>,
 }
@@ -762,6 +834,12 @@ fn walk(
             }
             continue;
         }
+        if checks.boundary_only && expected == Some(ObjectKind::Blob) {
+            // A validated tree already carries the blob id. Never inflate
+            // unchanged file contents simply to exclude them from the pack.
+            seen.insert(id, ObjectKind::Blob);
+            continue;
+        }
         let object = match (reader.read(id), expected) {
             (Err(crate::store::Error::MissingObject(missing)), Some(kind))
                 if missing == id && checks.may_omit(kind) =>
@@ -791,7 +869,12 @@ fn walk(
         }
         seen.insert(id, object.kind);
         visit(id, &object)?;
-        pending.extend(edges.into_iter().map(|(id, kind)| (id, Some(kind))));
+        pending.extend(
+            edges
+                .into_iter()
+                .filter(|(_, kind)| !checks.boundary_only || *kind != ObjectKind::Commit)
+                .map(|(id, kind)| (id, Some(kind))),
+        );
     }
     Ok(())
 }

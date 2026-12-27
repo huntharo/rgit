@@ -13,6 +13,12 @@ import check_receipt
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_requirement_numbers_continue_after_999_without_aliases(self):
+        for number in ("001", "999", "1000", "9999"):
+            self.assertIsNotNone(spec.REQUIREMENT.fullmatch(f"REQ-PARITY-{number}"))
+        for number in ("1", "01", "0001", "0999", "01000"):
+            self.assertIsNone(spec.REQUIREMENT.fullmatch(f"REQ-PARITY-{number}"))
+
     def test_tested_revision_is_exact_and_one_way(self):
         old = {"statement": "old", "status": "tested", "tier": "os_oracle",
                "rust_symbol": "tests.rs::old_name", "test_callers": ["caller"]}
@@ -63,6 +69,13 @@ class EvidenceTests(unittest.TestCase):
         reduced = dict(row, test_callers=row["test_callers"][1:])
         with self.assertRaisesRegex(ValueError, "lost or replaced"):
             spec.check_transitions({"id": row}, {"id": reduced}, {})
+
+    def test_anneal_capture_needs_nested_modules_without_proof_roots(self):
+        compilation = json.loads(spec.REQUEST.read_text())["compilation"]
+        spec.check_kernel_sources(compilation)
+        compilation["source_files"].remove("src/dag/divergence.rs")
+        with self.assertRaisesRegex(ValueError, "missing .*src/dag/divergence"):
+            spec.check_kernel_sources(compilation)
 
     def test_unknown_and_unbound_roots(self):
         entries = spec.read_ledger((spec.REPO / spec.LEDGER).read_text())

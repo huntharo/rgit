@@ -746,8 +746,9 @@ impl PatchPlan {
             ))
         };
         let (before, mut after) = if let Some(rules) = &rules {
-            // Like C Git, a patch that changes `.gitattributes` is itself
-            // written under the rules that held before it.
+            // Use the preimage rules even when the patch deletes them.
+            // This matches Git's content-verifying path and keeps checkout
+            // independent of index timestamp resolution.
             let mut projected = Tree::new();
             for (path, mut leaf) in after {
                 if leaf.mode == 0o160000 {

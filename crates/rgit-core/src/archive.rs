@@ -39,6 +39,9 @@ pub struct ArchiveOptions {
     /// worktree `.gitattributes` files and `info/attributes` instead of the
     /// archived tree.
     pub worktree_attributes: bool,
+    /// Caller-provided file creation mask for tar.umask=user. The library
+    /// never samples or changes the process mask while preparing an archive.
+    pub user_umask: Option<u32>,
 }
 
 /// Where archive attributes come from.
@@ -111,11 +114,12 @@ impl Repository {
                 let mut tar = Tar {
                     bytes: Vec::new(),
                     time,
+                    mask: tar_mask(self.config_cow("tar.umask").as_deref(), options.user_umask)?,
                 };
                 if let Some(id) = &comment {
                     let mut pax = Vec::new();
                     pax_record(&mut pax, b"comment", id.as_bytes())?;
-                    tar.member(b"pax_global_header", b'g', 0o644, b"", &pax)?;
+                    tar.member(b"pax_global_header", b'g', 0o666, b"", &pax)?;
                 }
                 Archive::Tar(tar)
             }
@@ -421,7 +425,29 @@ fn read_kind(
     Ok(data)
 }
 
+fn tar_mask(value: Option<&[u8]>, user: Option<u32>) -> Result<u32, Error> {
+    use crate::store::config_query::{ValueError, parse_integer};
+    match value {
+        None => Ok(0o002),
+        Some(b"user") => user
+            .map(|mask| mask & 0o777)
+            .ok_or(Error::UnsupportedCapability(
+                "tar.umask=user requires a caller-supplied file creation mask",
+            )),
+        Some(value) => parse_integer(value)
+            .map(|n| n as u32 & 0o777)
+            .map_err(|reason| {
+                Error::Other(Box::new(ValueError::Numeric {
+                    key: b"tar.umask".to_vec(),
+                    value: value.to_vec(),
+                    reason,
+                }))
+            }),
+    }
+}
+
 struct Tar {
+    mask: u32,
     time: i64,
     bytes: Vec<u8>,
 }
@@ -457,8 +483,14 @@ impl Tar {
             pax_record(&mut pax, b"mtime", self.time.to_string().as_bytes())?;
         }
         if !pax.is_empty() {
-            self.member(b"PaxHeaders/entry", b'x', 0o644, b"", &pax)?;
+            self.member(b"PaxHeaders/entry", b'x', 0o666, b"", &pax)?;
         }
+        // Symlinks and synthetic PAX records are independent of tar.umask.
+        let mode = match kind {
+            b'2' => 0o777,
+            b'0' if mode & 0o111 == 0 => 0o666 & !self.mask,
+            _ => 0o777 & !self.mask,
+        };
         self.member(path, kind, mode, link, data)
     }
 
@@ -744,6 +776,7 @@ mod tests {
         for count in [10, 100, 1_000] {
             let mut tar = Tar {
                 time: 1,
+                mask: 0o022,
                 bytes: Vec::new(),
             };
             let mut expected_blocks = 0;

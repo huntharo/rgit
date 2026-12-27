@@ -19,7 +19,9 @@ FAMILIES = {
     "OBJ", "DAG", "PATH", "IDX", "WRITE", "REFTABLE", "FS", "APFS", "TRANSPORT", "MERGE",
     "ANNEAL", "AUDIT", "PARITY", "PERF", "PACK-PLAN", "PACK-DELTA",
 }
-REQUIREMENT = re.compile(r"REQ-([A-Z]+(?:-[A-Z]+)?)-[0-9]{3}")
+# Keep the original zero-padded IDs and continue at 1000 without
+# introducing aliases such as 0001 for 001.
+REQUIREMENT = re.compile(r"REQ-([A-Z]+(?:-[A-Z]+)?)-(?:[0-9]{3}|[1-9][0-9]{3})")
 THEOREM = re.compile(r"RgitSpec\.(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*")
 RUST_SYMBOL = re.compile(r"(crates/(?:[\w-]+/)+[\w-]+\.rs)::([A-Za-z_][A-Za-z0-9_]*)")
 FORBIDDEN = re.compile(r"\b(?:sorry|admit|axiom|sorryAx|native_decide)\b")
@@ -92,8 +94,23 @@ def verify_rust_symbol(symbol, *, oracle, callers=()):
             raise ValueError(f"expected a Rust test or registered lifecycle case: {symbol}")
 
 
+def check_kernel_sources(compilation):
+    # Anneal stages only the listed files before rustc loads the crate.
+    # Even modules without selected proof roots must be present at capture.
+    kernel = REPO / "crates/rgit-kernel"
+    if (REQUEST.parent / compilation["source_root"]).resolve() != kernel:
+        raise ValueError("Anneal source root must point to rgit-kernel")
+    expected = {path.relative_to(kernel).as_posix() for path in (kernel / "src").rglob("*.rs")}
+    listed = compilation["source_files"]
+    actual = set(listed)
+    if expected != actual or len(listed) != len(actual):
+        raise ValueError(f"Anneal kernel source list mismatch: missing {sorted(expected - actual)}, "
+                         f"unexpected {sorted(actual - expected)}, duplicates {len(listed) - len(actual)}")
+
+
 def selected_roots():
     request = json.loads(REQUEST.read_text(), object_pairs_hook=unique_fields)
+    check_kernel_sources(request["compilation"])
     roots = request["scope"]["roots"]
     if not roots or roots != sorted(set(roots)):
         raise ValueError("expected unique sorted Anneal roots")

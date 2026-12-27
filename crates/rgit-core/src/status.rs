@@ -225,7 +225,7 @@ impl Repository {
         options: StatusOptions,
         paths: &[Vec<u8>],
     ) -> Result<StatusReport, Error> {
-        self.status_report_filtered(options, 0, paths)
+        self.status_report_filtered(options, 0, paths, false)
     }
 
     pub(crate) fn status_report_at(
@@ -233,7 +233,22 @@ impl Repository {
         options: StatusOptions,
         depth: usize,
     ) -> Result<StatusReport, Error> {
-        self.status_report_filtered(options, depth, &[])
+        self.status_report_filtered(options, depth, &[], false)
+    }
+
+    /// A checkout preflight may use the same anchored stat and APFS
+    /// checks as status, but must not publish optional cache updates or
+    /// rely on a filesystem monitor to skip paths.
+    pub(crate) fn checkout_status(&self) -> Result<StatusReport, Error> {
+        self.status_report_filtered(
+            StatusOptions {
+                untracked: UntrackedMode::None,
+                ..Default::default()
+            },
+            0,
+            &[],
+            true,
+        )
     }
 
     fn status_report_filtered(
@@ -241,6 +256,7 @@ impl Repository {
         options: StatusOptions,
         depth: usize,
         paths: &[Vec<u8>],
+        checkout: bool,
     ) -> Result<StatusReport, Error> {
         let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
         let filter = (!specs.is_empty()).then_some(&specs);
@@ -341,7 +357,11 @@ impl Repository {
         )?;
         #[cfg(target_os = "macos")]
         worktree.enable_apfs_cache(&git, index.modified());
-        let monitor = crate::fsmonitor::precise(self, &git, index.fsmonitor());
+        let monitor = if checkout {
+            None
+        } else {
+            crate::fsmonitor::precise(self, &git, index.fsmonitor())
+        };
         // Reported paths always recheck metadata while reading content.
         worktree.set_monitor(monitor.clone().unwrap_or_default());
         let trust = Trust::new(self, index, monitor.as_ref(), worktree.ignorecase)?;
@@ -653,7 +673,9 @@ impl Repository {
             tracked = kept;
         }
         #[cfg(target_os = "macos")]
-        worktree.finish_apfs_cache();
+        if !checkout {
+            worktree.finish_apfs_cache();
+        }
         Ok(StatusReport {
             branch,
             tracked: tracked.into_values().collect(),

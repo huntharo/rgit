@@ -9711,6 +9711,180 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/grep_attrs_and_parallel.rs::parallel_high_match_order_matches_git"
     },
+    "REQ-PARITY-1000": {
+      "statement": "Mixed revision ranges and named bundle tips produce the same advertisements, prerequisites and object sets as C Git for both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::bundle_range_advertisements_and_pack_objects"
+    },
+    "REQ-PARITY-1001": {
+      "statement": "Incremental verification checks pack integrity with bounded local object probes independent of prerequisite history depth.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_bundle_archive_tag_stash.rs::verify_probes_only_prerequisites_as_history_grows"
+    },
+    "REQ-PARITY-1002": {
+      "statement": "Tar member modes match C Git for the default, explicit numeric and Unix user masks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::archive_tar_header_modes"
+    },
+    "REQ-PARITY-1003": {
+      "statement": "Tag message line counts and alignment match C Git, and unknown tag and stash push options return 129.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::tag_annotations_and_usage"
+    },
+    "REQ-PARITY-1004": {
+      "statement": "Staged stash recovery preserves unrelated edits and publishes the same index and worktree snapshots as C Git before cleanup.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::staged_save_recovery_matches_git_trees_at_each_cut"
+    },
+    "REQ-PARITY-1005": {
+      "statement": "No-index patch and raw prefixes use the repository hash and effective abbreviation, including automatic packed counts and explicit overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::no_index_uses_the_effective_abbreviation_inside_and_outside"
+    },
+    "REQ-PARITY-1006": {
+      "statement": "Conflict labels honor the effective abbreviation and external Git reset or abort releases a published stop.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::replay_markers_match_git_and_external_cleanup_releases_the_stop"
+    },
+    "REQ-PARITY-1007": {
+      "statement": "A completed revert -n leaves Git markers and the original HEAD without blocking another workflow after reset or checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::no_commit_then_git_reset_or_checkout_allows_other_writers"
+    },
+    "REQ-PARITY-1008": {
+      "statement": "Incomplete revert publication keeps recovery state and refuses bisect until abort restores the original worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_sequencer_worktree.rs::interrupted_revert_keeps_recovery_until_index_publication_finishes"
+    },
+    "REQ-PARITY-1009": {
+      "statement": "After an interrupted sparse init, reapply publishes a single editable projection setting and preserves unrelated worktree settings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::interrupted_cone_init_recovers_one_editable_config"
+    },
+    "REQ-PARITY-1010": {
+      "statement": "Deleting an attribute file and changing a neighbor in one patch uses the original conversion rules at both index timestamp boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_sequencer_worktree.rs::deleting_attributes_and_editing_a_neighbor_does_not_depend_on_index_age"
+    },
+    "REQ-PARITY-1011": {
+      "statement": "Revert, bisect and sparse projection bound worktree reads and opens as the number of unchanged paths grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_sequencer_worktree.rs::replay_and_bisect_do_not_reopen_unchanged_files_at_every_barrier"
+    },
+    "REQ-PARITY-1012": {
+      "statement": "Extending shared history under a short rebase or bisect range adds bounded filesystem work.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_sequencer_worktree.rs::short_replay_and_bisect_ranges_do_not_open_the_shared_prefix"
+    },
+    "REQ-PARITY-1013": {
+      "statement": "Ref divergence agrees with transitive closure and Git across skewed histories, with and without the commit graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_read_perf.rs::skewed_dags_and_ref_atoms"
+    },
+    "REQ-PARITY-1014": {
+      "statement": "Shortlog bounds commit reads for a short suffix as shared history grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_read_perf.rs::shortlog_skips_the_shared_prefix"
+    },
+    "REQ-PARITY-1015": {
+      "statement": "Divergence and upstream tracking share graph visits and bound configuration and packed ref work across distinct tips.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_read_perf.rs::distinct_refs_share_one_walk"
+    },
+    "REQ-PARITY-1016": {
+      "statement": "Explicit bundle tips preserve advertisement order with bounded object database opens and packed ref reads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_read_perf.rs::bundle_named_tips_share_one_snapshot"
+    },
+    "REQ-PARITY-1017": {
+      "statement": "Process death after staged stash publication or worktree cleanup preserves the saved trees, old index and crashed writer lock on both ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_bundle_archive_tag_stash.rs::staged_crash_after_save_keeps_index_and_recovery_entry"
+    },
+    "REQ-PARITY-1018": {
+      "statement": "Advertised annotated tag targets outside every prerequisite can be installed in a fresh repository.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::excluded_disjoint_tag_target_is_installable_in_an_empty_repository"
+    },
+    "REQ-PARITY-1019": {
+      "statement": "Completed no-commit reverts permit staging, commit and continue on both ref backends, with abort and skip reserved for live operations.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::completed_revert_accepts_staging_and_continue_without_a_journal"
+    },
+    "REQ-PARITY-1020": {
+      "statement": "Partial staged stash cleanup and conflict checks stay inside the selected paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::partial_staged_cleanup_never_reverses_an_unselected_file"
+    },
+    "REQ-PARITY-1021": {
+      "statement": "A foreign loose recovery copy blocks reftable revert publication without moving the branch or deleting the copy.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::foreign_loose_revert_copy_blocks_reftable_publication"
+    },
+    "REQ-PARITY-1022": {
+      "statement": "Damaged optional commit graphs preserve divergence and tracking counts from commit objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_read_perf.rs::damaged_optional_graph_falls_back_to_objects"
+    },
+    "REQ-PARITY-1023": {
+      "statement": "Staged keep-index stash reverses the worktree patch and retains the index like Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::staged_keep_index_reverses_the_worktree_patch_like_git"
+    },
+    "REQ-PARITY-1024": {
+      "statement": "Paired kernel reachability agrees with independent transitive closure for all four-vertex DAGs through the maximum batch size.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/dag/divergence.rs::paired_counts_match_transitive_closure"
+    },
+    "REQ-PARITY-1025": {
+      "statement": "Large packed cone projections schedule each distinct blob once in nondecreasing pack order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_sequencer_worktree.rs::large_sparse_projection_verifies_distinct_blobs_in_pack_order"
+    },
+    "REQ-PARITY-1026": {
+      "statement": "Moving a packed or reftable tip after resolution preserves the captured name and ID in the bundle.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::moving_a_resolved_tip_keeps_its_original_advertisement"
+    },
+    "REQ-PARITY-1027": {
+      "statement": "Unselected conditional tracking atoms leave unrelated upstream histories unread.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_read_perf.rs::tracking_in_an_unselected_arm_does_not_walk_a_non_commit"
+    },
+    "REQ-PARITY-1028": {
+      "statement": "An external Git revert with unmerged stages or a retained conflict list cannot be adopted as a completed no-commit revert.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::external_revert_conflicts_are_not_completed_no_commit_reverts"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",
