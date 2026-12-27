@@ -56,3 +56,4 @@ mod w55_log_scaling;
 mod wave26_28_mbt;
 mod wave3_dag_log;
 mod wave3_diff_patch;
+mod wave3_grep_blame;

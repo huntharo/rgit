@@ -16,6 +16,7 @@ mod support;
 #[allow(dead_code)]
 #[path = "support/tar.rs"]
 mod tar;
+mod wave3_grep_blame;
 #[allow(dead_code)]
 mod wave6_support;
 

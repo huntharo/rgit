@@ -714,8 +714,12 @@ otherwise stay with the ignored commit. This heuristic can choose a
 different parent line than C Git. `blame.markIgnoredLines` and
 `blame.markUnblamableLines` add `?` and `*` markers and the porcelain
 `ignored` and `unblamable` lines. `blame.blankBoundary`, `blame.showRoot`,
-`blame.showEmail` and `blame.date` set the matching defaults. Line
-alignment follows `--diff-algorithm`, then `--minimal`, then
+`blame.showEmail` and `blame.date` set the matching defaults. Human blame
+uses the effective `core.abbrev` unless overridden by `-l` or `--abbrev`.
+With `core.abbrev=no` a boundary caret precedes the full ID, up to a
+64-column limit. With `-l` the caret takes the place of one digit.
+Author and line-number widths depend on the selected lines, including
+for `-e -t -L`. Line alignment follows `--diff-algorithm`, then `--minimal`, then
 `diff.algorithm`, as in Git; `--patience` and `--histogram` are not blame
 options. The human format adds the file name column when a line came from
 another path. A configured textconv driver is refused, since rgit never runs
@@ -2915,7 +2919,10 @@ are verified before the walk.
 
 Blame walks a graph of that size beside its verification too. It also checks
 the Bloom layout of the requested path before the first row. Damage outranks
-any result or error of the walk and is reported.
+any result or error of the walk and is reported. For a committed symlink
+at a single-parent tip, blame can rule out an earlier origin by checking
+the parent tree and exact rename candidates directly. In this case it
+does not open the commit-graph.
 
 Shallow boundaries and grafts disable commit-graph acceleration for
 ancestry queries, including `merge-base --is-ancestor` and `--independent`.

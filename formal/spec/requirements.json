@@ -10912,6 +10912,18 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/blame_symlink_and_grep_exit_parity.rs::grep_exit_codes_match_git_across_usage_match_and_fatal_errors"
     },
+    "REQ-PARITY-637": {
+      "statement": "Human blame matches C Git for mixed email widths, timestamps, range boundaries and abbreviation overrides in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_grep_blame.rs::blame_visible_authors_dates_and_abbreviations"
+    },
+    "REQ-PERF-638": {
+      "statement": "Blame at a single-parent symlink addition checks only the adjacent trees and avoids loading a commit-graph as the unrelated history grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave3_grep_blame.rs::new_symlink_uses_constant_work_as_history_grows"
+    },
     "REQ-PERF-621": {
       "statement": "A log in topological, commit-date or author-date order with a count and skip visits the same bounded number of commits at 1,000, 2,000 and 8,000 commits when a commit-graph covers the history.",
       "tier": "os_oracle",
