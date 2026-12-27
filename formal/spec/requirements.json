@@ -10035,6 +10035,144 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::review_size_filter_verifies_loose_and_small_pack_payloads"
     },
+    "REQ-PARITY-1054": {
+      "statement": "Ancestry paths with multiple bottoms and octopus merges select the Git history in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_history_pretty.rs::ancestry_path_criss_cross_octopus_and_multiple_bottoms"
+    },
+    "REQ-PARITY-1055": {
+      "statement": "Single-range line history follows renames, skips unchanged lines and honors output limits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_history_pretty.rs::line_prefix_follows_renames_and_skips_unchanged_ranges"
+    },
+    "REQ-PARITY-1056": {
+      "statement": "Generation-pruned ancestry ranges agree with independent transitive closure on a seeded DAG.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave6_history_pretty.rs::seeded_ranges_match_transitive_closure"
+    },
+    "REQ-PARITY-1057": {
+      "statement": "Pretty formats pad and truncate by display column and expand describe fields with tag and abbreviation options.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_history_pretty.rs::padding_columns_truncation_and_describe"
+    },
+    "REQ-PARITY-1058": {
+      "statement": "Decoration filters match full names and honor command-line and configured exclusion precedence.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_history_pretty.rs::decoration_globs_and_precedence"
+    },
+    "REQ-PARITY-1059": {
+      "statement": "A directory replacing an indexed file has no duplicate collapsed status row and its children remain eligible in all-files mode.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_status_restore_worktree.rs::status_hides_only_the_collapsed_tracked_name"
+    },
+    "REQ-PARITY-1060": {
+      "statement": "Restore selects stage two or three, projects ordinary paths and removes missing sides without resolving the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_status_restore_worktree.rs::restore_selects_a_worktree_side_without_resolving_the_index"
+    },
+    "REQ-PARITY-1061": {
+      "statement": "Interrupted worktree side selection retries with the original conflict stages and leaves the replay marker intact.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave6_status_restore_worktree.rs::interrupted_side_selection_retries_with_the_original_stages"
+    },
+    "REQ-PARITY-1062": {
+      "statement": "Interrupted conflicting picks, reverts and rebases retain recoverable state and abort back to the original tip and worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave6_status_restore_worktree.rs::interrupted_pick_keeps_conflict_recovery"
+    },
+    "REQ-PARITY-1063": {
+      "statement": "Revision, flag and path output masks take effect in rev-parse argument order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_config_diff_rev_parse.rs::revision_masks_compose_in_argument_order"
+    },
+    "REQ-PARITY-1064": {
+      "statement": "Config value replacement and section rename match Git file bytes and diagnostics for repeated sections, filters and invalid inputs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_config_diff_rev_parse.rs::config_edits_match_disk_bytes_and_diagnostics"
+    },
+    "REQ-PARITY-1065": {
+      "statement": "Config edits preserve foreign locks and collapse exactly the values selected by the fixed pattern.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave6_config_diff_rev_parse.rs::config_edit_model_and_foreign_lock"
+    },
+    "REQ-PARITY-1066": {
+      "statement": "Patch prefixes respect resets, quoting, configured defaults and reverse comparisons in diff and diff-tree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_config_diff_rev_parse.rs::patch_prefixes_follow_sides_and_option_order"
+    },
+    "REQ-PARITY-1067": {
+      "statement": "Config publication refuses competing preimages and exposes a complete old or new file across rename crash cuts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::config_cas_and_crash_cuts_preserve_complete_snapshots"
+    },
+    "REQ-PARITY-1068": {
+      "statement": "Bounded ancestry and line history reject bad graph checksums and independently checksummed generation damage before emitting output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::parallel_graph_checks_reject_checksum_and_generation_damage"
+    },
+    "REQ-PARITY-1069": {
+      "statement": "Seeded history, presentation, path, stage and config transitions agree with Git in SHA-1 and SHA-256 repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::seeded_linux_commands_match_git_in_both_hash_formats"
+    },
+    "REQ-PARITY-1070": {
+      "statement": "Fixed ancestry and line prefixes bound visited graph rows and tree reads while filtered tag listing reads only selected targets.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave6_history_pretty.rs::bounded_walk_and_filtered_tag_work_ignore_old_history"
+    },
+    "REQ-PARITY-1071": {
+      "statement": "A single conflict among growing unchanged worktrees keeps replay file opens and reads within initial scan and projection budgets.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave6_status_restore_worktree.rs::conflict_barriers_only_reopen_affected_files"
+    },
+    "REQ-PARITY-1072": {
+      "statement": "Recursive exact rename detection and files-only dirstat skip equal subtrees and unavailable blob payloads with bounded tree reads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave6_config_diff_rev_parse.rs::recursive_rename_and_file_counts_skip_cold_subtrees_and_blob_payloads"
+    },
+    "REQ-PARITY-1073": {
+      "statement": "First-parent counting across merges and positive ancestor probes respect commit and parent-edge limits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/graph.rs::first_parent_prefix_counts_only_followed_edges"
+    },
+    "REQ-PARITY-1074": {
+      "statement": "Describing a linear listing with one early tag visits a linear number of parents over all output rows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/describe.rs::sparse_describe_listing_bounds_total_parent_visits"
+    },
+    "REQ-PARITY-1075": {
+      "statement": "Config replacement inserts a new key at an empty section header while preserving trailing comments and line endings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::replace_all_places_new_key_before_empty_section_trivia"
+    },
+    "REQ-PARITY-1076": {
+      "statement": "On APFS, config publication followed by conflict-side projection preserves the original index stages and restores the selected bytes with live and finally unmapped edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::mapped_config_edits_and_side_projection_keep_index_stages"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",
