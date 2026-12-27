@@ -87,6 +87,59 @@ fn no_commit_has_only_git_state_and_no_head_movement() -> Result {
 }
 
 #[test]
+fn short_replay_and_bisect_ranges_do_not_open_the_shared_prefix() -> Result {
+    let mut baseline = None;
+    for depth in [1, 128] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fixture(root, 1)?;
+        let repo = Repository::discover_integration(root)?;
+        let resolve = |name| -> Result<_> {
+            Ok(rgit_core::ObjectId::from_hex(
+                git(root, &["rev-parse", name])?.stdout.trim_ascii(),
+            )?)
+        };
+        let tree = resolve("HEAD^{tree}")?;
+        let mut tip = resolve("HEAD")?;
+        let mut req = request();
+        req.message = b"shared\n".to_vec();
+        for _ in 0..depth {
+            tip = repo.commit_tree(tree, &[tip], &req)?;
+        }
+        git(root, &["reset", "--hard", &tip.to_string()])?;
+        git(root, &["branch", "common"])?;
+        for i in 0..3 {
+            fs::write(root.join("file"), format!("local {i}\n"))?;
+            git(root, &["commit", "-qam", "local"])?;
+        }
+        git(root, &["checkout", "-qb", "upstream", "common"])?;
+        fs::write(root.join("upstream"), "upstream\n")?;
+        git(root, &["add", "upstream"])?;
+        git(root, &["commit", "-qm", "upstream"])?;
+        git(root, &["checkout", "-q", "main"])?;
+        let repo = Repository::discover_integration(root)?;
+        let (result, bisect) = measure_worktree_io(|| {
+            repo.bisect(BisectAction::Start(&[b"main".to_vec(), b"common".to_vec()]))
+        });
+        result?;
+        git(root, &["bisect", "reset"])?;
+        let repo = Repository::discover_integration(root)?;
+        let (result, replay) = measure_worktree_io(|| repo.rebase(b"upstream", None, &request()));
+        assert_eq!(result?, HistoryOutcome::Complete);
+        assert_eq!(fs::read(root.join("file"))?, b"local 2\n");
+        assert!(root.join("upstream").is_file());
+        let opens = [bisect.file_opens, replay.file_opens];
+        if let Some(short) = baseline {
+            for (actual, base) in opens.into_iter().zip(short) {
+                assert!(actual <= base + 32, "short={short:?}, long={opens:?}");
+            }
+        }
+        baseline = Some(opens);
+    }
+    Ok(())
+}
+
+#[test]
 fn replay_and_bisect_do_not_reopen_unchanged_files_at_every_barrier() -> Result {
     for n in [16, 64, 256] {
         let temp = tempfile::tempdir()?;

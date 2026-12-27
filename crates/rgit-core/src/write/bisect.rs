@@ -1167,22 +1167,58 @@ impl Bisect<'_> {
         let bad = ObjectId::from(bad);
         let hash = self.local.hash();
         let mut dates = HashMap::new();
-        let excluded = graph(&mut reader, good, &HashMap::new(), false, None, &mut dates)?.0;
-        if excluded.contains_key(&bad) {
-            return Err(Error::UnsupportedHistory(
-                "bad commit is an ancestor of a good commit",
-            ));
-        }
         let specs = mode.pathspecs()?;
         let mut paths = specs.as_ref().map(|specs| PathFilter::new(specs, hash));
-        let (range, interesting) = graph(
-            &mut reader,
-            vec![bad],
-            &excluded,
-            mode.first_parent,
-            paths.as_mut(),
-            &mut dates,
-        )?;
+        // A single good commit at the end of a linear chain excludes its
+        // entire ancestry. No other edge can enter it. Keep the full walk
+        // for path simplification, merges, and multiple good tips.
+        let linear = if let [boundary] = good.as_slice()
+            && *boundary != bad
+            && paths.is_none()
+        {
+            let good_commit = reader.read(boundary.oid())?;
+            if good_commit.kind != ObjectKind::Commit {
+                return Err(malformed());
+            }
+            commit_parents(&good_commit.data, boundary.kind())?;
+            super::rebase::linear_range(bad, *boundary, |id| {
+                let object = reader.read(id.oid())?;
+                if object.kind != ObjectKind::Commit {
+                    return Err(malformed());
+                }
+                dates.insert(id, committer_time(&object.data));
+                let parents = commit_parents(&object.data, id.kind())?;
+                Ok(match parents.as_slice() {
+                    [parent] => Some(*parent),
+                    _ => None,
+                })
+            })?
+        } else {
+            None
+        };
+        let (range, interesting) = if let Some(chain) = linear {
+            let range = chain
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, chain.get(i + 1).copied().into_iter().collect()))
+                .collect();
+            (range, HashSet::new())
+        } else {
+            let excluded = graph(&mut reader, good, &HashMap::new(), false, None, &mut dates)?.0;
+            if excluded.contains_key(&bad) {
+                return Err(Error::UnsupportedHistory(
+                    "bad commit is an ancestor of a good commit",
+                ));
+            }
+            graph(
+                &mut reader,
+                vec![bad],
+                &excluded,
+                mode.first_parent,
+                paths.as_mut(),
+                &mut dates,
+            )?
+        };
         // Commits that leave the selected paths alone stay in the graph to
         // carry ancestry, but are never weighed or tested.
         let interesting = paths.is_some().then_some(&interesting);

@@ -1056,14 +1056,27 @@ impl Repository {
                 && let Some(upstream) = comparable_upstream
                 && !commits.is_empty()
             {
-                let equivalent: BTreeSet<_> = self
-                    .cherry_between(upstream.into(), old.into(), None, false)?
-                    .into_iter()
-                    .filter(|commit| commit.equivalent)
-                    .map(|commit| commit.id.oid())
-                    .collect();
+                // We already have our side. For a unique merge base (not a
+                // reflog fork point), a linear upstream reaching it gives
+                // the other side without walking the entire shared history.
+                let other = if let Some(base) = base.filter(|_| fork.is_none()) {
+                    let mut walk =
+                        crate::rev_list::QueryWalk::new(self, crate::GraphLimits::default())?;
+                    super::rebase::linear_range(upstream.into(), base.into(), |id| {
+                        let links = walk.links(id)?;
+                        Ok(links.first.filter(|_| links.parents == 1))
+                    })?
+                } else {
+                    None
+                };
+                let equivalent = self.equivalent_replay_picks(
+                    upstream.into(),
+                    old.into(),
+                    other.as_deref(),
+                    &commits,
+                )?;
                 let before = commits.len();
-                commits.retain(|id| !equivalent.contains(id));
+                commits.retain(|id| !equivalent.contains(&ObjectId::from(*id)));
                 up_to_date &= commits.len() == before;
             }
             if root_replay {
