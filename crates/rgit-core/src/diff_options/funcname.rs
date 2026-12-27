@@ -135,7 +135,7 @@ pub(crate) fn clip(text: &[u8]) -> Option<&[u8]> {
 }
 
 /// The length of the well-formed UTF-8 sequence that starts `text`.
-fn scalar_len(text: &[u8]) -> Option<usize> {
+pub(super) fn scalar_len(text: &[u8]) -> Option<usize> {
     let continuation = |index: usize, low: u8, high: u8| {
         text.get(index)
             .is_some_and(|byte| (low..=high).contains(byte))

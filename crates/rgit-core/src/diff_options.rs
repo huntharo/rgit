@@ -14,6 +14,8 @@ pub(crate) mod counts;
 pub(crate) mod funcname;
 pub(crate) mod heading;
 pub mod moved;
+mod words;
+pub use words::WordDriver;
 
 /// Line alignment shared with combined diffs.
 pub(crate) fn line_ops(old: &[&[u8]], new: &[&[u8]], kind: DiffAlgorithm) -> Vec<DiffOp> {
@@ -787,36 +789,30 @@ pub enum WordSegment {
     Added(Vec<u8>),
 }
 
-fn words(text: &[u8]) -> Vec<Range<usize>> {
-    let mut words = Vec::new();
-    let mut start = None;
-    for (index, byte) in text.iter().enumerate() {
-        match (byte.is_ascii_whitespace() || *byte == 0x0b, start) {
-            (false, None) => start = Some(index),
-            (true, Some(begin)) => {
-                words.push(begin..index);
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(begin) = start {
-        words.push(begin..text.len());
-    }
-    words
+/// Align whitespace-delimited words when a path has no specific driver.
+pub fn word_segments(old: &[u8], new: &[u8], algorithm: Option<DiffAlgorithm>) -> Vec<WordSegment> {
+    word_segments_for(old, new, algorithm, WordDriver::Whitespace)
 }
 
-/// Align the whitespace-separated words of `old` and `new` (Git's default
-/// word regex). Unchanged text and whitespace come from `new`; each removed
-/// or added run keeps its own inner whitespace.
-pub fn word_segments(old: &[u8], new: &[u8], algorithm: Option<DiffAlgorithm>) -> Vec<WordSegment> {
-    let (old_words, new_words) = (words(old), words(new));
-    let keys = |text: &[u8], words: &[Range<usize>]| -> Vec<Vec<u8>> {
-        words
-            .iter()
-            .map(|word| text[word.clone()].to_vec())
-            .collect()
-    };
+/// Align each replacement block. With no new lines Git emits the deleted
+/// block verbatim, including indentation, whitespace-only lines and line ends.
+pub fn word_segments_for(
+    old: &[u8],
+    new: &[u8],
+    algorithm: Option<DiffAlgorithm>,
+    driver: WordDriver,
+) -> Vec<WordSegment> {
+    if new.is_empty() {
+        return if old.is_empty() {
+            Vec::new()
+        } else {
+            vec![WordSegment::Removed(old.to_vec())]
+        };
+    }
+    let (old_words, new_words) = (driver.ranges(old), driver.ranges(new));
+    fn keys<'a>(text: &'a [u8], words: &[Range<usize>]) -> Vec<&'a [u8]> {
+        words.iter().map(|word| &text[word.clone()]).collect()
+    }
     let ops = alignment::align(
         &keys(old, &old_words),
         &keys(new, &new_words),
@@ -916,10 +912,11 @@ fn conflict_marker(line: &[u8]) -> bool {
 
 #[cfg(test)]
 mod word_diff_tests {
-    use super::{WordSegment, word_segments, words};
+    use super::{WordDriver, WordSegment, word_segments};
 
     fn text_words(text: &[u8]) -> Vec<Vec<u8>> {
-        words(text)
+        WordDriver::Whitespace
+            .ranges(text)
             .into_iter()
             .map(|range| text[range].to_vec())
             .collect()
@@ -959,8 +956,9 @@ mod word_diff_tests {
                 if let WordSegment::Removed(text) | WordSegment::Added(text) = segment {
                     assert!(!text.is_empty());
                     assert!(
-                        !text[0].is_ascii_whitespace()
-                            && !text[text.len() - 1].is_ascii_whitespace()
+                        new.is_empty()
+                            || !text[0].is_ascii_whitespace()
+                                && !text[text.len() - 1].is_ascii_whitespace()
                     );
                 }
             }

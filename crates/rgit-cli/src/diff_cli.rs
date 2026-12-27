@@ -21,7 +21,7 @@ use rgit_core::{
 use crate::{
     Result, investigation, os_bytes, pretty, rename_threshold, write_entry_path, write_quoted_path,
 };
-use rgit_core::diff_options::{WordSegment, word_segments};
+use rgit_core::diff_options::{WordDriver, WordSegment, word_segments_for};
 
 #[derive(Args)]
 #[group(skip)]
@@ -901,9 +901,11 @@ impl DiffArgs {
                     out.write_all(if self.output.nul { b"\0" } else { b"\n" })?;
                 }
                 match word_diff {
-                    Some(mode) => {
-                        out.write_all(&render_word_diff(patch, mode, request.content.algorithm))?
-                    }
+                    Some(mode) => out.write_all(&render_word_diff(
+                        patch_report.as_ref().unwrap_or(&report),
+                        mode,
+                        request.content.algorithm,
+                    ))?,
                     None if color => colored_patch(out, patch, &moved)?,
                     None => out.write_all(patch)?,
                 }
@@ -1857,19 +1859,23 @@ impl Dirstat {
 /// Re-render a unified patch with word-level changes inside each run of
 /// removed and added lines. File and hunk headers pass through unchanged.
 fn render_word_diff(
-    patch: &[u8],
+    report: &DiffReport,
     mode: WordDiff,
     algorithm: Option<rgit_core::diff_options::DiffAlgorithm>,
 ) -> Vec<u8> {
+    let patch = &report.diff.patch;
+    let mut driver = WordDriver::Whitespace;
+    let mut drivers = report.word_drivers.iter().copied().peekable();
+    let mut offset = 0;
     let mut out = Vec::new();
     let (mut minus, mut plus) = (Vec::new(), Vec::new());
     let mut in_hunk = false;
     let mut last_plus = false;
-    let flush = |out: &mut Vec<u8>, minus: &mut Vec<u8>, plus: &mut Vec<u8>| {
+    let flush = |out: &mut Vec<u8>, minus: &mut Vec<u8>, plus: &mut Vec<u8>, driver| {
         if minus.is_empty() && plus.is_empty() {
             return;
         }
-        let segments = word_segments(minus, plus, algorithm);
+        let segments = word_segments_for(minus, plus, algorithm, driver);
         match mode {
             WordDiff::Plain | WordDiff::Color => {
                 for segment in &segments {
@@ -1955,13 +1961,24 @@ fn render_word_diff(
             }
         } else {
             out.extend_from_slice(b"\x1b[1m");
+            if let Some(label) = content.strip_suffix(b"\t") {
+                out.extend_from_slice(label);
+                out.extend_from_slice(b"\x1b[m\t\n");
+                return;
+            }
             out.extend_from_slice(content);
         }
         out.extend_from_slice(b"\x1b[m\n");
     };
     for line in patch.split_inclusive(|&byte| byte == b'\n') {
+        let start = offset;
+        offset += line.len();
         if line.starts_with(b"diff --git ") {
-            flush(&mut out, &mut minus, &mut plus);
+            flush(&mut out, &mut minus, &mut plus, driver);
+            driver = drivers
+                .next_if(|(pos, _)| *pos == start)
+                .map(|(_, driver)| driver)
+                .unwrap_or_default();
             in_hunk = false;
             header(&mut out, line);
             continue;
@@ -1973,7 +1990,7 @@ fn render_word_diff(
         }
         match line.first() {
             Some(b'@') => {
-                flush(&mut out, &mut minus, &mut plus);
+                flush(&mut out, &mut minus, &mut plus, driver);
                 header(&mut out, line);
             }
             Some(b'-') => {
@@ -1991,7 +2008,7 @@ fn render_word_diff(
                 }
             }
             Some(b' ') => {
-                flush(&mut out, &mut minus, &mut plus);
+                flush(&mut out, &mut minus, &mut plus, driver);
                 match mode {
                     WordDiff::Color => {
                         let value = line[1..].strip_suffix(b"\n").unwrap_or(&line[1..]);
@@ -2013,11 +2030,11 @@ fn render_word_diff(
                 }
             }
             _ => {
-                flush(&mut out, &mut minus, &mut plus);
+                flush(&mut out, &mut minus, &mut plus, driver);
                 out.extend_from_slice(line);
             }
         }
     }
-    flush(&mut out, &mut minus, &mut plus);
+    flush(&mut out, &mut minus, &mut plus, driver);
     out
 }

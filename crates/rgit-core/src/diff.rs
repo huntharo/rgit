@@ -144,6 +144,9 @@ pub struct DiffReport {
     pub issues: Vec<CheckPath>,
     pub conversion_warnings: Vec<(Vec<u8>, &'static str)>,
     pub diff: CommitDiff,
+    /// Patch byte offsets with a language-specific word tokenizer. Native
+    /// paths never need to be recovered from quoted diff headers.
+    pub word_drivers: Vec<(usize, crate::diff_options::WordDriver)>,
     pub different: bool,
     /// Whitespace classes for the pair being reported by `--check`.
     pub(crate) check_rules: crate::diff_options::WhitespaceRules,
@@ -1333,6 +1336,7 @@ impl Repository {
                 }
                 // Path and raw rows describe the original pair. Content options
                 // affect patches, statistics, checks and the difference bit.
+                let patch_start = report.diff.patch.len();
                 stat = report_pair(
                     &mut report,
                     &pair,
@@ -1345,6 +1349,9 @@ impl Repository {
                     }),
                     abbreviations.as_mut(),
                 )?;
+                if report.diff.patch.len() > patch_start && path_attrs.words != Default::default() {
+                    report.word_drivers.push((patch_start, path_attrs.words));
+                }
                 // Only the recorded commit counts towards statistics; a
                 // dirty marker alone changes no lines.
                 if same_gitlink && let Some(row) = &mut stat {

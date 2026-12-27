@@ -45,3 +45,42 @@ fn single_mail_patch_prunes_unchanged_subtrees() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn word_spans_preserve_the_new_bytes_and_old_identifiers() {
+    use rgit_core::diff_options::{WordDriver, WordSegment, word_segments_for};
+    let mut seed = 1015u32;
+    let mut sample = || {
+        let mut s = Vec::new();
+        for _ in 0..16 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let parts: &[&[u8]] = &[b"x", b" n", b"\t", b"\n", b"(", b"->", b"xy", b";"];
+            s.extend_from_slice(parts[(seed >> 29) as usize]);
+        }
+        s
+    };
+    assert_eq!(
+        word_segments_for(b"\told \n", b"", None, WordDriver::Cpp),
+        [WordSegment::Removed(b"\told \n".to_vec())]
+    );
+    for _ in 0..256 {
+        let (old, new) = (sample(), sample());
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for segment in word_segments_for(&old, &new, None, WordDriver::Cpp) {
+            match segment {
+                WordSegment::Added(bytes) => right.extend(bytes),
+                WordSegment::Removed(bytes) => left.extend(bytes),
+                WordSegment::Common(bytes) => {
+                    left.extend_from_slice(&bytes);
+                    right.extend(bytes);
+                }
+            }
+        }
+        assert_eq!(right, new);
+        assert!(
+            left.iter()
+                .filter(|b| !b.is_ascii_whitespace())
+                .eq(old.iter().filter(|b| !b.is_ascii_whitespace()))
+        );
+    }
+}

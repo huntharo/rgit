@@ -75,3 +75,49 @@ fn patch_mail_and_diff_use_the_selected_attribute_source() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn word_diff_tracks_each_file_driver_and_preserves_deleted_whitespace() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    fs::write(
+        root.join(".gitattributes"),
+        "*.c diff=cpp\n*.rs diff=rust\n*.dts diff=dts\n",
+    )?;
+    for (old, new, file) in [
+        (
+            "\t\tunsigned long period = (clock / hz);\n\nkeep\n\tdev->len = (short)period;\n",
+            "keep\n\tdev->len = clamp(clock / hz,\n\t\t min, MAX);\n",
+            "a b.c",
+        ),
+        ("\tfn(a);\n", "\tfunc(a);\n", "b.txt"),
+        ("\t \n\n\told  \n", "", "c.c"),
+        ("\tfoo(a,b);\n", "  foo(a, b); \n", "d.c"),
+        ("  \t\n", " \n", "e.txt"),
+        (
+            "\tif (n >= 3 && x++ != 7) arr[i] <<= 2;\n",
+            "\tif (n > 3 && x != 7) arr[j] >>= 2;\n",
+            "f.c",
+        ),
+        (
+            "\tlet x = old::call(v);\n",
+            "\tlet x = new::call(v);\n",
+            "g.rs",
+        ),
+        (
+            "\tclock-names = <&clk 1>;\n",
+            "\tclock-rate = <&clk 2>;\n",
+            "h.dts",
+        ),
+        ("\t\tfoo();\n", "\t\tbar();\n", "last.c"),
+    ] {
+        fs::write(root.join(file), old)?;
+        git(root, &["add", file])?;
+        fs::write(root.join(file), new)?;
+    }
+    for mode in ["plain", "porcelain", "color"] {
+        same(root, &["diff", &format!("--word-diff={mode}")])?;
+    }
+    Ok(())
+}
