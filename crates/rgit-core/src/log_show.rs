@@ -445,7 +445,10 @@ impl Repository {
             filter,
         };
         let Some(filter) = filter else {
-            let mut entries = self.history_filtered_with_mailmap(revisions, &options, mailmap)?;
+            let mut entries = match self.bounded_history(revisions, &options, mailmap)? {
+                Some(entries) => entries,
+                None => self.history_filtered_with_mailmap(revisions, &options, mailmap)?,
+            };
             for entry in &mut entries {
                 if entry.display_parents.len() < 2 {
                     continue;
@@ -1076,7 +1079,7 @@ pub struct Abbreviations {
     session: crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
     loose: crate::store::odb::LoosePrefixes,
     cache: HashMap<(ObjectId, usize, bool), String>,
-    length: usize,
+    pub(crate) length: usize,
 }
 
 impl Abbreviations {

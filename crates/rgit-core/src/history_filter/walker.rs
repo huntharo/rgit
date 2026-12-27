@@ -7,6 +7,9 @@
 //! walk explores that far and no further. Range exclusions use the same
 //! frontier.
 
+#[path = "bounded.rs"]
+mod bounded;
+
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
