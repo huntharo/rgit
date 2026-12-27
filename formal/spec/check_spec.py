@@ -19,7 +19,9 @@ FAMILIES = {
     "OBJ", "DAG", "PATH", "IDX", "WRITE", "REFTABLE", "FS", "APFS", "TRANSPORT", "MERGE",
     "ANNEAL", "AUDIT", "PARITY", "PERF", "PACK-PLAN", "PACK-DELTA",
 }
-REQUIREMENT = re.compile(r"REQ-([A-Z]+(?:-[A-Z]+)?)-[0-9]{3}")
+# Keep the original zero-padded IDs and continue at 1000 without
+# introducing aliases such as 0001 for 001.
+REQUIREMENT = re.compile(r"REQ-([A-Z]+(?:-[A-Z]+)?)-(?:[0-9]{3}|[1-9][0-9]{3})")
 THEOREM = re.compile(r"RgitSpec\.(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*")
 RUST_SYMBOL = re.compile(r"(crates/(?:[\w-]+/)+[\w-]+\.rs)::([A-Za-z_][A-Za-z0-9_]*)")
 FORBIDDEN = re.compile(r"\b(?:sorry|admit|axiom|sorryAx|native_decide)\b")

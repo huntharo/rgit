@@ -9741,6 +9741,84 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::staged_save_recovery_matches_git_trees_at_each_cut"
     },
+    "REQ-PARITY-1005": {
+      "statement": "No-index patch and raw prefixes use the repository hash and effective abbreviation, including automatic packed counts and explicit overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::no_index_uses_the_effective_abbreviation_inside_and_outside"
+    },
+    "REQ-PARITY-1006": {
+      "statement": "Conflict labels honor the effective abbreviation and external Git reset or abort releases a published stop.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::replay_markers_match_git_and_external_cleanup_releases_the_stop"
+    },
+    "REQ-PARITY-1007": {
+      "statement": "A completed revert -n leaves Git markers and the original HEAD without blocking another workflow after reset or checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::no_commit_then_git_reset_or_checkout_allows_other_writers"
+    },
+    "REQ-PARITY-1008": {
+      "statement": "Incomplete revert publication keeps recovery state and refuses bisect until abort restores the original worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_sequencer_worktree.rs::interrupted_revert_keeps_recovery_until_index_publication_finishes"
+    },
+    "REQ-PARITY-1009": {
+      "statement": "After an interrupted sparse init, reapply publishes a single editable projection setting and preserves unrelated worktree settings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::interrupted_cone_init_recovers_one_editable_config"
+    },
+    "REQ-PARITY-1010": {
+      "statement": "Deleting an attribute file and changing a neighbor in one patch uses the original conversion rules at both index timestamp boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_sequencer_worktree.rs::deleting_attributes_and_editing_a_neighbor_does_not_depend_on_index_age"
+    },
+    "REQ-PARITY-1011": {
+      "statement": "Revert, bisect and sparse projection bound worktree reads and opens as the number of unchanged paths grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_sequencer_worktree.rs::replay_and_bisect_do_not_reopen_unchanged_files_at_every_barrier"
+    },
+    "REQ-PARITY-1012": {
+      "statement": "Extending shared history under a short rebase or bisect range adds bounded filesystem work.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_sequencer_worktree.rs::short_replay_and_bisect_ranges_do_not_open_the_shared_prefix"
+    },
+    "REQ-PARITY-1013": {
+      "statement": "Ref divergence agrees with transitive closure and Git across skewed histories, with and without the commit graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_read_perf.rs::skewed_dags_and_ref_atoms"
+    },
+    "REQ-PARITY-1014": {
+      "statement": "Shortlog bounds commit reads for a short suffix as shared history grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_read_perf.rs::shortlog_skips_the_shared_prefix"
+    },
+    "REQ-PARITY-1015": {
+      "statement": "Divergence and upstream tracking share graph visits and bound configuration and packed ref work across distinct tips.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_read_perf.rs::distinct_refs_share_one_walk"
+    },
+    "REQ-PARITY-1016": {
+      "statement": "Explicit bundle tips preserve advertisement order with bounded object database opens and packed ref reads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_read_perf.rs::bundle_named_tips_share_one_snapshot"
+    },
+    "REQ-PARITY-1017": {
+      "statement": "Process death after staged stash publication or worktree cleanup preserves the saved trees, old index and crashed writer lock on both ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_bundle_archive_tag_stash.rs::staged_crash_after_save_keeps_index_and_recovery_entry"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",
