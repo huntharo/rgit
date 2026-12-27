@@ -296,3 +296,48 @@ fn null_gitlink_is_refused_before_writing_even_with_missing_ok() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn intent_ancestors_never_invalidate_cached_gitlink_siblings() -> Result {
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+    for n in [16, 32, 64] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        staged(root, "sha256")?;
+        for j in 0..n {
+            let cold = root.join(format!("cold/d{j}"));
+            fs::create_dir_all(&cold)?;
+            fs::write(cold.join("leaf"), j.to_string())?;
+            fs::write(root.join(format!("pending/deep/f{j}")), "pending")?;
+        }
+        git(root, &["add", "cold"])?;
+        git(root, &["add", "-N", "pending"])?;
+        pin(root, "sha256")?;
+        let repo = Repository::discover(root)?;
+        reset_hotpath_counters();
+        let commit = repo.commit(&request(false))?;
+        let cold = hotpath_counters();
+        assert!((n..=n + 4).contains(&cold.tree_hashes), "{n} {cold:?}");
+        for _ in 0..2 {
+            reset_hotpath_counters();
+            assert_eq!(repo.write_tree_from_index()?, commit.tree);
+            let work = hotpath_counters();
+            // Only the root contains staged leaves and an invalid child.
+            // The all-intent subtree has no object to hash.
+            assert_eq!(work.tree_hashes, 1, "{n} {work:?}");
+            assert_eq!(work.tree_writes, 0, "{n} {work:?}");
+        }
+        git(root, &["add", "pending/deep/f0"])?;
+        reset_hotpath_counters();
+        let changed = repo.write_tree_from_index()?;
+        let work = hotpath_counters();
+        assert_ne!(changed, commit.tree);
+        assert_eq!(work.tree_hashes, 3, "{n} {work:?}");
+        assert_eq!(
+            git(root, &["write-tree"])?.stdout,
+            format!("{changed}\n").as_bytes()
+        );
+        fsck(root)?;
+    }
+    Ok(())
+}

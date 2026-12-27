@@ -252,3 +252,193 @@ fn file_grant_from_command_environment_respects_protocol_list_and_resumes() -> R
     }
     Ok(())
 }
+
+// Each replay alternates the hash and varies the order of independent
+// index operations, the flag on the moved path and the read queries.
+#[test]
+fn seeded_index_to_history_replay() -> Result {
+    use crate::w50_read_hotspot_audit::{SplitMix64, runs};
+    for seed in 0..runs(2)? {
+        let hash = FORMATS[(seed % 2) as usize];
+        let mut rng = SplitMix64(seed ^ 0x1037_1042);
+        let (left, right) = (fixture(hash)?, fixture(hash)?);
+        let (a, b) = (left.path(), right.path());
+        let child = fixture(hash)?;
+        let remote = &remotes(child.path())?[1];
+        let pending = format!("new{}/pending", rng.below(9));
+        let quiet = if rng.chance(50) { "-q" } else { "--quiet" };
+        let selected = ["assume", "skip", &pending, "ordinary"][rng.below(4)];
+        let destination = format!("moved{}", rng.below(10));
+        let module = format!("deps/m{}", rng.below(5));
+        eprintln!("seed={seed} {hash} mv {selected} {destination}");
+        for root in [a, b] {
+            fs::create_dir(root.join(&pending).parent().ok_or("parent")?)?;
+            for name in ["assume", "skip", "ordinary", "remove", "text", &pending] {
+                fs::write(root.join(name), format!("{name} {seed}\n"))?;
+            }
+            git(
+                root,
+                &["add", "assume", "skip", "ordinary", "remove", "text"],
+            )?;
+            git(root, &["commit", "-qm", "tracked"])?;
+            git(root, &["branch", "base"])?;
+            git(root, &["tag", "start"])?;
+        }
+        let mut ops = [
+            &["add", "-N", &pending][..],
+            &["update-index", "--assume-unchanged", "assume"],
+            &["update-index", "--skip-worktree", "skip"],
+        ];
+        for i in (1..ops.len()).rev() {
+            ops.swap(i, rng.below(i + 1));
+        }
+        for args in ops {
+            step(a, b, args)?;
+        }
+        let remove = if rng.chance(50) {
+            &["rm", "--cached", "remove"][..]
+        } else {
+            &["rm", "remove"]
+        };
+        let mut edits = [&["mv", selected, &destination][..], remove];
+        if rng.chance(50) {
+            edits.reverse();
+        }
+        for args in edits {
+            step(a, b, args)?;
+        }
+        step(a, b, &["checkout", quiet, "-b", "topic"])?;
+        step(a, b, &["switch", "-c", "next"])?;
+        step(a, b, &["commit", "-m", "stage"])?;
+        for root in [a, b] {
+            fs::write(root.join("text"), format!("changed {seed}\n"))?;
+        }
+        step(a, b, &["add", "text"])?;
+        step(
+            a,
+            b,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                remote,
+                &module,
+            ],
+        )?;
+        step(a, b, &["commit", "-m", "pin"])?;
+        for root in [a, b] {
+            git(root, &["tag", "tip"])?;
+            git(root, &["fsck", "--strict"])?;
+            git(&root.join(&module), &["fsck", "--strict"])?;
+        }
+        if rng.chance(50) {
+            git(b, &["repack", "-adq"])?;
+            git(b, &["commit-graph", "write", "--reachable"])?;
+        }
+        let range = ["base..HEAD", "HEAD^..HEAD", "HEAD"][rng.below(3)];
+        let filter = [
+            "--diff-filter=A",
+            "--diff-filter=d",
+            "--diff-filter=M*",
+            "--diff-filter=R",
+        ][rng.below(4)];
+        let width = ["--abbrev=0", "--abbrev=5", "--abbrev=12"][rng.below(3)];
+        for args in [
+            &["write-tree", "--prefix=."][..],
+            &["branch", quiet, "--show-current"],
+            &["log", "--format=%s", "--name-status", filter, range],
+            &["show", "--format=%s", "--name-status", filter, "HEAD"],
+            &["diff-tree", "-r", "--name-status", filter, "HEAD"],
+            &["blame", width, "HEAD", "--", "text"],
+        ] {
+            crate::support::same(b, args)?;
+        }
+        for opt in [
+            "--filter=blob:none",
+            "--filter=blob:limit=12",
+            "--filter=tree:0",
+            "--disk-usage",
+        ] {
+            crate::support::same(b, &["rev-list", "--objects", opt, range])?;
+        }
+        for cmd in ["branch", "tag"] {
+            for flag in ["--contains", "--no-contains", "--merged", "--no-merged"] {
+                let target = ["base", "topic", "HEAD"][rng.below(3)];
+                crate::support::same(b, &[cmd, flag, target])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn crash_cuts_keep_special_rows_and_gitlinks_recoverable() -> Result {
+    use crate::lifecycle_support::crash::crash;
+    for hash in FORMATS {
+        let dir = fixture(hash)?;
+        let root = dir.path();
+        let child = fixture(hash)?;
+        let [_, url] = remotes(child.path())?;
+        git(root, &["config", "user.name", "Test"])?;
+        git(root, &["config", "user.email", "test@example.invalid"])?;
+        for file in ["assume", "skip", "ordinary", "pending", "next"] {
+            fs::write(root.join(file), file)?;
+        }
+        git(root, &["add", "assume", "skip", "ordinary"])?;
+        git(root, &["commit", "-qm", "before"])?;
+        git(root, &["update-index", "--assume-unchanged", "assume"])?;
+        git(root, &["update-index", "--skip-worktree", "skip"])?;
+        git(root, &["add", "-N", "pending"])?;
+        let head = git(root, &["rev-parse", "HEAD"])?.stdout;
+        let add = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &url,
+            "deps/sub",
+        ];
+        let before = fs::read(root.join(".git/index"))?;
+        for (args, cut) in [
+            (&["add", "-N", "next"][..], "add.index-locked"),
+            (&["mv", "pending", "moved"], "mv.before-worktree"),
+            (&["rm", "ordinary"], "rm.before-worktree"),
+            (&["checkout", "-qb", "new"], "switch.before-worktree"),
+            (&["switch", "-c", "new"], "switch.before-worktree"),
+            (&add, "submodule.add-before-index"),
+        ] {
+            crash(root, args, cut)?;
+            assert_eq!(fs::read(root.join(".git/index"))?, before, "{cut}");
+            assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, head, "{cut}");
+            assert_eq!(fs::read(root.join("pending"))?, b"pending");
+            assert_eq!(fs::read(root.join("ordinary"))?, b"ordinary");
+            assert!(!root.join(".git/refs/heads/new").exists());
+        }
+        let output = command(root, true).args(add).output()?;
+        assert!(output.status.success(), "{output:?}");
+        let staged = index(root)?;
+        let commit = ["commit", "-m", "publish"];
+        for cut in ["commit.objects-written", "commit.ref-locked"] {
+            crash(root, &commit, cut)?;
+            assert_eq!(index(root)?, staged, "{cut}");
+            assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, head);
+        }
+        let output = command(root, true).args(commit).output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(index(root)?, staged);
+        assert_eq!(git(root, &["rev-parse", "HEAD^"])?.stdout, head);
+        assert_eq!(
+            git(root, &["rev-parse", "HEAD:deps/sub"])?.stdout,
+            git(child.path(), &["rev-parse", "HEAD"])?.stdout
+        );
+        assert!(
+            git(root, &["ls-tree", "HEAD", "--", "pending"])?
+                .stdout
+                .is_empty()
+        );
+        git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
