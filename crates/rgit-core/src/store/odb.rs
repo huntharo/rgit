@@ -551,19 +551,6 @@ impl ObjectDatabase {
     /// checksum cannot tell us if a pack or a loose parent was retired.
     /// Merge sorted positions with each physical index, then check any
     /// remainder loose. Unproven coverage requests the ordinary ODB walk.
-    pub(crate) fn covers_graph(
-        &self,
-        graph: &super::commit_graph::WalkGraph,
-        visited: &[bool],
-    ) -> Result<bool, Error> {
-        let positions: Vec<u32> = (0..graph.len() as u32)
-            .filter(|&pos| visited[pos as usize])
-            .collect();
-        self.covers_graph_positions(graph, &positions)
-    }
-
-    /// Check physical existence of the given commit-graph positions in pack
-    /// indexes, MIDX layers, or loose storage without inflating objects.
     pub(crate) fn covers_graph_positions(
         &self,
         graph: &super::commit_graph::WalkGraph,
@@ -1899,6 +1886,22 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(false)
     }
 
+    /// The disk-usage pass authenticates a positional record's exact
+    /// compressed interval by CRC. Other storage still needs a normal read.
+    pub(crate) fn positional_record(&mut self, oid: Oid) -> Result<bool, Error> {
+        if !self.db.borrow().local_only() || self.may_be_loose(oid) {
+            return Ok(false);
+        }
+        self.with_points(|_, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(false);
+            };
+            Ok(catalog
+                .lookup(oid)?
+                .is_some_and(|(slot, _)| catalog.slots[slot].point.is_some()))
+        })
+    }
+
     /// Bytes `oid` occupies in storage: the loose file length, or the length
     /// of its packed record including the record header. Loose copies take
     /// precedence, as they do for reads. Returns `None` for an absent object.
@@ -1913,13 +1916,29 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         {
             return Ok(Some(meta.len));
         }
-        let local = self.with_catalog(|_, catalog| {
+        let local = self.with_points(|_, catalog| {
             let Some(catalog) = catalog else {
                 return Ok(None);
             };
             let Some((slot, entry)) = catalog.lookup(oid)? else {
                 return Ok(None);
             };
+            if catalog.slots[slot].point.is_some() {
+                // The sorted forward index has no record lengths. Use the
+                // optional reverse table or measure just this zlib stream.
+                let pack_end = catalog.open_pack(slot)?.data_end();
+                let end = catalog.slots[slot]
+                    .point
+                    .as_mut()
+                    .ok_or(Error::Malformed("pack index slot"))?
+                    .record_end(&catalog.pack_dir, entry.offset, pack_end)?;
+                let mut decode = catalog.decode.take().unwrap_or_default();
+                let len = catalog
+                    .open_pack(slot)?
+                    .point_record_size(entry, end, &mut decode)?;
+                catalog.decode = Some(decode);
+                return Ok(Some(len));
+            }
             let end = match catalog.index(slot)? {
                 Some(index) => index.at(entry.offset)?.end(),
                 None => None,

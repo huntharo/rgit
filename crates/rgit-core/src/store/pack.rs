@@ -226,21 +226,30 @@ pub(super) fn verify_reverse_with_index(
             &disk
         }
     };
-    let end = 12 + index.by_offset.len() * 4;
-    if data.len() != end + kind.byte_len()
-        || &data[..8] != b"RIDX\0\0\0\x01"
-        || word(data, 8)? != u32::from(rgit_kernel::commit_graph::hash_version(kind))
-        || &data[end..] != index.pack_hash.as_bytes()
-        || data[12..end]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(&index.by_offset)
-            .any(|(bytes, row)| *bytes != row.to_be_bytes())
+    let rows = reverse_rows(data, index.pack_hash, index.by_offset.len())?;
+    if rows
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(&index.by_offset)
+        .any(|(bytes, row)| *bytes != row.to_be_bytes())
     {
         return Err(Error::Malformed("pack reverse index"));
     }
     Ok(())
+}
+
+fn reverse_rows(data: &[u8], pack_hash: Oid, count: usize) -> Result<&[u8], Error> {
+    let kind = pack_hash.kind();
+    let end = 12 + count * 4;
+    if data.len() != end + kind.byte_len()
+        || &data[..8] != b"RIDX\0\0\0\x01"
+        || word(data, 8)? != u32::from(rgit_kernel::commit_graph::hash_version(kind))
+        || &data[end..] != pack_hash.as_bytes()
+    {
+        return Err(Error::Malformed("pack reverse index"));
+    }
+    Ok(&data[12..end])
 }
 
 /// Encode a Git `.rev` v1 reverse index from pack entries keyed in `.idx` OID order.
@@ -2114,6 +2123,27 @@ impl Pack {
             return Err(Error::Malformed("pack entry size"));
         }
         Ok((kind, data, end))
+    }
+
+    pub(super) fn point_record_size(
+        &mut self,
+        entry: Entry,
+        end: Option<u64>,
+        decode: &mut DecodeBuffers,
+    ) -> Result<u64, Error> {
+        let end = match end {
+            Some(end) => end,
+            None => self.read_stream(entry, decode, None)?.2,
+        };
+        let len = self.record_len(Entry {
+            end: Some(end),
+            ..entry
+        })?;
+        if len > BLOB_COMPRESSED_LIMIT as u64 {
+            return Err(Error::Limit("compressed pack entry size"));
+        }
+        self.verify_record_crc(entry, end)?;
+        Ok(len)
     }
 
     fn verify_record_crc(&mut self, entry: Entry, end: u64) -> Result<(), Error> {

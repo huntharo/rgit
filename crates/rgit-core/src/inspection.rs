@@ -952,6 +952,10 @@ impl InspectionObjects {
         Ok(self.packed.contains_local(id.oid())?)
     }
 
+    pub(crate) fn positional_record(&mut self, id: ObjectId) -> Result<bool, Error> {
+        Ok(self.packed.positional_record(id.oid())?)
+    }
+
     /// Storage bytes of the object named `id` (no replacement), or `None`.
     pub(crate) fn disk_size(&mut self, id: ObjectId) -> Result<Option<u64>, Error> {
         Ok(self.packed.disk_size(id.oid())?)

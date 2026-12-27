@@ -743,6 +743,7 @@ fn rev_list(
         skip: traversal.skip,
         reverse: traversal.reverse,
         objects,
+        disk_usage: filter_args.disk_usage.is_some(),
         cherry: if cherry_mark {
             PatchEquivalence::Mark
         } else if traversal.cherry_pick {
