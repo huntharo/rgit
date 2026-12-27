@@ -11,6 +11,7 @@ mod width;
 pub use width::display_width;
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -893,6 +894,8 @@ struct Context<'r> {
     mailmap: Option<crate::mailmap::Mailmap>,
     /// The effective configuration, including global and override scopes.
     config: Config,
+    tracking_config: OnceCell<HashMap<Vec<u8>, Config>>,
+    tracking_ids: HashMap<Vec<u8>, Option<ObjectId>>,
 }
 
 const SHORTEN_RULES: [(&[u8], &[u8]); 6] = [
@@ -1121,6 +1124,8 @@ impl Repository {
             worktrees: None,
             describe: crate::describe::DescribeCache::default(),
             mailmap: None,
+            tracking_config: OnceCell::new(),
+            tracking_ids: HashMap::new(),
             config: Config::from_entries(self.inner.config().entries().to_vec()),
         };
         let mut output = Vec::new();
@@ -1489,6 +1494,8 @@ impl Repository {
             describe: crate::describe::DescribeCache::default(),
             mailmap: None,
             config,
+            tracking_config: OnceCell::new(),
+            tracking_ids: HashMap::new(),
         };
 
         // A comparison used by the sort must be available for every
@@ -1776,8 +1783,28 @@ impl Context<'_> {
         }
     }
 
-    fn config(&self) -> &Config {
-        &self.config
+    // Branch and remote names are case sensitive. Keep each subsection in
+    // file order so last-value lookups and ordered refspecs still agree with
+    // the complete stack. Only tracking atoms need this index.
+    fn tracking_section(&self, subsection: Option<&[u8]>) -> Option<&Config> {
+        let groups = self.tracking_config.get_or_init(|| {
+            let entries = self.config.entries();
+            crate::store::count_work(|work| work.tracking_config_entries += entries.len());
+            let mut groups = HashMap::<Vec<u8>, Vec<_>>::new();
+            for entry in entries {
+                if matches!(entry.section.as_ref(), b"branch" | b"remote" | b"push") {
+                    let name = entry.subsection.as_deref().unwrap_or_default();
+                    groups.entry(name.to_vec()).or_default().push(entry.clone());
+                }
+            }
+            groups
+                .into_iter()
+                .map(|(name, entries)| (name, Config::from_entries(entries)))
+                .collect()
+        });
+        let group = groups.get(subsection.unwrap_or_default())?;
+        crate::store::count_work(|work| work.tracking_config_entries += group.entries().len());
+        Some(group)
     }
 
     fn config_value(
@@ -1786,7 +1813,7 @@ impl Context<'_> {
         subsection: Option<&[u8]>,
         key: &[u8],
     ) -> Option<Vec<u8>> {
-        self.config()
+        self.tracking_section(subsection)?
             .get(section, subsection, key)
             .and_then(|entry| entry.value.clone())
     }
@@ -1798,7 +1825,11 @@ impl Context<'_> {
         let tracking = if remote == b"." {
             merge.clone()
         } else {
-            crate::branch_query::fetch_destination(self.config(), &remote, &merge)?
+            crate::branch_query::fetch_destination(
+                self.tracking_section(Some(&remote))?,
+                &remote,
+                &merge,
+            )?
         };
         Some((remote, merge, tracking))
     }
@@ -1818,10 +1849,10 @@ impl Context<'_> {
             .map(|value| value.to_ascii_lowercase())
             .unwrap_or_else(|| b"simple".to_vec());
         let local = [b"refs/heads/".as_slice(), branch].concat();
-        let explicit = self
-            .config()
-            .entries()
-            .iter()
+        let remote_config = self.tracking_section(Some(&remote));
+        let explicit = remote_config
+            .into_iter()
+            .flat_map(Config::entries)
             .filter(|entry| {
                 entry.section.as_ref() == b"remote"
                     && entry.subsection.as_deref() == Some(remote.as_slice())
@@ -1838,7 +1869,7 @@ impl Context<'_> {
             });
         let current = || {
             crate::branch_query::fetch_destination(
-                self.config(),
+                remote_config?,
                 &remote,
                 explicit.as_deref().unwrap_or(&local),
             )
@@ -1870,16 +1901,23 @@ impl Context<'_> {
         }
     }
 
-    fn tracking_id(&self, tracking: &[u8]) -> Result<Option<ObjectId>, Error> {
+    fn tracking_id(&mut self, tracking: &[u8]) -> Result<Option<ObjectId>, Error> {
+        // Rendering must use the same destination as the batched walk,
+        // even if a loose tracking ref moves between the two passes.
+        if let Some(id) = self.tracking_ids.get(tracking) {
+            return Ok(*id);
+        }
         let other = match &self.refs {
             Some(view) => view.exact_ref_id(tracking),
             None => self.repo.inner.exact_ref_id(tracking),
         };
-        match other {
-            Ok(id) => Ok(id.map(ObjectId::from)),
-            Err(crate::store::Error::MissingRef(_)) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        let id = match other {
+            Ok(id) => id.map(ObjectId::from),
+            Err(crate::store::Error::MissingRef(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        self.tracking_ids.insert(tracking.to_vec(), id);
+        Ok(id)
     }
 
     fn track(

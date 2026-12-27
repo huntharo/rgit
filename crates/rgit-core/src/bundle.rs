@@ -78,7 +78,19 @@ struct BundleSelection {
 
 impl Repository {
     fn bundle_selection(&self, revisions: &[Vec<u8>]) -> Result<BundleSelection, Error> {
-        let mut refs: Option<Vec<Reference>> = None;
+        // Resolve the whole argument list against one view. Opening a
+        // fresh ODB and searching packed-refs for each name makes many
+        // explicit tips much more expensive than the equivalent --branches.
+        let db = self.inner.object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let view = self.inner.open_ref_view()?;
+        let mut resolve = |name: &[u8]| -> Result<Oid, Error> {
+            if name.contains(&b':') {
+                return Ok(self.resolve(BStr::new(name))?.oid());
+            }
+            Ok(self.inner.resolve_with_refs(name, &view, &mut reader)?)
+        };
+        let mut refs: Option<BTreeMap<Vec<u8>, Oid>> = None;
         let mut heads = BTreeMap::new();
         let mut head_order = Vec::new();
         let mut tips = Vec::new();
@@ -175,22 +187,35 @@ impl Repository {
                         } else {
                             (left, right)
                         };
-                        exclusions.push(self.resolve(BStr::new(base))?.oid());
+                        exclusions.push(resolve(base)?);
                         name = tip;
                         exclude = false;
                     }
                     if exclude {
-                        exclusions.push(self.resolve(BStr::new(name))?.oid());
+                        exclusions.push(resolve(name)?);
                         continue;
                     }
-                    let id = self.resolve(BStr::new(name))?.oid();
+                    let id = resolve(name)?;
                     tips.push(id);
-                    let full = if matches!(name, b"HEAD" | b"@") {
+                    let full = if name == b"@" {
+                        // Git expands @ to the current branch, but advertises
+                        // a literal HEAD (and a detached @) as HEAD.
+                        let (branch, target) = self.inner.head_in(&view)?;
+                        if target != Some(id) {
+                            return Err(store_corrupt("HEAD changed during bundle selection"));
+                        }
+                        Some(branch.unwrap_or_else(|| b"HEAD".to_vec()))
+                    } else if name == b"HEAD" {
                         Some(b"HEAD".to_vec())
                     } else {
                         let refs = match &refs {
                             Some(refs) => refs,
-                            None => refs.insert(self.references()?),
+                            None => refs.insert(
+                                self.references()?
+                                    .into_iter()
+                                    .map(|entry| (entry.name, entry.id.oid()))
+                                    .collect(),
+                            ),
                         };
                         [
                             b"".as_slice(),
@@ -201,10 +226,7 @@ impl Repository {
                         ]
                         .into_iter()
                         .map(|prefix| [prefix, name].concat())
-                        .find(|candidate| {
-                            refs.iter()
-                                .any(|entry| entry.name == *candidate && entry.id.oid() == id)
-                        })
+                        .find(|candidate| refs.get(candidate) == Some(&id))
                     };
                     if let Some(full) = full {
                         advertise(full, id);

@@ -24,6 +24,11 @@ fn chain(n: usize) -> Result<tempfile::TempDir> {
     }
     for i in 1..=n {
         writeln!(input, "reset refs/tags/t{i:03}\nfrom :{}\n", 2 * n - i)?;
+        writeln!(
+            input,
+            "reset refs/heads/topic/t{i:03}\nfrom :{}\n",
+            2 * n - i
+        )?;
     }
     drop(input);
     assert!(child.wait()?.success());
@@ -109,6 +114,82 @@ fn distinct_refs_share_one_walk() -> Result {
         let work = hotpath_counters();
         assert_eq!(limited, &rows[..3]);
         assert_eq!(work.graph_visited_nodes, 3, "{n} {work:?}");
+
+        // Grow the configuration along with the number of tracked refs.
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".git/config"))?;
+        writeln!(
+            config,
+            "[remote \"origin\"]\n fetch = +refs/heads/*:refs/remotes/origin/*"
+        )?;
+        for i in 1..=n {
+            writeln!(
+                config,
+                "[branch \"topic/t{i:03}\"]\n remote = origin\n merge = refs/heads/main"
+            )?;
+        }
+        drop(config);
+        git(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        )?;
+        git(dir.path(), &["pack-refs", "--all"])?;
+        let repo = Repository::discover_history(dir.path())?;
+        let tracking = Format::parse("%(upstream:track)")?;
+        reset_hotpath_counters();
+        let rows = repo.ref_rows(&RefQuery {
+            patterns: &[b"refs/heads/topic".to_vec()],
+            format: &tracking,
+            ..query
+        })?;
+        let work = hotpath_counters();
+        assert_eq!(rows.len(), n);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.as_slice(), format!("[behind {}]", i + 1).as_bytes());
+        }
+        eprintln!(
+            "track {n} entries {} visits {} reads {}",
+            work.tracking_config_entries, work.graph_visited_nodes, work.packed_refs_reads
+        );
+        assert!(
+            (2 * n..=16 * n + 32).contains(&work.tracking_config_entries)
+                && work.packed_refs_reads <= 16
+                && work.graph_visited_nodes <= n + 2
+                && work.odb_opens <= 8,
+            "{n} {work:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_named_tips_share_one_snapshot() -> Result {
+    for n in [32, 64, 128] {
+        let dir = chain(n)?;
+        git(dir.path(), &["pack-refs", "--all"])?;
+        let repo = Repository::discover_history(dir.path())?;
+        let names: Vec<_> = (1..=n).map(|i| format!("t{i:03}").into_bytes()).collect();
+        reset_hotpath_counters();
+        let bundle = repo.create_bundle(&names)?;
+        let work = hotpath_counters();
+        let end = bundle
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .ok_or("header")?;
+        let header = std::str::from_utf8(&bundle[..end])?;
+        assert_eq!(header.lines().count(), n + 1);
+        for (i, line) in header.lines().skip(1).enumerate() {
+            assert!(line.ends_with(&format!(" refs/tags/t{:03}", i + 1)));
+        }
+        eprintln!(
+            "bundle {n} opens {} reads {}",
+            work.odb_opens, work.packed_refs_reads
+        );
+        assert!(
+            work.odb_opens <= 8 && work.packed_refs_reads <= 4,
+            "{n} {work:?}"
+        );
     }
     Ok(())
 }
