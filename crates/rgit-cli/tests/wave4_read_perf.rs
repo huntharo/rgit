@@ -39,12 +39,17 @@ fn history(root: &Path, hash: &str, backend: &str) -> Result<Vec<u64>> {
     let mut closure = Vec::new();
     for (i, parents) in edges.iter().enumerate() {
         let time = 1700000000 + i * 17 % 7;
+        let author = if i % 3 == 0 {
+            "A <a@a>".to_owned()
+        } else {
+            format!("Author{i} <u{i}@a>")
+        };
         let msg = format!(
             "subject {i}\n\nSigned-off-by: A <a@a>\nSigned-off-by: A <a@a>\nSigned-off-by: B <b@b>\n"
         );
         writeln!(
             input,
-            "commit refs/heads/b{i:02}\nmark :{}\nauthor A <a@a> {time} +0000\ncommitter C <c@c> {time} +0000\ndata {}\n{msg}",
+            "commit refs/heads/b{i:02}\nmark :{}\nauthor {author} {time} +0000\ncommitter C <c@c> {time} +0000\ndata {}\n{msg}",
             i + 1,
             msg.len()
         )?;
@@ -144,6 +149,15 @@ fn skewed_dags_and_ref_atoms() -> Result {
                     "b05..b06",
                 ],
                 &["shortlog", "-sne", "--group=trailer:Signed-off-by", "HEAD"],
+                &["shortlog", "--max-count=4", "b00..HEAD"],
+                &[
+                    "shortlog",
+                    "-sne",
+                    "--max-count=4",
+                    "--group=author",
+                    "--group=trailer:Signed-off-by",
+                    "b00..HEAD",
+                ],
                 &["shortlog", "-sn", "--max-count=3", "b00..HEAD"],
                 &["shortlog", "-sn", "--max-count=2", "HEAD"],
                 &["shortlog", "b00..b06"],
@@ -206,5 +220,74 @@ fn non_commits_are_diagnosed_even_beyond_count() -> Result {
             ],
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn damaged_optional_graph_falls_back_to_objects() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    history(root, "sha1", "files")?;
+    git(root, &["config", "branch.main.remote", "."])?;
+    git(root, &["config", "branch.main.merge", "refs/heads/b03"])?;
+    let args = [
+        "for-each-ref",
+        "--format=%(refname) %(ahead-behind:b03) %(upstream:track)",
+        "refs/heads/main",
+    ];
+    let expected = git(root, &args)?;
+    assert!(expected.status.success());
+    git(root, &["commit-graph", "write", "--reachable"])?;
+    let path = root.join(".git/objects/info/commit-graph");
+    let mut bytes = fs::read(&path)?;
+    // The writer may have made the graph file read-only.
+    fs::rename(&path, path.with_extension("saved"))?;
+    *bytes.last_mut().ok_or("empty graph")? ^= 1;
+    for damaged in [&bytes[..], &bytes[..7]] {
+        fs::write(&path, damaged)?;
+        let actual = rgit(root, &args)?;
+        assert!(
+            actual.status.success(),
+            "{}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, expected.stdout);
+    }
+    Ok(())
+}
+
+#[test]
+fn tracking_in_an_unselected_arm_does_not_walk_a_non_commit() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    history(root, "sha1", "files")?;
+    let blob = git(root, &["hash-object", "-w", ".mailmap"])?;
+    git(
+        root,
+        &[
+            "update-ref",
+            "refs/remotes/origin/broken",
+            std::str::from_utf8(&blob.stdout)?.trim(),
+        ],
+    )?;
+    git(root, &["config", "branch.main.remote", "."])?;
+    git(root, &["config", "branch.main.merge", "refs/heads/b03"])?;
+    let args = [
+        "for-each-ref",
+        "--format=%(refname) %(if)%(HEAD)%(then)%(upstream:track)%(end)",
+        "refs/heads",
+    ];
+    // Git may diagnose the invalid upstream even in the unused arm.
+    // Capture its normal rendered output before injecting the bad config.
+    let expected = git(root, &args)?;
+    git(root, &["config", "branch.b01.remote", "."])?;
+    git(
+        root,
+        &["config", "branch.b01.merge", "refs/remotes/origin/broken"],
+    )?;
+    let actual = rgit(root, &args)?;
+    assert!(actual.status.success());
+    assert!(actual.stderr.is_empty());
+    assert_eq!(actual.stdout, expected.stdout);
     Ok(())
 }

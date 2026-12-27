@@ -9819,6 +9819,72 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/wave4_bundle_archive_tag_stash.rs::staged_crash_after_save_keeps_index_and_recovery_entry"
     },
+    "REQ-PARITY-1018": {
+      "statement": "Advertised annotated tag targets outside every prerequisite can be installed in a fresh repository.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::excluded_disjoint_tag_target_is_installable_in_an_empty_repository"
+    },
+    "REQ-PARITY-1019": {
+      "statement": "Completed no-commit reverts permit staging, commit and continue on both ref backends, with abort and skip reserved for live operations.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::completed_revert_accepts_staging_and_continue_without_a_journal"
+    },
+    "REQ-PARITY-1020": {
+      "statement": "Partial staged stash cleanup and conflict checks stay inside the selected paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::partial_staged_cleanup_never_reverses_an_unselected_file"
+    },
+    "REQ-PARITY-1021": {
+      "statement": "A foreign loose recovery copy blocks reftable revert publication without moving the branch or deleting the copy.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::foreign_loose_revert_copy_blocks_reftable_publication"
+    },
+    "REQ-PARITY-1022": {
+      "statement": "Damaged optional commit graphs preserve divergence and tracking counts from commit objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_read_perf.rs::damaged_optional_graph_falls_back_to_objects"
+    },
+    "REQ-PARITY-1023": {
+      "statement": "Staged keep-index stash reverses the worktree patch and retains the index like Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::staged_keep_index_reverses_the_worktree_patch_like_git"
+    },
+    "REQ-PARITY-1024": {
+      "statement": "Paired kernel reachability agrees with independent transitive closure for all four-vertex DAGs through the maximum batch size.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/dag/divergence.rs::paired_counts_match_transitive_closure"
+    },
+    "REQ-PARITY-1025": {
+      "statement": "Large packed cone projections schedule each distinct blob once in nondecreasing pack order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave4_sequencer_worktree.rs::large_sparse_projection_verifies_distinct_blobs_in_pack_order"
+    },
+    "REQ-PARITY-1026": {
+      "statement": "Moving a packed or reftable tip after resolution preserves the captured name and ID in the bundle.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_bundle_archive_tag_stash.rs::moving_a_resolved_tip_keeps_its_original_advertisement"
+    },
+    "REQ-PARITY-1027": {
+      "statement": "Unselected conditional tracking atoms leave unrelated upstream histories unread.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_read_perf.rs::tracking_in_an_unselected_arm_does_not_walk_a_non_commit"
+    },
+    "REQ-PARITY-1028": {
+      "statement": "An external Git revert with unmerged stages or a retained conflict list cannot be adopted as a completed no-commit revert.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::external_revert_conflicts_are_not_completed_no_commit_reverts"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",

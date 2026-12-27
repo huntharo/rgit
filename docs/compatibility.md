@@ -116,7 +116,11 @@ for patterns that match a whole name. A pattern that names a directory of
 refs keeps its case. Use
 `%(ahead-behind:<base>)` for the two commit counts and `%(worktreepath)`
 for a checked-out branch. Divergence and upstream or push tracking counts
-share a generation-ordered walk across distinct pairs. With `--count`, only
+share a generation-ordered walk across distinct pairs. Invalid commit-graph
+checksums, malformed graphs and generation mismatches fall back to commit
+objects. Tracking atoms in conditional arms run only for the chosen arm,
+so rgit can omit a Git diagnostic about an invalid, unused upstream.
+With `--count`, only
 output rows need counts unless a sort key uses them. Git's non-commit
 diagnostics still cover all selected refs. `%(describe)` supports `:tags[=<bool>]`,
 `:abbrev=<n>`, `:match=<pattern>`, and `:exclude=<pattern>` with tag/walk
@@ -682,8 +686,8 @@ signature contract.
 | `reflog delete [--dry-run] [--verbose] [--rewrite] [--updateref] <ref>@{<ordinal>}...` | Select by newest-first ordinal, independent of age. Uses the expiry publication protocol. Selectors apply sequentially. After an interruption check the retained log before repeating a selector because ordinals shift. |
 | `shortlog [--max-count=<n>] [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. The limit applies before grouping. A short linear range stops at its excluded ancestor even without a commit graph. |
 | `reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--stale-fix] [--dry-run] [--rewrite] [--updateref] [<ref>...]` | Apply age, reachability and connectivity policies to native reflogs. Files publish under the ref and log locks. Standalone reftable publishes the log and any changed direct ref in one stack-list replacement. |
-| `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `--remotes` (including namespace patterns), `--glob=<pattern>`, `--exclude=<pattern>`, `--max-count=N`, `-N`, `A..B`, `--not` and `^base`. Unnamed revisions contribute objects when combined with a named tip. A literal `HEAD` advertises that name. `@` advertises the current branch, or `HEAD` when detached. Incremental verification checks the object format, local prerequisite commits, pack header and checksum. Complete bundle verification and every unbundle also validate delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
-| `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar applies `tar.umask` (default `0002`, or `user` on Unix) to directories and regular files, keeping symlinks at `0777`. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
+| `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `--remotes` (including namespace patterns), `--glob=<pattern>`, `--exclude=<pattern>`, `--max-count=N`, `-N`, `A..B`, `--not` and `^base`. Each explicit tip's advertised name and ID come from the same lookup. An advertised annotated tag retains its target unless a prerequisite covers it, even when an exclusion names a disjoint history. Unnamed revisions contribute objects when combined with a named tip. A literal `HEAD` advertises that name. `@` advertises the current branch, or `HEAD` when detached. Incremental verification checks the object format, local prerequisite commits, pack header and checksum. Complete bundle verification and every unbundle also validate delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
+| `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar applies `tar.umask` (default `0002`, or `user` on Unix) to directories and regular files, keeping symlinks at `0777`. The Unix CLI captures the user mask at startup. Library callers must supply `ArchiveOptions.user_umask` for `user`, or archiving fails. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
 Numeric `blame -L` ranges also accept `start,+count` and `start,-count`.
@@ -1859,7 +1863,8 @@ conflict patch exclusion.
 - **Stash.** `push` and `save` take an optional message, `-u` or
   `--include-untracked`, and `-k`/`--keep-index` (the last of it and
   `--no-keep-index` wins). Keep-index records the same entry and then
-  cleans the worktree back to the index, leaving staged changes in both.
+  cleans the worktree back to the index, leaving staged changes in both
+  unless combined with `--staged`.
   `-u` excludes ignored files. `-a` or `--all` saves them with the other
   untracked files in the third parent. A push whose commit equals the current stash
   tip (same content and timestamps) adds another entry, where C Git adds
@@ -1870,8 +1875,12 @@ conflict patch exclusion.
   `stash.showIncludeUntracked` and `show -u` include the third parent.
   `--only-untracked` limits output to that parent.
   `push --staged` (`-S`) saves the index and reverses the staged patch,
-  preserving unrelated worktree edits. If reversal fails, the entry remains
-  available and the worktree and index stay unchanged.
+  preserving unrelated worktree edits. Like Git, `-S -k` reverses the
+  patch on disk but retains the index, so a staged addition becomes an
+  unstaged deletion as well. For a partial staged push, rgit restricts
+  cleanup to selected paths even where Git also reverses unselected
+  staged edits on disk. A clean selection creates no entry. If reversal
+  fails, the entry remains available and the worktree and index stay unchanged.
   `push -p` asks which regular text hunks to save, keeps the index by
   default and leaves the unselected edits in the worktree. It refuses
   binary files, symlinks and combinations with `-u` or `-a`. Entry selectors use `stash@{n}` or an
@@ -3407,6 +3416,11 @@ See [decision 0003](decisions/0003-local-write-lifecycle.md).
 
 A clean final `revert -n` leaves `REVERT_HEAD` and the proposed message for
 an explicit commit or `revert --continue` and retires the private journal.
+Further edits can be staged. Unmerged index entries or a conflict list
+in the message prevent adoption of an external Git revert. Abort and
+skip require a live journal.
+On reftable the loose recovery copy may be absent, but any copy must
+match the stored target before publication and removal.
 After Git resets or aborts a stopped replay, rgit checks the published
 markers before retiring stale state. An interrupted publication or a
 mismatched reftable recovery copy still blocks a new operation.

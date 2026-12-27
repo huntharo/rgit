@@ -6,6 +6,18 @@ use std::{
     ffi::{OsStr, OsString},
 };
 
+/// Capture the inherited mask only from a single-threaded executable's
+/// entry point, before starting workers or creating files. POSIX returns
+/// the previous mask only on replacement. Never call this during dispatch.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // RawMode is u16 on Darwin and u32 on Linux.
+pub fn capture_startup_umask() -> u32 {
+    use rustix::{fs::Mode, process::umask};
+    let mask = umask(Mode::from_raw_mode(0o777));
+    umask(mask);
+    mask.as_raw_mode() as u32
+}
+
 type Changes = Vec<(OsString, Option<OsString>)>;
 
 thread_local! {

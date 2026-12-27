@@ -23,6 +23,24 @@ fn archive_mask_applies_to_prefix_directories_and_files_only() -> Result {
             );
         }
     }
+    git(root, &["config", "tar.umask", "user"])?;
+    let repo = Repository::discover_history(root)?;
+    let head = BStr::new(b"HEAD");
+    assert!(matches!(
+        repo.archive(head, b"src/", &[], ArchiveFormat::Tar),
+        Err(rgit_core::Error::UnsupportedCapability(_))
+    ));
+    let tar = repo.archive_with(
+        head,
+        b"src/",
+        &[],
+        ArchiveFormat::Tar,
+        rgit_core::archive::ArchiveOptions {
+            user_umask: Some(0o077),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(&tar[3 * 512 + 100..3 * 512 + 108], b"0000600\0");
     Ok(())
 }
 

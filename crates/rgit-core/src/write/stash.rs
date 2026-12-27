@@ -299,6 +299,7 @@ impl Capture {
         repo: &LocalRepository,
         base: &Tree,
         index: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
         skipped: &BTreeSet<Vec<u8>>,
     ) -> Result<Tree, Error> {
         use crate::{
@@ -309,7 +310,7 @@ impl Capture {
         let mut reader = crate::store::odb::ReadSession::new(&db);
         let mut remaining = self.tree.clone();
         let mut budget = CONTENT_LIMIT;
-        for path in changed_paths(base, index) {
+        for path in paths.iter().cloned() {
             if skipped.contains(&path) {
                 continue;
             }
@@ -782,10 +783,16 @@ impl LocalRepository {
                 selected.insert(path.clone());
             }
         }
-        // Staged cleanup reverses the complete index patch. A pathspec
-        // limits the subsequent index reset. Skip unrelated working files
-        // entirely unless we need to distinguish clean from unstaged-only.
-        let staged_paths = (staged && index != baseline).then(|| changed_paths(&baseline, &index));
+        // A pathspec limits both reversal and index cleanup. Never read
+        // or reverse another path's unstaged edits. With no staged delta
+        // inspect the selection to distinguish clean from unstaged-only.
+        let staged_paths = staged
+            .then(|| {
+                let mut paths = changed_paths(&baseline, &index);
+                paths.retain(|path| selected.contains(path));
+                paths
+            })
+            .filter(|paths| !paths.is_empty());
         let captured_paths = staged_paths.as_ref().unwrap_or(&selected);
         let mut working = Capture::new();
         let mut untouched = Tree::new();
@@ -853,7 +860,7 @@ impl LocalRepository {
                 .map(|(path, leaf)| (path.clone(), *leaf))
                 .collect()
         };
-        let unchanged = if partial && !staged {
+        let unchanged = if partial {
             let base = restrict(&baseline);
             restrict(&index) == base && restrict(&working.tree) == base
         } else {
@@ -862,7 +869,7 @@ impl LocalRepository {
         if unchanged && extra.tree.is_empty() {
             return Ok(None);
         }
-        if staged && index == baseline {
+        if staged && staged_paths.is_none() {
             return Err(StashError::NoStagedChanges.into());
         }
 
@@ -872,21 +879,26 @@ impl LocalRepository {
         // and leaves the staged entries in place.
         let mut conflict = None;
         let remaining = if staged {
-            let remaining =
-                match working.remove_staged(self, &baseline, &index, &visibility.skipped) {
-                    Ok(tree) => tree,
-                    Err(Error::Other(source))
-                        if source.is::<crate::patch_exchange::PatchMismatch>() =>
-                    {
-                        // Like Git, publish the recovery entry but leave *both*
-                        // the worktree and the index alone on a failed reversal.
-                        conflict = source
-                            .downcast_ref::<crate::patch_exchange::PatchMismatch>()
-                            .map(|e| e.0.clone());
-                        working.tree.clone()
-                    }
-                    Err(error) => return Err(error),
-                };
+            let remaining = match working.remove_staged(
+                self,
+                &baseline,
+                &index,
+                captured_paths,
+                &visibility.skipped,
+            ) {
+                Ok(tree) => tree,
+                Err(Error::Other(source))
+                    if source.is::<crate::patch_exchange::PatchMismatch>() =>
+                {
+                    // Like Git, publish the recovery entry but leave *both*
+                    // the worktree and the index alone on a failed reversal.
+                    conflict = source
+                        .downcast_ref::<crate::patch_exchange::PatchMismatch>()
+                        .map(|e| e.0.clone());
+                    working.tree.clone()
+                }
+                Err(error) => return Err(error),
+            };
             working.tree = index.clone();
             Some(remaining)
         } else if let Some(prompt) = prompt {

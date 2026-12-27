@@ -84,13 +84,21 @@ impl Repository {
         let db = self.inner.object_database()?;
         let mut reader = ReadSession::new(&db);
         let view = self.inner.open_ref_view()?;
-        let mut resolve = |name: &[u8]| -> Result<Oid, Error> {
+        let mut resolve = |name: &[u8]| -> Result<_, Error> {
             if name.contains(&b':') {
-                return Ok(self.resolve(BStr::new(name))?.oid());
+                return Ok((self.resolve(BStr::new(name))?.oid(), None));
             }
-            Ok(self.inner.resolve_with_refs(name, &view, &mut reader)?)
+            if name == b"@" {
+                // Unlike literal HEAD, @ advertises the current branch when attached.
+                let (branch, target) = self.inner.head_in(&view)?;
+                let id = target.ok_or_else(|| crate::store::Error::MissingRef(name.to_vec()))?;
+                reader.read(id)?;
+                return Ok((id, Some(branch.unwrap_or_else(|| b"HEAD".to_vec()))));
+            }
+            Ok(self
+                .inner
+                .resolve_named_with_refs(name, &view, &mut reader)?)
         };
-        let mut refs: Option<BTreeMap<Vec<u8>, Oid>> = None;
         let mut heads = BTreeMap::new();
         let mut head_order = Vec::new();
         let mut tips = Vec::new();
@@ -187,47 +195,17 @@ impl Repository {
                         } else {
                             (left, right)
                         };
-                        exclusions.push(resolve(base)?);
+                        exclusions.push(resolve(base)?.0);
                         name = tip;
                         exclude = false;
                     }
                     if exclude {
-                        exclusions.push(resolve(name)?);
+                        exclusions.push(resolve(name)?.0);
                         continue;
                     }
-                    let id = resolve(name)?;
+                    let (id, full) = resolve(name)?;
+                    failpoint("bundle.tip-resolved")?;
                     tips.push(id);
-                    let full = if name == b"@" {
-                        // Git expands @ to the current branch, but advertises
-                        // a literal HEAD (and a detached @) as HEAD.
-                        let (branch, target) = self.inner.head_in(&view)?;
-                        if target != Some(id) {
-                            return Err(store_corrupt("HEAD changed during bundle selection"));
-                        }
-                        Some(branch.unwrap_or_else(|| b"HEAD".to_vec()))
-                    } else if name == b"HEAD" {
-                        Some(b"HEAD".to_vec())
-                    } else {
-                        let refs = match &refs {
-                            Some(refs) => refs,
-                            None => refs.insert(
-                                self.references()?
-                                    .into_iter()
-                                    .map(|entry| (entry.name, entry.id.oid()))
-                                    .collect(),
-                            ),
-                        };
-                        [
-                            b"".as_slice(),
-                            b"refs/",
-                            b"refs/tags/",
-                            b"refs/heads/",
-                            b"refs/remotes/",
-                        ]
-                        .into_iter()
-                        .map(|prefix| [prefix, name].concat())
-                        .find(|candidate| refs.get(candidate) == Some(&id))
-                    };
                     if let Some(full) = full {
                         advertise(full, id);
                     }
@@ -285,8 +263,8 @@ impl Repository {
         // prerequisites. Excluding an unrelated tip must not omit blobs
         // shared with that tip but absent from the receiver's history.
         let mut boundary = Vec::new();
-        let mut commits = BTreeSet::new();
         if !exclusions.is_empty() || max_count.is_some() {
+            let mut commits = BTreeSet::new();
             let excluded_ids: BTreeSet<_> = exclusions.into_iter().collect();
             heads.retain(|_, id| !excluded_ids.contains(id));
             tips.retain(|id| !excluded_ids.contains(id));
@@ -327,7 +305,7 @@ impl Repository {
         if heads.is_empty() {
             return Err(store_corrupt("Refusing to create empty bundle."));
         }
-        let mut excluded = closure(
+        let excluded = closure(
             hash,
             &mut reader,
             boundary.clone(),
@@ -336,9 +314,9 @@ impl Repository {
                 ..WalkChecks::default()
             },
         )?;
-        // An annotated tag can still be advertised when its peeled commit
-        // is outside the range. Do not follow it back into excluded history.
-        excluded.extend(commits.into_iter().map(|id| (id, ObjectKind::Commit)));
+        // A tag can outlive the exclusion of its peeled commit. Only a
+        // declared boundary guarantees that a receiver has that target.
+        // Otherwise walk the tag's links, even on a disjoint history.
         let pending = tips.into_iter().map(|id| (id, None)).collect();
         let mut pack = Pack::new();
         let mut done = BTreeMap::new();

@@ -6,10 +6,8 @@ use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, history_filter::LogGraph,
     rev_list::row_matches, store::commit_graph::WalkGraph,
 };
-use std::{
-    collections::{BinaryHeap, HashSet},
-    rc::Rc,
-};
+use rgit_kernel::dag::divergence::{Divergence, MAX_TIPS};
+use std::collections::{BinaryHeap, HashSet};
 
 type Pair = (ObjectId, ObjectId);
 type Counts = (usize, usize);
@@ -39,16 +37,9 @@ impl<'a> Requests<'a> {
                 Node::Literal(_) => {}
                 Node::Atom(atom) => self.field(&atom.field),
                 Node::Align { body, .. } => self.visit(body),
-                Node::If {
-                    test,
-                    then,
-                    otherwise,
-                    ..
-                } => {
-                    self.visit(test);
-                    self.visit(then);
-                    self.visit(otherwise);
-                }
+                // The test always runs. Render resolves only the selected
+                // arm, including any tracking refs that may be missing.
+                Node::If { test, .. } => self.visit(test),
             }
         }
     }
@@ -142,7 +133,15 @@ impl Context<'_> {
         if cuts.is_empty()
             && !self.objects.has_replacements()
             && self.repo.config_bool("core.commitgraph")? != Some(false)
-            && let Some(rows) = WalkGraph::load(&common.sub(b"objects")?, hash)?
+            && let Some(rows) = match WalkGraph::load(&common.sub(b"objects")?, hash) {
+                Ok(rows) => rows,
+                Err(
+                    crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_),
+                ) => None,
+                Err(error) => return Err(error.into()),
+            }
         {
             let mut graph = LogGraph::new(&rows);
             let starts =
@@ -163,6 +162,9 @@ impl Context<'_> {
             }
             if valid {
                 let (counts, visited) = paint(&graph, &starts, rows.len())?;
+                crate::store::count_work(|work| {
+                    work.divergence_coverage_positions += visited.len()
+                });
                 if self
                     .repo
                     .inner
@@ -182,112 +184,47 @@ impl Context<'_> {
     }
 }
 
-// Bit-sliced counters. Add a bit to each of 64 independent counters in
-// parallel. Only carry bits need to advance to the next plane.
-#[derive(Default)]
-struct Counters([u64; 32]);
-
-impl Counters {
-    fn add(&mut self, bits: u64) {
-        const EVEN: u64 = 0x5555_5555_5555_5555;
-        let both = bits & (bits >> 1) & EVEN;
-        let mut carry = bits ^ (both | both << 1);
-        for plane in &mut self.0 {
-            if carry == 0 {
-                break;
-            }
-            let next = *plane & carry;
-            *plane ^= carry;
-            carry = next;
-        }
-    }
-
-    fn get(&self, bit: usize) -> usize {
-        self.0
-            .iter()
-            .rev()
-            .fold(0, |n, word| (n << 1) | ((word >> bit) & 1) as usize)
-    }
-}
-
 fn paint(
     graph: &LogGraph<'_>,
     starts: &[u32],
     indexed: usize,
 ) -> Result<(Vec<Counts>, Vec<u32>), Error> {
-    // Limit the width of each frontier. The graph, including all commits
-    // missing from the index, is loaded only once even for huge ref sets.
-    const BITS: usize = 4096;
+    // The kernel holds only reachability state. Core chooses the ranked
+    // traversal order and validates object coverage once across all batches.
     let mut counts = Vec::with_capacity(starts.len() / 2);
     let mut visited = Vec::new();
+    let mut seen = vec![0u64; indexed.div_ceil(64)];
     let mut pending = BinaryHeap::new();
-    let mut masks: Vec<Option<Rc<Vec<u64>>>> = vec![None; graph.len()];
-    for chunk in starts.chunks(BITS) {
-        let width = chunk.len().div_ceil(64);
-        let mut totals: Vec<_> = (0..width).map(|_| Counters::default()).collect();
-        let mut live = 0usize;
+    let mut batch = Divergence::new(graph.len())?;
+    for chunk in starts.chunks(MAX_TIPS) {
+        batch.begin(chunk.len())?;
         for (i, &pos) in chunk.iter().enumerate() {
-            let slot = &mut masks[pos as usize];
-            if slot.is_none() {
+            if batch.seed(pos, i)? {
                 pending.push((graph.rank(pos)?, pos));
-                live += 1;
-            }
-            let mask = slot.get_or_insert_with(|| Rc::new(vec![0; width]));
-            Rc::make_mut(mask)[i / 64] |= 1 << (i % 64);
-        }
-        let full = |mask: &[u64]| mask.iter().all(|&w| w == u64::MAX);
-        // Padding bits are permanently set so "all reached" is one test.
-        if !chunk.len().is_multiple_of(64) {
-            for &pos in chunk {
-                if let Some(mask) = &mut masks[pos as usize] {
-                    Rc::make_mut(mask)[width - 1] |= u64::MAX << (chunk.len() % 64);
-                }
             }
         }
-        while live > 0 {
-            let Some((_, pos)) = pending.pop() else {
-                return Err(Error::GraphCycle);
-            };
-            let Some(mask) = masks[pos as usize].take() else {
-                return Err(Error::GraphCycle);
-            };
+        while !batch.done() {
+            let (_, pos) = pending.pop().ok_or(Error::GraphCycle)?;
+            batch.visit(pos)?;
             crate::store::bump_graph_visited_nodes();
             if (pos as usize) < indexed {
-                visited.push(pos);
-            }
-            let complete = full(&mask);
-            if !complete {
-                live -= 1;
-                for (total, &word) in totals.iter_mut().zip(mask.iter()) {
-                    total.add(word);
+                let word = &mut seen[pos as usize / 64];
+                let bit = 1 << (pos % 64);
+                if *word & bit == 0 {
+                    *word |= bit;
+                    visited.push(pos);
                 }
             }
             for &parent in graph.parents(pos).iter() {
-                let slot = &mut masks[parent as usize];
-                if let Some(prior) = slot {
-                    if !Rc::ptr_eq(prior, &mask) && !full(prior) {
-                        for (dst, src) in Rc::make_mut(prior).iter_mut().zip(mask.iter()) {
-                            *dst |= src;
-                        }
-                        if full(prior) {
-                            live -= 1;
-                        }
-                    }
-                } else {
+                if batch.parent(parent)? {
                     pending.push((graph.rank(parent)?, parent));
-                    *slot = Some(mask.clone());
-                    live += usize::from(!complete);
                 }
             }
         }
-        // Only common ancestors remain. No parent below them can count.
         for (_, pos) in pending.drain() {
-            masks[pos as usize] = None;
+            batch.visit(pos)?;
         }
-        for i in (0..chunk.len()).step_by(2) {
-            let total = &totals[i / 64];
-            counts.push((total.get(i % 64), total.get(i % 64 + 1)));
-        }
+        counts.extend(batch.counts()?);
     }
     Ok((counts, visited))
 }

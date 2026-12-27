@@ -74,6 +74,10 @@ fn tag_annotations_and_usage() -> Result {
             same(root, &["tag", arg, "l*"])?;
         }
         same(root, &["tag", "-ln", "-l", "-n2", "*"])?;
+        for cluster in ["-in", "-iln", "-lin", "-in2"] {
+            same(root, &["tag", cluster, "L*"])?;
+            same(root, &["tag", cluster])?;
+        }
         for args in [
             &["tag", "--unknown"][..],
             &["tag", "-nX"],
@@ -430,6 +434,149 @@ fn staged_apply_and_conflicting_pop_retain_the_entry() -> Result {
         assert_eq!(
             fs::read(root.join("dirty"))?,
             fs::read(other.join("dirty"))?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn excluded_disjoint_tag_target_is_installable_in_an_empty_repository() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let source = fixture(hash)?;
+        let root = source.path();
+        git(root, &["checkout", "--orphan", "island"])?;
+        git(root, &["commit", "-qm", "unrelated root"])?;
+        git(root, &["tag", "-am", "island", "tagged"])?;
+        git(root, &["switch", "main"])?;
+        let bundle = root.join("out.bundle");
+        let file = bundle.to_str().ok_or("bundle pathname")?;
+        let created = rgit(
+            root,
+            &["bundle", "create", file, "main", "tagged", "^island"],
+        )?;
+        assert!(created.status.success(), "{created:?}");
+        let receiver = tempfile::tempdir()?;
+        let dest = receiver.path();
+        git(dest, &["init", "-q", "--object-format", hash])?;
+        for action in ["verify", "unbundle"] {
+            let actual = rgit(dest, &["bundle", action, file])?;
+            assert!(actual.status.success(), "{action} {actual:?}");
+            assert!(String::from_utf8(actual.stdout)?.contains("refs/tags/tagged"));
+        }
+        for rev in ["tagged", "tagged^{}", "tagged^{tree}", "main"] {
+            let id = String::from_utf8(git(root, &["rev-parse", rev])?.stdout)?;
+            git(dest, &["cat-file", "-e", id.trim()])?;
+        }
+        git(dest, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_staged_cleanup_never_reverses_an_unselected_file() -> Result {
+    for (selected, overlap) in [(false, false), (true, false), (true, true)] {
+        let dir = stash_fixture("sha1")?;
+        let root = dir.path();
+        fs::write(root.join("dirty"), "staged")?;
+        git(root, &["add", "dirty"])?;
+        if overlap {
+            fs::write(root.join("dirty"), "unstaged")?;
+        }
+        if selected {
+            fs::write(root.join("file.txt"), "chosen")?;
+            git(root, &["add", "file.txt"])?;
+        }
+        let saved = git(root, &["write-tree"])?.stdout;
+        let original = fs::read(root.join("dirty"))?;
+        let out = rgit(root, &["stash", "push", "-S", "--", "file.txt"])?;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read(root.join("dirty"))?, original);
+        assert_eq!(git(root, &["show", ":dirty"])?.stdout, b"staged");
+        let base = git(root, &["show", "HEAD:file.txt"])?.stdout;
+        assert_eq!(fs::read(root.join("file.txt"))?, base);
+        assert_eq!(git(root, &["show", ":file.txt"])?.stdout, base);
+        if selected {
+            assert_eq!(git(root, &["rev-parse", "stash^{tree}"])?.stdout, saved);
+        } else {
+            assert_eq!(out.stdout, b"No local changes to save\n");
+            assert!(git(root, &["stash", "list"])?.stdout.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_keep_index_reverses_the_worktree_patch_like_git() -> Result {
+    let ours = stash_fixture("sha256")?;
+    let oracle = stash_fixture("sha256")?;
+    for root in [ours.path(), oracle.path()] {
+        stage(root)?;
+    }
+    let args = ["stash", "push", "-S", "--keep-index", "-m", "stage"];
+    let expected = git(oracle.path(), &args)?;
+    let actual = rgit(ours.path(), &args)?;
+    assert!(actual.status.success(), "{actual:?}");
+    assert_eq!(actual.stdout, expected.stdout);
+    for args in [
+        &["status", "--porcelain"][..],
+        &["ls-files", "-s"],
+        &["rev-parse", "stash^{tree}", "stash^2^{tree}"],
+    ] {
+        assert_eq!(
+            git(ours.path(), args)?.stdout,
+            git(oracle.path(), args)?.stdout
+        );
+    }
+    for root in [ours.path(), oracle.path()] {
+        assert!(!root.join("added").exists());
+        git(root, &["ls-files", "--error-unmatch", "added"])?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn moving_a_resolved_tip_keeps_its_original_advertisement() -> Result {
+    use crate::lifecycle_support::crash::Paused;
+    for backend in ["files", "reftable"] {
+        let dir = fixture("sha1")?;
+        let root = dir.path();
+        git(root, &["commit", "--allow-empty", "-qm", "second"])?;
+        if backend == "reftable" {
+            git(root, &["refs", "migrate", "--ref-format=reftable"])?;
+        } else {
+            git(root, &["pack-refs", "--all"])?;
+        }
+        let before = git(root, &["show-ref", "--heads"])?;
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+        command
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .args(["bundle", "create", "out.bundle", "other", "main"]);
+        let paused = Paused::spawn(&mut command, "bundle.tip-resolved")?;
+        git(root, &["update-ref", "refs/heads/other", "main"])?;
+        let output = paused.release()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual = git(root, &["bundle", "list-heads", "out.bundle"])?;
+        let mut lines = String::from_utf8(actual.stdout)?
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        lines.sort_by(|a, b| {
+            a.split_once(' ')
+                .map(|p| p.1)
+                .cmp(&b.split_once(' ').map(|p| p.1))
+        });
+        assert_eq!(
+            lines,
+            String::from_utf8(before.stdout)?
+                .lines()
+                .collect::<Vec<_>>()
         );
     }
     Ok(())

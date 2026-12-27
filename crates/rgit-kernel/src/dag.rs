@@ -1,5 +1,7 @@
 //! Parent-edge ancestry from validated compressed adjacency arrays.
 
+pub mod divergence;
+
 use crate::{KernelError, buffer, filled};
 use alloc::vec::Vec;
 

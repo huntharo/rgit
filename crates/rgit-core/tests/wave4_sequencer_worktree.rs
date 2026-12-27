@@ -302,3 +302,38 @@ fn no_index_extends_ambiguous_prefixes_for_unstored_blobs() -> Result {
     assert_eq!(report.diff.patch, oracle.stdout);
     Ok(())
 }
+
+#[test]
+fn large_sparse_projection_verifies_distinct_blobs_in_pack_order() -> Result {
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::create_dir(root.join("deep"))?;
+    for i in 0..2304 {
+        fs::write(
+            root.join(format!("deep/f{i:04}")),
+            format!("content {:04}\n", i % 2048),
+        )?;
+    }
+    git(root, &["add", "deep"])?;
+    git(root, &["commit", "-qm", "distinct and repeated blobs"])?;
+    git(root, &["repack", "-adq"])?;
+    let repo = Repository::discover_integration(root)?;
+    reset_hotpath_counters();
+    repo.sparse_checkout(SparseAction::Init(Some(true)))?;
+    let work = hotpath_counters();
+    assert_eq!(work.pack_ordered_objects, 2048, "{work:?}");
+    assert_eq!(work.pack_order_rewinds, 0, "{work:?}");
+    assert!(!root.join("deep").exists());
+    let listing = git(root, &["ls-files", "-t"])?;
+    assert_eq!(
+        listing
+            .stdout
+            .split(|&b| b == b'\n')
+            .filter(|line| line.starts_with(b"S deep/"))
+            .count(),
+        2304
+    );
+    Ok(())
+}

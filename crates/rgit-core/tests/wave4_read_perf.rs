@@ -115,6 +115,36 @@ fn distinct_refs_share_one_walk() -> Result {
         assert_eq!(limited, &rows[..3]);
         assert_eq!(work.graph_visited_nodes, 3, "{n} {work:?}");
 
+        if n == 64 {
+            // 64 * 63 distinct non-identity pairs share the same history,
+            // exceeding the 2,048-pair batch limit.
+            let multi = Format::parse(
+                &(1..=n)
+                    .map(|i| format!("%(ahead-behind:t{i:03})"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )?;
+            reset_hotpath_counters();
+            let rows = repo.ref_rows(&RefQuery {
+                format: &multi,
+                ..query
+            })?;
+            let work = hotpath_counters();
+            assert_eq!(rows.len(), n);
+            for (i, row) in (1..=n).zip(rows) {
+                let expected = (1..=n)
+                    .map(|j| format!("{} {}", j.saturating_sub(i), i.saturating_sub(j)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert_eq!(row.as_slice(), expected.as_bytes());
+            }
+            assert!(work.graph_visited_nodes > n, "{work:?}");
+            assert!(
+                (n - 1..=n).contains(&work.divergence_coverage_positions),
+                "{work:?}"
+            );
+        }
+
         // Grow the configuration along with the number of tracked refs.
         let mut config = std::fs::OpenOptions::new()
             .append(true)

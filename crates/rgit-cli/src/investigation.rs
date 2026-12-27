@@ -578,6 +578,7 @@ fn archive(
             format,
             ArchiveOptions {
                 worktree_attributes: args.worktree_attributes,
+                user_umask: crate::STARTUP_UMASK.get().copied(),
             },
         )?
     };

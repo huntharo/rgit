@@ -353,3 +353,111 @@ fn interrupted_cone_init_recovers_one_editable_config() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn completed_revert_accepts_staging_and_continue_without_a_journal() -> Result {
+    for backend in ["files", "reftable"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        history(root, "sha256")?;
+        if backend == "reftable" {
+            git(root, &["refs", "migrate", "--ref-format=reftable"])?;
+        }
+        git(root, &["config", "rerere.enabled", "true"])?;
+        git(root, &["config", "rerere.autoupdate", "true"])?;
+        let original = String::from_utf8(git(root, &["rev-parse", "HEAD"])?.stdout)?;
+        for finish in [&["revert", "--continue"][..], &["commit", "-m", "manual"]] {
+            git(root, &["reset", "--hard", original.trim()])?;
+            succeeds(root, &["revert", "-n", "HEAD"])?;
+            assert!(!root.join(".git/rgit-integration").exists());
+            for action in ["--abort", "--skip"] {
+                assert!(!rgit(root, &["revert", action])?.status.success());
+            }
+            fs::write(root.join("extra"), "resolution\n")?;
+            succeeds(root, &["add", "extra"])?;
+            let tree = git(root, &["write-tree"])?.stdout;
+            succeeds(root, finish)?;
+            assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"])?.stdout, tree);
+            assert_eq!(
+                git(root, &["rev-parse", "HEAD^"])?.stdout,
+                original.as_bytes()
+            );
+            assert!(!root.join(".git/rgit-integration").exists());
+            assert!(
+                !git_command(root)
+                    .args(["rev-parse", "--verify", "REVERT_HEAD"])
+                    .output()?
+                    .status
+                    .success()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn foreign_loose_revert_copy_blocks_reftable_publication() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    history(root, "sha1")?;
+    git(root, &["refs", "migrate", "--ref-format=reftable"])?;
+    let head = git(root, &["rev-parse", "HEAD"])?.stdout;
+    let foreign = git(root, &["rev-parse", "HEAD^"])?.stdout;
+    succeeds(root, &["revert", "-n", "HEAD"])?;
+    let marker = root.join(".git/REVERT_HEAD");
+    fs::write(&marker, &foreign)?;
+    for args in [
+        &["commit", "-m", "manual"][..],
+        &["revert", "--continue"],
+        &["add", "shared"],
+    ] {
+        assert!(!rgit(root, args)?.status.success(), "{args:?}");
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, head);
+        assert_eq!(fs::read(&marker)?, foreign);
+        assert!(!root.join(".git/rgit-integration").exists());
+    }
+    fs::write(&marker, &head)?;
+    succeeds(root, &["revert", "--continue"])?;
+    assert!(!marker.exists());
+    Ok(())
+}
+
+#[test]
+fn external_revert_conflicts_are_not_completed_no_commit_reverts() -> Result {
+    for backend in ["files", "reftable"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        history(root, "sha1")?;
+        if backend == "reftable" {
+            git(root, &["refs", "migrate", "--ref-format=reftable"])?;
+        }
+        let before = git(root, &["rev-parse", "HEAD"])?.stdout;
+        let conflict = git_command(root)
+            .args(["revert", "--no-edit", "side"])
+            .output()?;
+        assert_eq!(conflict.status.code(), Some(1));
+        let msg = root.join(".git/MERGE_MSG");
+        let original = fs::read_to_string(&msg)?;
+        let (clean, _) = original
+            .split_once("# Conflicts:")
+            .ok_or("missing conflict list")?;
+        for staged in [false, true] {
+            if staged {
+                fs::write(&msg, &original)?;
+                fs::write(root.join("shared"), b"resolved\n")?;
+                git(root, &["add", "shared"])?;
+            } else {
+                fs::write(&msg, clean)?;
+            }
+            let index = fs::read(root.join(".git/index"))?;
+            for args in [["add", "shared"], ["revert", "--continue"]] {
+                let result = rgit(root, &args)?;
+                assert!(!result.status.success(), "{backend} {args:?} {staged}");
+                assert_eq!(fs::read(root.join(".git/index"))?, index);
+                assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, before);
+            }
+        }
+        git(root, &["revert", "--abort"])?;
+    }
+    Ok(())
+}
