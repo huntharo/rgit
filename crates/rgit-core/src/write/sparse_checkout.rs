@@ -519,13 +519,16 @@ impl Repository {
                 if skip && present {
                     source.insert(entry.path.clone(), leaf);
                     paths.insert(entry.path.clone());
-                    for parent in parents(&entry.path) {
-                        if !prune.contains_key(parent) {
-                            let meta = wt
-                                .lstat(parent)?
-                                .ok_or_else(|| WorkflowError::ChangedPath(parent.to_vec()))?;
-                            prune.insert(parent.to_vec(), meta.id);
+                    // Each listed directory already has every ancestor in
+                    // the set. Siblings need just one lookup, even at depth.
+                    for parent in parents(&entry.path).rev() {
+                        if prune.contains_key(parent) {
+                            break;
                         }
+                        let meta = wt
+                            .lstat(parent)?
+                            .ok_or_else(|| WorkflowError::ChangedPath(parent.to_vec()))?;
+                        prune.insert(parent.to_vec(), meta.id);
                     }
                 } else if !skip && !present {
                     target.insert(entry.path.clone(), leaf);
@@ -548,7 +551,10 @@ impl Repository {
         if !indexed_attributes.is_empty() {
             check_attributes(&repo, None, &indexed_attributes, &paths, (&db, None))?;
         }
-        let checkout = Checkout::new(&repo, Some(wt), &source, &target, &paths, true, &db)?;
+        // Projection changes are a checkout of a known delta. Reuse the
+        // batched, pack-ordered verifier for large pure-local projections.
+        // It retains the live worktree preimage checks at every barrier.
+        let checkout = Checkout::sparse_projection(&repo, wt, &source, &target, &paths, &db)?;
         let mut config_output = config.raw().to_vec();
         if config.boolean(b"core", b"sparsecheckout")? != Some(projection.enabled)
             || config.boolean(b"core", b"sparsecheckoutcone")? != Some(projection.cone)

@@ -1605,6 +1605,7 @@ enum CheckoutMode {
     OverwriteIgnored,
     Merge,
     FastForward,
+    SparseProjection,
     FreshClone,
 }
 
@@ -1783,6 +1784,31 @@ impl Checkout {
             Images::default(),
             true,
             CheckoutMode::FastForward,
+        )
+    }
+
+    /// Batch and deduplicate large projections without enabling the
+    /// case moves or filter policy specific to a branch transition.
+    pub(super) fn sparse_projection(
+        repo: &LocalRepository,
+        wt: &Anchor,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        db: &ObjectDatabase,
+    ) -> Result<Self, Error> {
+        Self::plan(
+            repo,
+            Some(wt),
+            source,
+            target,
+            paths,
+            true,
+            (db, None),
+            None,
+            Images::default(),
+            true,
+            CheckoutMode::SparseProjection,
         )
     }
 
@@ -2284,6 +2310,8 @@ impl Checkout {
         // retain less because its resolved trees are still in memory.
         let (threshold, per_lane, budget) = match mode {
             CheckoutMode::FastForward => (2048, 512, 256 * 1024 * 1024),
+            CheckoutMode::SparseProjection if paths.len() >= 2048 => (2048, 512, 256 * 1024 * 1024),
+            CheckoutMode::SparseProjection => (64, 32, 64 * 1024 * 1024),
             CheckoutMode::Merge => (64, 32, 64 * 1024 * 1024),
             _ => (usize::MAX, 1, 0),
         };
