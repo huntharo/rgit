@@ -21,8 +21,8 @@ use packed::PackedRefs;
 
 const REF_LIMIT: usize = 4096;
 const SYMREF_LIMIT: usize = 64;
-pub(crate) const REF_COUNT_LIMIT: usize = 100_000;
-pub(crate) const PACKED_REFS_LIMIT: usize = 32 * 1024 * 1024;
+pub(crate) const REF_COUNT_LIMIT: usize = 1_000_000;
+pub(crate) const PACKED_REFS_LIMIT: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reference {
@@ -973,17 +973,30 @@ impl<'a> RefView<'a> {
                 invalid.retain(|name| self.lists(name));
             }
         }
+        let mut emitted = 0usize;
+        let mut emit = |name: Cow<'v, [u8]>, known: Option<PackedRef>| -> Result<(), Error> {
+            if emitted >= REF_COUNT_LIMIT {
+                return Err(Error::Limit("reference count"));
+            }
+            emitted += 1;
+            found(name, known)
+        };
         if let Some(latest) = self.replaced_packed()? {
             // The loose names cover the newer file. A captured entry that
             // it lacks was deleted.
             let rows = latest.subset(&self.owned_prefixes())?;
             let latest = rows.as_ref().unwrap_or(latest);
             for prefix in self.listed_prefixes() {
-                loose.extend(latest.range(prefix).map(|(name, _)| name.to_vec()));
+                for (name, _) in latest.range(prefix) {
+                    if loose.len() >= REF_COUNT_LIMIT && !loose.contains(name) {
+                        return Err(Error::Limit("reference count"));
+                    }
+                    loose.insert(name.to_vec());
+                }
             }
             return loose
                 .into_iter()
-                .try_for_each(|name| found(Cow::Owned(name), None));
+                .try_for_each(|name| emit(Cow::Owned(name), None));
         }
         // Directory enumeration already tells which names can have loose
         // overrides. Only those names need filesystem resolution.
@@ -992,16 +1005,16 @@ impl<'a> RefView<'a> {
         for prefix in self.listed_prefixes() {
             for (name, value) in packed.range(prefix) {
                 while let Some(first) = loose.next_if(|first| first.as_slice() < name) {
-                    found(Cow::Owned(first), None)?;
+                    emit(Cow::Owned(first), None)?;
                 }
                 if let Some(same) = loose.next_if(|first| first == name) {
-                    found(Cow::Owned(same), None)?;
+                    emit(Cow::Owned(same), None)?;
                 } else {
-                    found(Cow::Borrowed(name), Some(value))?;
+                    emit(Cow::Borrowed(name), Some(value))?;
                 }
             }
         }
-        loose.try_for_each(|name| found(Cow::Owned(name), None))
+        loose.try_for_each(|name| emit(Cow::Owned(name), None))
     }
 
     /// List readable references in name order, with their defects beside

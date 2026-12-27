@@ -1838,8 +1838,7 @@ fn format_push_reflog_line(
 }
 
 fn encode_local_atomic_packed(refs: &BTreeMap<Vec<u8>, Oid>) -> Result<Vec<u8>, Error> {
-    const REF_COUNT_LIMIT: usize = 1_000_000;
-    const PACKED_REFS_LIMIT: usize = 64 * 1024 * 1024;
+    use crate::store::refs::{PACKED_REFS_LIMIT, REF_COUNT_LIMIT};
     if refs.len() > REF_COUNT_LIMIT {
         return Err(Error::Protocol("atomic packed refs exceed count limit"));
     }
@@ -1865,9 +1864,9 @@ fn publish_local_atomic_files_refs(
     log: &TransportLog,
     publish_objects: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
+    use crate::store::refs::PACKED_REFS_LIMIT;
     use crate::write::{LockFile, RefExpectation};
 
-    const PACKED_REFS_LIMIT: usize = 64 * 1024 * 1024;
     const MAX_REFLOG_BYTES: usize = 64 * 1024 * 1024;
 
     let anchor = repo.inner.shared();
@@ -3582,6 +3581,35 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn local_atomic_packed_refs_uses_shared_128m_limit() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::store::refs::PACKED_REFS_LIMIT;
+        assert_eq!(PACKED_REFS_LIMIT, 128 * 1024 * 1024);
+
+        let id = Oid::Sha1([7; 20]);
+        // Construct > 64 MiB (e.g. ~68 MiB) packed-refs payload using long valid-length names
+        // so it exceeds the old stale 64 MiB cap while staying well inside shared 128 MiB.
+        let mut refs = BTreeMap::new();
+        let pad = "a".repeat(200);
+        for i in 0..280_000usize {
+            refs.insert(format!("refs/heads/{pad}/{i:06}").into_bytes(), id);
+        }
+        let encoded = encode_local_atomic_packed(&refs)?;
+        assert!(
+            encoded.len() > 64 * 1024 * 1024 && encoded.len() <= PACKED_REFS_LIMIT,
+            "expected encoded size in (64 MiB, 128 MiB], got {}",
+            encoded.len()
+        );
+        // Oversized entry exceeding shared 128 MiB fails closed.
+        refs.clear();
+        refs.insert(vec![b'x'; PACKED_REFS_LIMIT], id);
+        assert!(matches!(
+            encode_local_atomic_packed(&refs),
+            Err(Error::Protocol("atomic packed refs exceed size limit"))
+        ));
         Ok(())
     }
 }

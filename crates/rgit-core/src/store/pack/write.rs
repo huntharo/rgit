@@ -57,6 +57,7 @@ pub(crate) struct PackWriter<W> {
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static DELTA_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static REUSED_STREAM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Base {
@@ -246,6 +247,102 @@ impl<W: Write> PackWriter<W> {
         let crc = self.emit_parts(&header, zlib_payload)?;
         self.planned_entries.push((id, start, crc));
         Ok(start)
+    }
+
+    /// Emit a pre-compressed non-delta base record by streaming its verified zlib
+    /// payload in bounded chunks without allocating a full-object buffer.
+    pub(crate) fn emit_precompressed_stream(
+        &mut self,
+        id: Oid,
+        kind: ObjectKind,
+        raw_size: usize,
+        payload_len: u64,
+        stream_payload: impl FnOnce(&mut dyn Write) -> Result<(), crate::store::Error>,
+    ) -> Result<u64, Error> {
+        crate::store::count_work(|work| work.packed_objects += 1);
+        let mut header = Vec::with_capacity(32);
+        full_object_header(&mut header, kind, raw_size);
+        let start = self.offset;
+        let crc = self.emit_stream_parts(&header, payload_len, stream_payload)?;
+        self.planned_entries.push((id, start, crc));
+        Ok(start)
+    }
+
+    /// Emit a reused non-delta full record by streaming its complete raw bytes
+    /// (header + zlib payload) without buffering the full compressed entry.
+    pub(in crate::store) fn emit_reused_stream(
+        &mut self,
+        record_len: u64,
+        stream_record: impl FnOnce(&mut dyn Write) -> Result<(), crate::store::Error>,
+    ) -> Result<(u64, u32, u8), Error> {
+        #[cfg(test)]
+        REUSED_STREAM_CALLS.set(REUSED_STREAM_CALLS.get() + 1);
+        let start = self.offset;
+        let crc = self.emit_stream_parts(&[], record_len, stream_record)?;
+        Ok((start, crc, 0))
+    }
+
+    fn emit_stream_parts(
+        &mut self,
+        header: &[u8],
+        payload_len: u64,
+        stream_payload: impl FnOnce(&mut dyn Write) -> Result<(), crate::store::Error>,
+    ) -> Result<u32, Error> {
+        let end = self
+            .offset
+            .checked_add(header.len() as u64)
+            .and_then(|n| n.checked_add(payload_len))
+            .filter(|&end| end <= self.limit)
+            .ok_or(crate::store::Error::Limit("pack size"))?;
+        let mut crc = crc32fast::Hasher::new();
+        if !header.is_empty() {
+            crc.update(header);
+            self.output.write_all(header)?;
+        }
+        struct StreamSink<'a, W> {
+            output: &'a mut W,
+            crc: &'a mut crc32fast::Hasher,
+            written: u64,
+            expected: u64,
+        }
+        impl<W: Write> Write for StreamSink<'_, W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let next = self.written.checked_add(buf.len() as u64).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "streamed payload overflow",
+                    )
+                })?;
+                if next > self.expected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "streamed payload exceeded declared length",
+                    ));
+                }
+                self.output.write_all(buf)?;
+                self.crc.update(buf);
+                self.written = next;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.output.flush()
+            }
+        }
+        let written = {
+            let mut sink = StreamSink {
+                output: &mut self.output,
+                crc: &mut crc,
+                written: 0,
+                expected: payload_len,
+            };
+            stream_payload(&mut sink)?;
+            sink.written
+        };
+        if written != payload_len {
+            return Err(crate::store::Error::Malformed("streamed pack entry length").into());
+        }
+        self.offset = end;
+        Ok(crc.finalize())
     }
 
     pub(crate) fn reserve_planned(&mut self, count: usize) {

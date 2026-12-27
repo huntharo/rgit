@@ -36,7 +36,8 @@ use super::{
     object::unique_suffix,
 };
 
-const INDEX_LIMIT: usize = 512 * 1024 * 1024;
+pub(super) const INDEX_LIMIT: usize = 512 * 1024 * 1024;
+pub(super) const TREE_ENTRY_LIMIT: usize = 4_000_000;
 #[path = "checkout_images.rs"]
 mod images;
 pub(super) use images::Images;
@@ -268,7 +269,7 @@ impl LocalRepository {
     /// too deep to compare with a commit that way.
     pub(super) fn staged_trees(&self, staged: &Tree) -> Result<Option<StagedTrees>, Error> {
         if staged.is_empty()
-            || staged.len() >= 1_000_000
+            || staged.len() > TREE_ENTRY_LIMIT
             || staged.keys().any(|path| parents(path).count() >= 128)
         {
             return Ok(None);
@@ -288,7 +289,11 @@ impl LocalRepository {
             (directories, names)
         });
         let directories = directories?;
-        if staged.len() + directories.len() >= 1_000_000 {
+        if staged
+            .len()
+            .saturating_add(directories.len().saturating_sub(1))
+            > TREE_ENTRY_LIMIT
+        {
             return Ok(None);
         }
         Ok(Some(StagedTrees { directories, names }))
@@ -391,19 +396,38 @@ impl LocalRepository {
         fresh: bool,
         previous: Option<&TreeSnapshot>,
     ) -> Result<TreeSnapshot, Error> {
+        self.walk_checkout_tree_with_limits(
+            reader,
+            root,
+            fresh,
+            previous,
+            TREE_ENTRY_LIMIT,
+            INDEX_LIMIT,
+        )
+    }
+
+    fn walk_checkout_tree_with_limits(
+        &self,
+        reader: &mut ReadSession<&ObjectDatabase>,
+        root: Oid,
+        fresh: bool,
+        previous: Option<&TreeSnapshot>,
+        entry_limit: usize,
+        path_byte_limit: usize,
+    ) -> Result<TreeSnapshot, Error> {
         if fresh {
-            return self.walk_clone_tree(reader, root);
+            return self.walk_clone_tree_with_limits(reader, root, entry_limit, path_byte_limit);
         }
         let mut directories = Vec::new();
         let mut leaves = Vec::new();
         // Names that did not come from `previous`.
         let mut added = Vec::new();
         let mut sync = BTreeSet::new();
-        const ENTRY_LIMIT: usize = 1_000_000;
         const TREE_BATCH: usize = 32;
         let mut level = vec![(Vec::new(), root)];
-        let mut count = 0;
-        let mut depth = 0;
+        let mut count = 0usize;
+        let mut path_bytes = 0usize;
+        let mut depth = 0usize;
         let mut lanes = Vec::new();
         while !level.is_empty() {
             if depth >= 128 {
@@ -411,35 +435,49 @@ impl LocalRepository {
             }
             depth += 1;
             if let Some(old) = previous {
-                level.retain(|(prefix, oid)| {
-                    if old.directories.get(prefix) != Some(oid) {
-                        return true;
+                let mut remaining = Vec::with_capacity(level.len());
+                for (prefix, oid) in level {
+                    if old.directories.get(&prefix) != Some(&oid) {
+                        remaining.push((prefix, oid));
+                        continue;
                     }
                     // Checkout primes the index cache with the reused tree and
                     // all its descendants. The empty prefix includes the root.
                     let mut start = prefix.clone();
                     if !start.is_empty() {
-                        directories.push((prefix.clone(), *oid));
+                        directories.push((prefix, oid));
                         start.push(b'/');
                     }
-                    directories.extend(
-                        old.directories
-                            .range(start.clone()..)
-                            .take_while(|(name, _)| name.starts_with(&start))
-                            .map(|(name, id)| (name.clone(), *id)),
-                    );
-                    let known = leaves.len();
-                    leaves.extend(
-                        old.leaves
-                            .range(start.clone()..)
-                            .take_while(|(name, _)| name.starts_with(&start))
-                            .map(|(name, leaf)| (name.clone(), *leaf)),
-                    );
-                    count += leaves.len() - known;
-                    false
-                });
+                    for (name, &id) in old
+                        .directories
+                        .range(start.clone()..)
+                        .take_while(|(name, _)| name.starts_with(&start))
+                    {
+                        if !name.is_empty() {
+                            count += 1;
+                            path_bytes = path_bytes.saturating_add(name.len());
+                            if count > entry_limit || path_bytes > path_byte_limit {
+                                return Err(WorkflowError::Limit("checkout tree").into());
+                            }
+                        }
+                        directories.push((name.clone(), id));
+                    }
+                    for (name, &leaf) in old
+                        .leaves
+                        .range(start.clone()..)
+                        .take_while(|(name, _)| name.starts_with(&start))
+                    {
+                        count += 1;
+                        path_bytes = path_bytes.saturating_add(name.len());
+                        if count > entry_limit || path_bytes > path_byte_limit {
+                            return Err(WorkflowError::Limit("checkout tree").into());
+                        }
+                        leaves.push((name.clone(), leaf));
+                    }
+                }
+                level = remaining;
             }
-            if count > ENTRY_LIMIT {
+            if count > entry_limit || path_bytes > path_byte_limit {
                 return Err(WorkflowError::Limit("checkout tree").into());
             }
             let mut next = Vec::new();
@@ -447,7 +485,7 @@ impl LocalRepository {
             // times. Decode and charge each batch before reading more.
             let mut pending = level.into_iter();
             while !pending.as_slice().is_empty() {
-                if count >= ENTRY_LIMIT {
+                if count > entry_limit || path_bytes > path_byte_limit {
                     return Err(WorkflowError::Limit("checkout tree").into());
                 }
                 let ids: Vec<_> = pending
@@ -468,10 +506,11 @@ impl LocalRepository {
                     }
                     for entry in crate::inspection::decode_tree(&object.data, self.hash())? {
                         count += 1;
-                        if count > ENTRY_LIMIT {
+                        let path = join(&prefix, entry.name);
+                        path_bytes = path_bytes.saturating_add(path.len());
+                        if count > entry_limit || path_bytes > path_byte_limit {
                             return Err(WorkflowError::Limit("checkout tree").into());
                         }
-                        let path = join(&prefix, entry.name);
                         let mode = match entry.mode {
                             TreeMode::Tree => {
                                 next.push((path, entry.oid));
@@ -511,19 +550,21 @@ impl LocalRepository {
         })
     }
 
-    fn walk_clone_tree(
+    fn walk_clone_tree_with_limits(
         &self,
         reader: &mut ReadSession<&ObjectDatabase>,
         root: Oid,
+        entry_limit: usize,
+        path_byte_limit: usize,
     ) -> Result<TreeSnapshot, Error> {
         let mut leaves = BTreeMap::new();
         let mut sync = BTreeSet::new();
         let mut pending = vec![(Vec::new(), root, 0)];
-        let mut count = 0;
+        let mut count = 0usize;
         let mut path_bytes = 0usize;
         while let Some((prefix, oid, depth)) = pending.pop() {
-            if depth >= 128 {
-                return Err(WorkflowError::Limit("checkout tree").into());
+            if depth >= 128 || count > entry_limit || path_bytes > path_byte_limit {
+                return Err(WorkflowError::Limit("clone tree").into());
             }
             let (object, loose) = reader.read_with_origin(oid).map_err(boxed)?;
             if loose {
@@ -536,7 +577,7 @@ impl LocalRepository {
                 count += 1;
                 let path = join(&prefix, entry.name);
                 path_bytes = path_bytes.saturating_add(path.len());
-                if count > 4_000_000 || path_bytes > INDEX_LIMIT {
+                if count > entry_limit || path_bytes > path_byte_limit {
                     return Err(WorkflowError::Limit("clone tree").into());
                 }
                 let mode = match entry.mode {
@@ -4896,6 +4937,167 @@ mod directory_replacement_tests {
         for path in paths {
             assert_eq!(std::fs::read(tmp.path().join(path))?, b"intact", "{path}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tree_entry_and_index_limits_aligned_and_fail_closed_across_clone_switch_and_reset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(TREE_ENTRY_LIMIT, 4_000_000);
+        assert_eq!(INDEX_LIMIT, 512 * 1024 * 1024);
+
+        let dir = tempfile::tempdir()?;
+        let git = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("no-global"))
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@example.org")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@example.org")
+                .output()?;
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        };
+
+        git(&["init", "-q", "-b", "main"])?;
+        // Commit A: flat single-directory tree with 5 entries ("f0".."f4", path bytes = 10).
+        for i in 0..5 {
+            std::fs::write(dir.path().join(format!("f{i}")), format!("flat-{i}\n"))?;
+        }
+        git(&["add", "."])?;
+        git(&["commit", "-q", "-m", "flat"])?;
+        let commit_a = git(&["rev-parse", "HEAD"])?;
+
+        // Commit B: nested tree with 1 dir + 5 leaves = 6 entries:
+        // "sub" (3), "sub/a" (5), "sub/b" (5), "sub/c" (5), "top1" (4), "top2" (4) => 26 path bytes.
+        git(&["rm", "-q", "f0", "f1", "f2", "f3", "f4"])?;
+        std::fs::create_dir_all(dir.path().join("sub"))?;
+        for f in ["sub/a", "sub/b", "sub/c", "top1", "top2"] {
+            std::fs::write(dir.path().join(f), format!("{f}\n"))?;
+        }
+        git(&["add", "."])?;
+        git(&["commit", "-q", "-m", "nested"])?;
+        let commit_b = git(&["rev-parse", "HEAD"])?;
+
+        // Commit C: edits only top2 so `sub/` is reused verbatim from Commit B snapshot.
+        std::fs::write(dir.path().join("top2"), "top2-v2\n")?;
+        git(&["add", "top2"])?;
+        git(&["commit", "-q", "-m", "nested-reuse"])?;
+        let commit_c = git(&["rev-parse", "HEAD"])?;
+
+        let local = LocalRepository::discover(dir.path())?;
+        let db = local.store.object_database()?;
+        let mut reader = ReadSession::new(&db);
+
+        let oid_a = Oid::from_hex(commit_a.as_bytes()).map_err(crate::store::Error::from)?;
+        let oid_b = Oid::from_hex(commit_b.as_bytes()).map_err(crate::store::Error::from)?;
+        let oid_c = Oid::from_hex(commit_c.as_bytes()).map_err(crate::store::Error::from)?;
+        let root_a = local.checkout_root(&mut reader, oid_a)?;
+        let root_b = local.checkout_root(&mut reader, oid_b)?;
+        let root_c = local.checkout_root(&mut reader, oid_c)?;
+
+        let is_limit = |res: Result<TreeSnapshot, Error>, expected: Option<&str>| -> bool {
+            let Err(Error::Other(err)) = res else {
+                return false;
+            };
+            match err.downcast_ref::<WorkflowError>() {
+                Some(WorkflowError::Limit(label)) => expected.is_none_or(|e| *label == e),
+                _ => false,
+            }
+        };
+
+        // Flat single-directory tree (5 entries, 10 path bytes): clone, switch, and reset must all
+        // accept exact boundary and fail closed at limit - 1.
+        for fresh in [true, false] {
+            let ok =
+                local.walk_checkout_tree_with_limits(&mut reader, root_a, fresh, None, 5, 10)?;
+            assert_eq!(ok.leaves.len(), 5);
+            assert!(is_limit(
+                local.walk_checkout_tree_with_limits(&mut reader, root_a, fresh, None, 4, 10),
+                None,
+            ));
+            assert!(is_limit(
+                local.walk_checkout_tree_with_limits(&mut reader, root_a, fresh, None, 5, 9),
+                None,
+            ));
+        }
+        let reset_a = local.reset_tree_with_limits(&db, oid_a, 5, 10)?;
+        assert_eq!(reset_a.leaves.len(), 5);
+        assert!(is_limit(
+            local.reset_tree_with_limits(&db, oid_a, 4, 10),
+            Some("reset tree"),
+        ));
+        assert!(is_limit(
+            local.reset_tree_with_limits(&db, oid_a, 5, 9),
+            Some("reset tree"),
+        ));
+
+        // Nested tree (6 entries, 26 path bytes): clone, switch, subtree-reuse switch,
+        // whole-root-reuse switch, and reset must ALL agree on exact entry & path-byte counts!
+        let snap_b =
+            local.walk_checkout_tree_with_limits(&mut reader, root_b, false, None, 6, 26)?;
+        assert_eq!(snap_b.leaves.len(), 5);
+        assert!(is_limit(
+            local.walk_checkout_tree_with_limits(&mut reader, root_b, true, None, 5, 26),
+            Some("clone tree"),
+        ));
+        assert!(is_limit(
+            local.walk_checkout_tree_with_limits(&mut reader, root_b, false, None, 5, 26),
+            Some("checkout tree"),
+        ));
+        assert!(is_limit(
+            local.walk_checkout_tree_with_limits(&mut reader, root_b, false, None, 6, 25),
+            Some("checkout tree"),
+        ));
+
+        // Subtree reuse (Commit C reusing `sub/` from `snap_b`) and whole-root reuse (Commit B):
+        for target_root in [root_c, root_b] {
+            let reused = local.walk_checkout_tree_with_limits(
+                &mut reader,
+                target_root,
+                false,
+                Some(&snap_b),
+                6,
+                26,
+            )?;
+            assert_eq!(reused.leaves.len(), 5);
+            assert!(is_limit(
+                local.walk_checkout_tree_with_limits(
+                    &mut reader,
+                    target_root,
+                    false,
+                    Some(&snap_b),
+                    5,
+                    26
+                ),
+                Some("checkout tree"),
+            ));
+            assert!(is_limit(
+                local.walk_checkout_tree_with_limits(
+                    &mut reader,
+                    target_root,
+                    false,
+                    Some(&snap_b),
+                    6,
+                    25
+                ),
+                Some("checkout tree"),
+            ));
+        }
+
+        let reset_b = local.reset_tree_with_limits(&db, oid_b, 6, 26)?;
+        assert_eq!(reset_b.leaves.len(), 5);
+        assert!(is_limit(
+            local.reset_tree_with_limits(&db, oid_b, 5, 26),
+            Some("reset tree"),
+        ));
+        assert!(is_limit(
+            local.reset_tree_with_limits(&db, oid_b, 6, 25),
+            Some("reset tree"),
+        ));
         Ok(())
     }
 }
