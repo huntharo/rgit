@@ -174,9 +174,9 @@ struct PrefixArgs {
     src_prefix: Option<OsString>,
     #[arg(long, overrides_with = "dst_prefix", require_equals = true)]
     dst_prefix: Option<OsString>,
-    #[arg(long, overrides_with = "default_prefix")]
+    #[arg(long, overrides_with_all = ["default_prefix", "no_prefix"])]
     no_prefix: bool,
-    #[arg(long, overrides_with = "no_prefix")]
+    #[arg(long, overrides_with_all = ["default_prefix", "no_prefix"])]
     default_prefix: bool,
 }
 
@@ -221,7 +221,7 @@ impl clap::FromArgMatches for PatchPrefixes {
 }
 
 impl PatchPrefixes {
-    pub(crate) fn resolve(&self, defaults: [&'static [u8]; 2]) -> Result<[&[u8]; 2]> {
+    pub(crate) fn resolve<'a>(&'a self, defaults: [&'a [u8]; 2]) -> Result<[&'a [u8]; 2]> {
         let args = &self.0;
         let [left, right] = if args.no_prefix {
             [b"".as_slice(); 2]
@@ -357,9 +357,8 @@ struct DiffSummaries {
     #[arg(long, conflicts_with = "diff_exclusive")]
     summary: bool,
     #[arg(long, conflicts_with = "diff_exclusive", num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "PARAMS")]
-    dirstat: Option<String>,
-    #[arg(long, conflicts_with = "diff_exclusive", num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "PARAMS", overrides_with = "dirstat")]
-    dirstat_by_file: Option<String>,
+    #[arg(visible_alias = "dirstat-by-file")]
+    dirstat: Vec<String>,
     #[arg(
         short = 'p',
         short_alias = 'u',
@@ -457,15 +456,9 @@ impl DiffArgs {
             Some("color") => Some(WordDiff::Color),
             Some(_) => return Err("unknown word diff mode".into()),
         };
-        let dirstat = if let Some(params) = &self.summaries.dirstat_by_file {
-            Some(Dirstat::parse(&format!("files,{params}"))?)
-        } else {
-            self.summaries
-                .dirstat
-                .as_deref()
-                .map(Dirstat::parse)
-                .transpose()?
-        };
+        let dirstat = (!self.summaries.dirstat.is_empty())
+            .then(|| Dirstat::parse(&self.summaries.dirstat.join(",")))
+            .transpose()?;
         let summaries = self.summaries.stat.is_some()
             || self.summaries.numstat
             || self.summaries.shortstat
@@ -673,10 +666,22 @@ impl DiffArgs {
             .map(|e| e.boolean())
             .transpose()?
             .unwrap_or(false);
+        let tree_prefixes: [&[u8]; 2] = if no_prefix {
+            [b"", b""]
+        } else if mnemonic {
+            [b"a/", b"b/"]
+        } else {
+            [
+                setting(b"srcprefix")
+                    .and_then(|e| e.value.as_deref())
+                    .unwrap_or(b"a/"),
+                setting(b"dstprefix")
+                    .and_then(|e| e.value.as_deref())
+                    .unwrap_or(b"b/"),
+            ]
+        };
         let prefixes = |source| {
-            self.prefixes.resolve(if no_prefix {
-                [b"", b""]
-            } else if mnemonic {
+            self.prefixes.resolve(if mnemonic && !no_prefix {
                 match source {
                     None => [b"1/", b"2/"],
                     Some(DiffSource::IndexToWorktree) => [b"i/", b"w/"],
@@ -685,12 +690,15 @@ impl DiffArgs {
                     Some(DiffSource::Trees(..) | DiffSource::TreesById(..)) => [b"a/", b"b/"],
                 }
             } else {
-                [b"a/", b"b/"]
+                tree_prefixes
             })
         };
-        if self.selection.no_index {
-            request.content.prefixes = prefixes(None)?;
-        }
+        // Combined revisions can render before the ordinary source selection.
+        request.content.prefixes = if self.selection.no_index {
+            prefixes(None)?
+        } else {
+            self.prefixes.resolve(tree_prefixes)?
+        };
         let context = |key: &[u8], default| -> Result<usize> {
             let Some(value) = setting(key).and_then(|e| e.value.as_deref()) else {
                 return Ok(default);
@@ -1142,8 +1150,7 @@ impl DiffArgs {
             && !self.summaries.shortstat
             && !self.summaries.numstat
             && !self.summaries.patch
-            && self.summaries.dirstat.is_none()
-            && self.summaries.dirstat_by_file.is_none()
+            && self.summaries.dirstat.is_empty()
             && !self.output.raw;
         Ok(u8::from(
             (self.output.quiet
@@ -1586,8 +1593,7 @@ impl DiffArgs {
             || (!self.summaries.shortstat
                 && !self.summaries.numstat
                 && !self.summaries.summary
-                && self.summaries.dirstat.is_none()
-                && self.summaries.dirstat_by_file.is_none()
+                && self.summaries.dirstat.is_empty()
                 && !word_diff)
         {
             if color && !report.diff.patch.is_empty() {

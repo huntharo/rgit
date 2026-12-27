@@ -259,7 +259,7 @@ fn parallel_graph_checks_reject_checksum_and_generation_damage() -> Result {
     for i in 1..=ROWS {
         write!(
             stream,
-            "commit refs/heads/main\nmark :{i}\ncommitter T <a@b> {} +0000\ndata 1\nx\n",
+            "commit refs/heads/main\nmark :{i}\ncommitter T <a@b> {} +0000\ndata 3\nxyz\n",
             1700000000 + i
         )?;
         if i == 1 {
@@ -274,6 +274,16 @@ fn parallel_graph_checks_reject_checksum_and_generation_damage() -> Result {
     }
     import(root, &stream)?;
     git(root, &["commit-graph", "write", "--reachable"])?;
+    // Exercise the large-graph probe with expressions requiring expansion.
+    let tip = git(root, &["rev-parse", "HEAD"])?.stdout;
+    git(root, &["update-ref", "--create-reflog", "HEAD", "HEAD~2"])?;
+    git(
+        root,
+        &["update-ref", "HEAD", std::str::from_utf8(&tip)?.trim()],
+    )?;
+    for rev in ["HEAD@{1}..HEAD", "HEAD^{/x..}"] {
+        same(root, &["rev-list", "--count", "--first-parent", rev])?;
+    }
     let file = root.join(".git/objects/info/commit-graph");
     let bytes = fs::read(&file)?;
     assert!(bytes.len() >= 1024 * 1024, "must reach checksum worker");

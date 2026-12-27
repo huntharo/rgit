@@ -3857,8 +3857,8 @@ fn render_unmerged(
                 "deleted file mode {:06o},{:06o}",
                 ours.mode, theirs.mode
             )?;
-            output.extend_from_slice(b"--- a/");
-            output.extend_from_slice(&label);
+            output.extend_from_slice(b"--- ");
+            output.extend_from_slice(&patch_path(request.content.prefixes[0], path));
             output.extend_from_slice(b"\n+++ /dev/null\n");
             return Ok(());
         }
@@ -3875,10 +3875,10 @@ fn render_unmerged(
         output.extend_from_slice(b"Binary files differ\n");
         return Ok(());
     }
-    output.extend_from_slice(b"--- a/");
-    output.extend_from_slice(&label);
-    output.extend_from_slice(b"\n+++ b/");
-    output.extend_from_slice(&label);
+    output.extend_from_slice(b"--- ");
+    output.extend_from_slice(&patch_path(request.content.prefixes[0], path));
+    output.extend_from_slice(b"\n+++ ");
+    output.extend_from_slice(&patch_path(request.content.prefixes[1], path));
     output.push(b'\n');
     output.extend_from_slice(&hunks);
     Ok(())

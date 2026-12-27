@@ -863,7 +863,10 @@ impl Repository {
         let mut objects = crate::inspection::InspectionObjects::new(self, common)?;
         let mut selected = 0;
         let mut links = 0usize;
-        for _ in 0..limits.max_commits.min(4096) {
+        // Bound the cost of a speculative miss. Reachability still
+        // covers a nearby HEAD~50 without opening a large graph.
+        let budget = if count.is_some() { 4096 } else { 64 };
+        for _ in 0..limits.max_commits.min(budget) {
             if tip == bottom {
                 return Ok(Some(selected));
             }
@@ -2203,6 +2206,19 @@ mod tests {
                 "{size} ancestor visits={visits}"
             );
             eprintln!("depth={size} first-parent=50 ancestor={visits}");
+            reset_hotpath_counters();
+            assert_eq!(
+                repo.first_parent_distance(
+                    &common,
+                    ids[size - 1],
+                    ids[size - 2],
+                    GraphLimits::default(),
+                    None
+                )?,
+                None
+            );
+            let miss = hotpath_counters().odb_frontier_visits;
+            assert!(miss <= 64, "depth={size} speculative reads={miss}");
             assert_eq!(
                 probe(
                     GraphLimits {

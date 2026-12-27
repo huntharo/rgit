@@ -107,9 +107,12 @@ impl crate::Repository {
             Vec::new()
         };
         let hash = self.object_hash();
-        let Some(rows) = WalkGraph::load_deferred_for_paths(&common.sub(b"objects")?, hash, &keys)?
-        else {
-            return Ok(None);
+        let rows = match WalkGraph::load_deferred_for_paths(&common.sub(b"objects")?, hash, &keys) {
+            Ok(Some(rows)) => rows,
+            Ok(None) | Err(crate::store::Error::Malformed("missing commit-graph chain layer")) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
         };
         // Verify the checksum alongside the generation and edge checks.
         // Do not use a generation cutoff until both have succeeded.

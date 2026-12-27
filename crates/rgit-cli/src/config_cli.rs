@@ -332,6 +332,9 @@ pub(crate) fn run<W: Write>(
     overrides: &[OsString],
     out: &mut W,
 ) -> Result<u8> {
+    if args.action.command_form && (args.edits.replace_all || args.edits.rename_section) {
+        return usage("legacy config edits cannot be used with a subcommand");
+    }
     if args.action.list == args.typing.key.is_some() {
         return usage("wrong number of config arguments");
     }
@@ -753,8 +756,29 @@ pub(super) fn normalize(args: &mut Vec<OsString>, command: usize) {
     if !replacement.is_empty() {
         args.splice(index..=index, replacement.iter().map(OsString::from));
     }
+    // Legacy edits stop parsing options at the key. In particular a
+    // value pattern named --global must never change the write target.
+    let mut edit = false;
+    let mut at = index;
+    while let Some(arg) = args.get(at) {
+        match arg.as_encoded_bytes() {
+            b"--" => break,
+            b"--replace-all" | b"--rename-section" => edit = true,
+            b"--file" | b"-f" | b"--blob" | b"--type" | b"--default" | b"--url" | b"--value" => {
+                at += 1;
+            }
+            [b'-', ..] => {}
+            _ => {
+                if edit {
+                    args.insert(at, "--".into());
+                }
+                break;
+            }
+        }
+        at += 1;
+    }
     if let Some(file) = rgit_core::environment::var_os("GIT_CONFIG")
-        && !args[index..].iter().any(|s| {
+        && !args[index..].iter().take_while(|s| *s != "--").any(|s| {
             s == "--file"
                 || s.as_encoded_bytes().starts_with(b"--file=")
                 || s.as_encoded_bytes().starts_with(b"-f")

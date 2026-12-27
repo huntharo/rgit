@@ -2018,10 +2018,14 @@ impl Repository {
         if options.first_parent
             && !options.has_ref_selectors()
             && let [range] = revisions
-            && !range.contains(&b':')
+            // Reflogs and message searches require expansion before
+            // range parsing. A search expression may itself contain '..'.
+            && !range.iter().any(|byte| matches!(byte, b':' | b'@' | b'{'))
             && let Some(split) = range.windows(2).position(|p| p == b"..")
             && !range[split..].starts_with(b"...")
-            && WalkGraph::large_base(&common.sub(b"objects")?, self.object_hash())?
+            // A size hint must not make optional graph metadata mandatory.
+            // Let the normal loader below classify a damaged chain or I/O error.
+            && let Ok(true) = WalkGraph::large_base(&common.sub(b"objects")?, self.object_hash())
         {
             fn endpoint(name: &[u8]) -> &BStr {
                 if name.is_empty() {

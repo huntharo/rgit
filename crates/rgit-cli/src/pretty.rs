@@ -579,11 +579,15 @@ pub(crate) fn reflog(
     format: &Format<'_>,
     name: &rgit_core::BStr,
     options: &rgit_core::rev_list::RevListOptions,
+    decoration: Option<(Decorate, &rgit_core::log_show::DecorationFilter)>,
 ) -> Result<()> {
     let (name, start) = crate::investigation::reflog_selector(name).unwrap_or((name, 0));
-    let walk = format
+    let mut walk = format
         .repo
         .walk_reflog(name, start, options, format.abbreviation)?;
+    if let Some((style, filter)) = decoration {
+        format.repo.decorate_reflog(&mut walk, style, filter)?;
+    }
     for (index, record) in walk.entries.iter().enumerate() {
         if index != 0
             && (format.separates()
@@ -1001,7 +1005,6 @@ fn template(
             text = &token[len..];
             continue;
         }
-        field.clear();
         let out = &mut field;
         let length = match token {
             [b'(', ..] if let Some((options, len)) = describe_atom(token) => {
@@ -1199,6 +1202,16 @@ fn template(
                 0
             }
         };
+        // Keep adjacent color escapes with the padded field. Left padding
+        // must precede the escape that enables a background color.
+        if padding.is_some()
+            && token.first() == Some(&b'C')
+            && length > 0
+            && token[length..].starts_with(b"%")
+        {
+            text = &token[length..];
+            continue;
+        }
         if !matches!(token.first(), Some(b'C' | b'%'))
             && let Some(width) = padding.take()
         {
@@ -1208,6 +1221,7 @@ fn template(
         }
         destination.write_all(&field)?;
         advance(&mut column, &field);
+        field.clear();
         text = &token[length..];
     }
     destination.write_all(text)?;

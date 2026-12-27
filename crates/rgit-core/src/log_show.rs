@@ -261,6 +261,38 @@ impl Repository {
         if style == Decorate::No || history.is_empty() {
             return Ok(());
         }
+        let mut labels = self.filtered_decorations(style, filter)?;
+        for entry in history {
+            entry.decorations = labels.remove(&entry.id).unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    /// A reflog may visit a decorated commit more than once.
+    pub fn decorate_reflog(
+        &self,
+        walk: &mut crate::reflog::ReflogWalk,
+        style: Decorate,
+        filter: &DecorationFilter,
+    ) -> Result<(), Error> {
+        if style == Decorate::No || walk.entries.is_empty() {
+            return Ok(());
+        }
+        let labels = self.filtered_decorations(style, filter)?;
+        for record in &mut walk.entries {
+            record.entry.decorations = labels.get(&record.entry.id).cloned().unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    fn filtered_decorations(
+        &self,
+        style: Decorate,
+        filter: &DecorationFilter,
+    ) -> Result<HashMap<ObjectId, Vec<Decoration>>, Error> {
+        if filter.is_empty() {
+            return self.history_decorations(style);
+        }
         let mut budget = crate::store::glob::budget();
         let mut labels = HashMap::<ObjectId, Vec<Decoration>>::new();
         let shorten = |name: &[u8]| {
@@ -314,10 +346,7 @@ impl Repository {
                 .or_default()
                 .push(Decoration { label, kind });
         }
-        for entry in history {
-            entry.decorations = labels.remove(&entry.id).unwrap_or_default();
-        }
-        Ok(())
+        Ok(labels)
     }
 }
 
@@ -405,6 +434,7 @@ pub struct FileStat {
 }
 
 /// Retain the namespace even when short labels omit refs/remotes/.
+#[derive(Clone)]
 pub struct Decoration {
     pub label: Vec<u8>,
     pub kind: DecorationKind,

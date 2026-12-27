@@ -577,7 +577,8 @@ command.
 ## Linux history and worktree queries (PWR-1063–PWR-1068)
 
 - `log --decorate-refs=<pattern>` and `--decorate-refs-exclude=<pattern>`
-  match refnames before peeling and shortening. Patterns may omit `refs/`.
+  match refnames before peeling and shortening, including on reflog walks.
+  Patterns may omit `refs/`.
   Explicit inclusions override `log.excludeDecoration`, and command-line
   exclusions win. Tag listing applies name filters before validating the
   selected objects and sorting their versions.
@@ -585,7 +586,8 @@ command.
   `%>(N)` and `%><(N)`. Add `|` before the opening parenthesis for a
   target column or specify `trunc`, `ltrunc` or `mtrunc` after the width
   to replace the omitted part with two dots. Wide characters and combining
-  marks can straddle the cut. `%(describe)` accepts `tags`, `match`,
+  marks can straddle the cut. Left padding precedes field color escapes.
+  `%(describe)` accepts `tags`, `match`,
   `exclude` and `abbrev`. The tag walk can stop when the best candidate
   covers the pending parents. Listings reuse distances along single-parent
   chains for each tag filter.
@@ -600,14 +602,22 @@ command.
   recheck changed leaves and retained conflict preimages at checkout.
 - `rev-parse --no-revs` suppresses subsequent revisions and revision flags.
   It composes with `--revs-only`, `--flags`, `--no-flags` and `--sq` in
-  argument order. A separator ends option processing.
+  argument order. A separator ends option processing. Implicit paths are
+  checked after applying `--prefix`. Verification and abbreviation suppress
+  subsequent flag output.
 - `config --replace-all <key> <value> [<value-pattern>]` replaces matching
   entries at the last match, or inserts a new entry. `--fixed-value`
-  requests a literal match. `--rename-section <old> <new>` changes matching
+  requests a literal match and selects bare keys too. Options end at the key.
+  `--rename-section <old> <new>` changes matching
   headers in one file. Both validate the candidate, compare the original
-  bytes under the config lock and publish by rename.
+  bytes under the config lock and publish by rename. Neither action is a
+  `config set` option. With linked worktrees, `--worktree` requires
+  `extensions.worktreeConfig` to avoid editing the shared file.
 - `diff` and `diff-tree` apply `--src-prefix=`, `--dst-prefix=`,
   `--no-prefix` and `--default-prefix` before quoting patch paths.
+  Resets and single-side overrides apply in order, including for combined
+  patches. Ordinary diff honors `diff.srcPrefix` and `diff.dstPrefix`.
+  `--dirstat-by-file` preserves earlier thresholds and cumulative mode.
   Recursive comparisons can skip equal subtrees unless selection needs
   unchanged entries. Tree-to-tree `--dirstat=files` alone counts changed
   pairs without reading blob contents for the statistic. Inexact similarity,
@@ -626,7 +636,7 @@ A single literal path may use a changed-path Bloom miss to skip the
 first-parent tree comparison. The graph must pass the normal structural
 and checksum checks, and the tree and first parent must match the commit.
 This trusts the filter contents. Wildcards, replacements, shallow history,
-`--follow`, absent graphs and `core.commitGraph=false` use ordinary tree
+`--follow`, absent graphs, missing split layers and `core.commitGraph=false` use ordinary tree
 comparisons. If a selected graph cannot be opened or decoded, the path
 query reports the error. Version 1 filters are used only for ASCII paths.
 

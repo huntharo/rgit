@@ -158,7 +158,8 @@ fn replace_all(
         let selected = match filter {
             ConfigMatch::All => true,
             ConfigMatch::Pattern(pattern) => pattern.matches_value(entry.value.as_deref())?,
-            ConfigMatch::Fixed(text) => entry.value.as_deref() == Some(*text),
+            // A bare key always participates in a literal replacement.
+            ConfigMatch::Fixed(text) => entry.value.as_deref().is_none_or(|v| v == *text),
         };
         if selected {
             let start = indent_start(raw, span.start);
@@ -233,6 +234,8 @@ fn rename_section(config: &Config, old: &[u8], new: &[u8]) -> Result<Vec<Edit>, 
     replacement.push(b'\n');
     let raw = config.raw();
     let (old_section, old_sub) = section_parts(old);
+    let mut consumed = 0;
+    let mut remaining = LIMIT;
     let mut edits = Vec::new();
     for ((_, sub), span) in &config.headers {
         // Unlike key lookup, rename-section matches the original spelling.
@@ -250,11 +253,9 @@ fn rename_section(config: &Config, old: &[u8], new: &[u8]) -> Result<Vec<Edit>, 
         while matches!(raw.get(end), Some(b' ' | b'\t' | b'\r')) {
             end += 1;
         }
-        let mut bytes = replacement.clone();
+        let inline = end < raw.len() && raw[end] != b'\n';
         if raw.get(end) == Some(&b'\n') {
             end += 1;
-        } else if end < raw.len() {
-            bytes.push(b'\t');
         }
         let start = indent_start(raw, span.start);
         // Adjacent inline headers can share whitespace. The previous
@@ -264,7 +265,22 @@ fn rename_section(config: &Config, old: &[u8], new: &[u8]) -> Result<Vec<Edit>, 
         } else {
             start
         };
+        // Charge the immutable output prefix before allocating the next
+        // copy. A later header can still shrink the unprocessed suffix.
+        remaining = remaining
+            .checked_sub(start - consumed)
+            .and_then(|n| n.checked_sub(replacement.len()))
+            .and_then(|n| n.checked_sub(usize::from(inline)))
+            .ok_or(WorkflowError::Limit("repository config"))?;
+        consumed = end;
+        let mut bytes = replacement.clone();
+        if inline {
+            bytes.push(b'\t');
+        }
         edits.push((start..end, bytes));
+    }
+    if raw.len() - consumed > remaining {
+        return Err(WorkflowError::Limit("repository config").into());
     }
     Ok(edits)
 }
@@ -351,6 +367,16 @@ impl crate::Repository {
         self.apply_config_edit(&ConfigEdit::Append(key, value), worktree)
     }
 
+    fn require_single_worktree(&self) -> Result<(), Error> {
+        let common = self.inner.shared();
+        if self.git_dir() != self.common_dir()
+            || common.lstat(b"worktrees")?.is_some() && !common.read_dir(b"worktrees")?.is_empty()
+        {
+            return Err(WorkflowError::Malformed("worktree config extension is disabled").into());
+        }
+        Ok(())
+    }
+
     pub fn apply_config_edit(&self, edit: &ConfigEdit<'_>, worktree: bool) -> Result<bool, Error> {
         let _fsync = self.enter_fsync_policy()?;
         let plan = |config: &Config| Ok((edit.plan(config)?, ()));
@@ -358,10 +384,13 @@ impl crate::Repository {
             edit_named(self.inner.git_anchor(), b"config.worktree", plan, |()| {
                 Ok(())
             })
-        } else if !worktree || self.git_dir() == self.common_dir() {
-            edit_at(self.inner.shared(), plan, |()| Ok(()))
+        } else if worktree {
+            self.require_single_worktree()?;
+            edit_at(self.inner.shared(), plan, |()| {
+                self.require_single_worktree()
+            })
         } else {
-            Err(WorkflowError::Malformed("worktree config extension is disabled").into())
+            edit_at(self.inner.shared(), plan, |()| Ok(()))
         }
     }
 
@@ -391,10 +420,9 @@ impl crate::Repository {
                 all,
                 pattern,
             )
-        } else if self.git_dir() == self.common_dir() {
-            change_config_at(self.inner.shared(), CONFIG, key, value, all, pattern)
         } else {
-            Err(WorkflowError::Malformed("worktree config extension is disabled").into())
+            self.require_single_worktree()?;
+            change_config_at(self.inner.shared(), CONFIG, key, value, all, pattern)
         }
     }
 }
@@ -590,6 +618,17 @@ fn quote(value: &[u8], escapes: bool) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod removal_tests {
     use super::*;
+    #[test]
+    fn repeated_section_expansion_is_bounded_during_planning() -> Result<(), Error> {
+        let config = Config::parse(b"[m]\n".repeat(1024)).map_err(boxed)?;
+        // A simple header adds three bytes for the brackets and newline.
+        let mut name = vec![b'x'; LIMIT / 1024 - 3];
+        assert_eq!(rename_section(&config, b"m", &name)?.len(), 1024);
+        name.push(b'x');
+        assert!(rename_section(&config, b"m", &name).is_err());
+        Ok(())
+    }
+
     #[test]
     fn section_matching_preserves_subsection_case() -> Result<(), Error> {
         for spelling in ["TEST", "test", "TeSt"] {

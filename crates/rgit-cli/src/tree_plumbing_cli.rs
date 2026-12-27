@@ -1179,6 +1179,7 @@ fn combined_output(
             &rows,
             dense,
             &ContentDiff {
+                prefixes: output.format.prefixes.resolve([b"a/", b"b/"])?,
                 auto_abbrev: true,
                 ..Default::default()
             },

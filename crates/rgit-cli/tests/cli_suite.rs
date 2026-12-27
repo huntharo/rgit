@@ -235,6 +235,7 @@ mod wave6_linux_hunt;
 mod wave6_mbt;
 mod wave6_parity;
 mod wave6_parsers;
+mod wave6_review;
 mod wave6_scaling;
 mod wave6_status_restore_worktree;
 mod wave6c_audit;

@@ -840,14 +840,14 @@ impl crate::Repository {
                 out.extend_from_slice(b"--- /dev/null\n");
             } else {
                 out.extend_from_slice(b"--- ");
-                out.extend_from_slice(&crate::diff::patch_path(b"a/", path));
+                out.extend_from_slice(&crate::diff::patch_path(content.prefixes[0], path));
                 out.push(b'\n');
             }
             if deleted {
                 out.extend_from_slice(b"+++ /dev/null\n");
             } else {
                 out.extend_from_slice(b"+++ ");
-                out.extend_from_slice(&crate::diff::patch_path(b"b/", path));
+                out.extend_from_slice(&crate::diff::patch_path(content.prefixes[1], path));
                 out.push(b'\n');
             }
             out.extend_from_slice(&hunks);

@@ -10120,7 +10120,7 @@
       "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::config_cas_and_crash_cuts_preserve_complete_snapshots"
     },
     "REQ-PARITY-1068": {
-      "statement": "Bounded ancestry and line history reject bad graph checksums and independently checksummed generation damage before emitting output.",
+      "statement": "First-parent counts expand reflog and message selectors on large graphs. Bounded ancestry and line history reject bad graph checksums and independently checksummed generation damage before emitting output.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::parallel_graph_checks_reject_checksum_and_generation_damage"
@@ -10150,7 +10150,7 @@
       "rust_symbol": "crates/rgit-core/tests/wave6_config_diff_rev_parse.rs::recursive_rename_and_file_counts_skip_cold_subtrees_and_blob_payloads"
     },
     "REQ-PARITY-1073": {
-      "statement": "First-parent counting across merges and positive ancestor probes respect commit and parent-edge limits.",
+      "statement": "First-parent counting across merges and positive ancestor probes respect commit and parent-edge limits. Negative reachability probes visit at most 64 speculative commits.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/graph.rs::first_parent_prefix_counts_only_followed_edges"
@@ -10172,6 +10172,90 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::mapped_config_edits_and_side_projection_keep_index_stages"
+    },
+    "REQ-PARITY-1077": {
+      "statement": "Legacy replacement treats option-like operands after the key as data and cannot redirect a local change to another file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::config_operands_cannot_redirect_writes"
+    },
+    "REQ-PARITY-1078": {
+      "statement": "Config set rejects legacy replacement and section rename actions without modifying the file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::config_set_rejects_legacy_edit_actions"
+    },
+    "REQ-PARITY-1079": {
+      "statement": "Worktree edits refuse shared config with linked worktrees and use private files when the extension is enabled.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::worktree_edits_cannot_change_shared_config"
+    },
+    "REQ-PARITY-1080": {
+      "statement": "Literal replacement selects bare keys and preserves the order of other values.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::fixed_replacement_includes_valueless_keys"
+    },
+    "REQ-PARITY-1081": {
+      "statement": "Repeated section renames enforce the config output limit while planning replacements.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/config.rs::repeated_section_expansion_is_bounded_during_planning"
+    },
+    "REQ-PARITY-1082": {
+      "statement": "A missing split commit-graph layer leaves bounded ancestry and line history available through commit objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::missing_split_graph_falls_back_for_bounded_history"
+    },
+    "REQ-PARITY-1083": {
+      "statement": "Implicit rev-parse paths use the same prefix for output and existence checks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::rev_parse_validates_the_emitted_path"
+    },
+    "REQ-PARITY-1084": {
+      "statement": "Single-revision verification and abbreviation suppress subsequent flag operands.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::verify_keeps_flags_out_of_single_revision_output"
+    },
+    "REQ-PARITY-1085": {
+      "statement": "Log reflog walks attach filtered decorations to each occurrence of a commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::reflog_decorations_include_repeated_tips"
+    },
+    "REQ-PARITY-1086": {
+      "statement": "Left and center padding precede leading color escapes in pretty fields.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::left_padding_precedes_color_sequences"
+    },
+    "REQ-PARITY-1087": {
+      "statement": "Combined merge patches use selected source and destination prefixes in diff and diff-tree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::combined_prefixes_reach_both_renderers"
+    },
+    "REQ-PARITY-1088": {
+      "statement": "Overriding one diff prefix retains the configured opposite side until a reset.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::configured_prefixes_survive_single_side_overrides"
+    },
+    "REQ-PARITY-1089": {
+      "statement": "Repeated patch prefix resets override earlier explicit prefixes in command order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::repeated_prefix_resets_use_the_last_occurrence"
+    },
+    "REQ-PARITY-1090": {
+      "statement": "Dirstat options compose the mode, threshold and cumulative behavior in command order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::dirstat_by_file_preserves_earlier_parameters"
     },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",

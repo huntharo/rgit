@@ -1207,13 +1207,17 @@ impl RevOutput {
         !self.revs_only && !self.flags_only
     }
 
-    fn path(&self, out: &mut impl Write, raw: &[u8], prefix: Option<&[u8]>) -> Result<()> {
+    fn prefixed<'a>(raw: &'a [u8], prefix: Option<&[u8]>) -> Result<Cow<'a, [u8]>> {
         if let Some(prefix) = prefix
             && !crate::native_path(raw)?.is_absolute()
         {
-            return self.argument(out, &[prefix, raw].concat());
+            return Ok(Cow::Owned([prefix, raw].concat()));
         }
-        self.argument(out, raw)
+        Ok(Cow::Borrowed(raw))
+    }
+
+    fn path(&self, out: &mut impl Write, raw: &[u8], prefix: Option<&[u8]>) -> Result<()> {
+        self.argument(out, &Self::prefixed(raw, prefix)?)
     }
 
     fn argument(&self, out: &mut impl Write, raw: &[u8]) -> Result<()> {
@@ -1421,6 +1425,7 @@ fn rev_parse(
             }
             (true, b"--verify") => {
                 verify = true;
+                output.no_flags = true;
                 false
             }
             (true, b"-q" | b"--quiet") => {
@@ -1429,6 +1434,7 @@ fn rev_parse(
             }
             (true, b"--short") => {
                 verify = true;
+                output.no_flags = true;
                 short = Some(None);
                 false
             }
@@ -1613,6 +1619,7 @@ fn rev_parse(
             }
             (true, raw) if raw.starts_with(b"--short=") => {
                 verify = true;
+                output.no_flags = true;
                 short = Some(Some(
                     std::str::from_utf8(&raw[8..])?.parse::<usize>()?.max(4),
                 ));
@@ -1720,7 +1727,8 @@ fn rev_parse(
                 if !output.paths() {
                     break;
                 }
-                output.path(out, raw, prefix)?;
+                let path = RevOutput::prefixed(raw, prefix)?;
+                output.argument(out, &path)?;
                 if let Some(pos) = raw.iter().position(|&c| c == b':')
                     && pos != 0
                 {
@@ -1731,7 +1739,7 @@ fn rev_parse(
                     )
                     .into());
                 }
-                if repo.revision_path_exists(directory, raw)? {
+                if repo.revision_path_exists(directory, &path)? {
                     for path in args.by_ref() {
                         output.path(out, os_bytes(path)?.as_ref(), prefix)?;
                     }

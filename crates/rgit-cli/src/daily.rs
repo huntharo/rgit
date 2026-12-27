@@ -572,6 +572,43 @@ pub fn run(
                 &settings,
             )?;
             format.show_parents = display.show_parents;
+            let decorate = format.decorations(
+                match args
+                    .decoration
+                    .decorate
+                    .as_deref()
+                    .filter(|_| !args.decoration.no_decorate)
+                {
+                    Some("full") => Decorate::Full,
+                    Some("short") => Decorate::Short,
+                    _ => Decorate::No,
+                },
+            );
+            let decoration_filter = rgit_core::log_show::DecorationFilter {
+                include: args
+                    .decoration
+                    .decorate_refs
+                    .iter()
+                    .map(|arg| Ok(os_bytes(arg)?.to_vec()))
+                    .collect::<Result<_>>()?,
+                exclude: args
+                    .decoration
+                    .decorate_refs_exclude
+                    .iter()
+                    .map(|arg| Ok(os_bytes(arg)?.to_vec()))
+                    .collect::<Result<_>>()?,
+                configured: settings
+                    .iter()
+                    .filter_map(|setting| {
+                        let entry = &setting.entry;
+                        (entry.section.as_ref() == b"log"
+                            && entry.subsection.is_none()
+                            && entry.name == b"excludedecoration")
+                            .then(|| entry.value.clone())
+                            .flatten()
+                    })
+                    .collect(),
+            };
             if args.mode.walk_reflogs {
                 if args.targets.revisions.len() > 1
                     || !args.targets.paths.is_empty()
@@ -604,6 +641,7 @@ pub fn run(
                     &format,
                     name,
                     &args.walk.options(&args.selection, &args.parents)?,
+                    Some((decorate, &decoration_filter)),
                 )?;
                 return Ok(Some(0));
             }
@@ -672,18 +710,6 @@ pub fn run(
             } else {
                 HistoryDiff::None
             };
-            let decorate = format.decorations(
-                match args
-                    .decoration
-                    .decorate
-                    .as_deref()
-                    .filter(|_| !args.decoration.no_decorate)
-                {
-                    Some("full") => Decorate::Full,
-                    Some("short") => Decorate::Short,
-                    _ => Decorate::No,
-                },
-            );
             let revisions = revisions
                 .iter()
                 .map(|name| os_bytes(name))
@@ -716,31 +742,6 @@ pub fn run(
                 }));
             }
             use rgit_core::log_show::MergeDiff;
-            let decoration_filter = rgit_core::log_show::DecorationFilter {
-                include: args
-                    .decoration
-                    .decorate_refs
-                    .iter()
-                    .map(|arg| Ok(os_bytes(arg)?.to_vec()))
-                    .collect::<Result<_>>()?,
-                exclude: args
-                    .decoration
-                    .decorate_refs_exclude
-                    .iter()
-                    .map(|arg| Ok(os_bytes(arg)?.to_vec()))
-                    .collect::<Result<_>>()?,
-                configured: settings
-                    .iter()
-                    .filter_map(|setting| {
-                        let entry = &setting.entry;
-                        (entry.section.as_ref() == b"log"
-                            && entry.subsection.is_none()
-                            && entry.name == b"excludedecoration")
-                            .then(|| entry.value.clone())
-                            .flatten()
-                    })
-                    .collect(),
-            };
             let mut history = repo.history_with_diff_filter(
                 &revisions,
                 HistoryOptions {
