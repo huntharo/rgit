@@ -7,9 +7,9 @@ use std::{
 
 use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
-    log_show::Person,
+    log_show::{Commit, Person},
     rev_list::QueryWalk,
-    store::{glob, odb::ReadSession},
+    store::{commit_graph::WalkGraph, glob, odb::ReadSession},
 };
 
 const MERGE_COST: u64 = 65_535;
@@ -112,11 +112,79 @@ impl RevisionNames {
     }
 }
 
+/// A validated graph is closed under parents. No indexed commit can
+/// reach an unindexed target, and equal generations must stay eligible
+/// (saturated topological levels can tie).
+enum Cutoff {
+    All,
+    Generation(WalkGraph, u64),
+    Time(i64),
+}
+
+impl Cutoff {
+    fn below(&self, id: ObjectId, time: i64) -> bool {
+        match self {
+            Self::All => false,
+            Self::Generation(graph, min) => graph
+                .position(id.oid())
+                .is_some_and(|row| graph.generation(row) < *min),
+            Self::Time(min) => time < *min,
+        }
+    }
+}
+
 impl Repository {
     pub fn revision_names(&self, opts: &NameRevOptions<'_>) -> Result<RevisionNames, Error> {
+        self.revision_names_for(opts, &[])
+    }
+
+    /// Restrict naming to the ancestry needed for explicit operands. Empty
+    /// means unrestricted (the --all and streaming annotation interfaces).
+    pub fn revision_names_for(
+        &self,
+        opts: &NameRevOptions<'_>,
+        targets: &[ObjectId],
+    ) -> Result<RevisionNames, Error> {
         let db = self.inner.object_database()?;
         let mut reader = ReadSession::new(&db);
         let mut walk = QueryWalk::new(self, GraphLimits::default())?;
+        reader.expect_long_walk();
+        let cutoff = if targets.is_empty() || !walk.uses_stored_edges() {
+            Cutoff::All
+        } else {
+            let graph = if self.config_bool("core.commitgraph")? == Some(false) {
+                None
+            } else {
+                match WalkGraph::load(&self.common_anchor()?.sub(b"objects")?, self.object_hash()) {
+                    Ok(graph) => graph,
+                    Err(
+                        crate::store::Error::Malformed(_)
+                        | crate::store::Error::Checksum(_)
+                        | crate::store::Error::GenerationMismatch(_),
+                    ) => None,
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            if let Some(graph) = graph {
+                let min = targets
+                    .iter()
+                    .filter_map(|id| graph.position(id.oid()))
+                    .map(|row| graph.generation(row))
+                    .min()
+                    .unwrap_or(u64::MAX);
+                Cutoff::Generation(graph, min)
+            } else {
+                // Without generations allow a day for skew, as in name-rev.
+                // Non-commit operands are resolved by the direct ref table.
+                let mut oldest = i64::MAX;
+                for target in targets {
+                    if reader.read_header(target.oid())?.0 == ObjectKind::Commit.kernel() {
+                        oldest = oldest.min(walk.node(*target)?.time);
+                    }
+                }
+                Cutoff::Time(oldest.saturating_sub(86_400))
+            }
+        };
         let mut pending = BinaryHeap::new();
         let mut tag_tips = BinaryHeap::new();
         let mut direct = HashMap::new();
@@ -160,7 +228,13 @@ impl Repository {
                 continue;
             }
             let id = id.into();
-            let time = walk.node(id)?.time;
+            let time = Commit::parse(&object.data, self.object_hash())?
+                .committer
+                .seconds;
+            if cutoff.below(id, time) {
+                crate::store::bump_graph_pruned_edges(1);
+                continue;
+            }
             let tagger = if id != row.oid.into() {
                 let raw = reader.read(row.oid)?;
                 raw.data
@@ -192,7 +266,13 @@ impl Repository {
         let mut known = HashMap::new();
         while let Some(Reverse((name, id))) = pending.pop() {
             if let std::collections::hash_map::Entry::Vacant(entry) = known.entry(id) {
-                for (index, parent) in walk.node(id)?.parents.iter().enumerate() {
+                let node = walk.node(id)?;
+                if cutoff.below(id, node.time) {
+                    crate::store::bump_graph_pruned_edges(1);
+                    continue;
+                }
+                crate::store::bump_graph_visited_nodes();
+                for (index, parent) in node.parents.iter().enumerate() {
                     let merge_cost = if name.class == 0 { 1 } else { MERGE_COST };
                     pending.push(Reverse((
                         name.parent(index, merge_cost, &mut paths),

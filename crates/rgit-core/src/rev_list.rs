@@ -322,6 +322,19 @@ pub enum MissingAction {
 }
 
 impl RevListOptions {
+    fn bounded_author_order(&self) -> bool {
+        self.order == Order::AuthorDate
+            && self.max_count.is_some()
+            && !self.objects
+            && !self.no_walk
+            && !self.maximal_only
+            && !self.exclude_first_parent_only
+            && !self.uses_graph_selection()
+            && !self.rewrite_merges()
+            && self.paths.is_empty()
+            && self.bisect.is_none()
+    }
+
     pub fn has_ref_selectors(&self) -> bool {
         self.all || self.branches || self.tags || self.remotes
     }
@@ -601,6 +614,10 @@ impl QueryWalk {
             limits,
             hash: repo.object_hash(),
         })
+    }
+
+    pub(crate) fn uses_stored_edges(&self) -> bool {
+        self.overrides.is_empty() && !self.objects.has_replacements()
     }
 
     pub(crate) fn node(&mut self, id: ObjectId) -> Result<&CommitNode, Error> {
@@ -2113,7 +2130,8 @@ impl Repository {
     ) -> Result<RevList, Error> {
         let mut filter = filter;
         let mut walk = QueryWalk::open(self, limits, options.read_grafts)?;
-        if options.order != Order::AuthorDate
+        if (options.order != Order::AuthorDate
+            || options.bounded_author_order() && filter.is_none())
             && options.missing == MissingAction::Error
             && filter
                 .as_ref()
@@ -2373,7 +2391,31 @@ impl Repository {
         }
         let explicit_exclusions = exclusions.clone();
         let ranged = !exclusions.is_empty();
-        let excluded = walk.reachable_set(exclusions, options.exclude_first_parent_only)?;
+        // The graph orders the frontier. Author times still come from the
+        // objects, and only when a commit becomes eligible for output.
+        let prefix = if options.bounded_author_order()
+            && filter.is_none()
+            && let [tip] = tips.as_slice()
+            && let Some(start) = walk.graph.position(tip.id.oid())
+        {
+            self.author_order_prefix(
+                &walk.graph,
+                start,
+                tip.side,
+                &explicit_exclusions,
+                options,
+                limits,
+            )?
+        } else {
+            None
+        };
+        let excluded = if prefix.is_some() {
+            // The frontier already propagated the exclusions down to the
+            // oldest needed parent. Do not walk them again to the roots.
+            CommitSet::empty()
+        } else {
+            walk.reachable_set(exclusions, options.exclude_first_parent_only)?
+        };
         let equivalent = if options.cherry != PatchEquivalence::Ignore
             && tips.iter().any(|tip| tip.side == Side::Left)
         {
@@ -2399,7 +2441,9 @@ impl Repository {
             || options.rewrite_merges()
             || options.order != Order::Default
             || options.ancestry_path;
-        let candidates = if reordered || options.objects {
+        let candidates = if prefix.is_some() {
+            Vec::new()
+        } else if reordered || options.objects {
             let mut candidates =
                 walk.select(&tips, &excluded, &walk_only, None, &HashSet::new())?;
             if options.maximal_only {
@@ -2455,7 +2499,9 @@ impl Repository {
             options
         };
         let mut parents = HashMap::new();
-        let mut commits = if reordered {
+        let mut commits = if let Some(prefix) = prefix {
+            prefix
+        } else if reordered {
             let mut ordered = if options.order == Order::Default && !options.rewrite_merges() {
                 candidates
             } else {

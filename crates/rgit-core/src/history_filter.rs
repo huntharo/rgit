@@ -1153,7 +1153,9 @@ impl Repository {
             && !walk.left_right
             && !walk.full_history
             && !options.show_pulls
-            && !walk.rewrite_merges()
+            // Without paths, --simplify-merges requests topological
+            // order but never rewrites an edge. Keep the bounded frontier.
+            && !walk.simplifies(paths)
             && !(walk.first_parent
                 && (walk.include_parents || options.graph)
                 && !paths.is_empty()
