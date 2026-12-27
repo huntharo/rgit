@@ -429,6 +429,10 @@ pub(crate) struct QuietArgs<T: Args> {
 #[derive(Args)]
 #[command(group(ArgGroup::new("merge_action").args(["target", "resume", "abort","quit"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff", "ff"])))]
+#[command(group(ArgGroup::new("merge_start")
+    .args(["squash", "signoff", "no_signoff", "no_commit", "allow_unrelated_histories",
+        "verify_signatures", "no_verify_signatures", "ff_only", "no_ff", "ff", "commit", "file", "name"])
+    .multiple(true).conflicts_with_all(["resume", "abort", "quit"])))]
 struct MergeArgs {
     // Sibling builders bound clap's debug stack use even as flags are added.
     #[command(flatten)]
@@ -456,9 +460,8 @@ struct MergeActionArgs {
     resume: bool,
     #[arg(long)]
     abort: bool,
-    #[arg(long, requires = "target", conflicts_with_all = ["no_ff", "messages"])]
+    #[arg(long, conflicts_with_all = ["no_ff", "messages"])]
     squash: bool,
-    #[arg(required_unless_present_any = ["quiet", "resume", "abort", "quit"])]
     target: Vec<OsString>,
 }
 
@@ -472,42 +475,42 @@ struct MergeOptions {
     /// Progress output is already disabled.
     #[arg(long)]
     no_progress: bool,
-    #[arg(long, requires = "target", overrides_with = "no_signoff")]
+    #[arg(long, overrides_with = "no_signoff")]
     signoff: bool,
-    #[arg(long, requires = "target", overrides_with = "signoff")]
+    #[arg(long, overrides_with = "signoff")]
     no_signoff: bool,
     /// Use the generated message. This is already the noninteractive default.
     #[arg(long)]
     no_edit: bool,
     #[arg(long)]
     quit: bool,
-    #[arg(long, requires = "target")]
+    #[arg(long)]
     no_commit: bool,
 }
 
 #[derive(Args)]
 #[group(skip)]
 struct MergeVerifyArgs {
-    #[arg(long, requires = "target")]
+    #[arg(long)]
     allow_unrelated_histories: bool,
     #[arg(long)]
     no_verify: bool,
-    #[arg(long, requires = "target", overrides_with = "no_verify_signatures")]
+    #[arg(long, overrides_with = "no_verify_signatures")]
     verify_signatures: bool,
-    #[arg(long, requires = "target", overrides_with = "verify_signatures")]
+    #[arg(long, overrides_with = "verify_signatures")]
     no_verify_signatures: bool,
 }
 
 #[derive(Args)]
 #[group(skip)]
 struct MergePolicyArgs {
-    #[arg(long, requires = "target")]
+    #[arg(long)]
     ff_only: bool,
-    #[arg(long, requires = "target")]
+    #[arg(long)]
     no_ff: bool,
-    #[arg(long, requires = "target")]
+    #[arg(long)]
     ff: bool,
-    #[arg(long, requires = "target", overrides_with = "no_commit")]
+    #[arg(long, overrides_with = "no_commit")]
     commit: bool,
 }
 
@@ -520,12 +523,7 @@ struct MergeMessageArgs {
     no_log: bool,
     #[arg(short = 'n', long)]
     no_stat: bool,
-    #[arg(
-        short = 'F',
-        long = "file",
-        requires = "target",
-        conflicts_with = "squash"
-    )]
+    #[arg(short = 'F', long = "file", conflicts_with = "squash")]
     file: Option<PathBuf>,
     #[arg(short = 'm', long = "message", conflicts_with = "abort")]
     messages: Vec<OsString>,
@@ -535,12 +533,7 @@ struct MergeMessageArgs {
 #[derive(Args)]
 #[group(skip)]
 struct StrategyArgs {
-    #[arg(
-        short = 's',
-        long = "strategy",
-        value_name = "STRATEGY",
-        requires = "target"
-    )]
+    #[arg(short = 's', long = "strategy", value_name = "STRATEGY")]
     name: Option<OsString>,
     #[command(flatten)]
     options: StrategyOptionArgs,
@@ -2720,17 +2713,11 @@ fn run_command(
                 {
                     return Err("No commit specified and merge.defaultToUpstream not set.".into());
                 }
-                let branch = repo.current_branch()?.ok_or("No current branch.")?;
-                if setting(&settings, b"branch", Some(&branch), b"remote").is_none() {
-                    return Err("No remote for the current branch.".into());
+                for upstream in repo.default_merge_targets(&settings)? {
+                    args.action
+                        .target
+                        .push(native_path(&upstream)?.into_os_string());
                 }
-                if setting(&settings, b"branch", Some(&branch), b"merge").is_none() {
-                    return Err("No default upstream defined for the current branch.".into());
-                }
-                let upstream = repo.expand_revision(b"@{upstream}")?;
-                args.action
-                    .target
-                    .push(native_path(&upstream)?.into_os_string());
             }
             let (policy, rename_threshold) = merge_cli::configure(&repo, &settings, &mut args)?;
             let MergeArgs {

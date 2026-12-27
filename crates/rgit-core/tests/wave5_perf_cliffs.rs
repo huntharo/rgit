@@ -70,7 +70,8 @@ fn ranged_objects_only_expand_changed_positive_trees() -> Result {
         for (filter, count, blobs) in [
             (None, 3, 1),
             (Some(ObjectFilter::BlobNone), 2, 0),
-            (Some(ObjectFilter::BlobLimit(8)), 2, 0),
+            // A conventional pack needs one verified read of the excluded blob.
+            (Some(ObjectFilter::BlobLimit(8)), 2, 1),
             (Some(ObjectFilter::TreeDepth(0)), 0, 0),
         ] {
             reset_hotpath_counters();

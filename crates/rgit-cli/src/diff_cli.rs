@@ -35,6 +35,31 @@ pub(crate) struct SimilarityArgs {
 }
 
 impl SimilarityArgs {
+    pub(crate) fn history_options(
+        &self,
+        settings: &[rgit_core::store::config_stack::Setting],
+        explicit: bool,
+    ) -> Result<SimilarityOptions> {
+        let mut options = self.options()?;
+        let configured = crate::external_git::setting(settings, b"diff", None, b"renames");
+        options.history_renames = Some(match configured {
+            _ if explicit || options.copies.is_some() => true,
+            Some(setting)
+                if setting
+                    .entry
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(b"copies")) =>
+            {
+                options.copies = Some(50);
+                true
+            }
+            Some(setting) => setting.entry.boolean()?,
+            None => true,
+        });
+        Ok(options)
+    }
+
     pub(crate) fn options(&self) -> Result<SimilarityOptions> {
         let rewrites = self
             .break_rewrites
@@ -52,6 +77,7 @@ impl SimilarityArgs {
             })
             .transpose()?;
         Ok(SimilarityOptions {
+            history_renames: None,
             copies: self
                 .find_copies
                 .last()

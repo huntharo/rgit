@@ -1693,7 +1693,10 @@ impl Repository {
                     || options.similarity.copies.is_some()
                     || options.similarity.copies_harder;
                 let mut detected = if (!classified || pickaxe.is_some() || options.follow)
-                    && limiting.is_empty()
+                    && options
+                        .similarity
+                        .history_renames
+                        .unwrap_or(limiting.is_empty())
                     && !options.follow
                     && (pickaxe.is_some()
                         || matches!(
@@ -1770,6 +1773,7 @@ impl Repository {
                         data: node.data.clone(),
                         display_parents,
                         graph_parents,
+                        skipped_graph_rows: Vec::new(),
                         decorations: decorations.remove(&id).unwrap_or_default(),
                         files,
                         name_status: options.diff == HistoryDiff::NameStatus,
@@ -1840,6 +1844,7 @@ impl Repository {
                     data: node.data.clone(),
                     display_parents: node.parents.clone(),
                     graph_parents: None,
+                    skipped_graph_rows: Vec::new(),
                     decorations: decorations.remove(&id).unwrap_or_default(),
                     files: Vec::new(),
                     name_status: false,
@@ -2251,7 +2256,10 @@ impl Repository {
                     Changes::new()
                 };
                 let mut detected = if (!classified || pickaxe.is_some())
-                    && options.paths.is_empty()
+                    && options
+                        .similarity
+                        .history_renames
+                        .unwrap_or(options.paths.is_empty())
                     && (pickaxe.is_some()
                         || matches!(
                             options.diff,
@@ -2353,6 +2361,7 @@ impl Repository {
                         data,
                         display_parents: display.iter().map(|&pos| walker.graph.id(pos)).collect(),
                         graph_parents,
+                        skipped_graph_rows: Vec::new(),
                         decorations: decorations.remove(&id).unwrap_or_default(),
                         files,
                         name_status: options.diff == HistoryDiff::NameStatus,
@@ -2504,6 +2513,7 @@ impl Repository {
                     Changes::new()
                 };
                 let detected = if (!classified || pickaxe.is_some())
+                    && options.similarity.history_threshold().is_some()
                     && (pickaxe.is_some()
                         || matches!(
                             options.diff,
@@ -2559,6 +2569,7 @@ impl Repository {
                         ),
                         display_parents: all_parents.clone(),
                         graph_parents: None,
+                        skipped_graph_rows: Vec::new(),
                         decorations: decorations.remove(&id).unwrap_or_default(),
                         files,
                         name_status: options.diff == HistoryDiff::NameStatus,
@@ -2832,7 +2843,7 @@ pub(crate) fn render_classified_history(
         &mut rows,
         &old,
         &new,
-        Some(options.copies.unwrap_or(50)),
+        options.history_threshold(),
         options,
         |_| false,
         |entry, _| Ok(diff_blob(objects, entry)?.data),

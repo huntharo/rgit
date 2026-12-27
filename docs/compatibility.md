@@ -162,7 +162,10 @@ searches such a file the same way. `fsck` reads every line.
 `checkout`, `branch`, `merge` and `stash push` accept `-q` or `--quiet`
 (PWR-1039). Quiet mode suppresses routine progress and success messages.
 Requested branch listings, `--show-current` and diagnostics remain visible.
-A targetless merge uses the current branch's configured upstream.
+With or without `-q`, a targetless merge uses every `branch.<name>.merge`
+entry in the effective configuration. The selected remote's fetch mappings
+resolve the destinations. A local remote (`.`) uses each source directly.
+An unresolved head stops the merge before any branch moves.
 
 | Invocation | Contract |
 | --- | --- |
@@ -2924,8 +2927,11 @@ cross-path duplicate suppression. A changed root can still require scanning
 the excluded tree's metadata. `--filter=tree:0` can skip tree expansion.
 Positional disk usage verifies the selected compressed intervals by CRC,
 using a checked reverse index if present. A positional blob excluded by
-size still needs that check. Bare mailmaps read the selected tree and
-blob by object ID, and revision grep prunes unrelated directories.
+size still needs that check. Loose objects and ordinary pack indexes
+require a verified object read for a size exclusion. A canonical empty
+tree with no backing record contributes zero bytes. Bare mailmaps read
+the selected tree and blob by object ID. Commands using a worktree
+mailmap report a skipped symlink. Revision grep prunes unrelated directories.
 These reads do not audit unrelated pack records.
 
 Graph queries peel annotated tags to commits and treat declared shallow
@@ -4134,7 +4140,16 @@ The source of product requirements is the
 `log`, `show` and `diff-tree` apply `--diff-filter` to classified pairs,
 including detected renames. Uppercase status letters include, lowercase
 letters exclude, and `*` keeps the whole change set when a pair matches.
-Filtering precedes output formatting (PWR-1039).
+Filtering precedes statistics and output formatting (PWR-1039).
+Log and show use the effective `diff.renames` setting unless `-M` enables
+rename detection explicitly. Both endpoints must be in the selected paths.
+A broken rewrite uses filter class `B` and still displays a scored `M`.
+
+A combined diff evaluates `*` against each parent's changes before
+intersecting paths. A selected merge header can survive an empty
+intersection. A remerge diff instead compares the replay with the
+recorded tree. In a filtered log, graph lanes advance across hidden
+commits and matching boundary commits appear outside the count limit.
 
 Human `blame --abbrev=0` uses the full hash width. Git 2.56 reserves a
 marker column only when the displayed lines need it. In the non-boundary

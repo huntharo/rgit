@@ -482,6 +482,11 @@ fn shortlog(
         trailers::Config::default()
     };
     let mailmap = Mailmap::from_config(&repo, directory, overrides, Some(!args.no_mailmap), None)?;
+    // Git's shortlog diagnoses both revision and grouping mailmap
+    // lookups. Reuse a single snapshot for both.
+    for _ in 0..2 {
+        crate::metadata_cli::report_mailmap_link(&mailmap);
+    }
     for summary in repo.shortlog_grouped_limited(
         &crate::metadata_cli::bytes(&args.revisions)?,
         &options,

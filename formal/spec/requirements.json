@@ -9964,7 +9964,7 @@
       "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::packed_mailmap_sources_and_non_following_worktree"
     },
     "REQ-PARITY-1042": {
-      "statement": "Ranged object filters bound positive traversal to changed trees and avoid reading excluded blob bodies.",
+      "statement": "Ranged object filters bound positive traversal to changed trees and verify size exclusions once per distinct blob in ordinary packs.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/wave5_perf_cliffs.rs::ranged_objects_only_expand_changed_positive_trees"
@@ -9992,6 +9992,48 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::bitmap_listing_does_not_replace_disk_usage"
+    },
+    "REQ-PARITY-1047": {
+      "statement": "Targetless merges honor every effective merge head and fetch destination with or without quiet mode, and an invalid head leaves the branch unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::review_targetless_merge_uses_all_effective_heads"
+    },
+    "REQ-PARITY-1048": {
+      "statement": "Filtered history advances graph lanes through omitted rows and excludes boundary rows from the count limit while retaining matching boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::review_filtered_graph_and_boundary_pagination"
+    },
+    "REQ-PARITY-1049": {
+      "statement": "Log and show use the effective rename policy on selected endpoints and distinguish scored rewrites from ordinary modifications.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::review_rename_policy_and_broken_rewrite_filters"
+    },
+    "REQ-PARITY-1050": {
+      "statement": "Combined diff filters evaluate all-or-none per parent and preserve selected merge headers. Remerge filters select replay differences before counting and rendering.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::combined_filter_keeps_merge_header_and_intersects_parents"
+    },
+    "REQ-PARITY-1051": {
+      "statement": "Diff-tree excludes rejected pairs from statistics and validates similarity arguments even when quiet.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::review_diff_tree_skips_excluded_stats_and_validates_quiet_options"
+    },
+    "REQ-PARITY-1052": {
+      "statement": "Disk usage charges no bytes for an unstored canonical empty tree in either hash format.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::review_virtual_empty_tree_has_zero_physical_size"
+    },
+    "REQ-PARITY-1053": {
+      "statement": "Size exclusion rejects corrupt loose blobs and conventional packed blobs for both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::review_size_filter_verifies_loose_and_small_pack_payloads"
     },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",

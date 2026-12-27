@@ -161,7 +161,22 @@ impl Repository {
     /// re-merge of its parents (including 3+ parent octopus merges). Keep all
     /// virtual trees and blobs in memory, even for recursive merge bases.
     pub fn remerge_patch(&self, id: ObjectId, paths: &[Vec<u8>]) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .remerge_diff(id, paths, None, crate::log_show::HistoryDiff::Patch)?
+            .map(|report| report.diff.patch))
+    }
+
+    /// Select the replay-versus-recorded changes before opening result blobs.
+    /// Replay-only objects exist in memory, so rendering stays with the plan.
+    pub fn remerge_diff(
+        &self,
+        id: ObjectId,
+        paths: &[Vec<u8>],
+        filter: Option<&crate::diff_options::DiffFilter>,
+        style: crate::log_show::HistoryDiff,
+    ) -> Result<Option<crate::DiffReport>, Error> {
         use crate::diff::{DiffChange, Version, render_classified};
+        use crate::diff_plumbing::{DiffEndpoint, RawDiff};
         use crate::log_show::{Commit, HistoryDiff, commit_subject};
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
@@ -273,7 +288,7 @@ impl Repository {
                 info.extend_from_slice(&message.text);
             }
         }
-        let mut patch = Vec::new();
+        let mut pairs = Vec::new();
         for path in plan
             .tree
             .keys()
@@ -282,6 +297,39 @@ impl Repository {
         {
             let (before, after) = (plan.tree.get(path), result.get(path));
             if before == after || !specs.select(path) {
+                continue;
+            }
+            let code = match (before, after) {
+                (None, _) => b'A',
+                (_, None) => b'D',
+                (Some(a), Some(b)) if a.mode & 0o170000 != b.mode & 0o170000 => b'T',
+                _ => b'M',
+            };
+            pairs.push((path, before, after, code));
+        }
+        if let Some(filter) = filter {
+            filter.retain(&mut pairs, |pair| pair.3);
+        }
+        let mut result = crate::DiffReport::default();
+        for (path, before, after, code) in pairs {
+            let endpoint = |leaf: &Leaf| DiffEndpoint {
+                mode: leaf.mode,
+                id: leaf.oid.into(),
+            };
+            let mut raw = RawDiff {
+                path: path.clone(),
+                from: None,
+                old: before.map(endpoint),
+                new: after.map(endpoint),
+                status: code,
+                similarity: None,
+                stat: None,
+            };
+            if matches!(
+                style,
+                HistoryDiff::None | HistoryDiff::NameStatus | HistoryDiff::NameOnly
+            ) {
+                result.raw.push(raw);
                 continue;
             }
             let mut version = |leaf: &Leaf| -> Result<Version, Error> {
@@ -294,13 +342,6 @@ impl Repository {
             };
             let old = before.map(&mut version).transpose()?;
             let new = after.map(&mut version).transpose()?;
-            let code = if old.is_none() {
-                b'A'
-            } else if new.is_none() {
-                b'D'
-            } else {
-                b'M'
-            };
             let mut report = crate::DiffReport::default();
             let change = DiffChange {
                 path: path.clone(),
@@ -313,12 +354,16 @@ impl Repository {
                 &change,
                 old.as_ref(),
                 new.as_ref(),
-                HistoryDiff::Patch,
+                style,
                 crate::diff_options::ContentDiff {
                     abbreviation: Some(7),
                     ..Default::default()
                 },
             )?;
+            raw.stat = report.diff.stats.first().cloned();
+            result.raw.push(raw);
+            result.diff.stats.append(&mut report.diff.stats);
+            let patch = &mut result.diff.patch;
             let bytes = report.diff.patch;
             if let Some(info) = messages.get(path)
                 && let Some(n) = bytes.iter().position(|&b| b == b'\n')
@@ -330,7 +375,7 @@ impl Repository {
                 patch.extend_from_slice(&bytes);
             }
         }
-        Ok(Some(patch))
+        Ok(Some(result))
     }
 
     pub fn merge_tree(

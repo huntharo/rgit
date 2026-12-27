@@ -330,6 +330,7 @@ fn blame_inner(
         Some(!args.format.no_mailmap),
         None,
     )?;
+    crate::metadata_cli::report_mailmap_link(&mailmap);
     let date_name = match &args.targets.date {
         Some(date) => Some(date.clone()),
         None => setting(&settings, "blame.date")

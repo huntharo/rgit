@@ -61,6 +61,8 @@ fn packed_mailmap_sources_and_non_following_worktree() -> Result {
             fs::remove_file(root.join(".mailmap"))?;
             std::os::unix::fs::symlink("extra", root.join(".mailmap"))?;
             check(root)?;
+            compare(root, &["blame", "HEAD", "--", "maps/other"])?;
+            compare(root, &["shortlog", "-sn", "HEAD"])?;
             compare(root, &["log", "-n", "1", "--format=%H"])?;
             compare(root, &["log", "-n", "1", "--no-mailmap", "--format=%aN"])?;
         }
@@ -342,7 +344,7 @@ fn bounded_reads_and_batched_positive_and_negative_filters() -> Result {
             assert!((1..=2).contains(&w.graph_visited_nodes), "{w:?}");
             assert_eq!(w.rev_list_tree_reads, 2, "{w:?}");
             assert!(
-                w.rev_list_blob_reads <= usize::from(opt == "--disk-usage"),
+                w.rev_list_blob_reads <= usize::from(opt != "--filter=blob:none"),
                 "{w:?}"
             );
         }
@@ -390,6 +392,82 @@ fn bitmap_listing_does_not_replace_disk_usage() -> Result {
                 "HEAD",
             ],
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn review_virtual_empty_tree_has_zero_physical_size() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(
+            root,
+            &["init", "--bare", "-qb", "main", "--object-format", hash],
+        )?;
+        let tree = String::from_utf8(git(root, &["hash-object", "-t", "tree", "--stdin"])?.stdout)?;
+        let commit = git(root, &["commit-tree", tree.trim(), "-m", "empty"])?;
+        git(
+            root,
+            &[
+                "update-ref",
+                "HEAD",
+                std::str::from_utf8(&commit.stdout)?.trim(),
+            ],
+        )?;
+        assert!(
+            !root
+                .join("objects")
+                .join(&tree[..2])
+                .join(tree[2..].trim())
+                .exists()
+        );
+        compare(root, &["rev-list", "--objects", "--disk-usage", "HEAD"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn review_size_filter_verifies_loose_and_small_pack_payloads() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for packed in [false, true] {
+            let tmp = crate::support::fixture(hash)?;
+            let root = tmp.path();
+            let id = String::from_utf8(git(root, &["rev-parse", "HEAD:file.txt"])?.stdout)?;
+            let args = ["rev-list", "--objects", "--filter=blob:limit=2", "HEAD"];
+            let objects = root.join(".git/objects");
+            let (file, offset) = if packed {
+                git(root, &["repack", "-adq"])?;
+                let idx = fs::read_dir(objects.join("pack"))?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .find(|p| p.extension().is_some_and(|e| e == "idx"))
+                    .ok_or("missing pack")?;
+                let list = git(root, &["verify-pack", "-v", idx.to_str().ok_or("path")?])?;
+                let row = std::str::from_utf8(&list.stdout)?
+                    .lines()
+                    .find(|l| l.starts_with(id.trim()))
+                    .ok_or("blob record")?;
+                let cols = row.split_ascii_whitespace().collect::<Vec<_>>();
+                (
+                    idx.with_extension("pack"),
+                    cols[4].parse::<usize>()? + cols[3].parse::<usize>()? - 1,
+                )
+            } else {
+                let path = objects.join(&id[..2]).join(id[2..].trim());
+                let len = fs::metadata(&path)?.len() as usize;
+                (path, len - 1)
+            };
+            compare(root, &args)?;
+            let mut bytes = fs::read(&file)?;
+            bytes[offset] ^= 1;
+            fs::remove_file(&file)?;
+            fs::write(file, bytes)?;
+            let out = rgit(root, &args)?;
+            assert!(
+                !out.status.success() && out.stdout.is_empty(),
+                "{hash} packed={packed} {out:?}"
+            );
+        }
     }
     Ok(())
 }

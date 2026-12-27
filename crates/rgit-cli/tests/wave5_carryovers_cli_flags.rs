@@ -333,9 +333,11 @@ fn combined_filter_keeps_merge_header_and_intersects_parents() -> Result {
     commit(root, "base")?;
     git(root, &["branch", "side"])?;
     fs::write(root.join("file"), "main\n")?;
+    fs::write(root.join("main-only"), "left")?;
     commit(root, "main")?;
     git(root, &["checkout", "-q", "side"])?;
     fs::write(root.join("file"), "side\n")?;
+    fs::write(root.join("side-only"), "right")?;
     commit(root, "side")?;
     let conflict = git_command(root).args(["merge", "main"]).output()?;
     assert_eq!(conflict.status.code(), Some(1));
@@ -343,7 +345,57 @@ fn combined_filter_keeps_merge_header_and_intersects_parents() -> Result {
     commit(root, "merged")?;
     let bare = clone_bare(root)?;
     for dir in [root, bare.path()] {
-        for filter in ["--diff-filter=M", "--diff-filter=A", "--diff-filter=d"] {
+        same(
+            dir,
+            &[
+                "show",
+                "--format=%s",
+                "--name-status",
+                "--diff-filter=A",
+                "HEAD",
+                "--",
+                "file",
+            ],
+        )?;
+        for filter in [
+            "--diff-filter=M",
+            "--diff-filter=A",
+            "--diff-filter=d",
+            "--diff-filter=A*",
+        ] {
+            same(dir, &["log", "--cc", filter, "-n1", "--format=%s"])?;
+            same(dir, &["show", "--remerge-diff", filter, "--format=%s"])?;
+            same(
+                dir,
+                &["log", "--remerge-diff", filter, "-n1", "--format=%s"],
+            )?;
+            same(dir, &["diff-tree", "-p", "--remerge-diff", filter, "HEAD"])?;
+            same(dir, &["diff-tree", "--remerge-diff", filter, "HEAD"])?;
+            same(
+                dir,
+                &["log", "--cc", "--name-status", filter, "-n2", "--format=%s"],
+            )?;
+            same(
+                dir,
+                &[
+                    "log",
+                    "--remerge-diff",
+                    "--name-status",
+                    filter,
+                    "-n1",
+                    "--format=%s",
+                ],
+            )?;
+            same(
+                dir,
+                &[
+                    "show",
+                    "--remerge-diff",
+                    "--name-status",
+                    filter,
+                    "--format=%s",
+                ],
+            )?;
             same(dir, &["show", filter, "--format=%s"])?;
             same(dir, &["show", filter, "--name-status", "--format=%s"])?;
             same(
@@ -352,5 +404,191 @@ fn combined_filter_keeps_merge_header_and_intersects_parents() -> Result {
             )?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn review_targetless_merge_uses_all_effective_heads() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root, "sha1")?;
+    fs::write(root.join("file"), "root\n")?;
+    commit(root, "base")?;
+    for branch in ["left", "right"] {
+        git(root, &["checkout", "-qb", branch, "main"])?;
+        fs::write(root.join(branch), branch)?;
+        commit(root, branch)?;
+    }
+    git(root, &["checkout", "-q", "main"])?;
+    git(root, &["config", "branch.main.remote", "."])?;
+    git(root, &["config", "branch.main.merge", "refs/heads/left"])?;
+    let merge = |args: &[&str]| -> Result {
+        let out = rgit(root, args)?;
+        assert!(out.status.success(), "{args:?} {out:?}");
+        Ok(())
+    };
+    for args in [
+        &["merge"][..],
+        &["merge", "-q", "--ff-only"],
+        &["merge", "--quiet", "--no-commit"],
+    ] {
+        merge(args)?;
+        assert!(root.join("left").exists());
+        git(root, &["reset", "--hard", "-q", "left^"])?;
+    }
+    git(root, &["update-ref", "refs/remotes/alt/left", "right"])?;
+    merge(&[
+        "-c",
+        "branch.main.remote=alt",
+        "-c",
+        "remote.alt.fetch=+refs/heads/*:refs/remotes/alt/*",
+        "merge",
+        "--ff-only",
+    ])?;
+    assert!(root.join("right").exists() && !root.join("left").exists());
+    git(root, &["reset", "--hard", "-q", "left^"])?;
+    let before = git(root, &["rev-parse", "HEAD"])?.stdout;
+    let bad = rgit(
+        root,
+        &["-c", "branch.main.merge=refs/heads/missing", "merge", "-q"],
+    )?;
+    assert!(!bad.status.success(), "{bad:?}");
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, before);
+    assert!(!root.join("left").exists());
+    merge(&[
+        "-c",
+        "branch.main.merge=refs/heads/right",
+        "merge",
+        "-q",
+        "-m",
+        "both",
+    ])?;
+    for branch in ["left", "right"] {
+        git(root, &["merge-base", "--is-ancestor", branch, "HEAD"])?;
+        assert!(root.join(branch).exists());
+    }
+    git(root, &["fsck", "--strict"])?;
+    Ok(())
+}
+
+#[test]
+fn review_filtered_graph_and_boundary_pagination() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root, "sha1")?;
+    for i in 0..16 {
+        let path = root.join(format!("f{i}"));
+        fs::write(&path, "a")?;
+        commit(root, "add")?;
+        fs::write(&path, "b")?;
+        commit(root, "edit")?;
+        if [3, 7, 15].contains(&i) {
+            let args = ["log", "--graph", "--format=%s", "--diff-filter=M"];
+            same(root, &args)?;
+            let out = rgit(root, &args)?;
+            assert!(out.stdout.len() <= (i + 1) * 12);
+        }
+    }
+    fs::write(root.join("last"), "last")?;
+    commit(root, "add")?;
+    git(root, &["commit", "--allow-empty", "-qm", "empty"])?;
+    for args in [
+        &["--graph", "--diff-filter=M", "-n2"][..],
+        &["--boundary", "--diff-filter=M", "-n1"],
+        &["--boundary", "--diff-filter=AM", "-n1"],
+        &["--boundary", "--diff-filter=M", "HEAD~4..HEAD"],
+    ] {
+        same(root, &[&["log", "--format=%m%s"][..], args].concat())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn review_rename_policy_and_broken_rewrite_filters() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root, "sha1")?;
+    fs::create_dir(root.join("d"))?;
+    fs::write(root.join("d/a"), "original\n".repeat(1000))?;
+    commit(root, "old")?;
+    fs::rename(root.join("d/a"), root.join("d/b"))?;
+    commit(root, "rename")?;
+    for args in [
+        &[
+            "log",
+            "-M",
+            "--diff-filter=R",
+            "--format=%s",
+            "--name-status",
+            "--",
+            "d/",
+        ][..],
+        &["log", "-M", "--diff-filter=A", "--format=%s", "--", "d/b"],
+        &[
+            "-c",
+            "diff.renames=false",
+            "show",
+            "--diff-filter=A",
+            "--name-status",
+            "--format=%s",
+        ],
+        &[
+            "-c",
+            "diff.renames=false",
+            "log",
+            "--diff-filter=A",
+            "--name-status",
+            "--format=%s",
+        ],
+        &[
+            "-c",
+            "diff.renames=false",
+            "log",
+            "-M",
+            "--diff-filter=R",
+            "-p",
+            "--format=%s",
+        ],
+    ] {
+        same(root, args)?;
+    }
+    fs::write(root.join("d/b"), "other\n".repeat(1500))?;
+    commit(root, "rewrite")?;
+    for opt in ["--diff-filter=B", "--diff-filter=M", "--diff-filter=B*"] {
+        for args in [
+            &["show", "--format=%s"][..],
+            &["log", "--format=%s"],
+            &["diff-tree", "-r", "HEAD"],
+        ] {
+            same(root, &[args, &["-B", opt, "--name-status"]].concat())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn review_diff_tree_skips_excluded_stats_and_validates_quiet_options() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root, "sha1")?;
+    fs::write(root.join("mod"), "old")?;
+    commit(root, "old")?;
+    fs::write(root.join("mod"), "new")?;
+    fs::write(root.join("added"), "included\n")?;
+    commit(root, "mixed")?;
+    for arg in ["--find-copies=xyz", "--break-rewrites=bad"] {
+        let out = rgit(root, &["diff-tree", "--quiet", arg, "-r", "HEAD"])?;
+        assert!(!matches!(out.status.code(), Some(0 | 1)), "{arg} {out:?}");
+    }
+    let oid = String::from_utf8(git(root, &["rev-parse", "HEAD:mod"])?.stdout)?;
+    fs::remove_file(
+        root.join(".git/objects")
+            .join(&oid[..2])
+            .join(oid[2..].trim()),
+    )?;
+    same(
+        root,
+        &["diff-tree", "-r", "--stat", "--diff-filter=A", "HEAD"],
+    )?;
     Ok(())
 }

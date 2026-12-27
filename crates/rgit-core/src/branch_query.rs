@@ -44,6 +44,48 @@ impl Repository {
             .map(|name| name[b"refs/heads/".len()..].to_vec()))
     }
 
+    /// Resolve every branch.merge value against the same effective stack.
+    /// Unlike @{upstream}, a targetless merge can have multiple heads.
+    pub fn default_merge_targets(
+        &self,
+        settings: &[crate::store::config_stack::Setting],
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let branch = self
+            .current_branch()?
+            .ok_or_else(|| Error::Other("No current branch.".into()))?;
+        let config = Config::from_entries(settings.iter().map(|s| s.entry.clone()).collect());
+        let remote = config
+            .get(b"branch", Some(&branch), b"remote")
+            .and_then(|entry| entry.value.as_deref())
+            .ok_or_else(|| Error::Other("No remote for the current branch.".into()))?;
+        let mut targets = Vec::new();
+        for entry in config.entries().iter().filter(|entry| {
+            entry.section.eq_ignore_ascii_case(b"branch")
+                && entry.subsection.as_deref() == Some(branch.as_slice())
+                && entry.name.eq_ignore_ascii_case(b"merge")
+        }) {
+            let source = entry
+                .value
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .ok_or(Error::UnsupportedCapability("empty merge head"))?;
+            let target = if remote == b"." {
+                source.to_vec()
+            } else {
+                fetch_destination(&config, remote, source).ok_or(Error::UnsupportedCapability(
+                    "merge head has no fetch destination",
+                ))?
+            };
+            targets.push(target);
+        }
+        if targets.is_empty() {
+            return Err(Error::Other(
+                "No default upstream defined for the current branch.".into(),
+            ));
+        }
+        Ok(targets)
+    }
+
     pub fn list_branches(
         &self,
         options: &BranchSelection<'_>,

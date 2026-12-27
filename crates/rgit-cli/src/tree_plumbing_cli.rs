@@ -1065,15 +1065,27 @@ fn combined_output(
     let names_only = summary.name_only || summary.name_status;
     let patch = output.format.patch || dense && !output.stats() && !summary.raw;
     let select_commit = show.is_some() && !options.paths.is_empty();
-    let mut rows = if !output.stats() || names_only || summary.raw || patch || select_commit {
+    let rows = if !output.stats() || names_only || summary.raw || patch || select_commit {
         repo.combined_rows_with_options(rev, &names, options)?
     } else {
         Vec::new()
     };
-    if let Some(filter) = filter {
-        filter.retain_combined(&mut rows);
-    }
-    if select_commit && rows.is_empty() {
+    // A path selects the merge independently of which pairs are
+    // displayed. Only recheck when the status filter hid every row.
+    if select_commit
+        && rows.is_empty()
+        && (filter.is_none()
+            || repo
+                .combined_rows_with_options(
+                    rev,
+                    &names,
+                    &TreeDiffOptions {
+                        filter: None,
+                        ..*options
+                    },
+                )?
+                .is_empty())
+    {
         return Ok(None);
     }
     if show.is_some_and(|targets| targets.no_patch) {
@@ -1118,16 +1130,13 @@ fn combined_output(
             || options.max_depth.is_some()
             || options.find_object.is_some()
         {
-            let mut diff = repo.diff_tree(
+            let diff = repo.diff_tree(
                 TreeDiffInput::Trees(names[0], rev),
                 &TreeDiffOptions {
                     stats: false,
                     ..*options
                 },
             )?;
-            if let Some(filter) = filter {
-                filter.retain(&mut diff.rows, |row| row.status);
-            }
             repo.pair_diff(&diff.rows, HistoryDiff::Stat, ContentDiff::default())?
                 .stats
         } else {
@@ -1183,6 +1192,7 @@ pub(crate) fn show_combined(
     entry: &rgit_core::log_show::HistoryEntry,
     paths: &[Vec<u8>],
     args: &crate::daily::Show,
+    similarity: rgit_core::SimilarityOptions,
     filter: Option<&rgit_core::diff_options::DiffFilter>,
 ) -> Result<Option<Vec<u8>>> {
     let output = DiffOutput {
@@ -1209,8 +1219,9 @@ pub(crate) fn show_combined(
         &entry.display_parents,
         &TreeDiffOptions {
             paths,
+            filter,
             recursive: true,
-            renames: Some(50),
+            renames: similarity.history_threshold(),
             ..Default::default()
         },
         &output,
@@ -1227,7 +1238,9 @@ fn diff_tree(
 ) -> Result<u8> {
     let filter = args.mode.filter.parse()?;
     let paths = investigation::pathspecs(repo, directory, &args.input.paths)?;
+    let similarity = args.similarity.options()?;
     let options = TreeDiffOptions {
+        filter: filter.as_ref(),
         max_depth: args
             .output
             .format
@@ -1249,7 +1262,7 @@ fn diff_tree(
         similarity: if args.status.quiet {
             Default::default()
         } else {
-            args.similarity.options()?
+            similarity
         },
         show_trees: args.input.show_trees || args.input.find_object.is_some(),
         find_object: args
@@ -1260,13 +1273,8 @@ fn diff_tree(
             .transpose()?,
         paths: &paths,
     };
-    let tree = |input: TreeDiffInput<'_>| -> Result<TreeDiff> {
-        let mut diff = repo.diff_tree(input, &options)?;
-        if let Some(filter) = &filter {
-            filter.retain(&mut diff.rows, |row| row.status);
-        }
-        Ok(diff)
-    };
+    let tree =
+        |input: TreeDiffInput<'_>| -> Result<TreeDiff> { Ok(repo.diff_tree(input, &options)?) };
     if args.input.combined || args.input.cc || args.input.format.is_some() {
         let [commit] = args.input.revisions.as_slice() else {
             return Err("combined or formatted diff-tree requires one commit".into());
@@ -1330,15 +1338,35 @@ fn diff_tree(
             return Err("--remerge-diff requires one commit".into());
         };
         let id = repo.resolve(os_bytes(commit)?)?;
-        if let Some(patch) = repo.remerge_patch(id, &paths)? {
-            if !patch.is_empty() && !args.status.quiet {
+        use rgit_core::log_show::HistoryDiff;
+        let style = match (
+            args.output.format.patch && !args.status.quiet,
+            options.stats,
+        ) {
+            (true, true) => HistoryDiff::StatPatch,
+            (true, false) => HistoryDiff::Patch,
+            (false, true) => HistoryDiff::Stat,
+            (false, false) => HistoryDiff::None,
+        };
+        if let Some(report) = repo.remerge_diff(id, &paths, options.filter, style)? {
+            let changed = !report.raw.is_empty();
+            if changed && !args.status.quiet {
                 if !args.mode.no_commit_id {
                     writeln!(out, "{id}")?;
                 }
-                out.write_all(&patch)?;
+                let summary = &args.output.summary;
+                if !args.output.format.patch
+                    || options.stats
+                    || summary.raw
+                    || summary.name_only
+                    || summary.name_status
+                {
+                    print_diff_output(repo, report.raw, &args.output, out)?;
+                }
+                out.write_all(&report.diff.patch)?;
             }
             return Ok(u8::from(
-                (args.status.quiet || args.status.exit_code) && !patch.is_empty(),
+                (args.status.quiet || args.status.exit_code) && changed,
             ));
         }
     }
@@ -1473,6 +1501,7 @@ pub(crate) fn show_pairs(
     entry: &rgit_core::log_show::HistoryEntry,
     args: &crate::daily::Show,
     paths: &[Vec<u8>],
+    similarity: rgit_core::SimilarityOptions,
     filter: Option<&rgit_core::diff_options::DiffFilter>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
@@ -1510,8 +1539,8 @@ pub(crate) fn show_pairs(
             relative: b"",
             pickaxe: Default::default(),
             style,
-            renames: Some(50),
-            similarity: args.similarity.options()?,
+            renames: similarity.history_threshold(),
+            similarity,
             content: rgit_core::diff_options::ContentDiff {
                 binary: args.binary(),
                 abbreviation: output.format.abbrev,

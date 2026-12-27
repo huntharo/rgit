@@ -56,23 +56,14 @@ impl DiffFilter {
         }
     }
 
-    /// Combined listings intersect the selections from each parent.
-    pub fn retain_combined(&self, rows: &mut Vec<crate::combined_diff::CombinedRow>) {
-        if self.all_or_none() {
-            let mut matched = rows
-                .first()
-                .map(|row| vec![false; row.parents.len()])
-                .unwrap_or_default();
-            for row in rows.iter() {
-                for (selected, status) in matched.iter_mut().zip(row.statuses()) {
-                    *selected |= self.matches(status);
-                }
-            }
-            if !matched.iter().all(|selected| *selected) {
-                rows.clear();
-            }
+    /// A broken rewrite prints as M followed by a score but is
+    /// selected by B. Scores on copies, renames and type changes keep
+    /// their ordinary classes.
+    pub(crate) fn pair_status(status: u8, score: Option<u8>) -> u8 {
+        if status == b'M' && score.is_some_and(|score| score != 0) {
+            b'B'
         } else {
-            rows.retain(|row| row.statuses().all(|status| self.matches(status)));
+            status
         }
     }
 }
@@ -172,6 +163,8 @@ pub enum Combined {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SimilarityOptions {
+    /// Effective log/show rename policy. Other diff callers supply a threshold directly.
+    pub history_renames: Option<bool>,
     pub copies: Option<u8>,
     pub copies_harder: bool,
     /// The thresholds for supplying a rename source and displaying a rewrite.
@@ -179,6 +172,11 @@ pub struct SimilarityOptions {
 }
 
 impl SimilarityOptions {
+    pub fn history_threshold(self) -> Option<u8> {
+        self.copies
+            .or(self.history_renames.unwrap_or(true).then_some(50))
+    }
+
     pub(crate) fn active(self) -> bool {
         self.copies.is_some() || self.copies_harder || self.rewrites.is_some()
     }
@@ -1272,7 +1270,9 @@ impl Repository {
                     .collect();
             }
         }
-        request.filter.retain(&mut changes, |change| change.code);
+        request.filter.retain(&mut changes, |change| {
+            DiffFilter::pair_status(change.code, change.dissimilarity)
+        });
         request.order.apply(&mut changes, |c| &c.path)?;
         let worktree = matches!(source, IndexToWorktree | TreeToWorktree(_));
         for mut change in changes {

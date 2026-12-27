@@ -706,14 +706,17 @@ pub fn run(
                     show_stat: args.mode.stat,
                 }));
             }
-            let mut history = repo.history_with_diff_filter(
+            use rgit_core::log_show::MergeDiff;
+            let history = repo.history_with_diff_filter(
                 &revisions,
                 HistoryOptions {
                     walk,
                     filters: args.filters.options()?,
                     paths: &paths,
                     diff,
-                    similarity: args.similarity.options()?,
+                    similarity: args
+                        .similarity
+                        .history_options(&settings, args.targets.find_renames)?,
                     graph: args.targets.graph,
                     show_pulls: args.selection.show_pulls,
                     find_object: search
@@ -743,6 +746,13 @@ pub fn run(
                 },
                 Some(format.mailmap()),
                 filter.as_ref(),
+                if display.cc {
+                    MergeDiff::Combined
+                } else if args.mode.remerge_diff {
+                    MergeDiff::Remerge
+                } else {
+                    MergeDiff::Ordinary
+                },
             )?;
             if display.children {
                 format.index_children(&history);
@@ -752,29 +762,7 @@ pub fn run(
             } else if let Some(mode) = &display.color_moved {
                 format.moved = rgit_core::diff_options::moved::ColorMoved::parse(mode.as_bytes())?;
             }
-            if display.cc {
-                for entry in &mut history {
-                    if entry.display_parents.len() >= 2 {
-                        entry.diff =
-                            repo.combined_history_diff(entry, &paths, diff, args.pretty.abbrev())?;
-                    }
-                }
-            }
-            if args.mode.remerge_diff && diff == HistoryDiff::Patch {
-                for entry in &mut history {
-                    if entry.display_parents.len() >= 2
-                        && let Some(patch) = repo.remerge_patch(entry.id, &paths)?
-                    {
-                        entry.diff.patch = patch;
-                    }
-                }
-            }
             let mut output = Vec::new();
-            let settings = if args.mode.show_signature {
-                external_git::settings(directory, Some(&repo), overrides)?
-            } else {
-                Vec::new()
-            };
             let launcher = external_git::GpgLauncher {
                 repo: &repo,
                 settings: &settings,
@@ -797,7 +785,13 @@ pub fn run(
         Command::Daily(DailyCommand::Show(args)) => {
             let filter = args.combined.filter.parse()?;
             let repo = Repository::discover_history(directory)?;
-            let mut format = args.pretty.format(&repo, directory, overrides, false)?;
+            let settings = external_git::settings(directory, Some(&repo), overrides)?;
+            let similarity = args
+                .similarity
+                .history_options(&settings, args.combined.find_renames)?;
+            let mut format = args
+                .pretty
+                .format_with_settings(&repo, directory, overrides, false, &settings)?;
             format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
             let diff = if args.mode.binary || args.mode.raw {
                 HistoryDiff::None
@@ -817,11 +811,6 @@ pub fn run(
                 HistoryDiff::Patch
             };
             let mut output = Vec::new();
-            let settings = if args.mode.show_signature {
-                external_git::settings(directory, Some(&repo), overrides)?
-            } else {
-                Vec::new()
-            };
             let launcher = external_git::GpgLauncher {
                 repo: &repo,
                 settings: &settings,
@@ -841,8 +830,8 @@ pub fn run(
                 args.pretty.abbrev(),
                 rgit_core::log_show::ShowDiff {
                     style: diff,
-                    similarity: args.similarity.options()?,
-                    paths: if combined_mode { &paths } else { &[] },
+                    similarity,
+                    paths: &paths,
                     filter: filter.as_ref(),
                 },
             )?;
@@ -857,6 +846,7 @@ pub fn run(
                             entry,
                             &paths,
                             args,
+                            similarity,
                             filter.as_ref(),
                         )?;
                         if combined.is_none() {
@@ -868,15 +858,16 @@ pub fn run(
                     }
                 }
             }
-            if args.mode.remerge_diff && diff == HistoryDiff::Patch {
+            if args.mode.remerge_diff {
                 for object in &mut shown {
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object
-                        && let Some(patch) = repo.remerge_patch(entry.id, &paths)?
+                        && let Some(report) =
+                            repo.remerge_diff(entry.id, &paths, filter.as_ref(), diff)?
                     {
-                        if patch.is_empty() && !paths.is_empty() {
+                        if report.raw.is_empty() && (!paths.is_empty() || filter.is_some()) {
                             return Ok(Some(0));
                         }
-                        entry.diff.patch = patch;
+                        entry.set_remerge(report, diff);
                     }
                 }
             }
@@ -912,6 +903,7 @@ pub fn run(
                             entry,
                             args,
                             &paths,
+                            similarity,
                             filter.as_ref(),
                             &mut output,
                         )?;

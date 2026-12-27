@@ -999,6 +999,7 @@ fn rev_list(
                 data: object.data,
                 shallow: parents.is_empty(),
                 graph_parents: None,
+                skipped_graph_rows: Vec::new(),
                 display_parents: parents.to_vec(),
                 decorations: Vec::new(),
                 files: Vec::new(),

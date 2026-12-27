@@ -1532,7 +1532,12 @@ impl QueryWalk {
                     if !oversized.insert(item.id) {
                         continue;
                     }
-                    if self.objects.has_replacements() {
+                    if self.objects.has_replacements()
+                        || !self.objects.positional_record(item.id)?
+                    {
+                        // Loose lengths and ordinary index offsets cannot
+                        // verify an object. Decode it through the normal reader.
+                        crate::store::count_work(|work| work.rev_list_blob_reads += 1);
                         self.objects.read(item.id)?;
                     } else {
                         self.objects
@@ -3026,10 +3031,11 @@ impl Repository {
                 .map(|c| c.id)
                 .chain(objects.iter().map(|o| o.id))
             {
-                let size = walk
-                    .objects
-                    .disk_size(id)?
-                    .ok_or(Error::MissingObject(id))?;
+                let size = match walk.objects.disk_size(id)? {
+                    Some(size) => size,
+                    None if id.is_empty_tree() => 0,
+                    None => return Err(Error::MissingObject(id)),
+                };
                 total = total.saturating_add(size);
             }
             Some(total)

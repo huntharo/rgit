@@ -225,6 +225,8 @@ pub struct FileChange {
 
 #[derive(Default)]
 pub struct CommitDiff {
+    /// A combined merge retains its separator even when it has no file rows.
+    pub combined: Option<Vec<crate::combined_diff::CombinedPath>>,
     pub patch: Vec<u8>,
     pub stats: Vec<FileStat>,
     /// Content changes from the selected history pairs, after follow and pickaxe.
@@ -303,6 +305,8 @@ pub struct HistoryEntry {
     /// Only present when a graph draws fewer edges than the header lists
     /// (for example with --first-parent or range exclusions).
     pub graph_parents: Option<Box<[ObjectId]>>,
+    /// Transitions hidden by the diff filter since the previous emitted row.
+    pub skipped_graph_rows: Vec<(ObjectId, Box<[ObjectId]>)>,
     pub shallow: bool,
     pub decorations: Vec<Decoration>,
     pub files: Vec<FileChange>,
@@ -310,6 +314,46 @@ pub struct HistoryEntry {
     pub diff: CommitDiff,
     /// A `--boundary`, `--left-right` or `--cherry-mark` marker byte.
     pub mark: Option<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MergeDiff {
+    Ordinary,
+    Combined,
+    Remerge,
+}
+
+impl HistoryEntry {
+    pub fn set_remerge(&mut self, report: crate::DiffReport, style: HistoryDiff) {
+        self.diff = report.diff;
+        self.files.clear();
+        self.name_status = style == HistoryDiff::NameStatus;
+        if matches!(style, HistoryDiff::NameOnly | HistoryDiff::NameStatus) {
+            self.files
+                .extend(report.raw.into_iter().map(|row| FileChange {
+                    path: row.path,
+                    before: row.from,
+                    status: row.status,
+                    score: row.similarity.unwrap_or_default(),
+                }));
+        }
+    }
+}
+
+impl From<crate::DiffChange> for FileChange {
+    fn from(change: crate::DiffChange) -> Self {
+        Self {
+            path: change.path,
+            status: change.code,
+            score: change
+                .rename
+                .as_ref()
+                .map(|pair| pair.score)
+                .or(change.dissimilarity)
+                .unwrap_or_default(),
+            before: change.rename.map(|pair| pair.from),
+        }
+    }
 }
 
 pub enum ShowObject {
@@ -391,38 +435,144 @@ impl Repository {
         mut options: HistoryOptions<'_>,
         mailmap: Option<&crate::mailmap::Mailmap>,
         filter: Option<&DiffFilter>,
+        merge: MergeDiff,
     ) -> Result<Vec<HistoryEntry>, Error> {
+        let style = options.diff;
+        let selection = ShowDiff {
+            style,
+            paths: options.paths,
+            similarity: options.similarity,
+            filter,
+        };
         let Some(filter) = filter else {
-            return self.history_filtered_with_mailmap(revisions, &options, mailmap);
+            let mut entries = self.history_filtered_with_mailmap(revisions, &options, mailmap)?;
+            for entry in &mut entries {
+                if entry.display_parents.len() < 2 {
+                    continue;
+                }
+                match merge {
+                    MergeDiff::Ordinary => break,
+                    MergeDiff::Combined => {
+                        entry.files.clear();
+                        entry.diff =
+                            self.combined_history_diff(entry, &selection, options.abbreviation)?;
+                    }
+                    MergeDiff::Remerge => {
+                        if let Some(report) =
+                            self.remerge_diff(entry.id, options.paths, None, style)?
+                        {
+                            entry.set_remerge(report, style);
+                        }
+                    }
+                }
+            }
+            return Ok(entries);
         };
         if options.line_trace.is_some() {
             return Err(Error::UnsupportedCapability(
                 "--diff-filter with line history",
             ));
         }
-        let style = std::mem::replace(&mut options.diff, HistoryDiff::NameStatus);
+        options.diff = HistoryDiff::NameStatus;
         let limit = options.walk.max_count.unwrap_or(usize::MAX);
-        // The walkers stop at a candidate count. Grow the prefix geometrically
-        // when a filter rejects candidates, keeping small -n queries bounded.
-        // --reverse instead caps the input before applying diff filters.
-        let mut entries = loop {
-            let mut rows = self.history_filtered_with_mailmap(revisions, &options, mailmap)?;
-            let candidates = rows.len();
-            rows.retain_mut(|entry| {
-                filter.retain(&mut entry.files, |file| file.status);
-                !entry.files.is_empty()
-            });
-            if rows.len() >= limit
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Double only the ordinary walk prefix. Boundary rows are extra output
+        // and --reverse caps its input before applying the status filter.
+        let mut entries = 'prefix: loop {
+            let rows = self.history_filtered_with_mailmap(revisions, &options, mailmap)?;
+            let is_boundary =
+                |entry: &HistoryEntry| options.walk.boundary && entry.mark == Some(b'-');
+            let candidates = rows.iter().filter(|row| !is_boundary(row)).count();
+            let mut seen = 0;
+            let mut matched = 0;
+            let mut kept = Vec::new();
+            let mut skipped = Vec::new();
+            for mut entry in rows {
+                let boundary = is_boundary(&entry);
+                seen += usize::from(!boundary);
+                let selected = match merge {
+                    // The combined header survives even an empty intersection.
+                    MergeDiff::Combined if entry.display_parents.len() > 1 => true,
+                    MergeDiff::Remerge if entry.display_parents.len() > 1 => {
+                        let Some(report) =
+                            self.remerge_diff(entry.id, options.paths, Some(filter), style)?
+                        else {
+                            continue;
+                        };
+                        let changed = !report.raw.is_empty();
+                        entry.set_remerge(report, style);
+                        changed
+                    }
+                    _ if boundary
+                        && (entry.display_parents.len() < 2 || options.walk.first_parent) =>
+                    {
+                        // The walk appends boundary commits without diff pairs.
+                        let report = self.selected_commit_diff(
+                            entry.id,
+                            &entry.display_parents,
+                            &ShowDiff {
+                                style: HistoryDiff::NameStatus,
+                                ..selection
+                            },
+                            options.abbreviation,
+                            Default::default(),
+                        )?;
+                        entry.files = report.entries.into_iter().map(FileChange::from).collect();
+                        !entry.files.is_empty()
+                    }
+                    _ => {
+                        filter.retain(&mut entry.files, |file| {
+                            DiffFilter::pair_status(file.status, Some(file.score))
+                        });
+                        !entry.files.is_empty()
+                    }
+                };
+                if !selected {
+                    if options.graph {
+                        skipped.push((
+                            entry.id,
+                            entry
+                                .graph_parents
+                                .unwrap_or_else(|| entry.display_parents.into_boxed_slice()),
+                        ));
+                    }
+                    continue;
+                }
+                entry.skipped_graph_rows = std::mem::take(&mut skipped);
+                kept.push(entry);
+                matched += usize::from(!boundary);
+                if !boundary && matched == limit {
+                    if !options.walk.boundary {
+                        break;
+                    }
+                    if seen < candidates {
+                        // Ask the walker for the boundary of the actual page,
+                        // not the boundary of the larger search prefix.
+                        options.walk.max_count = Some(seen);
+                        continue 'prefix;
+                    }
+                }
+            }
+            if matched >= limit
                 || options.walk.reverse
                 || options.walk.max_count != Some(candidates)
             {
-                rows.truncate(limit);
-                break rows;
+                break kept;
             }
             options.walk.max_count = candidates.checked_mul(2);
         };
         for entry in &mut entries {
             entry.name_status = style == HistoryDiff::NameStatus;
+            if entry.display_parents.len() > 1 && merge != MergeDiff::Ordinary {
+                if merge == MergeDiff::Combined {
+                    entry.files.clear();
+                    entry.diff =
+                        self.combined_history_diff(entry, &selection, options.abbreviation)?;
+                }
+                continue;
+            }
             if matches!(style, HistoryDiff::NameOnly | HistoryDiff::NameStatus) {
                 continue;
             }
@@ -494,7 +644,7 @@ impl Repository {
                 style,
                 pickaxe,
                 relative: b"",
-                renames: Some(50),
+                renames: selection.similarity.history_threshold(),
                 similarity: selection.similarity,
                 filter: selection.filter.unwrap_or(&DiffFilter::default()),
                 content: ContentDiff {
@@ -689,21 +839,7 @@ impl Repository {
                 return Ok(None);
             }
             let files = if matches!(style, HistoryDiff::NameOnly | HistoryDiff::NameStatus) {
-                report
-                    .entries
-                    .into_iter()
-                    .map(|change| FileChange {
-                        path: change.path,
-                        status: change.code,
-                        score: change
-                            .rename
-                            .as_ref()
-                            .map(|pair| pair.score)
-                            .or(change.dissimilarity)
-                            .unwrap_or_default(),
-                        before: change.rename.map(|pair| pair.from),
-                    })
-                    .collect()
+                report.entries.into_iter().map(FileChange::from).collect()
             } else {
                 Vec::new()
             };
@@ -734,7 +870,11 @@ impl Repository {
             } else if style == HistoryDiff::None {
                 (CommitDiff::default(), Vec::new())
             } else {
-                let renames = changes.renames(&rows)?;
+                let renames = if similarity.history_threshold().is_some() {
+                    changes.renames(&rows)?
+                } else {
+                    Default::default()
+                };
                 for (path, rename) in &renames {
                     let before = rows.remove(&rename.from).and_then(|row| row.before);
                     if let Some(row) = rows.get_mut(path) {
@@ -759,6 +899,7 @@ impl Repository {
             data,
             display_parents: parents,
             graph_parents: None,
+            skipped_graph_rows: Vec::new(),
             shallow: false,
             decorations: Vec::new(),
             files,
