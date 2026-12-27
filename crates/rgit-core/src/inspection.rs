@@ -74,6 +74,15 @@ impl Repository {
         common: &Anchor,
         id: ObjectId,
     ) -> Result<Vec<IndexEntry>, Error> {
+        self.tree_entries_within(common, id, |_| true)
+    }
+
+    pub(crate) fn tree_entries_within(
+        &self,
+        common: &Anchor,
+        id: ObjectId,
+        mut descend: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Vec<IndexEntry>, Error> {
         let mut objects = InspectionObjects::new(self, common)?;
         objects.expect_long_walk();
         let kind = self.object_hash();
@@ -86,6 +95,9 @@ impl Repository {
                 validate_path(&path)?;
                 let id = entry.oid.into();
                 if entry.mode == tree::TreeMode::Tree {
+                    if !descend(&path) {
+                        continue;
+                    }
                     let (actual, data) = objects.read(id)?;
                     if actual != ObjectKind::Tree {
                         return Err(Error::UnexpectedKind {
