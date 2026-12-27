@@ -1817,6 +1817,7 @@ fn dispatch_args(
                                 argv[i].to_str(),
                                 Some(
                                     "tag"
+                                        | "apply"
                                         | "ls-files"
                                         | "ls-tree"
                                         | "update-index"
@@ -6350,6 +6351,9 @@ mod tests {
                 &[
                     "rgit",
                     "apply",
+                    "--exclude=src/generated/*",
+                    "--include",
+                    "*.txt",
                     "--unidiff-zero",
                     "--build-fake-ancestor=tmp",
                 ],

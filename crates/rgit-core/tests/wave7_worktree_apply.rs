@@ -114,6 +114,51 @@ fn merge_log_names_the_remaining_target_even_without_commit_identity() -> Result
 }
 
 #[test]
+fn apply_filters_follow_first_match_for_every_short_rule_sequence() -> Result {
+    let patch = b"diff --git a/old.h b/nested/deep/file.txt\nsimilarity index 100%\nrename from old.h\nrename to nested/deep/file.txt\n";
+    for reverse in [false, true] {
+        let parsed = rgit_core::patch_exchange::parse(patch, 1, reverse)?;
+        let [file] = parsed.as_slice() else {
+            return Err("expected one rename".into());
+        };
+        let patterns: &[(&[u8], bool)] = &[
+            (b"*.txt", !reverse),
+            (b"old.h", reverse),
+            (b"file.txt", false),
+            (b"nested?deep/[!a-c]*.txt", !reverse),
+            (b"*", true),
+            (b"nested/*file.txt", !reverse),
+            (b"nested/", false),
+        ];
+        // The independent model starts with the default and folds from the
+        // last rule back to the first, using known membership of both names.
+        for seed in 0..(2 * patterns.len()).pow(3) {
+            let mut value = seed;
+            let mut rules = Vec::new();
+            let mut expected = None;
+            let mut default = true;
+            for _ in 0..3 {
+                let include = value % 2 == 0;
+                let (pattern, matches) = patterns[value / 2 % patterns.len()];
+                value /= 2 * patterns.len();
+                rules.push((include, pattern));
+                if matches {
+                    expected = Some(include);
+                }
+                default &= !include;
+            }
+            rules.reverse();
+            assert_eq!(
+                file.matches_apply_patterns(&rules),
+                expected.unwrap_or(default),
+                "{seed} {reverse}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn checkout_classifies_only_preflight_overwrites_as_conflicts() -> Result {
     for hash in ["sha1", "sha256"] {
         let dir = branch_fixture(hash)?;

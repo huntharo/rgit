@@ -302,6 +302,214 @@ fn resolve_records_the_strategy_when_blobs_need_merging() -> Result {
     Ok(())
 }
 
+fn patch_fixture(hash: &str) -> Result<TempDir> {
+    let dir = init(hash, "files")?;
+    let root = dir.path();
+    fs::create_dir_all(root.join("dir/deep"))?;
+    for path in [
+        "a.txt",
+        "dir/deep/t.txt",
+        "dir/.hidden.txt",
+        "dir/y.txt",
+        "dir/test.h",
+        "x.h",
+    ] {
+        fs::write(root.join(path), format!("new {path}\n"))?;
+    }
+    git(root, &["mv", ".gitignore", "renamed.txt"])?;
+    git(root, &["add", "."])?;
+    let patch = git(root, &["diff", "--cached", "--full-index", "-M"])?.stdout;
+    fs::write(root.join(".git/selection.patch"), patch)?;
+    git(root, &["reset", "-q", "--hard"])?;
+    Ok(dir)
+}
+
+#[test]
+fn apply_reports_match_first_rule_on_the_transformed_path() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = patch_fixture(hash)?;
+        let root = dir.path();
+        for flags in [
+            &["--include=*.txt"][..],
+            &["--exclude=*.h"],
+            &["--include=dir/*", "--exclude=*.txt"],
+            &["--exclude=dir/*", "--include=*.txt"],
+            &[
+                "--include",
+                "dir/y.txt",
+                "--exclude",
+                "*.txt",
+                "--include=*",
+            ],
+            &["--include=dir/[[:alpha:]].txt", "--include=dir/?eep/*"],
+            &["--include=dir/**/t.txt", "--exclude=dir/*", "--include=x.h"],
+            &["--include=t.txt"],
+            &["--include=dir/"],
+            &["--include=.gitignore"],
+            &["--include=.gitignore", "-R"],
+            &["--include=renamed.txt"],
+            &["-R", "--include=*.txt", "-z"],
+            &["--directory=prefix", "--include=prefix/dir/*"],
+            &["-p0", "--include=b/dir/*"],
+            &["-p2", "--include=deep/*.txt"],
+        ] {
+            let mut args = vec!["apply", "--stat", "--numstat", "--summary"];
+            args.extend_from_slice(flags);
+            args.push(".git/selection.patch");
+            let expected = git_command(root).args(&args).output()?;
+            let out = rgit(root, &args)?;
+            assert_eq!(
+                out.status.code(),
+                expected.status.code(),
+                "{args:?}: {out:?} {expected:?}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&expected.stdout),
+                "{args:?}"
+            );
+        }
+        assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+        for args in [
+            ["apply", "--wrong-option"],
+            ["apply", "--include"],
+            ["apply", "--exclude"],
+        ] {
+            let code = git_command(root).args(args).output()?.status.code();
+            assert_eq!(code, Some(129));
+            assert_eq!(rgit(root, &args)?.status.code(), code);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn apply_checks_and_publishes_only_selected_paths() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let left = patch_fixture(hash)?;
+        let right = patch_fixture(hash)?;
+        for root in [left.path(), right.path()] {
+            fs::write(root.join("a.txt"), b"conflicting local edit\n")?;
+        }
+        for flags in [
+            &["--check", "--index", "--stat"][..],
+            &["--apply", "--index", "--stat", "--summary"],
+            &["--index", "-R"],
+            &["--cached"],
+            &["--cached", "-R"],
+            &[],
+            &["-R"],
+        ] {
+            let mut args = vec!["apply", "--exclude=dir/test.h", "--include=dir/*"];
+            args.extend_from_slice(flags);
+            args.push(".git/selection.patch");
+            let expected = git(left.path(), &args)?;
+            let out = rgit(right.path(), &args)?;
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert_eq!(out.stdout, expected.stdout, "{args:?}");
+            for query in [
+                &["ls-files", "--stage"][..],
+                &["status", "--porcelain", "-uall"],
+            ] {
+                assert_eq!(
+                    git(left.path(), query)?.stdout,
+                    git(right.path(), query)?.stdout,
+                    "{args:?}"
+                );
+            }
+            for path in [
+                "a.txt",
+                "dir/test.h",
+                "dir/y.txt",
+                "dir/deep/t.txt",
+                "dir/.hidden.txt",
+            ] {
+                assert_eq!(
+                    fs::read(left.path().join(path)).ok(),
+                    fs::read(right.path().join(path)).ok(),
+                    "{args:?} {path}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(debug_assertions, feature = "failpoints"))]
+#[test]
+fn apply_recovery_uses_only_the_original_selection() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = patch_fixture(hash)?;
+        let root = dir.path();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .env("RGIT_FAILPOINT", "apply.worktree-published:error")
+            .args([
+                "apply",
+                "--index",
+                "--include=dir/y.txt",
+                ".git/selection.patch",
+            ])
+            .output()?;
+        assert_eq!(out.status.code(), Some(128), "{out:?}");
+        assert!(root.join(".git/rgit-apply").is_file());
+        assert_eq!(fs::read(root.join("dir/y.txt"))?, b"new dir/y.txt\n");
+        fs::write(root.join("a.txt"), b"edit after interruption\n")?;
+        ok(
+            root,
+            &[
+                "apply",
+                "--index",
+                "--include=a.txt",
+                ".git/selection.patch",
+            ],
+        )?;
+        assert!(!root.join(".git/rgit-apply").exists());
+        assert_eq!(fs::read(root.join("a.txt"))?, b"edit after interruption\n");
+        assert_eq!(
+            git(root, &["diff", "--cached", "--name-only"])?.stdout,
+            b"dir/y.txt\n"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_patterns_and_nul_reports_preserve_native_bytes() -> Result {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
+    let dir = init("sha1", "files")?;
+    let root = dir.path();
+    let patch = br#"diff --git "a/raw-\377.txt" "b/raw-\377.txt"
+new file mode 100644
+--- /dev/null
++++ "b/raw-\377.txt"
+@@ -0,0 +1 @@
++raw
+"#;
+    fs::write(root.join(".git/raw.patch"), patch)?;
+    let args = [
+        OsStr::new("apply"),
+        OsStr::new("--numstat"),
+        OsStr::new("-z"),
+        OsStr::from_bytes(b"--include=*-\xff.txt"),
+        OsStr::new(".git/raw.patch"),
+    ];
+    let expected = git_command(root).args(args).output()?;
+    assert!(expected.status.success() && !expected.stdout.is_empty());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+    cmd.current_dir(root)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"));
+    let out = crate::support::in_process(&cmd, &[])?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, expected.stdout);
+    Ok(())
+}
+
 #[test]
 fn checkout_directory_is_scoped_to_one_invocation() -> Result {
     let dir = init("sha256", "reftable")?;

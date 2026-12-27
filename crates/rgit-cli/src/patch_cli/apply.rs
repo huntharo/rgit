@@ -1,6 +1,48 @@
 use super::*;
 use rgit_core::diff_options::{WhitespaceError, WhitespaceRules};
 
+pub(super) struct Filters(Vec<(bool, OsString)>);
+
+impl clap::Args for Filters {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.args(["include", "exclude"].map(|name| {
+            clap::Arg::new(name)
+                .long(name)
+                .value_name("PATTERN")
+                .value_parser(clap::value_parser!(OsString))
+                .allow_hyphen_values(true)
+                .action(clap::ArgAction::Append)
+        }))
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl clap::FromArgMatches for Filters {
+    fn from_arg_matches(args: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
+        // Clap groups repeated options by name. Recover their interleaving
+        // before consuming the matches because the first matching rule wins.
+        let mut rules = Vec::new();
+        for (name, include) in [("include", true), ("exclude", false)] {
+            if let (Some(indices), Some(values)) = (args.indices_of(name), args.get_raw(name)) {
+                rules.extend(indices.zip(values.map(|value| (include, value.to_owned()))));
+            }
+        }
+        rules.sort_unstable_by_key(|&(index, _)| index);
+        Ok(Self(rules.into_iter().map(|(_, rule)| rule).collect()))
+    }
+
+    fn update_from_arg_matches(
+        &mut self,
+        args: &clap::ArgMatches,
+    ) -> std::result::Result<(), clap::Error> {
+        *self = Self::from_arg_matches(args)?;
+        Ok(())
+    }
+}
+
 pub(super) fn run_apply(
     directory: &Path,
     args: &Apply,
@@ -90,6 +132,16 @@ pub(super) fn run_apply(
         for patch in &mut patches {
             patch.prepend_directory(prefix)?;
         }
+    }
+    if !args.matching.filters.0.is_empty() {
+        let rules = args
+            .matching
+            .filters
+            .0
+            .iter()
+            .map(|(include, value)| Ok((*include, os_bytes(value)?.as_ref())))
+            .collect::<Result<Vec<_>>>()?;
+        patches.retain(|patch| patch.matches_apply_patterns(&rules));
     }
     if let Some(repo) = &repo
         && repo.work_dir().is_some()
@@ -241,6 +293,10 @@ fn summary_line(out: &mut impl Write, patch: &FilePatch) -> Result<()> {
 }
 
 fn stat(out: &mut impl Write, patches: &[FilePatch]) -> Result<()> {
+    if patches.is_empty() {
+        writeln!(out, " 0 files changed")?;
+        return Ok(());
+    }
     let stats = patches
         .iter()
         .map(|patch| {
@@ -257,9 +313,15 @@ fn stat(out: &mut impl Write, patches: &[FilePatch]) -> Result<()> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    // A rename prints its destination, but either name can set the width.
     let width = stats
         .iter()
         .map(|s| s.path.len())
+        .chain(
+            patches
+                .iter()
+                .filter_map(|patch| patch.old.as_ref().map(Vec::len)),
+        )
         .max()
         .unwrap_or(0)
         .min(50);
