@@ -46,6 +46,10 @@ pub struct DecorationArgs {
     decorate: Option<String>,
     #[arg(long)]
     no_decorate: bool,
+    #[arg(long, value_name = "PATTERN")]
+    decorate_refs: Vec<OsString>,
+    #[arg(long, value_name = "PATTERN")]
+    decorate_refs_exclude: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -707,7 +711,32 @@ pub fn run(
                 }));
             }
             use rgit_core::log_show::MergeDiff;
-            let history = repo.history_with_diff_filter(
+            let decoration_filter = rgit_core::log_show::DecorationFilter {
+                include: args
+                    .decoration
+                    .decorate_refs
+                    .iter()
+                    .map(|arg| Ok(os_bytes(arg)?.to_vec()))
+                    .collect::<Result<_>>()?,
+                exclude: args
+                    .decoration
+                    .decorate_refs_exclude
+                    .iter()
+                    .map(|arg| Ok(os_bytes(arg)?.to_vec()))
+                    .collect::<Result<_>>()?,
+                configured: settings
+                    .iter()
+                    .filter_map(|setting| {
+                        let entry = &setting.entry;
+                        (entry.section.as_ref() == b"log"
+                            && entry.subsection.is_none()
+                            && entry.name == b"excludedecoration")
+                            .then(|| entry.value.clone())
+                            .flatten()
+                    })
+                    .collect(),
+            };
+            let mut history = repo.history_with_diff_filter(
                 &revisions,
                 HistoryOptions {
                     walk,
@@ -741,7 +770,11 @@ pub fn run(
                     line_trace: line_trace.as_ref(),
                     pickaxe_all: search.pickaxe_all,
                     follow: display.follow,
-                    decorate,
+                    decorate: if decoration_filter.is_empty() {
+                        decorate
+                    } else {
+                        Decorate::No
+                    },
                     abbreviation: args.pretty.abbrev(),
                 },
                 Some(format.mailmap()),
@@ -754,6 +787,9 @@ pub fn run(
                     MergeDiff::Ordinary
                 },
             )?;
+            if !decoration_filter.is_empty() {
+                repo.decorate_filtered(&mut history, decorate, &decoration_filter)?;
+            }
             if display.children {
                 format.index_children(&history);
             }

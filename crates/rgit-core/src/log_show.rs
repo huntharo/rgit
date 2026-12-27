@@ -196,6 +196,131 @@ pub enum Decorate {
     Full,
 }
 
+/// Explicit inclusions override configuration exclusions. Command-line
+/// exclusions still win. Match the full ref before shortening its label.
+#[derive(Default)]
+pub struct DecorationFilter {
+    pub include: Vec<Vec<u8>>,
+    pub exclude: Vec<Vec<u8>>,
+    pub configured: Vec<Vec<u8>>,
+}
+
+impl DecorationFilter {
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty() && self.configured.is_empty()
+    }
+
+    fn selects(&self, name: &[u8], budget: &mut usize) -> Result<bool, Error> {
+        let mut matches = |patterns: &[Vec<u8>]| -> Result<bool, Error> {
+            for raw in patterns {
+                let (mut pattern, target) = if raw == b"HEAD" || raw.starts_with(b"refs/") {
+                    (raw.as_slice(), name)
+                } else if let Some(short) = name.strip_prefix(b"refs/") {
+                    (raw.as_slice(), short)
+                } else {
+                    continue;
+                };
+                while let Some(short) = pattern.strip_suffix(b"/") {
+                    pattern = short;
+                }
+                *budget = budget
+                    .checked_sub((pattern.len() + 1).saturating_mul(target.len() + 1))
+                    .ok_or(Error::UnsupportedCapability(
+                        "decoration pattern work limit",
+                    ))?;
+                if target == pattern
+                    || target
+                        .strip_prefix(pattern)
+                        .is_some_and(|rest| rest.starts_with(b"/"))
+                    || crate::store::glob::wild(pattern, target, false, false)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if matches(&self.exclude)? {
+            return Ok(false);
+        }
+        if self.include.is_empty() {
+            Ok(!matches(&self.configured)?)
+        } else {
+            matches(&self.include)
+        }
+    }
+}
+
+impl Repository {
+    /// Attach the requested subset of decorations to a completed history.
+    pub fn decorate_filtered(
+        &self,
+        history: &mut [HistoryEntry],
+        style: Decorate,
+        filter: &DecorationFilter,
+    ) -> Result<(), Error> {
+        if style == Decorate::No || history.is_empty() {
+            return Ok(());
+        }
+        let mut budget = crate::store::glob::budget();
+        let mut labels = HashMap::<ObjectId, Vec<Decoration>>::new();
+        let shorten = |name: &[u8]| {
+            if style == Decorate::Short {
+                for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/", b"refs/tags/"] {
+                    if let Some(short) = name.strip_prefix(prefix) {
+                        return short.to_vec();
+                    }
+                }
+            }
+            name.to_vec()
+        };
+        let (branch, head) = self.inner.head_reference()?;
+        let show_head = filter.selects(b"HEAD", &mut budget)?;
+        if show_head && let Some(head) = head {
+            let label = if let Some(name) = branch.as_deref()
+                && filter.selects(name, &mut budget)?
+            {
+                [b"HEAD -> ".as_slice(), &shorten(name)].concat()
+            } else {
+                b"HEAD".to_vec()
+            };
+            labels.entry(head.into()).or_default().push(Decoration {
+                label,
+                kind: DecorationKind::Head,
+            });
+        }
+        let mut reader = crate::store::odb::ReadSession::new(self.inner.object_database()?);
+        for reference in self.inner.query_refs(|_| true, true)?.into_iter().rev() {
+            let name = reference.name.as_slice();
+            if show_head && branch.as_deref() == Some(name) || !filter.selects(name, &mut budget)? {
+                continue;
+            }
+            let (id, obj) = reader.peel(reference.oid, None)?;
+            if obj.kind != ObjectKind::Commit.kernel() {
+                continue;
+            }
+            let mut label = shorten(name);
+            let kind = if name.starts_with(b"refs/tags/") {
+                label = [b"tag: ".as_slice(), &label].concat();
+                DecorationKind::Tag
+            } else if name.starts_with(b"refs/remotes/") {
+                DecorationKind::Remote
+            } else if name == b"refs/stash" {
+                DecorationKind::Stash
+            } else {
+                DecorationKind::Branch
+            };
+            labels
+                .entry(id.into())
+                .or_default()
+                .push(Decoration { label, kind });
+        }
+        for entry in history {
+            entry.decorations = labels.remove(&entry.id).unwrap_or_default();
+        }
+        Ok(())
+    }
+}
+
 pub struct HistoryOptions<'a> {
     pub walk: RevListOptions,
     pub filters: FilterOptions,
