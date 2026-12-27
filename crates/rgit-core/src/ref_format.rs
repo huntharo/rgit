@@ -350,7 +350,7 @@ fn parse_trailers(option: Option<&str>) -> Result<trailers::Display, Error> {
             "valueonly" => display.value_only = parse_bool(value)?,
             "key" => {
                 let value = value.ok_or_else(|| usage("expected %(trailers:key=<value>)"))?;
-                display.keys.push(value.as_bytes().to_vec());
+                display.select_key(value.as_bytes());
             }
             "separator" => display.separator = value.map(expand_argument),
             "key_value_separator" => display.key_value_separator = value.map(expand_argument),

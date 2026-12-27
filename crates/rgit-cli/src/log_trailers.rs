@@ -48,7 +48,7 @@ pub(super) fn parse(token: &[u8]) -> Option<(usize, trailers::Display)> {
                 "unfold" => display.unfold = flag(value)?,
                 "keyonly" => display.key_only = flag(value)?,
                 "valueonly" => display.value_only = flag(value)?,
-                "key" => display.keys.push(value?.as_bytes().to_vec()),
+                "key" => display.select_key(value?.as_bytes()),
                 "separator" => display.separator = Some(expand(value?.as_bytes())),
                 "key_value_separator" => {
                     display.key_value_separator = Some(expand(value?.as_bytes()))

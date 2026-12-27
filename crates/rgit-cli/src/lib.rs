@@ -1762,7 +1762,7 @@ fn dispatch_args(
                     && subcommand_index(&argv).is_none_or(|i| {
                         global::unknown_option(&argv[..i])
                             || (error.kind() == clap::error::ErrorKind::UnknownArgument
-                                && matches!(argv[i].to_str(), Some("diff" | "show" | "log")))
+                                && matches!(argv[i].to_str(), Some("diff")))
                             || matches!(
                                 argv[i].to_str(),
                                 Some(
@@ -1797,8 +1797,12 @@ fn dispatch_args(
                 return Ok(129);
             }
             Err(error) => {
+                // Revision commands diagnose unknown switches as fatal.
+                let fatal = error.kind() == clap::error::ErrorKind::UnknownArgument
+                    && subcommand_index(&argv)
+                        .is_some_and(|i| matches!(argv[i].to_str(), Some("show" | "log")));
                 runner::print_error(&error, out)?;
-                return Ok(error.exit_code() as u8);
+                return Ok(if fatal { 128 } else { error.exit_code() as u8 });
             }
         };
         let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();

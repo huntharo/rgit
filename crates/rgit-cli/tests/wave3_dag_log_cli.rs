@@ -174,12 +174,16 @@ fn names_and_order_on_skewed_packed_history_and_bare_follow() -> Result {
 }
 
 #[test]
-fn unknown_options_are_usage_errors_and_help_is_successful() -> Result {
+fn unknown_option_status_matches_git_and_help_is_successful() -> Result {
     let dir = tempfile::tempdir()?;
     git(dir.path(), &["init", "-qb", "main"])?;
-    for cmd in ["diff", "show", "log"] {
-        let bad = rgit_subprocess(dir.path(), &[cmd, "--no-such-flag-wave3"])?;
-        assert_eq!(bad.status.code(), Some(129), "{cmd}: {bad:?}");
+    for (cmd, code) in [("diff", 129), ("grep", 129), ("show", 128), ("log", 128)] {
+        let expected = git_command(dir.path())
+            .args([cmd, "--not-a-real-opt"])
+            .output()?;
+        assert_eq!(expected.status.code(), Some(code), "{cmd}");
+        let bad = rgit_subprocess(dir.path(), &[cmd, "--not-a-real-opt"])?;
+        assert_eq!(bad.status.code(), expected.status.code(), "{cmd}: {bad:?}");
         assert!(!bad.stderr.is_empty());
         assert!(
             rgit_subprocess(dir.path(), &[cmd, "--help"])?
@@ -236,5 +240,31 @@ fn direct_merge_parent_and_its_ancestors_keep_the_same_name() -> Result {
         &["name-rev", "--refs=refs/heads/main", "main^2~3", "main^2~4"],
     )?;
     compare(root, &["describe", "--contains", "main^2~3", "main^2~4"])?;
+    Ok(())
+}
+
+#[test]
+fn cherry_pick_marker_and_ordered_trailer_filters() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"])?;
+    for message in [
+        "subject\n\n(cherry picked from commit abc)",
+        "subject\n\nOther: foo\n(cherry picked from commit abc)",
+        "subject\n\nSigned-off-by: Alice\nfree text\nOther: Bob",
+    ] {
+        git(root, &["commit", "--allow-empty", "-qm", message])?;
+        for opts in [
+            "",
+            ":only",
+            ":key=Other,only=false",
+            ":only=false,key=Other",
+            ":key=Other,only=false,separator=|",
+        ] {
+            let fmt = format!("--format=<%(trailers{opts})>");
+            compare(root, &["log", "-1", &fmt])?;
+            compare(root, &["for-each-ref", &fmt, "refs/heads/main"])?;
+        }
+    }
     Ok(())
 }

@@ -296,7 +296,12 @@ impl<'a> Block<'a> {
         let mut recognized = false;
         for &(_, raw) in tail {
             let line = raw.strip_suffix(b"\n").unwrap_or(raw);
-            if let Some(trailer) = parse_line(line, &config.separators) {
+            if line.starts_with(b"(cherry picked from commit ") {
+                // Counts toward block detection but has no key or value.
+                count += 1;
+                recognized = true;
+                block.lines.push(Line::Text(raw));
+            } else if let Some(trailer) = parse_line(line, &config.separators) {
                 count += 1;
                 recognized |= trailer.key.eq_ignore_ascii_case(b"Signed-off-by")
                     || config.named(trailer.key).is_some();
@@ -368,7 +373,7 @@ pub fn message_trailers<'a>(message: &'a [u8], config: &Config) -> Vec<Trailer<'
 pub struct Display {
     pub only: bool,
     pub unfold: bool,
-    /// Keys to keep, compared case-insensitively. Implies `only`.
+    /// Keys to keep, compared case-insensitively.
     pub keys: Vec<Vec<u8>>,
     pub key_only: bool,
     pub value_only: bool,
@@ -378,6 +383,12 @@ pub struct Display {
 }
 
 impl Display {
+    /// Each key enables only-trailers until a later explicit only=false.
+    pub fn select_key(&mut self, key: &[u8]) {
+        self.keys.push(key.to_vec());
+        self.only = true;
+    }
+
     fn raw(&self) -> bool {
         !self.only
             && !self.unfold
@@ -438,7 +449,6 @@ pub fn display(message: &[u8], config: &Config, options: &Display) -> Vec<u8> {
             items.push(DisplayItem::Text(line));
         }
     }
-    let only = options.only || !options.keys.is_empty();
     let mut out = Vec::new();
     let mut first = true;
     for item in items {
@@ -467,7 +477,7 @@ pub fn display(message: &[u8], config: &Config, options: &Display) -> Vec<u8> {
                 }
                 piece
             }
-            DisplayItem::Text(_) if only => continue,
+            DisplayItem::Text(_) if options.only => continue,
             DisplayItem::Text(line) => line.to_vec(),
         };
         match &options.separator {
