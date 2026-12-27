@@ -1155,13 +1155,13 @@ impl Repository {
     }
 
     fn refuse_in_progress(&self, git: &Anchor, allow_rebase_edit: bool) -> Result<(), Error> {
-        if !allow_rebase_edit && super::merge::integration_in_progress(git, self.object_hash())? {
-            return Err(Error::UnsupportedCapability(
-                "in-progress history integration",
-            ));
-        }
+        let residue = if allow_rebase_edit {
+            None
+        } else {
+            super::merge::check_integration_journal(&self.inner)?
+        };
         for (name, what) in IN_PROGRESS {
-            if *name == "rebase-merge" && allow_rebase_edit {
+            if (*name == "rebase-merge" && allow_rebase_edit) || residue == Some(name.as_bytes()) {
                 continue;
             }
             if git.lstat(name.as_bytes())?.is_some() {

@@ -668,23 +668,7 @@ impl Repository {
         self.inspection_execution_policy()?;
         local.check_full_history()?;
         check_object_store(&local.common)?;
-        if super::merge::integration_in_progress(&local.git, local.hash())? {
-            return Err(Error::UnsupportedCapability(
-                "in-progress history integration",
-            ));
-        }
-        for name in [
-            b"MERGE_HEAD".as_slice(),
-            b"CHERRY_PICK_HEAD",
-            b"REVERT_HEAD",
-            b"rebase-apply",
-            b"rebase-merge",
-            b"sequencer",
-        ] {
-            if local.git.lstat(name)?.is_some() {
-                return Err(Error::UnsupportedCapability("in-progress operation"));
-            }
-        }
+        local.preflight_history()?;
         Ok(local)
     }
 }

@@ -1313,6 +1313,11 @@ impl Repository {
             .ok_or(Error::UnsupportedCapability(
                 "no matching rgit integration in progress",
             ))?;
+        if externally_finished(&history.local.store, &state)? {
+            return Err(Error::UnsupportedCapability(
+                "integration already finished externally",
+            ));
+        }
         if kind == HistoryKind::Merge && history.local.common.lstat(b"shallow")?.is_some() {
             history.validate_shallow_merge(&state)?;
         }
@@ -1473,16 +1478,24 @@ impl Repository {
     /// The default message for committing a stopped merge without an editor.
     pub fn integration_merge_message(&self) -> Result<Option<Vec<u8>>, Error> {
         let git = self.git_dir_anchor()?;
-        if let Some(state) = State::load(&git, self.object_hash())?
+        if let Some(state) = self.resolution_state(&git)?
             && state.manual_resolution()
             && matches!(state.phase, Phase::Stopped(_))
-            && !externally_finished(&git, &state)?
+            && !externally_finished(&self.inner, &state)?
         {
             return Ok(
                 read(&git, MESSAGE, LIMIT)?.map(|message| resolution_message(&state, message))
             );
         }
         Ok(None)
+    }
+
+    fn resolution_state(&self, git: &Anchor) -> Result<Option<State>, Error> {
+        let journal = State::load(git, self.object_hash())?;
+        if journal.is_some() || git.lstat(MESSAGE)?.is_none() {
+            return Ok(journal);
+        }
+        State::staged_revert(&History::open_local(self)?)
     }
 
     pub(super) fn commit_integration_merge(
@@ -1492,16 +1505,16 @@ impl Repository {
         hooks: Option<&CommitHooks<'_>>,
     ) -> Result<Option<(CommitOutcome, Vec<u8>)>, Error> {
         let git = self.git_dir_anchor()?;
-        let Some(mut state) = State::load(&git, self.object_hash())? else {
+        let Some(mut state) = self.resolution_state(&git)? else {
             return Ok(None);
         };
-        if externally_finished(&git, &state)? {
+        if externally_finished(&self.inner, &state)? {
             let mut history = History::open_for_commit(self, request)?;
             if state.kind == HistoryKind::Merge {
                 history.enable_sparse()?;
             }
             let _guard = history.local.worktrees_lock()?;
-            history.clean_external_merge(&state, None)?;
+            history.clean_external_integration(&state, None)?;
             return Ok(None);
         }
         if !state.manual_resolution() || state.squash || !matches!(state.phase, Phase::Stopped(_)) {
@@ -1512,7 +1525,8 @@ impl Repository {
         let mut history = History::open_for_commit(self, request)?;
         history.enable_sparse()?;
         let _guard = history.local.worktrees_lock()?;
-        if State::load(&git, self.object_hash())?
+        if self
+            .resolution_state(&git)?
             .as_ref()
             .map(State::encode)
             .transpose()?
@@ -1537,6 +1551,58 @@ pub(super) fn rebase_edit_paused(
 }
 
 impl State {
+    // A successful revert -n has no remaining sequencer work. Git keeps
+    // REVERT_HEAD and MERGE_MSG for a later manual commit, reset or quit.
+    // Reconstruct only that single step, never an abort/skip cursor.
+    fn staged_revert(local: &LocalRepository) -> Result<Option<Self>, Error> {
+        let git = &local.git;
+        let Some(message) = read(git, MESSAGE, LIMIT)? else {
+            return Ok(None);
+        };
+        let marker = HistoryKind::Revert.marker();
+        let target = if local.store.format().reftable {
+            local.direct_ref(marker)?
+        } else {
+            read(git, marker, LIMIT)?
+                .map(|raw| parse_oid(local.hash(), raw.trim_ascii_end()))
+                .transpose()?
+        };
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let line = [b"This reverts commit ".as_slice(), &target.to_hex()?].concat();
+        if !message.split(|b| *b == b'\n').any(|s| s.starts_with(&line)) {
+            return Ok(None);
+        }
+        for name in [
+            b"MERGE_HEAD".as_slice(),
+            b"CHERRY_PICK_HEAD",
+            MODE,
+            REBASE,
+            b"rebase-apply",
+            b"sequencer",
+            b"BISECT_START",
+        ] {
+            if git.lstat(name)?.is_some() {
+                return Ok(None);
+            }
+        }
+        if local.store.format().reftable
+            && (local.direct_ref(b"MERGE_HEAD")?.is_some()
+                || local.direct_ref(b"CHERRY_PICK_HEAD")?.is_some())
+        {
+            return Ok(None);
+        }
+        let head = local.head()?;
+        let Some(current) = local.head_oid(&head)? else {
+            return Ok(None);
+        };
+        let mut state = Self::new(HistoryKind::Revert, head, current, vec![target]);
+        state.phase = Phase::Stopped(tree_id(&local.store.object_database()?, current)?);
+        state.no_commit = true;
+        Ok(Some(state))
+    }
+
     fn new(kind: HistoryKind, original_head: Head, original: Oid, todo: Vec<Oid>) -> Self {
         Self {
             kind,
@@ -2307,13 +2373,13 @@ impl<'a> History<'a> {
     }
 
     /// `checked` is an index snapshot already found free of conflicts.
-    fn clean_external_merge(
+    fn clean_external_integration(
         &self,
         state: &State,
         checked: Option<&IndexSnapshot>,
     ) -> Result<(), Error> {
         let git = &self.local.git;
-        if !externally_finished(git, state)?
+        if !externally_finished(&self.local.store, state)?
             || State::load(git, self.local.hash())?
                 .as_ref()
                 .map(State::encode)
@@ -2326,7 +2392,11 @@ impl<'a> History<'a> {
         if checked.is_none_or(|checked| checked.bytes() != snapshot.bytes()) {
             self.indexed(&snapshot)?;
         }
-        remove_file(git, JOURNAL)
+        let marker = state.kind.marker();
+        if self.local.store.format().reftable && git.lstat(marker)?.is_some() {
+            remove_expected(git, marker, state.marker_contents()?)?;
+        }
+        remove_expected(git, JOURNAL, state.encode()?)
     }
 
     fn clean(&self, tree: &Tree, index: &IndexSnapshot) -> Result<(), Error> {
@@ -2700,7 +2770,7 @@ impl<'a> History<'a> {
             .check_head(&state.original_head, Some(state.original))?;
         self.preflight_state(state)?;
         if let Some(previous) = State::load(&self.local.git, self.local.hash())? {
-            self.clean_external_merge(&previous, Some(&plan.snapshot))?;
+            self.clean_external_integration(&previous, Some(&plan.snapshot))?;
         }
         let deferred =
             self.stop_before_commit && !plan.merge_heads.is_empty() && plan.plan.stages.is_empty();
@@ -2736,8 +2806,23 @@ impl<'a> History<'a> {
                         self.clear_state(state)?;
                         return Ok(HistoryOutcome::Conflicted(conflicts));
                     }
-                    if state.kind == HistoryKind::Revert && state.no_commit && conflicts.is_empty()
+                    if state.kind == HistoryKind::Revert
+                        && state.no_commit
+                        && state.position + 1 == state.todo.len()
+                        && conflicts.is_empty()
                     {
+                        // The index is published and the final step has no
+                        // continuation. Leave only Git's commit markers.
+                        // Reftable has its own marker, so retire its loose
+                        // recovery copy too (Git resets only the stack).
+                        if self.local.store.format().reftable {
+                            remove_expected(
+                                &self.local.git,
+                                state.kind.marker(),
+                                state.marker_contents()?,
+                            )?;
+                        }
+                        remove_expected(&self.local.git, JOURNAL, state.encode()?)?;
                         return Ok(HistoryOutcome::Complete);
                     }
                     // A stop whose index equals HEAD is an empty stop; a stop
@@ -3889,7 +3974,13 @@ impl<'a> History<'a> {
             return Err(WorkflowError::Malformed("integration phase").into());
         };
         self.local.check_head(&state.head(), Some(state.current))?;
-        if read(&self.local.git, state.kind.marker(), LIMIT)? != Some(state.marker_contents()?) {
+        let staged_revert = state.kind == HistoryKind::Revert && state.no_commit;
+        let matches_marker = if staged_revert && self.local.store.format().reftable {
+            self.local.direct_ref(state.kind.marker())? == Some(state.todo[state.position])
+        } else {
+            read(&self.local.git, state.kind.marker(), LIMIT)? == Some(state.marker_contents()?)
+        };
+        if !matches_marker {
             return Err(WorkflowError::Conflict(state.kind.marker().to_vec()).into());
         }
         // Everything up to the lock only reads, signs and adds objects.
@@ -3897,7 +3988,7 @@ impl<'a> History<'a> {
         let snapshot = IndexSnapshot::read(&self.local.git)?;
         let tree = self.indexed(&snapshot)?;
         let merging = matches!(state.control(), Some(Control::Merge { .. }));
-        let mut request = if state.kind == HistoryKind::Merge || merging {
+        let mut request = if state.kind == HistoryKind::Merge || merging || staged_revert {
             self.commit_request()?
         } else {
             self.replay_request(
@@ -5924,14 +6015,19 @@ fn stage_file<'a>(root: &'a Anchor, name: &[u8], bytes: &[u8]) -> Result<LockFil
 
 fn remove_file(root: &Anchor, name: &[u8]) -> Result<(), Error> {
     if let Some(previous) = read(root, name, LIMIT)? {
-        let lock = lock_state(root, name)?;
-        if read(root, name, LIMIT)? != Some(previous) {
-            return Err(WorkflowError::Conflict(name.to_vec()).into());
-        }
-        lock.confirm_ownership()?;
-        root.unlink(name)?;
-        root.sync_component(crate::fsx::FsyncComponent::Reference)?;
+        remove_expected(root, name, previous)?;
     }
+    Ok(())
+}
+
+fn remove_expected(root: &Anchor, name: &[u8], expected: Vec<u8>) -> Result<(), Error> {
+    let lock = lock_state(root, name)?;
+    if read(root, name, LIMIT)? != Some(expected) {
+        return Err(WorkflowError::Conflict(name.to_vec()).into());
+    }
+    lock.confirm_ownership()?;
+    root.unlink(name)?;
+    root.sync_component(crate::fsx::FsyncComponent::Reference)?;
     Ok(())
 }
 
@@ -6000,11 +6096,20 @@ fn finish_stopped(
     publish: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
     let git = &local.git;
-    let Some(state) = State::load(git, local.hash())? else {
-        local.preflight()?;
-        return publish();
+    let (state, journal) = match State::load(git, local.hash())? {
+        Some(state) => {
+            let bytes = state.encode()?;
+            (state, Some(bytes))
+        }
+        None => match State::staged_revert(local)? {
+            Some(state) => (state, None),
+            None => {
+                local.preflight()?;
+                return publish();
+            }
+        },
     };
-    if expected.is_none() && externally_finished(git, &state)? {
+    if expected.is_none() && externally_finished(&local.store, &state)? {
         local.preflight()?;
         return publish();
     }
@@ -6039,7 +6144,7 @@ fn finish_stopped(
             },
         ),
         (state.kind.marker(), marker),
-        (JOURNAL, Some(state.encode()?)),
+        (JOURNAL, journal),
     ];
     let locks = files
         .iter()
@@ -6068,23 +6173,54 @@ fn finish_stopped(
     Ok(())
 }
 
-pub(super) fn integration_in_progress(
-    git: &Anchor,
-    hash: rgit_kernel::oid::HashKind,
-) -> Result<bool, Error> {
-    let Some(state) = State::load(git, hash)? else {
-        return Ok(false);
+/// Refuse active journals. Return the name of a redundant loose recovery
+/// copy only after its matching reftable pseudoref was removed externally.
+pub(super) fn check_integration_journal(
+    store: &crate::store::Repository,
+) -> Result<Option<&'static [u8]>, Error> {
+    let Some(state) = State::load(store.git_anchor(), store.format().hash)? else {
+        return Ok(None);
     };
-    Ok(!externally_finished(git, &state)?)
+    if !externally_finished(store, &state)? {
+        return Err(Error::UnsupportedCapability(
+            "in-progress history integration",
+        ));
+    }
+    Ok(
+        (store.format().reftable && state.kind != HistoryKind::Merge)
+            .then_some(state.kind.marker()),
+    )
 }
 
-fn externally_finished(git: &Anchor, state: &State) -> Result<bool, Error> {
-    Ok(state.kind == HistoryKind::Merge
-        && !state.squash
-        && matches!(state.phase, Phase::Stopped(_))
-        && git.lstat(state.kind.marker())?.is_none()
-        && git.lstat(MODE)?.is_none()
-        && git.lstat(MESSAGE)?.is_none())
+fn externally_finished(store: &crate::store::Repository, state: &State) -> Result<bool, Error> {
+    let git = store.git_anchor();
+    // A stopped record follows publication of the marker set and index.
+    // Earlier phases can legitimately have no markers. So can unmarked
+    // -n picks. Never infer completion from a single missing file.
+    if !matches!(state.phase, Phase::Stopped(_)) || state.squash || state.unmarked_pick() {
+        return Ok(false);
+    }
+    for name in [MODE, MESSAGE, REBASE, b"rebase-apply", b"sequencer"] {
+        if git.lstat(name)?.is_some() {
+            return Ok(false);
+        }
+    }
+    let marker = state.kind.marker();
+    if state.kind == HistoryKind::Merge {
+        return Ok(git.lstat(marker)?.is_none());
+    }
+    let Some(stack) = store.transport_reftable()? else {
+        return Ok(git.lstat(marker)?.is_none());
+    };
+    // C Git resets the stack but does not know about the loose copy
+    // used for recovery. Never ignore a foreign value or a live record.
+    if stack.reference(marker).map_err(boxed)?.is_some() {
+        return Ok(false);
+    }
+    if let Some(loose) = read(git, marker, LIMIT)? {
+        return Ok(loose == state.marker_contents()?);
+    }
+    Ok(true)
 }
 
 pub(super) fn can_stage_resolution(repo: &Repository, git: &Anchor) -> Result<bool, Error> {
@@ -6096,7 +6232,7 @@ pub(super) fn can_stage_resolution(repo: &Repository, git: &Anchor) -> Result<bo
         }
     }
     if let Some(state) = State::load(git, repo.object_hash())? {
-        if externally_finished(git, &state)? {
+        if externally_finished(&repo.inner, &state)? {
             return Ok(false);
         }
         if matches!(state.phase, Phase::Stopped(_)) {
