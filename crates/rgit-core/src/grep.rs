@@ -116,6 +116,8 @@ pub struct Line {
     pub selected: bool,
     /// An enclosing header shown as context, never a selected match.
     pub function: bool,
+    /// A silent -o context line visited both after one hit and before the next.
+    pub revisited: bool,
     pub bytes: LineBytes,
 }
 
@@ -1339,6 +1341,7 @@ fn match_file<'h>(
                 number: number + 1,
                 selected,
                 function: kind == Row::Function,
+                revisited: kind == Row::Revisited && range.is_empty(),
                 column,
                 bytes: LineBytes {
                     data: Arc::clone(&shared),
@@ -1367,6 +1370,7 @@ fn match_file<'h>(
 enum Row {
     Match,
     Context,
+    Revisited,
     Function,
 }
 

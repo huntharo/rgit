@@ -1759,12 +1759,15 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                     // Git emits separators before testing for a printable
                     // span. Leading context can revisit earlier silent rows.
                     let first = line.number.saturating_sub(query.before).max(shown + 1);
-                    let repeat = if line.selected {
+                    let repeat = if line.selected && !options.function_context {
                         trailing_end.min(line.number - 1)
                     } else {
                         0
                     };
-                    for number in (first..=repeat).chain([line.number]) {
+                    for number in (first..=repeat)
+                        .chain([line.number])
+                        .chain(line.revisited.then_some(line.number))
+                    {
                         if printed {
                             if shown == 0 && args.input.file_break {
                                 writeln!(out)?;

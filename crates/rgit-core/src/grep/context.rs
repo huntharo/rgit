@@ -21,7 +21,7 @@ pub(super) fn expand(
     let whole = scan.options.function_context;
     let mut hits = selected.iter().peekable();
     let mut states = Vec::new();
-    let mut rows = Vec::new();
+    let mut rows: Vec<ContextLine> = Vec::new();
     let mut header = None;
     let mut preamble = 0;
     let mut start = 0;
@@ -49,6 +49,21 @@ pub(super) fn expand(
             let mut first = number.saturating_sub(scan.query.before);
             if whole {
                 first = first.min(if is_header { preamble } else { start });
+            }
+            // With -o, Git tests separators even for context with no
+            // printable spans. Mark the overlap with the previous tail
+            // once, stopping at the previous hit to keep work linear.
+            if whole && scan.options.only_matching && !scan.query.invert {
+                if in_body && !blank {
+                    // The hit confirms pending blanks belong to the tail.
+                    leading(&mut rows, data, number, range.start, 0, None, budget)?;
+                }
+                for (n, kind, _) in rows.iter_mut().rev() {
+                    if *n < first || *kind != Row::Context {
+                        break;
+                    }
+                    *kind = Row::Revisited;
+                }
             }
             // -p searches strictly before the hit. -W treats a matching
             // header as the beginning of its own function.

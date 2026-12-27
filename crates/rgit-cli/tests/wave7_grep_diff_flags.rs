@@ -15,7 +15,7 @@ fn repository(hash: &str) -> Result<tempfile::TempDir> {
 fn function_headers_context_and_separators() -> Result {
     let dir = repository("sha1")?;
     let root = dir.path();
-    let text = b"// lead\n\n// doc\none() {\n  a\n  hit1\n  b\n  c\n  hit2\n}\n\n// doc\ntwo() {\n  a\n  hit3\n}\n \t\n\nthree() {\n  hit4\n}\n\n";
+    let text = b"// lead\n\n// doc\none() {\n  a\n  hit1\n  b\n\n  hit2\n}\n\n// doc\ntwo() {\n  a\n  hit3\n}\n \t\n\nthree() {\n  hit4\n}\n\n";
     fs::write(root.join("a"), text)?;
     fs::write(root.join("b"), &text[..text.len() - 2])?;
     git(root, &["add", "."])?;
@@ -39,6 +39,8 @@ fn function_headers_context_and_separators() -> Result {
         &["grep", "-W", "-A3", "-B4", "--column", "hit"],
         &["grep", "-W", "-n", "--heading", "--break", "hit"],
         &["grep", "-W", "-c", "hit"],
+        &["grep", "-W", "-o", "-n", "hit"],
+        &["grep", "-W", "-o", "-C2", "hit"],
         &["grep", "-W", "-n", "lead"],
         &["grep", "-W", "-n", "absent"],
     ] {
