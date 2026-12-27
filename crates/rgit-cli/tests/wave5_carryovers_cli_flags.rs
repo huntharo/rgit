@@ -214,3 +214,140 @@ fn bare_quiet_branch_keeps_listing_and_errors() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn filter_selects_history_and_classified_pairs_before_rendering() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root, hash)?;
+        for file in ["deleted", "modified", "original"] {
+            fs::write(root.join(file), format!("old {file}\n"))?;
+        }
+        commit(root, "root")?;
+        fs::write(root.join("modified"), "middle\n")?;
+        commit(root, "earlier")?;
+        fs::rename(root.join("original"), root.join("renamed"))?;
+        fs::remove_file(root.join("deleted"))?;
+        fs::write(root.join("added"), "brand new\n")?;
+        fs::write(root.join("modified"), "after\n")?;
+        commit(root, "mixed")?;
+        fs::write(root.join("later"), "not modified\n")?;
+        commit(root, "newest")?;
+        let bare = clone_bare(root)?;
+        for dir in [root, bare.path()] {
+            for value in ["M", "R", "AM", "d", "D*", "T", "ar", "*", "Aa"] {
+                let filter = format!("--diff-filter={value}");
+                for args in [
+                    &["log", "--format=%s"][..],
+                    &["log", "-M", "--name-status", "--format=%s"],
+                    &["show", "--format=%s", "HEAD^"],
+                    &["show", "--name-status", "--format=%s", "HEAD^"],
+                    &["diff-tree", "-r", "-M", "HEAD^"],
+                    &["diff-tree", "-r", "-M", "--name-status", "HEAD^^", "HEAD^"],
+                ] {
+                    same(dir, &[args, &[filter.as_str()]].concat())?;
+                }
+            }
+            for args in [
+                &["log", "--diff-filter=M", "--format=%s", "-n1"][..],
+                &["log", "--reverse", "--diff-filter=M", "--format=%s", "-n1"],
+                &[
+                    "log",
+                    "--diff-filter=M",
+                    "--skip=1",
+                    "--format=%s",
+                    "--",
+                    "modified",
+                ],
+                &["log", "--diff-filter=M", "--format=%s", "-p"],
+                &[
+                    "log",
+                    "--diff-filter=d",
+                    "--format=%s",
+                    "--follow",
+                    "-p",
+                    "--",
+                    "renamed",
+                ],
+                &["log", "--diff-filter=A", "--diff-filter=M", "--format=%s"],
+                &["log", "--diff-filter=R", "--stat", "--format=%s"],
+                &["show", "--diff-filter=M", "--format=%s", "HEAD"],
+                &["show", "--diff-filter=A", "--stat", "--format=%s", "HEAD^"],
+                &["show", "--diff-filter=d", "--raw", "--format=%s", "HEAD^"],
+                &["show", "--diff-filter=R", "-s", "HEAD"],
+                &["diff-tree", "-r", "-M", "--diff-filter=R", "-p", "HEAD^"],
+                &[
+                    "diff-tree",
+                    "-r",
+                    "-M",
+                    "--diff-filter=M",
+                    "--exit-code",
+                    "HEAD",
+                ],
+                &[
+                    "diff-tree",
+                    "-r",
+                    "-M",
+                    "--diff-filter=R",
+                    "--quiet",
+                    "HEAD^",
+                ],
+                &[
+                    "diff-tree",
+                    "-r",
+                    "-M",
+                    "--diff-filter=d",
+                    "--name-only",
+                    "-z",
+                    "HEAD^",
+                ],
+                &[
+                    "diff-tree",
+                    "-r",
+                    "-M",
+                    "--diff-filter=R",
+                    "--format=%s",
+                    "HEAD^",
+                ],
+            ] {
+                same(dir, args)?;
+            }
+            for cmd in ["log", "show", "diff-tree"] {
+                compare(dir, dir, &[cmd, "--diff-filter=AZ", "HEAD"])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn combined_filter_keeps_merge_header_and_intersects_parents() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root, "sha1")?;
+    fs::write(root.join("file"), "base\n")?;
+    commit(root, "base")?;
+    git(root, &["branch", "side"])?;
+    fs::write(root.join("file"), "main\n")?;
+    commit(root, "main")?;
+    git(root, &["checkout", "-q", "side"])?;
+    fs::write(root.join("file"), "side\n")?;
+    commit(root, "side")?;
+    let conflict = git_command(root).args(["merge", "main"]).output()?;
+    assert_eq!(conflict.status.code(), Some(1));
+    fs::write(root.join("file"), "resolution\n")?;
+    commit(root, "merged")?;
+    let bare = clone_bare(root)?;
+    for dir in [root, bare.path()] {
+        for filter in ["--diff-filter=M", "--diff-filter=A", "--diff-filter=d"] {
+            same(dir, &["show", filter, "--format=%s"])?;
+            same(dir, &["show", filter, "--name-status", "--format=%s"])?;
+            same(
+                dir,
+                &["diff-tree", "-r", "--cc", filter, "--name-status", "HEAD"],
+            )?;
+        }
+    }
+    Ok(())
+}

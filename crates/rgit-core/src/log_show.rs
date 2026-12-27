@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::{
     BStr, Error, GraphLimits, IndexEntry, ObjectId, ObjectKind, Repository,
     diff::{Version, render_patch},
+    diff_options::{ContentDiff, DiffFilter},
     fsx::Anchor,
     graph::commit_parents,
     history_filter::FilterOptions,
@@ -323,6 +324,14 @@ pub enum ShowObject {
     Blob(Vec<u8>),
 }
 
+/// Diff selection for a commit display, independent of its pretty format.
+pub struct ShowDiff<'a> {
+    pub style: HistoryDiff,
+    pub paths: &'a [Vec<u8>],
+    pub similarity: crate::SimilarityOptions,
+    pub filter: Option<&'a DiffFilter>,
+}
+
 impl Repository {
     pub fn discover_history(directory: &std::path::Path) -> Result<Self, Error> {
         Ok(Self {
@@ -374,6 +383,146 @@ impl Repository {
         )
     }
 
+    /// Classify pairs in the history walker so follow, path limiting and
+    /// pickaxe run before the status filter. Render only surviving commits.
+    pub fn history_with_diff_filter(
+        &self,
+        revisions: &[&BStr],
+        mut options: HistoryOptions<'_>,
+        mailmap: Option<&crate::mailmap::Mailmap>,
+        filter: Option<&DiffFilter>,
+    ) -> Result<Vec<HistoryEntry>, Error> {
+        let Some(filter) = filter else {
+            return self.history_filtered_with_mailmap(revisions, &options, mailmap);
+        };
+        if options.line_trace.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "--diff-filter with line history",
+            ));
+        }
+        let style = std::mem::replace(&mut options.diff, HistoryDiff::NameStatus);
+        let limit = options.walk.max_count.unwrap_or(usize::MAX);
+        // The walkers stop at a candidate count. Grow the prefix geometrically
+        // when a filter rejects candidates, keeping small -n queries bounded.
+        // --reverse instead caps the input before applying diff filters.
+        let mut entries = loop {
+            let mut rows = self.history_filtered_with_mailmap(revisions, &options, mailmap)?;
+            let candidates = rows.len();
+            rows.retain_mut(|entry| {
+                filter.retain(&mut entry.files, |file| file.status);
+                !entry.files.is_empty()
+            });
+            if rows.len() >= limit
+                || options.walk.reverse
+                || options.walk.max_count != Some(candidates)
+            {
+                rows.truncate(limit);
+                break rows;
+            }
+            options.walk.max_count = candidates.checked_mul(2);
+        };
+        for entry in &mut entries {
+            entry.name_status = style == HistoryDiff::NameStatus;
+            if matches!(style, HistoryDiff::NameOnly | HistoryDiff::NameStatus) {
+                continue;
+            }
+            if style != HistoryDiff::None {
+                let pickaxe = crate::history_filter::PickaxeOptions {
+                    object: options.find_object,
+                    needle: options.pickaxe,
+                    regex: options.pickaxe_regex,
+                    lines: options.pickaxe_lines,
+                    all: options.pickaxe_all,
+                };
+                // --follow has already walked back through renames. Use the
+                // names at this commit, including the source of a rename.
+                let followed;
+                let paths = if options.follow {
+                    followed = entry
+                        .files
+                        .iter()
+                        .flat_map(|file| file.before.iter().chain(std::iter::once(&file.path)))
+                        .map(|path| [b":(literal)".as_slice(), path].concat())
+                        .collect::<Vec<_>>();
+                    &followed[..]
+                } else {
+                    options.paths
+                };
+                let selected = ShowDiff {
+                    style,
+                    paths,
+                    similarity: options.similarity,
+                    filter: Some(filter),
+                };
+                entry.diff = self
+                    .selected_commit_diff(
+                        entry.id,
+                        &entry.display_parents,
+                        &selected,
+                        options.abbreviation,
+                        pickaxe,
+                    )?
+                    .diff;
+            }
+            entry.files.clear();
+        }
+        Ok(entries)
+    }
+
+    fn selected_commit_diff(
+        &self,
+        id: ObjectId,
+        parents: &[ObjectId],
+        selection: &ShowDiff<'_>,
+        abbreviation: Option<usize>,
+        pickaxe: crate::history_filter::PickaxeOptions<'_>,
+    ) -> Result<crate::DiffReport, Error> {
+        let base = parents
+            .first()
+            .copied()
+            .unwrap_or_else(|| ObjectId::empty_tree(self.object_hash()));
+        let style = match selection.style {
+            HistoryDiff::NameOnly | HistoryDiff::NameStatus => HistoryDiff::None,
+            HistoryDiff::Dirstat { patch: true, .. } => HistoryDiff::StatPatch,
+            HistoryDiff::Dirstat { .. } => HistoryDiff::Stat,
+            style => style,
+        };
+        let mut report = self.diff_report(
+            crate::DiffSource::TreesById(base, id),
+            selection.paths,
+            &crate::DiffRequest {
+                style,
+                pickaxe,
+                relative: b"",
+                renames: Some(50),
+                similarity: selection.similarity,
+                filter: selection.filter.unwrap_or(&DiffFilter::default()),
+                content: ContentDiff {
+                    abbreviation: Some(abbreviation.unwrap_or(7)),
+                    auto_abbrev: abbreviation.is_none(),
+                    ..Default::default()
+                },
+                dirstat_changes: matches!(selection.style, HistoryDiff::Dirstat { .. }),
+                raw: false,
+                order: Default::default(),
+                check: false,
+                submodule: crate::submodule::SubmoduleFormat::Short,
+                ignore_submodules: None,
+                whitespace: None,
+                combined: Default::default(),
+            },
+        )?;
+        if let HistoryDiff::Dirstat { mode, .. } = selection.style {
+            if mode == DirstatMode::Files {
+                for (_, count) in &mut report.damage {
+                    *count = 1;
+                }
+            }
+            report.diff.damage = Some(std::mem::take(&mut report.damage));
+        }
+        Ok(report)
+    }
+
     pub fn show_object(
         &self,
         revision: &BStr,
@@ -418,6 +567,26 @@ impl Repository {
         similarity: crate::SimilarityOptions,
         paths: &[Vec<u8>],
     ) -> Result<Vec<ShowObject>, Error> {
+        self.show_object_selected(
+            revision,
+            decorate,
+            abbreviation,
+            ShowDiff {
+                style: diff,
+                paths,
+                similarity,
+                filter: None,
+            },
+        )
+    }
+
+    pub fn show_object_selected(
+        &self,
+        revision: &BStr,
+        decorate: Decorate,
+        abbreviation: Option<usize>,
+        selection: ShowDiff<'_>,
+    ) -> Result<Vec<ShowObject>, Error> {
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut shown = Vec::new();
@@ -443,14 +612,8 @@ impl Repository {
                     let mut overrides = self.parent_overrides(&common, GraphLimits::default())?;
                     let parents =
                         overrides.take_parents(id, commit_parents(&data, self.object_hash())?);
-                    let Some(mut entry) = self.history_entry(
-                        id,
-                        data,
-                        parents,
-                        (diff, paths),
-                        abbreviation,
-                        similarity,
-                    )?
+                    let Some(mut entry) =
+                        self.history_entry(id, data, parents, &selection, abbreviation)?
                     else {
                         return Ok(Vec::new());
                     };
@@ -495,83 +658,100 @@ impl Repository {
         id: ObjectId,
         data: Vec<u8>,
         parents: Vec<ObjectId>,
-        (style, paths): (HistoryDiff, &[Vec<u8>]),
+        selection: &ShowDiff<'_>,
         abbreviation: Option<usize>,
-        similarity: crate::SimilarityOptions,
     ) -> Result<Option<HistoryEntry>, Error> {
+        let ShowDiff {
+            style,
+            paths,
+            similarity,
+            filter,
+        } = *selection;
         let mut abbreviations = self.abbreviations(abbreviation)?;
-        let (diff, files) =
-            if (style != HistoryDiff::None || !paths.is_empty()) && parents.len() <= 1 {
-                if !similarity.active()
-                    && matches!(
-                        style,
-                        HistoryDiff::Stat | HistoryDiff::StatPatch | HistoryDiff::Patch
-                    )
-                {
-                    let base = parents
-                        .first()
-                        .copied()
-                        .unwrap_or_else(|| ObjectId::empty_tree(self.object_hash()));
-                    let (rows, diff) = self.diff_with_content(
-                        crate::DiffSource::TreesById(base, id),
-                        paths,
-                        style,
-                        Some(50),
-                        crate::diff_options::ContentDiff {
-                            abbreviation: Some(abbreviation.unwrap_or(7)),
-                            auto_abbrev: abbreviation.is_none(),
-                            ..Default::default()
-                        },
-                    )?;
-                    if !paths.is_empty() && rows.is_empty() {
-                        return Ok(None);
-                    }
-                    (diff, Vec::new())
-                } else {
-                    let mut changes = crate::history_filter::TreeChanges::new(self)?;
-                    let tree = Commit::parse(&data, self.object_hash())?.tree;
-                    let old = parents
-                        .first()
-                        .map(|id| {
-                            let (_, parent) = changes.objects.read(*id)?;
-                            Ok::<_, Error>(Commit::parse(&parent, self.object_hash())?.tree)
-                        })
-                        .transpose()?;
-                    let mut rows = changes.between(old, tree, paths)?;
-                    if !paths.is_empty() && rows.is_empty() {
-                        return Ok(None);
-                    }
-                    if similarity.active() {
-                        crate::history_filter::render_classified_history(
-                            self,
-                            &mut changes.objects,
-                            rows,
-                            old,
-                            style,
-                            similarity,
-                        )?
-                    } else if style == HistoryDiff::None {
-                        (CommitDiff::default(), Vec::new())
-                    } else {
-                        let renames = changes.renames(&rows)?;
-                        for (path, rename) in &renames {
-                            let before = rows.remove(&rename.from).and_then(|row| row.before);
-                            if let Some(row) = rows.get_mut(path) {
-                                row.before = before;
-                            }
-                        }
-                        crate::history_filter::render_history_diff(
-                            &mut changes.objects,
-                            rows,
-                            &renames,
-                            style,
-                            Some(&mut abbreviations),
-                        )?
+        let (diff, files) = if parents.len() > 1 {
+            // The caller renders the intersection of all parents.
+            (CommitDiff::default(), Vec::new())
+        } else if filter.is_some()
+            || (!similarity.active()
+                && matches!(
+                    style,
+                    HistoryDiff::Stat | HistoryDiff::StatPatch | HistoryDiff::Patch
+                ))
+        {
+            let report = self.selected_commit_diff(
+                id,
+                &parents,
+                selection,
+                abbreviation,
+                Default::default(),
+            )?;
+            if (filter.is_some() || !paths.is_empty()) && report.entries.is_empty() {
+                return Ok(None);
+            }
+            let files = if matches!(style, HistoryDiff::NameOnly | HistoryDiff::NameStatus) {
+                report
+                    .entries
+                    .into_iter()
+                    .map(|change| FileChange {
+                        path: change.path,
+                        status: change.code,
+                        score: change
+                            .rename
+                            .as_ref()
+                            .map(|pair| pair.score)
+                            .or(change.dissimilarity)
+                            .unwrap_or_default(),
+                        before: change.rename.map(|pair| pair.from),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (report.diff, files)
+        } else if style != HistoryDiff::None || !paths.is_empty() {
+            let mut changes = crate::history_filter::TreeChanges::new(self)?;
+            let tree = Commit::parse(&data, self.object_hash())?.tree;
+            let old = parents
+                .first()
+                .map(|id| {
+                    let (_, parent) = changes.objects.read(*id)?;
+                    Ok::<_, Error>(Commit::parse(&parent, self.object_hash())?.tree)
+                })
+                .transpose()?;
+            let mut rows = changes.between(old, tree, paths)?;
+            if !paths.is_empty() && rows.is_empty() {
+                return Ok(None);
+            }
+            if similarity.active() {
+                crate::history_filter::render_classified_history(
+                    self,
+                    &mut changes.objects,
+                    rows,
+                    old,
+                    style,
+                    similarity,
+                )?
+            } else if style == HistoryDiff::None {
+                (CommitDiff::default(), Vec::new())
+            } else {
+                let renames = changes.renames(&rows)?;
+                for (path, rename) in &renames {
+                    let before = rows.remove(&rename.from).and_then(|row| row.before);
+                    if let Some(row) = rows.get_mut(path) {
+                        row.before = before;
                     }
                 }
-            } else {
-                (CommitDiff::default(), Vec::new())
-            };
+                crate::history_filter::render_history_diff(
+                    &mut changes.objects,
+                    rows,
+                    &renames,
+                    style,
+                    Some(&mut abbreviations),
+                )?
+            }
+        } else {
+            (CommitDiff::default(), Vec::new())
+        };
         Ok(Some(HistoryEntry {
             id,
             abbreviation: abbreviations.abbreviate(id)?,

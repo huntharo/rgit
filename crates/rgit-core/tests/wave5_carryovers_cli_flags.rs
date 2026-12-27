@@ -60,3 +60,35 @@ fn bare_attribute_tree_and_blame_origins_are_independent_of_the_checkout() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn status_filter_matches_an_independent_subset_model() -> Result {
+    use rgit_core::diff_options::DiffFilter;
+    let statuses = b"ACDMRTUXB";
+    for spelling in [
+        "M", "R", "AM", "d", "dr", "ADm", "R*", "D*", "CMT", "ab", "T", "u",
+    ] {
+        let filter = DiffFilter::parse(spelling)?;
+        let predicate = |code: &u8| {
+            let included = !spelling.bytes().any(|b| b.is_ascii_uppercase())
+                || spelling.as_bytes().contains(code);
+            included && !spelling.as_bytes().contains(&code.to_ascii_lowercase())
+        };
+        for mask in 0..1 << statuses.len() {
+            let mut rows: Vec<_> = statuses
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &code)| (mask & (1 << i) != 0).then_some(code))
+                .collect();
+            let expected = if spelling.contains('*') && rows.iter().any(predicate) {
+                rows.clone()
+            } else {
+                rows.iter().copied().filter(predicate).collect()
+            };
+            filter.retain(&mut rows, |&code| code);
+            assert_eq!(rows, expected, "{spelling} {mask}");
+        }
+    }
+    assert!(DiffFilter::parse("Z").is_err());
+    Ok(())
+}

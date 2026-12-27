@@ -231,6 +231,8 @@ pub struct DiffTreeArgs {
 #[derive(Args)]
 #[group(skip)]
 struct DiffTreeMode {
+    #[command(flatten)]
+    filter: crate::diff_cli::DiffFilterArgs,
     #[arg(short = 'r')]
     recursive: bool,
     #[arg(long)]
@@ -1051,7 +1053,7 @@ fn combined_output(
     parents: &[ObjectId],
     options: &TreeDiffOptions<'_>,
     output: &DiffOutput,
-    dense: bool,
+    (dense, filter): (bool, Option<&rgit_core::diff_options::DiffFilter>),
     show: Option<&crate::daily::ShowTargets>,
 ) -> Result<Option<Vec<u8>>> {
     use rgit_core::{BStr, DiffSource, diff_options::ContentDiff, log_show::HistoryDiff};
@@ -1063,11 +1065,14 @@ fn combined_output(
     let names_only = summary.name_only || summary.name_status;
     let patch = output.format.patch || dense && !output.stats() && !summary.raw;
     let select_commit = show.is_some() && !options.paths.is_empty();
-    let rows = if !output.stats() || names_only || summary.raw || patch || select_commit {
+    let mut rows = if !output.stats() || names_only || summary.raw || patch || select_commit {
         repo.combined_rows_with_options(rev, &names, options)?
     } else {
         Vec::new()
     };
+    if let Some(filter) = filter {
+        filter.retain_combined(&mut rows);
+    }
     if select_commit && rows.is_empty() {
         return Ok(None);
     }
@@ -1108,27 +1113,33 @@ fn combined_output(
         }
     }
     if output.stats() {
-        let stats =
-            if options.show_trees || options.max_depth.is_some() || options.find_object.is_some() {
-                let diff = repo.diff_tree(
-                    TreeDiffInput::Trees(names[0], rev),
-                    &TreeDiffOptions {
-                        stats: false,
-                        ..*options
-                    },
-                )?;
-                repo.pair_diff(&diff.rows, HistoryDiff::Stat, ContentDiff::default())?
-                    .stats
-            } else {
-                repo.diff_with_options(
-                    DiffSource::Trees(names[0], rev),
-                    options.paths,
-                    HistoryDiff::Stat,
-                    options.renames,
-                )?
-                .1
+        let stats = if filter.is_some()
+            || options.show_trees
+            || options.max_depth.is_some()
+            || options.find_object.is_some()
+        {
+            let mut diff = repo.diff_tree(
+                TreeDiffInput::Trees(names[0], rev),
+                &TreeDiffOptions {
+                    stats: false,
+                    ..*options
+                },
+            )?;
+            if let Some(filter) = filter {
+                filter.retain(&mut diff.rows, |row| row.status);
+            }
+            repo.pair_diff(&diff.rows, HistoryDiff::Stat, ContentDiff::default())?
                 .stats
-            };
+        } else {
+            repo.diff_with_options(
+                DiffSource::Trees(names[0], rev),
+                options.paths,
+                HistoryDiff::Stat,
+                options.renames,
+            )?
+            .1
+            .stats
+        };
         let raw = std::mem::take(out);
         if summary.numstat {
             for stat in &stats {
@@ -1172,6 +1183,7 @@ pub(crate) fn show_combined(
     entry: &rgit_core::log_show::HistoryEntry,
     paths: &[Vec<u8>],
     args: &crate::daily::Show,
+    filter: Option<&rgit_core::diff_options::DiffFilter>,
 ) -> Result<Option<Vec<u8>>> {
     let output = DiffOutput {
         format: DiffFormat {
@@ -1202,7 +1214,7 @@ pub(crate) fn show_combined(
             ..Default::default()
         },
         &output,
-        !args.combined.full,
+        (!args.combined.full, filter),
         Some(&args.targets),
     )
 }
@@ -1213,6 +1225,7 @@ fn diff_tree(
     args: &DiffTreeArgs,
     out: &mut impl Write,
 ) -> Result<u8> {
+    let filter = args.mode.filter.parse()?;
     let paths = investigation::pathspecs(repo, directory, &args.input.paths)?;
     let options = TreeDiffOptions {
         max_depth: args
@@ -1231,8 +1244,13 @@ fn diff_tree(
             || args.output.format.patch,
         stats: args.output.stats() && !args.status.quiet,
         root: args.mode.root,
-        renames: args.mode.rename,
-        similarity: args.similarity.options()?,
+        // Quiet comparison tests the original add/delete pairs even with -M.
+        renames: args.mode.rename.filter(|_| !args.status.quiet),
+        similarity: if args.status.quiet {
+            Default::default()
+        } else {
+            args.similarity.options()?
+        },
         show_trees: args.input.show_trees || args.input.find_object.is_some(),
         find_object: args
             .input
@@ -1241,6 +1259,13 @@ fn diff_tree(
             .map(|arg| -> Result<_> { Ok(repo.resolve(os_bytes(arg)?)?) })
             .transpose()?,
         paths: &paths,
+    };
+    let tree = |input: TreeDiffInput<'_>| -> Result<TreeDiff> {
+        let mut diff = repo.diff_tree(input, &options)?;
+        if let Some(filter) = &filter {
+            filter.retain(&mut diff.rows, |row| row.status);
+        }
+        Ok(diff)
     };
     if args.input.combined || args.input.cc || args.input.format.is_some() {
         let [commit] = args.input.revisions.as_slice() else {
@@ -1260,13 +1285,13 @@ fn diff_tree(
                 &parents,
                 &options,
                 &args.output,
-                args.input.cc,
+                (args.input.cc, filter.as_ref()),
                 None,
             )?
             .unwrap_or_default();
             !listing.is_empty()
         } else {
-            let mut diff = repo.diff_tree(TreeDiffInput::Commit(rev), &options)?;
+            let mut diff = tree(TreeDiffInput::Commit(rev))?;
             diff.header.clear();
             print_tree(repo, diff, args, &mut listing)?
         };
@@ -1337,20 +1362,17 @@ fn diff_tree(
     let mut changed = match revisions {
         [old, new] => print_tree(
             repo,
-            repo.diff_tree(
-                if args.mode.reverse {
-                    TreeDiffInput::Trees(os_bytes(new)?, os_bytes(old)?)
-                } else {
-                    TreeDiffInput::Trees(os_bytes(old)?, os_bytes(new)?)
-                },
-                &options,
-            )?,
+            tree(if args.mode.reverse {
+                TreeDiffInput::Trees(os_bytes(new)?, os_bytes(old)?)
+            } else {
+                TreeDiffInput::Trees(os_bytes(old)?, os_bytes(new)?)
+            })?,
             args,
             out,
         )?,
         [commit] => print_tree(
             repo,
-            repo.diff_tree(TreeDiffInput::Commit(os_bytes(commit)?), &options)?,
+            tree(TreeDiffInput::Commit(os_bytes(commit)?))?,
             args,
             out,
         )?,
@@ -1383,12 +1405,7 @@ fn diff_tree(
             let ids = std::iter::once(Ok(first))
                 .chain(words.map(ObjectId::from_hex))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            changed |= print_tree(
-                repo,
-                repo.diff_tree(TreeDiffInput::Stdin(&ids), &options)?,
-                args,
-                out,
-            )?;
+            changed |= print_tree(repo, tree(TreeDiffInput::Stdin(&ids))?, args, out)?;
             out.flush()?;
         }
     }
@@ -1456,6 +1473,7 @@ pub(crate) fn show_pairs(
     entry: &rgit_core::log_show::HistoryEntry,
     args: &crate::daily::Show,
     paths: &[Vec<u8>],
+    filter: Option<&rgit_core::diff_options::DiffFilter>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     use rgit_core::log_show::HistoryDiff;
@@ -1500,7 +1518,7 @@ pub(crate) fn show_pairs(
                 auto_abbrev: args.pretty.abbrev().is_none(),
                 ..Default::default()
             },
-            filter: &Default::default(),
+            filter: filter.unwrap_or(&Default::default()),
             order: Default::default(),
             raw: true,
             check: false,
