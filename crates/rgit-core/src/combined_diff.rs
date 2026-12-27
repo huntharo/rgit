@@ -336,6 +336,80 @@ impl CombinedRow {
     }
 }
 
+/// After the first parent, only paths still in the intersection can
+/// contribute rows. A topic branch can be thousands of unrelated changes
+/// behind the first parent. Read just its directories containing candidates.
+fn intersect_parent(
+    walk: &mut crate::history_filter::TreeChanges,
+    tree: crate::ObjectId,
+    common: &mut std::collections::BTreeMap<Vec<u8>, CombinedRow>,
+    renames: bool,
+) -> Result<bool, crate::Error> {
+    use crate::inspection::{decode_tree, tree_mode_bits};
+    use std::ops::Bound::{Included, Unbounded};
+
+    let mut found = std::collections::BTreeMap::new();
+    let mut pending = vec![(Vec::new(), tree)];
+    let mut entries = 0usize;
+    while let Some((mut path, id)) = pending.pop() {
+        let data = walk.read_tree(id)?;
+        let rows = decode_tree(&data, tree.kind())?;
+        entries = entries.saturating_add(rows.len());
+        if entries > 16_000_000 {
+            return Err(crate::Error::GraphLimit {
+                resource: "history tree entries",
+                limit: 16_000_000,
+            });
+        }
+        let prefix = path.len();
+        for entry in rows {
+            path.truncate(prefix);
+            path.extend_from_slice(entry.name);
+            if entry.mode == rgit_kernel::tree::TreeMode::Tree {
+                path.push(b'/');
+                if common
+                    .range::<[u8], _>((Included(path.as_slice()), Unbounded))
+                    .next()
+                    .is_some_and(|(key, _)| key.starts_with(&path))
+                {
+                    pending.push((path.clone(), entry.oid.into()));
+                }
+            } else if common.contains_key(&path) {
+                found.insert(
+                    path.clone(),
+                    crate::IndexEntry {
+                        path: path.clone(),
+                        mode: tree_mode_bits(entry.mode),
+                        id: entry.oid.into(),
+                        stage: 0,
+                        assume_unchanged: false,
+                        skip_worktree: false,
+                        intent_to_add: false,
+                    },
+                );
+            }
+        }
+    }
+    // An addition or deletion might be paired with a path outside the
+    // intersection. Leave the candidates intact for full rename detection.
+    if renames
+        && common
+            .iter()
+            .any(|(path, row)| found.contains_key(path) != row.result.is_some())
+    {
+        return Ok(false);
+    }
+    common.retain(|path, row| {
+        let old = found.remove(path);
+        if old == row.result {
+            return false;
+        }
+        row.parents.push(old);
+        true
+    });
+    Ok(true)
+}
+
 impl crate::Repository {
     /// The parents of a commit, in order.
     pub fn commit_parents(
@@ -432,6 +506,15 @@ impl crate::Repository {
         let mut common = std::collections::BTreeMap::<Vec<u8>, CombinedRow>::new();
         for (index, parent) in parents.iter().enumerate() {
             let before = walk.objects.tree_id(self.resolve(parent)?, hash)?;
+            if before == tree {
+                return Ok(Vec::new());
+            }
+            if index > 0 && intersect_parent(&mut walk, before, &mut common, renames.is_some())? {
+                if common.is_empty() {
+                    break;
+                }
+                continue;
+            }
             let mut changes = walk.between_with(Some(before), tree, &specs)?;
             if let Some(threshold) = renames {
                 // Rename pairing precedes intersection. A moved path can

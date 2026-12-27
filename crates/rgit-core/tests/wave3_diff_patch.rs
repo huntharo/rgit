@@ -4,8 +4,9 @@ use rgit_core::{BStr, Repository, measure_status_perf};
 use std::{io::Write, process::Stdio};
 
 #[test]
-fn single_mail_patch_prunes_unchanged_subtrees() -> Result {
+fn mail_and_combined_diffs_prune_unrelated_subtrees() -> Result {
     let mut baseline = None;
+    let mut combined_baseline = None;
     for width in [10, 100, 1000] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -28,6 +29,12 @@ fn single_mail_patch_prunes_unchanged_subtrees() -> Result {
                 input,
                 "commit refs/heads/main\ncommitter Test <t@example.org> 1700000001 +0000\ndata 4\nnext\nfrom :1\nM 100644 inline edit\ndata 4\nnew\n\n"
             )?;
+            // This parent predates the entire static/ subtree. It differs
+            // everywhere, but only edit differs from the first parent too.
+            writeln!(
+                input,
+                "commit refs/heads/topic\ncommitter Test <t@example.org> 1700000002 +0000\ndata 4\nside\nM 100644 inline edit\ndata 4\nalt\n\n"
+            )?;
         }
         assert!(import.wait()?.success());
         let repo = Repository::discover_scripting(root)?;
@@ -42,6 +49,27 @@ fn single_mail_patch_prunes_unchanged_subtrees() -> Result {
         let reads = work.tree_reads;
         assert_eq!(reads, *baseline.get_or_insert(reads), "width={width}");
         assert!((2..=4).contains(&reads), "width={width} {work:?}");
+        for renames in [None, Some(50)] {
+            let (rows, work) = measure_status_perf(|| {
+                repo.combined_rows(
+                    BStr::new(b"HEAD"),
+                    &[BStr::new(b"HEAD^"), BStr::new(b"topic")],
+                    &[],
+                    renames,
+                )
+            });
+            let rows = rows?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].path(), b"edit");
+            assert_eq!(rows[0].statuses().collect::<Vec<_>>(), b"MM");
+            let reads = work.tree_reads;
+            assert_eq!(
+                reads,
+                *combined_baseline.get_or_insert(reads),
+                "width={width}"
+            );
+            assert!((3..=5).contains(&reads), "width={width} {work:?}");
+        }
     }
     Ok(())
 }
