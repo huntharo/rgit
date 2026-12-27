@@ -23,6 +23,42 @@ roots. The commit proof covers the savings subtraction; the ratio threshold
 and window-pair product remain Rust oracle obligations. See the
 `REQ-PACK-PLAN-*` and `REQ-PACK-DELTA-*` ledger rows for exact evidence.
 
+## Tier 2 Linux evidence
+
+On 2026-12-27, native x86-64 Linux verification ran on Boat with Rust
+1.100.1 and cargo-anneal 0.2.0-alpha.16. Both the clean baseline and the
+baseline rerun after mutations passed `cargo anneal verify`, strict
+`cargo anneal inspect`, and `check_receipt.py`. The receipts bind to the
+Rust and Anneal inputs in `dbae414c`; the downloaded proof/specification
+artifacts were also compared byte-for-byte with the local checkout.
+
+Both receipts report 78 selected roots, empty taints, Linux bubblewrap
+containment, successful `con-ron` replay of 6,460 declarations, zero `sorry`,
+and only `Quot.sound` and `propext`. Inspection checked exactly 83 artifacts
+per run with unknown fields denied. Receipt SHA-256 values are:
+
+```text
+baseline  236789a24bb699bffd66a491bce905ac3daf7705dfddcce28b478c9f06c34360
+restored  0e58f0b08b76ba092f1a8d80a3863fd97f25ca45e44ba27b33f0718b18fb08eb
+```
+
+The real negative run selected all 15 new mutations in `src/pack/delta.rs`
+and `src/pack/plan.rs`, using two workers. Every mutation returned exit 1
+with an untainted Schema v3 `proof_failed` receipt at its expected proof
+obligation. The downloaded receipts were rechecked against the current
+mutation-site/obligation mapping. No timeout, unsupported MIR, compiler
+error or out-of-memory outcome counted as a negative proof success.
+
+These remain `selected_unit_verified [QUALIFIED]` receipts: Anneal reports
+the general Profile v2 correspondence check as inapplicable and defers
+source-to-deployed-binary correspondence. The scalar proof scope and the
+Rust oracle boundary above still apply.
+
+Raw receipts, both artifact bundles, and logs were retained outside the
+worktree caches under `/tmp/rgit-pack-evidence/linux/`. Earlier diagnostic
+receipts are excluded from this acceptance evidence. The Boat sandbox was
+deleted after evidence retrieval and local binding checks.
+
 ## Tier 3 mutation audit
 
 The audit ran on macOS arm64 with Rust 1.100.1 and cargo-mutants 27.1.0,
