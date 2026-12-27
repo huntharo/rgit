@@ -7,6 +7,7 @@
 //! against one reference. Callers own presentation of the returned rows.
 
 mod divergence;
+mod reachability;
 mod width;
 pub use width::display_width;
 
@@ -16,11 +17,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{
-    BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
+    BStr, Error, ObjectId, ObjectKind, Repository,
     date_format::Date,
     inspection::{IdMap, InspectionObjects, object_link},
     log_show::{Commit, Person, commit_subject, split_message},
-    rev_list::QueryWalk,
     store::{config::Config, glob::wild, refs::Listed},
     trailers,
 };
@@ -1390,47 +1390,20 @@ impl Repository {
                     peeled.push((candidate, commit));
                 }
             }
-            let mut graph = QueryWalk::new(self, GraphLimits::default())?;
-            let mut merged_into =
-                |revisions: &[&BStr]| -> Result<Option<HashSet<ObjectId>>, Error> {
-                    if revisions.is_empty() {
-                        return Ok(None);
-                    }
-                    let roots = revisions
-                        .iter()
-                        .map(|revision| self.commit_id(revision))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(Some(graph.reachable(roots)?))
-                };
-            let merged = merged_into(query.merged)?;
-            let no_merged = merged_into(query.no_merged)?;
             let tips: Vec<_> = peeled.iter().map(|(_, commit)| *commit).collect();
-            let mut containing = |revisions: &[&BStr]| -> Result<Option<HashSet<ObjectId>>, Error> {
-                if revisions.is_empty() {
-                    return Ok(None);
-                }
-                let reached = graph.reachable(tips.iter().copied())?;
-                let mut all = HashSet::new();
-                for revision in revisions {
-                    let target = self.commit_id(revision)?;
-                    all.extend(crate::branch_query::containing_commits(
-                        &graph,
-                        reached.clone(),
-                        target,
-                    )?);
-                }
-                Ok(Some(all))
-            };
-            let contains = containing(query.contains)?;
-            let no_contains = containing(query.no_contains)?;
+            let matching = self.matching_ref_tips(
+                &tips,
+                &mut objects,
+                [
+                    query.merged,
+                    query.no_merged,
+                    query.contains,
+                    query.no_contains,
+                ],
+            )?;
             candidates = peeled
                 .into_iter()
-                .filter(|(_, commit)| {
-                    merged.as_ref().is_none_or(|set| set.contains(commit))
-                        && no_merged.as_ref().is_none_or(|set| !set.contains(commit))
-                        && contains.as_ref().is_none_or(|set| set.contains(commit))
-                        && no_contains.as_ref().is_none_or(|set| !set.contains(commit))
-                })
+                .filter(|(_, commit)| matching.contains(commit))
                 .map(|(candidate, _)| candidate)
                 .collect();
         }

@@ -1,11 +1,11 @@
 //! Branch selection and tracking configuration shared by revision and ref workflows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::{
-    BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
+    BStr, Error, ObjectId, ObjectKind, Repository,
+    inspection::InspectionObjects,
     log_show::{commit_subject, split_message},
-    rev_list::QueryWalk,
     store::{config::Config, glob::wild, odb::ReadSession},
 };
 
@@ -126,37 +126,35 @@ impl Repository {
             }
         }
 
-        let mut graph = QueryWalk::new(self, GraphLimits::default())?;
-        let merged = options
-            .merged
-            .map(|(revision, select)| {
-                let root = self.commit_id(revision)?;
-                graph.reachable([root]).map(|commits| (commits, select))
-            })
-            .transpose()?;
-        let contains = options
-            .contains
-            .map(|revision| {
-                let target = self.commit_id(revision)?;
-                let reached = graph.reachable(candidates.iter().map(|item| item.2))?;
-                containing_commits(&graph, reached, target)
-            })
-            .transpose()?;
+        if options.merged.is_some() || options.contains.is_some() {
+            let tips: Vec<_> = candidates.iter().map(|candidate| candidate.2).collect();
+            let merged = options
+                .merged
+                .filter(|&(_, include)| include)
+                .map(|(id, _)| id);
+            let excluded = options
+                .merged
+                .filter(|&(_, include)| !include)
+                .map(|(id, _)| id);
+            let mut objects = InspectionObjects::new(self, &self.common_anchor()?)?;
+            let matching = self.matching_ref_tips(
+                &tips,
+                &mut objects,
+                [
+                    merged.as_slice(),
+                    excluded.as_slice(),
+                    options.contains.as_slice(),
+                    &[],
+                ],
+            )?;
+            candidates.retain(|candidate| matching.contains(&candidate.2));
+        }
 
         let db = self.inner.object_database()?;
         let mut reader = ReadSession::new(&db);
         let mut stats = HashMap::new();
         let mut result = Vec::new();
         for (name, full, id, current, symbolic) in candidates {
-            if merged
-                .as_ref()
-                .is_some_and(|(history, select)| history.contains(&id) != *select)
-                || contains
-                    .as_ref()
-                    .is_some_and(|commits| !commits.contains(&id))
-            {
-                continue;
-            }
             let (subject, tracking) = if options.verbose && symbolic.is_none() {
                 let object = reader.peel(id.oid(), Some(ObjectKind::Commit.kernel()))?.1;
                 let subject = commit_subject(split_message(&object.data)?.1);
@@ -256,35 +254,6 @@ impl Repository {
         };
         Ok([prefix, &label, b")"].concat())
     }
-}
-
-pub(crate) fn containing_commits(
-    graph: &QueryWalk,
-    reached: HashSet<ObjectId>,
-    target: ObjectId,
-) -> Result<HashSet<ObjectId>, Error> {
-    if !reached.contains(&target) {
-        return Ok(HashSet::new());
-    }
-    let mut children = HashMap::<_, Vec<_>>::new();
-    for child in reached {
-        let node = graph.nodes.get(&child).ok_or(Error::GraphCycle)?;
-        for &parent in &node.parents {
-            #[cfg(test)]
-            crate::rev_list::REACHABILITY_WORK.with(|work| work.set(work.get() + 1));
-            children.entry(parent).or_default().push(child);
-        }
-    }
-    let mut pending = vec![target];
-    let mut result = HashSet::new();
-    while let Some(node) = pending.pop() {
-        if result.insert(node)
-            && let Some(next) = children.remove(&node)
-        {
-            pending.extend(next);
-        }
-    }
-    Ok(result)
 }
 
 pub(crate) fn short_ref(full: &[u8]) -> &[u8] {
