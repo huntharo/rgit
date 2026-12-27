@@ -2037,7 +2037,7 @@ enum Check {
     Clean,
     Missing,
     Changed(Version, Option<&'static str>),
-    IndexCrlf(u32, crate::conversion::Conversion, Vec<u8>),
+    IndexCrlf(u32, crate::conversion::Conversion, Vec<u8>, bool),
 }
 
 thread_local! {
@@ -2206,14 +2206,17 @@ impl<'a> ContentChecks<'a> {
             Check::Serial(meta) => return reader.change_row(entry, meta),
             Check::Read { .. } => return reader.change_row(entry, None),
             Check::Changed(version, warning) => (version, warning),
-            Check::IndexCrlf(mode, conversion, data) => {
+            Check::IndexCrlf(mode, conversion, data, size_changed) => {
                 let keep = reader.index_has_crlf(entry)?;
                 let (data, warning) = conversion.clean(data, keep, reader.warnings.is_some())?;
                 let id = hash_object(reader.repo.object_hash(), ObjectKind::Blob, &data)?;
-                (Version { mode, data, id }, warning)
+                (
+                    Version { mode, data, id },
+                    warning.filter(|_| size_changed || id != entry.id),
+                )
             }
         };
-        reader.warn(entry, version.id, warning);
+        reader.warn(entry, warning);
         reader.classify(entry, Some(version))
     }
 
@@ -2254,7 +2257,7 @@ impl<'a> ContentChecks<'a> {
                 *cacheable,
             );
             match slot {
-                Ok(Check::Changed(Version { data, .. }, _) | Check::IndexCrlf(_, _, data)) => {
+                Ok(Check::Changed(Version { data, .. }, _) | Check::IndexCrlf(_, _, data, _)) => {
                     retained += data.capacity();
                 }
                 Err(_) => break,
@@ -2508,6 +2511,7 @@ impl ContentPass<'_, '_> {
         let before = before_read(&file, opened, cacheable)?;
         let mode = regular_mode(self.filemode, opened, entry.mode);
         crate::fsx::read_regular_into(&mut file, opened.len, buffer)?;
+        let size_changed = opened.len != u64::from(entry.stat.size);
         let data = conversion.encoding.decode(std::mem::take(buffer))?;
         let hash = |bytes: &[u8]| hash_object(self.repo.object_hash(), ObjectKind::Blob, bytes);
         let (data, warning, id) = if !conversion.active() {
@@ -2518,7 +2522,7 @@ impl ContentPass<'_, '_> {
             // proves what the indexed bytes contain without opening a blob.
             let id = hash(&data)?;
             if self.replacements || id != entry.id {
-                return Ok(Check::IndexCrlf(mode, conversion, data));
+                return Ok(Check::IndexCrlf(mode, conversion, data, size_changed));
             }
             let len = data.len();
             let (data, warning) = conversion.clean(data, true, self.warnings)?;
@@ -2535,7 +2539,8 @@ impl ContentPass<'_, '_> {
         {
             apfs.record(entry, mode, id, data.len(), &file, before);
         }
-        if mode == entry.mode && id == entry.id {
+        let warning = warning.filter(|_| size_changed || id != entry.id);
+        if mode == entry.mode && id == entry.id && warning.is_none() {
             if data.capacity() <= 1024 * 1024 {
                 *buffer = data;
                 buffer.clear();
@@ -3215,6 +3220,7 @@ impl<'a> WorktreeRead<'a> {
         let changed = || Error::UnsupportedCapability("tracked path changed while opening");
         let mut stat = Stat::default();
         let mut warning = None;
+        let mut size_changed = false;
         #[cfg(target_os = "macos")]
         let mut witness = None;
         let (mode, data) = match target {
@@ -3273,6 +3279,7 @@ impl<'a> WorktreeRead<'a> {
                     };
                     #[cfg(not(target_os = "macos"))]
                     let (data, issue) = self.convert(&mut file, opened.len, entry)?;
+                    size_changed = opened.len != u64::from(entry.stat.size);
                     warning = issue;
                     (mode, data)
                 };
@@ -3294,14 +3301,14 @@ impl<'a> WorktreeRead<'a> {
         if let (Some(apfs), Some((file, before))) = (&mut self.apfs, witness) {
             apfs.record(entry, mode, id, data.len(), &file, before);
         }
-        self.warn(entry, id, warning);
+        // Git also diagnoses a size change which normalizes back to the
+        // indexed bytes. Avoid warning on a clean file reread for verification.
+        self.warn(entry, warning.filter(|_| size_changed || id != entry.id));
         Ok(Some((Version { mode, data, id }, stat)))
     }
 
-    fn warn(&mut self, entry: EntryRef<'_>, id: ObjectId, warning: Option<&'static str>) {
-        if id != entry.id
-            && let (Some(reason), Some(warnings)) = (warning, &mut self.warnings)
-        {
+    fn warn(&mut self, entry: EntryRef<'_>, warning: Option<&'static str>) {
+        if let (Some(reason), Some(warnings)) = (warning, &mut self.warnings) {
             warnings.push((entry.path.to_vec(), reason));
         }
     }

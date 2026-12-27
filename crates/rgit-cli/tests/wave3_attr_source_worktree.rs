@@ -208,3 +208,76 @@ fn selected_filter_fails_closed_only_for_matching_files() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn normalized_clean_diff_retains_line_ending_warning() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
+    fs::write(root.join(".gitattributes"), b"*.txt text\n")?;
+    fs::write(root.join("x.txt"), b"hello\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "rules"])?;
+    fs::write(root.join(".gitattributes"), b"*.txt -text\n")?;
+    for source in ["--attr-source=HEAD", "--attr-source=HEAD^{tree}"] {
+        fs::write(root.join("x.txt"), b"hello\r\n")?;
+        assert!(compare(root, &[source, "diff", "--", "x.txt"], None, 0)?.is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn selected_tree_survives_local_rule_swap_and_retry_after_read_fault() -> Result {
+    use crate::lifecycle_support::crash::{Paused, expect_injected};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"])?;
+    git(root, &["config", "core.safecrlf", "false"])?;
+    let rules = root.join(".gitattributes");
+    let file = root.join("x.txt");
+    fs::write(&rules, b"*.txt text eol=lf\n")?;
+    fs::write(&file, b"base\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "rules"])?;
+    let index = fs::read(root.join(".git/index"))?;
+    let args = ["--attr-source=HEAD", "diff", "--", "x.txt"];
+    let command = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rgit"));
+        c.current_dir(root)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global"));
+        c
+    };
+    for (i, point) in ["inspect.before-info-read", "inspect.before-leaf-open"]
+        .into_iter()
+        .enumerate()
+    {
+        let bytes = format!("edit {i}\r\n");
+        fs::write(&file, &bytes)?;
+        let expected = git_command(root)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(args)
+            .output()?;
+        assert!(expected.status.success() && !expected.stdout.contains(&b'\r'));
+        let failed = command()
+            .env("RGIT_FAILPOINT", format!("{point}:error"))
+            .output()?;
+        expect_injected(&failed, point)?;
+        assert!(failed.stdout.is_empty());
+        let waiting = Paused::spawn(&mut command(), point)?;
+        fs::write(&rules, b"*.txt -text\n")?;
+        let local = git(root, &["diff", "--", "x.txt"])?;
+        assert!(local.stdout.contains(&b'\r'));
+        let resumed = waiting.release()?;
+        assert!(resumed.status.success(), "{resumed:?}");
+        assert_eq!(resumed.stdout, expected.stdout, "{point}");
+        assert_eq!(compare(root, &args, None, 0)?, expected.stdout);
+        assert_eq!(fs::read(&file)?, bytes.as_bytes());
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        fs::write(&rules, b"*.txt text eol=lf\n")?;
+    }
+    Ok(())
+}

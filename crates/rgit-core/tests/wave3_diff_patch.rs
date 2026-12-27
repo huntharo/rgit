@@ -177,3 +177,86 @@ fn combined_large_deletions_share_equal_lines() {
     assert!(hunks.ends_with(b"--2047\n- ours\n -theirs\n"));
     assert_eq!(hunks.iter().filter(|&&c| c == b'\n').count(), 2051);
 }
+
+#[test]
+fn series_and_octopus_read_trees_per_commit_or_parent() -> Result {
+    // Hold the directory layout fixed and vary paths independently of
+    // parents. A point lookup per changed path would reread the same trees.
+    for width in [8, 16, 32] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "--bare", "-b", "main"])?;
+        let mut import = git_command(root)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut stream = import.stdin.take().ok_or("missing stdin")?;
+        for step in 0..=8 {
+            writeln!(
+                stream,
+                "commit refs/heads/main\ncommitter A <a@a> {} +0000\ndata 1\nx",
+                1700000000 + step
+            )?;
+            for i in 0..width {
+                writeln!(stream, "M 100644 inline src/p{i}.c\ndata 2\n{step}\n")?;
+            }
+            writeln!(stream)?;
+        }
+        drop(stream);
+        assert!(import.wait()?.success());
+        let repo = Repository::discover_scripting(root)?;
+        for n in [2, 4, 8] {
+            let (series, work) =
+                measure_status_perf(|| repo.format_patches(Some(BStr::new(b"HEAD")), Some(n)));
+            let series = series?;
+            assert_eq!(series.len(), n);
+            assert!(series.iter().all(|patch| patch.stats.len() == width));
+            let mail_reads = work.tree_reads;
+            assert!((n..=6 * n).contains(&mail_reads), "{n} {width} {work:?}");
+            let names = (1..=n).map(|i| format!("HEAD~{i}")).collect::<Vec<_>>();
+            let parents = names.iter().map(BStr::new).collect::<Vec<_>>();
+            let (rows, work) =
+                measure_status_perf(|| repo.combined_rows(BStr::new(b"HEAD"), &parents, &[], None));
+            let rows = rows?;
+            assert_eq!(rows.len(), width);
+            for row in rows {
+                assert!(row.statuses().eq(std::iter::repeat_n(b'M', n)));
+            }
+            eprintln!(
+                "width {width} count {n} mail {mail_reads} combined {}",
+                work.tree_reads
+            );
+            assert!(
+                (n..=3 * (n + 1)).contains(&work.tree_reads),
+                "{n} {width} {work:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn word_driver_alignment_budget_for_spaced_token_edits() {
+    use rgit_core::diff_options::{WordDriver, WordSegment, alignment_work, word_segments_for};
+    for n in [64, 128, 256] {
+        let source = |value: &str| {
+            (0..n)
+                .map(|i| format!("func_{i}(obj->field_{i}, {value}{i});\n"))
+                .collect::<String>()
+        };
+        let (old, new) = (source("before"), source("after"));
+        let start = alignment_work();
+        let segments = word_segments_for(old.as_bytes(), new.as_bytes(), None, WordDriver::Cpp);
+        let steps = alignment_work() - start;
+        let mut rebuilt = Vec::new();
+        for segment in segments {
+            match segment {
+                WordSegment::Common(bytes) | WordSegment::Added(bytes) => rebuilt.extend(bytes),
+                WordSegment::Removed(_) => {}
+            }
+        }
+        assert_eq!(rebuilt, new.as_bytes());
+        eprintln!("words {n}: {steps}");
+        assert!(steps <= n * 32, "{n} {steps}");
+    }
+}

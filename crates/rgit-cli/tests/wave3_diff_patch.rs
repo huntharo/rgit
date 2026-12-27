@@ -305,3 +305,28 @@ fn mail_wraps_the_sender_and_scales_the_diffstat_to_72_columns() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn plain_mail_needs_only_the_recorded_author() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::write(root.join("src"), b"first\n")?;
+    commit(root, "first")?;
+    fs::write(root.join("src"), b"next\n")?;
+    commit(root, "next")?;
+    let args = ["format-patch", "-1", "--stdout", "--no-signature"];
+    let expected = git(root, &args)?;
+    let actual = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .current_dir(root)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("no-global"))
+        .env_remove("GIT_COMMITTER_NAME")
+        .env_remove("GIT_COMMITTER_EMAIL")
+        .env_remove("EMAIL")
+        .output()?;
+    assert!(actual.status.success(), "{actual:?}");
+    assert_eq!(actual.stdout, expected.stdout);
+    Ok(())
+}

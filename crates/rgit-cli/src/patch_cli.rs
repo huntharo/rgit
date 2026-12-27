@@ -498,8 +498,6 @@ fn format_patch(
         return Ok(());
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let committer =
-        crate::identity_with_stack(&repo, "COMMITTER", now.as_secs().try_into()?, &settings)?;
     let thread = if args.headers.no_thread {
         Thread::None
     } else {
@@ -563,9 +561,20 @@ fn format_patch(
             format!("{prefix} v{version}")
         };
     }
-    let signoff = (args.headers.signoff
-        || !args.headers.no_signoff && config(b"signoff").is_some_and(|value| truthy(&value)))
-    .then(|| {
+    let signoff = args.headers.signoff
+        || !args.headers.no_signoff && config(b"signoff").is_some_and(|value| truthy(&value));
+    // Plain patch mail gets its sender and date from the recorded author.
+    let committer = if cover || signoff || thread != Thread::None {
+        Some(crate::identity_with_stack(
+            &repo,
+            "COMMITTER",
+            now.as_secs().try_into()?,
+            &settings,
+        )?)
+    } else {
+        None
+    };
+    let signoff = committer.as_ref().filter(|_| signoff).map(|committer| {
         let mut line = b"Signed-off-by: ".to_vec();
         line.extend_from_slice(&committer.name);
         line.extend_from_slice(b" <");
@@ -626,7 +635,10 @@ fn format_patch(
         thread,
         in_reply_to: args.headers.in_reply_to.as_deref().map(message_id),
         stamp: now.as_secs(),
-        email: committer.email.clone(),
+        email: committer
+            .as_ref()
+            .map(|who| who.email.clone())
+            .unwrap_or_default(),
         signoff,
         base,
         zero_commit: args.body.zero_commit,
@@ -649,7 +661,7 @@ fn format_patch(
     let mut abbreviations = repo.abbreviations(None)?;
     let mut ids = Vec::new();
     let mut messages = Vec::new();
-    if cover {
+    if let Some(committer) = committer.as_ref().filter(|_| cover) {
         let tip = patches[total - 1].id;
         let id = format!(
             "<cover.{}.git.{}>",
@@ -663,7 +675,7 @@ fn format_patch(
             &patches,
             first_parent,
             tip,
-            &committer,
+            committer,
             headers,
         )?;
         ids.push(id);
