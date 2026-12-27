@@ -98,3 +98,92 @@ fn grep_uses_configured_and_builtin_headings_across_sources() -> Result {
     same(root, &["--attr-source=HEAD", "grep", "-W", "hit"])?;
     Ok(())
 }
+
+#[test]
+fn compact_stat_lifecycle_modes_renames_binary_and_widths() -> Result {
+    // Stage modes directly so the same fixture works without filesystem
+    // symlinks or executable-bit support.
+    for hash in ["sha1", "sha256"] {
+        let dir = repository(hash)?;
+        let root = dir.path();
+        fs::create_dir(root.join("dir"))?;
+        for path in [
+            "gone",
+            "old-exe",
+            "old-link",
+            "to-link",
+            "from-link",
+            "dir/rename",
+            "chmod",
+        ] {
+            fs::write(root.join(path), path)?;
+        }
+        git(root, &["add", "."])?;
+        let mode = |path: &str, mode: &str| -> Result {
+            let id = String::from_utf8(git(root, &["rev-parse", &format!(":{path}")])?.stdout)?;
+            git(
+                root,
+                &[
+                    "update-index",
+                    "--cacheinfo",
+                    &format!("{mode},{},{path}", id.trim()),
+                ],
+            )?;
+            Ok(())
+        };
+        mode("old-exe", "100755")?;
+        mode("old-link", "120000")?;
+        mode("from-link", "120000")?;
+        git(root, &["commit", "-qm", "before"])?;
+        for path in ["gone", "old-link"] {
+            git(root, &["update-index", "--force-remove", path])?;
+        }
+        fs::rename(root.join("dir/rename"), root.join("dir/renamed"))?;
+        git(root, &["update-index", "--force-remove", "dir/rename"])?;
+        fs::write(root.join("new"), "new\n")?;
+        fs::write(root.join("new-exe"), "exe\n")?;
+        fs::write(root.join("new-link"), "link")?;
+        fs::write(root.join("new-bin"), b"\0data")?;
+        fs::write(root.join("empty"), "")?;
+        git(
+            root,
+            &[
+                "add",
+                "dir/renamed",
+                "new",
+                "new-exe",
+                "new-link",
+                "new-bin",
+                "empty",
+            ],
+        )?;
+        for path in ["dir/renamed", "new-exe", "chmod"] {
+            mode(path, "100755")?;
+        }
+        mode("new-link", "120000")?;
+        mode("old-exe", "100644")?;
+        mode("from-link", "100644")?;
+        mode("to-link", "120000")?;
+        same(root, &["diff", "--compact-summary", "--cached"])?;
+        git(root, &["commit", "-qm", "after"])?;
+        git(root, &["repack", "-ad"])?;
+        for options in [
+            &[][..],
+            &["-R"],
+            &["--stat=24,10"],
+            &["--stat-count=3"],
+            &["--stat-width=30", "--stat-graph-width=4"],
+            &["--numstat"],
+            &["-z", "--numstat"],
+            &["--shortstat"],
+            &["--color=always"],
+            &["--summary"],
+        ] {
+            let mut args = vec!["diff", "--compact-summary"];
+            args.extend_from_slice(options);
+            args.push("HEAD^..HEAD");
+            same(root, &args)?;
+        }
+    }
+    Ok(())
+}

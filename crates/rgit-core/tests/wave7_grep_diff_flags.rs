@@ -120,3 +120,44 @@ fn dense_hits_classify_each_line_once() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn compact_summary_classifies_both_endpoints() {
+    use rgit_core::{
+        ObjectId,
+        diff_plumbing::{DiffEndpoint, RawDiff},
+        store::HashKind,
+    };
+    let endpoint = |mode| {
+        (mode != 0).then_some(DiffEndpoint {
+            mode,
+            id: ObjectId::null(HashKind::Sha1),
+        })
+    };
+    let modes = [0, 0o100644, 0o100755, 0o120000, 0o160000];
+    let labels = [
+        ["", " (new)", " (new +x)", " (new +l)", " (new)"],
+        [" (gone)", "", " (mode +x)", " (mode +l)", ""],
+        [" (gone)", " (mode -x)", "", " (mode +l)", ""],
+        [" (gone)", " (mode -l)", " (mode -l)", "", " (mode -l)"],
+        [" (gone)", "", "", " (mode +l)", ""],
+    ];
+    for (i, old) in modes.into_iter().enumerate() {
+        for (j, new) in modes.into_iter().enumerate() {
+            let row = RawDiff {
+                path: Vec::new(),
+                from: None,
+                old: endpoint(old),
+                new: endpoint(new),
+                status: b'M',
+                similarity: None,
+                stat: None,
+            };
+            assert_eq!(
+                row.compact_summary(),
+                labels[i][j].as_bytes(),
+                "{old:o} -> {new:o}"
+            );
+        }
+    }
+}

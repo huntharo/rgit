@@ -342,6 +342,8 @@ struct CombinedArgs {
 struct DiffSummaries {
     #[arg(long, conflicts_with="diff_exclusive",num_args=0..=1,require_equals=true,default_missing_value="")]
     stat: Option<String>,
+    #[arg(long, conflicts_with = "diff_exclusive")]
+    compact_summary: bool,
     #[arg(long)]
     stat_name_width: Option<usize>,
     #[arg(long)]
@@ -366,6 +368,12 @@ struct DiffSummaries {
         conflicts_with = "diff_exclusive"
     )]
     patch: bool,
+}
+
+impl DiffSummaries {
+    fn show_stat(&self) -> bool {
+        self.stat.is_some() || self.compact_summary
+    }
 }
 
 #[derive(Args)]
@@ -459,7 +467,7 @@ impl DiffArgs {
         let dirstat = (!self.summaries.dirstat.is_empty())
             .then(|| Dirstat::parse(&self.summaries.dirstat.join(",")))
             .transpose()?;
-        let summaries = self.summaries.stat.is_some()
+        let summaries = self.summaries.show_stat()
             || self.summaries.numstat
             || self.summaries.shortstat
             || self.summaries.summary
@@ -972,7 +980,7 @@ impl DiffArgs {
                 && dirstat
                     .as_ref()
                     .is_some_and(|d| d.mode == DirstatMode::Files)
-                && self.summaries.stat.is_none()
+                && !self.summaries.show_stat()
                 && !self.summaries.numstat
                 && !self.summaries.shortstat
             {
@@ -1146,7 +1154,7 @@ impl DiffArgs {
         // Summary-only output reports metadata without setting Git's
         // change bit. Quiet, statistics and patch output do set it.
         let summary_only = self.summaries.summary
-            && self.summaries.stat.is_none()
+            && !self.summaries.show_stat()
             && !self.summaries.shortstat
             && !self.summaries.numstat
             && !self.summaries.patch
@@ -1252,7 +1260,7 @@ impl DiffArgs {
             return Ok(None);
         }
         let stat_only =
-            self.summaries.stat.is_some() || self.summaries.numstat || self.summaries.shortstat;
+            self.summaries.show_stat() || self.summaries.numstat || self.summaries.shortstat;
         if !self.output.name_only
             && !self.output.name_status
             && !stat_only
@@ -1297,7 +1305,7 @@ impl DiffArgs {
                         }
                     }
                 }
-                if self.summaries.stat.is_some() {
+                if self.summaries.show_stat() {
                     let limits = self.stat_limits()?;
                     pretty::diff_stat(
                         out,
@@ -1411,7 +1419,7 @@ impl DiffArgs {
             .iter()
             .filter_map(|row| (!row.unmerged).then(|| row.stat.clone()).flatten())
             .collect();
-        if self.summaries.stat.is_some() {
+        if self.summaries.show_stat() {
             let mut display_paths = Vec::with_capacity(stats.rows.len());
             for row in &stats.rows {
                 let mut rendered = Vec::new();
@@ -1589,14 +1597,16 @@ impl DiffArgs {
             .word_diff
             .as_deref()
             .is_some_and(|mode| mode != "none");
-        if self.summaries.stat.is_some()
+        if self.summaries.show_stat()
             || (!self.summaries.shortstat
                 && !self.summaries.numstat
                 && !self.summaries.summary
                 && self.summaries.dirstat.is_empty()
                 && !word_diff)
         {
-            if color && !report.diff.patch.is_empty() {
+            if self.summaries.compact_summary {
+                compact_stat(out, report, color, self.stat_limits()?)?;
+            } else if color && !report.diff.patch.is_empty() {
                 colored_patch(out, &report.diff.patch, moved)?;
                 pretty::diff_colored(
                     out,
@@ -1636,10 +1646,134 @@ impl DiffArgs {
             write_entry_path(out, &stat.path, true, false)?;
         } else {
             pretty::stat_path(out, stat.from.as_deref(), &stat.path)?;
+            // Only a rename/copy uses the prepared display label here.
+            if self.summaries.compact_summary && stat.from.is_some() {
+                out.write_all(row.compact_summary())?;
+            }
             out.write_all(b"\n")?;
         }
         Ok(())
     }
+}
+
+/// Compact labels follow the quoted or collapsed path. Include them in
+/// the width calculation and truncate the whole label as one column.
+fn compact_stat(
+    out: &mut impl Write,
+    report: &DiffReport,
+    color: bool,
+    limits: pretty::StatLimits,
+) -> Result<()> {
+    let stats = &report.diff.stats;
+    let count = limits.count.filter(|&c| c != 0).unwrap_or(stats.len());
+    let mut names = Vec::new();
+    let (mut digits, mut longest, mut binary) = (1, 0, 0);
+    for (row, stat) in report
+        .raw
+        .iter()
+        .filter_map(|row| Some((row, row.stat.as_ref()?)))
+        .take(count)
+    {
+        let mut name = Vec::new();
+        pretty::stat_path(&mut name, stat.from.as_deref(), &stat.path)?;
+        name.extend_from_slice(row.compact_summary());
+        names.push(name);
+        if let Some((old, new)) = stat.binary_sizes {
+            digits = digits.max(3);
+            if !stat.unchanged_binary {
+                binary = binary.max(format!("{old} -> {new} bytes").len());
+            }
+        } else {
+            longest = longest.max(stat.insertions + stat.deletions);
+        }
+    }
+    digits = digits.max(longest.to_string().len());
+    let width = limits
+        .width
+        .filter(|&n| n > 0)
+        .unwrap_or(80)
+        .max(digits + 22);
+    let available = width - digits - 6;
+    let requested = names
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .min(limits.name.filter(|&n| n > 0).unwrap_or(usize::MAX));
+    let preferred = width - width.saturating_mul(3) / 8;
+    let limit = limits.graph.filter(|&n| n > 0).unwrap_or(usize::MAX);
+    let graph = longest.max(binary).min(limit);
+    let name_width = if graph <= available.saturating_sub(requested.min(preferred)) {
+        requested.min(available - graph)
+    } else {
+        requested.min(preferred).min(available - graph.min(6))
+    };
+    let cap = (available - name_width).min(limit);
+    let scale = |lines: usize| {
+        if longest <= cap || lines == 0 {
+            lines
+        } else {
+            1 + lines.saturating_mul(cap - 1) / longest
+        }
+    };
+    for (name, stat) in names.iter().zip(stats) {
+        out.write_all(b" ")?;
+        let used = if name.len() > name_width {
+            out.write_all(b"...")?;
+            let tail = &name[name.len() - name_width.saturating_sub(3)..];
+            let suffix = tail
+                .iter()
+                .position(|&b| b == b'/')
+                .map_or(tail, |i| &tail[i..]);
+            out.write_all(suffix)?;
+            3 + suffix.len()
+        } else {
+            out.write_all(name)?;
+            name.len()
+        };
+        write!(
+            out,
+            "{:width$} | ",
+            "",
+            width = name_width.saturating_sub(used)
+        )?;
+        let red = color.then_some(b"\x1b[31m".as_slice());
+        let green = color.then_some(b"\x1b[32m".as_slice());
+        if let Some((old, new)) = stat.binary_sizes {
+            write!(out, "{:>digits$}", "Bin")?;
+            if !stat.unchanged_binary {
+                out.write_all(b" ")?;
+                crate::terminal::paint(out, red, old.to_string().as_bytes())?;
+                out.write_all(b" -> ")?;
+                crate::terminal::paint(out, green, new.to_string().as_bytes())?;
+                out.write_all(b" bytes")?;
+            }
+        } else {
+            let total = stat.insertions + stat.deletions;
+            write!(out, "{total:>digits$}")?;
+            if total != 0 {
+                out.write_all(b" ")?;
+                let smaller = scale(stat.insertions.min(stat.deletions));
+                let larger = scale(total).saturating_sub(smaller).max(1);
+                let (plus, minus) = if stat.insertions >= stat.deletions {
+                    (larger, smaller)
+                } else {
+                    (smaller, larger)
+                };
+                if plus != 0 {
+                    crate::terminal::paint(out, green, &vec![b'+'; plus])?;
+                }
+                if minus != 0 {
+                    crate::terminal::paint(out, red, &vec![b'-'; minus])?;
+                }
+            }
+        }
+        writeln!(out)?;
+    }
+    if stats.len() > count {
+        writeln!(out, " ...")?;
+    }
+    pretty::shortstat(out, stats)
 }
 
 /// Resolved ANSI styles for the 8 `color.diff.*Moved*` config slots.
