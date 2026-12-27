@@ -275,6 +275,23 @@ noncomputable def returnsWords (p : Program) (identity : String) (result : Nat �
         q.args = [word a, word b] ∧
         returns (entryProgForBody p id) q (result a b)
 
+def copySpan (available size : Nat) : Val := word (if size ≤ available then size else 0)
+
+def crossPathSlack (parent height : Nat) : Val :=
+  word (if parent + height + 1 < 256 then parent + height + 1 else 0)
+
+def insertOpcode (n : Nat) : Val := .bool (decide (1 ≤ n ∧ n ≤ 127))
+
+def versionChar (n : Nat) : Val :=
+  .bool (decide ((48 ≤ n ∧ n ≤ 57) ∨ (65 ≤ n ∧ n ≤ 90) ∨
+    (97 ≤ n ∧ n ≤ 122) ∨ n = 46 ∨ n = 45 ∨ n = 95 ∨ n = 43))
+
+def commitSavings (full delta : Nat) : Val :=
+  word (if delta < full then full - delta else 0)
+
+def emitKindSlot (n : Nat) : Val :=
+  byte (if n = 0 then 3 else if n = 1 then 2 else if n = 3 then 1 else 0)
+
 noncomputable def specs : SpecsV2 :=
   ⟨fun _ _ => True, fun p =>
     returnsByteFunction p "rust-path-v1::bundle::capability_delimiter" bundleDelimiter ∧
@@ -311,7 +328,14 @@ noncomputable def specs : SpecsV2 :=
     returnsWords p "rust-path-v1::pack::checked_delta_base" deltaBase ∧
     returnsWords p "rust-path-v1::pack::checked_offset_digit" offsetDigit ∧
     returnsWords p "rust-path-v1::pack::checked_size_digit" sizeDigit ∧
+    returnsWords p "rust-path-v1::pack::delta::checked_copy_span" copySpan ∧
+    returnsByteFunction p "rust-path-v1::pack::delta::insert_opcode" insertOpcode ∧
     returnsByteFunction p "rust-path-v1::pack::entry_type" packType ∧
+    returnsWords p "rust-path-v1::pack::plan::checked_commit_savings" commitSavings ∧
+    returnsWords p "rust-path-v1::pack::plan::checked_cross_path_slack" crossPathSlack ∧
+    returnsWords p "rust-path-v1::pack::plan::checked_window_bound" clampLevel ∧
+    returnsByteFunction p "rust-path-v1::pack::plan::emit_kind_slot" emitKindSlot ∧
+    returnsByteFunction p "rust-path-v1::pack::plan::is_valid_version_char" versionChar ∧
     returnsByteFunction p "rust-path-v1::pack::size_nibble" packSizeNibble ∧
     returnsByteFunction p "rust-path-v1::pack::valid_size_shift" validSizeShift ∧
     returnsByteFunction p "rust-path-v1::pack::varint_continues" packContinues ∧

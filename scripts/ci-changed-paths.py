@@ -569,7 +569,12 @@ def self_test():
         # Verified sources select their own mutants and those of their importers.
         ("anneal", [KERNEL + "src/oid.rs"],
          (True, ["src/commit_graph.rs", "src/index.rs", "src/merge.rs", "src/oid.rs",
+                 "src/pack/delta.rs", "src/pack/plan.rs",
                  "src/resolve_undo.rs", "src/tree.rs", "src/write_plan.rs"])),
+        # Nested pack sources have mutants too; the planner imports delta helpers.
+        ("anneal", [KERNEL + "src/pack/delta.rs"],
+         (True, ["src/pack/delta.rs", "src/pack/plan.rs"])),
+        ("anneal", [KERNEL + "src/pack/plan.rs"], (True, ["src/pack/plan.rs"])),
         ("anneal", [KERNEL + "src/path.rs"],
          (True, ["src/index.rs", "src/path.rs", "src/tree.rs", "src/write_plan.rs"])),
         ("anneal", [KERNEL + "src/merge.rs", KERNEL + "src/path.rs"],

@@ -11163,6 +11163,274 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/merge_identity_gating.rs::merge_identity_gating_matches_git_across_modes"
+    },
+    "REQ-PACK-PLAN-001": {
+      "statement": "Exact successor depths and checked per-node role/global caps imply an acyclic depth-bounded delta forest.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Forest.validation_sound",
+      "notes": "Standalone model; array traversal, operand decoding and allocation effects are connected by the Rust MBT/DST and model-bridge rows, not claimed as MIR refinements of the full loops."
+    },
+    "REQ-PACK-PLAN-002": {
+      "statement": "Adding a strictly forward canonical edge preserves acyclicity when every existing edge respects the same rank.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Forest.attachment_acyclic",
+      "notes": "Standalone model; array traversal, operand decoding and allocation effects are connected by the Rust MBT/DST and model-bridge rows, not claimed as MIR refinements of the full loops."
+    },
+    "REQ-PACK-PLAN-003": {
+      "statement": "Accepted Stage-4 slack computes parent depth plus one and bounds both the root and deepest descendant without byte overflow.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Forest.slack_sound",
+      "notes": "Standalone model; array traversal, operand decoding and allocation effects are connected by the Rust MBT/DST and model-bridge rows, not claimed as MIR refinements of the full loops."
+    },
+    "REQ-PACK-PLAN-004": {
+      "statement": "Given valid subtree height and residual per-descendant role caps, accepted root slack preserves every descendant role and global depth cap.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Forest.descendant_caps",
+      "notes": "Standalone model; array traversal, operand decoding and allocation effects are connected by the Rust MBT/DST and model-bridge rows, not claimed as MIR refinements of the full loops."
+    },
+    "REQ-PACK-PLAN-005": {
+      "statement": "A strict base-before-target position certificate orders every transitive descendant after its base.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Forest.emission_order",
+      "notes": "Standalone model; array traversal, operand decoding and allocation effects are connected by the Rust MBT/DST and model-bridge rows, not claimed as MIR refinements of the full loops."
+    },
+    "REQ-PACK-DELTA-001": {
+      "statement": "A zero raw copy size denotes exactly 65536 bytes.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Delta.shorthand",
+      "notes": "Standalone model; array traversal, operand decoding and allocation effects are connected by the Rust MBT/DST and model-bridge rows, not claimed as MIR refinements of the full loops."
+    },
+    "REQ-PACK-DELTA-002": {
+      "statement": "Accepted copy spans fit offset plus effective size within the base without natural-number subtraction underflow.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Delta.copy_span_sound",
+      "notes": "Standalone model; array traversal, operand decoding and allocation effects are connected by the Rust MBT/DST and model-bridge rows, not claimed as MIR refinements of the full loops."
+    },
+    "REQ-PACK-DELTA-003": {
+      "statement": "Accepted literal commands are nonzero and below 128.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Delta.insert_framing",
+      "notes": "Standalone model; array traversal, operand decoding and allocation effects are connected by the Rust MBT/DST and model-bridge rows, not claimed as MIR refinements of the full loops."
+    },
+    "REQ-PACK-DELTA-004": {
+      "statement": "A successful header digit step preserves the exact positional value within the 64-bit word range, assuming the low-bit accumulator invariant.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Delta.header_step_sound",
+      "notes": "Standalone model; array traversal, operand decoding and allocation effects are connected by the Rust MBT/DST and model-bridge rows, not claimed as MIR refinements of the full loops."
+    },
+    "REQ-PACK-DELTA-005": {
+      "statement": "Successful modeled bounded delta application matches the declared source and target lengths and respects the caller target limit.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Delta.apply_exact",
+      "notes": "Standalone model; array traversal, operand decoding and allocation effects are connected by the Rust MBT/DST and model-bridge rows, not claimed as MIR refinements of the full loops."
+    },
+    "REQ-PACK-DELTA-101": {
+      "statement": "The scalar guard pack::delta::checked_copy_span returns its specified result for every admitted scalar input, terminates without abort, and preserves caller memory.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::delta::checked_copy_span"
+      ],
+      "notes": "Exact-revision Linux Profile v2 verification, untainted v3 receipt inspection and negative Rust mutations are required; full caller loops remain Rust oracle obligations.",
+      "lean_theorem": "RgitSpec.Pack.Delta.copy_span_sound"
+    },
+    "REQ-PACK-DELTA-102": {
+      "statement": "The scalar guard pack::delta::insert_opcode returns its specified result for every admitted scalar input, terminates without abort, and preserves caller memory.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::delta::insert_opcode"
+      ],
+      "notes": "Exact-revision Linux Profile v2 verification, untainted v3 receipt inspection and negative Rust mutations are required; full caller loops remain Rust oracle obligations.",
+      "lean_theorem": "RgitSpec.Pack.Delta.insert_framing"
+    },
+    "REQ-PACK-PLAN-101": {
+      "statement": "The scalar guard pack::plan::checked_cross_path_slack returns its specified result for every admitted scalar input, terminates without abort, and preserves caller memory.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::plan::checked_cross_path_slack"
+      ],
+      "notes": "Exact-revision Linux Profile v2 verification, untainted v3 receipt inspection and negative Rust mutations are required; full caller loops remain Rust oracle obligations.",
+      "lean_theorem": "RgitSpec.Pack.Forest.slack_sound"
+    },
+    "REQ-PACK-PLAN-102": {
+      "statement": "The scalar guard pack::plan::is_valid_version_char returns its specified result for every admitted scalar input, terminates without abort, and preserves caller memory.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::plan::is_valid_version_char"
+      ],
+      "notes": "Exact-revision Linux Profile v2 verification, untainted v3 receipt inspection and negative Rust mutations are required; full caller loops remain Rust oracle obligations."
+    },
+    "REQ-PACK-PLAN-201": {
+      "statement": "The independent Rust oracle seeded_mbt_multi_group_and_stage4_invariants_and_permutation_determinism exercises the modeled pack contract.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/pack_planner_mbt.rs::seeded_mbt_multi_group_and_stage4_invariants_and_permutation_determinism"
+    },
+    "REQ-PACK-PLAN-202": {
+      "statement": "The independent Rust oracle dst_stage4_subtree_slack_prevents_descendant_role_and_depth_hijack exercises the modeled pack contract.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/pack_planner_dst.rs::dst_stage4_subtree_slack_prevents_descendant_role_and_depth_hijack"
+    },
+    "REQ-PACK-PLAN-203": {
+      "statement": "The independent Rust oracle dst_role_depth_budgets_hold_across_hostile_chain_and_every_limit exercises the modeled pack contract.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/pack_planner_dst.rs::dst_role_depth_budgets_hold_across_hostile_chain_and_every_limit"
+    },
+    "REQ-PACK-DELTA-201": {
+      "statement": "The independent Rust oracle seeded_mbt_blob_delta_round_trips_random_adversarial_and_large_inputs exercises the modeled pack contract.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/pack_planner_mbt.rs::seeded_mbt_blob_delta_round_trips_random_adversarial_and_large_inputs"
+    },
+    "REQ-PACK-DELTA-202": {
+      "statement": "The independent Rust oracle seeded_mbt_tree_delta_round_trips_sha1_sha256_and_malformed_inputs exercises the modeled pack contract.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/pack_planner_mbt.rs::seeded_mbt_tree_delta_round_trips_sha1_sha256_and_malformed_inputs"
+    },
+    "REQ-PACK-DELTA-203": {
+      "statement": "The independent Rust oracle black_box_git_tree_fixtures_round_trip_sha1_and_sha256 exercises the modeled pack contract.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/pack_planner_mbt.rs::black_box_git_tree_fixtures_round_trip_sha1_and_sha256"
+    },
+    "REQ-PACK-PLAN-103": {
+      "statement": "The commit delta absolute savings guard computes exact positive savings without word underflow; zero denotes an unprofitable delta.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::plan::checked_commit_savings"
+      ],
+      "notes": "Exact-revision Linux MIR receipt and negative mutations required. Relative basis-point and absolute threshold comparisons remain Rust oracle obligations."
+    },
+    "REQ-PACK-PLAN-204": {
+      "statement": "The Rust boundary regression formal_slack_vectors_and_all_byte_sums checks the pack model contract against independent enumerations and Lean vectors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack/plan.rs::formal_slack_vectors_and_all_byte_sums"
+    },
+    "REQ-PACK-PLAN-205": {
+      "statement": "The Rust boundary regression exhaustive_small_forests_match_parent_walk_oracle checks the pack model contract against independent enumerations and Lean vectors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack/plan.rs::exhaustive_small_forests_match_parent_walk_oracle"
+    },
+    "REQ-PACK-PLAN-206": {
+      "statement": "The Rust boundary regression window_pairs_and_emission_slots_match_enumeration checks the pack model contract against independent enumerations and Lean vectors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack/plan.rs::window_pairs_and_emission_slots_match_enumeration"
+    },
+    "REQ-PACK-DELTA-204": {
+      "statement": "The Rust boundary regression formal_copy_insert_vectors_and_operand_framing checks the pack model contract against independent enumerations and Lean vectors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack/delta.rs::formal_copy_insert_vectors_and_operand_framing"
+    },
+    "REQ-PACK-DELTA-205": {
+      "statement": "The Rust boundary regression header_lengths_and_exact_application checks the pack model contract against independent enumerations and Lean vectors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack/delta.rs::header_lengths_and_exact_application"
+    },
+    "REQ-PACK-DELTA-206": {
+      "statement": "The Rust boundary regression tree_name_and_entry_framing_matrix checks the pack model contract against independent enumerations and Lean vectors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack/delta.rs::tree_name_and_entry_framing_matrix"
+    },
+    "REQ-PACK-DELTA-103": {
+      "statement": "Delta header digits use the existing checked positional word guard and shift bound; they preserve the exact little-endian payload or reject overflow.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::checked_size_digit",
+        "pack::valid_size_shift"
+      ],
+      "lean_theorem": "RgitSpec.Pack.Delta.header_step_sound",
+      "notes": "Reuse of existing unrestricted-word and exhaustive-byte MIR proofs and negative mutations; read_delta_varint remains a Rust loop covered by decoder regressions."
+    },
+    "REQ-PACK-PLAN-104": {
+      "statement": "The emission slot scalar maps Blob, Tree, Commit and Tag discriminants to 3, 2, 0 and 1, always within the four CSR buckets.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::plan::emit_kind_slot"
+      ],
+      "notes": "Exhaustive byte MIR proof plus enum-to-byte adapter regression required for the exact revision."
+    },
+    "REQ-PACK-PLAN-105": {
+      "statement": "The max_window_pairs scalar clamp returns min(window, n - 1); for n > 1 this makes the subsequent window increment fit the native word.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::plan::checked_window_bound"
+      ],
+      "notes": "Unrestricted word MIR proof for the clamp. Saturating products and the pair-count formula remain Rust enumeration obligations."
+    },
+    "REQ-PACK-DELTA-006": {
+      "statement": "Every copy and insert in a successfully applied delta stream satisfies its base span or literal opcode framing, independently of the final length equality.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Delta.apply_framing"
+    },
+    "REQ-PACK-DELTA-007": {
+      "statement": "A successfully decoded modeled copy contributes exactly its effective size, including the 65536-byte zero-size shorthand.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Delta.copy_chunk_length"
+    },
+    "REQ-PACK-DELTA-008": {
+      "statement": "Copy operand decoding consumes exactly one byte for each selected little-endian operand slot and preserves all remaining input bytes.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Delta.operand_framing",
+      "notes": "The Rust flag extraction is independently checked over all 256 flags for three- and four-slot operands by REQ-PACK-DELTA-204."
+    },
+    "REQ-PACK-DELTA-009": {
+      "statement": "A modeled copy operand with fewer available bytes than selected operand slots is rejected as truncated.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Delta.operand_truncated"
+    },
+    "REQ-PACK-PLAN-207": {
+      "statement": "Forest validation rejects a role-depth violation even when every depth remains below the global limit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack/plan.rs::validation_rejects_role_caps_below_global_cap"
+    },
+    "REQ-PACK-PLAN-208": {
+      "statement": "Cross-path acceptance rejects either invalid endpoint and overflowing descendant depth and counts each rejected proposal independently.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack/plan.rs::cross_path_rejects_each_invalid_endpoint_and_counts_proposals"
+    },
+    "REQ-PACK-PLAN-209": {
+      "statement": "Emission sorts sibling subtrees by size before traversal and rejects cross-kind delta edges.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack/plan.rs::emission_visits_light_child_before_heavy_child"
+    },
+    "REQ-PACK-PLAN-210": {
+      "statement": "Version grouping respects both segment length boundaries, legacy digit-density fallbacks and the complete admitted character alphabet.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack/plan.rs::version_segment_boundary_matrix"
     }
   }
 }

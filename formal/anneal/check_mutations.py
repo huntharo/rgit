@@ -25,6 +25,10 @@ WORD_CERTIFICATES = {
     "pack::checked_delta_base": ("returnsWords", "deltaBase", "checkDeltaBoundary"),
     "pack::checked_offset_digit": ("returnsWords", "offsetDigit", "checkOffsetBoundary"),
     "pack::checked_size_digit": ("returnsWords", "sizeDigit", "checkSizeBoundary"),
+    "pack::delta::checked_copy_span": ("returnsWords", "copySpan", "checkCopySpanBoundary"),
+    "pack::plan::checked_commit_savings": ("returnsWords", "commitSavings", "checkCommitSavingsBoundary"),
+    "pack::plan::checked_cross_path_slack": ("returnsWords", "crossPathSlack", "checkCrossPathSlackBoundary"),
+    "pack::plan::checked_window_bound": ("returnsWords", "clampLevel", "checkWindowBoundBoundary"),
     "pktline::checked_length": ("returnsFourWords", "packetLength", "checkPacketBoundary"),
     "reftable::checked_continuation": ("returnsWords", "continuationValue", "checkContinuationBoundary"),
     "reftable::checked_restart_bytes": ("returnsWords", "restartBytes", "checkRestartBoundary"),
@@ -34,6 +38,21 @@ WORD_CERTIFICATES = {
 # (kernel source, original, replacement, receipt file name). The DAG mutant
 # writes to --receipt-out itself (receipt None); every other receipt sits beside it.
 MUTATIONS = (
+    ("src/pack/plan.rs", "window < limit", "window > limit", "window-order-mutant.json"),
+    ("src/pack/plan.rs", "{ window } else", "{ 0 } else", "window-low-mutant.json"),
+    ("src/pack/plan.rs", "else { limit }", "else { 0 }", "window-high-mutant.json"),
+    ("src/pack/plan.rs", "3 // Blob", "4 // Blob", "emit-slot-mutant.json"),
+    ("src/pack/plan.rs", "delta < full", "delta > full", "savings-order-mutant.json"),
+    ("src/pack/plan.rs", "full - delta", "full + delta", "savings-sub-mutant.json"),
+    ("src/pack/plan.rs", "{ full - delta }", "{ 0 }", "savings-value-mutant.json"),
+    ("src/pack/delta.rs", "size <= available", "size < available", "copy-fit-mutant.json"),
+    ("src/pack/delta.rs", "if size <= available", "if size >= available", "copy-order-mutant.json"),
+    ("src/pack/delta.rs", "{ size } else { 0 }", "{ 0 } else { 0 }", "copy-value-mutant.json"),
+    ("src/pack/delta.rs", "(cmd >= 1)", "(cmd >= 0)", "insert-zero-mutant.json"),
+    ("src/pack/plan.rs", "parent <= 254", "parent < 254", "slack-parent-mutant.json"),
+    ("src/pack/plan.rs", "height <= 254 - parent", "height < 254 - parent", "slack-height-mutant.json"),
+    ("src/pack/plan.rs", "        parent + height + 1\n", "        parent + height + 0\n", "slack-successor-mutant.json"),
+    ("src/pack/plan.rs", "(b == b'+')", "(b == b'/')", "version-char-mutant.json"),
     ("src/bundle.rs", "byte == b'='", "byte == b':'",
      "bundle-delimiter-mutant.json"),
     ("src/bundle.rs", "(byte == b'-')", "(byte == b'_')",
@@ -367,7 +386,8 @@ def check_mutation_coverage(here, request, diagnostics):
     kernel = here / request["compilation"]["source_root"]
     obligations = {}
     for root in request["scope"]["roots"]:
-        module, function = root.split("::")
+        module, function = root.rsplit("::", 1)
+        module = module.replace("::", "/")
         source = f"src/{module}.rs"
         rust = (kernel / source).read_text()
         body = re.search(rf"^(?:pub )?(?:const )?fn {function}\(.*?^}}", rust, re.M | re.S)
@@ -393,7 +413,7 @@ def check_structure(here, request):
     roots = request["scope"]["roots"]
     if roots != sorted(roots):
         raise SystemExit("Anneal assigns body IDs in sorted Rust-path order")
-    root_sources = {f"src/{root.split('::')[0]}.rs" for root in roots}
+    root_sources = {f"src/{root.rsplit('::', 1)[0].replace('::', '/')}.rs" for root in roots}
     mutation_sources = {source for source, _, _, _ in MUTATIONS}
     if missing := sorted(root_sources - mutation_sources):
         raise SystemExit(f"Anneal root modules without a mutant: {', '.join(missing)}")

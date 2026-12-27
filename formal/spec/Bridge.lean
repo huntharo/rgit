@@ -98,3 +98,12 @@ def main : IO Unit := do
           IO.println s!"wplan {supp} H {objs.length} {showOpt exp} {log} {showPlan (WriteLifecycle.Plan.plan supp true objs (.detachedHead exp 4 log))}"
           for req in [false, true] do
             IO.println s!"wplan {supp} R {objs.length} {showOpt exp} {log} {req} {showPlan (WriteLifecycle.Plan.plan supp true objs (.ref refName exp 4 log req))}"
+  for parent in [0, 1, 39, 40, 253, 254, 255] do
+    for height in [0, 1, 2, 39, 40, 254, 255] do
+      for cap in [0, 1, 40, 255] do
+        IO.println s!"pack-slack {parent} {height} {cap} {showOpt (Pack.Forest.crossPathSlack parent height cap 255)}"
+  for cmd in [0:256] do
+    IO.println s!"pack-insert {cmd} {Pack.Delta.insertOpcode cmd}"
+  for offset in [0, 1, 65535, 65536] do
+    for raw in [0, 1, 2, 65535, 65536] do
+      IO.println s!"pack-copy {offset} {raw} {Pack.Delta.copySpan offset raw 65536}"

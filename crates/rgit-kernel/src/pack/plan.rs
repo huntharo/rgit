@@ -398,8 +398,18 @@ pub fn sketch_object(kind: ObjectKind, hash: HashKind, data: &[u8]) -> HybridSke
 }
 
 #[inline]
+#[allow(
+    clippy::manual_range_contains,
+    reason = "Anneal uses scalar MIR comparisons"
+)]
 fn is_valid_version_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+    ((b >= b'0') & (b <= b'9'))
+        | ((b >= b'A') & (b <= b'Z'))
+        | ((b >= b'a') & (b <= b'z'))
+        | (b == b'.')
+        | (b == b'-')
+        | (b == b'_')
+        | (b == b'+')
 }
 
 /// Returns `true` if `body` begins with a dotted numeric version (`major.minor` or longer,
@@ -633,16 +643,25 @@ impl Default for CommitDeltaGate {
     }
 }
 
+/// Absolute savings, with zero representing an unprofitable delta.
+#[allow(
+    clippy::implicit_saturating_sub,
+    reason = "Anneal proves the explicit scalar subtraction guard"
+)]
+const fn checked_commit_savings(full: u64, delta: u64) -> u64 {
+    if delta < full { full - delta } else { 0 }
+}
+
 impl CommitDeltaGate {
     /// Return `true` iff `delta_len` saves at least `min_savings_bytes` AND at least
     /// `min_savings_bps / 10_000` of `full_len`.
     #[inline]
     pub const fn accepts(self, full_len: usize, delta_len: usize) -> bool {
-        if delta_len >= full_len {
+        let saved = checked_commit_savings(full_len as u64, delta_len as u64);
+        if saved == 0 {
             return false;
         }
-        let saved = full_len - delta_len;
-        if saved < self.min_savings_bytes {
+        if saved < self.min_savings_bytes as u64 {
             return false;
         }
         (saved as u128) * 10_000 >= (full_len as u128) * (self.min_savings_bps as u128)
@@ -1627,6 +1646,12 @@ impl CrossPathViewScratch {
     }
 }
 
+/// Clamp the candidate window before computing pair counts. The caller passes
+/// n - 1 only after checking n > 1, so adding one to the result is safe.
+const fn checked_window_bound(window: u64, limit: u64) -> u64 {
+    if window < limit { window } else { limit }
+}
+
 /// Exact maximum number of candidate pair comparisons performed by a sliding
 /// window of width `window` over `n` sorted items.
 #[inline]
@@ -1634,7 +1659,7 @@ const fn max_window_pairs(n: usize, window: usize) -> usize {
     if n <= 1 {
         return 0;
     }
-    let w = if window < n - 1 { window } else { n - 1 };
+    let w = checked_window_bound(window as u64, (n - 1) as u64) as usize;
     let full = n - 1 - w;
     full.saturating_mul(w)
         .saturating_add(w.saturating_mul(w + 1) / 2)
@@ -2229,6 +2254,16 @@ pub struct CrossPathAcceptance {
     pub rejected_order: usize,
 }
 
+/// Lift u8 subtree depth arithmetic to words. Zero denotes overflow;
+/// successful depths are in 1..=255. Role/global caps remain caller checks.
+fn checked_cross_path_slack(parent: u64, height: u64) -> u64 {
+    if parent <= 254 && height <= 254 - parent {
+        parent + height + 1
+    } else {
+        0
+    }
+}
+
 /// Deterministically accept Stage-4 cross-path edges in strict canonical DAG order
 /// `(size DESC, recency ASC, oid ASC)`, re-validating every root's `subtree_height`,
 /// `max_root_depth`, and role budget so NO root or descendant can ever exceed its
@@ -2321,15 +2356,17 @@ pub fn accept_cross_path_edges(
             if accepted {
                 continue;
             }
-            let Some(new_d) = c_depth[base_c as usize].checked_add(1) else {
+            let deepest_desc = checked_cross_path_slack(
+                u64::from(c_depth[base_c as usize]),
+                u64::from(child_root.subtree_height),
+            );
+            if deepest_desc == 0 {
                 rejected_depth += 1;
                 continue;
-            };
-            let Some(deepest_desc) = new_d.checked_add(child_root.subtree_height) else {
-                rejected_depth += 1;
-                continue;
-            };
-            if new_d > child_eff_cap || deepest_desc > budgets.max_depth {
+            }
+            // The checked slack proves both sums fit in a byte.
+            let new_d = c_depth[base_c as usize] + 1;
+            if new_d > child_eff_cap || deepest_desc > u64::from(budgets.max_depth) {
                 rejected_depth += 1;
                 continue;
             }
@@ -2371,12 +2408,15 @@ pub struct EmissionNode {
 }
 
 #[inline]
-const fn emit_kind_slot(kind: ObjectKind) -> usize {
-    match kind {
-        ObjectKind::Commit => 0,
-        ObjectKind::Tag => 1,
-        ObjectKind::Tree => 2,
-        ObjectKind::Blob => 3,
+const fn emit_kind_slot(kind: u8) -> u8 {
+    if kind == 0 {
+        3 // Blob
+    } else if kind == 1 {
+        2 // Tree
+    } else if kind == 3 {
+        1 // Tag
+    } else {
+        0 // Commit, and unused discriminants at the scalar boundary.
     }
 }
 
@@ -2408,7 +2448,10 @@ pub fn compute_emission_order(
     for i in 0..n {
         let p = parent[i];
         if p == NO_PARENT {
-            try_push(&mut roots_by_kind[emit_kind_slot(nodes[i].kind)], i as u32)?;
+            try_push(
+                &mut roots_by_kind[usize::from(emit_kind_slot(nodes[i].kind as u8))],
+                i as u32,
+            )?;
         } else {
             let pu = p as usize;
             if pu >= n {
@@ -2565,6 +2608,294 @@ impl Dsu {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cross_path_rejects_each_invalid_endpoint_and_counts_proposals() -> Result<(), KernelError> {
+        let root = |i, data: &[u8]| CrossPathRoot {
+            oid: test_oid(HashKind::Sha1, i),
+            sketch: sketch_object(ObjectKind::Blob, HashKind::Sha1, data),
+            path: b"path",
+            recency: i,
+            role: ObjectRole::General,
+            subtree_height: 0,
+            max_root_depth: 255,
+        };
+        let mut roots = [root(0, b"long base"), root(1, b"x")];
+        let proposals: Vec<_> = [(2, 0), (1, 2), (2, 2), (0, 0), (0, 1), (1, 0), (1, 0)]
+            .into_iter()
+            .map(|(child, base)| CrossPathProposal {
+                child,
+                base,
+                score: 1,
+            })
+            .collect();
+        let result = accept_cross_path_edges(&roots, &proposals, RoleDepthBudgets::default())?;
+        assert_eq!(result.parent, [NO_PARENT, 0]);
+        assert_eq!(result.depth, [0, 1]);
+        assert_eq!(
+            (
+                result.accepted_edges,
+                result.rejected_order,
+                result.rejected_depth
+            ),
+            (1, 5, 0)
+        );
+        let empty = accept_cross_path_edges(&[], &[], RoleDepthBudgets::default())?;
+        assert!(empty.parent.is_empty() && empty.depth.is_empty());
+        roots[1].subtree_height = 255;
+        let too_deep = accept_cross_path_edges(
+            &roots,
+            &proposals[5..6],
+            RoleDepthBudgets::with_max_depth(255),
+        )?;
+        assert_eq!(too_deep.parent, [NO_PARENT, NO_PARENT]);
+        assert_eq!((too_deep.accepted_edges, too_deep.rejected_depth), (0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn validation_rejects_role_caps_below_global_cap() {
+        for (role, cap) in [
+            (ObjectRole::HeadTree, 0),
+            (ObjectRole::HeadBlob, 1),
+            (ObjectRole::RecentBlob, 2),
+            (ObjectRole::Commit, 4),
+        ] {
+            for depth in 0..=6usize {
+                let mut parent = vec![NO_PARENT; depth + 1];
+                for (i, p) in parent.iter_mut().enumerate().skip(1) {
+                    *p = (i - 1) as u32;
+                }
+                let mut roles = vec![ObjectRole::General; depth + 1];
+                roles[depth] = role;
+                let result = validate_delta_forest(&parent, &roles, RoleDepthBudgets::default());
+                assert_eq!(result.is_ok(), depth <= cap, "{role:?} at {depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn emission_visits_light_child_before_heavy_child() -> Result<(), KernelError> {
+        let nodes: Vec<_> = (0..4)
+            .map(|i| EmissionNode {
+                oid: test_oid(HashKind::Sha1, i),
+                kind: ObjectKind::Blob,
+                role: ObjectRole::General,
+                recency: 0,
+            })
+            .collect();
+        assert_eq!(
+            compute_emission_order(&nodes, &[NO_PARENT, 0, 0, 1])?,
+            [0, 2, 1, 3]
+        );
+        let mut mixed = nodes.clone();
+        mixed[1].kind = ObjectKind::Tree;
+        assert_eq!(
+            compute_emission_order(&mixed, &[NO_PARENT, 0, 0, 1]),
+            Err(KernelError::InvalidGraph)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn version_segment_boundary_matrix() {
+        for length in 0..=64 {
+            let digits = vec![b'1'; length];
+            assert_eq!(is_version_segment(&digits), (2..=48).contains(&length));
+        }
+        for valid in [
+            b"pr-1".as_slice(),
+            b"PR-1",
+            b"v1",
+            b"V1",
+            b"1.2",
+            b"1.2-x",
+            b"12-a",
+            b"v1.2+build",
+            b"1_2",
+            b"1+2",
+            b"1..2",
+            b"123-ab",
+        ] {
+            assert!(is_version_segment(valid), "{valid:?}");
+        }
+        for invalid in [
+            b"pr-".as_slice(),
+            b"PR-",
+            b"pr-a",
+            b"PR-a",
+            b"pr-1a",
+            b"vA",
+            b"VA",
+            b"aa",
+            b"1abc",
+            b"12ab",
+            b"1-a",
+            b"1/2",
+            b"1.\xff",
+            b"V",
+            b"v",
+        ] {
+            assert!(!is_version_segment(invalid), "{invalid:?}");
+        }
+        for byte in 0..=255u8 {
+            let expected = byte.is_ascii_alphanumeric() || b".-_+".contains(&byte);
+            assert_eq!(is_valid_version_char(byte), expected);
+        }
+    }
+
+    #[test]
+    fn formal_slack_vectors_and_all_byte_sums() -> Result<(), &'static str> {
+        for parent in 0..=255u64 {
+            for height in 0..=255u64 {
+                let sum = parent + height + 1;
+                assert_eq!(
+                    checked_cross_path_slack(parent, height),
+                    if sum < 256 { sum } else { 0 }
+                );
+            }
+        }
+        for line in include_str!("../../../../formal/spec/model-vectors.txt").lines() {
+            if let Some(row) = line.strip_prefix("pack-slack ") {
+                let fields: Vec<_> = row.split_whitespace().collect();
+                let p: u64 = fields[0].parse().map_err(|_| "fixture failed")?;
+                let h: u64 = fields[1].parse().map_err(|_| "fixture failed")?;
+                let cap: u64 = fields[2].parse().map_err(|_| "fixture failed")?;
+                let deepest = checked_cross_path_slack(p, h);
+                let actual = if deepest > 0 && p < cap {
+                    Some(p + 1)
+                } else {
+                    None
+                };
+                let expected = if fields[3] == "-" {
+                    None
+                } else {
+                    Some(fields[3].parse().map_err(|_| "fixture failed")?)
+                };
+                assert_eq!(actual, expected, "{row}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exhaustive_small_forests_match_parent_walk_oracle() -> Result<(), &'static str> {
+        let n = 4usize;
+        let roles = [ObjectRole::General; 4];
+        let nodes: Vec<_> = (0..n)
+            .map(|i| EmissionNode {
+                oid: test_oid(HashKind::Sha1, i as u32),
+                kind: ObjectKind::Blob,
+                recency: 0,
+                role: roles[i],
+            })
+            .collect();
+        for code in 0..625usize {
+            let mut digits = code;
+            let parent: Vec<_> = (0..n)
+                .map(|_| {
+                    let p = digits % 5;
+                    digits /= 5;
+                    if p == 4 { NO_PARENT } else { p as u32 }
+                })
+                .collect();
+            let mut depths = vec![0u8; n];
+            let mut cyclic = false;
+            for (i, depth) in depths.iter_mut().enumerate() {
+                let mut seen = [false; 4];
+                let mut cur = i;
+                while parent[cur] != NO_PARENT {
+                    if seen[cur] {
+                        cyclic = true;
+                        break;
+                    }
+                    seen[cur] = true;
+                    *depth += 1;
+                    cur = parent[cur] as usize;
+                }
+            }
+            let budgets = RoleDepthBudgets::with_max_depth(4);
+            let computed = compute_subtree_bounds(&parent, &roles, budgets);
+            let emitted = compute_emission_order(&nodes, &parent);
+            if cyclic {
+                assert_eq!(computed, Err(KernelError::Cycle), "{parent:?}");
+                assert_eq!(emitted, Err(KernelError::Cycle), "{parent:?}");
+                continue;
+            }
+            let bounds = computed.map_err(|_| "fixture failed")?;
+            assert_eq!(bounds.depth, depths);
+            let order = emitted.map_err(|_| "fixture failed")?;
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, [0, 1, 2, 3]);
+            for root in 0..n {
+                let mut height = 0;
+                for descendant in 0..n {
+                    let mut cur = descendant;
+                    while cur != root && parent[cur] != NO_PARENT {
+                        cur = parent[cur] as usize;
+                    }
+                    if cur == root {
+                        height = height.max(depths[descendant] - depths[root]);
+                    }
+                }
+                assert_eq!(bounds.subtree_height[root], height);
+                assert_eq!(bounds.max_root_depth[root], 4 - height);
+                if parent[root] != NO_PARENT {
+                    assert!(
+                        order.iter().position(|&x| x == parent[root])
+                            < order.iter().position(|&x| x == root as u32)
+                    );
+                }
+            }
+            for cap in 0..=4 {
+                let result =
+                    validate_delta_forest(&parent, &roles, RoleDepthBudgets::with_max_depth(cap));
+                assert_eq!(result.is_ok(), depths.iter().all(|&d| d <= cap));
+            }
+        }
+        assert_eq!(
+            compute_subtree_bounds(&[4], &roles[..1], RoleDepthBudgets::default()),
+            Err(KernelError::InvalidGraph)
+        );
+        assert_eq!(
+            compute_emission_order(&nodes[..1], &[4]),
+            Err(KernelError::InvalidGraph)
+        );
+        assert_eq!(
+            compute_emission_order(&nodes, &[]),
+            Err(KernelError::InvalidGraph)
+        );
+        assert_eq!(
+            compute_subtree_bounds(&[], &roles, RoleDepthBudgets::default()),
+            Err(KernelError::InvalidGraph)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn window_pairs_and_emission_slots_match_enumeration() {
+        for n in 0..100usize {
+            for window in 0..105 {
+                let expected = (0..n)
+                    .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
+                    .filter(|&(i, j)| j - i <= window)
+                    .count();
+                assert_eq!(max_window_pairs(n, window), expected);
+            }
+        }
+        for (slot, kind) in [
+            ObjectKind::Commit,
+            ObjectKind::Tag,
+            ObjectKind::Tree,
+            ObjectKind::Blob,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(usize::from(emit_kind_slot(kind as u8)), slot);
+        }
+    }
+
     use super::*;
     use alloc::{format, string::String, vec};
 
@@ -2770,6 +3101,8 @@ mod tests {
         ];
 
         let disc = discover_cross_path_candidates(&roots, CrossPathConfig::default())?;
+        assert_eq!(disc.stats.indexed_roots, roots.len());
+        assert!(disc.stats.estimated_memory_bytes > 0);
         assert!(disc.candidates[1].contains(&2));
         assert!(disc.candidates[0].is_empty());
 

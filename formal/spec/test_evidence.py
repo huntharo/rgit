@@ -74,10 +74,26 @@ class EvidenceTests(unittest.TestCase):
             spec.validate_entries(entries)
 
     def test_missing_site_even_on_scoped_live_run(self):
-        with patch.object(mutations, "MUTATIONS", mutations.MUTATIONS[1:]), patch.object(
+        with patch.object(mutations, "MUTATIONS", tuple(row for row in mutations.MUTATIONS if row[3] != "bundle-delimiter-mutant.json")), patch.object(
             sys, "argv", ["check_mutations.py", "--only-sources", "src/pack.rs"]
         ):
             with self.assertRaisesRegex(SystemExit, "mutation site"):
+                mutations.main()
+
+    def test_nested_pack_roots_resolve_to_nested_source(self):
+        entries = spec.read_ledger((spec.REPO / spec.LEDGER).read_text())
+        row = entries["REQ-PACK-DELTA-101"]
+        row["rust_symbol"] = "crates/rgit-kernel/src/pack/delta.rs::checked_copy_span"
+        spec.validate_entries(entries)
+        row["rust_symbol"] = "crates/rgit-kernel/src/pack.rs::checked_copy_span"
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            spec.validate_entries(entries)
+        without_copy = tuple(row for row in mutations.MUTATIONS
+                             if not (row[3] or "").startswith("copy-"))
+        with patch.object(mutations, "MUTATIONS", without_copy), patch.object(
+            sys, "argv", ["check_mutations.py", "--dry-run"]
+        ):
+            with self.assertRaisesRegex(SystemExit, "mutation sites.*pack::delta::checked_copy_span"):
                 mutations.main()
 
     def test_expected_error_only(self):
