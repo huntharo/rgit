@@ -758,7 +758,7 @@ impl<K: Copy + Eq + Hash> Follow<K> {
 /// Neighboring commits share most of their trees.
 #[derive(Default)]
 pub(super) struct PathMemo {
-    paths: Vec<Vec<u8>>,
+    paths: HashMap<Vec<u8>, usize>,
     recent: EntryMemo,
     older: EntryMemo,
     layouts: HashMap<(usize, usize), TreeLayout>,
@@ -888,11 +888,14 @@ impl TreeChanges {
     ) -> Result<TreeSlot, Error> {
         // Two generations bound the memory for any length of history.
         const GENERATION: usize = 1 << 14;
-        let known = self.memo.paths.iter().position(|known| known == path);
-        let index = known.unwrap_or(self.memo.paths.len());
-        if known.is_none() {
-            self.memo.paths.push(path.to_vec());
-        }
+        // A long rename chain can encounter a new spelling at every step.
+        let index = if let Some(&index) = self.memo.paths.get(path) {
+            index
+        } else {
+            let index = self.memo.paths.len();
+            self.memo.paths.insert(path.to_vec(), index);
+            index
+        };
         let key = (tree, index, name.start);
         if let Some(&slot) = self.memo.recent.get(&key) {
             return Ok(slot);

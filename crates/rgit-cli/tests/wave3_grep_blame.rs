@@ -226,6 +226,19 @@ fn grep_perl_assertions_backrefs_and_priority() -> Result {
         }
     }
     if pcre {
+        for other in [
+            r"(?<=a)b",
+            r"(?<!a)b",
+            r"\bb",
+            r"\Ab",
+            r"(?<=b)c",
+            r"(?<!a)b.*c",
+        ] {
+            compare(
+                root,
+                &["grep", "-P", "-no", "-e", "a", "-e", other, "--", "re"],
+            )?;
+        }
         compare(
             root,
             &[

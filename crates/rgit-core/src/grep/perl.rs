@@ -40,9 +40,11 @@ impl Expr {
                 .iter()
                 .try_fold(0usize, |n, p| n.checked_add(p.width()?)),
             Self::Alternatives(parts) => {
-                let width = parts.first()?.width()?;
-                parts
-                    .iter()
+                // Each parsed group has an Alternatives node, even when
+                // it contains one branch. Visit each child exactly once.
+                let (first, rest) = parts.split_first()?;
+                let width = first.width()?;
+                rest.iter()
                     .all(|p| p.width() == Some(width))
                     .then_some(width)
             }
@@ -211,6 +213,7 @@ pub(super) struct Regex {
     code: Vec<Inst>,
     start: usize,
     unicode: bool,
+    pub(super) restart_window: usize,
 }
 
 impl Regex {
@@ -221,7 +224,24 @@ impl Regex {
             left: MAX_CODE,
         };
         let start = compiler.emit(&expr, 0, 20)?;
+        // Removing a prefix can only change matches whose start is close
+        // enough to observe the cut. Bound nested lookbehinds by the sum of
+        // their widths, plus one character for a boundary or start test.
+        let mut behind = 0usize;
+        let mut boundary = false;
+        for op in &compiler.code {
+            match op {
+                Inst::Boundary(..) | Inst::Start(..) => boundary = true,
+                Inst::Look {
+                    behind: Some(n), ..
+                } => behind = behind.saturating_add(*n),
+                _ => {}
+            }
+        }
         Ok(Self {
+            restart_window: behind
+                .saturating_add(usize::from(boundary))
+                .saturating_mul(if unicode { 4 } else { 1 }),
             code: compiler.code,
             start,
             unicode,
@@ -235,6 +255,19 @@ impl Regex {
         whole: bool,
         budget: &mut usize,
     ) -> Result<Option<Range<usize>>, Error> {
+        self.find_before(bytes, bol, whole, budget, bytes.len().saturating_add(1))
+    }
+
+    /// Limit candidate starts only. The matcher must still see the entire
+    /// remaining subject for greedy matches, end anchors and lookahead.
+    pub(super) fn find_before(
+        &self,
+        bytes: &[u8],
+        bol: bool,
+        whole: bool,
+        budget: &mut usize,
+        stop: usize,
+    ) -> Result<Option<Range<usize>>, Error> {
         let mut vm = Machine {
             regex: self,
             bytes,
@@ -245,7 +278,9 @@ impl Regex {
         let initial = vm.fuel;
         let mut at = 0;
         let mut result = None;
-        while at <= bytes.len() {
+        while at <= bytes.len() && at < stop {
+            // Charge skipped candidates too, including whole-word scans.
+            vm.spend(1)?;
             if (!whole || word_start(bytes, at))
                 && let Some(end) = vm.run(self.start, at, &mut [UNSET; 48])?
                 && (!whole || at < end && word_end(bytes, end))

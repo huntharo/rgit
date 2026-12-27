@@ -526,13 +526,25 @@ impl Spans {
                 {
                     continue;
                 }
-                // Git restarts Perl searches on the remaining subject, with
-                // ^ disabled. Lookbehind cannot see an already emitted span.
-                if from > 0
-                    && !matches!(pattern, Search::Perl(_))
-                    && slot.as_ref().is_none_or(|r| r.start >= from)
-                {
-                    continue;
+                if from > 0 && slot.as_ref().is_none_or(|r| r.start >= from) {
+                    // Git restarts Perl searches on a shorter subject. Most
+                    // cached hits (and misses) carry over. Only recheck
+                    // starts which can see the new left edge.
+                    let Search::Perl(re) = pattern else { continue };
+                    let window = re.restart_window.max(usize::from(query.word));
+                    if window == 0 {
+                        continue;
+                    }
+                    if slot.as_ref().is_none_or(|r| r.start - from >= window) {
+                        if let Some(hit) =
+                            re.find_before(&line[from..], false, query.word, budget, window)?
+                        {
+                            *slot = Some(from + hit.start..from + hit.end);
+                        }
+                        continue;
+                    }
+                    // An old hit inside the window can disappear. The rest
+                    // of the subject past that hit has not been searched.
                 }
                 *slot = pattern.find(line, from, query.word, budget, &mut self.scratch)?;
             }
@@ -838,6 +850,52 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn perl_only_matching_does_not_rescan_an_absent_alternative() -> Result<(), Error> {
+        let query = query(false, false, false);
+        let options = Options {
+            perl: true,
+            only_matching: true,
+            ..Options::default()
+        };
+        let patterns = [
+            Search::compile_grep(b"[a]", &query, &options)?,
+            Search::compile_grep(b"[z]", &query, &options)?,
+            Search::compile_grep(br"(?<=a)z", &query, &options)?,
+            Search::compile_grep(br"\bz", &query, &options)?,
+        ];
+        let scan = Scan {
+            revision: &[],
+            prefix: &[],
+            attributes: crate::grep::AttributeSource {
+                repo: None,
+                index: None,
+            },
+            query: &query,
+            options: &options,
+            patterns: &patterns,
+            program: &expression::Program::default(),
+            stats: None,
+        };
+        let mut work = Vec::new();
+        for n in [128, 256, 512] {
+            let mut budget = 1_000_000;
+            let mut count = 0;
+            Spans::default().emit(&scan, &vec![b'a'; n], true, &mut budget, |span, _| {
+                assert_eq!(span, count..count + 1);
+                count += 1;
+            })?;
+            assert_eq!(count, n);
+            work.push(1_000_000 - budget);
+        }
+        eprintln!("span work {work:?}");
+        assert!(
+            work[1] <= work[0] * 2 + 32 && work[2] <= work[0] * 4 + 32,
+            "{work:?}"
+        );
         Ok(())
     }
 }
