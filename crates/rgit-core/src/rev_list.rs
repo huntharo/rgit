@@ -2012,6 +2012,31 @@ impl Repository {
         {
             return Ok(None);
         }
+        // Resolve both endpoints against one ref view. A miss (for example,
+        // an exclusion on a merged side branch) needs full subtraction.
+        if options.first_parent
+            && !options.has_ref_selectors()
+            && let [range] = revisions
+            && !range.contains(&b':')
+            && let Some(split) = range.windows(2).position(|p| p == b"..")
+            && !range[split..].starts_with(b"...")
+            && WalkGraph::large_base(&common.sub(b"objects")?, self.object_hash())?
+        {
+            fn endpoint(name: &[u8]) -> &BStr {
+                if name.is_empty() {
+                    BStr::new(b"HEAD")
+                } else {
+                    BStr::new(name)
+                }
+            }
+            let ids =
+                self.commit_ids(&[endpoint(&range[..split]), endpoint(&range[split + 2..])])?;
+            if let Some(distance) =
+                self.first_parent_distance(&common, ids[0], ids[1], limits, Some(options))?
+            {
+                return Ok(Some(distance));
+            }
+        }
         // Positions, parents and IDs are safe to read after the structural
         // decode. Checksums, layer overlap, Bloom layout and generations are
         // checked beside the walk. Nothing is returned unless they pass.

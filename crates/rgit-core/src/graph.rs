@@ -848,6 +848,49 @@ impl Repository {
         Ok(graph.dag()?.is_ancestor(graph.roots[0], graph.roots[1])?)
     }
 
+    /// Prove a positive answer with verified object edges, without opening
+    /// a large graph. A count requires the bottom on the first-parent chain:
+    /// precisely the commits before it survive the range subtraction. For
+    /// reachability alone any direct parent suffices. A miss proves nothing.
+    pub(crate) fn first_parent_distance(
+        &self,
+        common: &crate::fsx::Anchor,
+        bottom: ObjectId,
+        mut tip: ObjectId,
+        limits: GraphLimits,
+        count: Option<&crate::rev_list::RevListOptions>,
+    ) -> Result<Option<usize>, Error> {
+        let mut objects = crate::inspection::InspectionObjects::new(self, common)?;
+        let mut selected = 0;
+        let mut links = 0usize;
+        for _ in 0..limits.max_commits.min(4096) {
+            if tip == bottom {
+                return Ok(Some(selected));
+            }
+            let (actual, data) = objects.read(tip)?;
+            if actual != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual,
+                });
+            }
+            let parents = commit_parents(&data, self.object_hash())?;
+            links = links.saturating_add(parents.len());
+            if links > limits.max_parent_links {
+                return Ok(None);
+            }
+            if count.is_none_or(|options| options.selects_parent_count(parents.len())) {
+                selected += 1;
+            }
+            if count.is_none() && parents.contains(&bottom) {
+                return Ok(Some(selected));
+            }
+            let Some(&first) = parents.first() else { break };
+            tip = first;
+        }
+        Ok(None)
+    }
+
     /// Answer `is_ancestor` with a walk pruned by commit-graph generations.
     ///
     /// Generations never decrease from parent to child, so a commit whose
@@ -872,30 +915,12 @@ impl Repository {
             return Ok(None);
         }
         let objects_dir = common.sub(b"objects")?;
-        // A short chain of verified object edges can prove a positive
-        // answer without consulting a large acceleration file. Never infer
-        // a negative answer from this bounded probe or skip other parents.
-        if limits.max_commits >= 16
-            && limits.max_parent_links >= 16
-            && WalkGraph::large_base(&objects_dir, self.object_hash())?
+        if WalkGraph::large_base(&objects_dir, self.object_hash())?
+            && self
+                .first_parent_distance(&common, ancestor, descendant, limits, None)?
+                .is_some()
         {
-            let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
-            let mut id = descendant;
-            for _ in 0..16 {
-                let (actual, data) = objects.read(id)?;
-                if actual != ObjectKind::Commit {
-                    return Err(Error::UnexpectedKind {
-                        expected: ObjectKind::Commit,
-                        actual,
-                    });
-                }
-                let parents = commit_parents(&data, self.object_hash())?;
-                if id == ancestor || parents.contains(&ancestor) {
-                    return Ok(Some(true));
-                }
-                let [parent] = parents.as_slice() else { break };
-                id = *parent;
-            }
+            return Ok(Some(true));
         }
         let generations =
             match crate::store::commit_graph::WalkGraph::load(&objects_dir, self.object_hash()) {

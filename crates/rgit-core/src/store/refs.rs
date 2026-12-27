@@ -69,10 +69,10 @@ impl Repository {
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
         self.validate_reference_objects(self.reference_names_and_ids()?)
     }
-    /// `references` without symbolic references whose target is missing.
+    /// List names first. The format engine validates targets after filtering.
     /// Git leaves those out of branch and tag listings.
     pub(crate) fn listed_references(&self) -> Result<Vec<Reference>, Error> {
-        self.validate_reference_objects(self.query_refs(|_| true, true)?)
+        self.query_refs(|_| true, true)
     }
     pub(crate) fn transport_references(&self) -> Result<Vec<Reference>, Error> {
         let refs = self.enumerate_targets(
@@ -82,19 +82,27 @@ impl Repository {
         self.validate_reference_objects(refs.into_iter().map(|(r, _)| r).collect())
     }
     fn validate_reference_objects(&self, result: Vec<Reference>) -> Result<Vec<Reference>, Error> {
+        self.validate_targets(result.iter().map(|r| (r.oid, r.peeled)))?;
+        Ok(result)
+    }
+
+    pub(crate) fn validate_targets(
+        &self,
+        targets: impl Iterator<Item = (Oid, Option<Oid>)>,
+    ) -> Result<(), Error> {
         let db = self.raw_object_database()?;
         let mut reader = ReadSession::new(&db);
-        for reference in &result {
-            if let Some(peeled) = reference.peeled {
-                let (actual, _) = reader.peel(reference.oid, None)?;
-                if peeled != actual || peeled == reference.oid {
+        for (oid, peeled) in targets {
+            if let Some(peeled) = peeled {
+                let (actual, _) = reader.peel(oid, None)?;
+                if peeled != actual || peeled == oid {
                     return Err(Error::Malformed("packed reference peeled ID"));
                 }
             } else {
-                reader.read(reference.oid)?;
+                reader.read(oid)?;
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     /// A negative probe avoids decoding and allocating every unrelated
