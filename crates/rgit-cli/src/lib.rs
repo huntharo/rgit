@@ -2546,8 +2546,24 @@ fn run_command(
     if let Command::Worktrees(command) = &cli.command {
         return worktree_cli::run(command, &directory, out);
     }
-    if let Some(code) = run_local(&cli.command, &directory, overrides, out, err)? {
-        return Ok(code);
+    match run_local(&cli.command, &directory, overrides, out, err) {
+        Err(error)
+            if matches!(
+                &cli.command,
+                Command::Core(CoreCommand::Switch(_))
+                    | Command::Workflow(WorkflowCommand::Checkout(_))
+            ) && error
+                .downcast_ref::<rgit_core::Error>()
+                .is_some_and(rgit_core::Error::is_checkout_conflict) =>
+        {
+            diagnostic!("error: {error}");
+            return Ok(1);
+        }
+        result => {
+            if let Some(code) = result? {
+                return Ok(code);
+            }
+        }
     }
     if let Some(code) = run_transport(&cli.command, &directory, overrides, out)? {
         return Ok(code);

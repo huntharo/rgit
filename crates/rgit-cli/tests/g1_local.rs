@@ -22,10 +22,14 @@ fn ok(root: &Path, args: &[&str]) -> Result<Output> {
 }
 
 fn refused(root: &Path, args: &[&str]) -> Result {
+    refused_with(root, args, 128)
+}
+
+fn refused_with(root: &Path, args: &[&str], code: i32) -> Result {
     let output = rgit(root, args)?;
     assert_eq!(
         output.status.code(),
-        Some(128),
+        Some(code),
         "rgit {args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -114,12 +118,12 @@ fn local_workflows_match_independent_git_state() -> Result {
 
         fs::write(root.join("mapped"), b"worktree edit")?;
         let before = git_snapshot(&root)?;
-        refused(&root, &["switch", "main"])?;
+        refused_with(&root, &["switch", "main"], 1)?;
         assert_eq!(git_snapshot(&root)?, before);
         git(&root, &["add", "mapped"])?;
         fs::write(root.join("mapped"), BASE)?;
         let before = git_snapshot(&root)?;
-        refused(&root, &["switch", "-c", "never", "main"])?;
+        refused_with(&root, &["switch", "-c", "never", "main"], 1)?;
         assert_eq!(git_snapshot(&root)?, before);
         ok(&root, &["reset", "--hard", "HEAD"])?;
         fs::write(root.join("unaffected"), b"staged locally\n")?;
@@ -240,7 +244,7 @@ fn switch_plans_file_directory_transitions_before_writing() -> Result {
     assert_eq!(fs::read(root.join("dir/new"))?, b"new file\n");
     fs::write(root.join("dir/extra"), b"untracked")?;
     let before = git_snapshot(&root)?;
-    refused(&root, &["switch", "base"])?;
+    refused_with(&root, &["switch", "base"], 1)?;
     assert_eq!(git_snapshot(&root)?, before);
     assert_eq!(fs::read(root.join("dir/extra"))?, b"untracked");
     fs::remove_file(root.join("dir/extra"))?;
@@ -555,12 +559,10 @@ fn native_apfs_live_and_final_unmap_local_workflows() -> Result {
                 .collect();
             assert_eq!(lines.len(), 9, "{stdout}");
             for (i, line) in lines.iter().enumerate() {
-                let code = if i == 3 { "RESULT 128 " } else { "RESULT 0 " };
+                let code = if i == 3 { "RESULT 1 " } else { "RESULT 0 " };
                 assert!(line.starts_with(code), "{i} {line}: {stdout}");
             }
-            let refusal = lines[3]
-                .strip_prefix("RESULT 128 ")
-                .expect("switch refusal");
+            let refusal = lines[3].strip_prefix("RESULT 1 ").expect("switch refusal");
             let expected = b"local changes or an obstruction at mapped"
                 .iter()
                 .map(|byte| format!("{byte:02x}"))

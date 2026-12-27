@@ -3287,6 +3287,33 @@ impl Checkout {
         for path in &self.gitlinks {
             super::submodule::ensure_gitlink(wt, path)?;
         }
+        self.prune_removed_parents(wt)
+    }
+
+    // Only try directories seen during preflight. The removal set includes
+    // leaves already unlinked by an interrupted checkout, so replay can also
+    // finish a partially pruned chain. Parents never includes the root.
+    fn prune_removed_parents(&self, wt: &Anchor) -> Result<(), Error> {
+        let candidates: BTreeSet<_> = self.remove.iter().flat_map(|path| parents(path)).collect();
+        for path in candidates.into_iter().rev() {
+            let Some(Some(expected)) = self.observed.get(path) else {
+                continue;
+            };
+            // Mandatory directory-to-file replacements ran before installation.
+            if expected.kind != Kind::Dir || self.directories.contains(path) {
+                continue;
+            }
+            let (parent, leaf) = self.open_parent(wt, path)?;
+            let parent = parent.as_ref().unwrap_or(wt);
+            require_identity(parent, leaf, Some(*expected))?;
+            // Let the filesystem test emptiness atomically, including ignored
+            // files and anything that appeared since the preflight.
+            match parent.rmdir(leaf) {
+                Ok(()) => parent.sync_component(crate::fsx::FsyncComponent::Worktree)?,
+                Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                Err(err) => return Err(err),
+            }
+        }
         Ok(())
     }
 

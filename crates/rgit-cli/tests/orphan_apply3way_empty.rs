@@ -122,8 +122,6 @@ fn twins(
 }
 
 /// Regular files and symlinks below `root` (outside `.git`) with contents.
-/// Empty directories are not compared: rgit's checkout engine leaves a
-/// directory it emptied, which `docs/compatibility.md` records.
 fn worktree(root: &Path) -> Result<String> {
     fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) -> Result {
         for entry in fs::read_dir(dir)? {
@@ -359,13 +357,7 @@ fn orphan_refuses_existing_invalid_and_dirty_requests_before_writing() -> Result
                     let before = orphan_state(root)?;
                     let output = run(tool, root, args)?;
                     let code = output.status.code();
-                    // rgit reports a refused overwrite as a fatal error (128);
-                    // C Git exits 1. Both refuse before any write.
-                    if tool == Tool::Git {
-                        assert_eq!(code, Some(expected), "{args:?}: {output:?}");
-                    } else {
-                        assert_eq!(code, Some(128), "{args:?}: {output:?}");
-                    }
+                    assert_eq!(code, Some(expected), "{tool:?} {args:?}: {output:?}");
                     assert_eq!(orphan_state(root)?, before, "{tool:?} {args:?}");
                     states.push(before);
                     reset_orphan(root)?;
@@ -1064,9 +1056,10 @@ fn native_apfs_orphan_apply_and_empty_modes_refuse_stale_mapped_bytes() -> Resul
                 assert_eq!(
                     evidence
                         .lines()
-                        .filter(|line| line.starts_with("RESULT 128 "))
-                        .count(),
-                    commands.len(),
+                        .filter_map(|line| line.strip_prefix("RESULT "))
+                        .filter_map(|line| line.split_once(' ').map(|(code, _)| code))
+                        .collect::<Vec<_>>(),
+                    ["1", "1", "128", "128", "128", "128"],
                     "{evidence}"
                 );
                 assert_eq!(
