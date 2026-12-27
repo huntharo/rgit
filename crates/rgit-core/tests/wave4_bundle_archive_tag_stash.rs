@@ -163,28 +163,36 @@ fn staged_crash_after_save_keeps_index_and_recovery_entry() -> Result {
         )?;
         return Err("staged save did not reach its failpoint".into());
     }
-    for refs in [RefFormat::Files, RefFormat::Reftable] {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        let repo = write::init_with_ref_format(root, &InitOptions::default(), refs)?;
-        commit(&repo, 1)?;
-        fs::write(root.join("tracked"), b"index")?;
-        repo.add(&[BStr::new(b"tracked")])?;
-        let before = fs::read(root.join(".git/index"))?;
-        let child = std::process::Command::new(std::env::current_exe()?)
+    for cut in ["stash.after-save", "stash.after-worktree"] {
+        for refs in [RefFormat::Files, RefFormat::Reftable] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let repo = write::init_with_ref_format(root, &InitOptions::default(), refs)?;
+            commit(&repo, 1)?;
+            fs::write(root.join("tracked"), b"index")?;
+            repo.add(&[BStr::new(b"tracked")])?;
+            let before = fs::read(root.join(".git/index"))?;
+            let child = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "wave4_bundle_archive_tag_stash::staged_crash_after_save_keeps_index_and_recovery_entry"])
             .current_dir(root)
             .env(CHILD, root)
-            .env("RGIT_FAILPOINT", "stash.after-save")
+            .env("RGIT_FAILPOINT", cut)
             .output()?;
-        assert!(!child.status.success(), "{child:?}");
-        assert!(root.join(".git/index.lock").exists(), "{child:?}");
-        assert_eq!(fs::read(root.join(".git/index"))?, before);
-        assert_eq!(fs::read(root.join("tracked"))?, b"index");
-        let local = LocalRepository::discover_tags(root)?;
-        assert_eq!(local.stashes()?.len(), 1);
-        // Reopening cannot silently break the crashed writer's lock.
-        assert!(root.join(".git/index.lock").exists());
+            assert!(!child.status.success(), "{child:?}");
+            assert!(root.join(".git/index.lock").exists(), "{child:?}");
+            assert_eq!(fs::read(root.join(".git/index"))?, before);
+            if cut == "stash.after-save" {
+                assert_eq!(fs::read(root.join("tracked"))?, b"index");
+            } else {
+                assert!(!root.join("tracked").exists());
+            }
+            assert_eq!(git(root, &["show", "stash:tracked"])?.stdout, b"index");
+            assert_eq!(git(root, &["show", "stash^2:tracked"])?.stdout, b"index");
+            let local = LocalRepository::discover_tags(root)?;
+            assert_eq!(local.stashes()?.len(), 1);
+            // Reopening cannot silently break the crashed writer's lock.
+            assert!(root.join(".git/index.lock").exists());
+        }
     }
     Ok(())
 }

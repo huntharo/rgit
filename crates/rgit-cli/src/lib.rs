@@ -1774,11 +1774,12 @@ fn dispatch_args(
                     && subcommand_index(&argv).is_none_or(|i| {
                         global::unknown_option(&argv[..i])
                             || (error.kind() == clap::error::ErrorKind::UnknownArgument
-                                && matches!(argv[i].to_str(), Some("diff" | "tag" | "stash")))
+                                && matches!(argv[i].to_str(), Some("diff" | "stash")))
                             || matches!(
                                 argv[i].to_str(),
                                 Some(
-                                    "ls-files"
+                                    "tag"
+                                        | "ls-files"
                                         | "ls-tree"
                                         | "update-index"
                                         | "cat-file"

@@ -69,12 +69,15 @@ fn tag_annotations_and_usage() -> Result {
         git(root, &["tag", "light"])?;
         git(root, &["tag", "-a", "very-long-tag-name", "-m", message])?;
         git(root, &["tag", "blob", "HEAD:file.txt"])?;
-        for arg in ["-n", "-n0", "-n1", "-n3", "-n9"] {
+        for arg in ["-n", "-n0", "-n1", "-n3", "-n9", "-n-1", "-n0x2"] {
             same(root, &["tag", "-l", arg, "*"])?;
             same(root, &["tag", arg, "l*"])?;
         }
+        same(root, &["tag", "-ln", "-l", "-n2", "*"])?;
         for args in [
             &["tag", "--unknown"][..],
+            &["tag", "-nX"],
+            &["tag", "-n2147483648"],
             &["stash", "--unknown"],
             &["stash", "push", "--unknown"],
         ] {
@@ -146,6 +149,7 @@ fn bundle_range_advertisements_and_pack_objects() -> Result {
         for specs in [
             &["HEAD~2..HEAD", "HEAD"][..],
             &["HEAD~2..HEAD~1", "HEAD"],
+            &["HEAD~2..@"],
             &[&anonymous, "HEAD"],
             &["^HEAD~1", "main", "HEAD"],
             &["v1..main", "tip"],

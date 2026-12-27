@@ -33,7 +33,7 @@ fn no_index_uses_the_effective_abbreviation_inside_and_outside() -> Result {
             packed_objects(root)?;
         }
         same(root, &["diff", "--no-index", "a", "b"])?;
-        for value in ["auto", "11", "no"] {
+        for value in ["auto", "11", "no", "010", "80"] {
             let setting = format!("core.abbrev={value}");
             same(root, &["-c", &setting, "diff", "--no-index", "a", "b"])?;
             same(
@@ -41,6 +41,18 @@ fn no_index_uses_the_effective_abbreviation_inside_and_outside() -> Result {
                 &["-c", &setting, "diff", "--no-index", "--raw", "a", "b"],
             )?;
         }
+        let invalid = [
+            "-c",
+            "core.abbrev=3",
+            "diff",
+            "--no-index",
+            "--abbrev=8",
+            "a",
+            "b",
+        ];
+        let expected = git_command(root).args(invalid).output()?;
+        assert_eq!(expected.status.code(), Some(128));
+        assert_eq!(rgit(root, &invalid)?.status.code(), expected.status.code());
         if format.is_some() {
             git(root, &["config", "core.abbrev", "13"])?;
             same(root, &["diff", "--no-index", "a", "b"])?;
@@ -91,7 +103,7 @@ fn replay_markers_match_git_and_external_cleanup_releases_the_stop() -> Result {
             ["revert", "side"],
             ["rebase", "side"],
         ] {
-            for value in ["auto", "11", "no"] {
+            for value in ["auto", "11", "no", "010"] {
                 git(root, &["config", "core.abbrev", value])?;
                 let expected = git_command(root).args(args).output()?;
                 assert_eq!(expected.status.code(), Some(1), "{expected:?}");
@@ -275,5 +287,69 @@ fn external_reset_of_reftable_replay_requires_matching_recovery_copy() -> Result
     succeeds(root, &["cherry-pick", "incoming"])?;
     assert!(!name.exists());
     assert!(!root.join(".git/rgit-integration").exists());
+    Ok(())
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn interrupted_cone_init_recovers_one_editable_config() -> Result {
+    use crate::lifecycle_support::proc::{DEADLINE, isolate, run_within};
+    for cut in [
+        "sparse-checkout.patterns",
+        "sparse-checkout.config",
+        "sparse-checkout.index",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        history(root, "sha256")?;
+        fs::create_dir(root.join("sub"))?;
+        commit(root, "sub/tracked", "saved")?;
+        git(root, &["sparse-checkout", "init", "--cone"])?;
+        git(root, &["sparse-checkout", "disable"])?;
+        git(
+            root,
+            &[
+                "config",
+                "--worktree",
+                "--add",
+                "core.sparseCheckout",
+                "false",
+            ],
+        )?;
+        git(
+            root,
+            &["config", "--worktree", "other.sparseCheckout", "keep"],
+        )?;
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+        isolate(&mut cmd, root);
+        cmd.current_dir(root)
+            .args(["sparse-checkout", "init", "--cone"])
+            .env("RGIT_FAILPOINT", format!("{cut}:error"));
+        let output = run_within(&mut cmd, DEADLINE)?;
+        assert_eq!(output.status.code(), Some(128), "{cut} {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(cut),
+            "{output:?}"
+        );
+        let journal = root.join(".git/rgit-sparse-checkout");
+        assert!(journal.exists());
+        succeeds(root, &["sparse-checkout", "reapply"])?;
+        assert!(!journal.exists());
+        assert!(!root.join("sub/tracked").exists());
+        assert_eq!(
+            git(
+                root,
+                &["config", "--worktree", "--get-all", "core.sparseCheckout"]
+            )?
+            .stdout,
+            b"true\n"
+        );
+        git(root, &["sparse-checkout", "disable"])?;
+        assert_eq!(fs::read(root.join("sub/tracked"))?, b"saved\n");
+        assert_eq!(
+            git(root, &["config", "--worktree", "other.sparseCheckout"])?.stdout,
+            b"keep\n"
+        );
+    }
     Ok(())
 }

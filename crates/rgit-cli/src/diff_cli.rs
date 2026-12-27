@@ -477,7 +477,6 @@ impl DiffArgs {
         let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
         let mut abbrev = self.output.abbrev;
         if self.selection.no_index
-            && abbrev.is_none()
             && let Some(raw) = crate::external_git::setting(&settings, b"core", None, b"abbrev")
                 .and_then(|s| s.entry.value.as_deref())
             && !raw.eq_ignore_ascii_case(b"auto")
@@ -491,13 +490,15 @@ impl DiffArgs {
             } else {
                 usize::try_from(rgit_core::store::config_query::parse_integer(raw)?)?
             };
-            if !(4..=width).contains(&n) {
+            if !(4..=i32::MAX as usize).contains(&n) {
                 return Err("core.abbrev length out of range".into());
             }
-            abbrev = Some(n);
-            request.content.auto_abbrev = false;
-            if !self.output.full_index {
-                request.content.abbreviation = abbrev;
+            if abbrev.is_none() {
+                abbrev = Some(n.min(width));
+                request.content.auto_abbrev = false;
+                if !self.output.full_index {
+                    request.content.abbreviation = abbrev;
+                }
             }
         }
         if repo.is_some() {

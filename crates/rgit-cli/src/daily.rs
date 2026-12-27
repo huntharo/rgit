@@ -259,7 +259,7 @@ struct TagSigning {
     local_user: Option<OsString>,
     #[arg(long, overrides_with_all = ["sign", "local_user"])]
     no_sign: bool,
-    #[arg(short = 'l', long, conflicts_with_all = ["delete", "annotate", "message", "force", "sign", "no_sign", "local_user"])]
+    #[arg(short = 'l', long, overrides_with = "list", conflicts_with_all = ["delete", "annotate", "message", "force", "sign", "no_sign", "local_user"])]
     list: bool,
     #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "force", "sign", "no_sign", "local_user"])]
     delete: bool,
@@ -267,12 +267,22 @@ struct TagSigning {
     annotate: bool,
 }
 
+// Git parses attached tag line counts as signed, base-zero integers.
+// Config size suffixes are not valid here.
+fn tag_lines(value: &str) -> std::result::Result<i32, &'static str> {
+    if value.is_empty() || value.ends_with(['k', 'K', 'm', 'M', 'g', 'G']) {
+        return Err("invalid tag line count");
+    }
+    let n = rgit_core::store::config_query::parse_integer(value.as_bytes())?;
+    i32::try_from(n).map_err(|_| "tag line count out of range")
+}
+
 #[derive(Args)]
 #[group(skip)]
 struct TagOutput {
     /// List the first N message lines (one by default).
-    #[arg(short = 'n', value_name = "N", conflicts_with_all = ["delete", "annotate", "message", "force", "sign", "no_sign", "local_user"])]
-    lines: Option<usize>,
+    #[arg(short = 'n', value_name = "N", overrides_with = "lines", value_parser = tag_lines, conflicts_with_all = ["delete", "annotate", "message", "force", "sign", "no_sign", "local_user"])]
+    lines: Option<i32>,
     #[arg(short = 'm', long)]
     message: Vec<OsString>,
     #[arg(long, value_enum, default_value = "strip", conflicts_with_all = ["list", "delete"])]
@@ -894,7 +904,8 @@ pub fn run(
                 .map(|name| bytes(name))
                 .collect::<Result<Vec<_>>>()?;
             if args.signing.list
-                || args.output.lines.is_some()
+                // The -1 sentinel leaves Git's normal mode selection intact.
+                || args.output.lines.is_some_and(|n| n != -1)
                 || args.filters_list()
                 || names.is_empty()
                     && !args.signing.delete
@@ -904,6 +915,11 @@ pub fn run(
                     && !args.signing.sign
                     && args.signing.local_user.is_none()
             {
+                if args.output.format.is_none()
+                    && let Some(n @ ..=-2) = args.output.lines
+                {
+                    return Err(format!("positive value expected contents:lines={n}").into());
+                }
                 let lines_format = args.output.lines.filter(|&n| n > 0).map(|n| {
                     format!("%(align:15,left)%(refname:strip=2)%(end) %(contents:lines={n})")
                 });

@@ -609,7 +609,9 @@ impl Repository {
                     {
                         Some(usize::MAX)
                     }
-                    number => number.parse::<usize>().ok(),
+                    number => crate::store::config_query::parse_integer(number.as_bytes())
+                        .ok()
+                        .and_then(|n| usize::try_from(n).ok()),
                 })
         });
         let db = self.inner.object_database()?;
