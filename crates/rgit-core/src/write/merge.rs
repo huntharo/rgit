@@ -2461,7 +2461,7 @@ impl<'a> History<'a> {
                     None => self.local.snapshot_tree(reader, base.oid(), Some(ours))?,
                 }
                 .leaves,
-                abbrev(base.oid())?,
+                self.repo.abbreviate(*base)?.into_bytes(),
                 Blobs::new(),
             )),
             [] => Ok((Tree::new(), b"empty tree".to_vec(), Blobs::new())),
@@ -2513,7 +2513,11 @@ impl<'a> History<'a> {
                         base.insert(path.to_vec(), leaf);
                     }
                 }
-                Ok((base, abbrev(bases[0].oid())?, Blobs::new()))
+                Ok((
+                    base,
+                    self.repo.abbreviate(bases[0])?.into_bytes(),
+                    Blobs::new(),
+                ))
             }
             _ => {
                 let (tree, label, blobs) = super::merge_tree::virtual_base_with_options(
@@ -2674,7 +2678,7 @@ impl<'a> History<'a> {
             let (base_tree, label, mut virtual_blobs) = match bases.as_slice() {
                 [base] => (
                     self.local.tree(Some(base.oid()))?,
-                    abbrev(base.oid())?,
+                    self.repo.abbreviate(*base)?.into_bytes(),
                     Blobs::new(),
                 ),
                 [] if self.allow_unrelated => (Tree::new(), b"empty tree".to_vec(), Blobs::new()),
@@ -3111,6 +3115,11 @@ impl<'a> History<'a> {
                     }
                     None => Tree::new(),
                 };
+                let replay = if merge_heads.is_empty() {
+                    replay_label(self.repo, &self.db, target)?
+                } else {
+                    Vec::new()
+                };
                 let (base, base_label, mut pending) = if !merge_heads.is_empty() {
                     self.base(
                         [state.current, target],
@@ -3122,13 +3131,9 @@ impl<'a> History<'a> {
                     )?
                 } else {
                     let label = if state.kind == HistoryKind::Revert {
-                        replay_label(&self.db, HistoryKind::CherryPick, target)?
+                        replay.clone()
                     } else {
-                        [
-                            b"parent of ".as_slice(),
-                            &replay_label(&self.db, HistoryKind::CherryPick, target)?,
-                        ]
-                        .concat()
+                        [b"parent of ".as_slice(), &replay].concat()
                     };
                     (self.local.tree(base)?, label, Blobs::new())
                 };
@@ -3152,8 +3157,10 @@ impl<'a> History<'a> {
                     state.label.clone()
                 } else if let Some(Control::Merge { labels, .. }) = state.control() {
                     labels[0].clone()
+                } else if state.kind == HistoryKind::Revert {
+                    [b"parent of ".as_slice(), &replay].concat()
                 } else {
-                    replay_label(&self.db, state.kind, target)?
+                    replay
                 };
                 let mut plan = IntegrationPlan::build(
                     self,
@@ -5843,20 +5850,11 @@ fn parse_signature(raw: &[u8]) -> Result<Signature, Error> {
     Ok(signature)
 }
 
-fn abbrev(id: Oid) -> Result<Vec<u8>, Error> {
-    Ok(id.to_hex()?[..7].to_vec())
-}
-
-fn replay_label(db: &ObjectDatabase, kind: HistoryKind, id: Oid) -> Result<Vec<u8>, Error> {
+fn replay_label(repo: &Repository, db: &ObjectDatabase, id: Oid) -> Result<Vec<u8>, Error> {
     let object = read_commit(db, id)?;
-    let hex = id.to_hex()?;
+    let hex = repo.abbreviate(id.into())?;
     let subject = subject(&object.data);
-    let prefix: &[u8] = if kind == HistoryKind::Revert {
-        b"parent of "
-    } else {
-        b""
-    };
-    Ok([prefix, &hex[..7], b" (", &subject, b")"].concat())
+    Ok([hex.as_bytes(), b" (", &subject, b")"].concat())
 }
 
 fn subject(data: &[u8]) -> Vec<u8> {
