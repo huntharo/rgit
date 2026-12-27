@@ -754,6 +754,34 @@ impl QueryWalk {
         })
     }
 
+    /// Without a graph, a single excluded tip is a sufficient cut if
+    /// *every* path from the positive tips reaches it. No node above
+    /// the cut can also be its ancestor in a DAG. Stop probing on a
+    /// separate root or a large cone and reuse the decoded nodes in the
+    /// general walk. Replacement edges may introduce cycles.
+    fn shortlog_cut(&mut self, tips: &[Tip], bottom: ObjectId) -> Result<bool, Error> {
+        if self.objects.has_replacements() {
+            return Ok(false);
+        }
+        let mut pending: Vec<_> = tips.iter().map(|tip| tip.id).collect();
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if id == bottom || !seen.insert(id) {
+                continue;
+            }
+            if seen.len() > 4096 {
+                return Ok(false);
+            }
+            crate::store::bump_odb_frontier_visits();
+            let node = self.node(id)?;
+            if node.parents.is_empty() {
+                return Ok(false);
+            }
+            pending.extend_from_slice(&node.parents);
+        }
+        Ok(true)
+    }
+
     pub(crate) fn reachable(
         &mut self,
         roots: impl IntoIterator<Item = ObjectId>,
@@ -2055,7 +2083,7 @@ impl Repository {
         options: &RevListOptions,
         limits: GraphLimits,
     ) -> Result<RevList, Error> {
-        self.rev_list_impl(revisions, options, limits, None)
+        self.rev_list_impl(revisions, options, limits, None, false)
     }
 
     pub fn rev_list_filtered(
@@ -2070,6 +2098,7 @@ impl Repository {
             options,
             limits,
             Some((&mut filters.compile()?, filters.requires_commit())),
+            false,
         )
     }
 
@@ -2124,12 +2153,29 @@ impl Repository {
         Ok(())
     }
 
+    /// Shortlog needs only IDs in default walk order. Keep revision parsing,
+    /// entry checks and fallback to effective object parents in one place.
+    pub(crate) fn shortlog_commits(
+        &self,
+        revisions: &[&BStr],
+        max_count: Option<usize>,
+    ) -> Result<Vec<ListedCommit>, Error> {
+        let options = RevListOptions {
+            max_count,
+            ..Default::default()
+        };
+        Ok(self
+            .rev_list_impl(revisions, &options, GraphLimits::default(), None, true)?
+            .commits)
+    }
+
     fn rev_list_impl(
         &self,
         revisions: &[&BStr],
         options: &RevListOptions,
         limits: GraphLimits,
         filter: Option<(&mut Filter, bool)>,
+        shortlog: bool,
     ) -> Result<RevList, Error> {
         let mut filter = filter;
         let mut walk = QueryWalk::open(self, limits, options.read_grafts)?;
@@ -2161,13 +2207,14 @@ impl Repository {
             };
             let graph = match loaded {
                 Ok(Some(graph)) => graph,
-                Ok(None) => return self.rev_list_walk(revisions, options, walk, filter),
+                Ok(None) => return self.rev_list_walk(revisions, options, walk, filter, shortlog),
                 Err(
                     error @ (crate::store::Error::Malformed(_)
                     | crate::store::Error::GenerationMismatch(_)
                     | crate::store::Error::Checksum(_)),
                 ) => {
-                    let mut list = self.rev_list_walk(revisions, options, walk, filter)?;
+                    let mut list =
+                        self.rev_list_walk(revisions, options, walk, filter, shortlog)?;
                     list.graph_warning = Some(error);
                     return Ok(list);
                 }
@@ -2178,14 +2225,14 @@ impl Repository {
             walk.bloom_active = bloom_keys.is_some();
             walk.graph = graph;
             let dates = filter.as_mut().map(|(f, _)| (&mut **f, false));
-            match self.rev_list_walk(revisions, options, walk, dates) {
+            match self.rev_list_walk(revisions, options, walk, dates, shortlog) {
                 Err(Error::Other(err)) if err.is::<StaleGraph>() => {
                     walk = QueryWalk::open(self, limits, options.read_grafts)?;
                 }
                 result => return result,
             }
         }
-        self.rev_list_walk(revisions, options, walk, filter)
+        self.rev_list_walk(revisions, options, walk, filter, shortlog)
     }
 
     fn rev_list_walk(
@@ -2194,6 +2241,7 @@ impl Repository {
         options: &RevListOptions,
         mut walk: QueryWalk,
         filter: Option<(&mut Filter, bool)>,
+        shortlog: bool,
     ) -> Result<RevList, Error> {
         let limits = walk.limits;
         walk.missing = options.missing;
@@ -2394,16 +2442,20 @@ impl Repository {
         }
         let explicit_exclusions = exclusions.clone();
         let ranged = !exclusions.is_empty();
-        // The graph orders the frontier. Author times still come from the
-        // objects, and only when a commit becomes eligible for output.
-        let prefix = if options.bounded_author_order()
-            && filter.is_none()
-            && let [tip] = tips.as_slice()
-            && let Some(start) = walk.graph.position(tip.id.oid())
+        // Shortlog consumes only the order and IDs, so a symmetric range
+        // can start at both tips without computing per-commit side labels.
+        let prefix = if filter.is_none()
+            && (shortlog && (ranged || options.max_count.is_some())
+                || options.bounded_author_order() && tips.len() == 1)
+            && let Some(tip) = tips.first()
+            && let Some(starts) = tips
+                .iter()
+                .map(|t| walk.graph.position(t.id.oid()))
+                .collect::<Option<Vec<_>>>()
         {
-            self.author_order_prefix(
+            self.ordered_prefix(
                 &walk.graph,
-                start,
+                &starts,
                 tip.side,
                 &explicit_exclusions,
                 options,
@@ -2416,6 +2468,11 @@ impl Repository {
             // The frontier already propagated the exclusions down to the
             // oldest needed parent. Do not walk them again to the roots.
             CommitSet::empty()
+        } else if shortlog
+            && let [bottom] = exclusions.as_slice()
+            && walk.shortlog_cut(&tips, *bottom)?
+        {
+            CommitSet::from_hash_set(&bottoms, &walk.graph)
         } else {
             walk.reachable_set(exclusions, options.exclude_first_parent_only)?
         };

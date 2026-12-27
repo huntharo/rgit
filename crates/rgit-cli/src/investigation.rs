@@ -71,6 +71,8 @@ pub struct ReflogArgs {
 
 #[derive(Args)]
 pub struct ShortlogArgs {
+    #[arg(long)]
+    max_count: Option<usize>,
     #[arg(short = 's', long)]
     summary: bool,
     #[arg(short = 'n', long)]
@@ -480,11 +482,12 @@ fn shortlog(
         trailers::Config::default()
     };
     let mailmap = Mailmap::from_config(&repo, directory, overrides, Some(!args.no_mailmap), None)?;
-    for summary in repo.shortlog_grouped(
+    for summary in repo.shortlog_grouped_limited(
         &crate::metadata_cli::bytes(&args.revisions)?,
         &options,
         &mailmap,
         &config,
+        args.max_count,
     )? {
         if args.summary {
             write!(out, "{:6}\t", summary.count)?;

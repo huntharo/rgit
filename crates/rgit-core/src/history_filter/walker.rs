@@ -585,10 +585,10 @@ impl<'a> Walker<'a> {
 impl crate::Repository {
     /// Share log's child-count frontier with the bounded revision listing.
     /// The caller already checked the tips against the commit objects.
-    pub(crate) fn author_order_prefix(
+    pub(crate) fn ordered_prefix(
         &self,
         rows: &WalkGraph,
-        start: u32,
+        starts: &[u32],
         side: Side,
         excludes: &[ObjectId],
         options: &RevListOptions,
@@ -607,7 +607,7 @@ impl crate::Repository {
             TreeChanges::new(self)?,
             &damaged,
             WalkOptions {
-                order: Order::AuthorDate,
+                order: options.order,
                 first_parent: options.first_parent,
                 since: None,
                 use_bloom: false,
@@ -615,7 +615,7 @@ impl crate::Repository {
                 hash: self.object_hash(),
                 limits,
             },
-            &[start],
+            starts,
             &excludes,
         )?
         else {
