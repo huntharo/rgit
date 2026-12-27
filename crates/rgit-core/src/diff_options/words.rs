@@ -37,7 +37,9 @@ impl WordDriver {
                 })
                 .max(operator(rest, &[b"<<", b">>", b"&&", b"||"])),
                 Self::Cpp | Self::Rust => {
-                    if rest[0].is_ascii_digit() {
+                    if rest[0].is_ascii_digit()
+                        || rest[0] == b'.' && rest.get(1).is_some_and(u8::is_ascii_digit)
+                    {
                         number(rest, self == Self::Rust)
                     } else if rest[0].is_ascii_alphabetic() || rest[0] == b'_' {
                         run(rest, |c| c.is_ascii_alphanumeric() || c == b'_')
@@ -89,22 +91,31 @@ fn operator(text: &[u8], operators: &[&[u8]]) -> usize {
 
 fn number(text: &[u8], rust: bool) -> usize {
     let digits = |c: u8| c.is_ascii_digit() || rust && c == b'_';
-    let mut len = run(text, digits);
-    if text.starts_with(b"0x") || text.starts_with(b"0X") {
-        len = 2 + run(&text[2..], |c| c.is_ascii_hexdigit() || rust && c == b'_');
+    // A C format string such as "0x%lx" has no hex digit after the x.
+    // Keeping those keys separate matters when aligning repeated arguments.
+    let hex = (text.starts_with(b"0x") || text.starts_with(b"0X"))
+        && text.get(2).is_some_and(u8::is_ascii_hexdigit);
+    let mut len = if rust {
+        run(text, |c| c.is_ascii_hexdigit() || b"_boxuisz".contains(&c))
+    } else if hex {
+        2 + run(&text[2..], |c| c.is_ascii_hexdigit())
     } else {
-        if text.get(len) == Some(&b'.') && text.get(len + 1).is_some_and(u8::is_ascii_digit) {
-            len += 1 + run(&text[len + 1..], digits);
-        }
-        if matches!(text.get(len), Some(b'e' | b'E')) {
-            let start = len + 1 + usize::from(matches!(text.get(len + 1), Some(b'+' | b'-')));
-            let n = run(&text[start..], digits);
-            if n != 0 {
-                len = start + n;
-            }
+        run(text, |c| c.is_ascii_digit() || c == b'.')
+    };
+    if rust && text.get(len) == Some(&b'.') {
+        len += 1 + run(&text[len + 1..], digits);
+    }
+    if !hex && matches!(text.get(len), Some(b'e' | b'E')) {
+        let start = len + 1 + usize::from(matches!(text.get(len + 1), Some(b'+' | b'-')));
+        let n = run(&text[start..], digits);
+        if n != 0 {
+            len = start + n;
         }
     }
     if rust {
+        if text.get(len) == Some(&b'f') {
+            len += 1 + run(&text[len + 1..], digits);
+        }
         len
     } else {
         len + run(&text[len..], |c| b"fFlLuU".contains(&c))

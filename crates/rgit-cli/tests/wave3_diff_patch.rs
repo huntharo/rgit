@@ -110,6 +110,12 @@ fn word_diff_tracks_each_file_driver_and_preserves_deleted_whitespace() -> Resul
             "\tclock-rate = <&clk 2>;\n",
             "h.dts",
         ),
+        (
+            "print(\"0x%lx\", 0xffUL);\n",
+            "print(\"1x%lx\", 0xeeUL);\n",
+            "fmt.c",
+        ),
+        ("let n = 32u32;\n", "let n = 64u32;\n", "integer.rs"),
         ("\t\tfoo();\n", "\t\tbar();\n", "last.c"),
     ] {
         fs::write(root.join(file), old)?;
