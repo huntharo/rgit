@@ -64,7 +64,7 @@ fn fixture(n: usize) -> Result<tempfile::TempDir> {
 fn recursive_rename_and_file_counts_skip_cold_subtrees_and_blob_payloads() -> Result {
     let filter = DiffFilter::parse("R")?;
     let mut counts = Vec::new();
-    for n in [10, 100, 1000] {
+    for n in [10, 100, 200, 400, 1000] {
         let dir = fixture(n)?;
         let repo = Repository::discover_history(dir.path())?;
         let (diff, tree) = measure_status_perf(|| {
@@ -122,6 +122,10 @@ fn recursive_rename_and_file_counts_skip_cold_subtrees_and_blob_payloads() -> Re
         for work in [&tree, &files] {
             assert!((4..=8).contains(&work.tree_reads), "{n} {work:?}");
         }
+        eprintln!(
+            "width={n} diff-tree reads={} dirstat reads={}",
+            tree.tree_reads, files.tree_reads
+        );
         counts.push((tree.tree_reads, files.tree_reads));
     }
     assert!(counts.windows(2).all(|w| w[0] == w[1]), "{counts:?}");

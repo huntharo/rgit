@@ -2195,7 +2195,14 @@ mod tests {
             reset_hotpath_counters();
             assert_eq!(probe(GraphLimits::default(), Some(&count))?, Some(50));
             assert_eq!(hotpath_counters().odb_frontier_visits, 50);
+            reset_hotpath_counters();
             assert!(probe(GraphLimits::default(), None)?.is_some());
+            let visits = hotpath_counters().odb_frontier_visits;
+            assert!(
+                (1..=50).contains(&visits),
+                "{size} ancestor visits={visits}"
+            );
+            eprintln!("depth={size} first-parent=50 ancestor={visits}");
             assert_eq!(
                 probe(
                     GraphLimits {

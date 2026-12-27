@@ -78,7 +78,7 @@ fn build(root: &Path, edges: &[Vec<usize>]) -> Result<Repository> {
 
 #[test]
 fn bounded_walk_and_filtered_tag_work_ignore_old_history() -> Result {
-    for size in [32, 128, 512] {
+    for size in [32, 64, 128, 512] {
         let dir = tempfile::tempdir()?;
         let edges: Vec<_> = (0usize..size)
             .map(|i| i.checked_sub(1).into_iter().collect())
@@ -107,6 +107,10 @@ fn bounded_walk_and_filtered_tag_work_ignore_old_history() -> Result {
             });
             let mut rows = rows?;
             let work = hotpath_counters();
+            eprintln!(
+                "depth={size} ancestry={ancestry} graph={} trees={}",
+                work.graph_visited_nodes, io.tree_reads
+            );
             assert_eq!(rows.len(), 3);
             assert!(
                 (3..=6).contains(&work.graph_visited_nodes),
@@ -150,6 +154,7 @@ fn bounded_walk_and_filtered_tag_work_ignore_old_history() -> Result {
         })?;
         assert_eq!(rows, [b"n2", b"n1"]);
         let work = hotpath_counters();
+        eprintln!("tags={size} matched reads={}", work.odb_commit_reads);
         assert_eq!(work.odb_commit_reads, 2, "{size} {work:?}");
     }
     Ok(())

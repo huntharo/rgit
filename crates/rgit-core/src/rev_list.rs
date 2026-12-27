@@ -3086,7 +3086,7 @@ impl Repository {
 }
 
 #[cfg(test)]
-pub(crate) use tests::merge_chain;
+pub(crate) use tests::{merge_chain, test_chain};
 
 #[cfg(test)]
 mod tests {
@@ -3100,6 +3100,14 @@ mod tests {
         root: &Path,
         count: usize,
     ) -> Result<(Repository, Vec<ObjectId>), Box<dyn std::error::Error>> {
+        test_chain(root, count, true)
+    }
+
+    pub(crate) fn test_chain(
+        root: &Path,
+        count: usize,
+        merges: bool,
+    ) -> Result<(Repository, Vec<ObjectId>), Box<dyn std::error::Error>> {
         let repo = crate::write::init(root, &InitOptions::default())?;
         let mut input = tempfile::tempfile()?;
         for i in 1..=count {
@@ -3111,7 +3119,7 @@ mod tests {
             if i > 1 {
                 writeln!(input, "from :{}", i - 1)?;
             }
-            if i > 2 {
+            if merges && i > 2 {
                 writeln!(input, "merge :{}", i - 2)?;
             }
             writeln!(input)?;

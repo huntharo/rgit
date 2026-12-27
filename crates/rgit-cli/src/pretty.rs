@@ -107,7 +107,7 @@ pub(crate) struct Format<'a> {
     repo: &'a Repository,
     mailmap: Mailmap,
     canonical: Option<Mailmap>,
-    descriptions: RefCell<Option<Box<rgit_core::describe::DescribeCache>>>,
+    descriptions: RefCell<Option<Box<rgit_core::describe::PrettyDescribe<'a>>>>,
     short_ids: RefCell<HashMap<ObjectId, String>>,
     abbreviation_view: RefCell<Option<Abbreviations>>,
     notes: Option<NotesDisplay<'a>>,
@@ -1006,8 +1006,13 @@ fn template(
         let length = match token {
             [b'(', ..] if let Some((options, len)) = describe_atom(token) => {
                 let mut state = format.descriptions.borrow_mut();
-                let cache = state.get_or_insert_with(Box::default);
-                out.write_all(&cache.pretty(format.repo, entry.id, &options)?)?;
+                let cache = match &mut *state {
+                    Some(cache) => cache,
+                    None => state.insert(Box::new(rgit_core::describe::PrettyDescribe::new(
+                        format.repo,
+                    )?)),
+                };
+                out.write_all(&cache.pretty(entry.id, &options)?)?;
                 len
             }
             [b'g', field @ (b'd' | b'D' | b's' | b'n' | b'e'), ..] => {
