@@ -70,6 +70,13 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lost or replaced"):
             spec.check_transitions({"id": row}, {"id": reduced}, {})
 
+    def test_anneal_capture_needs_nested_modules_without_proof_roots(self):
+        compilation = json.loads(spec.REQUEST.read_text())["compilation"]
+        spec.check_kernel_sources(compilation)
+        compilation["source_files"].remove("src/dag/divergence.rs")
+        with self.assertRaisesRegex(ValueError, "missing .*src/dag/divergence"):
+            spec.check_kernel_sources(compilation)
+
     def test_unknown_and_unbound_roots(self):
         entries = spec.read_ledger((spec.REPO / spec.LEDGER).read_text())
         with patch.object(spec, "selected_roots", return_value=spec.selected_roots() | {"new::root"}):

@@ -94,8 +94,23 @@ def verify_rust_symbol(symbol, *, oracle, callers=()):
             raise ValueError(f"expected a Rust test or registered lifecycle case: {symbol}")
 
 
+def check_kernel_sources(compilation):
+    # Anneal stages only the listed files before rustc loads the crate.
+    # Even modules without selected proof roots must be present at capture.
+    kernel = REPO / "crates/rgit-kernel"
+    if (REQUEST.parent / compilation["source_root"]).resolve() != kernel:
+        raise ValueError("Anneal source root must point to rgit-kernel")
+    expected = {path.relative_to(kernel).as_posix() for path in (kernel / "src").rglob("*.rs")}
+    listed = compilation["source_files"]
+    actual = set(listed)
+    if expected != actual or len(listed) != len(actual):
+        raise ValueError(f"Anneal kernel source list mismatch: missing {sorted(expected - actual)}, "
+                         f"unexpected {sorted(actual - expected)}, duplicates {len(listed) - len(actual)}")
+
+
 def selected_roots():
     request = json.loads(REQUEST.read_text(), object_pairs_hook=unique_fields)
+    check_kernel_sources(request["compilation"])
     roots = request["scope"]["roots"]
     if not roots or roots != sorted(set(roots)):
         raise ValueError("expected unique sorted Anneal roots")
