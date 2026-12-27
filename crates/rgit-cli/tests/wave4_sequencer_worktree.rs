@@ -121,6 +121,26 @@ fn replay_markers_match_git_and_external_cleanup_releases_the_stop() -> Result {
 }
 
 #[test]
+fn git_abort_of_a_paused_rebase_releases_the_last_exec_step() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    history(root, "sha1")?;
+    let exe = dunce::canonicalize(env!("CARGO_BIN_EXE_rgit"))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let probe = format!("'{exe}' rev-parse --verify refs/heads/missing");
+    let stopped = rgit(root, &["rebase", "--exec", &probe, "incoming"])?;
+    assert!(!stopped.status.success(), "{stopped:?}");
+    assert!(root.join(".git/rebase-merge").is_dir(), "{stopped:?}");
+    assert!(root.join(".git/rgit-integration").is_file());
+    assert!(!rgit(root, &["cherry-pick", "incoming"])?.status.success());
+    git(root, &["rebase", "--abort"])?;
+    succeeds(root, &["cherry-pick", "incoming"])?;
+    assert!(!root.join(".git/rgit-integration").exists());
+    Ok(())
+}
+
+#[test]
 fn no_commit_then_git_reset_or_checkout_allows_other_writers() -> Result {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -186,6 +206,20 @@ fn external_reset_of_reftable_replay_requires_matching_recovery_copy() -> Result
     assert!(!root.join(".git/REVERT_HEAD").exists());
     git(root, &["rev-parse", "--verify", "REVERT_HEAD"])?;
     git(root, &["reset", "--hard"])?;
+    let original = String::from_utf8(git(root, &["rev-parse", "HEAD"])?.stdout)?;
+    for action in [
+        &["revert", "--quit"][..],
+        &["commit", "-m", "manual revert"],
+    ] {
+        succeeds(root, &["revert", "-n", "HEAD"])?;
+        succeeds(root, action)?;
+        let marker = git_command(root)
+            .args(["rev-parse", "--verify", "REVERT_HEAD"])
+            .output()?;
+        assert!(!marker.status.success(), "{action:?}: {marker:?}");
+        assert!(!root.join(".git/rgit-integration").exists());
+        git(root, &["reset", "--hard", original.trim()])?;
+    }
     let conflict = rgit(root, &["cherry-pick", "side"])?;
     assert_eq!(conflict.status.code(), Some(1), "{conflict:?}");
     let name = root.join(".git/CHERRY_PICK_HEAD");

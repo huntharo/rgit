@@ -1549,7 +1549,10 @@ pub(super) fn rebase_edit_paused(
     git: &Anchor,
     hash: rgit_kernel::oid::HashKind,
 ) -> Result<bool, Error> {
-    Ok(State::load(git, hash)?.is_some_and(|state| state.phase == Phase::Paused(Pause::Edit)))
+    Ok(
+        State::load(git, hash)?.is_some_and(|state| state.phase == Phase::Paused(Pause::Edit))
+            && git.lstat(REBASE)?.is_some(),
+    )
 }
 
 impl State {
@@ -2420,7 +2423,11 @@ impl<'a> History<'a> {
             self.indexed(&snapshot)?;
         }
         let marker = state.kind.marker();
-        if self.local.store.format().reftable && git.lstat(marker)?.is_some() {
+        if self.local.store.format().reftable
+            && matches!(state.phase, Phase::Stopped(_))
+            && state.kind != HistoryKind::Merge
+            && git.lstat(marker)?.is_some()
+        {
             remove_expected(git, marker, state.marker_contents()?)?;
         }
         remove_expected(git, JOURNAL, state.encode()?)
@@ -6220,18 +6227,22 @@ pub(super) fn check_integration_journal(
             "in-progress history integration",
         ));
     }
-    Ok(
-        (store.format().reftable && state.kind != HistoryKind::Merge)
-            .then_some(state.kind.marker()),
-    )
+    Ok((store.format().reftable
+        && matches!(state.phase, Phase::Stopped(_))
+        && state.kind != HistoryKind::Merge)
+        .then_some(state.kind.marker()))
 }
 
 fn externally_finished(store: &crate::store::Repository, state: &State) -> Result<bool, Error> {
     let git = store.git_anchor();
     // A stopped record follows publication of the marker set and index.
-    // Earlier phases can legitimately have no markers. So can unmarked
-    // -n picks. Never infer completion from a single missing file.
-    if !matches!(state.phase, Phase::Stopped(_)) || state.squash || state.unmarked_pick() {
+    // Interactive pauses also require an already published rebase directory.
+    // Earlier phases and unmarked -n picks can legitimately have no markers.
+    let paused = state.kind == HistoryKind::Rebase && matches!(state.phase, Phase::Paused(_));
+    if !(paused || matches!(state.phase, Phase::Stopped(_)))
+        || state.squash
+        || state.unmarked_pick()
+    {
         return Ok(false);
     }
     for name in [MODE, MESSAGE, REBASE, b"rebase-apply", b"sequencer"] {
@@ -6252,7 +6263,9 @@ fn externally_finished(store: &crate::store::Repository, state: &State) -> Resul
         return Ok(false);
     }
     if let Some(loose) = read(git, marker, LIMIT)? {
-        return Ok(loose == state.marker_contents()?);
+        // A pause can point one past the last todo entry. It has no loose
+        // recovery copy, so any such file must be left alone.
+        return Ok(!paused && loose == state.marker_contents()?);
     }
     Ok(true)
 }
