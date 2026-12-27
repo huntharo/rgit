@@ -226,6 +226,7 @@ mod wave4_bundle_archive_tag_stash;
 mod wave4_read_perf;
 mod wave4_sequencer_worktree;
 mod wave5_index_submodules;
+mod wave5_perf_cliffs;
 mod wave6_dst;
 mod wave6_mbt;
 mod wave6_parity;
