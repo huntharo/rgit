@@ -128,15 +128,70 @@ enum Cutoff {
     Time(i64),
 }
 
-impl Cutoff {
-    fn below(&self, id: ObjectId, time: i64) -> bool {
-        match self {
-            Self::All => false,
-            Self::Generation(graph, min) => graph
-                .position(id.oid())
-                .is_some_and(|row| graph.generation(row) < *min),
-            Self::Time(min) => time < *min,
+/// A request for an older generation resumes the same priority walk. A
+/// deferred node can never improve a name already emitted: its parents
+/// cannot be newer than it, including at a saturated v1 level.
+pub struct RevisionNamer {
+    walk: QueryWalk,
+    names: RevisionNames,
+    cutoff: Cutoff,
+    pending: BinaryHeap<Reverse<(Name, ObjectId)>>,
+    deferred: BinaryHeap<(u64, Reverse<(Name, ObjectId)>)>,
+}
+
+impl RevisionNamer {
+    /// Resolve one stdin token without buffering the input stream. A token
+    /// absent from the graph can only be reached via other unindexed nodes.
+    pub fn name(&mut self, id: ObjectId) -> Result<Option<Vec<u8>>, Error> {
+        if let Cutoff::Generation(graph, floor) = &mut self.cutoff
+            && let Some(row) = graph.position(id.oid())
+        {
+            *floor = (*floor).min(graph.generation(row));
+            while self.deferred.peek().is_some_and(|(rank, _)| rank >= floor) {
+                if let Some((_, item)) = self.deferred.pop() {
+                    self.pending.push(item);
+                }
+            }
         }
+        self.advance(Some(id))?;
+        Ok(self.names.name(id))
+    }
+
+    fn advance(&mut self, target: Option<ObjectId>) -> Result<(), Error> {
+        let RevisionNames { known, paths, .. } = &mut self.names;
+        while !self.pending.is_empty() && !target.is_some_and(|id| known.contains_key(&id)) {
+            let Some(Reverse((name, id))) = self.pending.pop() else {
+                break;
+            };
+            let std::collections::hash_map::Entry::Vacant(entry) = known.entry(id) else {
+                continue;
+            };
+            if let Cutoff::Generation(graph, floor) = &self.cutoff
+                && let Some(pos) = graph.position(id.oid())
+                && graph.generation(pos) < *floor
+            {
+                crate::store::bump_graph_pruned_edges(1);
+                if target.is_some() {
+                    self.deferred
+                        .push((graph.generation(pos), Reverse((name, id))));
+                }
+                continue;
+            }
+            let node = self.walk.node(id)?;
+            if let Cutoff::Time(min) = self.cutoff
+                && node.time < min
+            {
+                crate::store::bump_graph_pruned_edges(1);
+                continue;
+            }
+            crate::store::bump_graph_visited_nodes();
+            for (index, parent) in node.parents.iter().enumerate() {
+                self.pending
+                    .push(Reverse((name.parent(index, paths), *parent)));
+            }
+            entry.insert(name);
+        }
+        Ok(())
     }
 }
 
@@ -145,18 +200,35 @@ impl Repository {
         self.revision_names_for(opts, &[])
     }
 
+    /// Begin a streaming annotation, sharing the visited and deferred nodes
+    /// across requests. Without a graph there is no safe stdin date cutoff.
+    pub fn revision_namer(&self, opts: &NameRevOptions<'_>) -> Result<RevisionNamer, Error> {
+        self.start_naming(opts, &[], true)
+    }
+
     /// Restrict naming to the ancestry needed for explicit operands. Empty
-    /// means unrestricted (the --all and streaming annotation interfaces).
+    /// means unrestricted (--all).
     pub fn revision_names_for(
         &self,
         opts: &NameRevOptions<'_>,
         targets: &[ObjectId],
     ) -> Result<RevisionNames, Error> {
+        let mut namer = self.start_naming(opts, targets, false)?;
+        namer.advance(None)?;
+        Ok(namer.names)
+    }
+
+    fn start_naming(
+        &self,
+        opts: &NameRevOptions<'_>,
+        targets: &[ObjectId],
+        streaming: bool,
+    ) -> Result<RevisionNamer, Error> {
         let db = self.inner.object_database()?;
         let mut reader = ReadSession::new(&db);
         let mut walk = QueryWalk::new(self, GraphLimits::default())?;
         reader.expect_long_walk();
-        let cutoff = if targets.is_empty() || !walk.uses_stored_edges() {
+        let cutoff = if (targets.is_empty() && !streaming) || !walk.uses_stored_edges() {
             Cutoff::All
         } else {
             let graph = if self.config_bool("core.commitgraph")? == Some(false) {
@@ -180,6 +252,8 @@ impl Repository {
                     .min()
                     .unwrap_or(u64::MAX);
                 Cutoff::Generation(graph, min)
+            } else if streaming {
+                Cutoff::All
             } else {
                 // Without generations allow a day for skew, as in name-rev.
                 // Non-commit operands are resolved by the direct ref table.
@@ -237,7 +311,9 @@ impl Repository {
             let time = Commit::parse(&object.data, self.object_hash())?
                 .committer
                 .seconds;
-            if cutoff.below(id, time) {
+            if let Cutoff::Time(min) = cutoff
+                && time < min
+            {
                 crate::store::bump_graph_pruned_edges(1);
                 continue;
             }
@@ -266,25 +342,16 @@ impl Repository {
             };
             pending.push(Reverse((name, id)));
         }
-        let mut known = HashMap::new();
-        while let Some(Reverse((name, id))) = pending.pop() {
-            if let std::collections::hash_map::Entry::Vacant(entry) = known.entry(id) {
-                let node = walk.node(id)?;
-                if cutoff.below(id, node.time) {
-                    crate::store::bump_graph_pruned_edges(1);
-                    continue;
-                }
-                crate::store::bump_graph_visited_nodes();
-                for (index, parent) in node.parents.iter().enumerate() {
-                    pending.push(Reverse((name.parent(index, &mut paths), *parent)));
-                }
-                entry.insert(name);
-            }
-        }
-        Ok(RevisionNames {
-            known,
-            direct,
-            paths,
+        Ok(RevisionNamer {
+            walk,
+            names: RevisionNames {
+                known: HashMap::new(),
+                direct,
+                paths,
+            },
+            cutoff,
+            pending,
+            deferred: BinaryHeap::new(),
         })
     }
 }

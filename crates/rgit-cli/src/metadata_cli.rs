@@ -9,7 +9,7 @@ use clap::Args;
 use rgit_core::{
     BStr, Error, GraphLimits, ObjectId, Repository,
     mailmap::{Contact, Mailmap},
-    name_rev::{NameRevOptions, RevisionNames},
+    name_rev::{NameRevOptions, RevisionNamer},
     rev_list::RevListOptions,
     store::{
         self,
@@ -86,10 +86,12 @@ pub struct NameRev {
     name_only: bool,
     #[arg(long = "always")]
     _always: bool,
-    #[arg(long, conflicts_with_all = ["stdin", "revisions"])]
+    #[arg(long, conflicts_with_all = ["stdin", "annotate_stdin", "revisions"])]
     all: bool,
-    #[arg(long, visible_alias = "annotate-stdin", conflicts_with = "revisions")]
+    #[arg(long, conflicts_with = "revisions")]
     stdin: bool,
+    #[arg(long, conflicts_with = "revisions")]
+    annotate_stdin: bool,
     revisions: Vec<OsString>,
 }
 
@@ -116,17 +118,27 @@ pub fn name_rev(
             Err(error) => return Err(error.into()),
         }
     }
-    let targets: Vec<_> = resolved.iter().map(|&(_, id)| id).collect();
-    let names = repo.revision_names_for(&options, &targets)?;
-    if args.stdin {
+    if args.stdin || args.annotate_stdin {
+        if args.stdin {
+            writeln!(
+                err,
+                "warning: --stdin is deprecated. Please use --annotate-stdin instead, which is functionally equivalent.\nThis option will be removed in a future release."
+            )?;
+        }
+        let mut names = repo.revision_namer(&options)?;
         let mut input = crate::runner::stdin();
         let mut line = Vec::new();
         let len = repo.object_hash().byte_len() * 2;
         while read_line(&mut input, &mut line)? {
-            annotate(out, &line, &names, len, args.name_only)?;
+            annotate(out, &line, &mut names, len, args.name_only)?;
+            if !line.ends_with(b"\n") {
+                writeln!(out)?;
+            }
         }
         return Ok(0);
     }
+    let targets: Vec<_> = resolved.iter().map(|&(_, id)| id).collect();
+    let names = repo.revision_names_for(&options, &targets)?;
     let mut emit = |label: &[u8], id: ObjectId| -> Result<()> {
         if !args.name_only {
             out.write_all(label)?;
@@ -163,14 +175,15 @@ pub fn name_rev(
 fn annotate(
     out: &mut impl Write,
     line: &[u8],
-    names: &RevisionNames,
+    names: &mut RevisionNamer,
     len: usize,
     name_only: bool,
 ) -> Result<()> {
-    for word in line.chunk_by(|left, right| left.is_ascii_hexdigit() == right.is_ascii_hexdigit()) {
+    let hex = |byte: &u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte);
+    for word in line.chunk_by(|left, right| hex(left) == hex(right)) {
         if word.len() == len
-            && word[0].is_ascii_hexdigit()
-            && let Some(name) = names.name(ObjectId::from_hex(word)?)
+            && hex(&word[0])
+            && let Some(name) = names.name(ObjectId::from_hex(word)?)?
         {
             if name_only {
                 out.write_all(&name)?;
