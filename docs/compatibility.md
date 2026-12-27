@@ -4090,8 +4090,18 @@ shown commit, so `-n` and `--skip` bound the walk. A range reads its own
 commits and those as new as its bottom. Commits newer than the commit-graph are
 read first. Without a commit-graph these orders read the whole history, as in
 C Git. `--boundary`, `--cherry-mark`, `--left-right`, `--ancestry-path`,
-history simplification, `-L`, grafts, shallow boundaries and replacement
+path-based merge simplification, `-L`, grafts, shallow boundaries and replacement
 objects also still load the selected history before `log` shows a commit.
+
+For a single covered tip, `rev-list --author-date-order -n <n>` uses graph
+generations to find eligible commits and reads their author times from the
+objects. Path filters and object listings use the general walk. Without a
+path filter, `log --simplify-merges` can stop at the requested count.
+`log --follow` also works in bare repositories and reuses decoded path
+positions only while tree names and modes agree. For explicit targets,
+`name-rev` and `describe --contains` prune older graph generations. Without
+a graph they allow a day of timestamp skew. Grafts and replacement objects
+disable these naming shortcuts (PWR-1018).
 
 `log --graph` lays out topologically ordered commits with ASCII parent lanes.
 It supports two-dot and symmetric ranges, octopus merges, decoration, custom
@@ -4107,6 +4117,13 @@ parents, and rgit does not. Shallow boundaries end the displayed parent edges.
 `format:` or `tformat:` templates. Templates can display object and parent
 IDs, author and committer identities and dates, message fields, ref
 decorations, the source revision, literal bytes and ANSI color directives.
+`%as` and `%cs` use the recorded author and committer offsets for short
+dates. `%(trailers)` displays the final trailer block. Each `key=` implies
+`only`, so a later `only=false` preserves text such as a cherry-pick origin
+line. The formatter also accepts `unfold`, `keyonly`, `valueonly`,
+`separator=` and `key_value_separator=`. `log --dirstat` uses the directory
+modes and thresholds described below and yields to name listings. Unknown
+options exit 128 for `show` and `log`, 129 for `diff` and `grep` (PWR-1017).
 `--abbrev=<n>` sets a minimum unique abbreviation, and `--no-abbrev-commit`
 prints a full ID in an `--oneline` header. `--date=` supports `default`,
 `iso`, `iso-strict`, `short`, `unix`, `raw`, `rfc2822`, `relative` and
@@ -4209,8 +4226,11 @@ overrides them and `core.attributesFile` supplies defaults. Conversion
 refuses unsafe metadata reads and retains the existing filter execution
 and required-driver policies.
 
-Only `diff` applies drivers: `diff-tree -p` uses the default rule, and
-`show`, `log -p` and `format-patch` print no heading text.
+`diff` and `format-patch` use driver headings, including configured
+`xfuncname` expressions. Mail output shares a changed-tree walk for
+the patch and diffstat, limits the stat to 72 columns and folds long
+sender addresses (PWR-1014). Ordinary `diff-tree -p` uses the default
+rule. Ordinary `show` and `log -p` print no heading text.
 
 `--ignore-cr-at-eol` ignores one CR before LF and preserves other
 whitespace and unterminated lines. `--ignore-blank-lines` drops a change of
@@ -4362,9 +4382,9 @@ text patches keep the abbreviated IDs unless `--full-index` is given.
 `-p --raw` prints the raw rows, a blank line and then the patch.
 `--name-only` and `--name-status` refuse `-p` and `--stat`, and
 `--patch-with-raw`, `--patch-with-stat` and `--compact-summary` are refused,
-where C Git accepts them. `--word-diff` splits on whitespace for every path;
-C Git uses a built-in driver's word pattern where a `diff` attribute selects
-one, so word diffs of such files differ.
+where C Git accepts them. `--word-diff` recognizes the built-in `cpp`, `rust`
+and `dts` word boundaries. Other drivers and user-defined word patterns
+still use whitespace, so tokenization can differ from Git (PWR-1015).
 
 `diff-tree`, `diff-index` and `diff-files` support patch output and raw
 ID abbreviation. Read-only tree listings preserve duplicate file entries
@@ -4462,7 +4482,7 @@ use the integration journal; see
 [ADR-0003](decisions/0003-local-write-lifecycle.md#squash-merges-pwr-483).
 
 `diff --word-diff[=plain|porcelain|color|none]` re-renders each run of removed
-and added lines as whitespace-separated words, with `[-…-]` and `{+…+}`
+and added lines as words selected by the path's driver, with `[-…-]` and `{+…+}`
 markers that close at line breaks, or porcelain `-`/`+`/` `/`~` lines.
 The `color` mode uses ANSI red and green for changed words.
 `--summary` lists creations, deletions, mode changes, renames and copies.
@@ -4695,6 +4715,14 @@ a region still uses rgit's line aligner and may differ from C Git where
 repeated lines make alignments ambiguous.
 
 ## Combined diffs
+
+`show --cc`, `show -c`, `diff-tree --cc` and `diff-tree -c` compare a
+merge commit with all its parents. The full form shows each change to
+a path that differs from every parent. Dense output suppresses a run
+that simply chooses between two variants. Name and raw listings use
+the path intersection. Later parents need only visit directories that
+can contain remaining candidates, unless rename detection needs other
+paths (PWR-1016).
 
 Unmerged worktree paths print Git's dense combined patch (`diff --cc`,
 the default, or `diff -c`) of the worktree against the "ours" and "theirs"

@@ -10744,6 +10744,84 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/diff_attr_tree_scaling.rs::bare_attr_tree_lookup_is_o_depth_independent_of_total_directories"
     },
+    "REQ-PARITY-690": {
+      "statement": "Mail patches use driver-aware hunk headings and configured xfuncname expressions in SHA-1 and SHA-256 repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_diff_patch.rs::patch_mail_and_diff_use_the_selected_attribute_source"
+    },
+    "REQ-PARITY-691": {
+      "statement": "Word diffs select boundaries per path and preserve whitespace on wholly deleted lines in plain, porcelain and color modes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_diff_patch.rs::word_diff_tracks_each_file_driver_and_preserves_deleted_whitespace"
+    },
+    "REQ-PARITY-692": {
+      "statement": "Show and diff-tree render dense and full combined merge patches and listings for two and three parents in C Git order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_diff_patch.rs::combined_merge_output_matches_git"
+    },
+    "REQ-PARITY-693": {
+      "statement": "Log renders message trailers, short author and committer dates with their own offsets, and directory statistics with output option precedence.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_dag_log_cli.rs::trailer_blocks_short_local_dates_and_directory_damage"
+    },
+    "REQ-PARITY-694": {
+      "statement": "Unknown options exit 128 for show and log and 129 for diff and grep, with help remaining successful.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_dag_log_cli.rs::unknown_option_status_matches_git_and_help_is_successful"
+    },
+    "REQ-PARITY-695": {
+      "statement": "Log and for-each-ref recognize cherry-pick origin lines and apply trailer key filters and only=false in argument order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_dag_log_cli.rs::cherry_pick_marker_and_ordered_trailer_filters"
+    },
+    "REQ-PARITY-696": {
+      "statement": "History order, revision names, containing tags and bare log --follow match C Git on the skewed history fixture.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_dag_log_cli.rs::names_and_order_on_skewed_packed_history_and_bare_follow"
+    },
+    "REQ-PARITY-697": {
+      "statement": "A worktree size change that cleans to the indexed text still reports the line ending warning under a selected attribute tree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_attr_source_worktree.rs::normalized_clean_diff_retains_line_ending_warning"
+    },
+    "REQ-PARITY-698": {
+      "statement": "Plain format-patch output does not require the local committer identity.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave3_diff_patch.rs::plain_mail_needs_only_the_recorded_author"
+    },
+    "REQ-PERF-690": {
+      "statement": "Tree reads stay bounded per mail patch and per combined parent as the number of edited siblings grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave3_diff_patch.rs::series_and_octopus_read_trees_per_commit_or_parent"
+    },
+    "REQ-PERF-691": {
+      "statement": "C++ driver word alignment stays within a linear work budget for spaced identifier substitutions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave3_diff_patch.rs::word_driver_alignment_budget_for_spaced_token_edits"
+    },
+    "REQ-PERF-692": {
+      "statement": "Bounded author-date order, pathless simplify-merges and targeted revision naming avoid walking the full shared ancestry on a covered graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave3_dag_log.rs::bounded_frontiers_are_independent_of_the_shared_prefix"
+    },
+    "REQ-PERF-693": {
+      "statement": "Perl substring output reuses a suffix-independent unsuccessful search across successive matches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/grep/lines.rs::perl_only_matching_does_not_rescan_an_absent_alternative"
+    },
     "REQ-PARITY-684": {
       "statement": "Index-to-worktree and tree-to-worktree diffs apply text, eol, crlf, ident and working-tree-encoding from --attr-source, GIT_ATTR_SOURCE or attr.tree with C Git patch output.",
       "tier": "os_oracle",

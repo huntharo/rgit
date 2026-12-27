@@ -16,7 +16,6 @@ mod support;
 #[allow(dead_code)]
 #[path = "support/tar.rs"]
 mod tar;
-mod wave3_grep_blame;
 #[allow(dead_code)]
 mod wave6_support;
 
@@ -222,6 +221,7 @@ mod wave26_28_dst_scaling_audit;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log_cli;
 mod wave3_diff_patch;
+mod wave3_grep_blame;
 mod wave6_dst;
 mod wave6_mbt;
 mod wave6_parity;
