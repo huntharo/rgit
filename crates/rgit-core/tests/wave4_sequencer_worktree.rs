@@ -309,6 +309,10 @@ fn large_sparse_projection_verifies_distinct_blobs_in_pack_order() -> Result {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     git(root, &["init", "-qb", "main"])?;
+    // Exercise the Windows native EOL default on every host. Without
+    // text attributes or autocrlf, checkout still preserves the bytes.
+    git(root, &["config", "core.eol", "crlf"])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
     fs::create_dir(root.join("deep"))?;
     for i in 0..2304 {
         fs::write(
@@ -335,5 +339,17 @@ fn large_sparse_projection_verifies_distinct_blobs_in_pack_order() -> Result {
             .count(),
         2304
     );
+    // These two paths share a blob. Only the path explicitly marked
+    // as text should expand LF, even when its twin uses the batch.
+    fs::create_dir_all(root.join(".git/info"))?;
+    fs::write(root.join(".git/info/attributes"), b"deep/f2048 text\n")?;
+    let repo = Repository::discover_integration(root)?;
+    reset_hotpath_counters();
+    repo.sparse_checkout(SparseAction::Disable)?;
+    let work = hotpath_counters();
+    assert_eq!(work.pack_ordered_objects, 2048, "{work:?}");
+    assert_eq!(work.pack_order_rewinds, 0, "{work:?}");
+    assert_eq!(fs::read(root.join("deep/f0000"))?, b"content 0000\n");
+    assert_eq!(fs::read(root.join("deep/f2048"))?, b"content 0000\r\n");
     Ok(())
 }

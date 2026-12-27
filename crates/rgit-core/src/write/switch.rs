@@ -3726,9 +3726,11 @@ pub(super) struct ConversionRule {
 }
 
 impl ConversionRule {
-    /// Whether a checkout can change the bytes of a blob.
+    /// Whether a checkout can change the bytes of a blob. A CRLF default
+    /// alone does not enable text conversion on a byte-preserving path.
     pub(super) fn needs_conversion(&self) -> bool {
-        !self.builtin.plain_lf() || matches!(self.filter, Some(Attribute::Value(_)))
+        (self.builtin.active() && !self.builtin.plain_lf())
+            || matches!(self.filter, Some(Attribute::Value(_)))
     }
 
     /// Whether staging can change the bytes of a worktree file.
