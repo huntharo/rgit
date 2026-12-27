@@ -254,8 +254,10 @@ struct DiffTreeInputArgs {
     show_trees: bool,
     #[arg(long)]
     find_object: Option<OsString>,
-    #[arg(short='c', conflicts_with_all=["stdin","remerge_diff"])]
+    #[arg(short='c', conflicts_with_all=["stdin","remerge_diff"], overrides_with="cc")]
     combined: bool,
+    #[arg(long, conflicts_with_all=["stdin","remerge_diff"], overrides_with="combined")]
+    cc: bool,
     #[arg(long, conflicts_with = "stdin")]
     format: Option<String>,
     #[arg(long)]
@@ -1033,6 +1035,168 @@ fn print_patch(
     ))
 }
 
+/// Combined name and patch output intersect all parents. Statistics include
+/// every change from the first parent, even if another parent matches.
+fn combined_output(
+    repo: &Repository,
+    rev: &rgit_core::BStr,
+    parents: &[ObjectId],
+    options: &TreeDiffOptions<'_>,
+    output: &DiffOutput,
+    dense: bool,
+    shortstat: bool,
+) -> Result<Option<Vec<u8>>> {
+    use rgit_core::{BStr, DiffSource, diff_options::ContentDiff, log_show::HistoryDiff};
+    let ids: Vec<_> = parents.iter().map(ToString::to_string).collect();
+    let names: Vec<_> = ids.iter().map(|id| BStr::new(id.as_bytes())).collect();
+    let summary = &output.summary;
+    let mut listing = Vec::new();
+    let out = &mut listing;
+    let names_only = summary.name_only || summary.name_status;
+    let patch = output.format.patch || dense && !output.stats() && !summary.raw;
+    if names_only && (options.show_trees || options.find_object.is_some()) {
+        for (path, codes) in repo.combined_listing(rev, &names, options)? {
+            if summary.name_status {
+                out.extend_from_slice(&codes);
+                out.push(if summary.nul { 0 } else { b'\t' });
+            }
+            write_entry_path(out, &path, summary.nul, false)?;
+        }
+        return Ok(Some(listing));
+    }
+    let rows = if !output.stats() || names_only || summary.raw || patch || !options.paths.is_empty()
+    {
+        repo.combined_rows(rev, &names, options.paths, options.renames)?
+    } else {
+        Vec::new()
+    };
+    if !options.paths.is_empty() && rows.is_empty() {
+        return Ok(None);
+    }
+    if names_only || summary.raw || !patch && !output.stats() {
+        let mut abbrev = output
+            .format
+            .abbrev
+            .map(|len| repo.abbreviations(Some(len)))
+            .transpose()?;
+        let null = ObjectId::null(repo.object_hash());
+        for row in &rows {
+            if !names_only {
+                out.extend(std::iter::repeat_n(b':', parents.len()));
+                let entries = row.parents.iter().chain(std::iter::once(&row.result));
+                for entry in entries.clone() {
+                    write!(out, "{:06o} ", entry.as_ref().map_or(0, |e| e.mode))?;
+                }
+                for entry in entries {
+                    let id = entry.as_ref().map_or(null, |e| e.id);
+                    if let Some(abbrev) = &mut abbrev {
+                        write!(out, "{} ", abbrev.diff_id(id)?)?;
+                    } else {
+                        write!(out, "{id} ")?;
+                    }
+                }
+            }
+            if !summary.name_only {
+                out.extend(row.statuses());
+                out.push(if summary.nul { 0 } else { b'\t' });
+            }
+            write_entry_path(out, row.path(), summary.nul, false)?;
+        }
+        if names_only {
+            return Ok(Some(listing));
+        }
+    }
+    if output.stats() {
+        let stats = repo
+            .diff_with_options(
+                DiffSource::Trees(names[0], rev),
+                options.paths,
+                HistoryDiff::Stat,
+                options.renames,
+            )?
+            .1
+            .stats;
+        let raw = std::mem::take(out);
+        if summary.numstat {
+            for stat in &stats {
+                crate::pretty::numstat_counts(out, stat)?;
+                if summary.nul {
+                    write_entry_path(out, &stat.path, true, false)?;
+                } else {
+                    crate::pretty::stat_path(out, stat.from.as_deref(), &stat.path)?;
+                    out.push(b'\n');
+                }
+            }
+        }
+        if shortstat {
+            crate::pretty::shortstat(out, &stats)?;
+        } else if summary.stat {
+            crate::pretty::diff(
+                out,
+                &CommitDiff {
+                    stats,
+                    patch: Vec::new(),
+                },
+            )?;
+        }
+        out.extend_from_slice(&raw);
+    }
+    if patch {
+        let hunks = repo.combined_patch(
+            &rows,
+            dense,
+            &ContentDiff {
+                auto_abbrev: true,
+                ..Default::default()
+            },
+        )?;
+        if !out.is_empty() {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(&hunks);
+    }
+    Ok(Some(listing))
+}
+
+pub(crate) fn show_combined(
+    repo: &Repository,
+    entry: &rgit_core::log_show::HistoryEntry,
+    paths: &[Vec<u8>],
+    args: &crate::daily::Show,
+) -> Result<Option<Vec<u8>>> {
+    let output = DiffOutput {
+        format: DiffFormat {
+            abbrev: Some(args.pretty.abbrev().unwrap_or(7)),
+            patch: args.combined.patch
+                || !(args.stat() || args.numstat() || args.targets.shortstat || args.raw()),
+            ..Default::default()
+        },
+        summary: DiffSummary {
+            raw: args.raw(),
+            name_only: args.targets.name_only,
+            name_status: args.targets.name_status,
+            stat: args.stat() || args.targets.shortstat,
+            numstat: args.numstat(),
+            ..Default::default()
+        },
+    };
+    let rev = entry.id.to_string();
+    let rev = rgit_core::BStr::new(rev.as_bytes());
+    combined_output(
+        repo,
+        rev,
+        &entry.display_parents,
+        &TreeDiffOptions {
+            paths,
+            renames: Some(50),
+            ..Default::default()
+        },
+        &output,
+        args.combined.cc,
+        args.targets.shortstat,
+    )
+}
+
 fn diff_tree(
     repo: &Repository,
     directory: &Path,
@@ -1049,6 +1213,8 @@ fn diff_tree(
             .transpose()?
             .flatten(),
         recursive: args.mode.recursive
+            || args.input.cc
+            || args.input.combined
             || args.input.show_trees
             || args.input.find_object.is_some()
             || args.output.format.max_depth.is_some()
@@ -1066,38 +1232,35 @@ fn diff_tree(
             .transpose()?,
         paths: &paths,
     };
-    if args.input.combined || args.input.format.is_some() {
+    if args.input.combined || args.input.cc || args.input.format.is_some() {
         let [commit] = args.input.revisions.as_slice() else {
             return Err("combined or formatted diff-tree requires one commit".into());
         };
         let rev = os_bytes(commit)?;
         let parents = repo.commit_parents(rev)?;
-        let combined = args.input.combined && parents.len() > 1;
+        let combined = (args.input.combined || args.input.cc) && parents.len() > 1;
         let mut listing = Vec::new();
-        let changed = if combined {
-            if !(args.output.summary.name_status || args.output.summary.name_only) {
-                return Err("combined diff-tree requires --name-status or --name-only".into());
-            }
-            let ids: Vec<_> = parents.iter().map(ToString::to_string).collect();
-            let names: Vec<_> = ids
-                .iter()
-                .map(|id| rgit_core::BStr::new(id.as_bytes()))
-                .collect();
-            let rows = repo.combined_listing(rev, &names, &options)?;
-            for (path, codes) in &rows {
-                if args.output.summary.name_status {
-                    listing.extend_from_slice(codes);
-                    listing.push(if args.output.summary.nul { 0 } else { b'\t' });
-                }
-                write_entry_path(&mut listing, path, args.output.summary.nul, false)?;
-            }
-            !rows.is_empty()
+        let changed = if combined && args.status.quiet {
+            // The combined plumbing header survives --quiet, the records do not.
+            false
+        } else if combined {
+            listing = combined_output(
+                repo,
+                rev,
+                &parents,
+                &options,
+                &args.output,
+                args.input.cc,
+                false,
+            )?
+            .unwrap_or_default();
+            !listing.is_empty()
         } else {
             let mut diff = repo.diff_tree(TreeDiffInput::Commit(rev), &options)?;
             diff.header.clear();
             print_tree(repo, diff, args, &mut listing)?
         };
-        if !args.status.quiet && (changed || combined) {
+        if combined || changed && !args.status.quiet {
             if !args.mode.no_commit_id {
                 if let Some(template) = &args.input.format {
                     let pretty = crate::pretty::PrettyArgs::with_format(template.clone());
@@ -1122,8 +1285,9 @@ fn diff_tree(
             }
             out.write_all(&listing)?;
         }
+        // Git does not set the two-sided change bit for combined records.
         return Ok(u8::from(
-            (args.status.quiet || args.status.exit_code) && changed,
+            !combined && (args.status.quiet || args.status.exit_code) && changed,
         ));
     }
     if args.mode.remerge_diff {
@@ -1242,7 +1406,13 @@ fn print_tree(
     }
     let changed = !diff.rows.is_empty();
     if !args.status.quiet {
-        if args.output.format.patch {
+        if args.output.format.patch
+            || args.input.cc
+                && !args.output.stats()
+                && !args.output.summary.raw
+                && !args.output.summary.name_only
+                && !args.output.summary.name_status
+        {
             render_pairs(repo, &diff.rows, &args.output, args.mode.reverse, out)?;
         } else {
             print_diff_output(repo, diff.rows, &args.output, out)?;

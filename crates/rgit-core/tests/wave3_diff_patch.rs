@@ -84,3 +84,68 @@ fn word_spans_preserve_the_new_bytes_and_old_identifiers() {
         );
     }
 }
+
+#[test]
+fn combined_columns_reconstruct_each_parent_and_result() {
+    use rgit_core::{
+        combined_diff::{CombinedSide, combined_hunks},
+        diff_options::DiffAlgorithm,
+    };
+    for count in [2, 3, 8, 32] {
+        let bodies: Vec<_> = (0..count)
+            .map(|i| format!("base\nleft {}\nshared\npart {i}\nend\n", i % 2))
+            .collect();
+        let parents: Vec<_> = bodies
+            .iter()
+            .map(|s| CombinedSide { data: s.as_bytes() })
+            .collect();
+        let result = b"base\nresolution\nshared\npart 1\nend\n";
+        let hunks = combined_hunks(&parents, result, false, 10, DiffAlgorithm::Myers);
+        let mut rebuilt = vec![Vec::<u8>::new(); count + 1];
+        for line in hunks.split_inclusive(|&b| b == b'\n').skip(1) {
+            let (prefix, body) = line.split_at(count);
+            let deletion = prefix.contains(&b'-');
+            for (i, &column) in prefix.iter().enumerate() {
+                if column == b'-' || (!deletion && column == b' ') {
+                    rebuilt[i].extend_from_slice(body);
+                }
+            }
+            if !deletion {
+                rebuilt[count].extend_from_slice(body);
+            }
+        }
+        assert_eq!(rebuilt[count], result);
+        for (bytes, body) in rebuilt.iter().zip(bodies) {
+            assert_eq!(bytes, body.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn dense_octopus_keeps_three_variants_even_when_one_parent_matches() {
+    use rgit_core::{
+        combined_diff::{CombinedSide, combined_hunks},
+        diff_options::DiffAlgorithm,
+    };
+    let parents = [b"one\n".as_slice(), b"two\n", b"three\n"].map(|data| CombinedSide { data });
+    assert_eq!(
+        combined_hunks(&parents, b"three\n", true, 3, DiffAlgorithm::Myers),
+        b"@@@@ -1,1 -1,1 -1,1 +1,1 @@@@\n-  one\n - two\n++ three\n"
+    );
+}
+
+#[test]
+fn combined_large_deletions_share_equal_lines() {
+    use rgit_core::{
+        combined_diff::{CombinedSide, combined_hunks},
+        diff_options::DiffAlgorithm,
+    };
+    let common = (0..2048).map(|i| format!("{i}\n")).collect::<String>();
+    let left = format!("{common}ours\n");
+    let right = format!("{common}theirs\n");
+    let sides = [left.as_bytes(), right.as_bytes()].map(|data| CombinedSide { data });
+    let hunks = combined_hunks(&sides, b"", true, 3, DiffAlgorithm::Myers);
+    assert!(hunks.starts_with(b"@@@ -1,2049 -1,2049 +1,0 @@@\n--0\n"));
+    assert!(hunks.ends_with(b"--2047\n- ours\n -theirs\n"));
+    assert_eq!(hunks.iter().filter(|&&c| c == b'\n').count(), 2051);
+}

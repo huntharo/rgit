@@ -128,6 +128,160 @@ fn word_diff_tracks_each_file_driver_and_preserves_deleted_whitespace() -> Resul
     Ok(())
 }
 
+fn object(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(git(root, args)?.stdout)?
+        .trim()
+        .to_owned())
+}
+
+// Construct each snapshot directly so both hashes and any number of parents
+// can exercise identical conflicts and content invented during resolution.
+fn merge_fixture(root: &Path, hash: &str, n: usize) -> Result {
+    git(
+        root,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            &format!("--object-format={hash}"),
+        ],
+    )?;
+    fs::create_dir(root.join("nested"))?;
+    let mut parents: Vec<String> = Vec::new();
+    for i in 0..=n {
+        let merged = i == n;
+        fs::write(
+            root.join("nested/resolution"),
+            format!("int f(void)\n{{\n  a\n  b\n  c\n  d\n  value {i}\n}}\n"),
+        )?;
+        // Two independent changes taken from the parents, far enough apart
+        // that the dense form omits both.
+        fs::write(
+            root.join("trivial"),
+            format!(
+                "{}\na\nb\nc\nd\ne\nf\ng\n{}\n",
+                u8::from(i != 0),
+                u8::from(i == 1)
+            ),
+        )?;
+        fs::write(
+            root.join("one-side"),
+            if i == 0 { "left\n" } else { "right\n" },
+        )?;
+        fs::write(root.join("binary"), [0, i as u8])?;
+        // Only one parent has the original path. Diff-tree does not
+        // detect the rename by default, while show does.
+        if i == 1 {
+            fs::remove_file(root.join("original"))?;
+        }
+        let moved = if i == 0 { "original" } else { "moved" };
+        fs::write(
+            root.join(moved),
+            format!("first line\nsecond line\nthird line\n{i}\n"),
+        )?;
+        fs::write(root.join("mode"), "mode only\n")?;
+        if merged {
+            fs::write(root.join("invented"), "evil merge\n")?;
+            fs::remove_file(root.join("deleted"))?;
+        } else {
+            fs::write(root.join("deleted"), "deleted\n")?;
+        }
+        git(root, &["add", "-A"])?;
+        if merged {
+            git(root, &["update-index", "--chmod=+x", "mode"])?;
+        }
+        let tree = object(root, &["write-tree"])?;
+        let mut args = vec!["commit-tree", &tree, "-m", "merge fixture"];
+        if merged {
+            for parent in &parents {
+                args.extend(["-p", parent.as_str()]);
+            }
+            let id = object(root, &args)?;
+            git(root, &["update-ref", "refs/heads/main", &id])?;
+        } else {
+            parents.push(object(root, &args)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn combined_merge_output_matches_git() -> Result {
+    for (hash, n) in [("sha1", 2), ("sha256", 3)] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        merge_fixture(root, hash, n)?;
+        for flag in ["--cc", "-c"] {
+            for cmd in ["diff-tree", "show"] {
+                for options in [
+                    "",
+                    "-p",
+                    "--no-commit-id",
+                    "-p --no-commit-id",
+                    "--stat",
+                    "-p --stat",
+                    "--numstat",
+                    "--name-only",
+                    "--name-status",
+                    "--raw",
+                    "--format=%s",
+                ] {
+                    let mut args = vec![cmd, flag];
+                    args.extend(options.split_whitespace());
+                    args.push("HEAD");
+                    same(root, &args)?;
+                }
+                same(root, &[cmd, flag, "-p", "HEAD", "--", "nested"])?;
+                same(root, &[cmd, flag, "-p", "HEAD", "--", "trivial"])?;
+            }
+            same(root, &["diff-tree", flag, "--name-status", "-z", "HEAD"])?;
+            same(root, &["diff-tree", flag, "--exit-code", "HEAD"])?;
+            same(root, &["diff-tree", flag, "--quiet", "HEAD"])?;
+            same(root, &["show", flag, "--format=", "HEAD"])?;
+            same(root, &["show", flag, "--oneline", "HEAD"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn show_combined_resolved_conflict_and_clean_merge() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    fs::write(root.join("conflict"), "base\n")?;
+    commit(root, "base")?;
+    git(root, &["checkout", "-qb", "side"])?;
+    fs::write(root.join("conflict"), "side\n")?;
+    commit(root, "theirs")?;
+    git(root, &["checkout", "-q", "main"])?;
+    fs::write(root.join("conflict"), "main\n")?;
+    commit(root, "ours")?;
+    let conflict = crate::support::git_command(root)
+        .args(["merge", "--no-edit", "side"])
+        .output()?;
+    assert_eq!(conflict.status.code(), Some(1));
+    fs::write(root.join("conflict"), "hand resolution\n")?;
+    commit(root, "resolved")?;
+    same(root, &["show", "--cc"])?;
+    same(root, &["diff-tree", "-c", "-p", "--no-commit-id", "HEAD"])?;
+    git(root, &["checkout", "-qb", "topic"])?;
+    fs::write(root.join("topic"), "topic\n")?;
+    commit(root, "topic")?;
+    git(root, &["checkout", "-q", "main"])?;
+    fs::write(root.join("other"), "other\n")?;
+    commit(root, "other")?;
+    git(root, &["merge", "-q", "--no-edit", "topic"])?;
+    for option in ["--cc", "-c"] {
+        same(root, &["show", option])?;
+        same(root, &["show", option, "--stat"])?;
+        same(root, &["show", option, "--name-status"])?;
+        same(root, &["diff-tree", option, "--no-commit-id", "HEAD"])?;
+    }
+    Ok(())
+}
+
 #[test]
 fn mail_wraps_the_sender_and_scales_the_diffstat_to_72_columns() -> Result {
     let dir = tempfile::tempdir()?;

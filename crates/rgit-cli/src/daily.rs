@@ -163,7 +163,7 @@ pub struct Log {
 #[derive(Args)]
 #[group(skip)]
 struct ShowDiffMode {
-    #[arg(long)]
+    #[arg(long, group = "show_paths")]
     remerge_diff: bool,
     #[arg(long,conflicts_with_all=["no_patch","shortstat","name_only","name_status","remerge_diff"])]
     binary: bool,
@@ -179,18 +179,41 @@ struct ShowDiffMode {
 
 #[derive(Args)]
 #[group(skip)]
-struct ShowTargets {
+pub(crate) struct ShowCombined {
+    #[arg(
+        short = 'c',
+        group = "show_paths",
+        conflicts_with = "remerge_diff",
+        overrides_with = "cc"
+    )]
+    full: bool,
+    #[arg(
+        long,
+        group = "show_paths",
+        conflicts_with = "remerge_diff",
+        overrides_with = "full"
+    )]
+    pub(crate) cc: bool,
+    #[arg(short = 'p', long, overrides_with = "no_patch")]
+    pub(crate) patch: bool,
+    #[arg(long)]
+    no_commit_id: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct ShowTargets {
     #[arg(long, group = "show_diff")]
-    shortstat: bool,
+    pub(crate) shortstat: bool,
     #[arg(long, group = "show_diff")]
-    name_only: bool,
+    pub(crate) name_only: bool,
     #[arg(long, group = "show_diff")]
-    name_status: bool,
+    pub(crate) name_status: bool,
     #[arg(short = 's', long, group = "show_diff")]
     no_patch: bool,
     #[arg(default_value = "HEAD")]
     revision: OsString,
-    #[arg(last = true, requires = "remerge_diff")]
+    #[arg(last = true, requires = "show_paths")]
     paths: Vec<OsString>,
 }
 
@@ -205,7 +228,9 @@ pub struct Show {
     #[command(flatten)]
     pub(crate) similarity: crate::diff_cli::SimilarityArgs,
     #[command(flatten)]
-    targets: ShowTargets,
+    pub(crate) targets: ShowTargets,
+    #[command(flatten)]
+    pub(crate) combined: ShowCombined,
 }
 
 impl Show {
@@ -769,6 +794,21 @@ pub fn run(
                 args.pretty.abbrev(),
                 args.similarity.options()?,
             )?;
+            let mut combined = None;
+            if (args.combined.full || args.combined.cc) && !args.targets.no_patch {
+                let paths = crate::investigation::pathspecs(&repo, directory, &args.targets.paths)?;
+                for object in &shown {
+                    if let rgit_core::log_show::ShowObject::Commit(entry) = object
+                        && entry.display_parents.len() > 1
+                    {
+                        combined =
+                            crate::tree_plumbing_cli::show_combined(&repo, entry, &paths, args)?;
+                        if combined.is_none() {
+                            return Ok(Some(0));
+                        }
+                    }
+                }
+            }
             if args.mode.remerge_diff && diff == HistoryDiff::Patch {
                 let paths = crate::investigation::pathspecs(&repo, directory, &args.targets.paths)?;
                 for object in &mut shown {
@@ -795,7 +835,18 @@ pub fn run(
                 },
                 &mut verifier,
             )?;
-            if args.mode.binary || args.mode.raw {
+            if let Some(listing) = combined {
+                // show emits a separator even when dense filtering hid the
+                // entire patch. With --no-commit-id Git defers the metadata.
+                if args.combined.no_commit_id {
+                    out.write_all(&listing)?;
+                } else {
+                    if !output.is_empty() {
+                        output.push(b'\n');
+                    }
+                    output.extend_from_slice(&listing);
+                }
+            } else if args.mode.binary || args.mode.raw {
                 for object in &shown {
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object {
                         crate::tree_plumbing_cli::show_pairs(
