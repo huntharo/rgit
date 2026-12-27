@@ -160,6 +160,69 @@ enum Condition {
     End,
 }
 
+/// A word-diff expression compiled once per patch. Each search starts
+/// at the end of the previous match. Empty matches must advance as well.
+pub struct WordRegex {
+    regex: Regex,
+    scratch: Scratch,
+    scalar: bool,
+    work: usize,
+}
+
+impl WordRegex {
+    pub fn compile(raw: &[u8], utf8: bool) -> Result<Self, Error> {
+        if raw.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            regex: Regex::compile(raw, false)?,
+            scratch: Scratch::default(),
+            scalar: utf8 && raw == b".",
+            work: super::FILE_LIMIT,
+        })
+    }
+
+    /// Number of NFA transitions charged to this patch.
+    #[doc(hidden)]
+    pub fn work(&self) -> usize {
+        super::FILE_LIMIT - self.work
+    }
+
+    pub(crate) fn ranges(&mut self, text: &[u8]) -> Result<Vec<Range<usize>>, Error> {
+        if self.scalar
+            && let Ok(s) = std::str::from_utf8(text)
+        {
+            return Ok(s
+                .char_indices()
+                .filter(|&(_, c)| c != '\n')
+                .map(|(i, c)| i..i + c.len_utf8())
+                .collect());
+        }
+        // A word ends at the first newline even when the expression
+        // includes whitespace. Bound each search to that line so a run
+        // of blank lines cannot repeatedly scan the rest of the block.
+        let mut ranges = Vec::new();
+        let mut base = 0;
+        for line in text.split(|&b| b == b'\n') {
+            let mut at = 0;
+            while at < line.len() {
+                let Some(found) =
+                    self.regex
+                        .find(&line[at..], 0, false, &mut self.work, &mut self.scratch)?
+                else {
+                    break;
+                };
+                if !found.is_empty() {
+                    ranges.push(base + at + found.start..base + at + found.end);
+                }
+                at += found.end + usize::from(found.is_empty());
+            }
+            base += line.len() + 1;
+        }
+        Ok(ranges)
+    }
+}
+
 pub(crate) struct Regex {
     pub(super) states: Vec<State>,
     pub(super) start: usize,

@@ -380,7 +380,7 @@ impl DiffSummaries {
 #[group(skip)]
 struct DiffOutput {
     #[command(flatten)]
-    color: crate::terminal::ColorArgs,
+    colors: DiffColors,
     #[arg(long, group = "diff_exclusive")]
     name_only: bool,
     #[arg(long, group = "diff_exclusive")]
@@ -438,8 +438,76 @@ struct DiffContent {
     ignore_space_at_eol: bool,
     #[arg(long)]
     ignore_cr_at_eol: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct WordArgs {
+    #[command(flatten)]
+    color: crate::terminal::ColorArgs,
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "plain", value_parser = ["plain", "porcelain", "none", "color"])]
     word_diff: Option<String>,
+    // clap records an argument index only for a value. NUL cannot
+    // occur in argv and distinguishes bare --color-words from an empty ERE.
+    #[arg(long, num_args = 0..=1, require_equals = true, value_name = "REGEX", default_missing_value = "\0")]
+    color_words: Option<OsString>,
+}
+
+/// Both color word modes enable color at their position in argv. A later
+/// --color or --no-color changes the palette without changing word grouping.
+struct DiffColors {
+    color: crate::terminal::ColorArgs,
+    mode: Option<WordDiff>,
+    regex: Option<OsString>,
+    force: bool,
+}
+
+impl clap::Args for DiffColors {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        WordArgs::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        WordArgs::augment_args_for_update(cmd)
+    }
+}
+
+impl clap::FromArgMatches for DiffColors {
+    fn from_arg_matches(m: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
+        let args = WordArgs::from_arg_matches(m)?;
+        let alias = m.index_of("color_words");
+        let word = m.index_of("word_diff");
+        let explicit = if m.get_flag("no_color") {
+            m.index_of("no_color")
+        } else {
+            m.index_of("color")
+        };
+        let mode = if alias > word {
+            Some(WordDiff::Color)
+        } else {
+            match args.word_diff.as_deref() {
+                Some("plain") => Some(WordDiff::Plain),
+                Some("porcelain") => Some(WordDiff::Porcelain),
+                Some("color") => Some(WordDiff::Color),
+                _ => None,
+            }
+        };
+        Ok(Self {
+            color: args.color,
+            mode,
+            regex: args.color_words.filter(|s| s != "\0"),
+            force: alias > explicit
+                || (args.word_diff.as_deref() == Some("color") && word > explicit),
+        })
+    }
+
+    fn update_from_arg_matches(
+        &mut self,
+        m: &clap::ArgMatches,
+    ) -> std::result::Result<(), clap::Error> {
+        *self = Self::from_arg_matches(m)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -457,13 +525,8 @@ impl DiffArgs {
         out: &mut impl Write,
     ) -> Result<u8> {
         let filter = self.selection.filter.parse()?.unwrap_or_default();
-        let word_diff = match self.content.word_diff.as_deref() {
-            None | Some("none") => None,
-            Some("plain") => Some(WordDiff::Plain),
-            Some("porcelain") => Some(WordDiff::Porcelain),
-            Some("color") => Some(WordDiff::Color),
-            Some(_) => return Err("unknown word diff mode".into()),
-        };
+        let colors = &self.output.colors;
+        let word_diff = colors.mode;
         let dirstat = (!self.summaries.dirstat.is_empty())
             .then(|| Dirstat::parse(&self.summaries.dirstat.join(",")))
             .transpose()?;
@@ -1101,12 +1164,12 @@ impl DiffArgs {
         }
         if !self.output.quiet {
             // Statistics are colored whether or not a patch follows.
-            let enabled = !self.output.nul
-                && self
-                    .output
-                    .color
-                    .mode_from_settings(b"diff", &settings)?
-                    .enabled();
+            let enabled = (!self.output.nul || word_diff.is_some())
+                && (colors.force
+                    || colors
+                        .color
+                        .mode_from_settings(b"diff", &settings)?
+                        .enabled());
             let color = enabled
                 && word_diff.is_none()
                 && (!report.diff.patch.is_empty()
@@ -1140,11 +1203,14 @@ impl DiffArgs {
                     out.write_all(if self.output.nul { b"\0" } else { b"\n" })?;
                 }
                 match word_diff {
-                    Some(mode) => out.write_all(&render_word_diff(
+                    Some(mode) => render_word_diff(
+                        out,
                         patch_report.as_ref().unwrap_or(&report),
                         mode,
                         request.content.algorithm,
-                    ))?,
+                        enabled,
+                        colors.regex.as_deref(),
+                    )?,
                     None if color => colored_patch(out, patch, &moved)?,
                     None => out.write_all(patch)?,
                 }
@@ -1592,11 +1658,7 @@ impl DiffArgs {
                 self.print_numstat(row, out)?;
             }
         }
-        let word_diff = self
-            .content
-            .word_diff
-            .as_deref()
-            .is_some_and(|mode| mode != "none");
+        let word_diff = self.output.colors.mode.is_some();
         if self.summaries.show_stat()
             || (!self.summaries.shortstat
                 && !self.summaries.numstat
@@ -2235,94 +2297,155 @@ impl Dirstat {
     }
 }
 
+/// Git starts the word matcher only for text. Binary patches and the
+/// mandatory metadata for creations, deletions and mode changes have
+/// already been printed when a bad expression is diagnosed.
+fn before_word_matcher(patch: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    let mut start = 0;
+    let mut binary = false;
+    let mut metadata = false;
+    for line in patch.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            if offset > 0 && !binary {
+                return Some(offset);
+            }
+            start = offset;
+            binary = false;
+            metadata = false;
+        } else if line.starts_with(b"Binary files ") || line.starts_with(b"GIT binary patch") {
+            binary = true;
+        } else if line.starts_with(b"--- ") {
+            return Some(if metadata { offset } else { start });
+        } else if !line.starts_with(b"index ") {
+            metadata = true;
+        }
+        offset += line.len();
+    }
+    (!binary).then_some(offset)
+}
+
 /// Re-render a unified patch with word-level changes inside each run of
 /// removed and added lines. File and hunk headers pass through unchanged.
 fn render_word_diff(
+    writer: &mut impl Write,
     report: &DiffReport,
     mode: WordDiff,
-    algorithm: Option<rgit_core::diff_options::DiffAlgorithm>,
-) -> Vec<u8> {
-    let patch = &report.diff.patch;
+    algorithm: Option<DiffAlgorithm>,
+    color: bool,
+    pattern: Option<&std::ffi::OsStr>,
+) -> Result<()> {
+    let mut patch = report.diff.patch.as_slice();
+    let mut invalid = None;
+    let mut regex = None;
+    if let Some(pattern) = pattern {
+        let raw = os_bytes(pattern)?;
+        let utf8 = crate::plumbing_cli::grep_cli::utf8_locale();
+        match rgit_core::grep::WordRegex::compile(raw, utf8) {
+            Ok(compiled) => regex = Some(compiled),
+            Err(_) => {
+                if let Some(end) = before_word_matcher(patch) {
+                    patch = &patch[..end];
+                    invalid = Some(pattern);
+                }
+            }
+        }
+    }
     let mut driver = WordDriver::Whitespace;
     let mut drivers = report.word_drivers.iter().copied().peekable();
     let mut offset = 0;
     let mut out = Vec::new();
     let (mut minus, mut plus) = (Vec::new(), Vec::new());
     let mut in_hunk = false;
+    let mut binary = false;
     let mut last_plus = false;
-    let flush = |out: &mut Vec<u8>, minus: &mut Vec<u8>, plus: &mut Vec<u8>, driver| {
-        if minus.is_empty() && plus.is_empty() {
-            return;
-        }
-        let segments = word_segments_for(minus, plus, algorithm, driver);
-        match mode {
-            WordDiff::Plain | WordDiff::Color => {
-                for segment in &segments {
-                    match segment {
-                        WordSegment::Common(text) => out.extend_from_slice(text),
-                        // Markers close at each line break.
-                        WordSegment::Removed(text) | WordSegment::Added(text) => {
-                            let removed = matches!(segment, WordSegment::Removed(_));
-                            let (open, close): (&[u8], &[u8]) = if mode == WordDiff::Color {
-                                (if removed { b"\x1b[31m" } else { b"\x1b[32m" }, b"\x1b[m")
-                            } else if removed {
-                                (b"[-", b"-]")
-                            } else {
-                                (b"{+", b"+}")
-                            };
-                            for (index, piece) in text.split(|&byte| byte == b'\n').enumerate() {
-                                if index > 0 {
+    let mut flush =
+        |out: &mut Vec<u8>, minus: &mut Vec<u8>, plus: &mut Vec<u8>, driver| -> Result<()> {
+            if minus.is_empty() && plus.is_empty() {
+                return Ok(());
+            }
+            let segments = match &mut regex {
+                Some(regex) => regex.segments(minus, plus, algorithm)?,
+                None => word_segments_for(minus, plus, algorithm, driver),
+            };
+            match mode {
+                WordDiff::Plain | WordDiff::Color => {
+                    for segment in &segments {
+                        match segment {
+                            WordSegment::Common(text) => out.extend_from_slice(text),
+                            // Markers close at each line break.
+                            WordSegment::Removed(text) | WordSegment::Added(text) => {
+                                let removed = matches!(segment, WordSegment::Removed(_));
+                                let (open, close): (&[u8], &[u8]) = match (mode, removed) {
+                                    (WordDiff::Plain, true) => (b"[-", b"-]"),
+                                    (WordDiff::Plain, false) => (b"{+", b"+}"),
+                                    _ => (b"", b""),
+                                };
+                                for (index, piece) in text.split(|&byte| byte == b'\n').enumerate()
+                                {
+                                    if index > 0 {
+                                        out.push(b'\n');
+                                    }
+                                    if !piece.is_empty() {
+                                        if color {
+                                            out.extend_from_slice(if removed {
+                                                b"\x1b[31m"
+                                            } else {
+                                                b"\x1b[32m"
+                                            });
+                                        }
+                                        out.extend_from_slice(open);
+                                        out.extend_from_slice(piece);
+                                        out.extend_from_slice(close);
+                                        if color {
+                                            out.extend_from_slice(b"\x1b[m");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !out.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                }
+                WordDiff::Porcelain => {
+                    let mut open = false;
+                    for segment in &segments {
+                        let (prefix, text) = match segment {
+                            WordSegment::Common(text) => (b' ', text),
+                            WordSegment::Removed(text) => (b'-', text),
+                            WordSegment::Added(text) => (b'+', text),
+                        };
+                        for (index, piece) in text.split(|&byte| byte == b'\n').enumerate() {
+                            if index > 0 {
+                                if open {
                                     out.push(b'\n');
                                 }
-                                if !piece.is_empty() {
-                                    out.extend_from_slice(open);
-                                    out.extend_from_slice(piece);
-                                    out.extend_from_slice(close);
+                                out.extend_from_slice(b"~\n");
+                                open = false;
+                            }
+                            if !piece.is_empty() {
+                                if open {
+                                    out.push(b'\n');
                                 }
+                                out.push(prefix);
+                                out.extend_from_slice(piece);
+                                open = true;
                             }
                         }
                     }
-                }
-                if !out.ends_with(b"\n") {
-                    out.push(b'\n');
-                }
-            }
-            WordDiff::Porcelain => {
-                let mut open = false;
-                for segment in &segments {
-                    let (prefix, text) = match segment {
-                        WordSegment::Common(text) => (b' ', text),
-                        WordSegment::Removed(text) => (b'-', text),
-                        WordSegment::Added(text) => (b'+', text),
-                    };
-                    for (index, piece) in text.split(|&byte| byte == b'\n').enumerate() {
-                        if index > 0 {
-                            if open {
-                                out.push(b'\n');
-                            }
-                            out.extend_from_slice(b"~\n");
-                            open = false;
-                        }
-                        if !piece.is_empty() {
-                            if open {
-                                out.push(b'\n');
-                            }
-                            out.push(prefix);
-                            out.extend_from_slice(piece);
-                            open = true;
-                        }
+                    if open {
+                        out.extend_from_slice(b"\n~\n");
                     }
                 }
-                if open {
-                    out.extend_from_slice(b"\n~\n");
-                }
             }
-        }
-        minus.clear();
-        plus.clear();
-    };
+            minus.clear();
+            plus.clear();
+            Ok(())
+        };
     let header = |out: &mut Vec<u8>, line: &[u8]| {
-        if mode != WordDiff::Color {
+        if !color || line.starts_with(b"Binary files ") {
             out.extend_from_slice(line);
             return;
         }
@@ -2353,13 +2476,19 @@ fn render_word_diff(
         let start = offset;
         offset += line.len();
         if line.starts_with(b"diff --git ") {
-            flush(&mut out, &mut minus, &mut plus, driver);
+            flush(&mut out, &mut minus, &mut plus, driver)?;
             driver = drivers
                 .next_if(|(pos, _)| *pos == start)
                 .map(|(_, driver)| driver)
                 .unwrap_or_default();
             in_hunk = false;
+            binary = false;
             header(&mut out, line);
+            continue;
+        }
+        if binary || line.starts_with(b"GIT binary patch") {
+            binary = true;
+            out.extend_from_slice(line);
             continue;
         }
         if !in_hunk {
@@ -2369,7 +2498,7 @@ fn render_word_diff(
         }
         match line.first() {
             Some(b'@') => {
-                flush(&mut out, &mut minus, &mut plus, driver);
+                flush(&mut out, &mut minus, &mut plus, driver)?;
                 header(&mut out, line);
             }
             Some(b'-') => {
@@ -2387,9 +2516,9 @@ fn render_word_diff(
                 }
             }
             Some(b' ') => {
-                flush(&mut out, &mut minus, &mut plus, driver);
+                flush(&mut out, &mut minus, &mut plus, driver)?;
                 match mode {
-                    WordDiff::Color => {
+                    WordDiff::Color | WordDiff::Plain if color => {
                         let value = line[1..].strip_suffix(b"\n").unwrap_or(&line[1..]);
                         let value = value.strip_suffix(b"\r").unwrap_or(value);
                         if !value.is_empty() {
@@ -2398,7 +2527,7 @@ fn render_word_diff(
                         }
                         out.extend_from_slice(&line[value.len() + 1..]);
                     }
-                    WordDiff::Plain => out.extend_from_slice(&line[1..]),
+                    WordDiff::Color | WordDiff::Plain => out.extend_from_slice(&line[1..]),
                     WordDiff::Porcelain => {
                         out.extend_from_slice(line);
                         if !line.ends_with(b"\n") {
@@ -2409,11 +2538,15 @@ fn render_word_diff(
                 }
             }
             _ => {
-                flush(&mut out, &mut minus, &mut plus, driver);
+                flush(&mut out, &mut minus, &mut plus, driver)?;
                 out.extend_from_slice(line);
             }
         }
     }
-    flush(&mut out, &mut minus, &mut plus, driver);
-    out
+    flush(&mut out, &mut minus, &mut plus, driver)?;
+    writer.write_all(&out)?;
+    if let Some(pattern) = invalid {
+        return Err(format!("invalid regular expression: {}", pattern.to_string_lossy()).into());
+    }
+    Ok(())
 }

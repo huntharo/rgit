@@ -187,3 +187,59 @@ fn compact_stat_lifecycle_modes_renames_binary_and_widths() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn color_words_order_regex_and_driver_override() -> Result {
+    let dir = repository("sha1")?;
+    let root = dir.path();
+    fs::write(root.join(".gitattributes"), "*.c diff=cpp\n")?;
+    fs::write(
+        root.join("test.c"),
+        "int test(void)\n{\n  x=compute(val, 123);\n  a++;\n}\n",
+    )?;
+    fs::write(
+        root.join("words"),
+        "context\nred, old 42.\nsecond line!\n\nend",
+    )?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "initial"])?;
+    fs::write(
+        root.join("test.c"),
+        "int test(void)\n{\n  x=compute(var, 456);\n  a--;\n}\n",
+    )?;
+    fs::write(
+        root.join("words"),
+        "context\nred: new 24.\nsecond change!\n\nend",
+    )?;
+    fs::write(root.join("binary"), b"\0new")?;
+    git(root, &["add", "."])?;
+    same(
+        root,
+        &["diff", "--cached", "--color-words=.", "--color=never"],
+    )?;
+    git(root, &["commit", "-qm", "changes"])?;
+    for options in [
+        &["--color-words"][..],
+        &["--color=always", "--color-words"],
+        &["--color=never", "--color-words"],
+        &["--color-words", "--color=auto"],
+        &["--color-words", "--no-color"],
+        &["--color-words=."],
+        &["--color-words=[a-z]+"],
+        &["--color-words=[[:alnum:]_]+|[^[:space:]]"],
+        &["--color-words=[^[:space:]]+"],
+        &["--color-words=x*"],
+        &["--color-words", "--word-diff=plain"],
+        &["--word-diff=plain", "--color-words"],
+        &["--word-diff=color", "--color=never"],
+        &["-p", "--compact-summary", "--color-words"],
+        &["--color-words=["],
+        &["--color-words="],
+    ] {
+        let mut args = vec!["diff"];
+        args.extend_from_slice(options);
+        args.push("HEAD^..HEAD");
+        same(root, &args)?;
+    }
+    Ok(())
+}

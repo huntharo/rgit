@@ -161,3 +161,69 @@ fn compact_summary_classifies_both_endpoints() {
         }
     }
 }
+
+#[test]
+fn word_regex_spans_use_new_gaps_and_keep_inner_punctuation() -> Result {
+    use rgit_core::{
+        diff_options::WordSegment::{Added, Common, Removed},
+        grep::WordRegex,
+    };
+    let mut re = WordRegex::compile(b"[a-z]+", false)?;
+    assert_eq!(
+        re.segments(b"a old-words! c\n", b"a  3 new/keys. c\n", None)?,
+        [
+            Common(b"a  3 ".to_vec()),
+            Removed(b"old-words".to_vec()),
+            Added(b"new/keys".to_vec()),
+            Common(b". c\n".to_vec())
+        ]
+    );
+    let mut dot = WordRegex::compile(b".", true)?;
+    assert_eq!(
+        dot.segments("aé".as_bytes(), "aê".as_bytes(), None)?,
+        [
+            Common(b"a".to_vec()),
+            Removed("é".as_bytes().to_vec()),
+            Added("ê".as_bytes().to_vec())
+        ]
+    );
+    for invalid in [b"[".as_slice(), b""] {
+        assert!(WordRegex::compile(invalid, false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn word_regex_agrees_with_whitespace_driver_and_bounds_repeated_search() -> Result {
+    use rgit_core::{diff_options::word_segments, grep::WordRegex};
+    let mut seed = 7_u32;
+    let mut sentence = || {
+        let mut bytes = Vec::new();
+        for _ in 0..20 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            bytes.push(b"abc!  \t\n"[(seed >> 29) as usize]);
+        }
+        bytes
+    };
+    let mut words = WordRegex::compile(b"[^[:space:]]+", false)?;
+    for _ in 0..64 {
+        let (old, new) = (sentence(), sentence());
+        assert_eq!(
+            words.segments(&old, &new, None)?,
+            word_segments(&old, &new, None)
+        );
+    }
+    for size in [100, 1000, 10000] {
+        let block = b"x\n \n".repeat(size);
+        for pattern in [b"[[:space:]]+".as_slice(), b"x*"] {
+            let mut re = WordRegex::compile(pattern, false)?;
+            let _ = re.segments(b"", &block, None)?;
+            assert!(
+                re.work() > 0 && re.work() <= 12 * block.len(),
+                "{}",
+                re.work()
+            );
+        }
+    }
+    Ok(())
+}

@@ -121,3 +121,55 @@ fn number(text: &[u8], rust: bool) -> usize {
         len + run(&text[len..], |c| b"fFlLuU".contains(&c))
     }
 }
+
+impl crate::grep::WordRegex {
+    /// Align only the matched words. Text between changed words comes from
+    /// the corresponding side, while untouched gaps come from the new side.
+    pub fn segments(
+        &mut self,
+        old: &[u8],
+        new: &[u8],
+        algorithm: Option<super::DiffAlgorithm>,
+    ) -> Result<Vec<super::WordSegment>, crate::Error> {
+        use super::WordSegment::{Added, Common, Removed};
+
+        if new.is_empty() {
+            return Ok(super::word_segments(old, new, algorithm));
+        }
+        let before = self.ranges(old)?;
+        let after = self.ranges(new)?;
+        let a: Vec<_> = before.iter().map(|w| &old[w.clone()]).collect();
+        let b: Vec<_> = after.iter().map(|w| &new[w.clone()]).collect();
+        let ops = super::alignment::align(&a, &b, algorithm.unwrap_or_default());
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        for op in super::edits(ops.iter()) {
+            let removed = op.old_range();
+            let added = op.new_range();
+            let start = if !added.is_empty() {
+                after[added.start].start
+            } else if added.start == 0 {
+                0
+            } else {
+                after[added.start - 1].end
+            };
+            if cursor < start {
+                out.push(Common(new[cursor..start].to_vec()));
+                cursor = start;
+            }
+            if !removed.is_empty() {
+                out.push(Removed(
+                    old[before[removed.start].start..before[removed.end - 1].end].to_vec(),
+                ));
+            }
+            if !added.is_empty() {
+                cursor = after[added.end - 1].end;
+                out.push(Added(new[start..cursor].to_vec()));
+            }
+        }
+        if cursor < new.len() {
+            out.push(Common(new[cursor..].to_vec()));
+        }
+        Ok(out)
+    }
+}

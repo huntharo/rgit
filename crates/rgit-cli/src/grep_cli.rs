@@ -65,7 +65,7 @@ pub(super) fn expand(patterns: &[Vec<u8>], terms: &[Token]) -> (Vec<Vec<u8>>, Ve
     (split, tokens)
 }
 
-pub(super) fn utf8_locale() -> bool {
+pub(crate) fn utf8_locale() -> bool {
     ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
         .filter_map(rgit_core::environment::var_os)

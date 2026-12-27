@@ -35,6 +35,7 @@ mod perl;
 use expression::Program;
 pub use expression::{Options, Token};
 pub(crate) mod extended;
+pub use extended::WordRegex;
 mod lines;
 
 use lines::Matcher;
