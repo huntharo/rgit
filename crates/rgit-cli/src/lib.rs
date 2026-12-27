@@ -3,12 +3,20 @@
 mod runner;
 pub use runner::{RunOutput, RunRequest, run_in_process};
 
+// Checkout reports successful branch creation and conflict recreation on
+// stderr. Scope suppression to that handler, never the hook or error report.
+thread_local! {
+    static QUIET_CHECKOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 // Some commands emit diagnostics below the handler that owns the output
 // stream. Keep these ordered with direct writes and the final exit report.
 macro_rules! diagnostic {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(crate::runner::Stderr, $($arg)*);
+        if !crate::QUIET_CHECKOUT.get() {
+            let _ = writeln!(crate::runner::Stderr, $($arg)*);
+        }
     }};
 }
 
@@ -178,7 +186,7 @@ enum Command {
 #[command(defer = true)]
 pub(crate) enum CoreCommand {
     /// List, create, delete or rename branches.
-    Branch(Box<ergonomics_cli::BranchArgs>),
+    Branch(Box<QuietArgs<ergonomics_cli::BranchArgs>>),
     /// Switch branches or check out a commit.
     Switch(Box<SwitchArgs>),
     /// Reset HEAD, optionally replacing the index and working files.
@@ -353,7 +361,7 @@ enum WorkflowCommand {
         action: RefsCommand,
     },
     /// Switch branches or restore paths.
-    Checkout(Box<ergonomics_cli::CheckoutArgs>),
+    Checkout(Box<QuietArgs<ergonomics_cli::CheckoutArgs>>),
     /// Stage paths selected by pathspecs, including globs and magic (experimental).
     Add(Box<ergonomics_cli::AddArgs>),
     /// Record the index as a new commit on HEAD (experimental).
@@ -410,8 +418,21 @@ struct PullArgs {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
+#[group(skip)]
+pub(crate) struct QuietArgs<T: Args> {
+    #[arg(short, long)]
+    quiet: bool,
+    #[command(flatten)]
+    args: T,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("merge_action").args(["target", "resume", "abort","quit"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff", "ff"])))]
+#[command(group(ArgGroup::new("merge_start")
+    .args(["squash", "signoff", "no_signoff", "no_commit", "allow_unrelated_histories",
+        "verify_signatures", "no_verify_signatures", "ff_only", "no_ff", "ff", "commit", "file", "name"])
+    .multiple(true).conflicts_with_all(["resume", "abort", "quit"])))]
 struct MergeArgs {
     // Sibling builders bound clap's debug stack use even as flags are added.
     #[command(flatten)]
@@ -433,11 +454,13 @@ struct MergeArgs {
 #[derive(Args)]
 #[group(skip)]
 struct MergeActionArgs {
+    #[arg(short, long)]
+    quiet: bool,
     #[arg(long = "continue")]
     resume: bool,
     #[arg(long)]
     abort: bool,
-    #[arg(long, requires = "target", conflicts_with_all = ["no_ff", "messages"])]
+    #[arg(long, conflicts_with_all = ["no_ff", "messages"])]
     squash: bool,
     target: Vec<OsString>,
 }
@@ -452,42 +475,42 @@ struct MergeOptions {
     /// Progress output is already disabled.
     #[arg(long)]
     no_progress: bool,
-    #[arg(long, requires = "target", overrides_with = "no_signoff")]
+    #[arg(long, overrides_with = "no_signoff")]
     signoff: bool,
-    #[arg(long, requires = "target", overrides_with = "signoff")]
+    #[arg(long, overrides_with = "signoff")]
     no_signoff: bool,
     /// Use the generated message. This is already the noninteractive default.
     #[arg(long)]
     no_edit: bool,
     #[arg(long)]
     quit: bool,
-    #[arg(long, requires = "target")]
+    #[arg(long)]
     no_commit: bool,
 }
 
 #[derive(Args)]
 #[group(skip)]
 struct MergeVerifyArgs {
-    #[arg(long, requires = "target")]
+    #[arg(long)]
     allow_unrelated_histories: bool,
     #[arg(long)]
     no_verify: bool,
-    #[arg(long, requires = "target", overrides_with = "no_verify_signatures")]
+    #[arg(long, overrides_with = "no_verify_signatures")]
     verify_signatures: bool,
-    #[arg(long, requires = "target", overrides_with = "verify_signatures")]
+    #[arg(long, overrides_with = "verify_signatures")]
     no_verify_signatures: bool,
 }
 
 #[derive(Args)]
 #[group(skip)]
 struct MergePolicyArgs {
-    #[arg(long, requires = "target")]
+    #[arg(long)]
     ff_only: bool,
-    #[arg(long, requires = "target")]
+    #[arg(long)]
     no_ff: bool,
-    #[arg(long, requires = "target")]
+    #[arg(long)]
     ff: bool,
-    #[arg(long, requires = "target", overrides_with = "no_commit")]
+    #[arg(long, overrides_with = "no_commit")]
     commit: bool,
 }
 
@@ -500,12 +523,7 @@ struct MergeMessageArgs {
     no_log: bool,
     #[arg(short = 'n', long)]
     no_stat: bool,
-    #[arg(
-        short = 'F',
-        long = "file",
-        requires = "target",
-        conflicts_with = "squash"
-    )]
+    #[arg(short = 'F', long = "file", conflicts_with = "squash")]
     file: Option<PathBuf>,
     #[arg(short = 'm', long = "message", conflicts_with = "abort")]
     messages: Vec<OsString>,
@@ -515,12 +533,7 @@ struct MergeMessageArgs {
 #[derive(Args)]
 #[group(skip)]
 struct StrategyArgs {
-    #[arg(
-        short = 's',
-        long = "strategy",
-        value_name = "STRATEGY",
-        requires = "target"
-    )]
+    #[arg(short = 's', long = "strategy", value_name = "STRATEGY")]
     name: Option<OsString>,
     #[command(flatten)]
     options: StrategyOptionArgs,
@@ -1835,6 +1848,10 @@ fn dispatch_args(
             }
         };
         let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
+        // --show-current, like a branch listing, is requested output.
+        let show_current = matches
+            .subcommand()
+            .is_some_and(|(name, args)| name == "branch" && args.get_flag("show_current"));
         let inputs = matches
             .subcommand()
             .and_then(|(name, args)| (name == "rev-list").then_some(args))
@@ -1912,6 +1929,7 @@ fn dispatch_args(
         }
         let separator = argv.iter().any(|arg| arg == "--");
         match &mut cli.command {
+            Command::Core(CoreCommand::Branch(args)) if show_current => args.quiet = false,
             Command::Core(CoreCommand::Diff(args)) => args.path_separator = separator,
             Command::Core(CoreCommand::RevList(args)) => args.path_separator = separator,
             Command::History(history_cli::HistoryCommand::Log(args)) => {
@@ -2113,7 +2131,7 @@ fn run_with_pager(
         Command::History(HistoryCommand::Log(_))
         | Command::Daily(DailyCommand::Show(_))
         | Command::Core(CoreCommand::Diff(_)) => true,
-        Command::Core(CoreCommand::Branch(args)) => args.lists_branches(),
+        Command::Core(CoreCommand::Branch(args)) => args.args.lists_branches(),
         _ => false,
     };
     let mut err = crate::runner::Stderr;
@@ -2680,8 +2698,27 @@ fn run_command(
             out.write_all(&repo.rerere(action)?)?;
         }
         Command::Workflow(WorkflowCommand::Merge(args)) => {
+            repo.work_dir()
+                .ok_or("this operation must be run in a work tree")?;
             let mut args = *args;
             let settings = external_git::settings(&directory, Some(&repo), overrides)?;
+            if args.action.target.is_empty()
+                && !args.action.resume
+                && !args.action.abort
+                && !args.options.quit
+            {
+                use external_git::setting;
+                if let Some(setting) = setting(&settings, b"merge", None, b"defaulttoupstream")
+                    && !setting.entry.boolean()?
+                {
+                    return Err("No commit specified and merge.defaultToUpstream not set.".into());
+                }
+                for upstream in repo.default_merge_targets(&settings)? {
+                    args.action
+                        .target
+                        .push(native_path(&upstream)?.into_os_string());
+                }
+            }
             let (policy, rename_threshold) = merge_cli::configure(&repo, &settings, &mut args)?;
             let MergeArgs {
                 options,
@@ -2692,6 +2729,7 @@ fn run_command(
                 ..
             } = args;
             let MergeActionArgs {
+                quiet,
                 resume,
                 abort,
                 squash,
@@ -2786,7 +2824,8 @@ fn run_command(
                 .as_ref()
                 .filter(|runner| runner.any())
                 .map(|runner| rgit_core::write::CommitHooks { runner, no_verify });
-            let show_forward = progress
+            let show_forward = !quiet
+                && progress
                 && !squash
                 && target.len() == 1
                 && policy == rgit_core::write::MergePolicy::FastForwardOnly;
@@ -2907,8 +2946,10 @@ fn run_command(
                 };
                 if squash {
                     if result == HistoryOutcome::UpToDate {
-                        writeln!(out, "Already up to date. (nothing to squash)")?;
-                        out.flush()?;
+                        if !quiet {
+                            writeln!(out, "Already up to date. (nothing to squash)")?;
+                            out.flush()?;
+                        }
                         return Ok(0);
                     }
                     writeln!(out, "Squash commit -- not updating HEAD")?;
@@ -2959,6 +3000,9 @@ fn run_command(
                         out.write_all(&text)?;
                     }
                 }
+            }
+            if quiet && result == HistoryOutcome::UpToDate {
+                return Ok(0);
             }
             return print_history(out, result, "merge");
         }
@@ -3895,10 +3939,20 @@ fn run_local(
     }
     match command {
         Command::Core(CoreCommand::Branch(args)) => {
-            return ergonomics_cli::branch(args, directory, overrides, out, err).map(Some);
+            let mut sink = io::sink();
+            let mut output: &mut dyn Write = if args.quiet && !args.args.lists_branches() {
+                &mut sink
+            } else {
+                out
+            };
+            return ergonomics_cli::branch(&args.args, directory, overrides, &mut output, err)
+                .map(Some);
         }
-        Command::Workflow(WorkflowCommand::Checkout(args)) => {
+        Command::Workflow(WorkflowCommand::Checkout(checkout)) => {
+            let args = &checkout.args;
             let repo = Repository::discover_history(directory)?;
+            repo.work_dir()
+                .ok_or("this operation must be run in a work tree")?;
             let paths = args.read_paths(directory)?;
             if args.empty_path_file(&paths) {
                 return Ok(Some(0));
@@ -3926,7 +3980,18 @@ fn run_local(
                 return Ok(Some(0));
             }
             let hook = CheckoutHook::new(&repo, directory, overrides)?;
-            let branch = ergonomics_cli::checkout(args, directory, &repo, &paths, out)?;
+            let branch = if checkout.quiet {
+                struct Restore(bool);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        QUIET_CHECKOUT.set(self.0);
+                    }
+                }
+                let _restore = Restore(QUIET_CHECKOUT.replace(true));
+                ergonomics_cli::checkout(args, directory, &repo, &paths, &mut io::sink())?
+            } else {
+                ergonomics_cli::checkout(args, directory, &repo, &paths, out)?
+            };
             return hook.finish(&repo, branch).map(Some);
         }
         Command::Core(CoreCommand::Switch(args)) => {
@@ -6409,6 +6474,14 @@ mod tests {
                 &["rgit", "stripspace", "--comment-lines"],
                 &["rgit", "update-index", "--unresolve", "path"],
                 &["rgit", "checkout", "-m", "--", "path"],
+                &["rgit", "checkout", "-q", "main"],
+                &["rgit", "branch", "--quiet", "-d", "topic"],
+                &["rgit", "merge", "-q", "--ff-only", "topic"],
+                &["rgit", "merge", "-q"],
+                &["rgit", "stash", "push", "--quiet"],
+                &["rgit", "log", "--diff-filter=R", "--oneline"],
+                &["rgit", "show", "--diff-filter=d", "--name-status"],
+                &["rgit", "diff-tree", "-r", "-M", "--diff-filter=AM", "HEAD"],
                 &["rgit", "check-attr", "--cached", "-a", "--", "path"],
                 &["rgit", "describe", "--all", "--first-parent", "HEAD"],
                 &["rgit", "name-rev", "--tags", "--name-only", "HEAD"],

@@ -47,6 +47,8 @@ pub struct RevListOptions {
     pub skip: usize,
     pub reverse: bool,
     pub objects: bool,
+    /// Measure selected records in the walk's object session before returning.
+    pub disk_usage: bool,
     pub cherry: PatchEquivalence,
     pub order: Order,
     /// Keep only commits from the left side of a symmetric range.
@@ -422,6 +424,8 @@ pub struct BisectResult {
 }
 
 pub struct RevList {
+    /// Storage bytes of the selected objects when requested.
+    pub disk_usage: Option<u64>,
     /// A damaged optional graph forced the object walk (REQ-DAG-933).
     pub graph_warning: Option<crate::store::Error>,
     pub parents: HashMap<ObjectId, Vec<ObjectId>>,
@@ -691,6 +695,7 @@ impl QueryWalk {
 
     fn visit_row(&mut self, pos: u32) -> Result<(), Error> {
         if self.visited.insert(pos) {
+            crate::store::bump_graph_visited_nodes();
             self.rows += 1;
             if self.nodes.len() + self.rows > self.limits.max_commits {
                 return Err(Error::GraphLimit {
@@ -787,6 +792,66 @@ impl QueryWalk {
         roots: impl IntoIterator<Item = ObjectId>,
     ) -> Result<HashSet<ObjectId>, Error> {
         self.reachable_parents(roots, false)
+    }
+
+    /// Settle the negative frontier only down to each positive row.
+    /// The validated generation is monotone along every edge, so after
+    /// draining ranks >= the candidate (including saturated ties), no
+    /// pending negative can reach it. Stop at the first excluded parent
+    /// on each path. Selection still uses its normal date/order heap.
+    fn object_cut(
+        &mut self,
+        tips: &[Tip],
+        bottoms: &[ObjectId],
+    ) -> Result<Option<CommitSet>, Error> {
+        if bottoms.is_empty() || tips.is_empty() || self.graph.len() == 0 {
+            return Ok(None);
+        }
+        let mut positive = Vec::new();
+        let mut negative = BinaryHeap::new();
+        let mut excluded = BitSet::with_bits(self.graph.len());
+        for &id in bottoms {
+            let Visit::Row(pos) = self.enter(id)? else {
+                return Ok(None);
+            };
+            if excluded.insert(pos) {
+                negative.push((self.graph.generation(pos), pos));
+            }
+        }
+        for tip in tips {
+            let Visit::Row(pos) = self.enter(tip.id)? else {
+                return Ok(None);
+            };
+            positive.push(pos);
+        }
+        let mut seen = BitSet::with_bits(self.graph.len());
+        while let Some(pos) = positive.pop() {
+            if !seen.insert(pos) || excluded.contains(pos) {
+                continue;
+            }
+            let rank = self.graph.generation(pos);
+            while let Some(&(top, row)) = negative.peek()
+                && top >= rank
+                && !excluded.contains(pos)
+            {
+                negative.pop();
+                self.visit_row(row)?;
+                for &parent in self.graph.parents(row).iter() {
+                    if excluded.insert(parent) {
+                        negative.push((self.graph.generation(parent), parent));
+                    }
+                }
+            }
+            if !excluded.contains(pos) {
+                self.visit_row(pos)?;
+                positive.extend_from_slice(&self.graph.parents(pos));
+            }
+        }
+        Ok(Some(CommitSet {
+            bits: excluded,
+            oids: HashSet::new(),
+            empty: false,
+        }))
     }
 
     fn reachable_set(
@@ -1358,6 +1423,48 @@ impl QueryWalk {
         self.objects.contains_local(id)
     }
 
+    /// Mark uninteresting object IDs directly from authenticated trees.
+    /// A blob copied from an unchanged directory must still be suppressed
+    /// elsewhere, so membership is global, not relative to a pathname.
+    /// No blob contents, paths or discarded listing rows are needed.
+    fn mark_boundary(
+        &mut self,
+        mut pending: Vec<ObjectId>,
+        seen: &mut HashSet<ObjectId>,
+        blobs: bool,
+    ) -> Result<(), Error> {
+        while let Some(tree) = pending.pop() {
+            if !seen.insert(tree) {
+                continue;
+            }
+            let (kind, data) = self.objects.read(tree)?;
+            if kind != ObjectKind::Tree {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Tree,
+                    actual: kind,
+                });
+            }
+            for entry in decode_tree(&data, self.hash)? {
+                if seen.len() > self.limits.max_parent_links {
+                    return Err(Error::GraphLimit {
+                        resource: "reachable objects",
+                        limit: self.limits.max_parent_links,
+                    });
+                }
+                match entry.mode {
+                    TreeMode::Gitlink => {}
+                    TreeMode::Tree => pending.push(entry.oid.into()),
+                    TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
+                        if blobs {
+                            seen.insert(entry.oid.into());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn list_objects(
         &mut self,
@@ -1372,6 +1479,7 @@ impl QueryWalk {
         let mut result = Vec::new();
         let mut depths = HashMap::<ObjectId, u64>::new();
         let mut omitted_trees = HashSet::<ObjectId>::new();
+        let mut oversized = HashSet::new();
         let mut stack = Vec::new();
         let max_depth = filter.and_then(|filter| filter.max_depth);
         let blob_limit = filter.and_then(|filter| filter.blob_limit);
@@ -1413,7 +1521,53 @@ impl QueryWalk {
                     }
                     continue;
                 }
-                let (kind, data) = self.objects.read(item.id)?;
+                if item.kind == ObjectKind::Blob
+                    && !explicit
+                    && let Some(limit) = blob_limit
+                    && (oversized.contains(&item.id) || self.objects.header(item.id)?.1 >= limit)
+                {
+                    // Unlike sparse selection, this exclusion is independent
+                    // of path. Authenticate the compressed interval once even
+                    // though no emitted row will go through the size pass.
+                    if !oversized.insert(item.id) {
+                        continue;
+                    }
+                    if self.objects.has_replacements()
+                        || !self.objects.positional_record(item.id)?
+                    {
+                        // Loose lengths and ordinary index offsets cannot
+                        // verify an object. Decode it through the normal reader.
+                        crate::store::count_work(|work| work.rev_list_blob_reads += 1);
+                        self.objects.read(item.id)?;
+                    } else {
+                        self.objects
+                            .disk_size(item.id)?
+                            .ok_or(Error::MissingObject(item.id))?;
+                    }
+                    if let Some(out) = omitted_out.as_deref_mut() {
+                        out.push(item.id);
+                    }
+                    continue;
+                }
+                let (kind, data) = if options.disk_usage
+                    && sparse.is_empty()
+                    && options
+                        .object_type
+                        .is_none_or(|kind| kind == ObjectKind::Blob)
+                    && !self.objects.has_replacements()
+                    && item.kind == ObjectKind::Blob
+                    && !explicit
+                    && self.objects.positional_record(item.id)?
+                {
+                    (ObjectKind::Blob, Vec::new())
+                } else {
+                    crate::store::count_work(|work| match item.kind {
+                        ObjectKind::Tree => work.rev_list_tree_reads += 1,
+                        ObjectKind::Blob => work.rev_list_blob_reads += 1,
+                        ObjectKind::Commit | ObjectKind::Tag => {}
+                    });
+                    self.objects.read(item.id)?
+                };
                 // A file entry is a leaf even if its ID happens to identify
                 // a tree. Only traversed edges require decoding as that kind.
                 if kind != item.kind && item.kind != ObjectKind::Blob {
@@ -1492,6 +1646,9 @@ impl QueryWalk {
                             };
                             let child_depth = depth + 1;
                             let child_id: ObjectId = entry.oid.into();
+                            if max_depth.is_none() && seen.contains(&child_id) {
+                                continue;
+                            }
                             let skip_by_depth = max_depth.is_some_and(|limit| child_depth >= limit);
                             let skip_by_blob_none =
                                 blob_limit == Some(0) && entry.mode != TreeMode::Tree;
@@ -1541,8 +1698,7 @@ impl QueryWalk {
                     }
                     ObjectKind::Blob => {
                         omit_by_filter |= !explicit
-                            && (blob_limit.is_some_and(|limit| data.len() as u64 >= limit)
-                                || max_depth.is_some_and(|limit| depth >= limit)
+                            && (max_depth.is_some_and(|limit| depth >= limit)
                                 || !sparse.is_empty() && {
                                     let mut selected = true;
                                     for rules in &sparse {
@@ -2468,6 +2624,15 @@ impl Repository {
             // The frontier already propagated the exclusions down to the
             // oldest needed parent. Do not walk them again to the roots.
             CommitSet::empty()
+        } else if options.objects
+            && options.paths.is_empty()
+            && !options.exclude_first_parent_only
+            && !options.first_parent
+            && !options.no_walk
+            && !options.uses_graph_selection()
+            && let Some(cut) = walk.object_cut(&tips, &exclusions)?
+        {
+            cut
         } else if shortlog
             && let [bottom] = exclusions.as_slice()
             && walk.shortlog_cut(&tips, *bottom)?
@@ -2731,53 +2896,84 @@ impl Repository {
         missing.append(&mut walk.missing_commits);
         let mut omitted = Vec::new();
         let objects = if options.objects {
-            let mut seen = excluded.to_hash_set(&walk.graph);
-            let mut negative: Vec<_> = negative_objects
-                .into_iter()
-                .map(|object| (object, true))
-                .collect();
-            for &id in &edges {
-                negative.push((
-                    ListedObject {
-                        kind: ObjectKind::Tree,
-                        id: walk.tree(id)?,
-                        name: Vec::new(),
-                    },
-                    false,
-                ));
-            }
-            let mut ignored = Vec::new();
-            let unfiltered = RevListOptions {
-                missing: options.missing,
-                ..Default::default()
-            };
-            let paths = crate::pathspec::Pathspecs::with_attributes(&self.inner, &options.paths)?;
-            walk.list_objects(
-                negative,
-                &mut seen,
-                None,
-                &paths,
-                &unfiltered,
-                &mut ignored,
-                None,
-            )?;
-            let mut positive: Vec<_> = objects.into_iter().map(|object| (object, true)).collect();
-            for entry in &commits {
-                positive.push((
-                    ListedObject {
-                        kind: ObjectKind::Tree,
-                        id: walk.tree(entry.id)?,
-                        name: Vec::new(),
-                    },
-                    false,
-                ));
-            }
             let compiled = options
                 .filter
                 .as_ref()
                 .map(|filter| CompiledFilter::compile(self, filter))
                 .transpose()?;
             let collect_omitted = options.filter_print_omitted && compiled.is_some();
+            let paths = crate::pathspec::Pathspecs::with_attributes(&self.inner, &options.paths)?;
+            let simple = paths.is_empty()
+                && negative_objects.is_empty()
+                && objects.is_empty()
+                && options.missing == MissingAction::Error;
+            let commits_only = simple
+                && !collect_omitted
+                && compiled.as_ref().and_then(|f| f.max_depth) == Some(0);
+            let mut positive: Vec<_> = objects.into_iter().map(|object| (object, true)).collect();
+            if commits_only {
+                if options.in_commit_order {
+                    walk.object_ends.resize(commits.len(), 0);
+                }
+            } else {
+                for entry in &commits {
+                    positive.push((
+                        ListedObject {
+                            kind: ObjectKind::Tree,
+                            id: walk.tree(entry.id)?,
+                            name: Vec::new(),
+                        },
+                        false,
+                    ));
+                }
+            }
+            let mut seen = HashSet::new();
+            if simple {
+                if !positive.is_empty() && !edges.is_empty() {
+                    let trees = edges
+                        .iter()
+                        .rev()
+                        .map(|&id| walk.tree(id))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    seen.extend(trees.iter().copied());
+                    // If every selected root is excluded, none of their
+                    // contents can contribute, even at a different path.
+                    if positive.iter().any(|(tree, _)| !seen.contains(&tree.id)) {
+                        seen.clear();
+                        let blobs = collect_omitted
+                            || compiled.as_ref().and_then(|f| f.blob_limit) != Some(0);
+                        walk.mark_boundary(trees, &mut seen, blobs)?;
+                    }
+                }
+            } else {
+                seen = excluded.to_hash_set(&walk.graph);
+                let mut negative: Vec<_> = negative_objects
+                    .into_iter()
+                    .map(|object| (object, true))
+                    .collect();
+                for &id in &edges {
+                    negative.push((
+                        ListedObject {
+                            kind: ObjectKind::Tree,
+                            id: walk.tree(id)?,
+                            name: Vec::new(),
+                        },
+                        false,
+                    ));
+                }
+                walk.list_objects(
+                    negative,
+                    &mut seen,
+                    None,
+                    &paths,
+                    &RevListOptions {
+                        missing: options.missing,
+                        ..Default::default()
+                    },
+                    &mut Vec::new(),
+                    None,
+                )?;
+            }
             walk.list_objects(
                 positive,
                 &mut seen,
@@ -2806,7 +3002,7 @@ impl Repository {
             edges.clear();
         }
         if walk.rows != 0
-            && !db.covers_graph(&walk.graph, &walk.visited.to_bools(walk.graph.len()))?
+            && !db.covers_graph_positions(&walk.graph, &walk.visited.set_positions())?
         {
             return Err(Error::Other(Box::new(StaleGraph)));
         }
@@ -2826,7 +3022,28 @@ impl Repository {
             let mut dedup = HashSet::new();
             omitted.retain(|id| !emitted.contains(id) && dedup.insert(*id));
         }
+        // Finish positional CRC checks in the same session, before a
+        // caller can observe either IDs or a partial total.
+        let disk_usage = if options.disk_usage {
+            let mut total = 0u64;
+            for id in commits
+                .iter()
+                .map(|c| c.id)
+                .chain(objects.iter().map(|o| o.id))
+            {
+                let size = match walk.objects.disk_size(id)? {
+                    Some(size) => size,
+                    None if id.is_empty_tree() => 0,
+                    None => return Err(Error::MissingObject(id)),
+                };
+                total = total.saturating_add(size);
+            }
+            Some(total)
+        } else {
+            None
+        };
         Ok(RevList {
+            disk_usage,
             graph_warning: None,
             object_ends: walk.object_ends,
             missing_info: walk.missing_info,

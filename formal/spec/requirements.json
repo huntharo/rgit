@@ -9885,6 +9885,156 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave4_sequencer_worktree.rs::external_revert_conflicts_are_not_completed_no_commit_reverts"
     },
+    "REQ-PARITY-1029": {
+      "statement": "Stage-zero tree projection omits intent rows and preserves flagged siblings and external gitlink IDs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave5_index_submodules.rs::index_model_preserves_flags_and_projects_only_staged_leaves"
+    },
+    "REQ-PARITY-1030": {
+      "statement": "Refreshing an intent-bearing index rehashes only affected ancestors and reuses cached gitlink siblings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave5_index_submodules.rs::intent_ancestors_never_invalidate_cached_gitlink_siblings"
+    },
+    "REQ-PARITY-1031": {
+      "statement": "Before publication, process aborts preserve the old special index rows and HEAD, and a retry commits the staged gitlink.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_index_submodules.rs::crash_cuts_keep_special_rows_and_gitlinks_recoverable"
+    },
+    "REQ-PARITY-1032": {
+      "statement": "A null gitlink prevents tree and commit publication even when missing blobs are permitted.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave5_index_submodules.rs::null_gitlink_is_refused_before_writing_even_with_missing_ok"
+    },
+    "REQ-PARITY-1033": {
+      "statement": "Submodule add checks protected file transport grants before creating paths and stages external gitlinks that pass strict fsck.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_index_submodules.rs::file_policy_and_gitlink_lifecycle_match_git"
+    },
+    "REQ-PARITY-1034": {
+      "statement": "A command-environment file transport grant respects the protocol allowlist and permits retry after interrupted staging.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_index_submodules.rs::file_grant_from_command_environment_respects_protocol_list_and_resumes"
+    },
+    "REQ-PARITY-1035": {
+      "statement": "Write-tree reports a missing dot prefix and continues to refuse unsafe paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_index_submodules.rs::write_tree_dot_reports_a_missing_prefix_without_relaxing_path_checks"
+    },
+    "REQ-PARITY-1036": {
+      "statement": "Quiet checkout, branch, merge and stash push preserve requested output and state including a targetless tracked merge.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::quiet_mutations_preserve_results_and_requested_output"
+    },
+    "REQ-PARITY-1037": {
+      "statement": "Log, show and diff-tree select classified file pairs before rendering patches, summaries and names.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::filter_selects_history_and_classified_pairs_before_rendering"
+    },
+    "REQ-PARITY-1038": {
+      "statement": "Diff filter inclusion, exclusion and all-or-none selection agree with a status subset model.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave5_carryovers_cli_flags.rs::status_filter_matches_an_independent_subset_model"
+    },
+    "REQ-PARITY-1039": {
+      "statement": "Blame respects full-width zero abbreviation and visible boundary markers across both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::blame_width_depends_on_visible_markers_and_object_format"
+    },
+    "REQ-PARITY-1040": {
+      "statement": "Bare diffs apply tree language drivers only from the selected attribute source.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::language_drivers_use_the_selected_source_in_bare_and_worktree_diffs"
+    },
+    "REQ-PARITY-1041": {
+      "statement": "Packed mailmaps preserve source precedence and skip a worktree symlink with a diagnostic.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::packed_mailmap_sources_and_non_following_worktree"
+    },
+    "REQ-PARITY-1042": {
+      "statement": "Ranged object filters bound positive traversal to changed trees and verify size exclusions once per distinct blob in ordinary packs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave5_perf_cliffs.rs::ranged_objects_only_expand_changed_positive_trees"
+    },
+    "REQ-PARITY-1043": {
+      "statement": "Positional object sizes agree with Git with or without a reverse table and reject selected compressed record damage even for a size exclusion.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::positional_pack_sizes_with_and_without_reverse_table"
+    },
+    "REQ-PARITY-1044": {
+      "statement": "Narrow reads bound object work and positive and negative ref filters share graph visits across tips, falling back on damaged graph files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::bounded_reads_and_batched_positive_and_negative_filters"
+    },
+    "REQ-PARITY-1045": {
+      "statement": "Seeded Git comparisons preserve index flags, commits and subsequent filtered revision, ref and blame results on SHA-1 and SHA-256 histories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_index_submodules.rs::seeded_index_to_history_replay"
+    },
+    "REQ-PARITY-1046": {
+      "statement": "An explicit bitmap request cannot replace the disk usage total with object names.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::bitmap_listing_does_not_replace_disk_usage"
+    },
+    "REQ-PARITY-1047": {
+      "statement": "Targetless merges honor every effective merge head and fetch destination with or without quiet mode, and an invalid head leaves the branch unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::review_targetless_merge_uses_all_effective_heads"
+    },
+    "REQ-PARITY-1048": {
+      "statement": "Filtered history advances graph lanes through omitted rows and excludes boundary rows from the count limit while retaining matching boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::review_filtered_graph_and_boundary_pagination"
+    },
+    "REQ-PARITY-1049": {
+      "statement": "Log and show use the effective rename policy on selected endpoints and distinguish scored rewrites from ordinary modifications.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::review_rename_policy_and_broken_rewrite_filters"
+    },
+    "REQ-PARITY-1050": {
+      "statement": "Combined diff filters evaluate all-or-none per parent and preserve selected merge headers. Remerge filters select replay differences before counting and rendering.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::combined_filter_keeps_merge_header_and_intersects_parents"
+    },
+    "REQ-PARITY-1051": {
+      "statement": "Diff-tree excludes rejected pairs from statistics and validates similarity arguments even when quiet.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_carryovers_cli_flags.rs::review_diff_tree_skips_excluded_stats_and_validates_quiet_options"
+    },
+    "REQ-PARITY-1052": {
+      "statement": "Disk usage charges no bytes for an unstored canonical empty tree in either hash format.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::review_virtual_empty_tree_has_zero_physical_size"
+    },
+    "REQ-PARITY-1053": {
+      "statement": "Size exclusion rejects corrupt loose blobs and conventional packed blobs for both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave5_perf_cliffs.rs::review_size_filter_verifies_loose_and_small_pack_payloads"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",

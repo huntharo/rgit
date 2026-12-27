@@ -61,10 +61,8 @@ impl Repository {
                 ..
             }
         );
-        if !plumbing {
-            for entry in view.iter() {
-                check_index_entry(entry, hash)?;
-            }
+        for entry in view.iter() {
+            check_index_entry(entry, hash)?;
         }
         let mut cache = Cache::read(&view, hash).unwrap_or_default();
         cache.bind(view.iter());
@@ -138,15 +136,21 @@ impl Repository {
                         .and_then(|&i| cache.dirs.get(i))
                         .filter(|child| child.rows.start == p && child.rows.end > p)
                         .ok_or(Error::Injected("invalid cache-tree child range"))?;
-                    let (_, id) = child
+                    let (count, id) = child
                         .cached
                         .ok_or(Error::Injected("unplanned child tree"))?;
+                    p = child.rows.end;
+                    if count == 0 {
+                        // Every row below this directory was intent-to-add.
+                        continue;
+                    }
                     entries.push(TreeEntry {
                         name: &name[..slash],
                         mode: TreeMode::Tree,
                         oid: id.oid(),
                     });
-                    p = child.rows.end;
+                } else if row.intent_to_add {
+                    p += 1;
                 } else {
                     if !missing_ok
                         && row.mode != 0o160000
@@ -166,6 +170,12 @@ impl Repository {
                 continue;
             }
             dirty = true;
+            if i != root && entries.is_empty() {
+                // No empty subtree should be materialized or linked. This
+                // temporary result is invalidated before serializing TREE.
+                cache.dirs[i].cached = Some((0, ObjectId::empty_tree(hash)));
+                continue;
+            }
             let bytes = crate::inspection::encode_tree(&entries, hash)?;
             crate::store::count_work(|w| w.tree_hashes += 1);
             let id = object::hash_object(hash, ObjectKind::Tree, &bytes)?;
@@ -195,6 +205,12 @@ impl Repository {
             && !matches!(input, Input::CachedImage)
             && view.can_refresh()
         {
+            // The computed IDs describe the commit, while the index still
+            // holds every intent row. Keep those ancestors invalid and
+            // retain valid sibling subtrees for the next staging operation.
+            if !view.fully_staged() {
+                cache.bind(view.iter());
+            }
             let mut image = cache.replace(&view)?;
             // A cache-only refresh advances the timestamp of old rows.
             // For commit -a and --include, prepare_add already guarded the

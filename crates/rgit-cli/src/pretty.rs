@@ -188,27 +188,29 @@ impl PrettyArgs {
         } else {
             None
         };
-        let mailmap = if filter_identity
+        let identities = filter_identity
             || matches!(
                 layout,
                 Layout::Short | Layout::Medium | Layout::Full | Layout::Fuller
-            ) {
-            Mailmap::from_config(repo, directory, overrides, enabled, Some(b"log.mailmap"))?
-        } else {
-            Mailmap::default()
-        };
+            );
+        let mailmap =
+            Mailmap::from_settings(repo, settings, enabled, Some(b"log.mailmap"), identities)?;
         let canonical = if matches!(layout, Layout::Template { text, .. } if text.windows(3).any(|bytes| matches!(bytes, b"%aN" | b"%aE" | b"%cN" | b"%cE" | b"%aL" | b"%cL")))
         {
-            Some(Mailmap::from_config(
+            Some(Mailmap::from_settings(
                 repo,
-                directory,
-                overrides,
+                settings,
                 Some(true),
                 None,
+                true,
             )?)
         } else {
             None
         };
+        crate::metadata_cli::report_mailmap_link(&mailmap);
+        if let Some(map) = &canonical {
+            crate::metadata_cli::report_mailmap_link(map);
+        }
         let configured = |name| {
             crate::external_git::setting(settings, b"i18n", None, name)
                 .and_then(|s| s.entry.value.as_deref())
@@ -475,6 +477,12 @@ pub(crate) fn history(
 ) -> Result<()> {
     let mut lanes = Graph::default();
     for (index, entry) in entries.iter().enumerate() {
+        if graph && !entry.skipped_graph_rows.is_empty() {
+            for (id, parents) in &entry.skipped_graph_rows {
+                lanes.advance(*id, parents);
+            }
+            out.write_all(b"...\n")?;
+        }
         let row = graph.then(|| {
             let parents = entry.graph_parents.as_deref();
             lanes.advance(entry.id, parents.unwrap_or(&entry.display_parents))
@@ -850,6 +858,10 @@ fn template(
                 }
                 1
             }
+            [b'm', ..] => {
+                out.write_all(&[entry.mark.unwrap_or(b'>')])?;
+                1
+            }
             [b'S', ..] => {
                 out.write_all(&entry.source)?;
                 1
@@ -1107,7 +1119,8 @@ fn append_diff(
             rows = &[];
         }
     }
-    if changes.damage.is_none()
+    if changes.combined.is_none()
+        && changes.damage.is_none()
         && changes.patch.is_empty()
         && changes.stats.is_empty()
         && entry.files.is_empty()
@@ -1126,6 +1139,15 @@ fn append_diff(
         }
         if rows.is_empty() && !out[..out.len() - 1].ends_with(b"\n") && !changes.patch.is_empty() {
             out.write_all(b"\n")?;
+        }
+    }
+    if let Some(combined) = &changes.combined {
+        for (path, statuses) in combined {
+            if entry.name_status {
+                out.write_all(statuses)?;
+                out.write_all(b"\t")?;
+            }
+            write_entry_path(out, path, false, false)?;
         }
     }
     for change in &entry.files {

@@ -60,6 +60,7 @@ struct Mapping {
 #[derive(Default)]
 pub struct Mailmap {
     by_email: HashMap<Vec<u8>, Entry>,
+    skipped_symlink: bool,
 }
 
 impl Mailmap {
@@ -74,6 +75,19 @@ impl Mailmap {
             return Ok(Self::default());
         }
         let settings = config_stack::load(directory, Some(&repo.inner), None, true, overrides)?;
+        Self::from_settings(repo, &settings, enabled, toggle, true)
+    }
+
+    /// Reuse the history command's configuration snapshot. A format
+    /// without identity fields still reports an unsafe worktree link,
+    /// but need not parse mappings or open the object database.
+    pub fn from_settings(
+        repo: &Repository,
+        settings: &[config_stack::Setting],
+        enabled: Option<bool>,
+        toggle: Option<&[u8]>,
+        read_identities: bool,
+    ) -> Result<Self, Error> {
         let enabled = match (enabled, toggle) {
             (Some(value), _) => value,
             (None, Some(key)) => settings
@@ -89,6 +103,18 @@ impl Mailmap {
         };
         if !enabled {
             return Ok(Self::default());
+        }
+        if !read_identities {
+            return Ok(Self {
+                skipped_symlink: repo
+                    .inner
+                    .worktree_anchor()
+                    .map(|root| root.lstat(b".mailmap"))
+                    .transpose()?
+                    .flatten()
+                    .is_some_and(|meta| meta.kind == crate::fsx::Kind::Symlink),
+                ..Self::default()
+            });
         }
         let get = |key: &[u8]| {
             settings
@@ -120,16 +146,29 @@ impl Mailmap {
         file_config: Option<&[u8]>,
     ) -> Result<Self, Error> {
         let mut map = Self::default();
-        if let Some(root) = repo.inner.worktree_anchor()
-            && let Some(data) = store::read_optional(root, b".mailmap", LIMIT)?
-        {
-            map.read(&data);
+        if let Some(root) = repo.inner.worktree_anchor() {
+            // The anchored open never follows a link. Diagnose that case
+            // without letting it disable the other configured sources.
+            match store::read_optional(root, b".mailmap", LIMIT) {
+                Ok(Some(data)) => map.read(&data),
+                Ok(None) => {}
+                Err(_)
+                    if root
+                        .lstat(b".mailmap")?
+                        .is_some_and(|meta| meta.kind == crate::fsx::Kind::Symlink) =>
+                {
+                    map.skipped_symlink = true
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         if let Some(blob) = blob_config.or_else(|| repo.is_bare().then_some(&b"HEAD:.mailmap"[..]))
         {
             match repo.resolve(BStr::new(blob)) {
                 Ok(id) => {
-                    let raw = repo.inner.object_database()?.read(id.oid())?;
+                    // Verify the selected record and reconstructed object ID.
+                    // A mailmap lookup does not need a whole-pack audit.
+                    let raw = repo.inner.object_database()?.read_one(id.oid())?;
                     if raw.kind != ObjectKind::Blob.kernel() {
                         return Err(Error::UnexpectedKind {
                             expected: ObjectKind::Blob,
@@ -163,6 +202,11 @@ impl Mailmap {
             }
         }
         Ok(map)
+    }
+
+    /// The worktree mailmap was a symlink and could not be opened safely.
+    pub fn skipped_symlink(&self) -> bool {
+        self.skipped_symlink
     }
 
     pub fn read(&mut self, data: &[u8]) {

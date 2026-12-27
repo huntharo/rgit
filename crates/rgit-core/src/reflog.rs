@@ -92,6 +92,7 @@ impl Repository {
                 data: object.data,
                 source: name.clone(),
                 graph_parents: None,
+                skipped_graph_rows: Vec::new(),
                 display_parents: parents,
                 shallow: false,
                 decorations: Vec::new(),

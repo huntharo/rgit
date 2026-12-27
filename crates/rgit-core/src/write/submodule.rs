@@ -227,7 +227,7 @@ impl Repository {
                 name: name.clone(),
                 path: row.path,
                 id: row.id,
-                url: resolve_url(self, url, true)?,
+                url: resolve_url(self, url, true, None)?,
                 active,
                 branch,
                 update,
@@ -343,7 +343,7 @@ impl Repository {
 
     pub fn submodule_set_url(&self, path: &[u8], url: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
         let _fsync = self.enter_fsync_policy()?;
-        resolve_url(self, url, true)?;
+        resolve_url(self, url, true, None)?;
         let paths = [path.to_vec()];
         let roots = self.module_roots()?;
         let modules = self.selected_modules(&roots, &paths)?;
@@ -453,7 +453,7 @@ impl Repository {
         validate_module_path(name)?;
         validate_directories(roots.wt, path)?;
         validate_directories(roots.common, &join(b"modules", name))?;
-        let url = resolve_url(self, remote, true)?;
+        let url = resolve_url(self, remote, true, Some(transport))?;
         if let Some(branch) = options.branch {
             validate_branch(branch)?;
         }
@@ -694,7 +694,7 @@ impl Repository {
                 continue;
             }
             if let Some(url) = configured_url {
-                module.url = resolve_url(self, url, false)?;
+                module.url = resolve_url(self, url, false, None)?;
             }
             if options.remote {
                 module.branch = update_branch(self, &config, module)?;
@@ -1175,7 +1175,12 @@ fn same_module_origin(repo: &Repository, expected: &[u8], worktree: &Path) -> Re
     Ok(lexical_absolute(path)? == bytes_path(expected)?)
 }
 
-fn resolve_url(repo: &Repository, raw: &[u8], relative_to_origin: bool) -> Result<Vec<u8>, Error> {
+fn resolve_url(
+    repo: &Repository,
+    raw: &[u8],
+    relative_to_origin: bool,
+    add: Option<&transport::Options>,
+) -> Result<Vec<u8>, Error> {
     validate_url(raw)?;
     let wt = repo
         .work_dir()
@@ -1204,7 +1209,7 @@ fn resolve_url(repo: &Repository, raw: &[u8], relative_to_origin: bool) -> Resul
         raw.to_vec()
     };
     validate_url(&url)?;
-    transport::approve_submodule_remote(repo, &url).map_err(boxed)?;
+    transport::approve_submodule_remote(repo, &url, add).map_err(boxed)?;
     Ok(url)
 }
 

@@ -1204,6 +1204,7 @@ fn request_pull(
     text.extend_from_slice(&summary(end)?);
     text.extend_from_slice(b"\n----------------------------------------------------------------\n");
     let mailmap = Mailmap::from_config(&repo, directory, overrides, None, Some(b"log.mailmap"))?;
+    crate::metadata_cli::report_mailmap_link(&mailmap);
     let range = format!("{base}..{end}");
     for group in repo.shortlog_grouped(
         &[BStr::new(range.as_bytes())],

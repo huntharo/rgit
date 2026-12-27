@@ -162,17 +162,6 @@ impl BitSet {
         }
         out
     }
-
-    /// Materialize a `Vec<bool>` view for callers that still accept a boolean slice.
-    pub(crate) fn to_bools(&self, len: usize) -> Vec<bool> {
-        let mut out = vec![false; len];
-        for pos in self.set_positions() {
-            if let Some(slot) = out.get_mut(pos as usize) {
-                *slot = true;
-            }
-        }
-        out
-    }
 }
 
 /// Extract literal positive path keys eligible for commit-graph changed-path

@@ -330,6 +330,7 @@ fn blame_inner(
         Some(!args.format.no_mailmap),
         None,
     )?;
+    crate::metadata_cli::report_mailmap_link(&mailmap);
     let date_name = match &args.targets.date {
         Some(date) => Some(date.clone()),
         None => setting(&settings, "blame.date")
@@ -366,9 +367,11 @@ fn blame_inner(
     } else {
         let abbrev = match (&args.targets.abbrev, args.display.long_rev) {
             (_, true) => Some(Some(usize::MAX)),
-            (Some(value), false) if !value.is_empty() => Some(Some(
-                value.parse::<usize>().map_err(|_| "invalid --abbrev")?,
-            )),
+            (Some(value), false) if !value.is_empty() => {
+                let digits = value.parse::<usize>().map_err(|_| "invalid --abbrev")?;
+                // --abbrev=0 selects the same full-width column as -l.
+                Some(Some(if digits == 0 { usize::MAX } else { digits }))
+            }
             _ => {
                 // The repository's default abbreviation does not include
                 // command-line or global overrides. Use the same stack as
@@ -644,7 +647,8 @@ fn human(
         used
     };
     let hex_len = repo.object_hash().byte_len() * 2;
-    // Prefix markers widen the column so the hashes stay aligned.
+    // Git 2.56 reserves a marker column only for visible markers. In
+    // particular a root outside the selected -L range does not widen it.
     let width = match abbrev {
         None => None,
         Some(requested) => {

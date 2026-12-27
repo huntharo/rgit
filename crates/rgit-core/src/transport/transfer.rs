@@ -3004,8 +3004,7 @@ pub(crate) fn clone_submodule(
         url: approved,
         executable,
         ..
-    } = approve(Some(parent), url, super::SshService::Upload, options)?;
-    super::submodule_protocol(parent, &approved, options)?;
+    } = super::approve_submodule_clone(parent, url, options)?;
     let mut peer = Peer::open(&approved, executable, options, Some(parent))?;
     let refs = peer.list()?;
     if refs.object_format != parent.object_hash() {

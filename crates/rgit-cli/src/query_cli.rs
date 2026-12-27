@@ -743,6 +743,7 @@ fn rev_list(
         skip: traversal.skip,
         reverse: traversal.reverse,
         objects,
+        disk_usage: filter_args.disk_usage.is_some(),
         cherry: if cherry_mark {
             PatchEquivalence::Mark
         } else if traversal.cherry_pick {
@@ -824,6 +825,7 @@ fn rev_list(
         && display.objects
         && !options.include_parents
         && display.use_bitmap_index
+        && filter_args.disk_usage.is_none()
         && !traversal.left_right
         && !traversal.cherry_mark
         && filters.is_none()
@@ -853,14 +855,7 @@ fn rev_list(
         }
         return bisect_vars(out, result.bisect.as_ref());
     }
-    if filter_args.disk_usage.is_some() {
-        let total = repo.disk_usage(
-            result
-                .commits
-                .iter()
-                .map(|entry| entry.id)
-                .chain(result.objects.iter().map(|entry| entry.id)),
-        )?;
+    if let Some(total) = result.disk_usage {
         if human {
             writeln!(out, "{}", humanize_bytes(total))?;
         } else {
@@ -1004,6 +999,7 @@ fn rev_list(
                 data: object.data,
                 shallow: parents.is_empty(),
                 graph_parents: None,
+                skipped_graph_rows: Vec::new(),
                 display_parents: parents.to_vec(),
                 decorations: Vec::new(),
                 files: Vec::new(),

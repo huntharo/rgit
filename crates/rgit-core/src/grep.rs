@@ -784,7 +784,11 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             }
         };
         let rows = if let Some(id) = tree {
-            entries = repo.tree_entries_at(&common, id)?;
+            // Apply pathspecs before opening sibling trees. Submodule
+            // pathspecs are relative to the outer repository.
+            entries = repo.tree_entries_within(&common, id, |dir| {
+                !prefix.is_empty() || self.specs.may_select_within(dir)
+            })?;
             // Git supplies a path for driver selection on commit walks, but
             // treats raw tree operands as anonymous blobs. Neither loads the index.
             if let Reader::Objects(_, objects) = &mut reader

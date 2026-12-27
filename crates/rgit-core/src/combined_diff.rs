@@ -467,9 +467,15 @@ impl crate::Repository {
         if !options.show_trees
             && options.max_depth.is_none()
             && !options.similarity.active()
+            // A star can match a path that is absent from the intersection.
+            // In that case classify and filter complete parent pairs below.
+            && !options.filter.is_some_and(|filter| filter.all_or_none())
             && options.recursive
         {
             let mut rows = self.combined_rows(result, parents, options.paths, options.renames)?;
+            if let Some(filter) = options.filter {
+                rows.retain(|row| row.statuses().all(|status| filter.matches(status)));
+            }
             if let Some(id) = options.find_object {
                 rows.retain(|row| {
                     row.parents
@@ -620,8 +626,7 @@ impl crate::Repository {
     pub fn combined_history_diff(
         &self,
         entry: &crate::log_show::HistoryEntry,
-        paths: &[Vec<u8>],
-        style: crate::log_show::HistoryDiff,
+        selection: &crate::log_show::ShowDiff<'_>,
         abbreviation: Option<usize>,
     ) -> Result<crate::log_show::CommitDiff, crate::Error> {
         use crate::{
@@ -637,6 +642,14 @@ impl crate::Repository {
             .map(ToString::to_string)
             .collect();
         let parents: Vec<_> = ids.iter().map(|s| BStr::new(s.as_bytes())).collect();
+        let style = selection.style;
+        let options = TreeDiffOptions {
+            recursive: true,
+            paths: selection.paths,
+            renames: selection.similarity.history_threshold(),
+            filter: selection.filter,
+            ..Default::default()
+        };
         let mut diff = CommitDiff::default();
         if matches!(style, HistoryDiff::Stat | HistoryDiff::StatPatch) {
             let first = parents
@@ -646,20 +659,26 @@ impl crate::Repository {
                 .diff_tree(
                     TreeDiffInput::Trees(first, result),
                     &TreeDiffOptions {
-                        recursive: true,
                         stats: true,
-                        paths,
-                        ..Default::default()
+                        ..options
                     },
                 )?
                 .rows;
             diff.stats = rows.into_iter().filter_map(|row| row.stat).collect();
         }
+        if matches!(style, HistoryDiff::NameOnly | HistoryDiff::NameStatus) {
+            let rows = self.combined_rows_with_options(result, &parents, &options)?;
+            diff.combined = Some(
+                rows.iter()
+                    .map(|row| (row.path().to_vec(), row.statuses().collect()))
+                    .collect(),
+            );
+        }
         if matches!(style, HistoryDiff::Patch | HistoryDiff::StatPatch) {
-            diff.patch = self.combined_tree_diff(
-                result,
-                &parents,
-                paths,
+            let rows = self.combined_rows_with_options(result, &parents, &options)?;
+            diff.combined = Some(Vec::new());
+            diff.patch = self.combined_patch(
+                &rows,
                 true,
                 &crate::diff_options::ContentDiff {
                     abbreviation: Some(abbreviation.unwrap_or(7)),

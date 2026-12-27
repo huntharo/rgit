@@ -35,6 +35,31 @@ pub(crate) struct SimilarityArgs {
 }
 
 impl SimilarityArgs {
+    pub(crate) fn history_options(
+        &self,
+        settings: &[rgit_core::store::config_stack::Setting],
+        explicit: bool,
+    ) -> Result<SimilarityOptions> {
+        let mut options = self.options()?;
+        let configured = crate::external_git::setting(settings, b"diff", None, b"renames");
+        options.history_renames = Some(match configured {
+            _ if explicit || options.copies.is_some() => true,
+            Some(setting)
+                if setting
+                    .entry
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(b"copies")) =>
+            {
+                options.copies = Some(50);
+                true
+            }
+            Some(setting) => setting.entry.boolean()?,
+            None => true,
+        });
+        Ok(options)
+    }
+
     pub(crate) fn options(&self) -> Result<SimilarityOptions> {
         let rewrites = self
             .break_rewrites
@@ -52,6 +77,7 @@ impl SimilarityArgs {
             })
             .transpose()?;
         Ok(SimilarityOptions {
+            history_renames: None,
             copies: self
                 .find_copies
                 .last()
@@ -145,6 +171,40 @@ pub(crate) fn merge_base(repo: &Repository, left: &BStr, right: &BStr) -> Result
     }
 }
 
+/// Repeated --diff-filter options accumulate. An empty argument alone
+/// leaves history selection (including empty commits) unchanged.
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct DiffFilterArgs {
+    #[arg(long, value_name = "FILTER")]
+    diff_filter: Vec<String>,
+}
+
+impl DiffFilterArgs {
+    pub(crate) fn parse(&self) -> Result<Option<DiffFilter>> {
+        match DiffFilter::selection(&self.diff_filter.concat()) {
+            Ok(filter) => Ok(filter),
+            Err(error) => {
+                for value in &self.diff_filter {
+                    if let Some(bad) = value
+                        .chars()
+                        .find(|c| DiffFilter::parse(&c.to_string()).is_err())
+                    {
+                        return Err(crate::PathspecReport {
+                            message: format!(
+                                "error: unknown change class '{bad}' in --diff-filter={value}"
+                            ),
+                            code: 129,
+                        }
+                        .into());
+                    }
+                }
+                Err(error.into())
+            }
+        }
+    }
+}
+
 /// What to compare and which renames, filters and submodules apply.
 #[derive(Args)]
 #[group(skip)]
@@ -155,8 +215,8 @@ struct DiffSelection {
     no_renames: bool,
     #[arg(short = 'M', long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "no_renames")]
     find_renames: Option<String>,
-    #[arg(long)]
-    diff_filter: Option<String>,
+    #[command(flatten)]
+    filter: DiffFilterArgs,
     #[arg(long)]
     no_index: bool,
     #[arg(num_args = 0..=33)]
@@ -305,7 +365,7 @@ impl DiffArgs {
         overrides: &[OsString],
         out: &mut impl Write,
     ) -> Result<u8> {
-        let filter = DiffFilter::parse(self.selection.diff_filter.as_deref().unwrap_or_default())?;
+        let filter = self.selection.filter.parse()?.unwrap_or_default();
         let word_diff = match self.content.word_diff.as_deref() {
             None | Some("none") => None,
             Some("plain") => Some(WordDiff::Plain),

@@ -125,14 +125,34 @@ impl Context<'_> {
     }
 
     fn count_pairs(&mut self, pairs: &[Pair]) -> Result<Vec<Counts>, Error> {
-        let common = self.repo.common_anchor()?;
-        let limits = GraphLimits::default();
-        let mut cuts = self.repo.parent_overrides(&common, limits)?;
-        let hash = self.repo.object_hash();
         let roots: Vec<_> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        self.repo
+            .with_ref_graph(&roots, &mut self.objects, |graph, starts, indexed| {
+                let result = paint(graph, starts, indexed)?;
+                crate::store::count_work(|work| {
+                    work.divergence_coverage_positions += result.1.len()
+                });
+                Ok(result)
+            })
+    }
+}
+
+impl crate::Repository {
+    /// Share entry checks, loose history and physical coverage across an
+    /// entire ref query. A stale graph invalidates the complete result.
+    pub(crate) fn with_ref_graph<T>(
+        &self,
+        roots: &[ObjectId],
+        objects: &mut crate::inspection::InspectionObjects,
+        walk: impl Fn(&LogGraph<'_>, &[u32], usize) -> Result<(T, Vec<u32>), Error>,
+    ) -> Result<T, Error> {
+        let common = self.common_anchor()?;
+        let limits = GraphLimits::default();
+        let mut cuts = self.parent_overrides(&common, limits)?;
+        let hash = self.object_hash();
         if cuts.is_empty()
-            && !self.objects.has_replacements()
-            && self.repo.config_bool("core.commitgraph")? != Some(false)
+            && !objects.has_replacements()
+            && self.config_bool("core.commitgraph")? != Some(false)
             && let Some(rows) = match WalkGraph::load(&common.sub(b"objects")?, hash) {
                 Ok(rows) => rows,
                 Err(
@@ -144,13 +164,12 @@ impl Context<'_> {
             }
         {
             let mut graph = LogGraph::new(&rows);
-            let starts =
-                graph.load_with_overrides(&roots, &mut self.objects, hash, limits, None)?;
+            let starts = graph.load_with_overrides(roots, objects, hash, limits, None)?;
             let mut checked = HashSet::new();
             let mut valid = true;
             for pos in graph.indexed_entries(&starts) {
                 if checked.insert(pos) {
-                    let (kind, data) = self.objects.read(rows.id(pos).into())?;
+                    let (kind, data) = objects.read(rows.id(pos).into())?;
                     if graph.saturated(pos)
                         || kind != ObjectKind::Commit
                         || !row_matches(&rows, hash, pos, &data)?
@@ -161,26 +180,21 @@ impl Context<'_> {
                 }
             }
             if valid {
-                let (counts, visited) = paint(&graph, &starts, rows.len())?;
-                crate::store::count_work(|work| {
-                    work.divergence_coverage_positions += visited.len()
-                });
+                let (result, visited) = walk(&graph, &starts, rows.len())?;
                 if self
-                    .repo
                     .inner
                     .object_database()?
                     .covers_graph_positions(&rows, &visited)?
                 {
-                    return Ok(counts);
+                    return Ok(result);
                 }
             }
         }
         let rows = WalkGraph::default();
         let mut graph = LogGraph::new(&rows);
-        self.objects.expect_long_walk();
-        let starts =
-            graph.load_with_overrides(&roots, &mut self.objects, hash, limits, Some(&mut cuts))?;
-        Ok(paint(&graph, &starts, 0)?.0)
+        objects.expect_long_walk();
+        let starts = graph.load_with_overrides(roots, objects, hash, limits, Some(&mut cuts))?;
+        Ok(walk(&graph, &starts, 0)?.0)
     }
 }
 

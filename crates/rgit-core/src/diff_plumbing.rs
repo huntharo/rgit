@@ -60,6 +60,7 @@ pub enum TreeDiffInput<'a> {
 
 #[derive(Default)]
 pub struct TreeDiffOptions<'a> {
+    pub filter: Option<&'a crate::diff_options::DiffFilter>,
     pub recursive: bool,
     pub show_trees: bool,
     pub find_object: Option<ObjectId>,
@@ -244,6 +245,11 @@ impl Repository {
         if let Some(id) = options.find_object {
             rows.retain(|row| {
                 row.old.is_some_and(|e| e.id == id) || row.new.is_some_and(|e| e.id == id)
+            });
+        }
+        if let Some(filter) = options.filter {
+            filter.retain(&mut rows, |row| {
+                crate::diff_options::DiffFilter::pair_status(row.status, row.similarity)
             });
         }
         rows.sort_by(|a, b| {

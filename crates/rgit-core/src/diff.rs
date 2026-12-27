@@ -30,6 +30,44 @@ pub struct DiffChange {
     pub dissimilarity: Option<u8>,
 }
 
+impl DiffFilter {
+    /// Unlike an active filter that matches no pairs, a disabled filter
+    /// preserves empty commits. Git also disables a positive selection
+    /// when every selected class has been cancelled by its lowercase form.
+    pub fn selection(text: &str) -> Result<Option<Self>, Error> {
+        let filter = Self::parse(text)?;
+        let positive = text.bytes().any(|code| code.is_ascii_uppercase());
+        if text.contains('*') {
+            // '*' counts as a positive selector, but cannot match on its own.
+            if !positive {
+                return Self::parse("acdmrtuxb").map(Some);
+            }
+        } else if text.is_empty() || positive && !text.bytes().any(|code| filter.matches(code)) {
+            return Ok(None);
+        }
+        Ok(Some(filter))
+    }
+
+    /// Apply the filter to one complete set of classified file pairs.
+    /// In particular, '*' promotes a matching pair to the whole changeset.
+    pub fn retain<T>(&self, rows: &mut Vec<T>, status: impl Fn(&T) -> u8) {
+        if !self.selects_all(rows.iter().map(&status)) {
+            rows.retain(|row| self.matches(status(row)));
+        }
+    }
+
+    /// A broken rewrite prints as M followed by a score but is
+    /// selected by B. Scores on copies, renames and type changes keep
+    /// their ordinary classes.
+    pub(crate) fn pair_status(status: u8, score: Option<u8>) -> u8 {
+        if status == b'M' && score.is_some_and(|score| score != 0) {
+            b'B'
+        } else {
+            status
+        }
+    }
+}
+
 pub(crate) struct Version {
     pub(crate) mode: u32,
     pub(crate) id: ObjectId,
@@ -125,6 +163,8 @@ pub enum Combined {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SimilarityOptions {
+    /// Effective log/show rename policy. Other diff callers supply a threshold directly.
+    pub history_renames: Option<bool>,
     pub copies: Option<u8>,
     pub copies_harder: bool,
     /// The thresholds for supplying a rename source and displaying a rewrite.
@@ -132,6 +172,11 @@ pub struct SimilarityOptions {
 }
 
 impl SimilarityOptions {
+    pub fn history_threshold(self) -> Option<u8> {
+        self.copies
+            .or(self.history_renames.unwrap_or(true).then_some(50))
+    }
+
     pub(crate) fn active(self) -> bool {
         self.copies.is_some() || self.copies_harder || self.rewrites.is_some()
     }
@@ -1225,10 +1270,9 @@ impl Repository {
                     .collect();
             }
         }
-        let all = request
-            .filter
-            .selects_all(changes.iter().map(|change| change.code));
-        changes.retain(|change| all || request.filter.matches(change.code));
+        request.filter.retain(&mut changes, |change| {
+            DiffFilter::pair_status(change.code, change.dissimilarity)
+        });
         request.order.apply(&mut changes, |c| &c.path)?;
         let worktree = matches!(source, IndexToWorktree | TreeToWorktree(_));
         for mut change in changes {

@@ -20,6 +20,8 @@ pub(in crate::store) struct PointIndex {
     page_reads: usize,
     promote_len: usize,
     resident: std::sync::Arc<Vec<u8>>,
+    // Loaded only by on-disk size queries. An empty snapshot means absent.
+    reverse: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl PointIndex {
@@ -65,6 +67,7 @@ impl PointIndex {
             page_reads: 0,
             promote_len: 0,
             resident: Default::default(),
+            reverse: None,
         })
     }
 
@@ -81,6 +84,7 @@ impl PointIndex {
             page_reads: 0,
             promote_len: 0,
             resident: self.resident.clone(),
+            reverse: self.reverse.clone(),
         })
     }
 
@@ -390,7 +394,15 @@ impl PointIndex {
         if row == self.count() || self.id(row)? != id {
             return Ok(None);
         }
-        let start = START + self.count() * (id.kind().byte_len() + 4);
+        let offset = self.offset(row)?;
+        let crc = START + self.count() * id.kind().byte_len();
+        let mut entry = Entry::from_offset(offset, Some(id));
+        entry.stream_crc = Some(word(self.record(crc, self.count(), 4, row)?, 0)?);
+        Ok(Some(entry))
+    }
+
+    fn offset(&mut self, row: usize) -> Result<u64, Error> {
+        let start = START + self.count() * (self.pack_hash.kind().byte_len() + 4);
         let value = word(self.record(start, self.count(), 4, row)?, 0)?;
         let offset = if value & LARGE == 0 {
             u64::from(value)
@@ -405,10 +417,50 @@ impl PointIndex {
         if offset < PACK_HEADER {
             return Err(Error::Malformed("pack index offset"));
         }
-        let crc = START + self.count() * id.kind().byte_len();
-        let mut entry = Entry::from_offset(offset, Some(id));
-        entry.stream_crc = Some(word(self.record(crc, self.count(), 4, row)?, 0)?);
-        Ok(Some(entry))
+        Ok(offset)
+    }
+
+    /// A checksummed .rev maps physical ordinals to forward index rows.
+    /// Validate the selected interval against the pack CRC at the caller.
+    pub(in crate::store) fn record_end(
+        &mut self,
+        dir: &Anchor,
+        offset: u64,
+        pack_end: u64,
+    ) -> Result<Option<u64>, Error> {
+        let hash = self.pack_hash.kind();
+        let count = self.count();
+        if self.reverse.is_none() {
+            let name = [b"pack-", self.pack_hash.to_hex()?.as_slice(), b".rev"].concat();
+            let end = 12 + count * 4;
+            let raw = super::super::read_optional(dir, &name, end + 2 * hash.byte_len())?;
+            if let Some(bytes) = &raw {
+                let data = super::verify_index(hash, bytes)?;
+                super::reverse_rows(data, self.pack_hash, count)?;
+            }
+            self.reverse = Some(std::sync::Arc::new(raw.unwrap_or_default()));
+        }
+        let Some(reverse) = self.reverse.clone().filter(|data| !data.is_empty()) else {
+            return Ok(None);
+        };
+        let mut at = |order| self.offset(word(&reverse, 12 + order * 4)? as usize);
+        let (mut lo, mut hi) = (0, count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match at(mid)?.cmp(&offset) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let end = if mid + 1 == count {
+                        pack_end
+                    } else {
+                        at(mid + 1)?
+                    };
+                    return Ok(Some(end));
+                }
+            }
+        }
+        Err(Error::Malformed("pack reverse index"))
     }
 }
 

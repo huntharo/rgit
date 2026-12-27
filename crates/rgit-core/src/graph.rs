@@ -872,6 +872,31 @@ impl Repository {
             return Ok(None);
         }
         let objects_dir = common.sub(b"objects")?;
+        // A short chain of verified object edges can prove a positive
+        // answer without consulting a large acceleration file. Never infer
+        // a negative answer from this bounded probe or skip other parents.
+        if limits.max_commits >= 16
+            && limits.max_parent_links >= 16
+            && WalkGraph::large_base(&objects_dir, self.object_hash())?
+        {
+            let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+            let mut id = descendant;
+            for _ in 0..16 {
+                let (actual, data) = objects.read(id)?;
+                if actual != ObjectKind::Commit {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Commit,
+                        actual,
+                    });
+                }
+                let parents = commit_parents(&data, self.object_hash())?;
+                if id == ancestor || parents.contains(&ancestor) {
+                    return Ok(Some(true));
+                }
+                let [parent] = parents.as_slice() else { break };
+                id = *parent;
+            }
+        }
         let generations =
             match crate::store::commit_graph::WalkGraph::load(&objects_dir, self.object_hash()) {
                 Ok(Some(graph)) => graph,

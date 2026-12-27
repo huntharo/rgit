@@ -123,6 +123,11 @@ struct LogDiffMode {
 #[derive(Args)]
 #[group(skip)]
 struct LogTargets {
+    #[command(flatten)]
+    filter: crate::diff_cli::DiffFilterArgs,
+    /// Use the default rename detection threshold.
+    #[arg(short = 'M', long)]
+    find_renames: bool,
     #[arg(long)]
     graph: bool,
     revisions: Vec<OsString>,
@@ -182,6 +187,11 @@ struct ShowDiffMode {
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct ShowCombined {
+    #[command(flatten)]
+    filter: crate::diff_cli::DiffFilterArgs,
+    /// Use the default rename detection threshold.
+    #[arg(short = 'M', long)]
+    find_renames: bool,
     #[arg(short = 'c', conflicts_with = "remerge_diff", overrides_with = "cc")]
     pub(crate) full: bool,
     #[arg(long, conflicts_with = "remerge_diff", overrides_with = "full")]
@@ -378,6 +388,8 @@ pub struct Stash {
 
 #[derive(Args)]
 struct StashPush {
+    #[arg(short, long)]
+    quiet: bool,
     /// Save only changes already added to the index.
     #[arg(short = 'S', long)]
     staged: bool,
@@ -539,6 +551,7 @@ pub fn run(
         Command::History(HistoryCommand::Log(args)) => {
             let search = &args.search;
             let display = &args.search_display;
+            let filter = args.targets.filter.parse()?;
             let repo = Repository::discover_history(directory)?;
             let settings = crate::external_git::settings(directory, Some(&repo), overrides)?;
             crate::configure_quoting(&settings)?;
@@ -565,6 +578,7 @@ pub fn run(
                     || search.pickaxe.is_some()
                     || search.pickaxe_lines.is_some()
                     || args.filters.active()
+                    || filter.is_some()
                     || args.mode.show_signature
                 {
                     return Err("unsupported selection or output for a reflog walk".into());
@@ -692,14 +706,17 @@ pub fn run(
                     show_stat: args.mode.stat,
                 }));
             }
-            let mut history = repo.history_filtered_with_mailmap(
+            use rgit_core::log_show::MergeDiff;
+            let history = repo.history_with_diff_filter(
                 &revisions,
-                &HistoryOptions {
+                HistoryOptions {
                     walk,
                     filters: args.filters.options()?,
                     paths: &paths,
                     diff,
-                    similarity: args.similarity.options()?,
+                    similarity: args
+                        .similarity
+                        .history_options(&settings, args.targets.find_renames)?,
                     graph: args.targets.graph,
                     show_pulls: args.selection.show_pulls,
                     find_object: search
@@ -728,6 +745,14 @@ pub fn run(
                     abbreviation: args.pretty.abbrev(),
                 },
                 Some(format.mailmap()),
+                filter.as_ref(),
+                if display.cc {
+                    MergeDiff::Combined
+                } else if args.mode.remerge_diff {
+                    MergeDiff::Remerge
+                } else {
+                    MergeDiff::Ordinary
+                },
             )?;
             if display.children {
                 format.index_children(&history);
@@ -737,29 +762,7 @@ pub fn run(
             } else if let Some(mode) = &display.color_moved {
                 format.moved = rgit_core::diff_options::moved::ColorMoved::parse(mode.as_bytes())?;
             }
-            if display.cc {
-                for entry in &mut history {
-                    if entry.display_parents.len() >= 2 {
-                        entry.diff =
-                            repo.combined_history_diff(entry, &paths, diff, args.pretty.abbrev())?;
-                    }
-                }
-            }
-            if args.mode.remerge_diff && diff == HistoryDiff::Patch {
-                for entry in &mut history {
-                    if entry.display_parents.len() >= 2
-                        && let Some(patch) = repo.remerge_patch(entry.id, &paths)?
-                    {
-                        entry.diff.patch = patch;
-                    }
-                }
-            }
             let mut output = Vec::new();
-            let settings = if args.mode.show_signature {
-                external_git::settings(directory, Some(&repo), overrides)?
-            } else {
-                Vec::new()
-            };
             let launcher = external_git::GpgLauncher {
                 repo: &repo,
                 settings: &settings,
@@ -780,8 +783,15 @@ pub fn run(
             out.write_all(&output)?;
         }
         Command::Daily(DailyCommand::Show(args)) => {
+            let filter = args.combined.filter.parse()?;
             let repo = Repository::discover_history(directory)?;
-            let mut format = args.pretty.format(&repo, directory, overrides, false)?;
+            let settings = external_git::settings(directory, Some(&repo), overrides)?;
+            let similarity = args
+                .similarity
+                .history_options(&settings, args.combined.find_renames)?;
+            let mut format = args
+                .pretty
+                .format_with_settings(&repo, directory, overrides, false, &settings)?;
             format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
             let diff = if args.mode.binary || args.mode.raw {
                 HistoryDiff::None
@@ -801,11 +811,6 @@ pub fn run(
                 HistoryDiff::Patch
             };
             let mut output = Vec::new();
-            let settings = if args.mode.show_signature {
-                external_git::settings(directory, Some(&repo), overrides)?
-            } else {
-                Vec::new()
-            };
             let launcher = external_git::GpgLauncher {
                 repo: &repo,
                 settings: &settings,
@@ -817,15 +822,18 @@ pub fn run(
                 .transpose()?;
             let combined_mode = args.combined.full
                 || args.combined.cc
-                || !args.targets.paths.is_empty() && !args.mode.remerge_diff;
+                || (!args.targets.paths.is_empty() || filter.is_some()) && !args.mode.remerge_diff;
             let paths = crate::investigation::pathspecs(&repo, directory, &args.targets.paths)?;
-            let mut shown = repo.show_object_with_paths(
+            let mut shown = repo.show_object_selected(
                 os_bytes(&args.targets.revision)?,
-                diff,
                 format.decorations(Decorate::No),
                 args.pretty.abbrev(),
-                args.similarity.options()?,
-                if combined_mode { &paths } else { &[] },
+                rgit_core::log_show::ShowDiff {
+                    style: diff,
+                    similarity,
+                    paths: &paths,
+                    filter: filter.as_ref(),
+                },
             )?;
             let mut combined = None;
             if combined_mode && (!args.targets.no_patch || !paths.is_empty()) {
@@ -833,8 +841,14 @@ pub fn run(
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object
                         && entry.display_parents.len() > 1
                     {
-                        combined =
-                            crate::tree_plumbing_cli::show_combined(&repo, entry, &paths, args)?;
+                        combined = crate::tree_plumbing_cli::show_combined(
+                            &repo,
+                            entry,
+                            &paths,
+                            args,
+                            similarity,
+                            filter.as_ref(),
+                        )?;
                         if combined.is_none() {
                             return Ok(Some(0));
                         }
@@ -844,15 +858,16 @@ pub fn run(
                     }
                 }
             }
-            if args.mode.remerge_diff && diff == HistoryDiff::Patch {
+            if args.mode.remerge_diff {
                 for object in &mut shown {
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object
-                        && let Some(patch) = repo.remerge_patch(entry.id, &paths)?
+                        && let Some(report) =
+                            repo.remerge_diff(entry.id, &paths, filter.as_ref(), diff)?
                     {
-                        if patch.is_empty() && !paths.is_empty() {
+                        if report.raw.is_empty() && (!paths.is_empty() || filter.is_some()) {
                             return Ok(Some(0));
                         }
-                        entry.diff.patch = patch;
+                        entry.set_remerge(report, diff);
                     }
                 }
             }
@@ -888,6 +903,8 @@ pub fn run(
                             entry,
                             args,
                             &paths,
+                            similarity,
+                            filter.as_ref(),
                             &mut output,
                         )?;
                     }
@@ -1319,9 +1336,11 @@ fn stash(
                 .into());
             }
             if let Some((summary, path)) = error.staged_stash_conflict() {
-                out.write_all(b"Saved working directory and index state ")?;
-                out.write_all(summary)?;
-                out.write_all(b"\n")?;
+                if !options.quiet {
+                    out.write_all(b"Saved working directory and index state ")?;
+                    out.write_all(summary)?;
+                    out.write_all(b"\n")?;
+                }
                 return Err(crate::PathspecReport {
                     message: format!(
                         "error: {}: patch does not apply\nCannot remove worktree changes",
@@ -1362,7 +1381,11 @@ fn stash(
             message.push_str("Did you forget to 'git add'?");
             return Err(crate::PathspecReport { message, code: 128 }.into());
         }
-        if let Some(summary) = result? {
+        let saved = result?;
+        if options.quiet {
+            return Ok(());
+        }
+        if let Some(summary) = saved {
             out.write_all(b"Saved working directory and index state ")?;
             out.write_all(&summary)?;
             out.write_all(b"\n")?;
@@ -1373,7 +1396,8 @@ fn stash(
     };
     let top = &args.options;
     if args.command.is_some()
-        && (top.file.pathspec_from_file.is_some()
+        && (top.quiet
+            || top.file.pathspec_from_file.is_some()
             || top.file.pathspec_file_nul
             || top.patch
             || top.staged

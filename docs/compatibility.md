@@ -159,6 +159,14 @@ searches such a file the same way. `fsck` reads every line.
 
 ## Checkout, branch and revision aliases
 
+`checkout`, `branch`, `merge` and `stash push` accept `-q` or `--quiet`
+(PWR-1039). Quiet mode suppresses routine progress and success messages.
+Requested branch listings, `--show-current` and diagnostics remain visible.
+With or without `-q`, a targetless merge uses every `branch.<name>.merge`
+entry in the effective configuration. The selected remote's fetch mappings
+resolve the destinations. A local remote (`.`) uses each source directly.
+An unresolved head stops the merge before any branch moves.
+
 | Invocation | Contract |
 | --- | --- |
 | `checkout <branch>`, `checkout -b <name> [<start>]`, `checkout -B <name> [<start>]`, `checkout --detach [<revision>]` | Switch between branches and detached commits. A unique remote fetch mapping can create a local tracking branch. Refuse conflicting edits unless forced. Branch checkout replaces ignored regular files by default (also `--overwrite-ignore`). `--no-overwrite-ignore` protects them. Other untracked obstructions are preserved even with force. |
@@ -904,7 +912,7 @@ containing only excluded files are omitted.
 | --- | --- |
 | `merge-tree --write-tree [--merge-base=<commit>] [--allow-unrelated-histories] [--name-only] [--[no-]messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
 | `range-diff (<base> <rev1> <rev2>\|<range1> <range2>\|<rev1>...<rev2>)` | Compare non-merge commits as two patch series. Print corresponding, changed, removed and added commits and byte-preserving inner diffs. |
-| `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. |
+| `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. A literal dot prefix reports `prefix . not found` and exits 128. Core path checks still apply before any index refresh (PWR-1042). |
 | `read-tree [--recurse-submodules] [--no-sparse-checkout] [-n\|--dry-run] [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and conflict stages with up to six merge bases. `-u` projects a merge, prefix or reset into the worktree. Dry runs validate obstructions without publishing an index or worktree changes. |
 | `update-index [--verbose] [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. A nested repository with a directory or a gitfile pointing into the common modules directory stages its HEAD as mode 160000. |
 | `update-index (--again\|-g) [<pathspec>...]` | Re-stage selected stage-zero entries whose mode or object ID differs from HEAD, including new entries. An explicit `--remove` drops a skipped entry without reading its worktree contents. |
@@ -1350,6 +1358,16 @@ With `core.symlinks=false`, checkout projects tracked links as regular files
 containing the target bytes. Staging an edited target preserves mode `120000`.
 An actual symlink is read without following it.
 
+An ordinary commit omits intent-to-add paths and leaves them in the index.
+Their containing directories stay invalid in the cache-tree. A staged gitlink
+records mode `160000` and the child commit ID without importing child objects.
+`mv` carries index flags with renamed files. `rm`, `checkout -b` and `switch -c`
+preserve intent-to-add, assume-unchanged and skip-worktree on retained rows.
+Directories containing only intent rows contribute no subtree. Updating one
+of those paths rebuilds its ancestors while retaining valid siblings
+(PWR-1037). A null gitlink ID prevents tree and commit publication even
+with `write-tree --missing-ok` (PWR-1038).
+
 Every refusal below is a capability, format or input check that happens before
 the first object or index write. Lock contention is different: it is detected
 when the lock is taken, after the operation has written the new objects it
@@ -1378,7 +1396,7 @@ unchanged). This follows the objects-before-names rule.
 - Content: unsupported or malformed encodings, irreversible line-ending
   conversion with `core.safecrlf=true`, and executable filters outside the CLI
   launch policy.
-- Commit: unmerged or intent-to-add entries, gitlinks, a HEAD outside
+- Commit: unmerged entries, a HEAD outside
   `refs/heads/`, symbolic or symlinked branch refs, identities containing `<`,
   `>`, newline or NUL, a NUL in the message, and an unchanged tree without
   `--allow-empty`.
@@ -2898,6 +2916,24 @@ another worktree's private refs; rgit retains them.
 
 ## Commit ancestry
 
+For large graphs a short verified chain of object parents can prove
+`merge-base --is-ancestor` directly. An inconclusive probe continues with
+normal traversal. Ref listings share ancestry marks across tips for
+`--[no-]contains` and `--[no-]merged`. A damaged optional graph falls back
+to object traversal for these filters (PWR-1040).
+
+Ranged `rev-list --objects` walks mark boundary tree entries once for
+cross-path duplicate suppression. A changed root can still require scanning
+the excluded tree's metadata. `--filter=tree:0` can skip tree expansion.
+Positional disk usage verifies the selected compressed intervals by CRC,
+using a checked reverse index if present. A positional blob excluded by
+size still needs that check. Loose objects and ordinary pack indexes
+require a verified object read for a size exclusion. A canonical empty
+tree with no backing record contributes zero bytes. Bare mailmaps read
+the selected tree and blob by object ID. Commands using a worktree
+mailmap report a skipped symlink. Revision grep prunes unrelated directories.
+These reads do not audit unrelated pack records.
+
 Graph queries peel annotated tags to commits and treat declared shallow
 commits as roots. Missing or malformed history encountered during traversal
 is an error. Iterative validation rejects cycles without recursion. With a
@@ -3176,10 +3212,12 @@ policy for a request not made by the user: `GIT_ALLOW_PROTOCOL` is an exact
 list; otherwise the last `protocol.<scheme>.allow`, then `protocol.allow`,
 decides, and `user` denies. Unset, `file` (native paths and `file://`) is
 denied and the network schemes are allowed. Allow rules count only from
-system, global and `-c` configuration; repository-local `protocol.*`
-settings apply only to transports the user starts directly. Local submodule fixtures therefore need
-`-c protocol.file.allow=always` or the equivalent global setting, as with C Git. Module
-names and worktree paths are confined to anchored roots. URL resolution
+system, global and command configuration (including `GIT_CONFIG_COUNT`
+and `-c`). Repository-local `protocol.*` settings apply only to transports
+the user starts directly. For example, `-c protocol.file.allow=always`
+permits a local clone unless a protocol list excludes it. Submodule add
+checks the resolved transport before creating module directories (PWR-1038).
+Module names and worktree paths are confined to anchored roots. URL resolution
 uses the superproject remote for dot-relative module URLs, including
 scp-like `[user@]host:path` remotes and URLs without a path. A relative URL
 that climbs above the remote's root is refused, where C Git would produce a
@@ -4098,6 +4136,28 @@ The source of product requirements is the
 [Rust Git engine project](https://linear.app/pwrdrvr/project/rust-git-engine-36a81e321166).
 
 ## History display and diff output
+
+`log`, `show` and `diff-tree` apply `--diff-filter` to classified pairs,
+including detected renames. Uppercase status letters include, lowercase
+letters exclude, and `*` keeps the whole change set when a pair matches.
+Filtering precedes statistics and output formatting (PWR-1039).
+Log and show use the effective `diff.renames` setting unless `-M` enables
+rename detection explicitly. Both endpoints must be in the selected paths.
+A broken rewrite uses filter class `B` and still displays a scored `M`.
+
+A combined diff evaluates `*` against each parent's changes before
+intersecting paths. A selected merge header can survive an empty
+intersection. A remerge diff instead compares the replay with the
+recorded tree. In a filtered log, graph lanes advance across hidden
+commits and matching boundary commits appear outside the count limit.
+
+Human `blame --abbrev=0` uses the full hash width. Git 2.56 reserves a
+marker column only when the displayed lines need it. In the non-boundary
+samples this gives 12 digits on Linux history and 7 in a small repository,
+where Git 2.43/2.54 could show 13 and 8. These are examples, since object
+counts and uniqueness also affect width. Bare diffs follow the Git 2.56
+attribute rules below. Use `--attr-source=HEAD` to select HEAD explicitly
+(PWR-1041).
 
 `log --follow` traces one literal path across renames and copies.
 `log -S <string>` selects changes in occurrence count. `--pickaxe-regex`

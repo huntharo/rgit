@@ -526,7 +526,11 @@ impl LocalRepository {
                     .iter()
                     .map(crate::inspection::StoredEntry::kernel_entry)
                 {
-                    check_checkout_entry(&entry, sparse.is_some(), true)?;
+                    // Ordinary branch changes carry unchanged index rows
+                    // verbatim. The other projections have stricter rules.
+                    if receive.is_some() || options.merge || orphan || force || sparse.is_some() {
+                        check_checkout_entry(&entry, sparse.is_some(), true)?;
+                    }
                     if entry.stage != 0 && !force {
                         return Err(Error::UnmergedIndex);
                     }
@@ -585,6 +589,17 @@ impl LocalRepository {
                 .collect::<BTreeSet<_>>()
         } else {
             let mut updates = super::switch::changed_paths(&old_tree, &target);
+            // An intent row is not a staged empty blob, even if its ID is
+            // identical to the destination. Never overwrite that worktree
+            // path or silently turn the placeholder into a tracked file.
+            if !updates.is_empty()
+                && let Some(row) = input
+                    .entries
+                    .iter()
+                    .find(|row| row.intent_to_add && updates.contains(&row.path))
+            {
+                return Err(WorkflowError::ChangedPath(row.path.clone()).into());
+            }
             if staged_overlay {
                 for path in &updates {
                     let staged = source.get(path);

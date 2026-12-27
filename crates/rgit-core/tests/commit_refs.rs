@@ -870,7 +870,7 @@ fn in_progress_merge_and_unmerged_index_are_refused() -> Result {
 }
 
 #[test]
-fn intent_to_add_gitlinks_and_bad_identities_are_refused_before_writing() -> Result {
+fn unstaged_intent_gitlink_trees_and_bad_identities() -> Result {
     for format in FORMATS {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
@@ -889,7 +889,7 @@ fn intent_to_add_gitlinks_and_bad_identities_are_refused_before_writing() -> Res
         let before = objects()?;
         assert!(matches!(
             repo.commit(&request(b"ita\n")),
-            Err(Error::UnsupportedCapability(_))
+            Err(Error::NothingToCommit)
         ));
         assert_eq!(objects()?, before);
         git(dir, &["rm", "-q", "--cached", "new"])?;
@@ -904,10 +904,12 @@ fn intent_to_add_gitlinks_and_bad_identities_are_refused_before_writing() -> Res
                 &format!("160000,{commit},sub"),
             ],
         )?;
-        assert!(matches!(
-            repo.write_tree_from_index(),
-            Err(Error::UnsupportedCapability(_))
-        ));
+        let tree = repo.write_tree_from_index()?;
+        assert_eq!(tree.to_string(), text(&git(dir, &["write-tree"])?));
+        assert_eq!(
+            text(&git(dir, &["ls-tree", &tree.to_string(), "sub"])?),
+            format!("160000 commit {commit}\tsub")
+        );
         git(dir, &["update-index", "--force-remove", "sub"])?;
 
         write_file(dir, "a", "changed\n")?;

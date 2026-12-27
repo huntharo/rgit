@@ -65,6 +65,13 @@ impl<'g> LogGraph<'g> {
         self.rows.position(id.oid()).is_some()
     }
 
+    /// Look up a filter endpoint without extending the walk to its history.
+    pub(crate) fn position(&self, id: ObjectId) -> Option<u32> {
+        self.rows
+            .position(id.oid())
+            .or_else(|| self.slots.get(&id).copied())
+    }
+
     /// The position of `id`, after making room for a loose commit.
     fn admit(&mut self, id: ObjectId) -> u32 {
         if let Some(pos) = self.rows.position(id.oid()) {
