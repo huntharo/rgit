@@ -46,6 +46,10 @@ pub struct DecorationArgs {
     decorate: Option<String>,
     #[arg(long)]
     no_decorate: bool,
+    #[arg(long, value_name = "PATTERN")]
+    decorate_refs: Vec<OsString>,
+    #[arg(long, value_name = "PATTERN")]
+    decorate_refs_exclude: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -340,9 +344,14 @@ pub struct Restore {
     staged: bool,
     #[arg(short = 'W', long)]
     worktree: bool,
+    /// Restore stage 2 of an unmerged path.
+    #[arg(short = '2', long, overrides_with_all = ["ours", "theirs"])]
+    ours: bool,
+    /// Restore stage 3 of an unmerged path.
+    #[arg(short = '3', long, overrides_with_all = ["ours", "theirs"])]
+    theirs: bool,
     #[arg(short = 's', long)]
     source: Option<OsString>,
-    #[arg(required_unless_present_any = ["patch","pathspec_from_file","pathspec_file_nul"])]
     paths: Vec<OsString>,
 }
 
@@ -563,6 +572,43 @@ pub fn run(
                 &settings,
             )?;
             format.show_parents = display.show_parents;
+            let decorate = format.decorations(
+                match args
+                    .decoration
+                    .decorate
+                    .as_deref()
+                    .filter(|_| !args.decoration.no_decorate)
+                {
+                    Some("full") => Decorate::Full,
+                    Some("short") => Decorate::Short,
+                    _ => Decorate::No,
+                },
+            );
+            let decoration_filter = rgit_core::log_show::DecorationFilter {
+                include: args
+                    .decoration
+                    .decorate_refs
+                    .iter()
+                    .map(|arg| Ok(os_bytes(arg)?.to_vec()))
+                    .collect::<Result<_>>()?,
+                exclude: args
+                    .decoration
+                    .decorate_refs_exclude
+                    .iter()
+                    .map(|arg| Ok(os_bytes(arg)?.to_vec()))
+                    .collect::<Result<_>>()?,
+                configured: settings
+                    .iter()
+                    .filter_map(|setting| {
+                        let entry = &setting.entry;
+                        (entry.section.as_ref() == b"log"
+                            && entry.subsection.is_none()
+                            && entry.name == b"excludedecoration")
+                            .then(|| entry.value.clone())
+                            .flatten()
+                    })
+                    .collect(),
+            };
             if args.mode.walk_reflogs {
                 if args.targets.revisions.len() > 1
                     || !args.targets.paths.is_empty()
@@ -595,6 +641,7 @@ pub fn run(
                     &format,
                     name,
                     &args.walk.options(&args.selection, &args.parents)?,
+                    Some((decorate, &decoration_filter)),
                 )?;
                 return Ok(Some(0));
             }
@@ -663,18 +710,6 @@ pub fn run(
             } else {
                 HistoryDiff::None
             };
-            let decorate = format.decorations(
-                match args
-                    .decoration
-                    .decorate
-                    .as_deref()
-                    .filter(|_| !args.decoration.no_decorate)
-                {
-                    Some("full") => Decorate::Full,
-                    Some("short") => Decorate::Short,
-                    _ => Decorate::No,
-                },
-            );
             let revisions = revisions
                 .iter()
                 .map(|name| os_bytes(name))
@@ -707,7 +742,7 @@ pub fn run(
                 }));
             }
             use rgit_core::log_show::MergeDiff;
-            let history = repo.history_with_diff_filter(
+            let mut history = repo.history_with_diff_filter(
                 &revisions,
                 HistoryOptions {
                     walk,
@@ -741,7 +776,11 @@ pub fn run(
                     line_trace: line_trace.as_ref(),
                     pickaxe_all: search.pickaxe_all,
                     follow: display.follow,
-                    decorate,
+                    decorate: if decoration_filter.is_empty() {
+                        decorate
+                    } else {
+                        Decorate::No
+                    },
                     abbreviation: args.pretty.abbrev(),
                 },
                 Some(format.mailmap()),
@@ -754,6 +793,9 @@ pub fn run(
                     MergeDiff::Ordinary
                 },
             )?;
+            if !decoration_filter.is_empty() {
+                repo.decorate_filtered(&mut history, decorate, &decoration_filter)?;
+            }
             if display.children {
                 format.index_children(&history);
             }
@@ -1034,6 +1076,22 @@ pub fn run(
             }
         }
         Command::Daily(DailyCommand::Restore(args)) => {
+            use rgit_core::write::CheckoutStage;
+            let side = if args.ours {
+                Some(CheckoutStage::Ours)
+            } else if args.theirs {
+                Some(CheckoutStage::Theirs)
+            } else {
+                None
+            };
+            if side.is_some() {
+                if args.staged {
+                    return Err("'--ours' or '--theirs' cannot be used with --staged".into());
+                }
+                if args.source.is_some() {
+                    return Err("'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree".into());
+                }
+            }
             let raw = args
                 .file
                 .read(directory, &args.paths, args.patch.then_some("--patch"))?;
@@ -1077,9 +1135,17 @@ pub fn run(
                 .as_ref()
                 .map(|source| bytes(source))
                 .transpose()?;
-            LocalRepository::discover_tags(directory)?
-                .restore(&paths, args.staged, args.worktree, revision)
-                .map_err(|error| crate::pathspec_no_match(error, &paths, &raw, false))?;
+            let local = LocalRepository::discover_tags(directory)?;
+            let result = if let Some(stage) = side {
+                // Restore defaults to no overlay: a missing side of a
+                // modify/delete conflict removes the worktree leaf.
+                local
+                    .checkout_paths_with_overlay(&paths, None, stage, false, false)
+                    .map(|_| ())
+            } else {
+                local.restore(&paths, args.staged, args.worktree, revision)
+            };
+            result.map_err(|error| crate::pathspec_no_match(error, &paths, &raw, false))?;
         }
         Command::Daily(DailyCommand::Rm(args)) => {
             let raw = args.file.read(directory, &args.paths, None)?;

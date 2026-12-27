@@ -203,23 +203,10 @@ impl Repository {
             });
         }
         let recursive = options.recursive || options.stats;
-        let old = old
-            .map(|id| {
-                tree_snapshot_depth(
-                    self,
-                    &mut objects,
-                    id,
-                    recursive,
-                    options.paths,
-                    Some(options),
-                )
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let new = tree_snapshot_depth(
+        let [old, new] = tree_snapshots(
             self,
             &mut objects,
-            new,
+            [old, Some(new)],
             recursive,
             options.paths,
             Some(options),
@@ -595,122 +582,142 @@ pub(crate) fn tree_snapshot(
     recursive: bool,
     paths: &[Vec<u8>],
 ) -> Result<Vec<IndexEntry>, Error> {
-    tree_snapshot_depth(repo, objects, root, recursive, paths, None)
+    let [rows, _] = tree_snapshots(repo, objects, [Some(root), None], recursive, paths, None)?;
+    Ok(rows)
 }
 
-fn tree_snapshot_depth(
+/// Walk both sides together so an identical subtree costs no object reads.
+/// Keep both occurrences for --find-copies-harder, which needs unchanged
+/// sources. Single-tree callers and duplicate file records use the same decoder.
+fn tree_snapshots(
     repo: &Repository,
     objects: &mut InspectionObjects,
-    root: ObjectId,
+    roots: [Option<ObjectId>; 2],
     recursive: bool,
     paths: &[Vec<u8>],
     listing: Option<&TreeDiffOptions<'_>>,
-) -> Result<Vec<IndexEntry>, Error> {
+) -> Result<[Vec<IndexEntry>; 2], Error> {
     let max_depth = listing.and_then(|options| options.max_depth);
     let show_trees = listing.is_some_and(|options| options.show_trees);
     let specs = validate_paths(paths)?;
-    let mut pending = vec![(Vec::<u8>::new(), root, 0)];
-    let mut rows = Vec::new();
+    let prune = listing.is_some_and(|options| !options.similarity.copies_harder);
+    let mut pending = vec![(Vec::<u8>::new(), roots, 0)];
+    let mut rows = [Vec::new(), Vec::new()];
     let mut visited = 0;
-    while let Some((directory, id, depth)) = pending.pop() {
+    while let Some((directory, ids, depth)) = pending.pop() {
         if depth >= 128 {
             return Err(Error::UnsupportedCapability("tree plumbing depth limit"));
         }
-        let (kind, data) = objects.read(id)?;
-        if kind != ObjectKind::Tree {
-            return Err(Error::UnexpectedKind {
-                expected: ObjectKind::Tree,
-                actual: kind,
-            });
-        }
-        let entries = match decode_tree(&data, repo.object_hash()) {
-            // Only a read-only diff-tree listing can compare duplicate file
-            // rows. All consumers that build an index or a merge tree stay strict.
-            Err(Error::Kernel(rgit_kernel::KernelError::InvalidTreeOrder)) if listing.is_some() => {
-                let mut rest = &data[..];
-                let mut records = Vec::new();
-                while !rest.is_empty() {
-                    let (entry, tail) = rgit_kernel::tree::parse_entry(rest, repo.object_hash())?;
-                    if let Some(prev) = records.last() {
-                        let order = rgit_kernel::tree::compare(prev, &entry);
-                        if order.is_gt() || order.is_eq() && entry.mode == TreeMode::Tree {
-                            return Err(rgit_kernel::KernelError::InvalidTreeOrder.into());
-                        }
-                    }
-                    records.push(entry);
-                    rest = tail;
-                }
-                records
-            }
-            other => other?,
-        };
-        for entry in entries {
-            visited += 1;
-            if visited > u32::MAX as usize {
-                return Err(Error::UnsupportedCapability("tree plumbing entry limit"));
-            }
-            let mut path = [directory.as_slice(), entry.name].concat();
-            validate_path(&path)?;
-            let matches = specs.select(&path);
-            if entry.mode == TreeMode::Tree {
-                let next = path.len();
-                let child_selected = !specs.is_empty() && specs.may_match_below(&path);
-                path.push(b'/');
-                // At the limit a changed subtree is a single 040000 row.
-                // A literal pathspec shifts the starting depth to that subtree.
-                let descend = match max_depth {
-                    None => recursive || child_selected,
-                    Some(limit) => {
-                        let start = specs
-                            .items()
-                            .iter()
-                            .filter_map(|spec| {
-                                let root = spec.pattern.strip_suffix(b"/").unwrap_or(&spec.pattern);
-                                if root.starts_with(&path) {
-                                    Some(if root.len() > path.len() {
-                                        depth + 1
-                                    } else {
-                                        depth
-                                    })
-                                } else if path.starts_with(root)
-                                    && path.get(root.len()) == Some(&b'/')
-                                {
-                                    Some(root.split(|b| *b == b'/').count().saturating_sub(1))
-                                } else {
-                                    None
-                                }
-                            })
-                            .max()
-                            .unwrap_or(0);
-                        depth < start.saturating_add(limit)
-                    }
-                };
-                if descend {
-                    if !matches && !child_selected {
-                        continue;
-                    }
-                    if !show_trees || !matches {
-                        pending.push((path, entry.oid.into(), depth + 1));
-                        continue;
-                    }
-                    pending.push((path.clone(), entry.oid.into(), depth + 1));
-                }
-                path.truncate(next);
-            }
-            if matches {
-                rows.push(IndexEntry {
-                    path,
-                    id: entry.oid.into(),
-                    mode: tree_mode_bits(entry.mode),
-                    stage: 0,
-                    assume_unchanged: false,
-                    skip_worktree: false,
-                    intent_to_add: false,
+        let mut children = BTreeMap::<Vec<u8>, [Option<ObjectId>; 2]>::new();
+        for (side, id) in ids.into_iter().enumerate() {
+            let Some(id) = id else { continue };
+            let (kind, data) = objects.read(id)?;
+            if kind != ObjectKind::Tree {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Tree,
+                    actual: kind,
                 });
+            }
+            let entries = match decode_tree(&data, repo.object_hash()) {
+                // Only a read-only diff-tree listing can compare duplicate file
+                // rows. All consumers that build an index or a merge tree stay strict.
+                Err(Error::Kernel(rgit_kernel::KernelError::InvalidTreeOrder))
+                    if listing.is_some() =>
+                {
+                    let mut rest = &data[..];
+                    let mut records = Vec::new();
+                    while !rest.is_empty() {
+                        let (entry, tail) =
+                            rgit_kernel::tree::parse_entry(rest, repo.object_hash())?;
+                        if let Some(prev) = records.last() {
+                            let order = rgit_kernel::tree::compare(prev, &entry);
+                            if order.is_gt() || order.is_eq() && entry.mode == TreeMode::Tree {
+                                return Err(rgit_kernel::KernelError::InvalidTreeOrder.into());
+                            }
+                        }
+                        records.push(entry);
+                        rest = tail;
+                    }
+                    records
+                }
+                other => other?,
+            };
+            for entry in entries {
+                visited += 1;
+                if visited > u32::MAX as usize {
+                    return Err(Error::UnsupportedCapability("tree plumbing entry limit"));
+                }
+                let mut path = [directory.as_slice(), entry.name].concat();
+                validate_path(&path)?;
+                let matches = specs.select(&path);
+                if entry.mode == TreeMode::Tree {
+                    let next = path.len();
+                    let child_selected = !specs.is_empty() && specs.may_match_below(&path);
+                    path.push(b'/');
+                    // At the limit a changed subtree is a single 040000 row.
+                    // A literal pathspec shifts the starting depth to that subtree.
+                    let descend = match max_depth {
+                        None => recursive || child_selected,
+                        Some(limit) => {
+                            let start = specs
+                                .items()
+                                .iter()
+                                .filter_map(|spec| {
+                                    let root =
+                                        spec.pattern.strip_suffix(b"/").unwrap_or(&spec.pattern);
+                                    if root.starts_with(&path) {
+                                        Some(if root.len() > path.len() {
+                                            depth + 1
+                                        } else {
+                                            depth
+                                        })
+                                    } else if path.starts_with(root)
+                                        && path.get(root.len()) == Some(&b'/')
+                                    {
+                                        Some(root.split(|b| *b == b'/').count().saturating_sub(1))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .max()
+                                .unwrap_or(0);
+                            depth < start.saturating_add(limit)
+                        }
+                    };
+                    if descend {
+                        if !matches && !child_selected {
+                            continue;
+                        }
+                        if !show_trees || !matches {
+                            children.entry(path).or_default()[side] = Some(entry.oid.into());
+                            continue;
+                        }
+                        children.entry(path.clone()).or_default()[side] = Some(entry.oid.into());
+                    }
+                    path.truncate(next);
+                }
+                if matches {
+                    rows[side].push(IndexEntry {
+                        path,
+                        id: entry.oid.into(),
+                        mode: tree_mode_bits(entry.mode),
+                        stage: 0,
+                        assume_unchanged: false,
+                        skip_worktree: false,
+                        intent_to_add: false,
+                    });
+                }
+            }
+        }
+        for (path, pair) in children {
+            if !prune || pair[0] != pair[1] {
+                pending.push((path, pair, depth + 1));
             }
         }
     }
-    rows.sort_by(|a, b| a.path.cmp(&b.path));
+    for side in &mut rows {
+        side.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     Ok(rows)
 }
 

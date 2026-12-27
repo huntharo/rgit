@@ -1,5 +1,6 @@
 //! Reachable tag descriptions based on commit ancestry.
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use crate::log_show::Person;
 use crate::rev_list::QueryWalk;
@@ -44,14 +45,91 @@ struct DescribeCacheKey {
     commit: ObjectId,
 }
 
+struct TagSet {
+    tags: HashMap<ObjectId, Tag>,
+    distances: HashMap<ObjectId, Option<(ObjectId, usize)>>,
+}
+
+impl TagSet {
+    /// A single untagged child adds exactly one to every candidate's
+    /// distance. Reuse that suffix across the listing, including negative
+    /// results. A merge needs its own frontier and candidate ordering.
+    fn nearest(
+        &mut self,
+        walk: &mut QueryWalk,
+        mut id: ObjectId,
+    ) -> Result<Option<(&Tag, usize)>, Error> {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut found = loop {
+            if let Some(&answer) = self.distances.get(&id) {
+                break answer;
+            }
+            if self.tags.contains_key(&id) {
+                break Some((id, 0));
+            }
+            if !seen.insert(id) {
+                return Err(Error::GraphCycle);
+            }
+            #[cfg(test)]
+            tests::record_work(1);
+            match walk.node(id)?.parents.as_slice() {
+                [] => break None,
+                [parent] => {
+                    chain.push(id);
+                    id = *parent;
+                }
+                _ => break nearest_tag(walk, id, &self.tags, 10)?,
+            }
+        };
+        self.distances.insert(id, found);
+        for child in chain.into_iter().rev() {
+            found = found.map(|(target, distance)| (target, distance + 1));
+            self.distances.insert(child, found);
+        }
+        Ok(found.map(|(target, distance)| (&self.tags[&target], distance)))
+    }
+}
+
 /// Reusable describe state across multiple commits in one ref-format listing.
 /// Caches collected tag maps per `(tags, match, exclude)` set, reuses a single
 /// commit-graph walk, and memoizes formatted descriptions per commit.
 #[derive(Default)]
 pub(crate) struct DescribeCache {
     walk: Option<QueryWalk>,
-    tag_sets: HashMap<TagSetKey, HashMap<ObjectId, Tag>>,
+    tag_sets: HashMap<TagSetKey, TagSet>,
     results: HashMap<DescribeCacheKey, Option<Vec<u8>>>,
+}
+
+/// Reuse one abbreviation view and one tag cache for a pretty listing.
+pub struct PrettyDescribe<'a> {
+    repo: &'a Repository,
+    cache: DescribeCache,
+    abbreviations: crate::log_show::Abbreviations,
+}
+
+impl<'a> PrettyDescribe<'a> {
+    pub fn new(repo: &'a Repository) -> Result<Self, Error> {
+        Ok(Self {
+            repo,
+            cache: DescribeCache::default(),
+            abbreviations: repo.abbreviations(None)?,
+        })
+    }
+
+    /// Expand a pretty-format describe atom for a commit in this listing.
+    pub fn pretty(
+        &mut self,
+        commit: ObjectId,
+        options: &crate::ref_format::DescribeAtom,
+    ) -> Result<Vec<u8>, Error> {
+        Ok(self
+            .cache
+            .describe_commit(self.repo, commit, options, |id, length| {
+                self.abbreviations.abbreviate_to(id, length)
+            })?
+            .unwrap_or_default())
+    }
 }
 
 impl DescribeCache {
@@ -78,23 +156,27 @@ impl DescribeCache {
         if let Some(cached) = self.results.get(&cache_key) {
             return Ok(cached.clone());
         }
-        if !self.tag_sets.contains_key(&tag_key) {
-            let pattern_refs: Vec<&BStr> = options.patterns.iter().map(BStr::new).collect();
-            let exclude_refs: Vec<&BStr> = options.exclude.iter().map(BStr::new).collect();
-            let collected = collect_tags(repo, false, options.tags, &pattern_refs, &exclude_refs)?;
-            self.tag_sets.insert(tag_key.clone(), collected);
-        }
-        let tag_map = &self.tag_sets[&tag_key];
-        let candidate = if let Some(tag) = tag_map.get(&commit) {
+        let set = match self.tag_sets.entry(tag_key) {
+            std::collections::hash_map::Entry::Occupied(set) => set.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let patterns: Vec<_> = options.patterns.iter().map(BStr::new).collect();
+                let exclude: Vec<_> = options.exclude.iter().map(BStr::new).collect();
+                slot.insert(TagSet {
+                    tags: collect_tags(repo, false, options.tags, &patterns, &exclude)?,
+                    distances: HashMap::new(),
+                })
+            }
+        };
+        let candidate = if let Some(tag) = set.tags.get(&commit) {
             Some((tag, 0usize))
-        } else if tag_map.is_empty() {
+        } else if set.tags.is_empty() {
             None
         } else {
             if self.walk.is_none() {
                 self.walk = Some(QueryWalk::new(repo, GraphLimits::default())?);
             }
             let walk = self.walk.as_mut().ok_or(Error::PeelLimit)?;
-            nearest_tag(walk, commit, tag_map, 10)?
+            set.nearest(walk, commit)?
         };
         let formatted = match candidate {
             Some((tag, distance)) => {
@@ -310,6 +392,7 @@ impl Repository {
         } else {
             let mut walk = QueryWalk::new(self, GraphLimits::default())?;
             nearest_tag(&mut walk, id, &tags, limit)?
+                .map(|(target, distance)| (&tags[&target], distance))
         };
 
         let mut result = match candidate {
@@ -374,26 +457,34 @@ impl Repository {
     }
 }
 
-fn nearest_tag<'a>(
+fn nearest_tag(
     walk: &mut QueryWalk,
     id: ObjectId,
-    tags: &'a HashMap<ObjectId, Tag>,
+    tags: &HashMap<ObjectId, Tag>,
     limit: usize,
-) -> Result<Option<(&'a Tag, usize)>, Error> {
-    let order = walk.ordered(id)?;
+) -> Result<Option<(ObjectId, usize)>, Error> {
+    let mut pending = BinaryHeap::from([(walk.node(id)?.time, Reverse(0usize), id)]);
+    let mut seen = HashSet::from([id]);
+    let mut processed = 0usize;
+    // Number of pending commits reached from each candidate. Once the
+    // leader covers the entire frontier, all remaining ancestors contribute
+    // zero to its distance and no competitor can overtake it.
+    let mut frontier = [0usize; 32];
     let mut ancestors = HashMap::<ObjectId, u32>::new();
-    let mut candidates = Vec::<(&Tag, usize)>::new();
+    let mut candidates = Vec::<(ObjectId, usize)>::new();
     let mut winner = None;
     // Carry the candidate bits to parents as commits are visited in date
     // order. With clock skew, a shared parent may have been visited before
     // its candidate was discovered. That visit contributes to the distance.
-    for id in &order {
+    while let Some((_, _, id)) = pending.pop() {
+        processed += 1;
         #[cfg(test)]
         tests::record_work(1);
-        let mut mask = ancestors.remove(id).unwrap_or_default();
-        if winner.is_none()
-            && let Some(tag) = tags.get(id)
-        {
+        let mut mask = ancestors.remove(&id).unwrap_or_default();
+        for (index, count) in frontier[..candidates.len()].iter_mut().enumerate() {
+            *count -= usize::from(mask & (1 << index) != 0);
+        }
+        if winner.is_none() && tags.contains_key(&id) {
             if candidates.len() == limit {
                 // Rank candidates at the cutoff. Further visits finish the
                 // winner's distance without giving it a different rank.
@@ -404,7 +495,7 @@ fn nearest_tag<'a>(
                     .map(|(index, _)| index);
             } else {
                 mask |= 1 << candidates.len();
-                candidates.push((tag, 0));
+                candidates.push((id, 0));
             }
         }
         for (index, (_, covered)) in candidates.iter_mut().enumerate() {
@@ -412,21 +503,40 @@ fn nearest_tag<'a>(
             tests::record_work(1);
             *covered += usize::from(mask & (1 << index) != 0);
         }
-        if mask != 0 {
-            for parent in &walk.node(*id)?.parents {
-                #[cfg(test)]
-                tests::record_work(1);
-                *ancestors.entry(*parent).or_default() |= mask;
+        for parent in walk.node(id)?.parents.clone() {
+            #[cfg(test)]
+            tests::record_work(1);
+            if seen.insert(parent) {
+                pending.push((walk.node(parent)?.time, Reverse(seen.len()), parent));
+                ancestors.insert(parent, 0);
             }
+            if let Some(bits) = ancestors.get_mut(&parent) {
+                let added = mask & !*bits;
+                for (index, count) in frontier[..candidates.len()].iter_mut().enumerate() {
+                    *count += usize::from(added & (1 << index) != 0);
+                }
+                *bits |= mask;
+            }
+        }
+        if let Some(best) = winner.or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, covered))| Reverse(*covered))
+                .map(|(index, _)| index)
+        }) && frontier[best] == pending.len()
+        {
+            let (tag, covered) = candidates[best];
+            return Ok(Some((tag, processed - covered)));
         }
     }
     if let Some(winner) = winner {
         let (tag, covered) = candidates[winner];
-        return Ok(Some((tag, order.len() - covered)));
+        return Ok(Some((tag, processed - covered)));
     }
     Ok(candidates
         .into_iter()
-        .map(|(tag, covered)| (tag, order.len() - covered))
+        .map(|(tag, covered)| (tag, processed - covered))
         .min_by_key(|(_, distance)| *distance))
 }
 
@@ -445,6 +555,38 @@ mod tests {
     }
 
     #[test]
+    fn sparse_describe_listing_bounds_total_parent_visits() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let (repo, ids) = crate::rev_list::test_chain(root.path(), 256, false)?;
+        std::fs::create_dir_all(root.path().join(".git/refs/tags"))?;
+        std::fs::write(
+            root.path().join(".git/refs/tags/base"),
+            format!("{}\n", ids[0]),
+        )?;
+        let atom = crate::ref_format::parse_describe(Some("tags,abbrev=8"))?;
+        let mut counts = Vec::new();
+        for n in [64, 128, 256] {
+            let mut cache = PrettyDescribe::new(&repo)?;
+            WORK.set(0);
+            for (i, &id) in ids[..n].iter().enumerate().rev() {
+                let expected = if i == 0 {
+                    "base".to_string()
+                } else {
+                    format!("base-{i}-g{}", &id.to_string()[..8])
+                };
+                assert_eq!(cache.pretty(id, &atom)?, expected.as_bytes());
+            }
+            counts.push(WORK.get());
+        }
+        eprintln!("sparse describe 64/128/256: {counts:?}");
+        for (n, work) in [64, 128, 256].into_iter().zip(counts) {
+            assert!((n - 1..=4 * n).contains(&work), "{n}: {work}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn describe_candidate_and_parent_work_is_linear_with_dense_tags()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
@@ -458,9 +600,9 @@ mod tests {
                 WORK.set(0);
                 let (tag, distance) =
                     nearest_tag(&mut walk, id, &tags, 10)?.ok_or("missing nearest tag")?;
-                assert_eq!(tag.name, format!("tag-{}", size - 1).as_bytes());
+                assert_eq!(tags[&tag].name, format!("tag-{}", size - 1).as_bytes());
                 assert_eq!(distance, 1);
-                assert_eq!(walk.nodes.len(), size);
+                assert!(walk.nodes.len() <= 4, "walked past a dense tag frontier");
                 let work = WORK.get();
                 eprintln!("{size} commits used {work} tag-walk operations");
                 assert!(work <= 13 * size, "{size} commits used {work} operations");

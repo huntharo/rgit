@@ -676,11 +676,22 @@ impl Repository {
         if !checkout {
             worktree.finish_apfs_cache();
         }
+        // A directory may replace an indexed leaf. Git still walks it (and
+        // can cache its name in UNTR), but suppresses the collapsed row
+        // when the exact name without '/' is in the index. Keep individual
+        // children selected by -uall, ignore rules or a pathspec.
+        let report_other = |path: &Vec<u8>| {
+            let Some(name) = path.strip_suffix(b"/") else {
+                return true;
+            };
+            let pos = index.lower_bound(name);
+            pos == index.len() || index.path(pos) != name
+        };
         Ok(StatusReport {
             branch,
             tracked: tracked.into_values().collect(),
-            untracked: untracked.into_iter().collect(),
-            ignored: ignored.into_iter().collect(),
+            untracked: untracked.into_iter().filter(report_other).collect(),
+            ignored: ignored.into_iter().filter(report_other).collect(),
         })
     }
 

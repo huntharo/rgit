@@ -363,7 +363,7 @@ fn parse_trailers(option: Option<&str>) -> Result<trailers::Display, Error> {
     Ok(display)
 }
 
-fn parse_describe(option: Option<&str>) -> Result<DescribeAtom, Error> {
+pub fn parse_describe(option: Option<&str>) -> Result<DescribeAtom, Error> {
     let mut atom = DescribeAtom::default();
     let Some(option) = option else {
         return Ok(atom);
@@ -1322,6 +1322,16 @@ impl Repository {
             Vec::new()
         };
         let mut candidates = self.ref_candidates(query, references)?;
+        // Shortening needs the other names, but never the contents of
+        // unrelated tag objects. Preserve peel checks on every candidate.
+        if !matches!(query.source, RefSource::All) {
+            self.inner.validate_targets(
+                candidates
+                    .iter()
+                    .filter(|c| c.label.is_none())
+                    .map(|c| (c.id.oid(), c.peeled.map(ObjectId::oid))),
+            )?;
+        }
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut headers = IdMap::default();

@@ -313,7 +313,7 @@ fn reflog(
         max_count: Some(args.count),
         ..Default::default()
     };
-    crate::pretty::reflog(out, &format, name, &options)?;
+    crate::pretty::reflog(out, &format, name, &options, None)?;
     Ok(0)
 }
 

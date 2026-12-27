@@ -70,6 +70,8 @@ pub struct ContentDiff<'a> {
     /// overrides.
     pub config_settings: Option<&'a [crate::store::config_stack::Setting]>,
     pub indent_heuristic: Option<bool>,
+    /// Source and destination bytes before reversal and path quoting.
+    pub prefixes: [&'a [u8]; 2],
     pub reverse_prefixes: bool,
     pub suppress_blank_empty: bool,
     pub context: usize,
@@ -95,6 +97,7 @@ impl Default for ContentDiff<'_> {
             textconv_drivers: &[],
             config_settings: None,
             indent_heuristic: None,
+            prefixes: [b"a/", b"b/"],
             reverse_prefixes: false,
             suppress_blank_empty: false,
             context: 3,

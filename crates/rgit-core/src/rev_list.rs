@@ -919,6 +919,7 @@ impl QueryWalk {
         Ok(set.to_hash_set(&self.graph))
     }
 
+    #[cfg(test)]
     pub(crate) fn ordered(&mut self, root: ObjectId) -> Result<Vec<ObjectId>, Error> {
         self.ordered_excluding(root, &HashSet::new())
     }
@@ -2012,6 +2013,35 @@ impl Repository {
         {
             return Ok(None);
         }
+        // Resolve both endpoints against one ref view. A miss (for example,
+        // an exclusion on a merged side branch) needs full subtraction.
+        if options.first_parent
+            && !options.has_ref_selectors()
+            && let [range] = revisions
+            // Reflogs and message searches require expansion before
+            // range parsing. A search expression may itself contain '..'.
+            && !range.iter().any(|byte| matches!(byte, b':' | b'@' | b'{'))
+            && let Some(split) = range.windows(2).position(|p| p == b"..")
+            && !range[split..].starts_with(b"...")
+            // A size hint must not make optional graph metadata mandatory.
+            // Let the normal loader below classify a damaged chain or I/O error.
+            && let Ok(true) = WalkGraph::large_base(&common.sub(b"objects")?, self.object_hash())
+        {
+            fn endpoint(name: &[u8]) -> &BStr {
+                if name.is_empty() {
+                    BStr::new(b"HEAD")
+                } else {
+                    BStr::new(name)
+                }
+            }
+            let ids =
+                self.commit_ids(&[endpoint(&range[..split]), endpoint(&range[split + 2..])])?;
+            if let Some(distance) =
+                self.first_parent_distance(&common, ids[0], ids[1], limits, Some(options))?
+            {
+                return Ok(Some(distance));
+            }
+        }
         // Positions, parents and IDs are safe to read after the structural
         // decode. Checksums, layer overlap, Bloom layout and generations are
         // checked beside the walk. Nothing is returned unless they pass.
@@ -3060,7 +3090,7 @@ impl Repository {
 }
 
 #[cfg(test)]
-pub(crate) use tests::merge_chain;
+pub(crate) use tests::{merge_chain, test_chain};
 
 #[cfg(test)]
 mod tests {
@@ -3074,6 +3104,14 @@ mod tests {
         root: &Path,
         count: usize,
     ) -> Result<(Repository, Vec<ObjectId>), Box<dyn std::error::Error>> {
+        test_chain(root, count, true)
+    }
+
+    pub(crate) fn test_chain(
+        root: &Path,
+        count: usize,
+        merges: bool,
+    ) -> Result<(Repository, Vec<ObjectId>), Box<dyn std::error::Error>> {
         let repo = crate::write::init(root, &InitOptions::default())?;
         let mut input = tempfile::tempfile()?;
         for i in 1..=count {
@@ -3085,7 +3123,7 @@ mod tests {
             if i > 1 {
                 writeln!(input, "from :{}", i - 1)?;
             }
-            if i > 2 {
+            if merges && i > 2 {
                 writeln!(input, "merge :{}", i - 2)?;
             }
             writeln!(input)?;

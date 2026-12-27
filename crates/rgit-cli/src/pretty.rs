@@ -107,6 +107,7 @@ pub(crate) struct Format<'a> {
     repo: &'a Repository,
     mailmap: Mailmap,
     canonical: Option<Mailmap>,
+    descriptions: RefCell<Option<Box<rgit_core::describe::PrettyDescribe<'a>>>>,
     short_ids: RefCell<HashMap<ObjectId, String>>,
     abbreviation_view: RefCell<Option<Abbreviations>>,
     notes: Option<NotesDisplay<'a>>,
@@ -283,6 +284,7 @@ impl PrettyArgs {
             patch_color: self.color.mode_from_settings(b"diff", settings)?.enabled(),
             terminal: terminal::is_terminal(),
             repo,
+            descriptions: RefCell::default(),
             short_ids: RefCell::new(HashMap::new()),
             abbreviation_view: RefCell::new(None),
             notes: None,
@@ -494,7 +496,14 @@ pub(crate) fn history(
             out.write_all(b"\n")?;
         }
         let mut message = Vec::new();
-        metadata(&mut message, entry, format, verifier, None)?;
+        metadata(
+            &mut message,
+            entry,
+            format,
+            verifier,
+            None,
+            row.as_ref().map_or(0, |row| columns_of_field(&row.commit)),
+        )?;
         if let Some(notes) = &format.notes
             && !matches!(format.layout, Layout::Template { .. })
             && notes
@@ -570,11 +579,15 @@ pub(crate) fn reflog(
     format: &Format<'_>,
     name: &rgit_core::BStr,
     options: &rgit_core::rev_list::RevListOptions,
+    decoration: Option<(Decorate, &rgit_core::log_show::DecorationFilter)>,
 ) -> Result<()> {
     let (name, start) = crate::investigation::reflog_selector(name).unwrap_or((name, 0));
-    let walk = format
+    let mut walk = format
         .repo
         .walk_reflog(name, start, options, format.abbreviation)?;
+    if let Some((style, filter)) = decoration {
+        format.repo.decorate_reflog(&mut walk, style, filter)?;
+    }
     for (index, record) in walk.entries.iter().enumerate() {
         if index != 0
             && (format.separates()
@@ -601,7 +614,7 @@ pub(crate) fn reflog(
             person,
             message: &record.row.message,
         };
-        metadata(out, &record.entry, format, &mut None, Some(&selector))?;
+        metadata(out, &record.entry, format, &mut None, Some(&selector), 0)?;
     }
     Ok(())
 }
@@ -612,6 +625,7 @@ fn metadata(
     format: &Format<'_>,
     verifier: &mut Option<Verifier<'_>>,
     selector: Option<&Selector<'_>>,
+    graph_width: usize,
 ) -> Result<()> {
     let mut commit = Commit::parse(&entry.data, entry.id.kind())?;
     // Git for Windows preserves stored bytes for --encoding=none even
@@ -668,7 +682,15 @@ fn metadata(
         }
         Layout::Template { text, terminator } => {
             signing_cli::show(out, verifier, ObjectKind::Commit, &entry.data)?;
-            template(out, text, entry, &commit, &subject, format, selector)?;
+            template(
+                out,
+                text,
+                entry,
+                (&commit, &subject),
+                format,
+                selector,
+                graph_width,
+            )?;
             if terminator {
                 out.write_all(b"\n")?;
             }
@@ -783,20 +805,219 @@ fn write_message_line(out: &mut impl Write, line: &[u8], width: usize) -> Result
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Alignment {
+    Left,
+    Right,
+    Center,
+}
+
+#[derive(Clone, Copy)]
+enum Truncation {
+    End,
+    Start,
+    Middle,
+}
+
+struct Padding {
+    alignment: Alignment,
+    truncation: Option<Truncation>,
+    columns: usize,
+    absolute: bool,
+}
+
+impl Padding {
+    fn parse(token: &[u8]) -> Option<(Self, usize)> {
+        let (alignment, tail) = match token {
+            [b'>', b'<', tail @ ..] => (Alignment::Center, tail),
+            [b'<', tail @ ..] => (Alignment::Left, tail),
+            [b'>', tail @ ..] => (Alignment::Right, tail),
+            _ => return None,
+        };
+        let absolute = tail.starts_with(b"|");
+        let args = tail[usize::from(absolute)..].strip_prefix(b"(")?;
+        let end = args.iter().position(|&b| b == b')')?;
+        let mut parts = args[..end].split(|&b| b == b',');
+        let width = std::str::from_utf8(parts.next()?)
+            .ok()?
+            .trim_start()
+            .parse::<i32>()
+            .ok()?;
+        if width == 0 || width.unsigned_abs() > 16384 {
+            return None;
+        }
+        let columns = if width < 0 {
+            if !absolute {
+                return None;
+            }
+            let terminal_width = rgit_core::environment::var_os("COLUMNS")
+                .and_then(|s| s.to_str()?.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(80);
+            terminal_width
+                .checked_sub(width.unsigned_abs() as usize)?
+                .min(16384)
+        } else {
+            width as usize
+        };
+        let mut padding = Self {
+            alignment,
+            truncation: None,
+            columns,
+            absolute,
+        };
+        // Git has already set the width when a bad truncation mode
+        // makes the directive literal. Leave it for the next placeholder.
+        padding.truncation = match (parts.next(), parts.next()) {
+            (None, None) => None,
+            (Some(b"trunc"), None) => Some(Truncation::End),
+            (Some(b"ltrunc"), None) => Some(Truncation::Start),
+            (Some(b"mtrunc"), None) => Some(Truncation::Middle),
+            _ => return Some((padding, 0)),
+        };
+        Some((padding, token.len() - args.len() + end + 1))
+    }
+
+    fn append(self, line: &mut Vec<u8>, field: &[u8], column: usize) {
+        let columns = if self.absolute {
+            self.columns.saturating_sub(column)
+        } else {
+            self.columns
+        };
+        let width = columns_of_field(field);
+        if let Some(mode) = self.truncation
+            && width > columns
+        {
+            let keep = columns.saturating_sub(2);
+            let left = match mode {
+                Truncation::End => keep,
+                Truncation::Start => 0,
+                Truncation::Middle => keep / 2,
+            };
+            let right = width - (keep - left);
+            let mut position = 0;
+            let mut replaced = false;
+            // A wide glyph belongs to the column where it starts. Zero-width
+            // marks and SGR sequences pass through even inside the cut.
+            for (bytes, size) in cells(field) {
+                if size == 0 || position < left || position >= right {
+                    line.extend_from_slice(bytes);
+                } else if !replaced {
+                    line.extend_from_slice(b"..");
+                    replaced = true;
+                }
+                position += size;
+            }
+            return;
+        }
+        let pad = columns.saturating_sub(width);
+        let left = match self.alignment {
+            Alignment::Left => 0,
+            Alignment::Right => pad,
+            Alignment::Center => pad / 2,
+        };
+        line.resize(line.len() + left, b' ');
+        line.extend_from_slice(field);
+        line.resize(line.len() + pad - left, b' ');
+    }
+}
+
+fn columns_of_field(bytes: &[u8]) -> usize {
+    if !bytes.iter().any(u8::is_ascii_control) {
+        return rgit_core::ref_format::display_width(bytes);
+    }
+    cells(bytes).map(|(_, width)| width).sum()
+}
+
+fn cells(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], usize)> {
+    let utf8 = std::str::from_utf8(bytes).is_ok();
+    std::iter::from_fn(move || {
+        let first = *bytes.first()?;
+        if let Some(sgr) = bytes.strip_prefix(b"\x1b[")
+            && let Some(end) = sgr.iter().position(|c| !c.is_ascii_digit() && *c != b';')
+            && sgr[end] == b'm'
+        {
+            let (sequence, rest) = bytes.split_at(end + 3);
+            bytes = rest;
+            return Some((sequence, 0));
+        }
+        let len = if utf8 {
+            first.leading_ones().max(1) as usize
+        } else {
+            1
+        };
+        let (glyph, rest) = bytes.split_at(len);
+        bytes = rest;
+        Some((
+            glyph,
+            if first.is_ascii_control() {
+                0
+            } else {
+                rgit_core::ref_format::display_width(glyph)
+            },
+        ))
+    })
+}
+
+fn describe_atom(token: &[u8]) -> Option<(rgit_core::ref_format::DescribeAtom, usize)> {
+    let rest = token.strip_prefix(b"(describe")?;
+    let end = rest.iter().position(|&b| b == b')')?;
+    let args = match &rest[..end] {
+        [] => None,
+        [b':', args @ ..] => Some(std::str::from_utf8(args).ok()?),
+        _ => return None,
+    };
+    let atom = rgit_core::ref_format::parse_describe(args).ok()?;
+    Some((atom, token.len() - rest.len() + end + 1))
+}
+
 fn template(
-    out: &mut impl Write,
+    destination: &mut impl Write,
     mut text: &[u8],
     entry: &HistoryEntry,
-    commit: &Commit<'_>,
-    subject: &[u8],
+    (commit, subject): (&Commit<'_>, &[u8]),
     format: &Format<'_>,
     selector: Option<&Selector<'_>>,
+    graph_width: usize,
 ) -> Result<()> {
     let mut automatic = false;
+    let mut column = graph_width;
+    let advance = |column: &mut usize, text: &[u8]| {
+        if let Some(last) = text.iter().rposition(|&byte| byte == b'\n') {
+            *column = graph_width + columns_of_field(&text[last + 1..]);
+        } else {
+            *column += columns_of_field(text);
+        }
+    };
+    let mut padded = Vec::new();
+    let mut field = Vec::new();
+    let mut padding = None;
     while let Some(position) = text.iter().position(|&byte| byte == b'%') {
-        out.write_all(&text[..position])?;
+        destination.write_all(&text[..position])?;
+        advance(&mut column, &text[..position]);
         let token = &text[position + 1..];
+        if let Some((directive, len)) = Padding::parse(token) {
+            padding = Some(directive);
+            if len == 0 {
+                destination.write_all(b"%")?;
+                column += 1;
+            }
+            text = &token[len..];
+            continue;
+        }
+        let out = &mut field;
         let length = match token {
+            [b'(', ..] if let Some((options, len)) = describe_atom(token) => {
+                let mut state = format.descriptions.borrow_mut();
+                let cache = match &mut *state {
+                    Some(cache) => cache,
+                    None => state.insert(Box::new(rgit_core::describe::PrettyDescribe::new(
+                        format.repo,
+                    )?)),
+                };
+                out.write_all(&cache.pretty(entry.id, &options)?)?;
+                len
+            }
             [b'g', field @ (b'd' | b'D' | b's' | b'n' | b'e'), ..] => {
                 if let Some(selector) = selector {
                     out.write_all(match field {
@@ -981,9 +1202,29 @@ fn template(
                 0
             }
         };
+        // Keep adjacent color escapes with the padded field. Left padding
+        // must precede the escape that enables a background color.
+        if padding.is_some()
+            && token.first() == Some(&b'C')
+            && length > 0
+            && token[length..].starts_with(b"%")
+        {
+            text = &token[length..];
+            continue;
+        }
+        if !matches!(token.first(), Some(b'C' | b'%'))
+            && let Some(width) = padding.take()
+        {
+            padded.clear();
+            width.append(&mut padded, &field, column);
+            std::mem::swap(&mut field, &mut padded);
+        }
+        destination.write_all(&field)?;
+        advance(&mut column, &field);
+        field.clear();
         text = &token[length..];
     }
-    out.write_all(text)?;
+    destination.write_all(text)?;
     Ok(())
 }
 

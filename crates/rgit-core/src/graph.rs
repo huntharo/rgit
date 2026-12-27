@@ -848,6 +848,53 @@ impl Repository {
         Ok(graph.dag()?.is_ancestor(graph.roots[0], graph.roots[1])?)
     }
 
+    /// Prove a positive answer with verified object edges, without opening
+    /// a large graph. A count requires the bottom on the first-parent chain:
+    /// precisely the commits before it survive the range subtraction. For
+    /// reachability alone any direct parent suffices. A miss proves nothing.
+    pub(crate) fn first_parent_distance(
+        &self,
+        common: &crate::fsx::Anchor,
+        bottom: ObjectId,
+        mut tip: ObjectId,
+        limits: GraphLimits,
+        count: Option<&crate::rev_list::RevListOptions>,
+    ) -> Result<Option<usize>, Error> {
+        let mut objects = crate::inspection::InspectionObjects::new(self, common)?;
+        let mut selected = 0;
+        let mut links = 0usize;
+        // Bound the cost of a speculative miss. Reachability still
+        // covers a nearby HEAD~50 without opening a large graph.
+        let budget = if count.is_some() { 4096 } else { 64 };
+        for _ in 0..limits.max_commits.min(budget) {
+            if tip == bottom {
+                return Ok(Some(selected));
+            }
+            crate::store::bump_odb_frontier_visits();
+            let (actual, data) = objects.read(tip)?;
+            if actual != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual,
+                });
+            }
+            let parents = commit_parents(&data, self.object_hash())?;
+            links = links.saturating_add(parents.len());
+            if links > limits.max_parent_links {
+                return Ok(None);
+            }
+            if count.is_none_or(|options| options.selects_parent_count(parents.len())) {
+                selected += 1;
+            }
+            if count.is_none() && parents.contains(&bottom) {
+                return Ok(Some(selected));
+            }
+            let Some(&first) = parents.first() else { break };
+            tip = first;
+        }
+        Ok(None)
+    }
+
     /// Answer `is_ancestor` with a walk pruned by commit-graph generations.
     ///
     /// Generations never decrease from parent to child, so a commit whose
@@ -872,30 +919,12 @@ impl Repository {
             return Ok(None);
         }
         let objects_dir = common.sub(b"objects")?;
-        // A short chain of verified object edges can prove a positive
-        // answer without consulting a large acceleration file. Never infer
-        // a negative answer from this bounded probe or skip other parents.
-        if limits.max_commits >= 16
-            && limits.max_parent_links >= 16
-            && WalkGraph::large_base(&objects_dir, self.object_hash())?
+        if WalkGraph::large_base(&objects_dir, self.object_hash())?
+            && self
+                .first_parent_distance(&common, ancestor, descendant, limits, None)?
+                .is_some()
         {
-            let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
-            let mut id = descendant;
-            for _ in 0..16 {
-                let (actual, data) = objects.read(id)?;
-                if actual != ObjectKind::Commit {
-                    return Err(Error::UnexpectedKind {
-                        expected: ObjectKind::Commit,
-                        actual,
-                    });
-                }
-                let parents = commit_parents(&data, self.object_hash())?;
-                if id == ancestor || parents.contains(&ancestor) {
-                    return Ok(Some(true));
-                }
-                let [parent] = parents.as_slice() else { break };
-                id = *parent;
-            }
+            return Ok(Some(true));
         }
         let generations =
             match crate::store::commit_graph::WalkGraph::load(&objects_dir, self.object_hash()) {
@@ -2147,6 +2176,71 @@ mod tests {
 
     fn id(value: u8) -> Result<ObjectId, Error> {
         ObjectId::from_hex(format!("{value:040x}").as_bytes()).map_err(|_| Error::InvalidShallow)
+    }
+
+    #[test]
+    fn first_parent_prefix_counts_only_followed_edges() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::rev_list::{RevListOptions, merge_chain};
+        use crate::store::{hotpath_counters, reset_hotpath_counters};
+        for size in [64, 128, 256] {
+            let dir = tempfile::tempdir()?;
+            let (repo, ids) = merge_chain(dir.path(), size)?;
+            let common = repo.common_anchor()?;
+            // Every merge also has a second-parent shortcut to its grandparent.
+            // It proves reachability but cannot shorten the counted range.
+            let count = RevListOptions {
+                first_parent: true,
+                ..Default::default()
+            };
+            let probe = |limits, options| {
+                repo.first_parent_distance(&common, ids[size - 51], ids[size - 1], limits, options)
+            };
+            reset_hotpath_counters();
+            assert_eq!(probe(GraphLimits::default(), Some(&count))?, Some(50));
+            assert_eq!(hotpath_counters().odb_frontier_visits, 50);
+            reset_hotpath_counters();
+            assert!(probe(GraphLimits::default(), None)?.is_some());
+            let visits = hotpath_counters().odb_frontier_visits;
+            assert!(
+                (1..=50).contains(&visits),
+                "{size} ancestor visits={visits}"
+            );
+            eprintln!("depth={size} first-parent=50 ancestor={visits}");
+            reset_hotpath_counters();
+            assert_eq!(
+                repo.first_parent_distance(
+                    &common,
+                    ids[size - 1],
+                    ids[size - 2],
+                    GraphLimits::default(),
+                    None
+                )?,
+                None
+            );
+            let miss = hotpath_counters().odb_frontier_visits;
+            assert!(miss <= 64, "depth={size} speculative reads={miss}");
+            assert_eq!(
+                probe(
+                    GraphLimits {
+                        max_commits: 30,
+                        max_parent_links: 128
+                    },
+                    Some(&count)
+                )?,
+                None
+            );
+            assert_eq!(
+                probe(
+                    GraphLimits {
+                        max_commits: 100,
+                        max_parent_links: 80
+                    },
+                    Some(&count)
+                )?,
+                None
+            );
+        }
+        Ok(())
     }
 
     #[test]

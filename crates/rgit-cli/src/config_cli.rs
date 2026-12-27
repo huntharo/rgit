@@ -14,7 +14,7 @@ use rgit_core::{
         config_query::{self, Context, Pattern, UrlParts, ValueType},
         config_stack::{self, Scope, Setting},
     },
-    write::LocalRepository,
+    write::{ConfigEdit, ConfigMatch, LocalRepository},
 };
 
 use crate::{Result, os_bytes};
@@ -22,7 +22,7 @@ use crate::{Result, os_bytes};
 // Split into sibling flattened groups so clap's debug augment_args frames
 // stay well within the 256 KiB parser stack budget on x86_64 Linux.
 #[derive(Args)]
-#[command(group(ArgGroup::new("config_action").args(["get", "get_all", "get_regexp", "get_urlmatch", "list", "unset", "unset_all", "remove_section"])))]
+#[command(group(ArgGroup::new("config_action").args(["get", "get_all", "get_regexp", "get_urlmatch", "list", "unset", "unset_all", "remove_section", "replace_all", "rename_section"])))]
 #[command(group(ArgGroup::new("config_type").args(["value_type", "type_bool", "type_int", "type_bool_or_int", "type_path", "type_expiry_date"])))]
 pub struct Config {
     #[command(flatten)]
@@ -33,6 +33,21 @@ pub struct Config {
     query: ConfigQuery,
     #[command(flatten)]
     typing: ConfigType,
+    #[command(flatten)]
+    edits: ConfigEdits,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ConfigEdits {
+    #[arg(long)]
+    replace_all: bool,
+    #[arg(long)]
+    rename_section: bool,
+    #[arg(long, requires = "replace_all")]
+    fixed_value: bool,
+    #[arg(requires = "replace_all", value_name = "VALUE-PATTERN")]
+    replace_pattern: Option<OsString>,
 }
 
 #[derive(Args)]
@@ -187,6 +202,8 @@ impl Config {
             && !self.reads()
             && !self.action.add
             && !self.query.unset
+            && !self.edits.replace_all
+            && !self.edits.rename_section
             && !self.query.remove_section
             && !self.query.unset_all
             && self.typing.value.is_none()
@@ -315,6 +332,9 @@ pub(crate) fn run<W: Write>(
     overrides: &[OsString],
     out: &mut W,
 ) -> Result<u8> {
+    if args.action.command_form && (args.edits.replace_all || args.edits.rename_section) {
+        return usage("legacy config edits cannot be used with a subcommand");
+    }
     if args.action.list == args.typing.key.is_some() {
         return usage("wrong number of config arguments");
     }
@@ -378,7 +398,21 @@ pub(crate) fn run<W: Write>(
             || args.query.unset
             || args.query.unset_all
     });
-    let value_pattern = match args.query.value_pattern.as_ref().or(legacy_pattern) {
+    if args.edits.fixed_value && args.edits.replace_pattern.is_none() {
+        return usage("--fixed-value only applies with 'value-pattern'");
+    }
+    let replacement = args
+        .edits
+        .replace_pattern
+        .as_ref()
+        .filter(|_| !args.edits.fixed_value);
+    let value_pattern = match args
+        .query
+        .value_pattern
+        .as_ref()
+        .or(legacy_pattern)
+        .or(replacement)
+    {
         Some(raw) => match Pattern::value(os_bytes(raw)?.as_ref()) {
             Ok(pattern) => Some(pattern),
             Err(error) => {
@@ -604,7 +638,11 @@ fn write(
         return Err("writing config blobs is not supported".into());
     }
     let key: &[u8] = os_bytes(args.typing.key.as_ref().ok_or("config requires a key")?)?.as_ref();
-    let value = if args.query.remove_section || args.query.unset || args.query.unset_all {
+    let value = if args.edits.rename_section
+        || args.query.remove_section
+        || args.query.unset
+        || args.query.unset_all
+    {
         None
     } else {
         let Some(value) = &args.typing.value else {
@@ -627,6 +665,39 @@ fn write(
         None
     };
     let all = args.action.all || args.query.unset_all;
+    if args.edits.replace_all || args.edits.rename_section {
+        let edit = if args.edits.rename_section {
+            let Some(new) = &args.typing.value else {
+                return usage("--rename-section requires two section names");
+            };
+            let new = os_bytes(new)?;
+            if !ConfigEdit::valid_section(new.as_ref()) {
+                diagnostic!("error: invalid section name: {}", new);
+                return Ok(255);
+            }
+            ConfigEdit::RenameSection(key, new.as_ref())
+        } else {
+            let filter = if let Some(pattern) = pattern {
+                ConfigMatch::Pattern(pattern)
+            } else if let Some(raw) = &args.edits.replace_pattern {
+                ConfigMatch::Fixed(os_bytes(raw)?.as_ref())
+            } else {
+                ConfigMatch::All
+            };
+            ConfigEdit::ReplaceAll(key, value.ok_or("--replace-all requires a value")?, filter)
+        };
+        let changed = if let Some(path) = path {
+            edit.apply_file(&path)?
+        } else {
+            repo.ok_or("config edit requires a repository")?
+                .apply_config_edit(&edit, args.source.worktree)?
+        };
+        if !changed {
+            diagnostic!("fatal: no such section: {}", String::from_utf8_lossy(key));
+            return Ok(128);
+        }
+        return Ok(0);
+    }
     if args.query.remove_section {
         let changed = if let Some(path) = path {
             rgit_core::write::config_file_remove_section(&path, key)?
@@ -685,8 +756,29 @@ pub(super) fn normalize(args: &mut Vec<OsString>, command: usize) {
     if !replacement.is_empty() {
         args.splice(index..=index, replacement.iter().map(OsString::from));
     }
+    // Legacy edits stop parsing options at the key. In particular a
+    // value pattern named --global must never change the write target.
+    let mut edit = false;
+    let mut at = index;
+    while let Some(arg) = args.get(at) {
+        match arg.as_encoded_bytes() {
+            b"--" => break,
+            b"--replace-all" | b"--rename-section" => edit = true,
+            b"--file" | b"-f" | b"--blob" | b"--type" | b"--default" | b"--url" | b"--value" => {
+                at += 1;
+            }
+            [b'-', ..] => {}
+            _ => {
+                if edit {
+                    args.insert(at, "--".into());
+                }
+                break;
+            }
+        }
+        at += 1;
+    }
     if let Some(file) = rgit_core::environment::var_os("GIT_CONFIG")
-        && !args[index..].iter().any(|s| {
+        && !args[index..].iter().take_while(|s| *s != "--").any(|s| {
             s == "--file"
                 || s.as_encoded_bytes().starts_with(b"--file=")
                 || s.as_encoded_bytes().starts_with(b"-f")

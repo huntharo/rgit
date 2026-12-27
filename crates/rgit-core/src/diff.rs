@@ -686,7 +686,15 @@ impl Repository {
         }
         let request = &options;
         let DiffRequest { style, renames, .. } = *request;
-        let payload = style != HistoryDiff::None || request.check;
+        let count_files = matches!(
+            style,
+            HistoryDiff::Dirstat {
+                mode: crate::log_show::DirstatMode::Files,
+                stat: false,
+                patch: false,
+            }
+        ) && matches!(source, Trees(..) | TreesById(..));
+        let payload = style != HistoryDiff::None && !count_files || request.check;
         let patch = matches!(style, HistoryDiff::Patch | HistoryDiff::StatPatch);
         let inspect_lines = request.check
             || request.pickaxe.object.is_some()
@@ -1297,6 +1305,12 @@ impl Repository {
                 rename.from = relative_name(&rename.from, request.relative).to_vec();
             }
             let shown = change.path.as_slice();
+            // An exact move or chmod changes metadata only. One-sided
+            // entries count even for empty blobs. Pair inexact renames first
+            // so that only the destination contributes to its directory.
+            if count_files && old_entry.map(|e| e.id) != new_entry.map(|e| e.id) {
+                report.damage.push(([prefix, shown].concat(), 1));
+            }
             let gitlink_only = old_entry.is_none_or(|entry| entry.mode == GITLINK)
                 && new_entry.is_none_or(|entry| entry.mode == GITLINK)
                 && (old_entry.is_some() || new_entry.is_some());
@@ -3628,11 +3642,10 @@ fn render_pair(
     {
         return Ok(());
     }
-    let (src, dst) = if options.reverse_prefixes {
-        (b"b/", b"a/")
-    } else {
-        (b"a/", b"b/")
-    };
+    let [mut src, mut dst] = options.prefixes;
+    if options.reverse_prefixes {
+        std::mem::swap(&mut src, &mut dst);
+    }
     let a = patch_path(src, from.strip_prefix(b"/").unwrap_or(from));
     let b = patch_path(dst, path.strip_prefix(b"/").unwrap_or(path));
     output.extend_from_slice(b"diff --git ");
@@ -3844,8 +3857,8 @@ fn render_unmerged(
                 "deleted file mode {:06o},{:06o}",
                 ours.mode, theirs.mode
             )?;
-            output.extend_from_slice(b"--- a/");
-            output.extend_from_slice(&label);
+            output.extend_from_slice(b"--- ");
+            output.extend_from_slice(&patch_path(request.content.prefixes[0], path));
             output.extend_from_slice(b"\n+++ /dev/null\n");
             return Ok(());
         }
@@ -3862,10 +3875,10 @@ fn render_unmerged(
         output.extend_from_slice(b"Binary files differ\n");
         return Ok(());
     }
-    output.extend_from_slice(b"--- a/");
-    output.extend_from_slice(&label);
-    output.extend_from_slice(b"\n+++ b/");
-    output.extend_from_slice(&label);
+    output.extend_from_slice(b"--- ");
+    output.extend_from_slice(&patch_path(request.content.prefixes[0], path));
+    output.extend_from_slice(b"\n+++ ");
+    output.extend_from_slice(&patch_path(request.content.prefixes[1], path));
     output.push(b'\n');
     output.extend_from_slice(&hunks);
     Ok(())

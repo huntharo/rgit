@@ -3331,11 +3331,11 @@ impl<'a> History<'a> {
         } else {
             SparsePaths::default()
         };
-        // A new replay has checked every starting path in start_replay.
-        // Only changed paths can be overwritten. Keep full checks for
-        // conflicts, resumed or interactive sequences, sparse and squash.
+        // start_replay checked the entire starting worktree. Conflict
+        // markers are part of the checkout delta and get the same binding
+        // and content checks as clean edits at each publication barrier.
         let delta_only = carry
-            || (self.checked_replay && plan.stages.is_empty())
+            || self.checked_replay
             || (state.kind == HistoryKind::Merge
                 && !state.squash
                 && self.sparse.is_none()
@@ -3427,6 +3427,18 @@ impl<'a> History<'a> {
                 {
                     return Err(WorkflowError::ChangedPath(path.clone()).into());
                 }
+            }
+            // A binary or modify/delete conflict can keep our worktree
+            // bytes while replacing stage zero. Protect those preimages
+            // too, without rewriting the files or reopening unrelated ones.
+            let retained: BTreeSet<_> = plan
+                .stages
+                .keys()
+                .filter(|path| !paths.contains(*path) && ours.contains_key(*path))
+                .cloned()
+                .collect();
+            if !retained.is_empty() {
+                checkout.require_clean_paths(&self.local, wt, ours, &self.db, retained)?;
             }
         } else {
             let visible = self.worktree_projection(ours)?;

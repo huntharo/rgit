@@ -1402,6 +1402,15 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                 args.push(arg);
                 continue;
             }
+            // Keep the two spellings in one ordered list. The shorthand
+            // changes the mode without resetting the threshold or recursion.
+            if command.as_deref() == Some("diff")
+                && (text == "--dirstat-by-file" || text.starts_with("--dirstat-by-file="))
+            {
+                let params = text.strip_prefix("--dirstat-by-file=").unwrap_or_default();
+                args.push(format!("--dirstat=files,{params}").into());
+                continue;
+            }
             // `branch -C` force-copies; clap reserves -C for the directory.
             if command.as_deref() == Some("branch") && text == "-C" {
                 args.push("--force-copy".into());
@@ -1803,7 +1812,7 @@ fn dispatch_args(
                     && subcommand_index(&argv).is_none_or(|i| {
                         global::unknown_option(&argv[..i])
                             || (error.kind() == clap::error::ErrorKind::UnknownArgument
-                                && matches!(argv[i].to_str(), Some("diff" | "stash")))
+                                && matches!(argv[i].to_str(), Some("diff" | "stash" | "restore")))
                             || matches!(
                                 argv[i].to_str(),
                                 Some(
