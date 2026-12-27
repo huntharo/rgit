@@ -345,6 +345,12 @@ enum BinaryFiles {
 #[derive(Args)]
 #[group(skip)]
 struct GrepScan {
+    #[arg(long, action=clap::ArgAction::Help)]
+    help: Option<bool>,
+    #[arg(short = 'h', overrides_with = "with_filename")]
+    no_filename: bool,
+    #[arg(short = 'H', overrides_with = "no_filename")]
+    with_filename: bool,
     #[arg(short='P',long, overrides_with_all=["fixed_strings","extended_regexp","basic_regexp"])]
     perl_regexp: bool,
     #[arg(short = 'a', long, overrides_with_all = ["ignore_binary", "binary_files"])]
@@ -359,8 +365,16 @@ struct GrepScan {
     open_files_in_pager: Option<OsString>,
 }
 
+#[path = "grep_cli.rs"]
+pub(crate) mod grep_cli;
+
 #[derive(Args)]
+#[command(disable_help_flag = true)]
 pub struct Grep {
+    #[command(flatten)]
+    expression: grep_cli::Expression,
+    #[arg(skip)]
+    pub(crate) terms: Vec<rgit_core::grep::Token>,
     #[command(flatten)]
     scan: GrepScan,
     #[command(flatten)]
@@ -1552,10 +1566,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     } else {
         (&args.input.operands, &args.input.paths)
     };
-    let patterns: Vec<_> = patterns
-        .iter()
-        .flat_map(|pattern| pattern.split(|&b| b == b'\n').map(<[u8]>::to_vec))
-        .collect();
+    let (patterns, tokens) = grep_cli::expand(&patterns, &args.terms);
     let prefix = match &repo {
         Some(repo) if repo.work_dir().is_some() => worktree_prefix(repo, directory)?,
         _ => Vec::new(),
@@ -1630,42 +1641,44 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                 .map(|e| e.boolean())
                 .transpose()?
                 .unwrap_or(false));
-    // Literal PCRE patterns have the same byte semantics as -F in the C locale.
-    // Never reinterpret PCRE operators as basic or extended regular expressions.
-    let perl_literal = || -> Result<_> {
-        if patterns
-            .iter()
-            .flatten()
-            .any(|b| br"\.^$|()[]{}*+?".contains(b))
-        {
-            return Err("unsupported capability: non-literal Perl regular expression".into());
-        }
-        Ok((true, false))
-    };
-    let (fixed, extended) = if args.scan.perl_regexp {
-        perl_literal()?
-    } else if args.output.fixed_strings || args.output.extended_regexp || args.matching.basic_regexp
+    let (fixed, extended, perl) = if args.scan.perl_regexp
+        || args.output.fixed_strings
+        || args.output.extended_regexp
+        || args.matching.basic_regexp
     {
-        (args.output.fixed_strings, args.output.extended_regexp)
+        (
+            args.output.fixed_strings,
+            args.output.extended_regexp,
+            args.scan.perl_regexp,
+        )
     } else {
         match setting(b"grep", b"patterntype")
             .and_then(|e| e.value.as_deref())
             .map(|v| v.to_ascii_lowercase())
             .as_deref()
         {
-            Some(b"perl") => perl_literal()?,
-            Some(b"fixed") => (true, false),
-            Some(b"extended") => (false, true),
-            Some(b"basic") => (false, false),
+            Some(b"perl") => (false, false, true),
+            Some(b"fixed") => (true, false, false),
+            Some(b"extended") => (false, true, false),
+            Some(b"basic") => (false, false, false),
             Some(b"default") | None => (
                 false,
                 setting(b"grep", b"extendedregexp")
                     .map(|e| e.boolean())
                     .transpose()?
                     .unwrap_or(false),
+                false,
             ),
             _ => return Err("unsupported grep.patternType".into()),
         }
+    };
+    let options = rgit_core::grep::Options {
+        tokens: &tokens,
+        all_match: args.expression.all_match,
+        column: args.expression.column,
+        only_matching: args.expression.only_matching,
+        perl,
+        unicode: perl && grep_cli::utf8_locale(),
     };
     if recurse_submodules && args.input.untracked {
         return Err("--untracked not supported with --recurse-submodules".into());
@@ -1720,33 +1733,55 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
             out.write_all(&name)?;
             writeln!(out)?;
         } else if args.matching.count {
-            out.write_all(&name)?;
-            writeln!(out, ":{}", matches.count)?;
+            if !args.scan.no_filename {
+                out.write_all(&name)?;
+                out.write_all(b":")?;
+            }
+            writeln!(out, "{}", matches.count)?;
         } else if matches.binary {
             out.write_all(b"Binary file ")?;
             out.write_all(&name)?;
             writeln!(out, " matches")?;
             printed = true;
         } else {
-            if printed {
-                if args.input.file_break {
-                    writeln!(out)?;
-                } else if context {
-                    writeln!(out, "--")?;
-                }
-            }
-            if args.output.heading {
-                out.write_all(&name)?;
-                writeln!(out)?;
-            }
-            let mut last: Option<usize> = None;
+            let mut shown = 0;
+            let mut attempted = 0;
+            let mut trailing_end = 0;
             for line in matches.lines {
-                if context && last.is_some_and(|last| last + 1 < line.number) {
-                    writeln!(out, "--")?;
+                if line.number != attempted {
+                    // Git emits separators before testing for a printable
+                    // span. Leading context can revisit earlier silent rows.
+                    let first = line.number.saturating_sub(query.before).max(shown + 1);
+                    let repeat = if line.selected {
+                        trailing_end.min(line.number - 1)
+                    } else {
+                        0
+                    };
+                    for number in (first..=repeat).chain([line.number]) {
+                        if printed {
+                            if shown == 0 && args.input.file_break {
+                                writeln!(out)?;
+                            } else if context && (shown == 0 || number > shown + 1) {
+                                writeln!(out, "--")?;
+                            }
+                        }
+                        printed = true;
+                    }
+                    if line.selected {
+                        trailing_end = line.number.saturating_add(query.after);
+                    }
+                    attempted = line.number;
                 }
-                last = Some(line.number);
+                if options.only_matching && !query.invert && line.bytes.is_empty() {
+                    continue;
+                }
+                if shown == 0 && args.output.heading {
+                    out.write_all(&name)?;
+                    writeln!(out)?;
+                }
+                shown = line.number;
                 let separator = if line.selected { b":" } else { b"-" };
-                if !args.output.heading {
+                if !args.output.heading && !args.scan.no_filename {
                     out.write_all(&name)?;
                     out.write_all(separator)?;
                 }
@@ -1754,10 +1789,13 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                     write!(out, "{}", line.number)?;
                     out.write_all(separator)?;
                 }
+                if let Some(column) = line.column {
+                    write!(out, "{column}")?;
+                    out.write_all(separator)?;
+                }
                 out.write_all(&line.bytes)?;
                 writeln!(out)?;
             }
-            printed = true;
         }
         Ok(())
     };
@@ -1769,9 +1807,9 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         } else {
             Source::Worktree
         };
-        repo.grep(&query, source, visit)?
+        repo.grep_with_options(&query, source, &options, visit)?
     } else {
-        rgit_core::grep::no_index(directory, &query, visit)?
+        rgit_core::grep::no_index_with_options(directory, &query, &options, visit)?
     };
     out.flush()?;
     Ok(u8::from(!found))

@@ -783,7 +783,7 @@ from C Git. Each marking invocation accepts one revision.
 | `apply [--check] [--stat] [--numstat] [--summary] [--apply] [--index\|--cached\|-N] [-R] [-p<n>] [--directory=<dir>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. See [apply options](#apply-options-pwr-658). |
 | `format-patch [-o <dir>\|--stdout] [-<n>] [-n\|-N] [--cover-letter] [-v <n>] [--subject-prefix=<p>] [--rfc] [--in-reply-to=<id>] [--thread[=shallow\|deep]\|--no-thread] [-s] [--base=<commit>] [--zero-commit] [--no-stat] [--[no-]signature[=<s>]] [<base>..<tip>\|<revision>]` | Emit UTF-8 patch mail for linear history (see [patch mail series](#patch-mail-series)). By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
 | `am [-3] [--whitespace=<action>] [--keep-cr] [--scissors] [-s] [-m] [--empty=(drop\|keep\|stop)] [--continue\|--skip\|--abort\|--allow-empty] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages, on files refs and reftable, SHA-1 and SHA-256, from a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. See [patch mail series](#patch-mail-series). |
-| `grep [--[no-]recurse-submodules] [-n] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-G\|-E] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, 128 on a search or repository error, and 129 on CLI option/usage errors. |
+| `grep [--[no-]recurse-submodules] [-n] [--column] [-o] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-G\|-E\|-P] [--all-match] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, 128 on a search or repository error, and 129 on CLI option/usage errors. |
 | `notes [--ref <ref>] [list\|show\|add\|append\|copy\|edit\|remove\|prune\|merge]` | Read flat and hexadecimal fanout notes trees and write standard notes commits on both ref backends. Notes accept `-m` and `-F`, default to HEAD, and select the ref from `--ref`, `GIT_NOTES_REF`, `core.notesRef`, then `refs/notes/commits`. |
 | `replace [-f] <object> <replacement>`, `replace -d <object>...`, `replace -l [<pattern>]`, `replace --graft <commit> [<parent>...]` | Read and write native replacement refs on both backends. Listing accepts `--format=short\|medium\|long`. Logical object reads follow replacement chains with a depth limit and cycle detection. |
 | `hash-object [-w] [-t <type>] [--no-filters\|--path=<path>] ([--stdin] [<file>...]\|--stdin-paths)` | Hash stdin first, then files, or read newline-delimited paths with Git quoting. File and `--path` inputs use built-in check-in conversions for blobs unless disabled. Uses the repository hash, or SHA-1 outside a repository. |
@@ -841,8 +841,15 @@ are refused.
 Basic grep expressions support literals, dot, brackets and ASCII classes,
 anchors, and repetition with `*`. Extended expressions add grouping,
 alternation and bounded repetition. Word boundaries and case folding are
-ASCII. Repeated `-e` patterns form alternatives. Backreferences and Boolean
-pattern operators are unsupported. Paths accept literal names, directory
+ASCII in these modes. Repeated `-e` patterns form alternatives. Group
+expressions with separate `(` and `)` arguments. `--not` binds more tightly
+than `--and`, which binds more tightly than implicit or explicit `--or`.
+With `--all-match`, each top-level alternative must match at least one
+line in the same file before inversion. `-o` or `--only-matching` prints
+non-overlapping, nonempty spans, one per row. An empty first match ends
+that line's output. `--column` reports one-based byte positions. Counts
+refer to selected lines, and `-v` prints whole selected lines even with
+`-o`. Paths accept literal names, directory
 prefixes and globs. Grep bounds regex construction, word-boundary retries and
 retained lines separately for each file, so repository size does not exhaust
 the budget. Other regex searches and patch context matching keep a fixed work
@@ -4277,10 +4284,18 @@ Traversal continues across older commits to find ancestors with newer dates.
 patch. `--color-moved` classifies lines within each displayed patch.
 `blame --first-parent` follows the mainline in forward and reverse history.
 
-`grep -P` and `--perl-regexp` support literal byte patterns through the
-internal fixed-string matcher. Case folding is ASCII and preserves the
-original bytes, including ISO-8859-1 data. Patterns with Perl operators
-are explicitly unsupported. No external matcher is launched.
+`grep -P`, `--perl-regexp` and `grep.patternType=perl` use an internal
+ordered matcher. It accepts grouping, alternation, greedy and lazy repeats,
+positive and negative lookahead and fixed-width lookbehind, captures and
+backreferences `\1` through `\9`, word boundaries, bracket ranges, `\w`,
+`\s`, `\d` and their complements, and inline `(?i)` and `(?-i)` switches.
+UTF-8 locales use Unicode character classes and case comparisons. Other
+locales match bytes with ASCII classes and case folding. Byte positions
+and original output bytes are preserved. Unicode database versions and
+invalid UTF-8 handling can differ from PCRE2. Pattern nesting, expansion,
+saved backtracking state and match work are bounded. Unsupported constructs
+such as recursion, callouts and variable-width lookbehind, or an exhausted
+limit, return a capability error. No external matcher is launched.
 
 With `core.autocrlf=true`, `am -3` retains LF blobs and checks out CRLF
 text. The replay journal precomputes its index image before checkout, so

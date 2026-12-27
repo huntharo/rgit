@@ -1422,12 +1422,27 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                     arg = "--branches".into();
                 }
                 Some(ref name) if name == "grep" => {
+                    // Parentheses are operators only before -- and outside
+                    // a pattern value. Give clap a flag to record their order.
+                    if matches!(text, "(" | ")") {
+                        args.push(
+                            if text == "(" {
+                                "--open-group"
+                            } else {
+                                "--close-group"
+                            }
+                            .into(),
+                        );
+                        continue;
+                    }
                     // Clap inherits the global -C directory option. Git uses
                     // the same spelling for context after the grep command.
                     if let Some((flags, count)) = text
                         .strip_prefix('-')
                         .and_then(|short| short.split_once('C'))
-                        && flags.bytes().all(|flag| b"nliLcvFEw".contains(&flag))
+                        && flags
+                            .bytes()
+                            .all(|flag| b"nliLcvFEwGoPaIhH".contains(&flag))
                     {
                         if !flags.is_empty() {
                             args.push(format!("-{flags}").into());
@@ -1792,6 +1807,10 @@ fn dispatch_args(
             .and_then(|(name, args)| (name == "rev-list").then_some(args))
             .map(query_cli::ordered_inputs)
             .transpose()?;
+        let grep_terms = matches
+            .subcommand()
+            .and_then(|(name, args)| (name == "grep").then_some(args))
+            .map(plumbing_cli::grep_cli::ordered_terms);
         let mut cli = match Cli::from_arg_matches_mut(&mut matches) {
             Ok(cli) => cli,
             Err(error) => {
@@ -1806,6 +1825,11 @@ fn dispatch_args(
         } else if cli.options.directory.as_ref() != start {
             cli.options.directory =
                 dunce::canonicalize(cwd.join(&cli.options.directory))?.into_boxed_path();
+        }
+        if let (Command::Object(plumbing_cli::ObjectCommand::Grep(args)), Some(terms)) =
+            (&mut cli.command, grep_terms)
+        {
+            args.terms = terms;
         }
         if let (Command::Core(CoreCommand::RevList(args)), Some(inputs)) =
             (&mut cli.command, inputs)
