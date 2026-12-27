@@ -1350,6 +1350,12 @@ With `core.symlinks=false`, checkout projects tracked links as regular files
 containing the target bytes. Staging an edited target preserves mode `120000`.
 An actual symlink is read without following it.
 
+An ordinary commit omits intent-to-add paths and leaves them in the index.
+Their containing directories stay invalid in the cache-tree. A staged gitlink
+records mode `160000` and the child commit ID without importing child objects.
+`mv` carries index flags with renamed files. `rm`, `checkout -b` and `switch -c`
+preserve intent-to-add, assume-unchanged and skip-worktree on retained rows.
+
 Every refusal below is a capability, format or input check that happens before
 the first object or index write. Lock contention is different: it is detected
 when the lock is taken, after the operation has written the new objects it
@@ -1378,7 +1384,7 @@ unchanged). This follows the objects-before-names rule.
 - Content: unsupported or malformed encodings, irreversible line-ending
   conversion with `core.safecrlf=true`, and executable filters outside the CLI
   launch policy.
-- Commit: unmerged or intent-to-add entries, gitlinks, a HEAD outside
+- Commit: unmerged entries, a HEAD outside
   `refs/heads/`, symbolic or symlinked branch refs, identities containing `<`,
   `>`, newline or NUL, a NUL in the message, and an unchanged tree without
   `--allow-empty`.
