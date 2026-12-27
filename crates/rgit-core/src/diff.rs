@@ -3628,11 +3628,10 @@ fn render_pair(
     {
         return Ok(());
     }
-    let (src, dst) = if options.reverse_prefixes {
-        (b"b/", b"a/")
-    } else {
-        (b"a/", b"b/")
-    };
+    let [mut src, mut dst] = options.prefixes;
+    if options.reverse_prefixes {
+        std::mem::swap(&mut src, &mut dst);
+    }
     let a = patch_path(src, from.strip_prefix(b"/").unwrap_or(from));
     let b = patch_path(dst, path.strip_prefix(b"/").unwrap_or(path));
     output.extend_from_slice(b"diff --git ");

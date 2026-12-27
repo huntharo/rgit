@@ -329,6 +329,8 @@ pub(crate) struct DiffOutput {
 #[derive(Args, Default)]
 #[group(skip)]
 struct DiffFormat {
+    #[command(flatten)]
+    prefixes: crate::diff_cli::PatchPrefixes,
     #[arg(short = 'p', long)]
     patch: bool,
     #[arg(long)]
@@ -994,6 +996,7 @@ fn render_pairs(
 ) -> Result<()> {
     let content = rgit_core::diff_options::ContentDiff {
         abbreviation: Some(output.format.abbrev.unwrap_or(7)),
+        prefixes: output.format.prefixes.resolve([b"a/", b"b/"])?,
         reverse_prefixes: reverse,
         indent_heuristic: (output.format.indent_heuristic || output.format.no_indent_heuristic)
             .then_some(output.format.indent_heuristic),
@@ -1024,6 +1027,7 @@ fn print_patch(
         filter: &filter,
         order: Default::default(),
         content: rgit_core::diff_options::ContentDiff {
+            prefixes: output.format.prefixes.resolve([b"a/", b"b/"])?,
             abbreviation: Some(output.format.abbrev.unwrap_or(7)),
             indent_heuristic: (output.format.indent_heuristic || output.format.no_indent_heuristic)
                 .then_some(output.format.indent_heuristic),

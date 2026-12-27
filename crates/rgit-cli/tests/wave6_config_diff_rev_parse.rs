@@ -187,3 +187,100 @@ fn config_edits_fail_before_rename_and_retry_cleanly() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn patch_prefixes_follow_sides_and_option_order() -> Result {
+    let dir = history("sha1")?;
+    let root = dir.path();
+    for args in [
+        &[
+            "diff",
+            "--src-prefix=SRC/",
+            "--dst-prefix=DST/",
+            "HEAD~..HEAD",
+        ][..],
+        &["diff", "--no-prefix", "HEAD~..HEAD"],
+        &["diff", "--no-prefix", "--src-prefix=x/", "HEAD~", "HEAD"],
+        &[
+            "diff",
+            "--src-prefix=x/",
+            "--no-prefix",
+            "--dst-prefix=y/",
+            "HEAD~",
+            "HEAD",
+        ],
+        &[
+            "diff",
+            "--src-prefix=\tx/",
+            "--dst-prefix=",
+            "HEAD~",
+            "HEAD",
+        ],
+        &[
+            "diff",
+            "-R",
+            "--src-prefix=SRC/",
+            "--dst-prefix=DST/",
+            "HEAD~",
+            "HEAD",
+        ],
+        &[
+            "diff-tree",
+            "-p",
+            "--src-prefix=s/",
+            "--dst-prefix=d/",
+            "HEAD",
+        ],
+        &["diff-tree", "-p", "--no-prefix", "HEAD"],
+        &[
+            "-c",
+            "diff.noPrefix=true",
+            "diff",
+            "--dst-prefix=y/",
+            "HEAD~",
+            "HEAD",
+        ],
+        &[
+            "-c",
+            "diff.noPrefix=true",
+            "diff",
+            "--default-prefix",
+            "HEAD~",
+            "HEAD",
+        ],
+        &[
+            "-c",
+            "diff.mnemonicPrefix=true",
+            "diff",
+            "--no-index",
+            "two/file",
+            "two/edited",
+        ],
+    ] {
+        same(root, args)?;
+    }
+    fs::write(root.join("two/file"), "staged\n")?;
+    git(root, &["add", "two/file"])?;
+    fs::write(root.join("two/file"), "unstaged\n")?;
+    for args in [
+        &["-c", "diff.mnemonicPrefix=true", "diff"][..],
+        &["-c", "diff.mnemonicPrefix=true", "diff", "--cached"],
+        &[
+            "-c",
+            "diff.mnemonicPrefix=true",
+            "diff",
+            "--src-prefix=LEFT/",
+            "HEAD",
+        ],
+        &[
+            "-c",
+            "diff.mnemonicPrefix=true",
+            "-c",
+            "diff.noprefix=1",
+            "diff",
+        ],
+    ] {
+        same(root, args)?;
+    }
+    Ok(())
+}

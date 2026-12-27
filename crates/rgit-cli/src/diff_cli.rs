@@ -110,6 +110,8 @@ pub(crate) struct DiffArgs {
     #[command(flatten)]
     extra: DiffPresentation,
     #[command(flatten)]
+    prefixes: PatchPrefixes,
+    #[command(flatten)]
     drivers: DiffDrivers,
     #[command(flatten)]
     merges: CombinedArgs,
@@ -161,6 +163,86 @@ struct DiffPresentation {
     indent_heuristic: bool,
     #[arg(long, overrides_with = "indent_heuristic")]
     no_indent_heuristic: bool,
+}
+
+/// Both reset flags set *both* sides at that point in the argument list.
+/// Keep an explicit prefix only when it follows the last reset.
+#[derive(Args, Default)]
+#[group(skip)]
+struct PrefixArgs {
+    #[arg(long, overrides_with = "src_prefix", require_equals = true)]
+    src_prefix: Option<OsString>,
+    #[arg(long, overrides_with = "dst_prefix", require_equals = true)]
+    dst_prefix: Option<OsString>,
+    #[arg(long, overrides_with = "default_prefix")]
+    no_prefix: bool,
+    #[arg(long, overrides_with = "no_prefix")]
+    default_prefix: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PatchPrefixes(PrefixArgs);
+
+impl clap::Args for PatchPrefixes {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        PrefixArgs::augment_args(cmd)
+    }
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        PrefixArgs::augment_args_for_update(cmd)
+    }
+}
+
+impl clap::FromArgMatches for PatchPrefixes {
+    fn from_arg_matches(m: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
+        let mut args = PrefixArgs::from_arg_matches(m)?;
+        let reset = if args.no_prefix {
+            m.index_of("no_prefix")
+        } else if args.default_prefix {
+            m.index_of("default_prefix")
+        } else {
+            None
+        };
+        if m.index_of("src_prefix") < reset {
+            args.src_prefix = None;
+        }
+        if m.index_of("dst_prefix") < reset {
+            args.dst_prefix = None;
+        }
+        Ok(Self(args))
+    }
+
+    fn update_from_arg_matches(
+        &mut self,
+        m: &clap::ArgMatches,
+    ) -> std::result::Result<(), clap::Error> {
+        *self = Self::from_arg_matches(m)?;
+        Ok(())
+    }
+}
+
+impl PatchPrefixes {
+    pub(crate) fn resolve(&self, defaults: [&'static [u8]; 2]) -> Result<[&[u8]; 2]> {
+        let args = &self.0;
+        let [left, right] = if args.no_prefix {
+            [b"".as_slice(); 2]
+        } else if args.default_prefix {
+            [b"a/".as_slice(), b"b/"]
+        } else {
+            defaults
+        };
+        Ok([
+            args.src_prefix
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map_or(left, AsRef::as_ref),
+            args.dst_prefix
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map_or(right, AsRef::as_ref),
+        ])
+    }
 }
 
 pub(crate) fn merge_base(repo: &Repository, left: &BStr, right: &BStr) -> Result<String> {
@@ -481,6 +563,7 @@ impl DiffArgs {
                 config_settings: None,
                 indent_heuristic: (self.extra.indent_heuristic || self.extra.no_indent_heuristic)
                     .then_some(self.extra.indent_heuristic),
+                prefixes: [b"a/", b"b/"],
                 reverse_prefixes: self.extra.reverse,
                 suppress_blank_empty: false,
                 context: self.content.unified.unwrap_or(3),
@@ -577,6 +660,32 @@ impl DiffArgs {
         let setting = |key: &[u8]| {
             crate::external_git::setting(&settings, b"diff", None, key).map(|s| &s.entry)
         };
+        let no_prefix = setting(b"noprefix")
+            .map(|e| e.boolean())
+            .transpose()?
+            .unwrap_or(false);
+        let mnemonic = setting(b"mnemonicprefix")
+            .map(|e| e.boolean())
+            .transpose()?
+            .unwrap_or(false);
+        let prefixes = |source| {
+            self.prefixes.resolve(if no_prefix {
+                [b"", b""]
+            } else if mnemonic {
+                match source {
+                    None => [b"1/", b"2/"],
+                    Some(DiffSource::IndexToWorktree) => [b"i/", b"w/"],
+                    Some(DiffSource::TreeToWorktree(_)) => [b"c/", b"w/"],
+                    Some(DiffSource::HeadToIndex | DiffSource::TreeToIndex(_)) => [b"c/", b"i/"],
+                    Some(DiffSource::Trees(..) | DiffSource::TreesById(..)) => [b"a/", b"b/"],
+                }
+            } else {
+                [b"a/", b"b/"]
+            })
+        };
+        if self.selection.no_index {
+            request.content.prefixes = prefixes(None)?;
+        }
         let context = |key: &[u8], default| -> Result<usize> {
             let Some(value) = setting(key).and_then(|e| e.value.as_deref()) else {
                 return Ok(default);
@@ -834,6 +943,7 @@ impl DiffArgs {
             } else {
                 source
             };
+            request.content.prefixes = prefixes(Some(source))?;
             let depth = self.extra.max_depth.filter(|&d| d >= 0);
             if depth.is_some()
                 || (request.pickaxe.object.is_some()
