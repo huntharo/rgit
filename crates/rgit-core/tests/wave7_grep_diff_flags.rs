@@ -187,8 +187,17 @@ fn word_regex_spans_use_new_gaps_and_keep_inner_punctuation() -> Result {
             Added("ê".as_bytes().to_vec())
         ]
     );
-    for invalid in [b"[".as_slice(), b""] {
-        assert!(WordRegex::compile(invalid, false).is_err());
+    assert!(WordRegex::compile(b"[", false).is_err());
+    // Git's empty ERE is invalid on Darwin. Where accepted, it selects
+    // no words, so the entire new line is an unchanged gap.
+    let empty = WordRegex::compile(b"", false);
+    if cfg!(target_vendor = "apple") {
+        assert!(empty.is_err());
+    } else {
+        assert_eq!(
+            empty?.segments(b"old\n", b"new\n", None)?,
+            [Common(b"new\n".to_vec())]
+        );
     }
     Ok(())
 }
