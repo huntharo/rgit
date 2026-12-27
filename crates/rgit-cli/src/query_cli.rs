@@ -1190,6 +1190,94 @@ fn write_local_env_vars(out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// Revision flags belong to both categories. Resolved IDs and paths
+/// (including the separator) are operands, even with a leading dash.
+#[derive(Default)]
+struct RevOutput {
+    no_revs: bool,
+    revs_only: bool,
+    no_flags: bool,
+    flags_only: bool,
+    sq: bool,
+    abbreviations: Option<rgit_core::log_show::Abbreviations>,
+}
+
+impl RevOutput {
+    fn paths(&self) -> bool {
+        !self.revs_only && !self.flags_only
+    }
+
+    fn path(&self, out: &mut impl Write, raw: &[u8], prefix: Option<&[u8]>) -> Result<()> {
+        if let Some(prefix) = prefix
+            && !crate::native_path(raw)?.is_absolute()
+        {
+            return self.argument(out, &[prefix, raw].concat());
+        }
+        self.argument(out, raw)
+    }
+
+    fn argument(&self, out: &mut impl Write, raw: &[u8]) -> Result<()> {
+        if self.sq {
+            out.write_all(b"'")?;
+            for (i, chunk) in raw.split(|&b| b == b'\'').enumerate() {
+                if i != 0 {
+                    out.write_all(b"'\\''")?;
+                }
+                out.write_all(chunk)?;
+            }
+            out.write_all(b"' ")?;
+        } else {
+            out.write_all(raw)?;
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+
+    fn revision(&self, out: &mut impl Write, negative: bool, raw: &[u8]) -> Result<()> {
+        if !self.no_revs {
+            if negative {
+                out.write_all(b"^")?;
+            }
+            self.argument(out, raw)?;
+        }
+        Ok(())
+    }
+
+    fn flag(&self, out: &mut impl Write, raw: &[u8]) -> Result<()> {
+        let rev = matches!(
+            raw,
+            b"--date-order"
+                | b"--dense"
+                | b"--header"
+                | b"--ignore-missing"
+                | b"--no-max-parents"
+                | b"--no-min-parents"
+                | b"--no-merges"
+                | b"--objects"
+                | b"--objects-edge"
+                | b"--parents"
+                | b"--pretty"
+                | b"--sparse"
+                | b"--topo-order"
+                | b"--unpacked"
+        ) || [
+            b"--max-count=".as_slice(),
+            b"--max-age=",
+            b"--min-age=",
+            b"--max-parents=",
+            b"--min-parents=",
+            b"-n",
+        ]
+        .iter()
+        .any(|p| raw.starts_with(p))
+            || raw.get(1).is_some_and(u8::is_ascii_digit);
+        if !self.no_flags && !(if rev { self.no_revs } else { self.revs_only }) {
+            self.argument(out, raw)?;
+        }
+        Ok(())
+    }
+}
+
 fn rev_parse(
     repo: &Repository,
     directory: &Path,
@@ -1216,7 +1304,7 @@ fn rev_parse(
         None
     };
     let mut verify = false;
-    let mut revs_only = false;
+    let mut output = RevOutput::default();
     let mut quiet = false;
     let mut short = None;
     let mut symbolic = None;
@@ -1224,7 +1312,7 @@ fn rev_parse(
     let mut candidates = Vec::new();
     let mut prefix: Option<&[u8]> = None;
     let mut fallback: Option<&[u8]> = None;
-    let mut abbreviations = None;
+    let has_separator = args.iter().any(|arg| arg == "--");
     let mut saw_revision = false;
     let mut flags = true;
     let mut selectors = Selectors::default();
@@ -1237,8 +1325,8 @@ fn rev_parse(
                 Expansion::Refs(refs) => {
                     for reference in refs {
                         saw_revision = true;
-                        if selectors.negative {
-                            out.write_all(b"^")?;
+                        if output.no_revs {
+                            continue;
                         }
                         match symbolic {
                             Some(SymbolicName::AsGiven) => {
@@ -1251,19 +1339,30 @@ fn rev_parse(
                                 } else {
                                     None
                                 };
-                                out.write_all(name.unwrap_or(&reference.name))?;
-                                writeln!(out)?;
+                                output.revision(
+                                    out,
+                                    selectors.negative,
+                                    name.unwrap_or(&reference.name),
+                                )?;
                             }
                             Some(_) => revision(
                                 repo,
                                 out,
-                                &reference.name,
+                                &if selectors.negative {
+                                    selectors::invert(&reference.name)
+                                } else {
+                                    reference.name
+                                },
                                 symbolic,
                                 quiet,
                                 None,
-                                &mut abbreviations,
+                                &mut output,
                             )?,
-                            None => writeln!(out, "{}", reference.id)?,
+                            None => output.revision(
+                                out,
+                                selectors.negative,
+                                reference.id.to_string().as_bytes(),
+                            )?,
                         }
                     }
                     continue;
@@ -1285,32 +1384,38 @@ fn rev_parse(
                 prefix = Some(os_bytes(args.next().ok_or("--prefix needs an argument")?)?.as_ref());
                 false
             }
-            (true, b"--revs-only") => {
-                revs_only = true;
+            (true, b"--no-revs" | b"--revs-only" | b"--no-flags" | b"--flags" | b"--sq") => {
+                match raw {
+                    b"--no-revs" => output.no_revs = true,
+                    b"--revs-only" => output.revs_only = true,
+                    b"--no-flags" => output.no_flags = true,
+                    b"--flags" => output.flags_only = true,
+                    _ => output.sq = true,
+                }
                 false
             }
-            (true, b"--") => {
-                if !verify && !revs_only {
-                    writeln!(out, "--")?;
+            (_, b"--") => {
+                if !verify && output.paths() {
+                    if !output.no_flags || !output.no_revs {
+                        output.argument(out, b"--")?;
+                    }
                     for path in args.by_ref() {
-                        if !Path::new(path).is_absolute() {
-                            out.write_all(prefix.unwrap_or_default())?;
-                        }
-                        out.write_all(os_bytes(path)?.as_ref())?;
-                        writeln!(out)?;
+                        output.path(out, os_bytes(path)?.as_ref(), prefix)?;
                     }
                 }
                 break;
             }
-            (true, b"-") => {
-                if !verify {
-                    writeln!(out, "-")?
+            (true, b"-n") => {
+                let n = args.next().ok_or("-n requires an argument")?;
+                if !output.no_flags && !output.no_revs {
+                    output.argument(out, raw)?;
+                    output.argument(out, os_bytes(n)?.as_ref())?;
                 }
                 false
             }
             (true, raw) if raw.starts_with(b"--disambiguate=") => {
                 for id in repo.disambiguate_prefix(&raw[b"--disambiguate=".len()..])? {
-                    writeln!(out, "{id}")?;
+                    output.revision(out, false, id.to_string().as_bytes())?;
                 }
                 false
             }
@@ -1345,6 +1450,9 @@ fn rev_parse(
             }
             (true, b"--end-of-options") => {
                 flags = false;
+                if !verify && output.paths() && (!output.no_flags || !output.no_revs) {
+                    output.argument(out, raw)?;
+                }
                 false
             }
             (true, b"--path-format=absolute") => {
@@ -1517,7 +1625,7 @@ fn rev_parse(
                         .unwrap_or_default(),
                 )?;
                 let seconds = crate::history_cli::history_date(date)?;
-                writeln!(out, "--max-age={seconds}")?;
+                output.flag(out, format!("--max-age={seconds}").as_bytes())?;
                 false
             }
             (true, raw) if raw.starts_with(b"--until=") || raw.starts_with(b"--before=") => {
@@ -1527,13 +1635,12 @@ fn rev_parse(
                         .unwrap_or_default(),
                 )?;
                 let seconds = crate::history_cli::history_date(date)?;
-                writeln!(out, "--min-age={seconds}")?;
+                output.flag(out, format!("--min-age={seconds}").as_bytes())?;
                 false
             }
-            (true, raw) if raw != b"-" && raw.starts_with(b"-") => {
-                if !revs_only {
-                    out.write_all(raw)?;
-                    writeln!(out)?;
+            (true, raw) if raw.starts_with(b"-") => {
+                if !verify || raw != b"-" {
+                    output.flag(out, raw)?;
                 }
                 false
             }
@@ -1554,20 +1661,9 @@ fn rev_parse(
                             } else {
                                 term.name
                             };
-                            revision(
-                                repo,
-                                out,
-                                &name,
-                                Some(mode),
-                                quiet,
-                                None,
-                                &mut abbreviations,
-                            )?;
+                            revision(repo, out, &name, Some(mode), quiet, None, &mut output)?;
                         } else {
-                            if negative {
-                                out.write_all(b"^")?;
-                            }
-                            writeln!(out, "{}", term.id)?;
+                            output.revision(out, negative, term.id.to_string().as_bytes())?;
                         }
                     }
                     continue;
@@ -1579,9 +1675,8 @@ fn rev_parse(
                             | rgit_core::store::Error::InvalidRef(_)
                     ) =>
                 {
-                    if !verify {
-                        out.write_all(raw)?;
-                        writeln!(out)?;
+                    if !verify && !has_separator && output.paths() {
+                        output.path(out, raw, prefix)?;
                     }
                     if quiet {
                         return Ok(1);
@@ -1591,23 +1686,17 @@ fn rev_parse(
                 Err(e) => return Err(e.into()),
                 Ok(None) => {}
             }
-            if selectors.negative && !verify {
-                let inverted = selectors::invert(raw);
-                revision(
-                    repo,
-                    out,
-                    &inverted,
-                    symbolic,
-                    quiet,
-                    None,
-                    &mut abbreviations,
-                )?;
-                continue;
-            }
+            let inverted;
+            let operand = if selectors.negative && !verify {
+                inverted = selectors::invert(raw);
+                &inverted[..]
+            } else {
+                raw
+            };
             if verify {
                 candidates.push(raw);
             } else if let Err(error) =
-                revision(repo, out, raw, symbolic, quiet, None, &mut abbreviations)
+                revision(repo, out, operand, symbolic, quiet, None, &mut output)
             {
                 let Some(rgit_core::Error::Store(cause)) = error.downcast_ref::<rgit_core::Error>()
                 else {
@@ -1625,11 +1714,13 @@ fn rev_parse(
                 ) {
                     return Err(error);
                 }
-                if revs_only {
+                if has_separator {
+                    return Err(format!("bad revision '{}'", BStr::new(raw)).into());
+                }
+                if !output.paths() {
                     break;
                 }
-                out.write_all(raw)?;
-                writeln!(out)?;
+                output.path(out, raw, prefix)?;
                 if let Some(pos) = raw.iter().position(|&c| c == b':')
                     && pos != 0
                 {
@@ -1642,8 +1733,7 @@ fn rev_parse(
                 }
                 if repo.revision_path_exists(directory, raw)? {
                     for path in args.by_ref() {
-                        out.write_all(os_bytes(path)?.as_ref())?;
-                        writeln!(out)?;
+                        output.path(out, os_bytes(path)?.as_ref(), prefix)?;
                     }
                     break;
                 }
@@ -1655,13 +1745,12 @@ fn rev_parse(
         if verify {
             candidates.push(raw)
         } else {
-            revision(repo, out, raw, symbolic, quiet, None, &mut abbreviations)?
+            revision(repo, out, raw, symbolic, quiet, None, &mut output)?
         }
     }
     if verify {
         if let [raw] = candidates.as_slice() {
-            if let Err(error) = revision(repo, out, raw, symbolic, quiet, short, &mut abbreviations)
-            {
+            if let Err(error) = revision(repo, out, raw, symbolic, quiet, short, &mut output) {
                 if let Some(rgit_core::Error::Other(cause)) =
                     error.downcast_ref::<rgit_core::Error>()
                     && cause.is::<rgit_core::rev_list::RevisionError>()
@@ -1917,7 +2006,7 @@ fn revision(
     symbolic: Option<SymbolicName>,
     quiet: bool,
     short: Option<Option<usize>>,
-    abbreviations: &mut Option<rgit_core::log_show::Abbreviations>,
+    output: &mut RevOutput,
 ) -> Result<()> {
     let (excluded, raw) = raw
         .strip_prefix(b"^")
@@ -1952,28 +2041,22 @@ fn revision(
             }
         };
         if let Some(name) = name {
-            if excluded {
-                out.write_all(b"^")?;
-            }
-            out.write_all(&name)?;
-            writeln!(out)?;
+            output.revision(out, excluded, &name)?;
         }
     } else {
         let id = match rgit_core::ObjectId::from_hex(raw) {
             Ok(id) if id.kind() == repo.object_hash() => id,
             _ => repo.resolve(BStr::new(raw))?,
         };
-        if excluded {
-            out.write_all(b"^")?;
-        }
         if let Some(length) = short {
-            let view = match abbreviations {
+            let view = match &mut output.abbreviations {
                 Some(view) => view,
-                None => abbreviations.insert(repo.abbreviations(length)?),
+                None => output.abbreviations.insert(repo.abbreviations(length)?),
             };
-            writeln!(out, "{}", view.abbreviate_to(id, length)?)?;
+            let name = view.abbreviate_to(id, length)?;
+            output.revision(out, excluded, name.as_bytes())?;
         } else {
-            writeln!(out, "{id}")?;
+            output.revision(out, excluded, id.to_string().as_bytes())?;
         }
     }
     Ok(())

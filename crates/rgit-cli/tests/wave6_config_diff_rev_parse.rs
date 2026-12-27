@@ -1,0 +1,101 @@
+//! Wave 6 Linux reproducers on independent repositories.
+use crate::support::{Result, git, same};
+use std::fs;
+
+fn history(hash: &str) -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(
+        root,
+        &["init", "-qb", "main", &format!("--object-format={hash}")],
+    )?;
+    for path in ["one", "two", "three", "cold/sub"] {
+        fs::create_dir_all(root.join(path))?;
+    }
+    fs::write(root.join("cold/sub/source"), "unchanged\n")?;
+    fs::write(root.join("one/moved"), "rename\n")?;
+    fs::write(root.join("one/edited"), "first\nsecond\nthird\nfourth\n")?;
+    fs::write(root.join("two/file"), "old\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    fs::rename(root.join("one/moved"), root.join("two/moved"))?;
+    fs::remove_file(root.join("one/edited"))?;
+    fs::write(root.join("two/edited"), "first\nsecond\nthird\nchanged\n")?;
+    fs::write(root.join("two/file"), "new\nmore\n")?;
+    fs::write(root.join("three/empty"), "")?;
+    fs::copy(root.join("cold/sub/source"), root.join("three/copy"))?;
+    git(root, &["add", "-A"])?;
+    git(root, &["commit", "-qm", "next"])?;
+    Ok(dir)
+}
+
+#[test]
+fn revision_masks_compose_in_argument_order() -> Result {
+    let dir = history("sha1")?;
+    let root = dir.path();
+    for mask in ["", "--no-revs", "--revs-only", "--no-revs --revs-only"] {
+        for flags in ["", "--flags", "--no-flags", "--no-flags --flags"] {
+            let mut args = vec!["rev-parse", "--sq"];
+            args.extend(mask.split_whitespace());
+            args.extend(flags.split_whitespace());
+            args.extend([
+                "--foo",
+                "--max-count=3",
+                "-n",
+                "2",
+                "--branches",
+                "HEAD^..HEAD",
+                "--",
+                "one/it's here!",
+                "--bar",
+            ]);
+            same(root, &args)?;
+        }
+    }
+    for args in [
+        &["rev-parse", "--no-revs", "HEAD", "--", "init/main.c"][..],
+        &["rev-parse", "--no-revs", "HEAD", "two/file"],
+        &["rev-parse", "--no-revs", "--verify", "HEAD"],
+        &[
+            "rev-parse",
+            "--no-revs",
+            "--symbolic-full-name",
+            "HEAD",
+            "--",
+            "p",
+        ],
+        &[
+            "rev-parse",
+            "HEAD",
+            "--no-revs",
+            "--all",
+            "--prefix",
+            "two/",
+            "--",
+            "file",
+        ],
+        &[
+            "rev-parse",
+            "--no-revs",
+            "--sq",
+            "--",
+            "--flags",
+            "it's here!",
+        ],
+        &[
+            "rev-parse",
+            "--revs-only",
+            "--pretty",
+            "--no-merges",
+            "--graph",
+            "HEAD",
+            "--",
+            "file",
+        ],
+        &["rev-parse", "--no-revs", "--not", "HEAD", "--", "p"],
+        &["rev-parse", "--sq", "^HEAD", "HEAD", "--", "--"],
+    ] {
+        same(root, args)?;
+    }
+    Ok(())
+}
