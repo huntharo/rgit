@@ -70,7 +70,7 @@ impl Repository {
         self.validate_reference_objects(self.reference_names_and_ids()?)
     }
     /// List names first. The format engine validates targets after filtering.
-    /// Git leaves those out of branch and tag listings.
+    /// Skip dangling symrefs as Git does in branch and tag listings.
     pub(crate) fn listed_references(&self) -> Result<Vec<Reference>, Error> {
         self.query_refs(|_| true, true)
     }

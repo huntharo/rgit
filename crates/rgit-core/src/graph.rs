@@ -867,6 +867,7 @@ impl Repository {
             if tip == bottom {
                 return Ok(Some(selected));
             }
+            crate::store::bump_odb_frontier_visits();
             let (actual, data) = objects.read(tip)?;
             if actual != ObjectKind::Commit {
                 return Err(Error::UnexpectedKind {
@@ -2172,6 +2173,51 @@ mod tests {
 
     fn id(value: u8) -> Result<ObjectId, Error> {
         ObjectId::from_hex(format!("{value:040x}").as_bytes()).map_err(|_| Error::InvalidShallow)
+    }
+
+    #[test]
+    fn first_parent_prefix_counts_only_followed_edges() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::rev_list::{RevListOptions, merge_chain};
+        use crate::store::{hotpath_counters, reset_hotpath_counters};
+        for size in [64, 128, 256] {
+            let dir = tempfile::tempdir()?;
+            let (repo, ids) = merge_chain(dir.path(), size)?;
+            let common = repo.common_anchor()?;
+            // Every merge also has a second-parent shortcut to its grandparent.
+            // It proves reachability but cannot shorten the counted range.
+            let count = RevListOptions {
+                first_parent: true,
+                ..Default::default()
+            };
+            let probe = |limits, options| {
+                repo.first_parent_distance(&common, ids[size - 51], ids[size - 1], limits, options)
+            };
+            reset_hotpath_counters();
+            assert_eq!(probe(GraphLimits::default(), Some(&count))?, Some(50));
+            assert_eq!(hotpath_counters().odb_frontier_visits, 50);
+            assert!(probe(GraphLimits::default(), None)?.is_some());
+            assert_eq!(
+                probe(
+                    GraphLimits {
+                        max_commits: 30,
+                        max_parent_links: 128
+                    },
+                    Some(&count)
+                )?,
+                None
+            );
+            assert_eq!(
+                probe(
+                    GraphLimits {
+                        max_commits: 100,
+                        max_parent_links: 80
+                    },
+                    Some(&count)
+                )?,
+                None
+            );
+        }
+        Ok(())
     }
 
     #[test]

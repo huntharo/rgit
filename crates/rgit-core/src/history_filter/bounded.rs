@@ -107,9 +107,13 @@ impl crate::Repository {
             Vec::new()
         };
         let hash = self.object_hash();
-        let Some(rows) = WalkGraph::load_for_paths(&common.sub(b"objects")?, hash, &keys)? else {
+        let Some(rows) = WalkGraph::load_deferred_for_paths(&common.sub(b"objects")?, hash, &keys)?
+        else {
             return Ok(None);
         };
+        // Verify the checksum alongside the generation and edge checks.
+        // Do not use a generation cutoff until both have succeeded.
+        rows.verify_deferred()?;
         let mut graph = LogGraph::new(&rows);
         let mut roots: Vec<_> = tips.iter().map(|t| t.0).collect();
         roots.extend(&negatives);
@@ -192,7 +196,16 @@ impl crate::Repository {
                     id,
                     graph.tree(pos)?,
                     &parents,
-                    |parent| graph.tree(graph.position(parent).ok_or(Error::GraphCycle)?),
+                    |parent| {
+                        // The common path follows the first parent. Its
+                        // position is already available from this row.
+                        let pos = if parents.first() == Some(&parent) {
+                            following[0]
+                        } else {
+                            graph.position(parent).ok_or(Error::GraphCycle)?
+                        };
+                        graph.tree(pos)
+                    },
                     |_| false,
                     unchanged,
                 )?;
