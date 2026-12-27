@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Write},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -19,7 +20,7 @@ use crate::{
     Error,
     conversion::{Config as ConversionConfig, Conversion},
     filter::{self, Smudge},
-    fsx::{Anchor, Kind, Meta},
+    fsx::{Anchor, FileId, Kind, Meta, Root},
     store::{
         attributes::{Attribute, AttributeRules, from_compiled_snapshot},
         index::{Decoded, IndexView},
@@ -41,6 +42,25 @@ pub(super) const TREE_ENTRY_LIMIT: usize = 4_000_000;
 #[path = "checkout_images.rs"]
 mod images;
 pub(super) use images::Images;
+
+thread_local! {
+    static CHECKOUT_DIRECTORY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+impl LocalRepository {
+    /// Scope the effective working directory to one invocation. Open it
+    /// only for a projection that might actually remove directories.
+    pub fn with_checkout_directory<T>(directory: PathBuf, operation: impl FnOnce() -> T) -> T {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CHECKOUT_DIRECTORY.replace(self.0.take());
+            }
+        }
+        let _restore = Restore(CHECKOUT_DIRECTORY.replace(Some(directory)));
+        operation()
+    }
+}
 
 /// An authenticated checkout tree can supply an unchanged directory to
 /// other sides of the same integration, including its already synced trees.
@@ -1534,6 +1554,7 @@ const HELD_LIMIT: usize = 48;
 type Held = BTreeMap<Vec<u8>, Anchor>;
 
 pub(super) struct Checkout {
+    invocation: Option<FileId>,
     db: ObjectDatabase,
     images: Images,
     write: BTreeMap<Vec<u8>, Change>,
@@ -1541,7 +1562,8 @@ pub(super) struct Checkout {
     // Destinations that resolve to a tracked source until its removal.
     case_moves: BTreeSet<Vec<u8>>,
     directories: BTreeSet<Vec<u8>>,
-    gitlinks: BTreeSet<Vec<u8>>,
+    // Every destination gitlink is protected. Only missing ones need creation.
+    gitlinks: BTreeMap<Vec<u8>, bool>,
     replaced_modules: BTreeMap<Vec<u8>, (Anchor, Oid)>,
     observed: BTreeMap<Vec<u8>, Option<Meta>>,
     /// The observed directories of a small plan, kept open. Before one is
@@ -2107,7 +2129,7 @@ impl Checkout {
     ) -> Result<Self, Error> {
         // A gitlink identifies a foreign commit. Its directory belongs to
         // the child checkout and must never enter the blob or removal plans.
-        let mut gitlinks = BTreeSet::new();
+        let mut gitlinks = BTreeMap::new();
         let mut replaced_modules = BTreeMap::new();
         let mut empty_modules = BTreeSet::new();
         let mut source_files = std::borrow::Cow::Borrowed(source);
@@ -2156,10 +2178,11 @@ impl Checkout {
                             if meta.kind != Kind::Dir {
                                 return Err(WorkflowError::ChangedPath(path.clone()).into());
                             }
+                            gitlinks.insert(path.clone(), false);
                             continue;
                         }
                     }
-                    gitlinks.insert(path.clone());
+                    gitlinks.insert(path.clone(), true);
                 }
             }
         }
@@ -2171,6 +2194,7 @@ impl Checkout {
             check_attribute_config(repo)?;
         }
         let mut plan = Self {
+            invocation: None,
             db: db.checkout_reader(),
             images,
             write: BTreeMap::new(),
@@ -2918,6 +2942,26 @@ impl Checkout {
                 _ => return Err(WorkflowError::ChangedPath(path).into()),
             }
         }
+        if !self.remove.is_empty()
+            || !self.directories.is_empty()
+            || !self.replaced_modules.is_empty()
+        {
+            let id = CHECKOUT_DIRECTORY.with_borrow(|cwd| {
+                Anchor::open(cwd.as_deref().unwrap_or(Path::new(".")), Root::Worktree)?.id()
+            })?;
+            // Mandatory directory-to-file replacements run before optional
+            // pruning. Refuse them here, before unlinking even the first leaf.
+            for path in self.directories.iter().chain(self.replaced_modules.keys()) {
+                if self
+                    .observed
+                    .get(path)
+                    .is_some_and(|m| m.is_some_and(|m| m.id == id))
+                {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                }
+            }
+            self.invocation = Some(id);
+        }
         Ok(must_match)
     }
 
@@ -3284,8 +3328,48 @@ impl Checkout {
         } else {
             self.write_files(wt, pending.iter().copied(), donors, BTreeMap::new())?;
         }
-        for path in &self.gitlinks {
-            super::submodule::ensure_gitlink(wt, path)?;
+        for (path, &create) in &self.gitlinks {
+            if create {
+                super::submodule::ensure_gitlink(wt, path)?;
+            }
+        }
+        self.prune_removed_parents(wt)
+    }
+
+    // Only try directories seen during preflight. The removal set includes
+    // leaves already unlinked by an interrupted checkout, so replay can also
+    // finish a partially pruned chain. Parents never includes the root.
+    fn prune_removed_parents(&self, wt: &Anchor) -> Result<(), Error> {
+        let candidates: BTreeSet<_> = self.remove.iter().flat_map(|path| parents(path)).collect();
+        for path in candidates.into_iter().rev() {
+            let Some(Some(expected)) = self.observed.get(path) else {
+                continue;
+            };
+            // Mandatory directory-to-file replacements ran before installation.
+            if expected.kind != Kind::Dir
+                || self.directories.contains(path)
+                || self.gitlinks.contains_key(path)
+                || Some(expected.id) == self.invocation
+            {
+                continue;
+            }
+            let (parent, leaf) = self.open_parent(wt, path)?;
+            let parent = parent.as_ref().unwrap_or(wt);
+            require_identity(parent, leaf, Some(*expected))?;
+            // Let the filesystem test emptiness atomically, including ignored
+            // files and anything that appeared since the preflight.
+            match parent.rmdir(leaf) {
+                Ok(()) => parent.sync_component(crate::fsx::FsyncComponent::Worktree)?,
+                // Failure to remove an optional parent is harmless. Keep
+                // binding checks and any sync after a successful removal fatal.
+                Err(Error::Io(err))
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::DirectoryNotEmpty
+                            | std::io::ErrorKind::PermissionDenied
+                    ) => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
@@ -4746,6 +4830,7 @@ fn checkout_observations_share_ancestors_within_each_barrier() -> Result<(), Err
     let mut previous = None;
     for count in [10, 100, 1000] {
         let mut plan = Checkout {
+            invocation: None,
             db: ObjectDatabase::open(&root, HashKind::Sha1)?,
             images: Images::default(),
             write: BTreeMap::new(),
@@ -4754,7 +4839,7 @@ fn checkout_observations_share_ancestors_within_each_barrier() -> Result<(), Err
                 .collect(),
             case_moves: BTreeSet::new(),
             directories: BTreeSet::new(),
-            gitlinks: BTreeSet::new(),
+            gitlinks: BTreeMap::new(),
             replaced_modules: BTreeMap::new(),
             observed: BTreeMap::new(),
             held: Held::new(),
@@ -4798,6 +4883,7 @@ mod directory_replacement_tests {
         targets: &[Vec<u8>],
     ) -> Result<Checkout, Error> {
         Ok(Checkout {
+            invocation: None,
             db: ObjectDatabase::open(root, HashKind::Sha1)?,
             images: Images::default(),
             write: targets
@@ -4807,7 +4893,7 @@ mod directory_replacement_tests {
             remove: source.keys().cloned().collect(),
             case_moves: BTreeSet::new(),
             directories: BTreeSet::new(),
-            gitlinks: BTreeSet::new(),
+            gitlinks: BTreeMap::new(),
             replaced_modules: BTreeMap::new(),
             observed: BTreeMap::new(),
             held: Held::new(),

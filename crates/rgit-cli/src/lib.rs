@@ -1817,6 +1817,7 @@ fn dispatch_args(
                                 argv[i].to_str(),
                                 Some(
                                     "tag"
+                                        | "apply"
                                         | "ls-files"
                                         | "ls-tree"
                                         | "update-index"
@@ -2388,21 +2389,23 @@ fn run_in_directory(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<u8> {
-    if matches!(
-        cli.command,
-        Command::Core(CoreCommand::Status(_))
-            | Command::Workflow(WorkflowCommand::Add(_))
-            | Command::Listing(ergonomics_cli::ListingCommand::LsFiles(_))
-    ) || matches!(&cli.command, Command::MetadataQuery(meta) if meta.is_check_ignore())
-    {
-        rgit_core::store::ignore::with_config(
-            directory.clone(),
-            cli.options.config_overrides.clone(),
-            || run_command(cli, directory, out, err),
-        )
-    } else {
-        run_command(cli, directory, out, err)
-    }
+    rgit_core::write::LocalRepository::with_checkout_directory(directory.clone(), || {
+        if matches!(
+            cli.command,
+            Command::Core(CoreCommand::Status(_))
+                | Command::Workflow(WorkflowCommand::Add(_))
+                | Command::Listing(ergonomics_cli::ListingCommand::LsFiles(_))
+        ) || matches!(&cli.command, Command::MetadataQuery(meta) if meta.is_check_ignore())
+        {
+            rgit_core::store::ignore::with_config(
+                directory.clone(),
+                cli.options.config_overrides.clone(),
+                || run_command(cli, directory, out, err),
+            )
+        } else {
+            run_command(cli, directory, out, err)
+        }
+    })
 }
 
 fn run_command(
@@ -2546,8 +2549,24 @@ fn run_command(
     if let Command::Worktrees(command) = &cli.command {
         return worktree_cli::run(command, &directory, out);
     }
-    if let Some(code) = run_local(&cli.command, &directory, overrides, out, err)? {
-        return Ok(code);
+    match run_local(&cli.command, &directory, overrides, out, err) {
+        Err(error)
+            if matches!(
+                &cli.command,
+                Command::Core(CoreCommand::Switch(_))
+                    | Command::Workflow(WorkflowCommand::Checkout(_))
+            ) && error
+                .downcast_ref::<rgit_core::Error>()
+                .is_some_and(rgit_core::Error::is_checkout_conflict) =>
+        {
+            diagnostic!("error: {error}");
+            return Ok(1);
+        }
+        result => {
+            if let Some(code) = result? {
+                return Ok(code);
+            }
+        }
     }
     if let Some(code) = run_transport(&cli.command, &directory, overrides, out)? {
         return Ok(code);
@@ -2798,6 +2817,11 @@ fn run_command(
                 }
             }
             let mut merge_settings = rgit_core::write::MergeSettings {
+                reflog_action: rgit_core::environment::var_os("GIT_REFLOG_ACTION")
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(|bytes| bytes.to_vec()),
                 signoff,
                 subtree,
                 strategy: strategy
@@ -6324,6 +6348,9 @@ mod tests {
                 &[
                     "rgit",
                     "apply",
+                    "--exclude=src/generated/*",
+                    "--include",
+                    "*.txt",
                     "--unidiff-zero",
                     "--build-fake-ancestor=tmp",
                 ],

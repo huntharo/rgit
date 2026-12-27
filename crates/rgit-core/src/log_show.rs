@@ -263,7 +263,13 @@ impl Repository {
         }
         let mut labels = self.filtered_decorations(style, filter)?;
         for entry in history {
-            entry.decorations = labels.remove(&entry.id).unwrap_or_default();
+            // Separate merge sections share a commit and its decorations.
+            entry.decorations = if entry.diff.from_parent.is_some() {
+                labels.get(&entry.id).cloned()
+            } else {
+                labels.remove(&entry.id)
+            }
+            .unwrap_or_default();
         }
         Ok(())
     }
@@ -370,6 +376,7 @@ pub struct HistoryOptions<'a> {
     pub abbreviation: Option<usize>,
 }
 
+#[derive(Clone)]
 pub struct FileChange {
     pub path: Vec<u8>,
     pub before: Option<Vec<u8>>,
@@ -377,8 +384,11 @@ pub struct FileChange {
     pub score: u8,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CommitDiff {
+    /// A separate merge diff compares just this parent. The header and
+    /// pretty placeholders still use all effective parents.
+    pub from_parent: Option<ObjectId>,
     /// A combined merge retains its separator even when it has no file rows.
     pub combined: Option<Vec<crate::combined_diff::CombinedPath>>,
     pub patch: Vec<u8>,
@@ -449,6 +459,7 @@ pub enum DecorationKind {
     Stash,
 }
 
+#[derive(Clone)]
 pub struct HistoryEntry {
     pub id: ObjectId,
     pub abbreviation: String,
@@ -474,7 +485,9 @@ pub struct HistoryEntry {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MergeDiff {
     Ordinary,
+    Separate,
     Combined,
+    FullCombined,
     Remerge,
 }
 
@@ -593,6 +606,15 @@ impl Repository {
         merge: MergeDiff,
     ) -> Result<Vec<HistoryEntry>, Error> {
         let style = options.diff;
+        let merge = if merge == MergeDiff::Separate && options.walk.first_parent {
+            MergeDiff::Ordinary
+        } else {
+            merge
+        };
+        if merge == MergeDiff::Separate && !options.paths.is_empty() && !options.follow {
+            // A matching change against any parent makes the merge visible.
+            options.walk.full_history = true;
+        }
         let selection = ShowDiff {
             style,
             paths: options.paths,
@@ -602,18 +624,38 @@ impl Repository {
         let Some(filter) = filter else {
             let mut entries = match self.bounded_history(revisions, &options, mailmap)? {
                 Some(entries) => entries,
-                None => self.history_filtered_with_mailmap(revisions, &options, mailmap)?,
+                None => self.history_filtered_for_log(
+                    revisions,
+                    &options,
+                    mailmap,
+                    merge == MergeDiff::Separate,
+                )?,
             };
+            if merge == MergeDiff::Separate && style != HistoryDiff::None {
+                let mut sections = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    if entry.display_parents.len() > 1 {
+                        let pairs = self.merge_sections(&entry, &selection, &options)?;
+                        if !pairs.is_empty() {
+                            sections.extend(pairs);
+                            continue;
+                        }
+                    }
+                    // Even a merge identical to every parent has a header.
+                    sections.push(entry);
+                }
+                return Ok(sections);
+            }
             for entry in &mut entries {
                 if entry.display_parents.len() < 2 {
                     continue;
                 }
                 match merge {
-                    MergeDiff::Ordinary => break,
-                    MergeDiff::Combined => {
+                    MergeDiff::Ordinary | MergeDiff::Separate => break,
+                    MergeDiff::Combined | MergeDiff::FullCombined => {
                         entry.files.clear();
                         entry.diff =
-                            self.combined_history_diff(entry, &selection, options.abbreviation)?;
+                            self.log_combined_diff(entry, &selection, options.abbreviation, merge)?;
                     }
                     MergeDiff::Remerge => {
                         if let Some(report) =
@@ -639,7 +681,12 @@ impl Repository {
         // Double only the ordinary walk prefix. Boundary rows are extra output
         // and --reverse caps its input before applying the status filter.
         let mut entries = 'prefix: loop {
-            let rows = self.history_filtered_with_mailmap(revisions, &options, mailmap)?;
+            let rows = self.history_filtered_for_log(
+                revisions,
+                &options,
+                mailmap,
+                merge == MergeDiff::Separate,
+            )?;
             let is_boundary =
                 |entry: &HistoryEntry| options.walk.boundary && entry.mark == Some(b'-');
             let candidates = rows.iter().filter(|row| !is_boundary(row)).count();
@@ -650,9 +697,18 @@ impl Repository {
             for mut entry in rows {
                 let boundary = is_boundary(&entry);
                 seen += usize::from(!boundary);
+                let mut sections = Vec::new();
                 let selected = match merge {
+                    MergeDiff::Separate if entry.display_parents.len() > 1 => {
+                        sections = self.merge_sections(&entry, &selection, &options)?;
+                        !sections.is_empty()
+                    }
                     // The combined header survives even an empty intersection.
-                    MergeDiff::Combined if entry.display_parents.len() > 1 => true,
+                    MergeDiff::Combined | MergeDiff::FullCombined
+                        if entry.display_parents.len() > 1 =>
+                    {
+                        true
+                    }
                     MergeDiff::Remerge if entry.display_parents.len() > 1 => {
                         let Some(report) =
                             self.remerge_diff(entry.id, options.paths, Some(filter), style)?
@@ -698,8 +754,14 @@ impl Repository {
                     }
                     continue;
                 }
-                entry.skipped_graph_rows = std::mem::take(&mut skipped);
-                kept.push(entry);
+                if let Some(first) = sections.first_mut() {
+                    first.skipped_graph_rows = std::mem::take(&mut skipped);
+                    kept.extend(sections);
+                } else {
+                    entry.skipped_graph_rows = std::mem::take(&mut skipped);
+                    kept.push(entry);
+                }
+                // A page counts commits, even when several parents matched.
                 matched += usize::from(!boundary);
                 if !boundary && matched == limit {
                     if !options.walk.boundary {
@@ -724,10 +786,10 @@ impl Repository {
         for entry in &mut entries {
             entry.name_status = style == HistoryDiff::NameStatus;
             if entry.display_parents.len() > 1 && merge != MergeDiff::Ordinary {
-                if merge == MergeDiff::Combined {
+                if matches!(merge, MergeDiff::Combined | MergeDiff::FullCombined) {
                     entry.files.clear();
                     entry.diff =
-                        self.combined_history_diff(entry, &selection, options.abbreviation)?;
+                        self.log_combined_diff(entry, &selection, options.abbreviation, merge)?;
                 }
                 continue;
             }
@@ -775,6 +837,132 @@ impl Repository {
             entry.files.clear();
         }
         Ok(entries)
+    }
+
+    fn merge_sections(
+        &self,
+        entry: &HistoryEntry,
+        selection: &ShowDiff<'_>,
+        options: &HistoryOptions<'_>,
+    ) -> Result<Vec<HistoryEntry>, Error> {
+        let mut sections = Vec::new();
+        for &parent in &entry.display_parents {
+            let report = self.selected_commit_diff(
+                entry.id,
+                &[parent],
+                selection,
+                options.abbreviation,
+                crate::history_filter::PickaxeOptions {
+                    object: options.find_object,
+                    needle: options.pickaxe,
+                    regex: options.pickaxe_regex,
+                    lines: options.pickaxe_lines,
+                    all: options.pickaxe_all,
+                },
+            )?;
+            if report.entries.is_empty() {
+                continue;
+            }
+            let mut section = entry.clone();
+            section.diff = report.diff;
+            section.diff.from_parent = Some(parent);
+            section.name_status = selection.style == HistoryDiff::NameStatus;
+            if matches!(
+                selection.style,
+                HistoryDiff::NameOnly | HistoryDiff::NameStatus
+            ) {
+                section.files = report.entries.into_iter().map(FileChange::from).collect();
+            }
+            sections.push(section);
+        }
+        Ok(sections)
+    }
+
+    fn log_combined_diff(
+        &self,
+        entry: &HistoryEntry,
+        selection: &ShowDiff<'_>,
+        abbreviation: Option<usize>,
+        merge: MergeDiff,
+    ) -> Result<CommitDiff, Error> {
+        // Directory damage, like --stat, compares the merge to its
+        // first parent. Only the patch intersects all parent changes.
+        if let HistoryDiff::Dirstat { mode, stat, patch } = selection.style {
+            let mut diff = self
+                .selected_commit_diff(
+                    entry.id,
+                    &entry.display_parents[..1],
+                    &ShowDiff {
+                        style: HistoryDiff::Dirstat {
+                            mode,
+                            stat,
+                            patch: false,
+                        },
+                        ..*selection
+                    },
+                    abbreviation,
+                    Default::default(),
+                )?
+                .diff;
+            if patch {
+                let combined = self.log_combined_diff(
+                    entry,
+                    &ShowDiff {
+                        style: HistoryDiff::Patch,
+                        ..*selection
+                    },
+                    abbreviation,
+                    merge,
+                )?;
+                diff.patch = combined.patch;
+                diff.combined = combined.combined;
+            }
+            return Ok(diff);
+        }
+        if merge != MergeDiff::FullCombined
+            || !matches!(selection.style, HistoryDiff::Patch | HistoryDiff::StatPatch)
+        {
+            return self.combined_history_diff(entry, selection, abbreviation);
+        }
+        let mut diff = if selection.style == HistoryDiff::StatPatch {
+            self.combined_history_diff(
+                entry,
+                &ShowDiff {
+                    style: HistoryDiff::Stat,
+                    ..*selection
+                },
+                abbreviation,
+            )?
+        } else {
+            CommitDiff::default()
+        };
+        let parents: Vec<_> = entry
+            .display_parents
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let parents: Vec<_> = parents.iter().map(|id| BStr::new(id.as_bytes())).collect();
+        let rows = self.combined_rows_with_options(
+            BStr::new(entry.id.to_string().as_bytes()),
+            &parents,
+            &crate::diff_plumbing::TreeDiffOptions {
+                recursive: true,
+                paths: selection.paths,
+                renames: selection.similarity.history_threshold(),
+                filter: selection.filter,
+                ..Default::default()
+            },
+        )?;
+        diff.combined = Some(Vec::new());
+        diff.patch = self.combined_patch(
+            &rows,
+            false,
+            &ContentDiff {
+                abbreviation: Some(abbreviation.unwrap_or(7)),
+                ..Default::default()
+            },
+        )?;
+        Ok(diff)
     }
 
     fn selected_commit_diff(

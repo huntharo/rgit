@@ -407,7 +407,7 @@ fn native_apfs_live_and_final_unmap_ergonomics() -> Result {
                     .filter_map(|line| line.strip_prefix("RESULT "))
                     .filter_map(|line| line.split_once(' ').map(|(code, _)| code))
                     .collect::<Vec<_>>();
-                assert_eq!(codes, ["128", "0", "0", "0", "0", "0"], "{log}");
+                assert_eq!(codes, ["1", "0", "0", "0", "0", "0"], "{log}");
                 let previous = git(root, &["show", "main:mapped"])?.stdout;
                 assert_eq!(
                     previous,
@@ -448,7 +448,8 @@ fn checkout_file_directory_transitions_keep_untracked_content() -> Result {
             git(root, &["commit", "-qm", "directory"])?;
             fs::write(root.join("shape/untracked"), b"untracked\n")?;
             for args in [&["checkout", "as-file"][..], &["checkout", "-f", "as-file"]] {
-                assert_eq!(rgit(root, args)?.status.code(), Some(128));
+                let expected = if args.contains(&"-f") { 128 } else { 1 };
+                assert_eq!(rgit(root, args)?.status.code(), Some(expected));
                 assert_eq!(fs::read(root.join("shape/untracked"))?, b"untracked\n");
             }
             fs::remove_file(root.join("shape/untracked"))?;

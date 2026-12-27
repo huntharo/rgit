@@ -36,6 +36,26 @@ const INDEX_LIMIT: usize = 512 * 1024 * 1024;
 const DATA_LIMIT: usize = 128 * 1024 * 1024;
 pub(super) const JOURNAL_LIMIT: usize = INDEX_LIMIT * 2 + DATA_LIMIT;
 
+impl FilePatch {
+    /// Apply's ordered (include, pattern) pairs match the entire destination
+    /// path after stripping, reversal and prefixing. Deletions use the source.
+    /// An unmatched path is included only when no include rule was supplied.
+    pub fn matches_apply_patterns(&self, rules: &[(bool, &[u8])]) -> bool {
+        let Some(path) = self.new.as_deref().or(self.old.as_deref()) else {
+            return false;
+        };
+        let mut unmatched = true;
+        for &(include, pattern) in rules {
+            // Unlike pathspecs or ignore rules, '*' and '?' may cross '/'.
+            if crate::store::glob::wild(pattern, path, false, false) {
+                return include;
+            }
+            unmatched &= !include;
+        }
+        unmatched
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum ApplyTarget {
     Worktree,

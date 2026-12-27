@@ -29,6 +29,30 @@ use super::{
 #[path = "checkout_journal.rs"]
 mod journal;
 
+// ChangedPath also reports races at the publication barriers. Only classify
+// conflicts found while planning the branch transition as refused overwrites.
+#[derive(Debug)]
+struct CheckoutConflict(Error);
+
+impl std::fmt::Display for CheckoutConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for CheckoutConflict {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+impl Error {
+    /// A branch transition would overwrite a local change or untracked path.
+    pub fn is_checkout_conflict(&self) -> bool {
+        matches!(self, Self::Other(cause) if cause.is::<CheckoutConflict>())
+    }
+}
+
 /// Branch selection policies shared by checkout and switch.
 #[derive(Clone, Copy, Default)]
 pub struct CheckoutOptions {
@@ -598,14 +622,18 @@ impl LocalRepository {
                     .iter()
                     .find(|row| row.intent_to_add && updates.contains(&row.path))
             {
-                return Err(WorkflowError::ChangedPath(row.path.clone()).into());
+                return Err(boxed(CheckoutConflict(
+                    WorkflowError::ChangedPath(row.path.clone()).into(),
+                )));
             }
             if staged_overlay {
                 for path in &updates {
                     let staged = source.get(path);
                     if staged != target.get(path) && staged != old_tree.get(path) && !options.merge
                     {
-                        return Err(WorkflowError::ChangedPath(path.clone()).into());
+                        return Err(boxed(CheckoutConflict(
+                            WorkflowError::ChangedPath(path.clone()).into(),
+                        )));
                     }
                 }
                 updates.retain(|path| source.get(path) != target.get(path));
@@ -639,7 +667,17 @@ impl LocalRepository {
             force || options.merge,
             overwrite_ignored,
             &db,
-        )?;
+        )
+        .map_err(|error| {
+            if !force
+                && matches!(&error, Error::Other(cause)
+                if matches!(cause.downcast_ref(), Some(WorkflowError::ChangedPath(_))))
+            {
+                boxed(CheckoutConflict(error))
+            } else {
+                error
+            }
+        })?;
         let mut journal_target = None;
         if options.merge {
             let conflicts = checkout.merge_local(

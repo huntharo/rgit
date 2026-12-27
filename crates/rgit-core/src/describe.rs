@@ -2,8 +2,11 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use crate::history_filter::LogGraph;
+use crate::inspection::InspectionObjects;
 use crate::log_show::Person;
 use crate::rev_list::QueryWalk;
+use crate::store::commit_graph::{BitSet, WalkGraph};
 use crate::store::glob;
 use crate::store::odb::ReadSession;
 use crate::{BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository};
@@ -391,7 +394,7 @@ impl Repository {
             found
         } else {
             let mut walk = QueryWalk::new(self, GraphLimits::default())?;
-            nearest_tag(&mut walk, id, &tags, limit)?
+            self.describe_distance(&mut walk, id, &tags, limit)?
                 .map(|(target, distance)| (&tags[&target], distance))
         };
 
@@ -429,6 +432,75 @@ impl Repository {
         }
         Ok(Some(result))
     }
+    /// Short descriptions are cheaper than opening a repository-wide
+    /// graph. Only switch to positions after the ordinary walk has failed
+    /// to close a small frontier. Both walks use the same date tie-breaks.
+    fn describe_distance(
+        &self,
+        walk: &mut QueryWalk,
+        id: ObjectId,
+        tags: &HashMap<ObjectId, Tag>,
+        limit: usize,
+    ) -> Result<Option<(ObjectId, usize)>, Error> {
+        if walk.uses_stored_edges() && self.config_bool("core.commitgraph")? != Some(false) {
+            let common = self.common_anchor()?;
+            let objects = common.sub(b"objects")?;
+            let large = WalkGraph::large_base(&objects, self.object_hash())?;
+            if large && let Some(found) = nearest_objects(walk, id, tags, limit, 256)? {
+                return Ok(Some(found));
+            }
+            if let Some(rows) = WalkGraph::load_deferred(&objects, self.object_hash())? {
+                let result = rows.verified_beside(|_| -> Result<_, Error> {
+                    // Even a tiny graph can have a long unindexed suffix.
+                    // Try the same bounded search before admitting that suffix.
+                    if !large
+                        && rows.position(id.oid()).is_none()
+                        && let Some(found) = nearest_objects(walk, id, tags, limit, 256)?
+                    {
+                        return Ok(Some(Some(found)));
+                    }
+                    let mut reader = InspectionObjects::new(self, &common)?;
+                    let Some((graph, tip)) = LogGraph::checked_tip(&rows, id, &mut reader)? else {
+                        return Ok(None);
+                    };
+                    let named = tags
+                        .iter()
+                        .filter_map(|(id, tag)| graph.position(*id).map(|pos| (pos, tag)))
+                        .collect();
+                    let mut visited = BitSet::with_bits(rows.len());
+                    let found = nearest_in(
+                        tip,
+                        &named,
+                        limit,
+                        |pos, parents| {
+                            if (pos as usize) < rows.len() {
+                                visited.insert(pos);
+                            }
+                            if let Some(out) = parents {
+                                crate::store::bump_graph_visited_nodes();
+                                out.extend_from_slice(&graph.parents(pos));
+                            }
+                            Ok(graph.time(pos))
+                        },
+                        usize::MAX,
+                    )?;
+                    if !self
+                        .inner
+                        .object_database()?
+                        .covers_graph_positions(&rows, &visited.set_positions())?
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(found.map(|(pos, distance)| (graph.id(pos), distance))))
+                })??;
+                if let Some(result) = result {
+                    return Ok(result);
+                }
+            }
+        }
+        nearest_tag(walk, id, tags, limit)
+    }
+
     fn describe_dirty(&self, id: ObjectId) -> Result<bool, Error> {
         self.inspection_execution_policy()?;
         let worktree = self.worktree_anchor()?;
@@ -463,20 +535,56 @@ fn nearest_tag(
     tags: &HashMap<ObjectId, Tag>,
     limit: usize,
 ) -> Result<Option<(ObjectId, usize)>, Error> {
-    let mut pending = BinaryHeap::from([(walk.node(id)?.time, Reverse(0usize), id)]);
+    nearest_objects(walk, id, tags, limit, usize::MAX)
+}
+
+fn nearest_objects(
+    walk: &mut QueryWalk,
+    id: ObjectId,
+    tags: &HashMap<ObjectId, Tag>,
+    limit: usize,
+    budget: usize,
+) -> Result<Option<(ObjectId, usize)>, Error> {
+    nearest_in(
+        id,
+        tags,
+        limit,
+        |key, parents| {
+            let node = walk.node(key)?;
+            if let Some(out) = parents {
+                out.extend_from_slice(&node.parents);
+            }
+            Ok(node.time)
+        },
+        budget,
+    )
+}
+
+fn nearest_in<K: Copy + Ord + std::hash::Hash, V>(
+    id: K,
+    tags: &HashMap<K, V>,
+    limit: usize,
+    mut read: impl FnMut(K, Option<&mut Vec<K>>) -> Result<i64, Error>,
+    budget: usize,
+) -> Result<Option<(K, usize)>, Error> {
+    let mut pending = BinaryHeap::from([(read(id, None)?, Reverse(0usize), id)]);
     let mut seen = HashSet::from([id]);
     let mut processed = 0usize;
     // Number of pending commits reached from each candidate. Once the
     // leader covers the entire frontier, all remaining ancestors contribute
     // zero to its distance and no competitor can overtake it.
     let mut frontier = [0usize; 32];
-    let mut ancestors = HashMap::<ObjectId, u32>::new();
-    let mut candidates = Vec::<(ObjectId, usize)>::new();
+    let mut ancestors = HashMap::<K, u32>::new();
+    let mut candidates = Vec::<(K, usize)>::new();
     let mut winner = None;
+    let mut parents = Vec::new();
     // Carry the candidate bits to parents as commits are visited in date
     // order. With clock skew, a shared parent may have been visited before
     // its candidate was discovered. That visit contributes to the distance.
     while let Some((_, _, id)) = pending.pop() {
+        if processed == budget {
+            return Ok(None);
+        }
         processed += 1;
         #[cfg(test)]
         tests::record_work(1);
@@ -503,11 +611,12 @@ fn nearest_tag(
             tests::record_work(1);
             *covered += usize::from(mask & (1 << index) != 0);
         }
-        for parent in walk.node(id)?.parents.clone() {
+        read(id, Some(&mut parents))?;
+        for parent in parents.drain(..) {
             #[cfg(test)]
             tests::record_work(1);
             if seen.insert(parent) {
-                pending.push((walk.node(parent)?.time, Reverse(seen.len()), parent));
+                pending.push((read(parent, None)?, Reverse(seen.len()), parent));
                 ancestors.insert(parent, 0);
             }
             if let Some(bits) = ancestors.get_mut(&parent) {

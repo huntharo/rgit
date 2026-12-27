@@ -160,6 +160,81 @@ enum Condition {
     End,
 }
 
+/// A word-diff expression compiled once per patch. Compute the longest
+/// endpoint at each start in one reverse pass, then select disjoint words.
+pub struct WordRegex {
+    regex: Regex,
+    utf8: bool,
+    scalar: bool,
+    work: usize,
+}
+
+impl WordRegex {
+    pub fn compile(raw: &[u8], utf8: bool) -> Result<Self, Error> {
+        // Darwin Git rejects an empty ERE. Git on Linux and Windows
+        // accepts it, producing only zero-width matches (no words).
+        if cfg!(target_vendor = "apple") && raw.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            regex: Regex::compile(raw, false)?,
+            utf8,
+            scalar: utf8 && raw == b".",
+            work: super::FILE_LIMIT,
+        })
+    }
+
+    /// Number of NFA transitions charged to this patch.
+    #[doc(hidden)]
+    pub fn work(&self) -> usize {
+        super::FILE_LIMIT - self.work
+    }
+
+    pub(crate) fn ranges(&mut self, text: &[u8]) -> Result<Vec<Range<usize>>, Error> {
+        if self.scalar
+            && let Ok(s) = std::str::from_utf8(text)
+        {
+            return Ok(s
+                .char_indices()
+                .filter(|&(_, c)| c != '\n')
+                .map(|(i, c)| i..i + c.len_utf8())
+                .collect());
+        }
+        let mut ranges = Vec::new();
+        let mut ends = Vec::new();
+        let mut base = 0;
+        for line in text.split(|&b| b == b'\n') {
+            // The transition budget also bounds line length below u32::MAX.
+            if !line.is_empty() {
+                charge(
+                    &mut self.work,
+                    self.regex.states.len().saturating_mul(line.len()),
+                )?;
+                ends.clear();
+                ends.resize(line.len(), 0u32);
+                let utf8 = self.utf8.then(|| std::str::from_utf8(line).ok()).flatten();
+                self.regex
+                    .visit_longest(line, &mut self.work, utf8, |start, end| {
+                        ends[start] = end as u32;
+                        false
+                    })?;
+                let mut at = 0;
+                while at < ends.len() {
+                    let end = ends[at] as usize;
+                    if end > at {
+                        ranges.push(base + at..base + end);
+                        at = end;
+                    } else {
+                        at += 1;
+                    }
+                }
+            }
+            base += line.len() + 1;
+        }
+        Ok(ranges)
+    }
+}
+
 pub(crate) struct Regex {
     pub(super) states: Vec<State>,
     pub(super) start: usize,
@@ -307,18 +382,50 @@ impl Regex {
         line: &[u8],
         budget: &mut usize,
     ) -> Result<bool, Error> {
-        // Git checks word boundaries against the longest match at a given
-        // start. Work backwards so overlapping matches share their suffixes.
+        self.visit_longest(line, budget, None, |start, end| {
+            word_start(line, start) && word_end(line, end)
+        })
+    }
+
+    // Work backwards so overlapping matches share their suffixes. Visit
+    // only nonempty matches and stop early if the caller has its answer.
+    fn visit_longest(
+        &self,
+        line: &[u8],
+        budget: &mut usize,
+        utf8: Option<&str>,
+        mut visit: impl FnMut(usize, usize) -> bool,
+    ) -> Result<bool, Error> {
         let mut at = vec![None; self.states.len()];
         let mut after = at.clone();
+        let mut scalar_after = Vec::new();
         let mut pending = BinaryHeap::new();
         for start in (0..=line.len()).rev() {
             at.fill(None);
-            pending.push((start, 0));
+            let boundary = utf8.is_none_or(|s| s.is_char_boundary(start));
+            if boundary {
+                pending.push((start, 0));
+            }
             if let Some(&byte) = line.get(start) {
+                // Literals are compiled as byte sequences. A wildcard or
+                // class consumes a whole character in a UTF-8 word diff.
+                if !boundary && utf8.is_some_and(|s| s.is_char_boundary(start + 1)) {
+                    scalar_after.clone_from(&after);
+                }
                 for (slot, state) in self.states.iter().enumerate() {
-                    if let State::Byte(atom, dest) = state
-                        && let Some(end) = after[*dest]
+                    let State::Byte(atom, dest) = state else {
+                        continue;
+                    };
+                    let suffix =
+                        if utf8.is_some() && !byte.is_ascii() && !matches!(atom, Atom::Byte(_)) {
+                            if !boundary {
+                                continue;
+                            }
+                            &scalar_after
+                        } else {
+                            &after
+                        };
+                    if let Some(end) = suffix[*dest]
                         && atom.accepts(byte)
                     {
                         pending.push((end, slot));
@@ -344,9 +451,7 @@ impl Regex {
                     }
                 }
             }
-            if word_start(line, start)
-                && at[self.start].is_some_and(|end| end > start && word_end(line, end))
-            {
+            if boundary && at[self.start].is_some_and(|end| end > start && visit(start, end)) {
                 return Ok(true);
             }
             std::mem::swap(&mut at, &mut after);

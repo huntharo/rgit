@@ -201,6 +201,26 @@ pub struct DiffReport {
     pub damage: Vec<(Vec<u8>, usize)>,
 }
 
+impl RawDiff {
+    /// Condensed lifecycle or mode change for the diffstat name column.
+    /// A symlink transition takes precedence over the executable bit.
+    pub fn compact_summary(&self) -> &'static [u8] {
+        crate::store::count_work(|work| work.compact_stat_rows += 1);
+        match (self.old.map(|e| e.mode), self.new.map(|e| e.mode)) {
+            (None, Some(0o120000)) => b" (new +l)",
+            (None, Some(0o100755)) => b" (new +x)",
+            (None, Some(_)) => b" (new)",
+            (Some(_), None) => b" (gone)",
+            (a, b) if a == b => b"",
+            (Some(0o120000), Some(_)) => b" (mode -l)",
+            (Some(_), Some(0o120000)) => b" (mode +l)",
+            (Some(0o100644), Some(0o100755)) => b" (mode +x)",
+            (Some(0o100755), Some(0o100644)) => b" (mode -x)",
+            _ => b"",
+        }
+    }
+}
+
 /// Bytes not carried from `old` to `new`, counted in newline- or 64-byte-
 /// delimited chunks so reordered lines cost nothing.
 pub fn change_damage(old: &[u8], new: &[u8]) -> usize {

@@ -430,6 +430,10 @@ struct GrepOutput {
 #[derive(Args)]
 #[group(skip)]
 struct GrepInput {
+    #[arg(short = 'p', long)]
+    show_function: bool,
+    #[arg(short = 'W', long)]
+    function_context: bool,
     #[arg(long = "break")]
     file_break: bool,
     #[arg(long)]
@@ -1612,7 +1616,14 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     if !revisions.is_empty() && (args.input.cached || args.input.untracked) {
         return Err("grep tree operands cannot be combined with --cached or --untracked".into());
     }
-    let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+    let attributes =
+        if args.input.no_index && (args.input.show_function || args.input.function_context) {
+            crate::external_git::discover(directory)?.filter(|repo| repo.work_dir().is_some())
+        } else {
+            None
+        };
+    let settings =
+        crate::external_git::settings(directory, repo.as_ref().or(attributes.as_ref()), overrides)?;
     let setting = |section, name| {
         crate::external_git::setting(&settings, section, None, name).map(|s| &s.entry)
     };
@@ -1679,6 +1690,9 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         only_matching: args.expression.only_matching,
         perl,
         unicode: perl && grep_cli::utf8_locale(),
+        show_function: args.input.show_function,
+        function_context: args.input.function_context,
+        config_settings: Some(&settings),
     };
     if recurse_submodules && args.input.untracked {
         return Err("--untracked not supported with --recurse-submodules".into());
@@ -1718,7 +1732,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         paths: &paths,
         revisions: &revisions,
     };
-    let context = query.before != 0 || query.after != 0;
+    let context = options.function_context || query.before != 0 || query.after != 0;
     let mut printed = false;
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
     let visit = |matches: Matches| {
@@ -1752,12 +1766,15 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                     // Git emits separators before testing for a printable
                     // span. Leading context can revisit earlier silent rows.
                     let first = line.number.saturating_sub(query.before).max(shown + 1);
-                    let repeat = if line.selected {
+                    let repeat = if line.selected && !options.function_context {
                         trailing_end.min(line.number - 1)
                     } else {
                         0
                     };
-                    for number in (first..=repeat).chain([line.number]) {
+                    for number in (first..=repeat)
+                        .chain([line.number])
+                        .chain(line.revisited.then_some(line.number))
+                    {
                         if printed {
                             if shown == 0 && args.input.file_break {
                                 writeln!(out)?;
@@ -1780,7 +1797,13 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                     writeln!(out)?;
                 }
                 shown = line.number;
-                let separator = if line.selected { b":" } else { b"-" };
+                let separator = if line.selected {
+                    b":"
+                } else if line.function {
+                    b"="
+                } else {
+                    b"-"
+                };
                 if !args.output.heading && !args.scan.no_filename {
                     out.write_all(&name)?;
                     out.write_all(separator)?;
@@ -1809,7 +1832,17 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         };
         repo.grep_with_options(&query, source, &options, visit)?
     } else {
-        rgit_core::grep::no_index_with_options(directory, &query, &options, visit)?
+        let prefix = attributes
+            .as_ref()
+            .map(|repo| worktree_prefix(repo, directory))
+            .transpose()?;
+        rgit_core::grep::no_index_with_attributes(
+            directory,
+            &query,
+            &options,
+            attributes.as_ref().zip(prefix.as_deref()),
+            visit,
+        )?
     };
     out.flush()?;
     Ok(u8::from(!found))

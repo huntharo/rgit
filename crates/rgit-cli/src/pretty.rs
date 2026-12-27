@@ -423,7 +423,10 @@ impl Format<'_> {
     pub(crate) fn index_children(&mut self, entries: &[HistoryEntry]) {
         for child in entries.iter().rev() {
             for parent in &child.display_parents {
-                self.children.entry(*parent).or_default().push(child.id);
+                let children = self.children.entry(*parent).or_default();
+                if children.last() != Some(&child.id) {
+                    children.push(child.id);
+                }
             }
         }
     }
@@ -478,6 +481,7 @@ pub(crate) fn history(
     verifier: &mut Option<Verifier<'_>>,
 ) -> Result<()> {
     let mut lanes = Graph::default();
+    let mut padding = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if graph && !entry.skipped_graph_rows.is_empty() {
             for (id, parents) in &entry.skipped_graph_rows {
@@ -486,8 +490,22 @@ pub(crate) fn history(
             out.write_all(b"...\n")?;
         }
         let row = graph.then(|| {
+            if entry.diff.from_parent.is_some() && index > 0 && entries[index - 1].id == entry.id {
+                // The first section already advanced all merge lanes.
+                return crate::log_graph::Row {
+                    above: padding.clone(),
+                    expand: Vec::new(),
+                    commit: padding.clone(),
+                    transitions: Vec::new(),
+                    padding: padding.clone(),
+                };
+            }
             let parents = entry.graph_parents.as_deref();
-            lanes.advance(entry.id, parents.unwrap_or(&entry.display_parents))
+            let row = lanes.advance(entry.id, parents.unwrap_or(&entry.display_parents));
+            if entry.diff.from_parent.is_some() {
+                padding.clone_from(&row.padding);
+            }
+            row
         });
         if index != 0 && format.separates() {
             if let Some(row) = &row {
@@ -530,6 +548,20 @@ pub(crate) fn history(
                 ..
             }
         );
+        // Draw remaining merge transitions before the first diff line.
+        if entry.diff.from_parent.is_some()
+            && let Some(row) = &row
+        {
+            let used = message
+                .iter()
+                .filter(|&&c| c == b'\n')
+                .count()
+                .saturating_sub(1);
+            message.extend(std::iter::repeat_n(
+                b'\n',
+                row.transitions.len().saturating_sub(used),
+            ));
+        }
         append_diff(&mut message, entry, format, stats)?;
         let Some(row) = row else {
             out.write_all(&message)?;
@@ -1368,11 +1400,14 @@ fn append_diff(
     {
         return Ok(());
     }
+    if matches!(format.layout, Layout::Oneline) && changes.combined.is_some() {
+        out.write_all(b"\n")?;
+    }
     if !out.is_empty() && !matches!(format.layout, Layout::Oneline) {
         if matches!(stats, StatFormat::Full)
             && !rows.is_empty()
             && !changes.patch.is_empty()
-            && entry.display_parents.len() < 2
+            && changes.combined.is_none()
         {
             out.write_all(b"---\n")?;
         } else {
@@ -1560,6 +1595,13 @@ fn finish_header(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>
             write!(out, " {}", format.short(id)?)?;
         } else {
             write!(out, " {id}")?;
+        }
+    }
+    if let Some(parent) = entry.diff.from_parent {
+        if format.abbreviate_header {
+            write!(out, " (from {})", format.short(parent)?)?;
+        } else {
+            write!(out, " (from {parent})")?;
         }
     }
     if format.color.enabled() {

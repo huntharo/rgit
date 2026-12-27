@@ -256,6 +256,8 @@ pub enum MergeStrategy {
     /// The built-in three-way (and octopus) merge.
     #[default]
     Default,
+    Recursive,
+    Octopus,
     Resolve,
     Subtree,
     /// Keep our tree and record the other heads as parents.
@@ -265,7 +267,9 @@ pub enum MergeStrategy {
 impl MergeStrategy {
     pub fn parse(name: &[u8]) -> Result<Self, Error> {
         match name {
-            b"ort" | b"recursive" | b"octopus" => Ok(Self::Default),
+            b"ort" => Ok(Self::Default),
+            b"recursive" => Ok(Self::Recursive),
+            b"octopus" => Ok(Self::Octopus),
             b"ours" => Ok(Self::Ours),
             b"resolve" => Ok(Self::Resolve),
             b"subtree" => Ok(Self::Subtree),
@@ -274,11 +278,50 @@ impl MergeStrategy {
             )),
         }
     }
+
+    fn reflog(
+        self,
+        heads: &[(Oid, &[u8])],
+        fast_forward: bool,
+        trivial: bool,
+        prefix: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut action = prefix.unwrap_or(b"merge").to_vec();
+        if prefix.is_none() {
+            for (_, name) in heads {
+                action.push(b' ');
+                action.extend_from_slice(name);
+            }
+        }
+        if fast_forward {
+            action.extend_from_slice(b": Fast-forward");
+        } else {
+            let strategy = match self {
+                Self::Default if heads.len() == 1 => "ort",
+                Self::Default => "octopus",
+                Self::Recursive => "recursive",
+                Self::Subtree => "subtree",
+                Self::Ours => "ours",
+                Self::Octopus if heads.len() > 1 || !trivial => "octopus",
+                Self::Resolve if !trivial => "resolve",
+                Self::Resolve | Self::Octopus => {
+                    action.extend_from_slice(b": In-index merge");
+                    return action;
+                }
+            };
+            action.extend_from_slice(
+                format!(": Merge made by the '{strategy}' strategy.").as_bytes(),
+            );
+        }
+        action
+    }
 }
 
 /// Options for `merge` beyond the fast-forward policy.
 #[derive(Clone, Debug, Default)]
 pub struct MergeSettings {
+    /// Caller-supplied prefix for the merge reflog message.
+    pub reflog_action: Option<Vec<u8>>,
     pub signoff: bool,
     /// An empty prefix requests automatic subtree alignment.
     pub subtree: Option<Vec<u8>>,
@@ -698,6 +741,7 @@ impl Repository {
             }
         }
         let ours_strategy = settings.strategy == MergeStrategy::Ours;
+        let no_ff = no_ff || ours_strategy || settings.strategy == MergeStrategy::Subtree;
         if settings.strategy == MergeStrategy::Resolve {
             history.rename_threshold = Some(0);
             history.resolve_strategy = true;
@@ -720,7 +764,6 @@ impl Repository {
         }
         let fast_forward = remaining.len() == 1
             && !no_ff
-            && !ours_strategy
             && match &history.merge_bases {
                 Some(bases) => bases == &[ObjectId::from(old)],
                 None => history.is_ancestor(old, first)?,
@@ -735,7 +778,7 @@ impl Repository {
             remaining.iter().map(|&(id, _)| id).collect(),
         );
         state.fast_forward = fast_forward;
-        state.no_fast_forward = no_ff || ours_strategy;
+        state.no_fast_forward = no_ff;
         state.label = label.to_vec();
         state.strategy = settings.options;
         state.ours_strategy = ours_strategy;
@@ -769,7 +812,22 @@ impl Repository {
             on_fast_forward(old.into(), first.into());
         }
         let early = history.early.take();
-        history.begin(&mut state, early)
+        let plan = history.prepare(&state, early)?;
+        // The conflict markers have consumed the original label. The same
+        // journal field can now carry the action through Publishing, even
+        // when --continue has neither the target names nor the strategy.
+        let trivial = plan.plan.blobs.is_empty()
+            && history
+                .merge_bases
+                .as_ref()
+                .is_some_and(|bases| bases.len() == 1);
+        state.label = super::refs::normalize_reflog_message(&settings.strategy.reflog(
+            &remaining,
+            fast_forward,
+            trivial,
+            settings.reflog_action.as_deref(),
+        ));
+        history.begin_prepared(&mut state, plan)
     }
 
     pub fn replay(
@@ -2833,10 +2891,14 @@ impl<'a> History<'a> {
     }
 
     fn begin(&self, state: &mut State, early: Option<Early>) -> Result<HistoryOutcome, Error> {
+        let plan = self.prepare(state, early)?;
+        self.begin_prepared(state, plan)
+    }
+
+    fn begin_prepared(&self, state: &mut State, plan: Prepared) -> Result<HistoryOutcome, Error> {
         // Refuse overlaps, planning limits, and missing commit or reflog
         // identity before taking the worktree lock or writing any
         // objects/markers. install rechecks the snapshot and observed paths.
-        let plan = self.prepare(state, early)?;
         if self.will_create_commit(state, &plan) {
             self.require_commit_identity()?;
         }
@@ -2925,7 +2987,7 @@ impl<'a> History<'a> {
                     let head = self.local.head()?;
                     let id = self.local.head_oid(&head)?;
                     if head != next || id != Some(result) {
-                        self.move_head(&expected, state.current, &next, result, None)?;
+                        self.publish_result(state, &expected, &next, result)?;
                     }
                     if state.action(state.position).folds() {
                         failpoint("integration.autosquash-after-ref")?;
@@ -4166,6 +4228,14 @@ impl<'a> History<'a> {
         } else {
             None
         };
+        if state.manual_merge_commit {
+            let title = request
+                .message
+                .split(|&byte| byte == b'\n')
+                .next()
+                .unwrap_or_default();
+            state.label = [b"commit (merge): ".as_slice(), title].concat();
+        }
         state.phase = Phase::Publishing { worktree, result };
         self.write_state(state)?;
         if state.manual_merge_commit {
@@ -4174,12 +4244,11 @@ impl<'a> History<'a> {
         if state.action(state.position).folds() {
             failpoint("integration.autosquash-before-resolved-ref")?;
         }
-        self.move_head(
+        self.publish_result(
+            state,
             &state.head(),
-            state.current,
             &self.result_head(state, result),
             result,
-            None,
         )?;
         if state.action(state.position).folds() {
             failpoint("integration.autosquash-after-ref")?;
@@ -4288,6 +4357,20 @@ impl<'a> History<'a> {
         })
     }
 
+    fn publish_result(
+        &self,
+        state: &State,
+        expected: &Head,
+        next: &Head,
+        result: Oid,
+    ) -> Result<(), Error> {
+        if state.kind != HistoryKind::Merge {
+            return self.move_head(expected, state.current, next, result, None);
+        }
+        let message = super::refs::normalize_reflog_message(&state.label);
+        self.move_head_logged(expected, state.current, next, result, None, &message)
+    }
+
     fn move_head(
         &self,
         expected: &Head,
@@ -4296,6 +4379,25 @@ impl<'a> History<'a> {
         new: Oid,
         branch_base: Option<Oid>,
     ) -> Result<(), Error> {
+        self.move_head_logged(
+            expected,
+            old,
+            next,
+            new,
+            branch_base,
+            b"rgit history integration",
+        )
+    }
+
+    fn move_head_logged(
+        &self,
+        expected: &Head,
+        old: Oid,
+        next: &Head,
+        new: Oid,
+        branch_base: Option<Oid>,
+        message: &[u8],
+    ) -> Result<(), Error> {
         use crate::reftable::{Change, LogChange, LogUpdate, RefValue};
 
         self.local.sync_object(new)?;
@@ -4303,7 +4405,6 @@ impl<'a> History<'a> {
         let common = &self.local.common;
         let mut head_lock = self.local.store.lock_ref(git, HEAD)?;
         self.local.check_head(expected, Some(old))?;
-        let message = b"rgit history integration";
         let branch = match (expected, next) {
             (Head::Branch(name), _) | (_, Head::Branch(name)) => Some(name),
             _ => None,

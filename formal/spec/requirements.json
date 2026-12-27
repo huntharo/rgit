@@ -10257,6 +10257,204 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave6_review.rs::dirstat_by_file_preserves_earlier_parameters"
     },
+    "REQ-PARITY-1091": {
+      "statement": "Checkout, switch, reset and rm prune empty ancestors while preserving ignored and untracked siblings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::removal_prunes_only_empty_ancestors"
+    },
+    "REQ-PARITY-1092": {
+      "statement": "Replacing the invocation directory or its ancestor with a file fails during checkout planning without changing the index or tracked leaves.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::directory_to_file_preserves_the_invocation_directory_before_writes"
+    },
+    "REQ-PARITY-1093": {
+      "statement": "A directory or symlink substitution after leaf removal prevents publication and preserves both subtrees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::prune_rechecks_the_parent_binding_after_unlink"
+    },
+    "REQ-PARITY-1094": {
+      "statement": "An interrupted checkout can finish pruning empty tracked parents on replay.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave7_worktree_apply.rs::interrupted_checkout_retries_pruning"
+    },
+    "REQ-PARITY-1095": {
+      "statement": "Dirty branch checkout and switch preflight failures exit 1 without changing the index, refs, logs or local content.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::overwrite_refusal_matches_git_without_publication"
+    },
+    "REQ-PARITY-1096": {
+      "statement": "HEAD and branch reflog actions match Git for fast-forward, strategy, octopus and continued merges across both hash and reference formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::merge_actions_match_git_in_both_logs"
+    },
+    "REQ-PARITY-1097": {
+      "statement": "Recovery from aborts after index or reference publication records the octopus action exactly once in each reflog.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::publishing_recovery_keeps_the_octopus_action_once"
+    },
+    "REQ-PARITY-1098": {
+      "statement": "Apply reports honor the first matching inclusion or exclusion after path transformations and usage errors exit 129.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::apply_reports_match_first_rule_on_the_transformed_path"
+    },
+    "REQ-PARITY-1099": {
+      "statement": "Interrupted filtered apply recovers the original selection and preserves later edits to excluded paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::apply_recovery_uses_only_the_original_selection"
+    },
+    "REQ-PARITY-1100": {
+      "statement": "Reverse blame and repeated tag naming bound graph visits by the requested ancestry interval on a generated mainline with an older merge parent.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave7_dag_perf_log.rs::bounded_reverse_streaming_names_and_log_prefixes"
+    },
+    "REQ-PARITY-1101": {
+      "statement": "Streaming names, reverse blame and describe distances agree with transitive closure on seeded forks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave7_dag_perf_log.rs::generated_forks_share_a_naming_frontier_and_count_unique_ancestors"
+    },
+    "REQ-PARITY-1102": {
+      "statement": "Reverse blame, both name-rev stdin spellings, tag descriptions and sparse log pages match Git with split graphs and newer commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_dag_perf_log.rs::history_queries_with_split_graph_and_newer_tip"
+    },
+    "REQ-PARITY-1103": {
+      "statement": "Separate log merge diffs preserve commit pagination and filtered decorations across parent sections and honor later combined modes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_dag_perf_log.rs::split_merge_pages_headers_filters_and_mode_overrides"
+    },
+    "REQ-PARITY-1104": {
+      "statement": "Selected graph checksum failures and mismatched pack trailers stop the covered history queries before output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_dag_perf_log.rs::selected_graph_and_pack_damage_fail_before_output"
+    },
+    "REQ-PARITY-1105": {
+      "statement": "Small named default pages bypass large graphs while date-ordered pages reject a corrupt graph trailer.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave7_dag_perf_log.rs::large_graph_named_pages_skip_the_graph_but_date_order_checks_it"
+    },
+    "REQ-PARITY-1106": {
+      "statement": "Sparse named log pages and streaming annotation of one or one hundred commits bound history visits independently of older mainline length.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_dag_perf_log.rs::sparse_pages_and_stdin_bound_work_by_the_requested_prefix"
+    },
+    "REQ-PARITY-1107": {
+      "statement": "Grep function headings and whole-function context match Git including separators with only-matching output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_grep_diff_flags.rs::function_headers_context_and_separators"
+    },
+    "REQ-PARITY-1108": {
+      "statement": "Grep classifies each input line once for dense function matches with or without whole-function context.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave7_grep_diff_flags.rs::dense_hits_classify_each_line_once"
+    },
+    "REQ-PARITY-1109": {
+      "statement": "Compact diffstats label file and mode changes and account for rename, binary and width formatting.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_grep_diff_flags.rs::compact_stat_lifecycle_modes_renames_binary_and_widths"
+    },
+    "REQ-PARITY-1110": {
+      "statement": "Color words follows option order and supports an explicit word expression overriding the path driver.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_grep_diff_flags.rs::color_words_order_regex_and_driver_override"
+    },
+    "REQ-PARITY-1111": {
+      "statement": "Compact label visits and word matcher transitions grow linearly in the tested fixed-size per-file edit series.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_grep_diff_flags.rs::compact_and_word_diff_work_scales_with_changed_files"
+    },
+    "REQ-PARITY-1112": {
+      "statement": "Switching a tracked directory to a gitlink retains its directory and a clean worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::review_gitlink_keeps_the_existing_module_directory"
+    },
+    "REQ-PARITY-1113": {
+      "statement": "A denied optional rmdir on Unix permits checkout to publish its index and HEAD.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::review_pruning_denied_leaves_empty_directory_and_finishes_switch"
+    },
+    "REQ-PARITY-1114": {
+      "statement": "Separate merge diffs apply count, line and object pickaxe selection against individual parents before limiting commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_dag_perf_log.rs::review_separate_parent_pickaxe_before_pagination"
+    },
+    "REQ-PARITY-1115": {
+      "statement": "Combined log displays first-parent directory statistics with the requested combined patch or diffstat.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_dag_perf_log.rs::review_combined_directory_stats_and_patch"
+    },
+    "REQ-PARITY-1116": {
+      "statement": "Compact summaries of combined revision comparisons include first-parent file pairs and labels, independently of patch selection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_dag_perf_log.rs::review_combined_compact_summary_uses_first_parent"
+    },
+    "REQ-PARITY-1117": {
+      "statement": "The ambiguous word expression a.*z|a uses at most twenty charged steps per byte on repeated a lines through 32768 bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave7_grep_diff_flags.rs::review_long_word_suffixes_share_work"
+    },
+    "REQ-PARITY-1118": {
+      "statement": "Compound wildcard and negated class word expressions preserve UTF-8 boundaries when adjacent characters share a lead byte.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave7_grep_diff_flags.rs::review_utf8_compound_words_keep_character_boundaries"
+    },
+    "REQ-PARITY-1119": {
+      "statement": "First-parent reverse blame over a one-edge merge keeps packed record and commit reads bounded as an unindexed second parent history grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave7_dag_perf_log.rs::review_reverse_first_parent_skips_unindexed_side_branch"
+    },
+    "REQ-PARITY-1120": {
+      "statement": "Describe reaches a tag one edge back with bounded reads above a small stale commit-graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave7_dag_perf_log.rs::review_describe_stops_near_tip_above_stale_graph"
+    },
+    "REQ-PARITY-1121": {
+      "statement": "No-index grep resolves worktree function attributes for an untracked file from both the root and a subdirectory.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_grep_diff_flags.rs::review_no_index_uses_repository_drivers_for_untracked_files"
+    },
+    "REQ-PARITY-1122": {
+      "statement": "A configured merge action matches Git in HEAD and branch reflogs across files and reftable, including recovery after index publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_worktree_apply.rs::review_custom_merge_reflog_action"
+    },
+    "REQ-PARITY-1123": {
+      "statement": "Porcelain word diffs color inserted and removed runs including prefixes and respect a later no-color option.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave7_grep_diff_flags.rs::review_color_words_porcelain_runs_include_the_prefix"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",

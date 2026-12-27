@@ -64,6 +64,27 @@ impl<'g> LogGraph<'g> {
         }
     }
 
+    /// Bring a tip newer than the graph into its position space. Check
+    /// every crossing against the object before trusting indexed edges.
+    /// A stale row leaves the caller on its ordinary object walk.
+    pub(crate) fn checked_tip(
+        rows: &'g WalkGraph,
+        tip: ObjectId,
+        objects: &mut InspectionObjects,
+    ) -> Result<Option<(Self, u32)>, Error> {
+        let mut graph = Self::new(rows);
+        let roots = graph.load(&[tip], objects, tip.kind(), GraphLimits::default())?;
+        for pos in graph.indexed_entries(&roots) {
+            let (kind, data) = objects.read(graph.id(pos))?;
+            if kind != ObjectKind::Commit
+                || !crate::rev_list::row_matches(rows, tip.kind(), pos, &data)?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some((graph, roots[0])))
+    }
+
     pub(super) fn is_indexed(&self, id: ObjectId) -> bool {
         self.rows.position(id.oid()).is_some()
     }
@@ -203,12 +224,12 @@ impl<'g> LogGraph<'g> {
         self.base as usize + self.loose.len()
     }
 
-    pub(super) fn id(&self, pos: u32) -> ObjectId {
+    pub(crate) fn id(&self, pos: u32) -> ObjectId {
         self.loose(pos)
             .map_or_else(|| self.rows.id(pos).into(), |commit| commit.id)
     }
 
-    pub(super) fn time(&self, pos: u32) -> i64 {
+    pub(crate) fn time(&self, pos: u32) -> i64 {
         self.loose(pos)
             .map_or_else(|| self.rows.time(pos), |commit| commit.time)
     }

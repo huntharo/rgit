@@ -103,6 +103,8 @@ struct ApplyInput {
 #[derive(Args)]
 #[group(skip)]
 struct ApplyMatching {
+    #[command(flatten)]
+    filters: apply::Filters,
     #[arg(long = "directory")]
     patch_directory: Option<OsString>,
     #[arg(long)]
