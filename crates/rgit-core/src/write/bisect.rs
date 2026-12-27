@@ -11,7 +11,7 @@ use rgit_kernel::{
 };
 
 use crate::{
-    Error, GraphLimits, ObjectId, Repository, UntrackedMode,
+    Error, GraphLimits, ObjectId, Repository,
     fsx::{Anchor, Kind},
     graph::commit_parents,
     inspection::store_corrupt,
@@ -28,7 +28,7 @@ use super::{
     refs::create_ref_dirs,
     refs_migrate::{encode_log, parse_log},
     switch::{
-        Checkout, IndexSnapshot, Tree, check_content, indexed_gitlinks, tree_index, validate_names,
+        Checkout, IndexSnapshot, Tree, changed_paths, check_content, indexed_gitlinks, tree_index,
     },
 };
 
@@ -404,10 +404,7 @@ impl Repository {
     // Non-recursive bisect changes only the recorded pin. The checked-out
     // child can differ from it immediately after the first midpoint.
     fn bisect_dirty(&self) -> Result<bool, Error> {
-        let report = self.status_report(crate::StatusOptions {
-            untracked: UntrackedMode::None,
-            ..Default::default()
-        })?;
+        let report = self.checkout_status()?;
         Ok(report.tracked.iter().any(|row| {
             row.stages.is_some()
                 || row.index.mode != crate::submodule::GITLINK
@@ -1355,19 +1352,21 @@ impl Bisect<'_> {
         // A no-checkout transition never reads or writes the worktree or
         // index; only the state files and refs change.
         let checkout = if checkout_needed {
-            let old = local.tree(Some(plan.old_id))?;
-            let target = local.tree(Some(plan.target_id))?;
             let staged = indexed_gitlinks(&snapshot.decode(local)?.entries, false)?;
-            if !(staged == old || recovery && staged == target) {
+            // Authenticate the index against the old root, then reuse its
+            // unchanged subtrees while walking and validating the candidate.
+            // Recovery may already have published the candidate index.
+            let mut reader = ReadSession::new(self.db);
+            let (previous, staged) =
+                local.integration_snapshot(&mut reader, plan.old_id, staged, None)?;
+            let target = local
+                .snapshot_tree(&mut reader, plan.target_id, Some(&previous))?
+                .leaves;
+            let old = previous.leaves;
+            if staged.is_some_and(|s| s != old && !(recovery && s == target)) {
                 return Err(conflict(b"index"));
             }
-            let changed: BTreeSet<_> = old
-                .keys()
-                .chain(target.keys())
-                .filter(|path| old.get(*path) != target.get(*path))
-                .cloned()
-                .collect();
-            validate_names(local, target.keys().map(Vec::as_slice))?;
+            let changed = changed_paths(&old, &target);
             let checkout = if recovery {
                 let mut checker = crate::store::odb::ReadSession::new(self.db);
                 let mut observed = Tree::new();
@@ -1435,9 +1434,18 @@ impl Bisect<'_> {
                     self.db,
                 )?
             } else {
-                let mut checkout =
+                // bisect_dirty already checked the whole worktree (including
+                // live APFS mappings). Only the delta can be overwritten.
+                // Keep its content and identity checks at every barrier.
+                let checkout =
                     Checkout::new(local, Some(wt), &old, &target, &changed, true, self.db)?;
-                checkout.require_clean_tree(self.local, wt, &old, self.db)?;
+                for path in &changed {
+                    if old.get(path).is_some_and(|leaf| leaf.mode != 0o160000)
+                        && checkout.was_missing(path)
+                    {
+                        return Err(conflict(path));
+                    }
+                }
                 checkout.refuse_untracked_overwrites(&old)?;
                 checkout
             };

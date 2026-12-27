@@ -840,7 +840,7 @@ impl Repository {
                 self.config_bool("commit.gpgSign")?.unwrap_or(false),
             )?;
         }
-        let (head, old) = history.start()?;
+        let (head, old) = history.start_replay()?;
         let has_range = revisions.iter().any(|rev| {
             rev.starts_with(b"^")
                 || rev.windows(2).any(|w| w == b"..")
@@ -957,6 +957,8 @@ impl Repository {
         )?;
         let (previous, previous_tip) = if options.autostash {
             history.start_head()?
+        } else if sequence.is_none() && options.branch.is_none() {
+            history.start_replay()?
         } else {
             history.start()?
         };
@@ -1719,6 +1721,9 @@ struct History<'a> {
     rename_threshold: Option<u8>,
     subtree: Option<Vec<u8>>,
     early: Option<Early>,
+    /// A new, non-interactive replay checked the complete starting index
+    /// and worktree. A reopened journal must always do its own preflight.
+    checked_replay: bool,
     _fsync: crate::fsx::FsyncPolicyGuard,
 }
 
@@ -2160,6 +2165,7 @@ impl<'a> History<'a> {
             rename_threshold: None,
             subtree: None,
             early: None,
+            checked_replay: false,
             _fsync,
         })
     }
@@ -2319,6 +2325,27 @@ impl<'a> History<'a> {
             }
         }
         Ok(chain.get(nearest).copied())
+    }
+
+    fn start_replay(&mut self) -> Result<(Head, Oid), Error> {
+        if self.sparse.is_some() {
+            return self.start();
+        }
+        let start = self.start_head()?;
+        let snapshot = IndexSnapshot::read(&self.local.git)?;
+        let input = self.decode(&snapshot)?;
+        super::switch::check_integration_index(&input.entries, false)?;
+        // Keep checkout's normalization and gitlink rules for the cases
+        // where status and checkout can intentionally disagree.
+        if input.entries.iter().any(|entry| entry.mode == 0o160000)
+            || !self.repo.checkout_status()?.tracked.is_empty()
+        {
+            return self.start();
+        }
+        snapshot.confirm(&self.local.git)?;
+        self.local.check_head(&start.0, Some(start.1))?;
+        self.checked_replay = true;
+        Ok(start)
     }
 
     fn start(&self) -> Result<(Head, Oid), Error> {
@@ -2958,7 +2985,7 @@ impl<'a> History<'a> {
         };
         let refresh = refresh.unwrap_or_else(|| super::index::Refresh::start(&input, files));
         let mut reader = crate::store::odb::ReadSession::new(&self.db);
-        let (current, staged) = if state.kind == HistoryKind::Merge {
+        let (current, staged) = if state.staged.is_none() {
             self.local
                 .integration_snapshot(&mut reader, state.current, staged, trees)?
         } else {
@@ -3135,7 +3162,15 @@ impl<'a> History<'a> {
                     } else {
                         [b"parent of ".as_slice(), &replay].concat()
                     };
-                    (self.local.tree(base)?, label, Blobs::new())
+                    let tree = match base {
+                        Some(id) => {
+                            self.local
+                                .snapshot_tree(&mut reader, id, Some(&current))?
+                                .leaves
+                        }
+                        None => Tree::new(),
+                    };
+                    (tree, label, Blobs::new())
                 };
                 if state.rebase.fix_whitespace {
                     self.fix_whitespace(target, &base, &mut theirs, &mut pending)?;
@@ -3200,7 +3235,7 @@ impl<'a> History<'a> {
             };
         known_trees.extend(other.tree_ids());
         let mut paths = changed_paths(ours, &plan.worktree);
-        let planned_trees = if state.kind == HistoryKind::Merge && !state.fast_forward {
+        let planned_trees = if state.staged.is_none() && !state.fast_forward {
             let mut trees = current.plan_result(self.local.hash(), &plan.worktree, &paths)?;
             // Either parent can supply the result, including a whole root
             // for --no-ff. Both walks already synced their loose trees.
@@ -3245,10 +3280,11 @@ impl<'a> History<'a> {
         } else {
             SparsePaths::default()
         };
-        // As in a fast-forward, a clean two-head merge only replaces
-        // the planned delta. Keep whole-tree checks for conflicts, replay,
-        // sparse projection and squash, whose recovery sets differ.
+        // A new replay has checked every starting path in start_replay.
+        // Only changed paths can be overwritten. Keep full checks for
+        // conflicts, resumed or interactive sequences, sparse and squash.
         let delta_only = carry
+            || (self.checked_replay && plan.stages.is_empty())
             || (state.kind == HistoryKind::Merge
                 && !state.squash
                 && self.sparse.is_none()
