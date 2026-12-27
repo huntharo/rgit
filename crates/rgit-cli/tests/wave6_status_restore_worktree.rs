@@ -114,3 +114,97 @@ fn replay_conflicts_preserve_markers_and_all_index_stages() -> Result {
     }
     Ok(())
 }
+fn files(root: &Path) -> Result<Vec<Option<Vec<u8>>>> {
+    ["c.txt", "ordinary", "deleted-here", "deleted-there"]
+        .map(|path| {
+            let path = root.join(path);
+            Ok(path.try_exists()?.then(|| fs::read(path)).transpose()?)
+        })
+        .into_iter()
+        .collect()
+}
+
+#[test]
+fn restore_selects_a_worktree_side_without_resolving_the_index() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        diverge(root, hash)?;
+        for op in ["merge", "cherry-pick", "rebase"] {
+            let stopped = git_command(root).args([op, "incoming"]).output()?;
+            assert_eq!(stopped.status.code(), Some(1), "{op} {stopped:?}");
+            let stages = git(root, &["ls-files", "-s", "-z"])?.stdout;
+            for flags in [
+                &["--ours"][..],
+                &["--worktree", "--theirs"],
+                &["-3", "-2"],
+                &["--ours", "--theirs"],
+            ] {
+                let args = [&["restore"][..], flags, &["--", "."]].concat();
+                let dirty = || -> Result {
+                    for path in ["c.txt", "ordinary", "deleted-here", "deleted-there"] {
+                        fs::write(root.join(path), "dirty\n")?;
+                    }
+                    Ok(())
+                };
+                dirty()?;
+                let expected = git(root, &args)?;
+                let projected = files(root)?;
+                dirty()?;
+                let actual = rgit(root, &args)?;
+                assert_eq!(
+                    actual.status.code(),
+                    expected.status.code(),
+                    "{op} {args:?} {actual:?}"
+                );
+                assert_eq!(actual.stdout, expected.stdout);
+                assert_eq!(actual.stderr, expected.stderr);
+                assert_eq!(files(root)?, projected, "{hash} {op} {args:?}");
+                assert_eq!(git(root, &["ls-files", "-s", "-z"])?.stdout, stages);
+            }
+            git(root, &[op, "--abort"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_stage_option_errors_and_ordinary_paths_match_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        diverge(root, hash)?;
+        fs::write(root.join("ordinary"), "dirty\n")?;
+        let before = fs::read(root.join(".git/index"))?;
+        for args in [
+            &["restore", "--ours", "--staged", "ordinary"][..],
+            &["restore", "--theirs", "-SW", "ordinary"],
+            &["restore", "--ours", "--source=HEAD", "ordinary"],
+            &["restore", "--theirs", "absent"],
+            &["restore", "--ours"],
+            &["restore", "--unknown", "ordinary"],
+        ] {
+            let expected = git_command(root).args(args).output()?;
+            let actual = rgit(root, args)?;
+            assert!(!expected.status.success());
+            assert_eq!(
+                actual.status.code(),
+                expected.status.code(),
+                "{args:?} {actual:?}"
+            );
+            if expected.status.code() != Some(129) {
+                assert_eq!(actual.stderr, expected.stderr, "{args:?}");
+            }
+            assert_eq!(fs::read(root.join(".git/index"))?, before);
+            assert_eq!(fs::read(root.join("ordinary"))?, b"dirty\n");
+        }
+        let args = ["restore", "--theirs", "ordinary"];
+        git(root, &args)?;
+        let expected = fs::read(root.join("ordinary"))?;
+        fs::write(root.join("ordinary"), "edit\n")?;
+        let actual = rgit(root, &args)?;
+        assert!(actual.status.success(), "{actual:?}");
+        assert_eq!(fs::read(root.join("ordinary"))?, expected);
+    }
+    Ok(())
+}

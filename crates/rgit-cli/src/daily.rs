@@ -344,9 +344,14 @@ pub struct Restore {
     staged: bool,
     #[arg(short = 'W', long)]
     worktree: bool,
+    /// Restore stage 2 of an unmerged path.
+    #[arg(short = '2', long, overrides_with_all = ["ours", "theirs"])]
+    ours: bool,
+    /// Restore stage 3 of an unmerged path.
+    #[arg(short = '3', long, overrides_with_all = ["ours", "theirs"])]
+    theirs: bool,
     #[arg(short = 's', long)]
     source: Option<OsString>,
-    #[arg(required_unless_present_any = ["patch","pathspec_from_file","pathspec_file_nul"])]
     paths: Vec<OsString>,
 }
 
@@ -1070,6 +1075,22 @@ pub fn run(
             }
         }
         Command::Daily(DailyCommand::Restore(args)) => {
+            use rgit_core::write::CheckoutStage;
+            let side = if args.ours {
+                Some(CheckoutStage::Ours)
+            } else if args.theirs {
+                Some(CheckoutStage::Theirs)
+            } else {
+                None
+            };
+            if side.is_some() {
+                if args.staged {
+                    return Err("'--ours' or '--theirs' cannot be used with --staged".into());
+                }
+                if args.source.is_some() {
+                    return Err("'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree".into());
+                }
+            }
             let raw = args
                 .file
                 .read(directory, &args.paths, args.patch.then_some("--patch"))?;
@@ -1113,9 +1134,17 @@ pub fn run(
                 .as_ref()
                 .map(|source| bytes(source))
                 .transpose()?;
-            LocalRepository::discover_tags(directory)?
-                .restore(&paths, args.staged, args.worktree, revision)
-                .map_err(|error| crate::pathspec_no_match(error, &paths, &raw, false))?;
+            let local = LocalRepository::discover_tags(directory)?;
+            let result = if let Some(stage) = side {
+                // Restore defaults to no overlay: a missing side of a
+                // modify/delete conflict removes the worktree leaf.
+                local
+                    .checkout_paths_with_overlay(&paths, None, stage, false, false)
+                    .map(|_| ())
+            } else {
+                local.restore(&paths, args.staged, args.worktree, revision)
+            };
+            result.map_err(|error| crate::pathspec_no_match(error, &paths, &raw, false))?;
         }
         Command::Daily(DailyCommand::Rm(args)) => {
             let raw = args.file.read(directory, &args.paths, None)?;

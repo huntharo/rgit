@@ -3,7 +3,9 @@ use crate::common::{Result, git};
 use rgit_core::{
     IgnoredMode, Repository, StatusOptions, UntrackedMode,
     diff_plumbing::measure_worktree_io,
-    write::{CommitRequest, HistoryKind, HistoryOutcome, Signature},
+    write::{
+        CheckoutStage, CommitRequest, HistoryKind, HistoryOutcome, LocalRepository, Signature,
+    },
 };
 use std::{fs, path::Path};
 
@@ -218,6 +220,107 @@ fn interrupted_pick_keeps_conflict_recovery() -> Result {
         assert_eq!(fs::read(root.join("c"))?, b"local\n");
         assert!(!root.join(".git/rgit-integration").exists());
         assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+    }
+    Ok(())
+}
+
+fn restore_side(root: &Path, stage: CheckoutStage) -> Result {
+    LocalRepository::discover_tags(root)?.checkout_paths_with_overlay(
+        &[b"c".to_vec()],
+        None,
+        stage,
+        false,
+        false,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn selecting_a_side_preserves_the_sequencer_and_foreign_lock() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        divergent(root, hash, 1)?;
+        assert_eq!(
+            conflict(root, HistoryKind::CherryPick)?,
+            HistoryOutcome::Conflicted(vec![b"c".to_vec()])
+        );
+        let stages = git(root, &["ls-files", "-s", "-z"])?.stdout;
+        let journal = fs::read(root.join(".git/rgit-integration"))?;
+        let marker = fs::read(root.join("c"))?;
+        let lock = root.join(".git/index.lock");
+        fs::write(&lock, "other writer")?;
+        assert!(restore_side(root, CheckoutStage::Ours).is_err());
+        assert_eq!(fs::read(&lock)?, b"other writer");
+        assert_eq!(fs::read(root.join("c"))?, marker);
+        fs::remove_file(lock)?;
+        fs::write(root.join("unchanged/0"), "unrelated\n")?;
+        for (stage, expected) in [
+            (CheckoutStage::Theirs, "incoming\n"),
+            (CheckoutStage::Ours, "local\n"),
+        ] {
+            restore_side(root, stage)?;
+            assert_eq!(fs::read(root.join("c"))?, expected.as_bytes());
+            assert_eq!(fs::read(root.join("unchanged/0"))?, b"unrelated\n");
+            assert_eq!(git(root, &["ls-files", "-s", "-z"])?.stdout, stages);
+            assert_eq!(fs::read(root.join(".git/rgit-integration"))?, journal);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn interrupted_side_selection_retries_with_the_original_stages() -> Result {
+    const CHILD: &str = "WAVE6_INTERRUPTED_RESTORE";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let Err(err) = restore_side(Path::new(&root), CheckoutStage::Theirs) else {
+            return Err("restore failpoint not reached".into());
+        };
+        assert_injected(err.as_ref());
+        return Ok(());
+    }
+    for cut in [
+        "checkout.paths-before-worktree",
+        "checkout.journal-published",
+        "checkout.after-leaf",
+        "checkout.paths-after-worktree",
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        divergent(root, "sha1", 1)?;
+        assert!(matches!(
+            conflict(root, HistoryKind::CherryPick)?,
+            HistoryOutcome::Conflicted(_)
+        ));
+        let before = fs::read(root.join(".git/index"))?;
+        let marker = fs::read(root.join("c"))?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "wave6_status_restore_worktree::interrupted_side_selection_retries_with_the_original_stages"])
+            .env(CHILD, root)
+            .env("RGIT_FAILPOINT", format!("{cut}:error"))
+            .output()?;
+        assert!(child.status.success(), "{cut}: {child:?}");
+        assert_eq!(fs::read(root.join(".git/index"))?, before);
+        let file = fs::read(root.join("c"))?;
+        if matches!(cut, "checkout.after-leaf" | "checkout.paths-after-worktree") {
+            assert_eq!(file, b"incoming\n");
+        } else {
+            assert_eq!(file, marker);
+        }
+        restore_side(root, CheckoutStage::Theirs)?;
+        assert_eq!(fs::read(root.join("c"))?, b"incoming\n");
+        assert!(!root.join(".git/checkout-projection.rgit").exists());
+        assert!(root.join(".git/CHERRY_PICK_HEAD").is_file());
+        assert_eq!(
+            git(root, &["ls-files", "-u", "-z"])?
+                .stdout
+                .iter()
+                .filter(|&&b| b == 0)
+                .count(),
+            3
+        );
+        crate::common::fsck(root)?;
     }
     Ok(())
 }
