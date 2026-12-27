@@ -47,8 +47,7 @@ pub struct RevListOptions {
     pub skip: usize,
     pub reverse: bool,
     pub objects: bool,
-    /// Only collect IDs for a following `Repository::disk_usage` measurement.
-    /// Positional blob records are checked by that pass instead of decoded.
+    /// Measure selected records in the walk's object session before returning.
     pub disk_usage: bool,
     pub cherry: PatchEquivalence,
     pub order: Order,
@@ -425,6 +424,8 @@ pub struct BisectResult {
 }
 
 pub struct RevList {
+    /// Storage bytes of the selected objects when requested.
+    pub disk_usage: Option<u64>,
     /// A damaged optional graph forced the object walk (REQ-DAG-933).
     pub graph_warning: Option<crate::store::Error>,
     pub parents: HashMap<ObjectId, Vec<ObjectId>>,
@@ -1478,6 +1479,7 @@ impl QueryWalk {
         let mut result = Vec::new();
         let mut depths = HashMap::<ObjectId, u64>::new();
         let mut omitted_trees = HashSet::<ObjectId>::new();
+        let mut oversized = HashSet::new();
         let mut stack = Vec::new();
         let max_depth = filter.and_then(|filter| filter.max_depth);
         let blob_limit = filter.and_then(|filter| filter.blob_limit);
@@ -1522,14 +1524,32 @@ impl QueryWalk {
                 if item.kind == ObjectKind::Blob
                     && !explicit
                     && let Some(limit) = blob_limit
-                    && self.objects.header(item.id)?.1 >= limit
+                    && (oversized.contains(&item.id) || self.objects.header(item.id)?.1 >= limit)
                 {
+                    // Unlike sparse selection, this exclusion is independent
+                    // of path. Authenticate the compressed interval once even
+                    // though no emitted row will go through the size pass.
+                    if !oversized.insert(item.id) {
+                        continue;
+                    }
+                    if self.objects.has_replacements() {
+                        self.objects.read(item.id)?;
+                    } else {
+                        self.objects
+                            .disk_size(item.id)?
+                            .ok_or(Error::MissingObject(item.id))?;
+                    }
                     if let Some(out) = omitted_out.as_deref_mut() {
                         out.push(item.id);
                     }
                     continue;
                 }
                 let (kind, data) = if options.disk_usage
+                    && sparse.is_empty()
+                    && options
+                        .object_type
+                        .is_none_or(|kind| kind == ObjectKind::Blob)
+                    && !self.objects.has_replacements()
                     && item.kind == ObjectKind::Blob
                     && !explicit
                     && self.objects.positional_record(item.id)?
@@ -2997,7 +3017,27 @@ impl Repository {
             let mut dedup = HashSet::new();
             omitted.retain(|id| !emitted.contains(id) && dedup.insert(*id));
         }
+        // Finish positional CRC checks in the same session, before a
+        // caller can observe either IDs or a partial total.
+        let disk_usage = if options.disk_usage {
+            let mut total = 0u64;
+            for id in commits
+                .iter()
+                .map(|c| c.id)
+                .chain(objects.iter().map(|o| o.id))
+            {
+                let size = walk
+                    .objects
+                    .disk_size(id)?
+                    .ok_or(Error::MissingObject(id))?;
+                total = total.saturating_add(size);
+            }
+            Some(total)
+        } else {
+            None
+        };
         Ok(RevList {
+            disk_usage,
             graph_warning: None,
             object_ends: walk.object_ends,
             missing_info: walk.missing_info,

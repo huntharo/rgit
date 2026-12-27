@@ -248,14 +248,148 @@ fn positional_pack_sizes_with_and_without_reverse_table() -> Result {
             .ok_or("blob offset")?
             .parse()?;
         let mut bytes = fs::read(&file)?;
-        bytes[offset + 2] ^= 1;
+        // Preserve the zlib header, damage the compressed body.
+        bytes[offset + 4] ^= 1;
         fs::remove_file(&file)?;
         fs::write(file, bytes)?;
-        let error = rgit(root, &args)?;
-        assert!(
-            !error.status.success() && error.stdout.is_empty(),
-            "{error:?}"
-        );
+        for with_reverse in [true, false] {
+            if !with_reverse {
+                fs::remove_file(&reverse)?;
+            }
+            for option in ["--filter=blob:limit=2", "--disk-usage"] {
+                let output = rgit(root, &["rev-list", "--objects", option, "HEAD"])?;
+                assert!(
+                    !output.status.success() && output.stdout.is_empty(),
+                    "{hash} {option} reverse={with_reverse} accepted a damaged record: {output:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// Grow the unrelated directories and the number of tips independently
+// before growing both. Measure the whole CLI invocation, including output.
+#[test]
+fn bounded_reads_and_batched_positive_and_negative_filters() -> Result {
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+    for (n, width) in [(16, 16), (16, 64), (32, 32), (64, 16), (64, 64)] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "--bare", "-qb", "main"])?;
+        let mut import = git_command(root)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut input = import.stdin.take().ok_or("stdin")?;
+        for i in 1..=n {
+            writeln!(
+                input,
+                "commit refs/heads/main\nmark :{i}\ncommitter A <a@a> {} +0000\ndata 1\nx",
+                1700000000 + i
+            )?;
+            if i == 1 {
+                writeln!(input, "M 100644 inline .mailmap\ndata 14\nB <b@b> <a@a>\n")?;
+                for j in 0..width {
+                    writeln!(input, "M 100644 inline cold/{j}/f\ndata 4\n{j:04}")?;
+                }
+            }
+            writeln!(input, "M 100644 inline hot/file\ndata 9\nhot {i:04}\n\n")?;
+        }
+        for i in 1..=n {
+            writeln!(
+                input,
+                "reset refs/tags/t{i}\nfrom :{i}\n\nreset refs/heads/b{i}\nfrom :{i}\n"
+            )?;
+        }
+        drop(input);
+        assert!(import.wait()?.success());
+        git(root, &["commit-graph", "write", "--reachable"])?;
+        let measure = |args: &[&str]| -> Result<_> {
+            reset_hotpath_counters();
+            compare(root, args)?;
+            let work = hotpath_counters();
+            assert_eq!(work.pack_verifies, 0, "{args:?} {work:?}");
+            Ok(work)
+        };
+        for args in [
+            &["check-mailmap", "A <a@a>"][..],
+            &["log", "-n5", "--use-mailmap", "--format=%aN"],
+            &["log", "-n1", "--dirstat"],
+            &["grep", "hot", "HEAD", "--", "hot/"],
+            &["merge-base", "--is-ancestor", "HEAD~1", "HEAD"],
+            &["blame", "-L1,1", "HEAD", "--", "hot/file"],
+            &["rev-list", "--objects", "--filter=tree:0", "HEAD~1..HEAD"],
+        ] {
+            let w = measure(args)?;
+            match args[0] {
+                "grep" => assert_eq!(w.grep_paths, 1),
+                "blame" => assert!((1..=6).contains(&w.blame_tree_scans)),
+                "log" | "check-mailmap" => assert_eq!((w.odb_tree_reads, w.odb_blob_reads), (1, 1)),
+                _ => {}
+            }
+            assert!(
+                w.odb_commit_reads <= 16 && w.odb_tree_reads <= 10 && w.odb_blob_reads <= 6,
+                "{n} {args:?} {w:?}"
+            );
+        }
+        for opt in [
+            "--filter=blob:none",
+            "--filter=blob:limit=8",
+            "--disk-usage",
+        ] {
+            let w = measure(&["rev-list", "--objects", opt, "HEAD~1..HEAD"])?;
+            assert!((1..=2).contains(&w.graph_visited_nodes), "{w:?}");
+            assert_eq!(w.rev_list_tree_reads, 2, "{w:?}");
+            assert!(
+                w.rev_list_blob_reads <= usize::from(opt == "--disk-usage"),
+                "{w:?}"
+            );
+        }
+        let t = format!("t{}", n / 2);
+        for cmd in ["tag", "branch", "for-each-ref"] {
+            for flag in ["--contains", "--no-contains", "--merged", "--no-merged"] {
+                let w = measure(&[cmd, flag, &t])?;
+                assert!(
+                    (1..=2 * n).contains(&w.graph_visited_nodes)
+                        && w.odb_commit_reads <= 4 * n + 8
+                        && w.pack_record_reads <= 5 * n + 8,
+                    "{n} {cmd} {flag} {w:?}"
+                );
+            }
+        }
+        let graph = root.join("objects/info/commit-graph");
+        let mut bytes = fs::read(&graph)?;
+        fs::rename(&graph, graph.with_extension("saved"))?;
+        *bytes.last_mut().ok_or("graph")? ^= 1;
+        let args = ["tag", "--contains", &t];
+        let expected = git(root, &args)?.stdout;
+        for damage in [&bytes[..7], &bytes[..]] {
+            fs::write(&graph, damage)?;
+            let output = rgit(root, &args)?;
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bitmap_listing_does_not_replace_disk_usage() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = crate::support::fixture(hash)?;
+        let root = dir.path();
+        git(root, &["repack", "-adb"])?;
+        compare(
+            root,
+            &[
+                "rev-list",
+                "--objects",
+                "--use-bitmap-index",
+                "--disk-usage",
+                "HEAD",
+            ],
+        )?;
     }
     Ok(())
 }
