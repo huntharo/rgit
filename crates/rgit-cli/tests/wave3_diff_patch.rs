@@ -121,3 +121,27 @@ fn word_diff_tracks_each_file_driver_and_preserves_deleted_whitespace() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn mail_wraps_the_sender_and_scales_the_diffstat_to_72_columns() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    git(root, &["config", "user.name", "Test"])?;
+    git(root, &["config", "user.email", "test@example.invalid"])?;
+    let path = root.join("moderately-long-filename.c");
+    for name in ["A Developer With Many Names", "An Author With An Accent é"] {
+        let text = (0..120)
+            .map(|i| format!("value {i} {name}\n"))
+            .collect::<String>();
+        fs::write(&path, text)?;
+        git(root, &["add", "-A"])?;
+        let author = format!("{name} <an-extremely-long-mailbox-for-testing@example.invalid>");
+        git(
+            root,
+            &["commit", "-q", "--author", &author, "-m", "wrapped sender"],
+        )?;
+        same(root, &["format-patch", "-1", "--stdout", "--no-signature"])?;
+    }
+    Ok(())
+}

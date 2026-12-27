@@ -894,6 +894,16 @@ fn sender(name: &[u8], email: &[u8]) -> Result<Vec<u8>> {
         patch_exchange::HeaderKind::Address,
         b"From: ".len(),
     )?);
+    // Encoded words can already span several lines. Fold the mailbox
+    // as one unit if it would take the final line beyond column 78.
+    let column = bytes
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default()
+        .len();
+    if column + email.len() + 3 > 78 {
+        bytes.push(b'\n');
+    }
     bytes.extend_from_slice(b" <");
     bytes.extend_from_slice(email);
     bytes.extend_from_slice(b">\n");
@@ -1018,11 +1028,16 @@ fn summary(patch: &[u8]) -> Vec<u8> {
 
 fn diffstat(stats: Vec<rgit_core::log_show::FileStat>, patch: &[u8]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    pretty::diff(
+    pretty::diff_stat(
         &mut bytes,
         &CommitDiff {
             patch: Vec::new(),
             stats,
+        },
+        false,
+        pretty::StatLimits {
+            width: Some(72),
+            ..Default::default()
         },
     )?;
     bytes.extend_from_slice(&summary(patch));
