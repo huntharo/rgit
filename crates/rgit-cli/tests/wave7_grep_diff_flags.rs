@@ -245,3 +245,78 @@ fn color_words_order_regex_and_driver_override() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn seeded_function_and_diff_oracle() -> Result {
+    use crate::w50_read_hotspot_audit::{SplitMix64, runs};
+    for hash in ["sha1", "sha256"] {
+        let dir = repository(hash)?;
+        let root = dir.path();
+        for seed in 0..runs(3)? {
+            eprintln!("seed={seed} hash={hash}");
+            let mut rng = SplitMix64(0xb703 + seed);
+            let lines = [
+                "F", "G", "  hit", "  body", "", "// doc", " hit hit", "Xhit", "}",
+            ];
+            let mut text = String::from("Header\n  hit\n");
+            for _ in 0..3 + rng.below(24) {
+                text.push_str(lines[rng.below(lines.len())]);
+                text.push('\n');
+            }
+            fs::write(root.join("file"), &text)?;
+            git(root, &["add", "file"])?;
+            for mode in ["-p", "-W", "-Wo"] {
+                let context = format!("-C{}", rng.below(3));
+                same(root, &["grep", mode, "-n", &context, "hit"])?;
+            }
+            let new = text.replace("hit", ["new", "blue sky", "new!"][rng.below(3)]);
+            fs::write(root.join("file"), new)?;
+            same(root, &["diff", "--compact-summary"])?;
+            let color = ["--color-words", "--color-words=[a-z]+", "--color-words=."];
+            same(root, &["diff", color[rng.below(color.len())]])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_and_word_diff_work_scales_with_changed_files() -> Result {
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+    for count in [32, 64, 128] {
+        let dir = repository("sha1")?;
+        let root = dir.path();
+        for i in 0..count {
+            fs::write(
+                root.join(format!("p{i:03}")),
+                format!("entry {i} old value\n"),
+            )?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "old"])?;
+        for i in 0..count {
+            fs::write(
+                root.join(format!("p{i:03}")),
+                format!("entry {i} new value\n"),
+            )?;
+        }
+        git(root, &["add", "."])?;
+        for option in ["--compact-summary", "--color-words=[a-z]+"] {
+            reset_hotpath_counters();
+            same(root, &["diff", "--cached", option])?;
+            let work = hotpath_counters();
+            eprintln!(
+                "files={count} {option} rows={} transitions={}",
+                work.compact_stat_rows, work.word_regex_transitions
+            );
+            if option == "--compact-summary" {
+                assert_eq!(work.compact_stat_rows, count);
+            } else {
+                assert!(
+                    (count..=300 * count).contains(&work.word_regex_transitions),
+                    "{work:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

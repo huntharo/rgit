@@ -136,8 +136,10 @@ impl crate::grep::WordRegex {
         if new.is_empty() {
             return Ok(super::word_segments(old, new, algorithm));
         }
+        let initial = self.work();
         let before = self.ranges(old)?;
         let after = self.ranges(new)?;
+        crate::store::count_work(|work| work.word_regex_transitions += self.work() - initial);
         let a: Vec<_> = before.iter().map(|w| &old[w.clone()]).collect();
         let b: Vec<_> = after.iter().map(|w| &new[w.clone()]).collect();
         let ops = super::alignment::align(&a, &b, algorithm.unwrap_or_default());
