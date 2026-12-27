@@ -1412,6 +1412,11 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
             match command {
                 None if !text.starts_with('-') => command = Some(text.to_owned()),
+                // Optional tag line counts must be attached. Leave the next
+                // argument available as a pattern, even when it is numeric.
+                Some(ref name) if name == "tag" && matches!(text, "-n" | "-ln") => {
+                    arg.push("1");
+                }
                 // Git executes refresh when the option is encountered. Later
                 // modifiers do not retroactively suppress its diagnostics.
                 Some(ref name) if name == "update-index" => match text {
@@ -1769,7 +1774,7 @@ fn dispatch_args(
                     && subcommand_index(&argv).is_none_or(|i| {
                         global::unknown_option(&argv[..i])
                             || (error.kind() == clap::error::ErrorKind::UnknownArgument
-                                && matches!(argv[i].to_str(), Some("diff")))
+                                && matches!(argv[i].to_str(), Some("diff" | "tag" | "stash")))
                             || matches!(
                                 argv[i].to_str(),
                                 Some(

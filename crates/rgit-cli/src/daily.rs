@@ -270,6 +270,9 @@ struct TagSigning {
 #[derive(Args)]
 #[group(skip)]
 struct TagOutput {
+    /// List the first N message lines (one by default).
+    #[arg(short = 'n', value_name = "N", conflicts_with_all = ["delete", "annotate", "message", "force", "sign", "no_sign", "local_user"])]
+    lines: Option<usize>,
     #[arg(short = 'm', long)]
     message: Vec<OsString>,
     #[arg(long, value_enum, default_value = "strip", conflicts_with_all = ["list", "delete"])]
@@ -365,6 +368,9 @@ pub struct Stash {
 
 #[derive(Args)]
 struct StashPush {
+    /// Save only changes already added to the index.
+    #[arg(short = 'S', long)]
+    staged: bool,
     #[arg(short, long)]
     patch: bool,
     #[command(flatten)]
@@ -888,6 +894,7 @@ pub fn run(
                 .map(|name| bytes(name))
                 .collect::<Result<Vec<_>>>()?;
             if args.signing.list
+                || args.output.lines.is_some()
                 || args.filters_list()
                 || names.is_empty()
                     && !args.signing.delete
@@ -897,7 +904,11 @@ pub fn run(
                     && !args.signing.sign
                     && args.signing.local_user.is_none()
             {
-                if args.output.format.is_some()
+                let lines_format = args.output.lines.filter(|&n| n > 0).map(|n| {
+                    format!("%(align:15,left)%(refname:strip=2)%(end) %(contents:lines={n})")
+                });
+                let format = args.output.format.as_deref().or(lines_format.as_deref());
+                if format.is_some()
                     || args.output.ignore_case
                     || args.filters_list()
                     || !args.filters.sort.is_empty()
@@ -907,11 +918,7 @@ pub fn run(
                         &crate::ref_format::Listing {
                             options: None,
                             source: rgit_core::ref_format::RefSource::Tags,
-                            format: args
-                                .output
-                                .format
-                                .as_deref()
-                                .unwrap_or("%(refname:strip=2)"),
+                            format: format.unwrap_or("%(refname:strip=2)"),
                             filters: &args.filters,
                             ignore_case: args.output.ignore_case,
                             count: None,
@@ -1238,6 +1245,14 @@ fn stash(
         if options.patch && (options.all || options.include_untracked) {
             return Err("cannot combine --patch with --include-untracked or --all".into());
         }
+        if options.staged && (options.all || options.include_untracked) {
+            return Err(crate::PathspecReport {
+                message: "Can't use --staged and --include-untracked or --all at the same time"
+                    .into(),
+                code: 1,
+            }
+            .into());
+        }
         let specs = if paths.is_empty() {
             Vec::new()
         } else {
@@ -1264,7 +1279,9 @@ fn stash(
         } else {
             local.push_stash_paths(
                 message,
-                if options.all {
+                if options.staged {
+                    StashFiles::Staged
+                } else if options.all {
                     StashFiles::All
                 } else if options.include_untracked {
                     StashFiles::Untracked
@@ -1277,6 +1294,28 @@ fn stash(
                 &specs,
             )
         };
+        if let Err(error) = &result {
+            if error.no_staged_changes() {
+                return Err(crate::PathspecReport {
+                    message: error.to_string(),
+                    code: 128,
+                }
+                .into());
+            }
+            if let Some((summary, path)) = error.staged_stash_conflict() {
+                out.write_all(b"Saved working directory and index state ")?;
+                out.write_all(summary)?;
+                out.write_all(b"\n")?;
+                return Err(crate::PathspecReport {
+                    message: format!(
+                        "error: {}: patch does not apply\nCannot remove worktree changes",
+                        rgit_core::BStr::new(path)
+                    ),
+                    code: 128,
+                }
+                .into());
+            }
+        }
         if let Err(rgit_core::Error::Other(error)) = &result
             && let Some(rgit_core::write::StashPathspecNoMatch(items)) = error.downcast_ref()
         {
@@ -1321,6 +1360,7 @@ fn stash(
         && (top.file.pathspec_from_file.is_some()
             || top.file.pathspec_file_nul
             || top.patch
+            || top.staged
             || top.all
             || top.include_untracked
             || top.message.is_some()
