@@ -27,6 +27,12 @@ pub struct CheckMailmap {
     contacts: Vec<OsString>,
 }
 
+pub(crate) fn report_mailmap_link(map: &Mailmap) {
+    if map.skipped_symlink() {
+        diagnostic!("error: unable to open mailmap at .mailmap: Too many levels of symbolic links");
+    }
+}
+
 pub fn check_mailmap(
     args: &CheckMailmap,
     directory: &Path,
@@ -38,6 +44,7 @@ pub fn check_mailmap(
     }
     let repo = Repository::discover_history(directory)?;
     let map = Mailmap::from_config(&repo, directory, overrides, None, None)?;
+    report_mailmap_link(&map);
     let mut emit = |input: &[u8]| -> Result<()> {
         out.write_all(&map.resolve(Contact::from_argument(input)).display(true))?;
         writeln!(out)?;

@@ -188,27 +188,29 @@ impl PrettyArgs {
         } else {
             None
         };
-        let mailmap = if filter_identity
+        let identities = filter_identity
             || matches!(
                 layout,
                 Layout::Short | Layout::Medium | Layout::Full | Layout::Fuller
-            ) {
-            Mailmap::from_config(repo, directory, overrides, enabled, Some(b"log.mailmap"))?
-        } else {
-            Mailmap::default()
-        };
+            );
+        let mailmap =
+            Mailmap::from_settings(repo, settings, enabled, Some(b"log.mailmap"), identities)?;
         let canonical = if matches!(layout, Layout::Template { text, .. } if text.windows(3).any(|bytes| matches!(bytes, b"%aN" | b"%aE" | b"%cN" | b"%cE" | b"%aL" | b"%cL")))
         {
-            Some(Mailmap::from_config(
+            Some(Mailmap::from_settings(
                 repo,
-                directory,
-                overrides,
+                settings,
                 Some(true),
                 None,
+                true,
             )?)
         } else {
             None
         };
+        crate::metadata_cli::report_mailmap_link(&mailmap);
+        if let Some(map) = &canonical {
+            crate::metadata_cli::report_mailmap_link(map);
+        }
         let configured = |name| {
             crate::external_git::setting(settings, b"i18n", None, name)
                 .and_then(|s| s.entry.value.as_deref())
