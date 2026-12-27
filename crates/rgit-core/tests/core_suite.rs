@@ -64,3 +64,4 @@ mod wave4_sequencer_worktree;
 mod wave5_carryovers_cli_flags;
 mod wave5_index_submodules;
 mod wave5_perf_cliffs;
+mod wave6_history_pretty;

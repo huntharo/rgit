@@ -229,6 +229,7 @@ mod wave5_carryovers_cli_flags;
 mod wave5_index_submodules;
 mod wave5_perf_cliffs;
 mod wave6_dst;
+mod wave6_history_pretty;
 mod wave6_mbt;
 mod wave6_parity;
 mod wave6_parsers;
