@@ -61,10 +61,8 @@ impl Repository {
                 ..
             }
         );
-        if !plumbing {
-            for entry in view.iter() {
-                check_index_entry(entry, hash)?;
-            }
+        for entry in view.iter() {
+            check_index_entry(entry, hash)?;
         }
         let mut cache = Cache::read(&view, hash).unwrap_or_default();
         cache.bind(view.iter());

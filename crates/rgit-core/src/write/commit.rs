@@ -1216,6 +1216,7 @@ impl Repository {
         let mut batch = TreeBatch::default();
         let mut stack = vec![TreeLevel::default()];
         for &(path, mode, id) in files {
+            check_gitlink(mode, id)?;
             let (directory, name) = split_name(path);
             while stack.len() > 1 {
                 let open = stack[stack.len() - 1].path;
@@ -1495,6 +1496,15 @@ fn check_index_entry(
         return Err(Error::UnsupportedCapability(
             "object ID of a different hash algorithm",
         ));
+    }
+    check_gitlink(entry.mode, entry.id)
+}
+
+// Unlike a blob, a gitlink never goes through superproject object lookup.
+// The null ID is a deletion marker and cannot name a commit in any child.
+fn check_gitlink(mode: u32, id: ObjectId) -> Result<(), Error> {
+    if mode == 0o160000 && id.is_null() {
+        return Err(crate::inspection::store_corrupt("null gitlink object ID"));
     }
     Ok(())
 }

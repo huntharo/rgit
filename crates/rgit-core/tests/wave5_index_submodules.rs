@@ -258,3 +258,41 @@ fn submodule_preflight_checks_final_protocol_before_creating_directories() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn null_gitlink_is_refused_before_writing_even_with_missing_ok() -> Result {
+    for format in FORMATS {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main", "--object-format", format])?;
+        pin(root, format)?;
+        let repo = Repository::discover(root)?;
+        let index = root.join(".git/index");
+        let mut bytes = fs::read(&index)?;
+        // Replace only the first row's ID and use the omitted-checksum marker.
+        let width = repo.object_hash().byte_len();
+        let end = bytes.len() - width;
+        let id = &mut bytes[12 + 40..12 + 40 + width];
+        assert!(id.iter().all(|&b| b == 0x11));
+        id.fill(0);
+        bytes[end..].fill(0);
+        fs::write(&index, &bytes)?;
+        let before = git(root, &["count-objects"])?.stdout;
+        for missing_ok in [false, true] {
+            let error = repo
+                .write_tree(missing_ok, None)
+                .err()
+                .ok_or("accepted null gitlink")?;
+            assert!(error.to_string().contains("null gitlink"));
+        }
+        let error = repo
+            .commit(&request(true))
+            .err()
+            .ok_or("accepted null gitlink")?;
+        assert!(error.to_string().contains("null gitlink"));
+        assert_eq!(git(root, &["count-objects"])?.stdout, before);
+        assert_eq!(fs::read(index)?, bytes);
+        assert!(!root.join(".git/refs/heads/main").exists());
+    }
+    Ok(())
+}
