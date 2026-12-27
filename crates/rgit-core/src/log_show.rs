@@ -624,7 +624,12 @@ impl Repository {
         let Some(filter) = filter else {
             let mut entries = match self.bounded_history(revisions, &options, mailmap)? {
                 Some(entries) => entries,
-                None => self.history_filtered_with_mailmap(revisions, &options, mailmap)?,
+                None => self.history_filtered_for_log(
+                    revisions,
+                    &options,
+                    mailmap,
+                    merge == MergeDiff::Separate,
+                )?,
             };
             if merge == MergeDiff::Separate && style != HistoryDiff::None {
                 let mut sections = Vec::with_capacity(entries.len());
@@ -676,7 +681,12 @@ impl Repository {
         // Double only the ordinary walk prefix. Boundary rows are extra output
         // and --reverse caps its input before applying the status filter.
         let mut entries = 'prefix: loop {
-            let rows = self.history_filtered_with_mailmap(revisions, &options, mailmap)?;
+            let rows = self.history_filtered_for_log(
+                revisions,
+                &options,
+                mailmap,
+                merge == MergeDiff::Separate,
+            )?;
             let is_boundary =
                 |entry: &HistoryEntry| options.walk.boundary && entry.mark == Some(b'-');
             let candidates = rows.iter().filter(|row| !is_boundary(row)).count();
@@ -875,6 +885,40 @@ impl Repository {
         abbreviation: Option<usize>,
         merge: MergeDiff,
     ) -> Result<CommitDiff, Error> {
+        // Directory damage, like --stat, compares the merge to its
+        // first parent. Only the patch intersects all parent changes.
+        if let HistoryDiff::Dirstat { mode, stat, patch } = selection.style {
+            let mut diff = self
+                .selected_commit_diff(
+                    entry.id,
+                    &entry.display_parents[..1],
+                    &ShowDiff {
+                        style: HistoryDiff::Dirstat {
+                            mode,
+                            stat,
+                            patch: false,
+                        },
+                        ..*selection
+                    },
+                    abbreviation,
+                    Default::default(),
+                )?
+                .diff;
+            if patch {
+                let combined = self.log_combined_diff(
+                    entry,
+                    &ShowDiff {
+                        style: HistoryDiff::Patch,
+                        ..*selection
+                    },
+                    abbreviation,
+                    merge,
+                )?;
+                diff.patch = combined.patch;
+                diff.combined = combined.combined;
+            }
+            return Ok(diff);
+        }
         if merge != MergeDiff::FullCombined
             || !matches!(selection.style, HistoryDiff::Patch | HistoryDiff::StatPatch)
         {

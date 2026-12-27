@@ -82,6 +82,11 @@ pub(super) fn expand(
             after = number.saturating_add(scan.query.after).saturating_add(1);
             in_body = whole;
         } else if number < after || (in_body && !blank) {
+            // Git for Windows omits a terminal empty line from trailing
+            // function context. Selected lines above are never suppressed.
+            if cfg!(windows) && offset == data.len() && raw == b"\n" {
+                break;
+            }
             // Defer blank lines until a following body line confirms
             // they are internal. Explicit -A context is unconditional.
             if in_body {

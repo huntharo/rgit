@@ -777,6 +777,11 @@ impl<'a> ReverseChildren<'a> {
         let Some(bottom) = rows.position(start.oid()) else {
             return Ok(None);
         };
+        // Loading an unindexed tip would admit all its secondary parents.
+        // The object walk follows only the requested chain and stops at A.
+        if first_parent && rows.position(end.oid()).is_none() {
+            return Ok(None);
+        }
         let Some((graph, top)) = LogGraph::checked_tip(rows, end, objects)? else {
             return Ok(None);
         };

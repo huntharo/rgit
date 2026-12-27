@@ -658,3 +658,108 @@ fn seeded_projection_merge_and_filter_oracle() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn review_gitlink_keeps_the_existing_module_directory() -> Result {
+    let dir = init("sha1", "files")?;
+    let root = dir.path();
+    git(root, &["switch", "-qc", "nested"])?;
+    fs::create_dir(root.join("d"))?;
+    fs::write(root.join("d/old"), b"tracked")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "directory"])?;
+    git(root, &["switch", "-q", "main"])?;
+    let pin = git(root, &["rev-parse", "nested"])?;
+    let oid = std::str::from_utf8(&pin.stdout)?.trim();
+    git(
+        root,
+        &["update-index", "--add", "--cacheinfo", "160000", oid, "d"],
+    )?;
+    git(root, &["commit", "-qm", "module"])?;
+    for driver in ["git", "rgit"] {
+        git(root, &["switch", "-q", "nested"])?;
+        if driver == "git" {
+            git(root, &["switch", "main"])?;
+        } else {
+            ok(root, &["switch", "main"])?;
+        }
+        assert!(root.join("d").is_dir(), "{driver}");
+        assert!(!root.join("d/old").exists());
+        assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn review_pruning_denied_leaves_empty_directory_and_finishes_switch() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = init("sha256", "files")?;
+    let root = dir.path();
+    dirside(root)?;
+    let parent = root.join("item");
+    let original = parent.metadata()?.permissions();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555))?;
+    if fs::create_dir(parent.join("probe")).is_ok() {
+        fs::set_permissions(parent, original)?;
+        eprintln!("skipped permission denial: process can write to a read-only directory");
+        return Ok(());
+    }
+    let result = rgit(root, &["switch", "main"]);
+    fs::set_permissions(parent, original)?;
+    let out = result?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(root.join("item/sub").is_dir());
+    assert!(!root.join("item/sub/file").exists());
+    assert_eq!(git(root, &["branch", "--show-current"])?.stdout, b"main\n");
+    assert!(
+        git(root, &["diff", "--cached", "--name-only"])?
+            .stdout
+            .is_empty()
+    );
+    assert!(!root.join(".git/checkout-projection.rgit").exists());
+    Ok(())
+}
+
+#[test]
+fn review_custom_merge_reflog_action() -> Result {
+    for refs in ["files", "reftable"] {
+        let dir = init("sha1", refs)?;
+        let root = dir.path();
+        merge_fixture(root)?;
+        for args in [
+            &["merge", "feat"][..],
+            &["merge", "--no-ff", "-m", "test", "feat"],
+        ] {
+            let custom = "custom integration";
+            let out = git_command(root)
+                .env("GIT_REFLOG_ACTION", custom)
+                .args(args)
+                .output()?;
+            assert!(out.status.success(), "{out:?}");
+            let expected = merge_logs(root)?;
+            git(root, &["reset", "--hard", "-q", "base"])?;
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+            cmd.current_dir(root)
+                .args(args)
+                .env("GIT_REFLOG_ACTION", custom)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", root.join("unused"));
+            let out = crate::support::in_process(&cmd, b"")?;
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(merge_logs(root)?, expected, "{refs} {args:?}");
+            git(root, &["reset", "--hard", "-q", "base"])?;
+            #[cfg(all(debug_assertions, feature = "failpoints"))]
+            {
+                let out = cmd
+                    .env("RGIT_FAILPOINT", "integration.after-index:error")
+                    .output()?;
+                crate::lifecycle_support::crash::expect_injected(&out, "integration.after-index")?;
+                ok(root, &["merge", "--continue"])?;
+                assert_eq!(merge_logs(root)?, expected, "{refs} recovery");
+                git(root, &["reset", "--hard", "-q", "base"])?;
+            }
+        }
+    }
+    Ok(())
+}

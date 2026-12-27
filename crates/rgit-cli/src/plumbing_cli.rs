@@ -1616,7 +1616,14 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     if !revisions.is_empty() && (args.input.cached || args.input.untracked) {
         return Err("grep tree operands cannot be combined with --cached or --untracked".into());
     }
-    let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+    let attributes =
+        if args.input.no_index && (args.input.show_function || args.input.function_context) {
+            crate::external_git::discover(directory)?.filter(|repo| repo.work_dir().is_some())
+        } else {
+            None
+        };
+    let settings =
+        crate::external_git::settings(directory, repo.as_ref().or(attributes.as_ref()), overrides)?;
     let setting = |section, name| {
         crate::external_git::setting(&settings, section, None, name).map(|s| &s.entry)
     };
@@ -1825,7 +1832,17 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         };
         repo.grep_with_options(&query, source, &options, visit)?
     } else {
-        rgit_core::grep::no_index_with_options(directory, &query, &options, visit)?
+        let prefix = attributes
+            .as_ref()
+            .map(|repo| worktree_prefix(repo, directory))
+            .transpose()?;
+        rgit_core::grep::no_index_with_attributes(
+            directory,
+            &query,
+            &options,
+            attributes.as_ref().zip(prefix.as_deref()),
+            visit,
+        )?
     };
     out.flush()?;
     Ok(u8::from(!found))

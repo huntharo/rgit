@@ -376,3 +376,97 @@ fn large_graph_named_pages_skip_the_graph_but_date_order_checks_it() -> Result {
     );
     Ok(())
 }
+
+fn stale_graph(n: usize) -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    build(root, 12)?;
+    let mut stream = Vec::new();
+    for i in 1..=n {
+        writeln!(
+            stream,
+            "commit refs/heads/side\nmark :{i}\ncommitter A <a@a> {} +0000\ndata 1\nx",
+            1700000100 + i
+        )?;
+        if i == 1 {
+            writeln!(stream, "from refs/heads/main")?;
+        }
+        writeln!(stream)?;
+    }
+    writeln!(
+        stream,
+        "commit refs/heads/merged\ncommitter A <a@a> 1800000000 +0000\ndata 1\nm\nfrom refs/heads/main\nmerge :{n}\n"
+    )?;
+    let mut child = git_command(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("fast-import stdin")?
+        .write_all(&stream)?;
+    assert!(child.wait()?.success());
+    git(root, &["tag", "close", "side~1"])?;
+    // Count the same work whether or not fast-import unpacked a small pack.
+    git(root, &["repack", "-ad"])?;
+    Ok(dir)
+}
+
+#[test]
+fn review_reverse_first_parent_skips_unindexed_side_branch() -> Result {
+    for n in [32, 64, 128] {
+        let dir = stale_graph(n)?;
+        let repo = Repository::discover_history(dir.path())?;
+        let expected = repo.resolve(BStr::new("merged"))?;
+        reset_hotpath_counters();
+        let result = repo.blame_with_options(
+            Some(BStr::new("main..merged")),
+            b"f",
+            &BlameOptions {
+                reverse: true,
+                first_parent: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(result.origins[result.lines[0].origin].id, expected);
+        let work = hotpath_counters();
+        eprintln!(
+            "blame side={n} packed={} reads={}",
+            work.pack_record_reads, work.odb_commit_reads
+        );
+        assert!(
+            (1..=16).contains(&work.pack_record_reads) && work.odb_commit_reads <= 16,
+            "{work:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn review_describe_stops_near_tip_above_stale_graph() -> Result {
+    for n in [32, 64, 128] {
+        let dir = stale_graph(n)?;
+        let repo = Repository::discover_history(dir.path())?;
+        reset_hotpath_counters();
+        let result = repo.describe(
+            Some(BStr::new("side")),
+            &DescribeOptions {
+                tags: true,
+                patterns: &[BStr::new("close")],
+                ..Default::default()
+            },
+        )?;
+        assert!(result.starts_with(b"close-1-g"));
+        let work = hotpath_counters();
+        eprintln!(
+            "describe side={n} packed={} reads={}",
+            work.pack_record_reads, work.odb_commit_reads
+        );
+        assert!(
+            (1..=12).contains(&work.pack_record_reads) && work.odb_commit_reads <= 12,
+            "{work:?}"
+        );
+    }
+    Ok(())
+}

@@ -429,7 +429,9 @@ identity change during publication, remain fatal. Diagnostics can differ.
 After removing tracked leaves, the checkout plan prunes observed empty
 ancestors from the bottom up (PWR-1069, PWR-1072). It rechecks directory
 identity, uses nonrecursive removal and keeps directories with ignored or
-untracked entries. A directory-to-file replacement that would remove the
+untracked entries. Destination gitlinks keep their directories. A permission
+denial during optional removal leaves the empty directory in place and
+checkout continues. A directory-to-file replacement that would remove the
 invocation directory fails before publication. This protection extends to
 the effective `-C` directory and its ancestors even where Git allows the
 replacement.
@@ -595,24 +597,30 @@ command.
 ## Linux history queries (PWR-1070, PWR-1073, PWR-1074)
 
 - `blame --reverse A..B` inverts the relevant parent edges down to the
-  generation of A. `name-rev --tags --annotate-stdin` resumes one shared
+  generation of A. With `--first-parent`, an unindexed tip follows only
+  first-parent edges even above a stale graph. `name-rev --tags --annotate-stdin` resumes one shared
   traversal when later input needs older commits. `--stdin` is the
   deprecated spelling and prints the Git 2.56 warning. Without generation
   data, streaming annotation has no safe timestamp cutoff.
 - `describe --tags --match=<pattern>` can count distant ancestors by graph
-  position, with object coverage checks. On large graphs a short search
-  can finish using commit objects alone.
+  position, with object coverage checks. A short object search can finish
+  before loading a large graph or walking an unindexed history above a
+  small graph.
 - Small unfiltered `log -n` pages at one named tip can skip a large
   commit-graph, including with `--decorate-refs`, `--pretty=raw` and
   `--date=format:<format>`. `--date-order` uses verified generation data
   when available. Graph verification still reads the selected graph
   linearly. Sparse pack index lookups avoid scanning the full name table.
 - With a requested diff, `log -m` compares a merge separately with each
-  parent. Only changed comparisons get sections. An unfiltered merge with
+  parent. `-S`, `-G` and `--find-object` check the parent comparisons
+  before counting a merge against the page limit. Only matching comparisons
+  get sections. An unfiltered merge with
   no changes retains one header. The count limit applies to commits and
   filtered decorations repeat on every section. `--first-parent` restricts
   the comparison to the first parent. The last of `-m`, `-c` (combined)
-  and `--cc` (dense combined) selects the merge format.
+  and `--cc` (dense combined) selects the merge format. Combined log
+  output computes `--dirstat` against the first parent and preserves
+  the combined patch when requested.
 
 ## Linux history and worktree queries (PWR-1063–PWR-1068)
 
@@ -1747,7 +1755,8 @@ A merge records its remaining target names and the fast-forward or
 strategy action in the HEAD and branch reflogs when logging is enabled
 (PWR-1071). This includes ort, recursive, ours, octopus, subtree and
 resolve, with an in-index action for trivial resolve or octopus merges.
-Publication recovery retains the original action across files and
+`GIT_REFLOG_ACTION` can replace the default `merge <targets>` prefix.
+Publication recovery retains the normalized action across files and
 reftable. Completing a stopped merge uses `commit (merge)` and the
 message subject.
 
@@ -4515,6 +4524,10 @@ patch. `--color-moved` classifies lines within each displayed patch.
 `grep -p` or `--show-function` includes the preceding function heading.
 `-W` or `--function-context` expands matches to the enclosing function.
 Both reuse the path's diff heading rules and coalesce overlapping context.
+Inside a worktree, `--no-index` can use those rules even for untracked
+files below the current directory. It still selects paths from disk.
+Like Git for Windows, Windows omits a final empty line from trailing
+function context.
 With `-W -o`, only matching spans print, while context still affects
 separators (PWR-1073).
 
@@ -4591,12 +4604,18 @@ text patches keep the abbreviated IDs unless `--full-index` is given.
 `--name-only` and `--name-status` refuse `-p` and `--stat`, and
 `--patch-with-raw` and `--patch-with-stat` are refused where C Git accepts
 them. `diff --compact-summary` implies a diffstat and includes creation,
-deletion and mode labels in the name column (PWR-1073).
+deletion and mode labels in the name column (PWR-1073). For combined
+comparisons, the compact summary compares against the first parent
+independently of the combined patch.
 
 `diff --color-words[=<regex>]` selects colored word output. An explicit
 expression uses the bounded extended matcher and overrides the path's
-word driver. Later color switches can disable ANSI escapes while retaining
-word grouping. Without an expression, `--word-diff` and `--color-words`
+word driver. The matcher shares suffix work within each line and preserves
+character boundaries on valid UTF-8 lines in a UTF-8 locale. An empty
+expression matches no words on Linux and Windows. macOS rejects it
+as invalid, matching the local Git implementation. A following
+`--word-diff=porcelain` colors changed runs including their prefixes.
+Later color switches can disable ANSI escapes while retaining word grouping. Without an expression, `--word-diff` and `--color-words`
 recognize the built-in `cpp`, `rust` and `dts` word boundaries. Other
 drivers and configured word patterns still use whitespace, so tokenization
 can differ from Git (PWR-1015).

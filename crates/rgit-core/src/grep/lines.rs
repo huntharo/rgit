@@ -870,10 +870,7 @@ mod tests {
         let scan = Scan {
             revision: &[],
             prefix: &[],
-            attributes: crate::grep::AttributeSource {
-                repo: None,
-                index: None,
-            },
+            attributes: Default::default(),
             query: &query,
             options: &options,
             patterns: &patterns,

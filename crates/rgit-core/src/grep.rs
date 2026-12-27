@@ -278,7 +278,14 @@ impl Repository {
                 },
             )?;
             paths.extend(others);
-            search.worktree(&root, paths, Some(self))?;
+            search.worktree(
+                &root,
+                paths,
+                AttributeSource {
+                    repo: Some(self),
+                    ..Default::default()
+                },
+            )?;
         } else if query.revisions.is_empty() {
             search.repository(self, source, &[], None, &[], 0)?;
         } else {
@@ -304,6 +311,18 @@ pub fn no_index_with_options(
     directory: &Path,
     query: &Query<'_>,
     options: &Options<'_>,
+    visit: impl FnMut(Matches) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    no_index_with_attributes(directory, query, options, None, visit)
+}
+
+/// Use the enclosing worktree and directory prefix for function drivers
+/// only. Candidate paths and displayed names stay relative to `directory`.
+pub fn no_index_with_attributes(
+    directory: &Path,
+    query: &Query<'_>,
+    options: &Options<'_>,
+    attributes: Option<(&Repository, &[u8])>,
     mut visit: impl FnMut(Matches) -> Result<(), Error>,
 ) -> Result<bool, Error> {
     let mut search = Search::new(query, options, &mut visit, current_stats())?;
@@ -313,7 +332,14 @@ pub fn no_index_with_options(
         .filter(|entry| matches!(entry.kind, Kind::File { .. }))
         .map(|entry| entry.path)
         .collect();
-    search.worktree(&root, paths, None)?;
+    let source = attributes
+        .map(|(repo, prefix)| AttributeSource {
+            repo: Some(repo),
+            index: None,
+            prefix,
+        })
+        .unwrap_or_default();
+    search.worktree(&root, paths, source)?;
     Ok(search.found)
 }
 
@@ -650,6 +676,7 @@ fn partition_by_dir<'a, 'p>(mut items: &'a [Item<'p>], target: usize) -> Vec<&'a
 struct AttributeSource<'a> {
     repo: Option<&'a Repository>,
     index: Option<&'a IndexView>,
+    prefix: &'a [u8],
 }
 
 #[derive(Default)]
@@ -814,6 +841,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             attributes = AttributeSource {
                 repo: Some(repo),
                 index: Some(&index),
+                prefix: &[],
             };
             Rows::Index(&index)
         };
@@ -902,7 +930,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         &mut self,
         root: &Anchor,
         paths: BTreeSet<Vec<u8>>,
-        repo: Option<&Repository>,
+        attributes: AttributeSource<'_>,
     ) -> Result<(), Error> {
         let mut selected = Vec::new();
         for path in &paths {
@@ -911,7 +939,6 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             }
         }
         let reader = Reader::Worktree(root, WorktreeDirCache::new(root));
-        let attributes = AttributeSource { repo, index: None };
         self.search_items(reader, &[], &[], &selected, attributes)?;
         Ok(())
     }
@@ -1188,7 +1215,14 @@ impl Scanner<'_, '_> {
             &self.data[..len],
             |data| {
                 if let Some(headings) = headings {
-                    let attrs = headings.for_path(item.path)?;
+                    let full;
+                    let path = if scan.attributes.prefix.is_empty() {
+                        item.path
+                    } else {
+                        full = [scan.attributes.prefix, b"/", item.path].concat();
+                        &full
+                    };
+                    let attrs = headings.for_path(path)?;
                     let binary = scan.query.binary != Binary::Text
                         && attrs
                             .binary

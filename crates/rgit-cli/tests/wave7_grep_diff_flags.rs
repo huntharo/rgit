@@ -320,3 +320,41 @@ fn compact_and_word_diff_work_scales_with_changed_files() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn review_no_index_uses_repository_drivers_for_untracked_files() -> Result {
+    let dir = repository("sha1")?;
+    let root = dir.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(root.join(".gitattributes"), "src/*.py diff=python\n")?;
+    fs::write(
+        root.join("src/code.py"),
+        "class Example:\n    def one(self):\n        hit()\n\n    def two(self):\n        pass\n",
+    )?;
+    for cwd in [root, &root.join("src")] {
+        for arg in ["-pn", "-Wn"] {
+            same(cwd, &["grep", "--no-index", arg, "hit"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn review_color_words_porcelain_runs_include_the_prefix() -> Result {
+    let dir = repository("sha256")?;
+    let root = dir.path();
+    fs::write(root.join("a"), "old value\nremoved\ncontext\n")?;
+    git(root, &["add", "a"])?;
+    fs::write(root.join("a"), "new value\nadded\ncontext\n")?;
+    same(root, &["diff", "--color-words", "--word-diff=porcelain"])?;
+    same(
+        root,
+        &[
+            "diff",
+            "--color-words",
+            "--word-diff=porcelain",
+            "--no-color",
+        ],
+    )?;
+    Ok(())
+}

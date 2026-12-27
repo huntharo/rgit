@@ -279,11 +279,19 @@ impl MergeStrategy {
         }
     }
 
-    fn reflog(self, heads: &[(Oid, &[u8])], fast_forward: bool, trivial: bool) -> Vec<u8> {
-        let mut action = b"merge".to_vec();
-        for (_, name) in heads {
-            action.push(b' ');
-            action.extend_from_slice(name);
+    fn reflog(
+        self,
+        heads: &[(Oid, &[u8])],
+        fast_forward: bool,
+        trivial: bool,
+        prefix: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut action = prefix.unwrap_or(b"merge").to_vec();
+        if prefix.is_none() {
+            for (_, name) in heads {
+                action.push(b' ');
+                action.extend_from_slice(name);
+            }
         }
         if fast_forward {
             action.extend_from_slice(b": Fast-forward");
@@ -312,6 +320,8 @@ impl MergeStrategy {
 /// Options for `merge` beyond the fast-forward policy.
 #[derive(Clone, Debug, Default)]
 pub struct MergeSettings {
+    /// Caller-supplied prefix for the merge reflog message.
+    pub reflog_action: Option<Vec<u8>>,
     pub signoff: bool,
     /// An empty prefix requests automatic subtree alignment.
     pub subtree: Option<Vec<u8>>,
@@ -811,7 +821,12 @@ impl Repository {
                 .merge_bases
                 .as_ref()
                 .is_some_and(|bases| bases.len() == 1);
-        state.label = settings.strategy.reflog(&remaining, fast_forward, trivial);
+        state.label = super::refs::normalize_reflog_message(&settings.strategy.reflog(
+            &remaining,
+            fast_forward,
+            trivial,
+            settings.reflog_action.as_deref(),
+        ));
         history.begin_prepared(&mut state, plan)
     }
 

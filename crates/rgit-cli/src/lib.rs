@@ -2817,6 +2817,11 @@ fn run_command(
                 }
             }
             let mut merge_settings = rgit_core::write::MergeSettings {
+                reflog_action: rgit_core::environment::var_os("GIT_REFLOG_ACTION")
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(|bytes| bytes.to_vec()),
                 signoff,
                 subtree,
                 strategy: strategy

@@ -227,3 +227,43 @@ fn word_regex_agrees_with_whitespace_driver_and_bounds_repeated_search() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn review_long_word_suffixes_share_work() -> Result {
+    use rgit_core::grep::WordRegex;
+    for n in [128, 256, 512, 32768] {
+        let mut re = WordRegex::compile(b"a.*z|a", false)?;
+        let text = vec![b'a'; n];
+        let result = re.segments(b"", &text, None)?;
+        assert_eq!(result, [rgit_core::diff_options::WordSegment::Added(text)]);
+        eprintln!("{n} bytes: {} transitions", re.work());
+        assert!(
+            (n..=20 * n).contains(&re.work()),
+            "n={n}, work={}",
+            re.work()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn review_utf8_compound_words_keep_character_boundaries() -> Result {
+    use rgit_core::diff_options::WordSegment::{Added, Common, Removed};
+    use rgit_core::grep::WordRegex;
+    for (before, after) in [("é", "ê"), ("駅", "馬"), ("🐈", "🐉")] {
+        let old = format!("a{before}");
+        let new = format!("a{after}");
+        for expr in [b".|x".as_slice(), b"(.)", b"[^x]", b"."] {
+            let mut re = WordRegex::compile(expr, true)?;
+            assert_eq!(
+                re.segments(old.as_bytes(), new.as_bytes(), None)?,
+                [
+                    Common(b"a".to_vec()),
+                    Removed(before.as_bytes().to_vec()),
+                    Added(after.as_bytes().to_vec())
+                ]
+            );
+        }
+    }
+    Ok(())
+}

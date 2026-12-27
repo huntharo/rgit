@@ -452,3 +452,102 @@ fn sparse_pages_and_stdin_bound_work_by_the_requested_prefix() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn review_separate_parent_pickaxe_before_pagination() -> Result {
+    let dir = init("sha1")?;
+    let root = dir.path();
+    merge(root)?;
+    let id = git(root, &["rev-parse", "HEAD:lib/b"])?;
+    let object = format!("--find-object={}", std::str::from_utf8(&id.stdout)?.trim());
+    for graph in [false, true] {
+        if graph {
+            git(root, &["commit-graph", "write", "--reachable"])?;
+        }
+        for filter in ["-Sb", "-G^b$", &object, "-Safter"] {
+            for mode in ["--name-only", "--name-status", "-p"] {
+                same(root, &["log", "-m", "-n", "1", filter, mode, "--format=%H"])?;
+            }
+        }
+        same(
+            root,
+            &[
+                "log",
+                "-m",
+                "-n1",
+                "--topo-order",
+                "-G^b$",
+                "--name-only",
+                "--format=%H",
+            ],
+        )?;
+        same(
+            root,
+            &[
+                "log",
+                "-m",
+                "-n1",
+                "-G^b$",
+                "--name-only",
+                "--format=%H",
+                "--",
+                "lib",
+            ],
+        )?;
+        same(
+            root,
+            &[
+                "log",
+                "-m",
+                "-Safter",
+                "--diff-filter=M",
+                "--name-status",
+                "--format=%H",
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn review_combined_directory_stats_and_patch() -> Result {
+    let dir = init("sha256")?;
+    let root = dir.path();
+    merge(root)?;
+    for mode in ["-c", "--cc"] {
+        for stat in [
+            "--dirstat=files,0",
+            "--dirstat=lines,0",
+            "--dirstat=changes,0",
+        ] {
+            same(root, &["log", "-n", "1", mode, stat, "-p", "--format=%H"])?;
+            same(
+                root,
+                &["log", "-n", "1", mode, stat, "--stat", "--format=%H"],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn review_combined_compact_summary_uses_first_parent() -> Result {
+    let dir = init("sha1")?;
+    let root = dir.path();
+    merge(root)?;
+    same(root, &["diff", "--compact-summary", "HEAD^!"])?;
+    same(root, &["diff", "-p", "--compact-summary", "HEAD^!"])?;
+    same(
+        root,
+        &[
+            "diff",
+            "--compact-summary",
+            "HEAD",
+            "HEAD^1",
+            "HEAD^2",
+            "--",
+            "lib",
+        ],
+    )?;
+    Ok(())
+}

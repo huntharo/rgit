@@ -911,6 +911,56 @@ fn required_literals_are_in_every_match() {
     }
 }
 
+struct HistoryPickaxe {
+    change: ChangeFilter,
+    separate: bool,
+}
+
+impl HistoryPickaxe {
+    // Admit the commit as soon as any comparison matches. The formatter
+    // selects individual parent sections only for commits on the page.
+    fn select(
+        &mut self,
+        changes: &mut TreeChanges,
+        pair: &mut Changes,
+        parents: impl ExactSizeIterator<Item = Result<ObjectId, Error>>,
+        tree: ObjectId,
+        specs: &crate::pathspec::Pathspecs<'_>,
+        options: &HistoryOptions<'_>,
+    ) -> Result<bool, Error> {
+        if !self.separate || parents.len() < 2 {
+            *pair = self.change.filter(
+                &mut changes.objects,
+                std::mem::take(pair),
+                options.pickaxe_all,
+            )?;
+            return Ok(!pair.is_empty());
+        }
+        for parent in parents {
+            let mut pair = changes.between_listing(
+                Some(parent?),
+                tree,
+                specs,
+                options.show_trees || options.find_object.is_some(),
+            )?;
+            if options.similarity.history_threshold().is_some() {
+                for (path, rename) in changes.renames(&pair)? {
+                    let before = pair.remove(&rename.from).and_then(|row| row.before);
+                    if let Some(after) = pair.get_mut(&path) {
+                        after.before = before;
+                    }
+                }
+            }
+            for row in pair.values() {
+                if self.change.matches(&mut changes.objects, row)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 impl ChangeFilter {
     fn compile(options: &HistoryOptions<'_>) -> Result<Option<Self>, Error> {
         if let Some(id) = options.find_object {
@@ -1089,6 +1139,16 @@ impl Repository {
         options: &HistoryOptions<'_>,
         mailmap: Option<&Mailmap>,
     ) -> Result<Vec<HistoryEntry>, Error> {
+        self.history_filtered_for_log(revisions, options, mailmap, false)
+    }
+
+    pub(crate) fn history_filtered_for_log(
+        &self,
+        revisions: &[&BStr],
+        options: &HistoryOptions<'_>,
+        mailmap: Option<&Mailmap>,
+        separate: bool,
+    ) -> Result<Vec<HistoryEntry>, Error> {
         let paths = options.paths;
         // Like Git, line history implies topological order (PWR-504).
         let walk = &options.walk;
@@ -1117,7 +1177,8 @@ impl Repository {
             ));
         }
         let mut filter = options.filters.compile()?;
-        let mut pickaxe = ChangeFilter::compile(options)?;
+        let mut pickaxe =
+            ChangeFilter::compile(options)?.map(|change| HistoryPickaxe { change, separate });
         let common = self.common_anchor()?;
         let limits = GraphLimits::default();
         let mut overrides = self.parent_overrides(&common, limits)?;
@@ -1720,10 +1781,18 @@ impl Repository {
                 if let Some(step) = step {
                     step.apply(&mut pair, &mut detected);
                 }
-                if let Some(pickaxe) = &mut pickaxe {
-                    pair = pickaxe.filter(&mut changes.objects, pair, options.pickaxe_all)?;
-                }
-                if pickaxe.is_none() && !options.follow || !pair.is_empty() {
+                let matched = match pickaxe.as_mut() {
+                    Some(pickaxe) => pickaxe.select(
+                        &mut changes,
+                        &mut pair,
+                        node.parents.iter().map(|p| Ok(nodes[p].tree)),
+                        node.tree,
+                        &specs,
+                        options,
+                    )?,
+                    None => !options.follow || !pair.is_empty(),
+                };
+                if matched {
                     let (diff, files) = if let Some(trace) = &mut trace {
                         trace
                             .get_mut(&id)
@@ -1888,7 +1957,7 @@ impl Repository {
         order: crate::rev_list::Order,
         specs: &crate::pathspec::Pathspecs<'_>,
         filter: &mut Filter,
-        pickaxe: &mut Option<ChangeFilter>,
+        pickaxe: &mut Option<HistoryPickaxe>,
         mailmap: Option<&Mailmap>,
         limits: GraphLimits,
     ) -> Result<Option<Vec<HistoryEntry>>, Error> {
@@ -1898,7 +1967,7 @@ impl Repository {
         // Without a commit-graph these read the whole history on any path,
         // so the same walk serves them over an empty graph.
         let anywhere = order != crate::rev_list::Order::Default || options.follow;
-        let without_graph = |filter: &mut Filter, pickaxe: &mut Option<ChangeFilter>| {
+        let without_graph = |filter: &mut Filter, pickaxe: &mut Option<HistoryPickaxe>| {
             if !anywhere {
                 return Ok(None);
             }
@@ -2089,7 +2158,7 @@ impl Repository {
         order: crate::rev_list::Order,
         specs: &crate::pathspec::Pathspecs<'_>,
         filter: &mut Filter,
-        pickaxe: &mut Option<ChangeFilter>,
+        pickaxe: &mut Option<HistoryPickaxe>,
         mailmap: Option<&Mailmap>,
         limits: GraphLimits,
     ) -> Result<Option<Vec<HistoryEntry>>, Error> {
@@ -2284,10 +2353,18 @@ impl Repository {
                 if let Some(step) = step {
                     step.apply(&mut pair, &mut detected);
                 }
-                if let Some(pickaxe) = pickaxe.as_mut() {
-                    pair = pickaxe.filter(&mut changes.objects, pair, options.pickaxe_all)?;
-                }
-                if pickaxe.is_none() && !options.follow || !pair.is_empty() {
+                let matched = match pickaxe.as_mut() {
+                    Some(pickaxe) => pickaxe.select(
+                        changes,
+                        &mut pair,
+                        raw_parents.iter().map(|&p| walker.graph.tree(p)),
+                        tree,
+                        specs,
+                        options,
+                    )?,
+                    None => !options.follow || !pair.is_empty(),
+                };
+                if matched {
                     let data = match data {
                         Some(data) => data,
                         None => match walker.commit(pos)? {
@@ -2404,7 +2481,7 @@ impl Repository {
         objects: &mut InspectionObjects,
         changes: &mut TreeChanges,
         filter: &mut Filter,
-        pickaxe: &mut Option<ChangeFilter>,
+        pickaxe: &mut Option<HistoryPickaxe>,
         abbreviations: &mut crate::log_show::Abbreviations,
         mailmap: Option<&Mailmap>,
         limits: GraphLimits,
@@ -2535,10 +2612,22 @@ impl Repository {
                         after.before = before;
                     }
                 }
-                if let Some(pickaxe) = pickaxe.as_mut() {
-                    pair = pickaxe.filter(&mut changes.objects, pair, options.pickaxe_all)?;
-                }
-                if pickaxe.is_none() || !pair.is_empty() {
+                let tree = nodes[&id].tree;
+                let matched = match pickaxe.as_mut() {
+                    Some(pickaxe) => pickaxe.select(
+                        changes,
+                        &mut pair,
+                        all_parents.iter().map(|&p| {
+                            load(p, &mut nodes)?;
+                            Ok(nodes[&p].tree)
+                        }),
+                        tree,
+                        specs,
+                        options,
+                    )?,
+                    None => true,
+                };
+                if matched {
                     let (diff, files) =
                         if classified && options.diff != HistoryDiff::None && pickaxe.is_none() {
                             render_classified_history(

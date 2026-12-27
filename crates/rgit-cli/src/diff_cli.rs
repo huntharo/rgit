@@ -1352,16 +1352,38 @@ impl DiffArgs {
             return Ok(Some(0));
         }
         if stat_only {
-            let stats = repo.combined_tree_stats(
-                BStr::new(revisions[0].as_slice()),
-                &parents,
-                &paths,
-                &request.content,
-            )?;
+            // Compact annotations require the actual mode pairs, including
+            // paths the merge took unchanged from another parent.
+            let compact = self
+                .summaries
+                .compact_summary
+                .then(|| {
+                    repo.diff_report(
+                        DiffSource::Trees(parents[0], BStr::new(&revisions[0])),
+                        &paths,
+                        &DiffRequest {
+                            style: HistoryDiff::Stat,
+                            ..*request
+                        },
+                    )
+                })
+                .transpose()?;
+            let combined;
+            let stats = if let Some(report) = &compact {
+                &report.diff.stats
+            } else {
+                combined = repo.combined_tree_stats(
+                    BStr::new(revisions[0].as_slice()),
+                    &parents,
+                    &paths,
+                    &request.content,
+                )?;
+                &combined
+            };
             let different = !stats.is_empty();
             if !self.output.quiet {
                 if self.summaries.numstat {
-                    for stat in &stats {
+                    for stat in stats {
                         pretty::numstat_counts(out, stat)?;
                         if self.output.nul {
                             write_entry_path(out, &stat.path, true, false)?;
@@ -1371,7 +1393,19 @@ impl DiffArgs {
                         }
                     }
                 }
-                if self.summaries.show_stat() {
+                if let Some(report) = &compact {
+                    let colors = &self.output.colors;
+                    let color = !self.output.nul
+                        && (colors.force
+                            || colors
+                                .color
+                                .mode_from_settings(
+                                    b"diff",
+                                    request.content.config_settings.unwrap_or_default(),
+                                )?
+                                .enabled());
+                    compact_stat(out, report, color, self.stat_limits()?)?;
+                } else if self.summaries.show_stat() {
                     let limits = self.stat_limits()?;
                     pretty::diff_stat(
                         out,
@@ -1384,7 +1418,7 @@ impl DiffArgs {
                     )?;
                 }
                 if self.summaries.shortstat {
-                    pretty::shortstat(out, &stats)?;
+                    pretty::shortstat(out, stats)?;
                 }
                 if self.summaries.patch {
                     let patch = repo.combined_tree_diff(
@@ -2419,24 +2453,30 @@ fn render_word_diff(
                         };
                         for (index, piece) in text.split(|&byte| byte == b'\n').enumerate() {
                             if index > 0 {
-                                if open {
-                                    out.push(b'\n');
-                                }
                                 out.extend_from_slice(b"~\n");
                                 open = false;
                             }
                             if !piece.is_empty() {
-                                if open {
-                                    out.push(b'\n');
+                                let colored = color && prefix != b' ';
+                                if colored {
+                                    out.extend_from_slice(if prefix == b'-' {
+                                        b"\x1b[31m"
+                                    } else {
+                                        b"\x1b[32m"
+                                    });
                                 }
                                 out.push(prefix);
                                 out.extend_from_slice(piece);
+                                out.push(b'\n');
+                                if colored {
+                                    out.extend_from_slice(b"\x1b[m");
+                                }
                                 open = true;
                             }
                         }
                     }
                     if open {
-                        out.extend_from_slice(b"\n~\n");
+                        out.extend_from_slice(b"~\n");
                     }
                 }
             }
@@ -2529,7 +2569,13 @@ fn render_word_diff(
                     }
                     WordDiff::Color | WordDiff::Plain => out.extend_from_slice(&line[1..]),
                     WordDiff::Porcelain => {
-                        out.extend_from_slice(line);
+                        let value = line.strip_suffix(b"\n").unwrap_or(line);
+                        let value = value.strip_suffix(b"\r").unwrap_or(value);
+                        out.extend_from_slice(value);
+                        if color {
+                            out.extend_from_slice(b"\x1b[m");
+                        }
+                        out.extend_from_slice(&line[value.len()..]);
                         if !line.ends_with(b"\n") {
                             out.push(b'\n');
                         }

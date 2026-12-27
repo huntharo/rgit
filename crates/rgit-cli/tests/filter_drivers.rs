@@ -563,7 +563,8 @@ fn native_apfs_live_and_final_unmap_filter_gates() -> Result {
                         .filter_map(|line| line.strip_prefix("RESULT "))
                         .filter_map(|line| line.split_once(' ').map(|(code, _)| code))
                         .collect::<Vec<_>>();
-                    assert_eq!(codes, ["1", "128", "0", "0"], "{transcript}");
+                    // The mapped edit refuses switch during dirty preflight.
+                    assert_eq!(codes, ["1", "1", "0", "0"], "{transcript}");
                     let mapped: Vec<_> = b"work:original\n".iter().map(|byte| byte ^ 1).collect();
                     assert_eq!(git(&root, &["show", "HEAD:mapped"])?.stdout, mapped);
                     assert_eq!(fs::read(root.join("mapped"))?, mapped);

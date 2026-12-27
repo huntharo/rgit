@@ -445,13 +445,20 @@ impl Repository {
         if walk.uses_stored_edges() && self.config_bool("core.commitgraph")? != Some(false) {
             let common = self.common_anchor()?;
             let objects = common.sub(b"objects")?;
-            if WalkGraph::large_base(&objects, self.object_hash())?
-                && let Some(found) = nearest_objects(walk, id, tags, limit, 256)?
-            {
+            let large = WalkGraph::large_base(&objects, self.object_hash())?;
+            if large && let Some(found) = nearest_objects(walk, id, tags, limit, 256)? {
                 return Ok(Some(found));
             }
             if let Some(rows) = WalkGraph::load_deferred(&objects, self.object_hash())? {
                 let result = rows.verified_beside(|_| -> Result<_, Error> {
+                    // Even a tiny graph can have a long unindexed suffix.
+                    // Try the same bounded search before admitting that suffix.
+                    if !large
+                        && rows.position(id.oid()).is_none()
+                        && let Some(found) = nearest_objects(walk, id, tags, limit, 256)?
+                    {
+                        return Ok(Some(Some(found)));
+                    }
                     let mut reader = InspectionObjects::new(self, &common)?;
                     let Some((graph, tip)) = LogGraph::checked_tip(&rows, id, &mut reader)? else {
                         return Ok(None);
