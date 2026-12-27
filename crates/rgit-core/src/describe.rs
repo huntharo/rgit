@@ -1,5 +1,6 @@
 //! Reachable tag descriptions based on commit ancestry.
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use crate::log_show::Person;
 use crate::rev_list::QueryWalk;
@@ -48,13 +49,27 @@ struct DescribeCacheKey {
 /// Caches collected tag maps per `(tags, match, exclude)` set, reuses a single
 /// commit-graph walk, and memoizes formatted descriptions per commit.
 #[derive(Default)]
-pub(crate) struct DescribeCache {
+pub struct DescribeCache {
     walk: Option<QueryWalk>,
     tag_sets: HashMap<TagSetKey, HashMap<ObjectId, Tag>>,
     results: HashMap<DescribeCacheKey, Option<Vec<u8>>>,
 }
 
 impl DescribeCache {
+    /// Expand a pretty-format describe atom for a commit in this listing.
+    pub fn pretty(
+        &mut self,
+        repo: &Repository,
+        commit: ObjectId,
+        options: &crate::ref_format::DescribeAtom,
+    ) -> Result<Vec<u8>, Error> {
+        Ok(self
+            .describe_commit(repo, commit, options, |id, length| {
+                repo.abbreviate_to(id, length)
+            })?
+            .unwrap_or_default())
+    }
+
     pub(crate) fn describe_commit<F>(
         &mut self,
         repo: &Repository,
@@ -380,19 +395,29 @@ fn nearest_tag<'a>(
     tags: &'a HashMap<ObjectId, Tag>,
     limit: usize,
 ) -> Result<Option<(&'a Tag, usize)>, Error> {
-    let order = walk.ordered(id)?;
+    let mut pending = BinaryHeap::from([(walk.node(id)?.time, Reverse(0usize), id)]);
+    let mut seen = HashSet::from([id]);
+    let mut processed = 0usize;
+    // Number of pending commits reached from each candidate. Once the
+    // leader covers the entire frontier, all remaining ancestors contribute
+    // zero to its distance and no competitor can overtake it.
+    let mut frontier = [0usize; 32];
     let mut ancestors = HashMap::<ObjectId, u32>::new();
     let mut candidates = Vec::<(&Tag, usize)>::new();
     let mut winner = None;
     // Carry the candidate bits to parents as commits are visited in date
     // order. With clock skew, a shared parent may have been visited before
     // its candidate was discovered. That visit contributes to the distance.
-    for id in &order {
+    while let Some((_, _, id)) = pending.pop() {
+        processed += 1;
         #[cfg(test)]
         tests::record_work(1);
-        let mut mask = ancestors.remove(id).unwrap_or_default();
+        let mut mask = ancestors.remove(&id).unwrap_or_default();
+        for (index, count) in frontier[..candidates.len()].iter_mut().enumerate() {
+            *count -= usize::from(mask & (1 << index) != 0);
+        }
         if winner.is_none()
-            && let Some(tag) = tags.get(id)
+            && let Some(tag) = tags.get(&id)
         {
             if candidates.len() == limit {
                 // Rank candidates at the cutoff. Further visits finish the
@@ -412,21 +437,40 @@ fn nearest_tag<'a>(
             tests::record_work(1);
             *covered += usize::from(mask & (1 << index) != 0);
         }
-        if mask != 0 {
-            for parent in &walk.node(*id)?.parents {
-                #[cfg(test)]
-                tests::record_work(1);
-                *ancestors.entry(*parent).or_default() |= mask;
+        for parent in walk.node(id)?.parents.clone() {
+            #[cfg(test)]
+            tests::record_work(1);
+            if seen.insert(parent) {
+                pending.push((walk.node(parent)?.time, Reverse(seen.len()), parent));
+                ancestors.insert(parent, 0);
             }
+            if let Some(bits) = ancestors.get_mut(&parent) {
+                let added = mask & !*bits;
+                for (index, count) in frontier[..candidates.len()].iter_mut().enumerate() {
+                    *count += usize::from(added & (1 << index) != 0);
+                }
+                *bits |= mask;
+            }
+        }
+        if let Some(best) = winner.or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, covered))| Reverse(*covered))
+                .map(|(index, _)| index)
+        }) && frontier[best] == pending.len()
+        {
+            let (tag, covered) = candidates[best];
+            return Ok(Some((tag, processed - covered)));
         }
     }
     if let Some(winner) = winner {
         let (tag, covered) = candidates[winner];
-        return Ok(Some((tag, order.len() - covered)));
+        return Ok(Some((tag, processed - covered)));
     }
     Ok(candidates
         .into_iter()
-        .map(|(tag, covered)| (tag, order.len() - covered))
+        .map(|(tag, covered)| (tag, processed - covered))
         .min_by_key(|(_, distance)| *distance))
 }
 
@@ -460,7 +504,7 @@ mod tests {
                     nearest_tag(&mut walk, id, &tags, 10)?.ok_or("missing nearest tag")?;
                 assert_eq!(tag.name, format!("tag-{}", size - 1).as_bytes());
                 assert_eq!(distance, 1);
-                assert_eq!(walk.nodes.len(), size);
+                assert!(walk.nodes.len() <= 4, "walked past a dense tag frontier");
                 let work = WORK.get();
                 eprintln!("{size} commits used {work} tag-walk operations");
                 assert!(work <= 13 * size, "{size} commits used {work} operations");

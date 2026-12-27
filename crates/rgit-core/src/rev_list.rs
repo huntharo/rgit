@@ -919,6 +919,7 @@ impl QueryWalk {
         Ok(set.to_hash_set(&self.graph))
     }
 
+    #[cfg(test)]
     pub(crate) fn ordered(&mut self, root: ObjectId) -> Result<Vec<ObjectId>, Error> {
         self.ordered_excluding(root, &HashSet::new())
     }

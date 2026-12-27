@@ -363,7 +363,7 @@ fn parse_trailers(option: Option<&str>) -> Result<trailers::Display, Error> {
     Ok(display)
 }
 
-fn parse_describe(option: Option<&str>) -> Result<DescribeAtom, Error> {
+pub fn parse_describe(option: Option<&str>) -> Result<DescribeAtom, Error> {
     let mut atom = DescribeAtom::default();
     let Some(option) = option else {
         return Ok(atom);
