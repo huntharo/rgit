@@ -61,3 +61,4 @@ mod wave3_grep_blame;
 mod wave4_bundle_archive_tag_stash;
 mod wave4_read_perf;
 mod wave4_sequencer_worktree;
+mod wave5_index_submodules;

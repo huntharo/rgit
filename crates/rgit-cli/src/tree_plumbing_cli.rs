@@ -454,11 +454,19 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
         }
         TreePlumbingCommand::WriteTree(args) => {
             let prefix = args.prefix.as_deref().map(os_bytes).transpose()?;
-            writeln!(
-                out,
-                "{}",
-                repo()?.write_tree(args.missing_ok, prefix.map(AsRef::as_ref))?
-            )?;
+            match (
+                prefix,
+                repo()?.write_tree(args.missing_ok, prefix.map(AsRef::as_ref)),
+            ) {
+                (_, Ok(tree)) => writeln!(out, "{tree}")?,
+                // Git treats a literal dot as a missing tree component. Keep
+                // the core path check and all other unsafe-path diagnostics.
+                (Some(prefix), Err(rgit_core::Error::InvalidPath(path))) if path == b"." => {
+                    diagnostic!("fatal: git-write-tree: prefix {} not found", prefix);
+                    return Ok(Some(128));
+                }
+                (_, Err(error)) => return Err(error.into()),
+            }
             0
         }
         TreePlumbingCommand::ReadTree(args) => {
