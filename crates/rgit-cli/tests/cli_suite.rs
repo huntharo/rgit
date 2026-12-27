@@ -218,6 +218,7 @@ mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;
 mod wave26_28_dst_scaling_audit;
+mod wave3_diff_patch;
 mod wave6_dst;
 mod wave6_mbt;
 mod wave6_parity;

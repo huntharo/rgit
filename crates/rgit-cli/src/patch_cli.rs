@@ -489,7 +489,11 @@ fn format_patch(
         )
     };
     let revision = args.body.revision.as_deref().map(os_bytes).transpose()?;
-    let patches = repo.format_patches(revision.map(BStr::new), args.output.count)?;
+    let patches = repo.format_patches_with_settings(
+        revision.map(BStr::new),
+        args.output.count,
+        Some(&settings),
+    )?;
     if patches.is_empty() {
         return Ok(());
     }

@@ -375,6 +375,17 @@ impl Repository {
         style: HistoryDiff,
         renames: Option<u8>,
     ) -> Result<(Vec<DiffChange>, CommitDiff), Error> {
+        self.diff_with_content(source, paths, style, renames, ContentDiff::default())
+    }
+
+    pub(crate) fn diff_with_content(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        style: HistoryDiff,
+        renames: Option<u8>,
+        content: ContentDiff<'_>,
+    ) -> Result<(Vec<DiffChange>, CommitDiff), Error> {
         let report = self.diff_report(
             source,
             paths,
@@ -385,7 +396,7 @@ impl Repository {
                 style,
                 renames,
                 similarity: SimilarityOptions::default(),
-                content: ContentDiff::default(),
+                content,
                 filter: &DiffFilter::default(),
                 order: Default::default(),
                 raw: false,
@@ -628,6 +639,7 @@ impl Repository {
         let request = &options;
         let DiffRequest { style, renames, .. } = *request;
         let payload = style != HistoryDiff::None || request.check;
+        let patch = matches!(style, HistoryDiff::Patch | HistoryDiff::StatPatch);
         let inspect_lines = request.check
             || request.pickaxe.object.is_some()
             || request.pickaxe.lines.is_some()
@@ -1092,26 +1104,25 @@ impl Repository {
             }
         };
         let mut whitespace = WhitespaceLookup::new(self, request)?;
-        let mut abbreviations =
-            if style == HistoryDiff::Patch && request.content.abbreviation.is_some() {
-                Some(
-                    self.abbreviations(
-                        request
-                            .content
-                            .abbreviation
-                            .filter(|_| !request.content.auto_abbrev),
-                    )?,
-                )
-            } else {
-                None
-            };
+        let mut abbreviations = if patch && request.content.abbreviation.is_some() {
+            Some(
+                self.abbreviations(
+                    request
+                        .content
+                        .abbreviation
+                        .filter(|_| !request.content.auto_abbrev),
+                )?,
+            )
+        } else {
+            None
+        };
         let mut headings = if payload || inspect_lines {
             Headings::new(
                 self,
                 request.content.textconv_drivers,
                 request.content.config_settings,
                 indexed_attributes,
-                style == HistoryDiff::Patch,
+                patch,
             )
         } else {
             Headings::default()
