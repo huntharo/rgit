@@ -76,6 +76,11 @@ fn trailer_blocks_short_local_dates_and_directory_damage() -> Result {
     }
     compare(root, &["log", "--stat", "--dirstat=files,0", "-1"])?;
     compare(root, &["log", "--oneline", "--dirstat=lines,0", "-1"])?;
+    for option in ["--name-only", "--name-status", "--patch"] {
+        compare(root, &["log", "--dirstat", option, "-1"])?;
+    }
+    compare(root, &["log", "--no-patch", "--dirstat", "-1"])?;
+    compare(root, &["log", "--dirstat", "--no-patch", "-1"])?;
     for arg in [
         "--dirstat",
         "--dirstat=files,0",
