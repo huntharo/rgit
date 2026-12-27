@@ -215,3 +215,46 @@ fn prepublication_failures_preserve_special_rows_and_refs() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn submodule_preflight_checks_final_protocol_before_creating_directories() -> Result {
+    use rgit_core::{transport::Options, write::SubmoduleAdd};
+    for format in FORMATS {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        staged(root, format)?;
+        git(root, &["config", "protocol.file.allow", "always"])?;
+        let repo = Repository::discover(root)?;
+        let index = fs::read(root.join(".git/index"))?;
+        let config = fs::read(root.join(".git/config"))?;
+        for (remote, setting) in [
+            ("file:///C:/unused", "protocol.file.allow=user"),
+            ("file:///C:/unused", "protocol.file.allow=never"),
+            ("file://remote.example/repo", "protocol.file.allow=always"),
+            ("file:///C:/bad%00path", "protocol.file.allow=always"),
+            (
+                "https://example.invalid/path",
+                "url.file:///C:/unused.insteadOf=https://example.invalid/",
+            ),
+        ] {
+            let transport = Options {
+                directory: Some(root.to_owned()),
+                config_overrides: Some(vec![setting.into()]),
+                ..Default::default()
+            };
+            let result = repo.submodule_add(
+                remote.as_bytes(),
+                b"deps/sub",
+                SubmoduleAdd::default(),
+                &transport,
+            );
+            assert!(result.is_err(), "{remote}, {setting}");
+            for path in ["deps", ".git/modules", ".gitmodules", ".git/index.lock"] {
+                assert!(!root.join(path).exists(), "{path}");
+            }
+            assert_eq!(fs::read(root.join(".git/index"))?, index);
+            assert_eq!(fs::read(root.join(".git/config"))?, config);
+        }
+    }
+    Ok(())
+}

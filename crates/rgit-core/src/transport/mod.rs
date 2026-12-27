@@ -41,8 +41,15 @@ pub use push::{
 pub(crate) use quarantine::links as object_links;
 pub use shallow::ShallowCut;
 mod transfer;
-pub(crate) fn approve_submodule_remote(repo: &Repository, url: &[u8]) -> Result<(), Error> {
-    approve(Some(repo), url, SshService::Upload, &Options::default()).map(|_| ())
+pub(crate) fn approve_submodule_remote(
+    repo: &Repository,
+    url: &[u8],
+    add: Option<&Options>,
+) -> Result<(), Error> {
+    match add {
+        Some(options) => approve_submodule_clone(repo, url, options).map(drop),
+        None => approve(Some(repo), url, SshService::Upload, &Options::default()).map(drop),
+    }
 }
 pub(crate) use local::path as submodule_remote_path;
 pub use transfer::{
@@ -605,7 +612,7 @@ fn approve(
     service: SshService,
     options: &Options,
 ) -> Result<Approved, Error> {
-    approve_all_with(repo, remote, service, options, false)?
+    approve_all_with(repo, remote, service, options, Approval::Standard)?
         .into_iter()
         .next()
         .ok_or(Error::Protocol("missing transport endpoint"))
@@ -616,10 +623,16 @@ fn approve_fetch_pack(
     remote: &[u8],
     options: &Options,
 ) -> Result<Approved, Error> {
-    approve_all_with(repo, remote, SshService::Upload, options, true)?
-        .into_iter()
-        .next()
-        .ok_or(Error::Protocol("missing transport endpoint"))
+    approve_all_with(
+        repo,
+        remote,
+        SshService::Upload,
+        options,
+        Approval::FetchPack,
+    )?
+    .into_iter()
+    .next()
+    .ok_or(Error::Protocol("missing transport endpoint"))
 }
 
 fn approve_all(
@@ -628,7 +641,35 @@ fn approve_all(
     service: SshService,
     options: &Options,
 ) -> Result<Vec<Approved>, Error> {
-    approve_all_with(repo, remote, service, options, false)
+    approve_all_with(repo, remote, service, options, Approval::Standard)
+}
+
+// Use the same protected configuration at add preflight and at the actual
+// clone. Check the final endpoint after remote lookup and URL rewriting.
+fn approve_submodule_clone(
+    repo: &Repository,
+    url: &[u8],
+    options: &Options,
+) -> Result<Approved, Error> {
+    let approved = approve_all_with(
+        Some(repo),
+        url,
+        SshService::Upload,
+        options,
+        Approval::SubmoduleClone,
+    )?
+    .into_iter()
+    .next()
+    .ok_or(Error::Protocol("missing transport endpoint"))?;
+    submodule_protocol(repo, &approved.url, options)?;
+    Ok(approved)
+}
+
+#[derive(Clone, Copy)]
+enum Approval {
+    Standard,
+    FetchPack,
+    SubmoduleClone,
 }
 
 fn is_default_upload_pack_identity(value: &[u8]) -> bool {
@@ -643,11 +684,27 @@ fn approve_all_with(
     remote: &[u8],
     service: SshService,
     options: &Options,
-    allow_default_local_upload_pack: bool,
+    approval: Approval,
 ) -> Result<Vec<Approved>, Error> {
     let push = service == SshService::Receive;
     validate_server_options(&options.server_options)?;
-    let stack = config_stack(repo, options)?;
+    let mut stack = config_stack(repo, options)?;
+    if matches!(approval, Approval::SubmoduleClone)
+        && let Some(settings) = &mut stack
+    {
+        // An unprotected local file grant cannot authorize a child clone.
+        // Ignore it instead of rejecting an independent protected grant
+        // as a network override. Keep local restrictions and all other
+        // transport checks, including the default denial for file URLs.
+        settings.retain(|setting| {
+            let entry = &setting.entry;
+            setting.protected()
+                || entry.section.as_ref() != b"protocol"
+                || entry.subsection.as_deref() != Some(b"file")
+                || entry.name != b"allow"
+                || entry.value.as_deref() != Some(b"always")
+        });
+    }
     let entries: Vec<_> = match &stack {
         Some(stack) => stack.iter().map(|setting| &setting.entry).collect(),
         None => repo.into_iter().flat_map(configuration).collect(),
@@ -745,7 +802,7 @@ fn approve_all_with(
                 executable = Some(entries[index].value.clone().unwrap_or_default());
             }
             if executable.is_some() && class != Some(policy::Scheme::Ssh) {
-                if allow_default_local_upload_pack
+                if matches!(approval, Approval::FetchPack)
                     && service == SshService::Upload
                     && executable
                         .as_deref()

@@ -126,3 +126,129 @@ fn special_rows_survive_staging_renames_removals_and_branch_creation() -> Result
     }
     Ok(())
 }
+
+fn remotes(root: &Path) -> Result<[String; 2]> {
+    let path = dunce::canonicalize(root)?;
+    let raw = path.to_str().ok_or("UTF-8 fixture path")?;
+    let native = if cfg!(windows) {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_owned()
+    };
+    let url = if cfg!(windows) {
+        format!("file:///{native}")
+    } else {
+        format!("file://{native}")
+    };
+    Ok([native, url])
+}
+
+#[test]
+fn file_policy_and_gitlink_lifecycle_match_git() -> Result {
+    for format in FORMATS {
+        let child = tempfile::tempdir()?;
+        git(
+            child.path(),
+            &["init", "-qb", "main", "--object-format", format],
+        )?;
+        fs::write(child.path().join("child"), b"external")?;
+        git(child.path(), &["add", "child"])?;
+        git(child.path(), &["commit", "-qm", "external"])?;
+        let pin = git(child.path(), &["rev-parse", "HEAD"])?.stdout;
+        for remote in remotes(child.path())? {
+            let (left, right) = (fixture(format)?, fixture(format)?);
+            let (expected, actual) = (left.path(), right.path());
+            let add = ["submodule", "add", &remote, "deps/sub"];
+            let before = fs::read(actual.join(".git/index"))?;
+            for local in [false, true] {
+                if local {
+                    for root in [expected, actual] {
+                        git(root, &["config", "protocol.file.allow", "always"])?;
+                    }
+                }
+                let reference = command(expected, false).args(add).output()?;
+                let output = command(actual, true).args(add).output()?;
+                assert_eq!(reference.status.code(), Some(128), "{reference:?}");
+                assert_eq!(output.status.code(), reference.status.code(), "{output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("transport 'file' not allowed"),
+                    "{output:?}"
+                );
+                assert_eq!(fs::read(actual.join(".git/index"))?, before);
+                for path in ["deps", ".git/modules", ".gitmodules", ".git/index.lock"] {
+                    assert!(!actual.join(path).exists(), "{path}");
+                }
+            }
+            for (root, ours) in [(expected, false), (actual, true)] {
+                let output = command(root, ours)
+                    .args(["-c", "protocol.file.allow=always"])
+                    .args(add)
+                    .output()?;
+                assert!(output.status.success(), "{remote}: {output:?}");
+            }
+            assert_eq!(index(actual)?, index(expected)?);
+            assert_eq!(
+                fs::read(actual.join(".gitmodules"))?,
+                fs::read(expected.join(".gitmodules"))?
+            );
+            step(expected, actual, &["commit", "-m", "add sub"])?;
+            assert_eq!(git(actual, &["rev-parse", "HEAD:deps/sub"])?.stdout, pin);
+            assert!(
+                !git_command(actual)
+                    .args(["cat-file", "-e", "HEAD:deps/sub"])
+                    .status()?
+                    .success()
+            );
+            for args in [
+                &["submodule", "status"][..],
+                &["ls-tree", "-r", "HEAD"],
+                &["fsck", "--strict"],
+            ] {
+                let reference = git(expected, args)?;
+                let output = rgit(actual, args)?;
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                assert_eq!(output.stdout, reference.stdout, "{args:?}");
+            }
+            git(actual, &["fsck", "--strict"])?;
+            git(&actual.join("deps/sub"), &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn file_grant_from_command_environment_respects_protocol_list_and_resumes() -> Result {
+    for format in FORMATS {
+        let child = fixture(format)?;
+        let dir = fixture(format)?;
+        let root = dir.path();
+        let [_, url] = remotes(child.path())?;
+        let add = || {
+            let mut cmd = command(root, true);
+            cmd.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "protocol.file.allow")
+                .env("GIT_CONFIG_VALUE_0", "always")
+                .args(["submodule", "add", &url, "deps/sub"]);
+            cmd
+        };
+        let index = fs::read(root.join(".git/index"))?;
+        let denied = add().env("GIT_ALLOW_PROTOCOL", "https:ssh").output()?;
+        assert_eq!(denied.status.code(), Some(128));
+        assert!(!root.join("deps").exists());
+        #[cfg(debug_assertions)]
+        {
+            let failed = add()
+                .env("RGIT_FAILPOINT", "submodule.add-before-index:error")
+                .output()?;
+            assert_eq!(failed.status.code(), Some(128), "{failed:?}");
+            assert!(root.join(".gitmodules").exists());
+            assert!(!root.join(".git/index.lock").exists());
+        }
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        let output = add().output()?;
+        assert!(output.status.success(), "{output:?}");
+        git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
