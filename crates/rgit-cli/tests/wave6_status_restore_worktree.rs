@@ -1,5 +1,5 @@
 //! Black-box comparisons on file/directory replacements and conflicts.
-use crate::support::{Result, git, same};
+use crate::support::{Result, git, git_command, rgit, same};
 use std::{fs, path::Path};
 
 fn init(root: &Path, hash: &str) -> Result {
@@ -55,6 +55,61 @@ fn status_hides_only_the_collapsed_tracked_name() -> Result {
             ] {
                 same(root, &[&["status"], options].concat())?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn diverge(root: &Path, hash: &str) -> Result {
+    init(root, hash)?;
+    git(root, &["config", "user.name", "Test"])?;
+    git(root, &["config", "user.email", "test@example.invalid"])?;
+    for path in ["c.txt", "ordinary", "deleted-here", "deleted-there"] {
+        fs::write(root.join(path), "base\n")?;
+    }
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    git(root, &["checkout", "-qb", "incoming"])?;
+    fs::write(root.join("c.txt"), "incoming\n")?;
+    fs::write(root.join("deleted-here"), "incoming\n")?;
+    fs::remove_file(root.join("deleted-there"))?;
+    git(root, &["commit", "-qam", "incoming"])?;
+    git(root, &["checkout", "-q", "main"])?;
+    fs::write(root.join("c.txt"), "local\n")?;
+    fs::write(root.join("deleted-there"), "local\n")?;
+    fs::remove_file(root.join("deleted-here"))?;
+    git(root, &["commit", "-qam", "local"])?;
+    Ok(())
+}
+
+#[test]
+fn replay_conflicts_preserve_markers_and_all_index_stages() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        diverge(root, hash)?;
+        for op in ["cherry-pick", "revert", "rebase"] {
+            let args = [op, "incoming"];
+            let expected = git_command(root).args(args).output()?;
+            assert_eq!(expected.status.code(), Some(1), "{expected:?}");
+            let marker = fs::read(root.join("c.txt"))?;
+            let stages = git(root, &["ls-files", "-u", "-z"])?.stdout;
+            git(root, &[op, "--abort"])?;
+            let actual = rgit(root, &args)?;
+            assert_eq!(
+                actual.status.code(),
+                expected.status.code(),
+                "{op} {actual:?}"
+            );
+            assert_eq!(fs::read(root.join("c.txt"))?, marker, "{hash} {op}");
+            assert_eq!(
+                git(root, &["ls-files", "-u", "-z"])?.stdout,
+                stages,
+                "{hash} {op}"
+            );
+            let abort = rgit(root, &[op, "--abort"])?;
+            assert!(abort.status.success(), "{abort:?}");
+            assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
         }
     }
     Ok(())

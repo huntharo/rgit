@@ -1,6 +1,10 @@
 //! Worktree classification, conflict projection and replay budgets.
 use crate::common::{Result, git};
-use rgit_core::{IgnoredMode, Repository, StatusOptions, UntrackedMode};
+use rgit_core::{
+    IgnoredMode, Repository, StatusOptions, UntrackedMode,
+    diff_plumbing::measure_worktree_io,
+    write::{CommitRequest, HistoryKind, HistoryOutcome, Signature},
+};
 use std::{fs, path::Path};
 
 fn init(root: &Path, hash: &str) -> Result {
@@ -75,6 +79,145 @@ fn replacement_directory_rows_follow_the_index_and_untracked_mode() -> Result {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn request() -> CommitRequest {
+    let who = Signature {
+        name: b"Test".to_vec(),
+        email: b"test@example.invalid".to_vec(),
+        seconds: 1_750_000_000,
+        offset_minutes: 0,
+    };
+    CommitRequest {
+        message: Vec::new(),
+        author: who.clone(),
+        committer: who,
+        allow_empty: false,
+    }
+}
+
+fn divergent(root: &Path, hash: &str, count: usize) -> Result {
+    init(root, hash)?;
+    fs::create_dir(root.join("unchanged"))?;
+    for i in 0..count {
+        fs::write(root.join(format!("unchanged/{i}")), "same\n")?;
+    }
+    fs::write(root.join("c"), "base\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    git(root, &["checkout", "-qb", "incoming"])?;
+    fs::write(root.join("c"), "incoming\n")?;
+    git(root, &["commit", "-qam", "incoming"])?;
+    git(root, &["checkout", "-q", "main"])?;
+    fs::write(root.join("c"), "local\n")?;
+    git(root, &["commit", "-qam", "local"])?;
+    Ok(())
+}
+
+fn conflict(root: &Path, kind: HistoryKind) -> Result<HistoryOutcome> {
+    let repo = Repository::discover_integration(root)?;
+    Ok(if kind == HistoryKind::Rebase {
+        repo.rebase(b"incoming", None, &request())?
+    } else {
+        repo.replay(kind, &[b"incoming"], &request())?
+    })
+}
+
+#[test]
+fn conflict_barriers_only_reopen_affected_files() -> Result {
+    for (hash, n) in [("sha1", 16), ("sha256", 64), ("sha1", 256)] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        divergent(root, hash, n)?;
+        git(root, &["repack", "-adq"])?;
+        for kind in [
+            HistoryKind::CherryPick,
+            HistoryKind::Revert,
+            HistoryKind::Rebase,
+        ] {
+            let (outcome, counts) = measure_worktree_io(|| conflict(root, kind));
+            assert_eq!(outcome?, HistoryOutcome::Conflicted(vec![b"c".to_vec()]));
+            // Budget one initial inspection even on filesystems which
+            // cannot trust stat data, plus metadata and the single conflict.
+            assert!(counts.file_reads <= n + 32, "{n} {kind:?} {counts:?}");
+            // A rebase also projects the upstream tree before its first pick.
+            let budget = if kind == HistoryKind::Rebase {
+                3 * n + 320
+            } else {
+                2 * n + 160
+            };
+            assert!(counts.file_opens <= budget, "{n} {kind:?} {counts:?}");
+            if kind != HistoryKind::Rebase {
+                git(root, &["reset", "--hard", "main"])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+fn assert_injected(mut err: &(dyn std::error::Error + 'static)) {
+    while let Some(source) = err.source() {
+        err = source;
+    }
+    assert!(
+        matches!(
+            err.downcast_ref::<rgit_core::Error>(),
+            Some(rgit_core::Error::Injected(_))
+        ),
+        "{err}"
+    );
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn interrupted_pick_keeps_conflict_recovery() -> Result {
+    use rgit_core::write::HistoryAction;
+    const CHILD: &str = "WAVE6_INTERRUPTED_PICK";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let Err(err) = conflict(Path::new(&root), HistoryKind::CherryPick) else {
+            return Err("pick failpoint not reached".into());
+        };
+        assert_injected(err.as_ref());
+        return Ok(());
+    }
+    for cut in [
+        "integration.before-checkout",
+        "checkout.after-leaf",
+        "integration.stopped",
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        divergent(root, "sha256", 3)?;
+        let before = git(root, &["rev-parse", "HEAD"])?.stdout;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "wave6_status_restore_worktree::interrupted_pick_keeps_conflict_recovery",
+            ])
+            .env(CHILD, root)
+            .env("RGIT_FAILPOINT", format!("{cut}:error"))
+            .output()?;
+        assert!(child.status.success(), "{cut}: {child:?}");
+        assert!(root.join(".git/CHERRY_PICK_HEAD").is_file());
+        assert!(root.join(".git/rgit-integration").is_file());
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, before);
+        let unmerged = git(root, &["ls-files", "-u", "-z"])?.stdout;
+        assert_eq!(
+            unmerged.iter().filter(|&&b| b == 0).count(),
+            if cut == "integration.stopped" { 3 } else { 0 }
+        );
+        crate::common::fsck(root)?;
+        Repository::discover_integration(root)?.recover_history(
+            HistoryKind::CherryPick,
+            HistoryAction::Abort,
+            &request(),
+        )?;
+        assert_eq!(fs::read(root.join("c"))?, b"local\n");
+        assert!(!root.join(".git/rgit-integration").exists());
+        assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
     }
     Ok(())
 }
