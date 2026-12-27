@@ -91,8 +91,12 @@ struct LogSearchDisplay {
     children: bool,
     #[arg(long = "parents", conflicts_with = "children")]
     show_parents: bool,
-    #[arg(long, conflicts_with = "remerge_diff")]
+    #[arg(long, conflicts_with = "remerge_diff", overrides_with_all = ["split_merges", "full_combined"])]
     cc: bool,
+    #[arg(short = 'c', conflicts_with = "remerge_diff", overrides_with_all = ["split_merges", "cc"])]
+    full_combined: bool,
+    #[arg(short = 'm', conflicts_with = "remerge_diff", overrides_with_all = ["full_combined", "cc"])]
+    split_merges: bool,
     #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="default",overrides_with="no_color_moved")]
     color_moved: Option<String>,
     #[arg(long, overrides_with = "color_moved")]
@@ -703,7 +707,10 @@ pub fn run(
             } else if args.mode.name_status {
                 HistoryDiff::NameStatus
             } else if args.mode.patch
-                || (display.cc || args.mode.remerge_diff || line_trace.is_some())
+                || (display.cc
+                    || display.full_combined
+                    || args.mode.remerge_diff
+                    || line_trace.is_some())
                     && !args.mode.no_patch
             {
                 HistoryDiff::Patch
@@ -787,6 +794,10 @@ pub fn run(
                 filter.as_ref(),
                 if display.cc {
                     MergeDiff::Combined
+                } else if display.full_combined {
+                    MergeDiff::FullCombined
+                } else if display.split_merges {
+                    MergeDiff::Separate
                 } else if args.mode.remerge_diff {
                     MergeDiff::Remerge
                 } else {
