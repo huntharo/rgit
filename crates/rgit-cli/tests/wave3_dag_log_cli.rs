@@ -1,0 +1,191 @@
+//! Black-box history comparisons for PWR-1017 and PWR-1018.
+use crate::support::{Result, git, git_command, rgit, rgit_subprocess};
+use std::{fs, path::Path};
+
+fn compare(root: &Path, args: &[&str]) -> Result {
+    let expected = git(root, args)?;
+    let got = rgit(root, args)?;
+    assert_eq!(
+        got.status.code(),
+        expected.status.code(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    assert_eq!(
+        got.stdout,
+        expected.stdout,
+        "{args:?}: {:?} vs {:?}",
+        String::from_utf8_lossy(&got.stdout),
+        String::from_utf8_lossy(&expected.stdout)
+    );
+    assert_eq!(got.stderr, expected.stderr, "{args:?}");
+    Ok(())
+}
+
+fn commit(root: &Path, message: &str, author: &str, committer: &str) -> Result {
+    git(root, &["add", "-A"])?;
+    let out = git_command(root)
+        .env("GIT_AUTHOR_DATE", author)
+        .env("GIT_COMMITTER_DATE", committer)
+        .args(["commit", "-qm", message])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    Ok(())
+}
+
+#[test]
+fn trailer_blocks_short_local_dates_and_directory_damage() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::create_dir_all(root.join("a/nested"))?;
+    fs::write(root.join("a/first"), b"short\n")?;
+    fs::write(root.join("a/nested/n"), b"longer\nline here\n")?;
+    fs::write(root.join("other"), b"one\ntwo\n")?;
+    commit(
+        root,
+        "root without trailers",
+        "1704067200 -0800",
+        "1704067200 +0630",
+    )?;
+    fs::write(root.join("a/nested/n"), b"new\n")?;
+    fs::create_dir(root.join("b"))?;
+    fs::write(root.join("b/more"), b"new file\n")?;
+    commit(
+        root,
+        "subject\n\nNot-a-trailer: body\n\nReviewed-by: Alice\n  continuation\nSigned-off-by: Test <test@example.invalid>\nReviewed-by: Bob",
+        "1704067200 -0800",
+        "1704067200 +0630",
+    )?;
+    for format in [
+        "%as|%cs",
+        "%(trailers)",
+        "%(trailers:only)",
+        "%(trailers:only,unfold)",
+        "%(trailers:valueonly)",
+        "%(trailers:key=REVIEWED-by)",
+        "%(trailers:separator=%x2C%x20)",
+        "%(trailers:separator=%n%%)",
+        "%(trailers:key=Reviewed-by,valueonly,unfold,separator=%x7C)",
+        "%(trailers:keyonly,separator=%x00)",
+        "%(trailers:key=Reviewed-by,key=Signed-off-by,key_value_separator=%x3D,separator=%x7c)",
+        "%(trailers:key=Absent)",
+        "%(trailers:unknown)",
+    ] {
+        compare(root, &["log", &format!("--format=<{format}>"), "HEAD"])?;
+    }
+    compare(root, &["log", "--stat", "--dirstat=files,0", "-1"])?;
+    compare(root, &["log", "--oneline", "--dirstat=lines,0", "-1"])?;
+    for arg in [
+        "--dirstat",
+        "--dirstat=files,0",
+        "--dirstat=lines,cumulative,5",
+        "--dirstat=changes,noncumulative,10.5",
+    ] {
+        compare(root, &["log", arg, "HEAD"])?;
+        compare(root, &["log", "--format=%s", arg, "HEAD", "--", "a"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn names_and_order_on_skewed_packed_history_and_bare_follow() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(
+            root,
+            &["init", "-qb", "main", &format!("--object-format={hash}")],
+        )?;
+        fs::write(root.join("old"), b"some\nfile\n")?;
+        commit(root, "base", "1704067200 +0000", "1704067200 +0000")?;
+        git(root, &["checkout", "-qb", "side"])?;
+        fs::write(root.join("other"), b"side\n")?;
+        commit(root, "side", "1704067202 +0000", "1704067201 +0000")?;
+        git(root, &["checkout", "-q", "main"])?;
+        fs::rename(root.join("old"), root.join("new"))?;
+        commit(root, "rename", "1704067201 +0000", "1704067202 +0000")?;
+        git(root, &["merge", "-q", "--no-ff", "-m", "merge", "side"])?;
+        git(root, &["tag", "-a", "-m", "release", "v1"])?;
+        for packed in [false, true] {
+            if packed {
+                git(root, &["repack", "-adq"])?;
+                git(
+                    root,
+                    &["commit-graph", "write", "--reachable", "--changed-paths"],
+                )?;
+            }
+            compare(
+                root,
+                &["rev-list", "--author-date-order", "--max-count=3", "main"],
+            )?;
+            compare(
+                root,
+                &["log", "--simplify-merges", "-n", "3", "--format=%H", "main"],
+            )?;
+            compare(
+                root,
+                &[
+                    "rev-list",
+                    "--author-date-order",
+                    "--parents",
+                    "--skip=1",
+                    "--reverse",
+                    "-n",
+                    "2",
+                    "main~2..main",
+                ],
+            )?;
+            compare(root, &["name-rev", "main", "main^2", "main~2"])?;
+            compare(root, &["name-rev", "--name-only", "v1"])?;
+            compare(root, &["describe", "--contains", "main^2", "main~2"])?;
+        }
+        let bare = tempfile::tempdir()?;
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                ".",
+                bare.path().to_str().ok_or("path")?,
+            ],
+        )?;
+        compare(
+            bare.path(),
+            &[
+                "log",
+                "--follow",
+                "-n",
+                "10",
+                "--format=%H",
+                "main",
+                "--",
+                "new",
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_options_are_usage_errors_and_help_is_successful() -> Result {
+    let dir = tempfile::tempdir()?;
+    git(dir.path(), &["init", "-qb", "main"])?;
+    for cmd in ["diff", "show", "log"] {
+        let bad = rgit_subprocess(dir.path(), &[cmd, "--no-such-flag-wave3"])?;
+        assert_eq!(bad.status.code(), Some(129), "{cmd}: {bad:?}");
+        assert!(!bad.stderr.is_empty());
+        assert!(
+            rgit_subprocess(dir.path(), &[cmd, "--help"])?
+                .status
+                .success()
+        );
+    }
+    assert!(
+        rgit_subprocess(dir.path(), &["--version"])?
+            .status
+            .success()
+    );
+    Ok(())
+}
