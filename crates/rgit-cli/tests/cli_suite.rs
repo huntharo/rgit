@@ -222,6 +222,7 @@ mod wave3_attr_source_worktree;
 mod wave3_dag_log_cli;
 mod wave3_diff_patch;
 mod wave3_grep_blame;
+mod wave4_sequencer_worktree;
 mod wave6_dst;
 mod wave6_mbt;
 mod wave6_parity;

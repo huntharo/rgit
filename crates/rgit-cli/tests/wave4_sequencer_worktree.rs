@@ -1,0 +1,202 @@
+//! Cross-tool replay, worktree and object-name contracts.
+use crate::support::{Result, git, git_command, rgit, same};
+use std::{fs, io::Write, path::Path, process::Stdio};
+
+/// Cross Git's first auto-abbreviation threshold without 16K filesystem entries.
+fn packed_objects(root: &Path) -> Result {
+    let mut import = git_command(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut data = Vec::new();
+    for n in 0..16384 {
+        writeln!(data, "blob\ndata 5\n{n:05}")?;
+    }
+    import
+        .stdin
+        .take()
+        .ok_or("fast-import input")?
+        .write_all(&data)?;
+    assert!(import.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn no_index_uses_the_effective_abbreviation_inside_and_outside() -> Result {
+    for format in [None, Some("sha1"), Some("sha256")] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("a"), b"a\n")?;
+        fs::write(root.join("b"), b"b\n")?;
+        if let Some(hash) = format {
+            git(root, &["init", "-q", "--object-format", hash])?;
+            packed_objects(root)?;
+        }
+        same(root, &["diff", "--no-index", "a", "b"])?;
+        for value in ["auto", "11", "no"] {
+            let setting = format!("core.abbrev={value}");
+            same(root, &["-c", &setting, "diff", "--no-index", "a", "b"])?;
+            same(
+                root,
+                &["-c", &setting, "diff", "--no-index", "--raw", "a", "b"],
+            )?;
+        }
+        if format.is_some() {
+            git(root, &["config", "core.abbrev", "13"])?;
+            same(root, &["diff", "--no-index", "a", "b"])?;
+            same(root, &["diff", "--no-index", "--abbrev=6", "a", "b"])?;
+            same(root, &["diff", "--no-index", "--full-index", "a", "b"])?;
+        }
+    }
+    Ok(())
+}
+
+fn commit(root: &Path, file: &str, value: &str) -> Result {
+    fs::write(root.join(file), format!("{value}\n"))?;
+    git(root, &["add", file])?;
+    git(root, &["commit", "-qm", value])?;
+    Ok(())
+}
+
+fn history(root: &Path, format: &str) -> Result {
+    git(root, &["init", "-qb", "main", "--object-format", format])?;
+    git(root, &["config", "user.name", "Test"])?;
+    git(root, &["config", "user.email", "test@example.invalid"])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
+    commit(root, "shared", "base")?;
+    git(root, &["checkout", "-qb", "side"])?;
+    commit(root, "shared", "side A")?;
+    git(root, &["checkout", "-qb", "incoming", "main"])?;
+    commit(root, "add", "incoming")?;
+    git(root, &["checkout", "-q", "main"])?;
+    commit(root, "shared", "side B")?;
+    Ok(())
+}
+
+fn succeeds(root: &Path, args: &[&str]) -> Result {
+    let out = rgit(root, args)?;
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn replay_markers_match_git_and_external_cleanup_releases_the_stop() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        history(root, hash)?;
+        packed_objects(root)?;
+        for args in [
+            ["cherry-pick", "side"],
+            ["revert", "side"],
+            ["rebase", "side"],
+        ] {
+            for value in ["auto", "11", "no"] {
+                git(root, &["config", "core.abbrev", value])?;
+                let expected = git_command(root).args(args).output()?;
+                assert_eq!(expected.status.code(), Some(1), "{expected:?}");
+                let marker = fs::read(root.join("shared"))?;
+                git(root, &[args[0], "--abort"])?;
+                let actual = rgit(root, &args)?;
+                assert_eq!(actual.status.code(), Some(1), "{actual:?}");
+                assert_eq!(
+                    fs::read(root.join("shared"))?,
+                    marker,
+                    "{hash} {value} {args:?}"
+                );
+                assert!(root.join(".git/rgit-integration").is_file());
+                assert!(!rgit(root, &["cherry-pick", "incoming"])?.status.success());
+                if args[0] == "rebase" {
+                    git(root, &["rebase", "--abort"])?;
+                } else {
+                    git(root, &["reset", "--hard", "main"])?;
+                }
+                succeeds(root, &["cherry-pick", "--no-commit", "incoming"])?;
+                assert!(!root.join(".git/rgit-integration").exists());
+                git(root, &["reset", "--hard"])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn no_commit_then_git_reset_or_checkout_allows_other_writers() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    history(root, "sha1")?;
+    let patch = git(root, &["format-patch", "-1", "--stdout", "incoming"])?.stdout;
+    fs::write(root.join("mail.patch"), patch)?;
+    for (i, next) in [
+        &["apply", "--check", "mail.patch"][..],
+        &["am", "mail.patch"],
+        &["worktree", "add", "--detach", "linked", "HEAD"],
+        &["bisect", "start", "HEAD", "HEAD^"],
+        &["rebase", "incoming"],
+        &["cherry-pick", "incoming"],
+        &["revert", "--no-edit", "HEAD"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        git(root, &["checkout", "-qB", "trial", "main"])?;
+        let before = git(root, &["rev-parse", "HEAD"])?.stdout;
+        git(root, &["revert", "-n", "HEAD"])?;
+        let expected = git(root, &["ls-files", "-s"])?.stdout;
+        git(root, &["reset", "--hard"])?;
+        succeeds(root, &["revert", "--no-commit", "HEAD"])?;
+        assert_eq!(git(root, &["ls-files", "-s"])?.stdout, expected);
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, before);
+        assert_eq!(git(root, &["rev-parse", "REVERT_HEAD"])?.stdout, before);
+        assert!(!root.join(".git/rgit-integration").exists());
+        if i % 2 == 0 {
+            git(root, &["reset", "--hard"])?;
+        } else {
+            git(root, &["checkout", "-qB", "trial", "main"])?;
+            // checkout may carry the staged revert. Restore only that path.
+            git(root, &["restore", "--staged", "--worktree", "--", "shared"])?;
+        }
+        assert!(!root.join(".git/REVERT_HEAD").exists());
+        succeeds(root, next)?;
+        if next[0] == "bisect" {
+            git(root, &["bisect", "reset"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn external_reset_of_reftable_replay_requires_matching_recovery_copy() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    history(root, "sha1")?;
+    let migrate = git_command(root)
+        .args(["refs", "migrate", "--ref-format=reftable"])
+        .output()?;
+    if !migrate.status.success()
+        && std::env::var_os("CI").is_none()
+        && String::from_utf8_lossy(&migrate.stderr).contains("not a git command")
+    {
+        eprintln!("SKIP reftable migration unavailable");
+        return Ok(());
+    }
+    assert!(migrate.status.success(), "{migrate:?}");
+    succeeds(root, &["revert", "--no-commit", "main"])?;
+    assert!(!root.join(".git/rgit-integration").exists());
+    assert!(!root.join(".git/REVERT_HEAD").exists());
+    git(root, &["rev-parse", "--verify", "REVERT_HEAD"])?;
+    git(root, &["reset", "--hard"])?;
+    let conflict = rgit(root, &["cherry-pick", "side"])?;
+    assert_eq!(conflict.status.code(), Some(1), "{conflict:?}");
+    let name = root.join(".git/CHERRY_PICK_HEAD");
+    let marker = fs::read(&name)?;
+    git(root, &["reset", "--hard"])?;
+    fs::write(&name, b"foreign\n")?;
+    assert!(!rgit(root, &["cherry-pick", "incoming"])?.status.success());
+    assert_eq!(fs::read(&name)?, b"foreign\n");
+    fs::write(&name, marker)?;
+    succeeds(root, &["cherry-pick", "incoming"])?;
+    assert!(!name.exists());
+    assert!(!root.join(".git/rgit-integration").exists());
+    Ok(())
+}
