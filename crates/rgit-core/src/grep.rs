@@ -17,6 +17,7 @@ use bstr::ByteSlice;
 
 use crate::{
     Error, ObjectKind, Repository,
+    diff_options::heading::{Heading, Headings},
     fsx::{Anchor, Kind, Root},
     inspection::{IndexEntry, InspectionObjects},
     status::{UntrackedMode, untracked_paths, walk_worktree},
@@ -27,6 +28,7 @@ use crate::{
     },
 };
 
+mod context;
 mod dfa;
 mod expression;
 mod perl;
@@ -111,6 +113,8 @@ pub struct Line {
     pub column: Option<usize>,
     pub number: usize,
     pub selected: bool,
+    /// An enclosing header shown as context, never a selected match.
+    pub function: bool,
     pub bytes: LineBytes,
 }
 
@@ -155,6 +159,8 @@ pub struct WorktreeStats {
     pub worker_flushes: usize,
     /// Lines copied directly from the literal search without rescanning.
     pub direct_lines: usize,
+    /// Lines classified for function context, including non-headers.
+    pub function_lines: usize,
 }
 
 #[derive(Default)]
@@ -170,6 +176,7 @@ struct AtomicStats {
     worker_paths: AtomicUsize,
     worker_flushes: AtomicUsize,
     direct_lines: AtomicUsize,
+    function_lines: AtomicUsize,
 }
 
 impl AtomicStats {
@@ -194,6 +201,7 @@ impl AtomicStats {
             worker_paths: self.worker_paths.load(Ordering::Relaxed),
             worker_flushes: self.worker_flushes.load(Ordering::Relaxed),
             direct_lines: self.direct_lines.load(Ordering::Relaxed),
+            function_lines: self.function_lines.load(Ordering::Relaxed),
         }
     }
 }
@@ -792,7 +800,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             // Git supplies a path for driver selection on commit walks, but
             // treats raw tree operands as anonymous blobs. Neither loads the index.
             if let Reader::Objects(_, objects) = &mut reader
-                && self.query.binary != Binary::Text
+                && (self.query.binary != Binary::Text || self.options.functions(self.query))
                 && objects.header(id)?.0 != ObjectKind::Tree
             {
                 attributes.repo = Some(repo);
@@ -942,7 +950,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             Reader::Objects(..) => items.len().min(WARM_OBJECTS),
         };
         let (first, items) = items.split_at(serial);
-        let mut scanner = scan.scanner(reader);
+        let mut scanner = scan.scanner(reader, scan.headings());
         for item in first {
             if let Some(matched) = scanner.file(item)? {
                 (self.visit)(matched)?;
@@ -968,9 +976,11 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                 let io = crate::fsx::current_io_scope();
                 let assigned = batches.iter().skip(lane).step_by(workers);
                 let lane = reader.fork()?;
+                // Capture the caller's thread-local --attr-source before spawning.
+                let headings = scan.headings();
                 handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                     let _guard = crate::fsx::enter_io_scope(io);
-                    let mut scanner = scan.scanner(lane.open());
+                    let mut scanner = scan.scanner(lane.open(), headings);
                     for batch in assigned {
                         if !scanner.send_batch(batch, &tx) {
                             break;
@@ -1104,11 +1114,26 @@ struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    fn scanner<'r>(self, reader: Reader<'r>) -> Scanner<'a, 'r> {
+    fn headings(&self) -> Option<Box<Headings<'a>>> {
+        let repo = self.attributes.repo?;
+        self.options.functions(self.query).then(|| {
+            Box::new(
+                Headings::new(repo, &[], self.options.config_settings, Vec::new(), true)
+                    .with_index(self.attributes.index),
+            )
+        })
+    }
+
+    fn scanner<'r>(
+        self,
+        reader: Reader<'r>,
+        headings: Option<Box<Headings<'a>>>,
+    ) -> Scanner<'a, 'r> {
         Scanner {
             scan: self,
             reader,
             data: Vec::new(),
+            headings,
             attributes: DiffAttributes {
                 source: self.attributes,
                 ..Default::default()
@@ -1122,6 +1147,7 @@ struct Scanner<'a, 'r> {
     scan: Scan<'a>,
     reader: Reader<'r>,
     data: Vec<u8>,
+    headings: Option<Box<Headings<'a>>>,
     attributes: DiffAttributes<'a>,
     matcher: Matcher<'a>,
 }
@@ -1151,12 +1177,27 @@ impl Scanner<'_, '_> {
             (Reader::Objects(..), None) => return Ok(None),
         };
         let attributes = &mut self.attributes;
+        let headings = &mut self.headings;
         let result = match_file(
             &scan,
             &mut self.matcher,
             item.path,
             &self.data[..len],
-            |data| attributes.binary(scan.query, item.path, data, parent.as_ref()),
+            |data| {
+                if let Some(headings) = headings {
+                    let attrs = headings.for_path(item.path)?;
+                    let binary = scan.query.binary != Binary::Text
+                        && attrs
+                            .binary
+                            .unwrap_or_else(|| data[..data.len().min(8000)].find_byte(0).is_some());
+                    Ok((binary, attrs.heading))
+                } else {
+                    Ok((
+                        attributes.binary(scan.query, item.path, data, parent.as_ref())?,
+                        None,
+                    ))
+                }
+            },
         );
         if self.data.capacity() > SCRATCH_RETAIN_CAP {
             self.data = Vec::new();
@@ -1209,12 +1250,12 @@ impl Scanner<'_, '_> {
     }
 }
 
-fn match_file(
+fn match_file<'h>(
     scan: &Scan<'_>,
     matcher: &mut Matcher<'_>,
     path: &[u8],
     data: &[u8],
-    binary: impl FnOnce(&[u8]) -> Result<bool, Error>,
+    attributes: impl FnOnce(&[u8]) -> Result<(bool, Option<&'h Heading>), Error>,
 ) -> Result<Option<Matches>, Error> {
     let query = scan.query;
     if data.len() > FILE_LIMIT {
@@ -1236,7 +1277,7 @@ fn match_file(
         return Ok(None);
     }
     // Attributes only matter for a file which would be reported.
-    let binary = binary(data)?;
+    let (binary, heading) = attributes(data)?;
     if binary && query.binary == Binary::Skip {
         return Ok(None);
     }
@@ -1259,7 +1300,9 @@ fn match_file(
     if !lines.complete() {
         return Ok(None);
     }
-    let lines = if query.before == 0 && query.after == 0 {
+    let lines = if !selected.is_empty() && scan.options.functions(query) {
+        context::expand(scan, data, &selected, heading, &mut budget)?
+    } else if query.before == 0 && query.after == 0 {
         if lines.literal()
             && let Some(stats) = scan.stats
         {
@@ -1269,7 +1312,7 @@ fn match_file(
         }
         selected
             .into_iter()
-            .map(|(n, line)| (n, true, line))
+            .map(|(n, line)| (n, Row::Match, line))
             .collect()
     } else {
         with_context(query, data, &selected, &mut budget)?
@@ -1283,7 +1326,8 @@ fn match_file(
     let mut result = Vec::with_capacity(lines.len());
     let mut spans = lines::Spans::default();
     let mut after = 0;
-    for (number, selected, line) in lines {
+    for (number, kind, line) in lines {
+        let selected = kind == Row::Match;
         if selected {
             after = number.saturating_add(query.after).saturating_add(1);
         }
@@ -1293,6 +1337,7 @@ fn match_file(
             result.push(Line {
                 number: number + 1,
                 selected,
+                function: kind == Row::Function,
                 column,
                 bytes: LineBytes {
                     data: Arc::clone(&shared),
@@ -1317,13 +1362,22 @@ fn match_file(
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Match,
+    Context,
+    Function,
+}
+
+type ContextLine = (usize, Row, Range<usize>);
+
 /// Add the lines around each selected one, once each and in order.
 fn with_context(
     query: &Query<'_>,
     data: &[u8],
     selected: &[(usize, Range<usize>)],
     budget: &mut usize,
-) -> Result<Vec<(usize, bool, Range<usize>)>, Error> {
+) -> Result<Vec<ContextLine>, Error> {
     let mut lines = Vec::new();
     // The first line not yet emitted, by number and offset.
     let (mut number, mut at) = (0usize, 0usize);
@@ -1346,10 +1400,10 @@ fn with_context(
             charge(budget, size_of::<Line>())?;
             let context = line_from(first);
             first = context.end + 1;
-            lines.push((from, false, context));
+            lines.push((from, Row::Context, context));
             from += 1;
         }
-        lines.push((*hit, true, line.clone()));
+        lines.push((*hit, Row::Match, line.clone()));
         (number, at) = (hit + 1, line.end + 1);
         let limit = selected.get(i + 1).map_or(usize::MAX, |(next, _)| *next);
         let limit = limit.min(hit.saturating_add(query.after).saturating_add(1));
@@ -1357,7 +1411,7 @@ fn with_context(
             charge(budget, size_of::<Line>())?;
             let context = line_from(at);
             at = context.end + 1;
-            lines.push((number, false, context));
+            lines.push((number, Row::Context, context));
             number += 1;
         }
     }

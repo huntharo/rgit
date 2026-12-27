@@ -22,6 +22,7 @@ use crate::{
         config::Entry as ConfigEntry,
         config_stack::Setting,
         discover::Selection,
+        index::IndexView,
     },
 };
 
@@ -52,7 +53,7 @@ struct Source<'a> {
     repo: &'a Repository,
     attributes: AttributeCache,
     /// Stage-zero `.gitattributes` rows of the compared index, by path.
-    indexed: Vec<IndexEntry>,
+    indexed: IndexedAttributes<'a>,
     objects: Option<InspectionObjects>,
     /// Held ancestors of the last path, so that each directory's rules
     /// cost one open instead of a walk from the root.
@@ -67,6 +68,26 @@ struct Source<'a> {
     /// the worktree) deferred until attributes are actually consulted so
     /// unsupported config is refused explicitly rather than silently ignored.
     configure_error: Option<Error>,
+}
+
+enum IndexedAttributes<'a> {
+    Snapshot(Vec<IndexEntry>),
+    View(&'a IndexView),
+}
+
+impl IndexedAttributes<'_> {
+    fn blob(&self, name: &[u8]) -> Option<ObjectId> {
+        match self {
+            Self::Snapshot(entries) => entries
+                .binary_search_by(|entry| entry.path.as_slice().cmp(name))
+                .ok()
+                .map(|row| entries[row].id),
+            Self::View(view) => view
+                .stage_zero(name)
+                .filter(|entry| matches!(entry.mode, 0o100644 | 0o100755))
+                .map(|entry| entry.id),
+        }
+    }
 }
 
 enum AttrTreeState {
@@ -249,7 +270,7 @@ impl<'a> Headings<'a> {
             source: Some(Source {
                 repo,
                 attributes,
-                indexed,
+                indexed: IndexedAttributes::Snapshot(indexed),
                 objects: None,
                 // Holding directories open can block renames on Windows.
                 dirs: repo
@@ -269,6 +290,15 @@ impl<'a> Headings<'a> {
             builtin: None,
             headings,
         }
+    }
+
+    /// Grep already holds the index for the entire walk. Look up missing
+    /// attribute files on demand, without copying the index for each worker.
+    pub(crate) fn with_index(mut self, index: Option<&'a IndexView>) -> Self {
+        if let (Some(source), Some(index)) = (&mut self.source, index) {
+            source.indexed = IndexedAttributes::View(index);
+        }
+        self
     }
 
     pub(crate) fn for_path(&mut self, path: &[u8]) -> Result<PathDiffAttributes<'_>, Error> {
@@ -513,8 +543,7 @@ impl Source<'_> {
                 }
                 AttrTreeState::Active(None) => Ok(None),
                 AttrTreeState::Default | AttrTreeState::Unresolved { .. } => {
-                    let Ok(row) = indexed.binary_search_by(|entry| entry.path.as_slice().cmp(name))
-                    else {
+                    let Some(id) = indexed.blob(name) else {
                         return Ok(None);
                     };
                     let objects = match objects {
@@ -523,7 +552,7 @@ impl Source<'_> {
                             objects.insert(InspectionObjects::new(repo, &repo.common_anchor()?)?)
                         }
                     };
-                    let (kind, bytes) = objects.read(indexed[row].id)?;
+                    let (kind, bytes) = objects.read(id)?;
                     if kind != ObjectKind::Blob {
                         return Err(store_corrupt("Attributes index entry is not a blob").into());
                     }
@@ -673,6 +702,28 @@ fn boundaries(directory: &[u8]) -> impl Iterator<Item = usize> + '_ {
 }
 
 impl Heading {
+    /// Grep prints the entire line. Test membership without recovering
+    /// the exact span of an unanchored positive expression.
+    pub(crate) fn is_header(
+        &self,
+        line: &[u8],
+        states: &mut Vec<bool>,
+        budget: &mut usize,
+    ) -> Result<bool, Error> {
+        let line = funcname::body(line);
+        match self {
+            Self::Builtin(language) => Ok(language.select(line).is_some()),
+            Self::Rules(rules) => {
+                for rule in rules {
+                    if rule.search.matches(line, states, budget)? {
+                        return Ok(!rule.negative);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
     pub(crate) fn select<'a>(
         &self,
         line: &'a [u8],

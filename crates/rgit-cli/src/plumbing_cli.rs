@@ -430,6 +430,10 @@ struct GrepOutput {
 #[derive(Args)]
 #[group(skip)]
 struct GrepInput {
+    #[arg(short = 'p', long)]
+    show_function: bool,
+    #[arg(short = 'W', long)]
+    function_context: bool,
     #[arg(long = "break")]
     file_break: bool,
     #[arg(long)]
@@ -1679,6 +1683,9 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         only_matching: args.expression.only_matching,
         perl,
         unicode: perl && grep_cli::utf8_locale(),
+        show_function: args.input.show_function,
+        function_context: args.input.function_context,
+        config_settings: Some(&settings),
     };
     if recurse_submodules && args.input.untracked {
         return Err("--untracked not supported with --recurse-submodules".into());
@@ -1718,7 +1725,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         paths: &paths,
         revisions: &revisions,
     };
-    let context = query.before != 0 || query.after != 0;
+    let context = options.function_context || query.before != 0 || query.after != 0;
     let mut printed = false;
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
     let visit = |matches: Matches| {
@@ -1780,7 +1787,13 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                     writeln!(out)?;
                 }
                 shown = line.number;
-                let separator = if line.selected { b":" } else { b"-" };
+                let separator = if line.selected {
+                    b":"
+                } else if line.function {
+                    b"="
+                } else {
+                    b"-"
+                };
                 if !args.output.heading && !args.scan.no_filename {
                     out.write_all(&name)?;
                     out.write_all(separator)?;

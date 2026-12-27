@@ -22,6 +22,10 @@ pub struct Options<'a> {
     pub column: bool,
     pub perl: bool,
     pub unicode: bool,
+    pub show_function: bool,
+    pub function_context: bool,
+    /// Configuration stack for per-path diff drivers.
+    pub config_settings: Option<&'a [crate::store::config_stack::Setting]>,
 }
 
 #[derive(Clone, Copy)]
