@@ -53,6 +53,7 @@ mod history_cli;
 mod interactive;
 mod investigation;
 mod log_graph;
+mod log_trailers;
 mod maintenance;
 mod maintenance_cli;
 mod merge_cli;

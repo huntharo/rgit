@@ -100,6 +100,8 @@ struct LogSearchDisplay {
 #[derive(Args)]
 #[group(skip)]
 struct LogDiffMode {
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="", value_name="PARAMS")]
+    dirstat: Option<String>,
     #[arg(long)]
     remerge_diff: bool,
     #[arg(short = 'g', long)]
@@ -548,6 +550,7 @@ pub fn run(
                     || args.targets.graph
                     || display.follow
                     || args.mode.stat
+                    || args.mode.dirstat.is_some()
                     || args.mode.patch
                     || args.mode.name_only
                     || args.mode.name_status
@@ -668,6 +671,16 @@ pub fn run(
             } else {
                 Order::Default
             };
+            if let Some(params) = &args.mode.dirstat
+                && !args.mode.no_patch
+            {
+                format.dirstat = Some(Box::new(pretty::LogDirstat {
+                    mode: crate::diff_cli::Dirstat::parse(params)?,
+                    paths: paths.clone(),
+                    first_parent: walk.first_parent,
+                    similarity: args.similarity.options()?,
+                }));
+            }
             let mut history = repo.history_filtered_with_mailmap(
                 &revisions,
                 &HistoryOptions {

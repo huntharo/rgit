@@ -280,6 +280,47 @@ impl Repository {
         })
     }
 
+    /// Compare the selected commit to its first parent (or the empty
+    /// tree for roots) using exactly the same damage and line accounting
+    /// as diff. A normal log does not show a merge's individual patches.
+    pub fn history_dirstat(
+        &self,
+        entry: &HistoryEntry,
+        paths: &[Vec<u8>],
+        first_parent: bool,
+        similarity: crate::SimilarityOptions,
+    ) -> Result<crate::DiffReport, Error> {
+        if entry.display_parents.len() > 1 && !first_parent {
+            return Ok(crate::DiffReport::default());
+        }
+        let base = entry
+            .display_parents
+            .first()
+            .copied()
+            .unwrap_or_else(|| ObjectId::empty_tree(self.object_hash()));
+        self.diff_report(
+            crate::DiffSource::TreesById(base, entry.id),
+            paths,
+            &crate::DiffRequest {
+                dirstat_changes: true,
+                relative: b"",
+                pickaxe: Default::default(),
+                style: HistoryDiff::Stat,
+                renames: Some(50),
+                similarity,
+                content: Default::default(),
+                filter: &Default::default(),
+                order: Default::default(),
+                raw: false,
+                check: false,
+                submodule: crate::submodule::SubmoduleFormat::Short,
+                ignore_submodules: None,
+                combined: Default::default(),
+                whitespace: None,
+            },
+        )
+    }
+
     pub fn history_diff(
         &self,
         old: ObjectId,

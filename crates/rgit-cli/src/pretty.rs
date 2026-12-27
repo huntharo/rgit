@@ -82,10 +82,19 @@ enum Layout<'a> {
     Template { text: &'a [u8], terminator: bool },
 }
 
+pub(crate) struct LogDirstat {
+    pub(crate) mode: crate::diff_cli::Dirstat,
+    pub(crate) paths: Vec<Vec<u8>>,
+    pub(crate) first_parent: bool,
+    pub(crate) similarity: rgit_core::SimilarityOptions,
+}
+
 pub(crate) struct Format<'a> {
+    pub(crate) dirstat: Option<Box<LogDirstat>>,
     layout: Layout<'a>,
     date: Date<'a>,
     date_selected: bool,
+    trailers: Option<rgit_core::trailers::Config>,
     encoding: Encoding,
     tab_width: usize,
     abbreviate_header: bool,
@@ -233,6 +242,7 @@ impl PrettyArgs {
                 .unwrap_or_else(|| default.to_vec())
         };
         Ok(Format {
+            dirstat: None,
             layout,
             decoration_colors: DecorationColors {
                 head: slot(b"head", b"\x1b[1;36m"),
@@ -247,6 +257,16 @@ impl PrettyArgs {
             canonical,
             date: Date::parse(self.format.date.as_deref())?,
             date_selected: self.format.date.is_some(),
+            trailers: if matches!(layout, Layout::Template { text, .. } if text.windows(b"%(trailers".len()).any(|s| s == b"%(trailers"))
+            {
+                Some(rgit_core::trailers::Config::load(
+                    Some(repo),
+                    directory,
+                    overrides,
+                )?)
+            } else {
+                None
+            },
             abbreviate_header: self.format.oneline && !self.display.no_abbrev_commit,
             abbreviation: self.display.abbrev,
             color: self.color.mode_from_settings(b"ui", settings)?,
@@ -854,6 +874,17 @@ fn template(
                 out.write_all(body(commit.message))?;
                 1
             }
+            [b'(', ..]
+                if let Some(config) = &format.trailers
+                    && let Some((len, options)) = crate::log_trailers::parse(token) =>
+            {
+                out.write_all(&crate::log_trailers::render(
+                    commit.message,
+                    config,
+                    &options,
+                ))?;
+                len
+            }
             [b'B', ..] => {
                 out.write_all(commit.message)?;
                 1
@@ -861,7 +892,7 @@ fn template(
             [
                 identity @ (b'a' | b'c'),
                 field @ (b'n' | b'e' | b'N' | b'E' | b'l' | b'L' | b't' | b'd' | b'i' | b'I' | b'D'
-                | b'r'),
+                | b'r' | b's'),
                 ..,
             ] => {
                 let person = if *identity == b'a' {
@@ -889,6 +920,7 @@ fn template(
                             b'I' => Date::Strict,
                             b'D' => Date::Rfc,
                             b'r' => Date::Relative,
+                            b's' => Date::Short,
                             _ => format.date,
                         };
                         out.write_all(date.render(person).as_bytes())?;
@@ -1065,7 +1097,21 @@ fn append_diff(
     stats: StatFormat,
 ) -> Result<()> {
     let changes = &entry.diff;
-    if changes.patch.is_empty() && changes.stats.is_empty() && entry.files.is_empty() {
+    let mut directories = Vec::new();
+    let mut directory_diff = false;
+    if let Some(spec) = &format.dirstat {
+        let report =
+            format
+                .repo
+                .history_dirstat(entry, &spec.paths, spec.first_parent, spec.similarity)?;
+        directory_diff = report.different;
+        spec.mode.write(&mut directories, &report)?;
+    }
+    if !directory_diff
+        && changes.patch.is_empty()
+        && changes.stats.is_empty()
+        && entry.files.is_empty()
+    {
         return Ok(());
     }
     if !out.is_empty() && !matches!(format.layout, Layout::Oneline) {
@@ -1106,6 +1152,9 @@ fn append_diff(
                     },
                     format.patch_color,
                 )?;
+            }
+            out.extend_from_slice(&directories);
+            if !changes.stats.is_empty() {
                 out.push(b'\n');
             }
             if format.patch_color {
@@ -1119,7 +1168,11 @@ fn append_diff(
             }
             Ok(())
         }
-        StatFormat::Full => diff_colored(out, changes, format.patch_color),
+        StatFormat::Full => {
+            diff_colored(out, changes, format.patch_color)?;
+            out.extend_from_slice(&directories);
+            Ok(())
+        }
         StatFormat::Short => shortstat(out, &changes.stats),
         StatFormat::Numstat => {
             for row in &changes.stats {

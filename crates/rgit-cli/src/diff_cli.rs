@@ -1718,7 +1718,7 @@ pub(crate) fn write_summary(out: &mut impl Write, rows: &[RawDiff]) -> Result<()
 }
 
 /// `--dirstat[=changes|lines|files|cumulative|noncumulative|<limit>]`.
-struct Dirstat {
+pub(crate) struct Dirstat {
     mode: DirstatMode,
     cumulative: bool,
     /// Minimum share in permille.
@@ -1733,7 +1733,7 @@ enum DirstatMode {
 }
 
 impl Dirstat {
-    fn parse(spec: &str) -> Result<Self> {
+    pub(crate) fn parse(spec: &str) -> Result<Self> {
         let mut dirstat = Self {
             mode: DirstatMode::Changes,
             cumulative: false,
@@ -1766,7 +1766,7 @@ impl Dirstat {
         Ok(dirstat)
     }
 
-    fn write(&self, out: &mut impl Write, report: &DiffReport) -> Result<()> {
+    pub(crate) fn write(&self, out: &mut impl Write, report: &DiffReport) -> Result<()> {
         use std::collections::BTreeMap;
         let entries: Vec<(&[u8], usize)> = match self.mode {
             DirstatMode::Changes => report
@@ -1842,7 +1842,11 @@ impl Dirstat {
         for child in children.get(dir).into_iter().flatten() {
             sum += self.visit(child, own, children, total, out);
         }
-        if dir.is_empty() {
+        // A path with only one changed subdirectory contributes to its
+        // parent but has no separate line, even in cumulative mode.
+        if dir.is_empty()
+            || (!own.contains_key(dir) && children.get(dir).is_some_and(|dirs| dirs.len() == 1))
+        {
             return sum;
         }
         let permille = sum * 1000 / total;
