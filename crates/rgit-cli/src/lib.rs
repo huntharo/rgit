@@ -427,7 +427,7 @@ pub(crate) struct QuietArgs<T: Args> {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
+#[command(group(ArgGroup::new("merge_action").args(["target", "resume", "abort","quit"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff", "ff"])))]
 struct MergeArgs {
     // Sibling builders bound clap's debug stack use even as flags are added.
@@ -458,6 +458,7 @@ struct MergeActionArgs {
     abort: bool,
     #[arg(long, requires = "target", conflicts_with_all = ["no_ff", "messages"])]
     squash: bool,
+    #[arg(required_unless_present_any = ["quiet", "resume", "abort", "quit"])]
     target: Vec<OsString>,
 }
 
@@ -2708,6 +2709,29 @@ fn run_command(
                 .ok_or("this operation must be run in a work tree")?;
             let mut args = *args;
             let settings = external_git::settings(&directory, Some(&repo), overrides)?;
+            if args.action.target.is_empty()
+                && !args.action.resume
+                && !args.action.abort
+                && !args.options.quit
+            {
+                use external_git::setting;
+                if let Some(setting) = setting(&settings, b"merge", None, b"defaulttoupstream")
+                    && !setting.entry.boolean()?
+                {
+                    return Err("No commit specified and merge.defaultToUpstream not set.".into());
+                }
+                let branch = repo.current_branch()?.ok_or("No current branch.")?;
+                if setting(&settings, b"branch", Some(&branch), b"remote").is_none() {
+                    return Err("No remote for the current branch.".into());
+                }
+                if setting(&settings, b"branch", Some(&branch), b"merge").is_none() {
+                    return Err("No default upstream defined for the current branch.".into());
+                }
+                let upstream = repo.expand_revision(b"@{upstream}")?;
+                args.action
+                    .target
+                    .push(native_path(&upstream)?.into_os_string());
+            }
             let (policy, rename_threshold) = merge_cli::configure(&repo, &settings, &mut args)?;
             let MergeArgs {
                 options,
@@ -6466,6 +6490,7 @@ mod tests {
                 &["rgit", "checkout", "-q", "main"],
                 &["rgit", "branch", "--quiet", "-d", "topic"],
                 &["rgit", "merge", "-q", "--ff-only", "topic"],
+                &["rgit", "merge", "-q"],
                 &["rgit", "stash", "push", "--quiet"],
                 &["rgit", "log", "--diff-filter=R", "--oneline"],
                 &["rgit", "show", "--diff-filter=d", "--name-status"],
