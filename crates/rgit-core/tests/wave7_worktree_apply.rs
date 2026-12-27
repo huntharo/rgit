@@ -112,3 +112,32 @@ fn merge_log_names_the_remaining_target_even_without_commit_identity() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn checkout_classifies_only_preflight_overwrites_as_conflicts() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = branch_fixture(hash)?;
+        let root = dir.path();
+        let path = root.join("one/two/three/file");
+        fs::write(&path, b"mine\n")?;
+        let repo = LocalRepository::discover(root)?;
+        for target in ["missing", "main"] {
+            let snapshot = || -> Result<_> {
+                Ok((
+                    fs::read(root.join(".git/HEAD"))?,
+                    fs::read(root.join(".git/index"))?,
+                    fs::read(root.join(".git/logs/HEAD"))?,
+                    fs::read(&path)?,
+                ))
+            };
+            let before = snapshot()?;
+            let error = repo
+                .switch(SwitchTarget::Existing(target.as_bytes()))
+                .err()
+                .ok_or("expected refusal")?;
+            assert_eq!(error.is_checkout_conflict(), target == "main");
+            assert_eq!(snapshot()?, before);
+        }
+    }
+    Ok(())
+}

@@ -19,7 +19,7 @@ use crate::{
     Error,
     conversion::{Config as ConversionConfig, Conversion},
     filter::{self, Smudge},
-    fsx::{Anchor, Kind, Meta},
+    fsx::{Anchor, FileId, Kind, Meta, Root},
     store::{
         attributes::{Attribute, AttributeRules, from_compiled_snapshot},
         index::{Decoded, IndexView},
@@ -41,6 +41,29 @@ pub(super) const TREE_ENTRY_LIMIT: usize = 4_000_000;
 #[path = "checkout_images.rs"]
 mod images;
 pub(super) use images::Images;
+
+thread_local! {
+    static CHECKOUT_DIRECTORY: std::cell::Cell<Option<FileId>> = const { std::cell::Cell::new(None) };
+}
+
+impl LocalRepository {
+    /// Keep the caller's effective working directory even if projection
+    /// empties it. A CLI invocation can have its own cwd without chdir.
+    pub fn with_checkout_directory<T>(
+        directory: &std::path::Path,
+        operation: impl FnOnce() -> T,
+    ) -> Result<T, Error> {
+        struct Restore(Option<FileId>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CHECKOUT_DIRECTORY.set(self.0);
+            }
+        }
+        let id = Anchor::open(directory, Root::Worktree)?.id()?;
+        let _restore = Restore(CHECKOUT_DIRECTORY.replace(Some(id)));
+        Ok(operation())
+    }
+}
 
 /// An authenticated checkout tree can supply an unchanged directory to
 /// other sides of the same integration, including its already synced trees.
@@ -3300,7 +3323,11 @@ impl Checkout {
                 continue;
             };
             // Mandatory directory-to-file replacements ran before installation.
-            if expected.kind != Kind::Dir || self.directories.contains(path) {
+            if expected.kind != Kind::Dir
+                || self.directories.contains(path)
+                || self.gitlinks.contains(path)
+                || Some(expected.id) == CHECKOUT_DIRECTORY.get()
+            {
                 continue;
             }
             let (parent, leaf) = self.open_parent(wt, path)?;

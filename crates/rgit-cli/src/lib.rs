@@ -2390,6 +2390,16 @@ fn run_in_directory(
 ) -> Result<u8> {
     if matches!(
         cli.command,
+        Command::Core(CoreCommand::Switch(_) | CoreCommand::Reset(_))
+            | Command::Workflow(WorkflowCommand::Checkout(_) | WorkflowCommand::Merge(_))
+            | Command::Patch(patch_cli::PatchCommand::Apply(_))
+    ) {
+        return rgit_core::write::LocalRepository::with_checkout_directory(&directory, || {
+            run_command(cli, directory.clone(), out, err)
+        })?;
+    }
+    if matches!(
+        cli.command,
         Command::Core(CoreCommand::Status(_))
             | Command::Workflow(WorkflowCommand::Add(_))
             | Command::Listing(ergonomics_cli::ListingCommand::LsFiles(_))

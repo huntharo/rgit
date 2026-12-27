@@ -301,3 +301,17 @@ fn resolve_records_the_strategy_when_blobs_need_merging() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn checkout_directory_is_scoped_to_one_invocation() -> Result {
+    let dir = init("sha256", "reftable")?;
+    let root = dir.path();
+    dirside(root)?;
+    ok(root, &["-C", "item", "switch", "main"])?;
+    assert!(root.join("item").is_dir());
+    assert!(!root.join("item/sub").exists());
+    ok(root, &["switch", "dirside"])?;
+    ok(root, &["switch", "main"])?;
+    assert!(!root.join("item").exists());
+    Ok(())
+}
