@@ -652,6 +652,20 @@ fn read_delta_varint(bytes: &mut &[u8]) -> Result<u64, KernelError> {
     }
 }
 
+/// Return the nonempty copy size if it fits in the available base suffix.
+/// Zero denotes rejection (copy instructions never have an empty size).
+fn checked_copy_span(available: u64, size: u64) -> u64 {
+    if size <= available { size } else { 0 }
+}
+
+#[allow(
+    clippy::manual_range_contains,
+    reason = "Anneal uses scalar MIR comparisons"
+)]
+fn insert_opcode(cmd: u8) -> bool {
+    (cmd >= 1) & (cmd <= 127)
+}
+
 fn walk_delta(
     base: &[u8],
     mut delta: &[u8],
@@ -672,8 +686,11 @@ fn walk_delta(
             let (_, tail) = base
                 .split_at_checked(offset)
                 .ok_or(KernelError::InvalidPackDelta)?;
+            if checked_copy_span(tail.len() as u64, size as u64) == 0 {
+                return Err(KernelError::InvalidPackDelta);
+            }
             tail.get(..size).ok_or(KernelError::InvalidPackDelta)?
-        } else if cmd == 0 {
+        } else if !insert_opcode(cmd) {
             return Err(KernelError::InvalidPackDelta);
         } else {
             let (literal, tail) = delta
@@ -1900,6 +1917,134 @@ fn encode_hash_span_scratch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn formal_copy_insert_vectors_and_operand_framing() -> Result<(), &'static str> {
+        for line in include_str!("../../../../formal/spec/model-vectors.txt").lines() {
+            if let Some(row) = line.strip_prefix("pack-insert ") {
+                let (cmd, result) = row.split_once(' ').ok_or("invalid vector")?;
+                assert_eq!(
+                    insert_opcode(cmd.parse().map_err(|_| "fixture failed")?),
+                    result == "true"
+                );
+            }
+            if let Some(row) = line.strip_prefix("pack-copy ") {
+                let fields: Vec<_> = row.split_whitespace().collect();
+                let offset: u64 = fields[0].parse().map_err(|_| "fixture failed")?;
+                let raw: u64 = fields[1].parse().map_err(|_| "fixture failed")?;
+                let size = if raw == 0 { 65536 } else { raw };
+                assert_eq!(
+                    checked_copy_span(65536 - offset, size) != 0,
+                    fields[2] == "true"
+                );
+            }
+        }
+        for count in [3, 4] {
+            for flags in 0..=255u8 {
+                let input = [0x13, 0x27, 0x49, 0x83, 0xaa];
+                let mut cursor = input.as_slice();
+                let mut expected = 0usize;
+                let mut consumed = 0;
+                for shift in 0..count {
+                    if flags & (1 << shift) != 0 {
+                        expected += usize::from(input[consumed]) * (1usize << (8 * shift));
+                        consumed += 1;
+                    }
+                }
+                assert_eq!(read_copy_operand(&mut cursor, flags, count), Ok(expected));
+                assert_eq!(cursor, &input[consumed..]);
+                for len in 0..consumed {
+                    assert_eq!(
+                        read_copy_operand(&mut &input[..len], flags, count),
+                        Err(KernelError::Truncated)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn header_lengths_and_exact_application() -> Result<(), &'static str> {
+        for source in [0, 1, 127, 128, 16383, 16384, 65536, u64::MAX] {
+            for target in [0, 1, 127, 128, 65536, u64::MAX] {
+                let mut bytes = Vec::new();
+                write_varint(&mut bytes, source as usize).map_err(|_| "fixture failed")?;
+                write_varint(&mut bytes, target as usize).map_err(|_| "fixture failed")?;
+                let header_len = bytes.len();
+                for len in 0..header_len {
+                    assert!(decode_delta_header(&bytes[..len]).is_err());
+                }
+                bytes.push(0);
+                assert_eq!(
+                    decode_delta_header(&bytes),
+                    Ok((source as usize, target as usize, header_len))
+                );
+            }
+        }
+        for cmd in 0..128u8 {
+            let mut delta = vec![0, cmd, cmd];
+            delta.extend((0..cmd).map(|i| i.wrapping_mul(3)));
+            let result = apply_delta_bounded(&[], &delta, cmd as usize);
+            if cmd == 0 {
+                assert_eq!(result, Err(KernelError::InvalidPackDelta));
+            } else {
+                assert_eq!(result.map_err(|_| "fixture failed")?, delta[3..]);
+            }
+        }
+        for (bytes, expected) in [
+            (&[3, 3, 0x90, 3][..], Ok(b"abc".to_vec())),
+            (&[3, 2, 0x91, 1, 2][..], Ok(b"bc".to_vec())),
+            (&[3, 2, 0x91, 2, 2][..], Err(KernelError::InvalidPackDelta)),
+            (&[3, 1, 0x90, 2][..], Err(KernelError::InvalidPackDelta)),
+            (&[3, 3, 0x90, 2][..], Err(KernelError::InvalidPackDelta)),
+            (&[2, 3, 0x90, 3][..], Err(KernelError::InvalidPackDelta)),
+        ] {
+            assert_eq!(apply_delta_bounded(b"abc", bytes, 3), expected);
+        }
+        assert_eq!(
+            apply_delta_bounded(b"abc", &[3, 3, 0x90, 3], 2),
+            Err(KernelError::Overflow)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tree_name_and_entry_framing_matrix() {
+        for a in [b"a".as_slice(), b"a.", b"a-", b"a0", b"b", b"aa"] {
+            for b in [b"a".as_slice(), b"a.", b"a-", b"a0", b"b", b"aa"] {
+                for ad in [false, true] {
+                    for bd in [false, true] {
+                        let mut left = a.to_vec();
+                        left.push(if ad { b'/' } else { 0 });
+                        let mut right = b.to_vec();
+                        right.push(if bd { b'/' } else { 0 });
+                        assert_eq!(cmp_git_tree_name(a, ad, b, bd), left.cmp(&right));
+                    }
+                }
+            }
+        }
+        for mode in [b"40000".as_slice(), b"040000", b"100644", b"120000"] {
+            for width in [20, 32] {
+                let mut bytes = mode.to_vec();
+                bytes.extend(b" abc\0");
+                bytes.extend(vec![7; width]);
+                assert_eq!(
+                    parse_next_tree_entry(&bytes, 0, width),
+                    Some((
+                        mode.len() + 1,
+                        mode.len() + 4,
+                        bytes.len(),
+                        mode == b"40000" || mode == b"040000"
+                    ))
+                );
+                for len in 0..bytes.len() {
+                    assert_eq!(parse_next_tree_entry(&bytes[..len], 0, width), None);
+                }
+                assert_eq!(parse_next_tree_entry(&bytes, bytes.len(), width), None);
+            }
+        }
+    }
+
     use super::*;
     use alloc::{format, vec};
 

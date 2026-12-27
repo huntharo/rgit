@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-The 71 roots comprise 57 byte functions and fourteen arithmetic routines over unrestricted u64 inputs.
+The 78 roots comprise 60 byte functions and eighteen arithmetic routines over unrestricted u64 inputs.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -40,6 +40,13 @@ Each call returns the specified value with caller memory unchanged.
 | `pack::checked_delta_base` | Given two u64 inputs, return the earlier position whose sum with the positive distance equals the current offset and which lies at or after byte 12. Return zero if none exists. |
 | `pack::checked_offset_digit` | Return the incremented prefix times 128 plus the low seven bits, or zero if the mathematical result exceeds u64. |
 | `pack::checked_size_digit` | Return the exact shifted seven-bit contribution, or all ones for an invalid shift or loss of high bits. |
+| `pack::delta::checked_copy_span` | Return a copy size if it fits in the already checked base suffix; zero rejects a nonempty copy. |
+| `pack::delta::insert_opcode` | Admit exactly literal opcodes 1 through 127. |
+| `pack::plan::checked_commit_savings` | Return full minus delta length when profitable, otherwise zero, without underflow. |
+| `pack::plan::checked_cross_path_slack` | Return parent depth plus subtree height plus one if it fits in a byte, otherwise zero. |
+| `pack::plan::checked_window_bound` | Return the lesser of the window and n - 1; the caller first checks n > 1. |
+| `pack::plan::emit_kind_slot` | Map Blob/Tree/Commit/Tag discriminants to slots 3/2/0/1; every byte maps below four. |
+| `pack::plan::is_valid_version_char` | Admit ASCII alphanumerics and dot, hyphen, underscore and plus. |
 | `pack::entry_type` | Bits 4–6 give the packed object type. |
 | `pack::size_nibble` | The low four bits give the first packed size digit. |
 | `pack::valid_size_shift` | Only shifts below 64 can place a digit in a 64-bit size. |
@@ -95,7 +102,7 @@ path, including temporary copies, and requires a non-underflowing subtraction
 for both `Sub` and `SubUnchecked`. Comparison operands can be reversed and
 all six integer comparisons are supported on the three pairs.
 
-The fourteen arithmetic proofs use `checkRegion` to follow the symbolic
+The eighteen arithmetic proofs use `checkRegion` to follow the symbolic
 tree for each combination of comparison outcomes. Each `WordModel`
 identifies intermediate words, comparison ranks and the expected return.
 `Models` requires a proof that these agree with concrete evaluation,
@@ -217,7 +224,7 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate includes 95 mutations, at least one per root across all 19 kernel modules.
+The mutation gate includes 121 mutations, at least one per root including nested pack modules.
 Each mutant changes one selected routine in a separate temporary copy. The
 verifier runs each copy against the same Lean specification and proof. The gate
 requires exit 1 with an untainted Receipt v3 audit failure at the exact
@@ -243,3 +250,24 @@ execution and tests concrete witnesses independently of branch layout.
 Run `python3 formal/anneal/check_mutations.py --dry-run` to check root
 order, proof structure and mutation sites locally.
 Use `--shard 1/8` through `--shard 8/8` to select the same partitions as CI.
+
+## Pack planner and delta proof boundary
+
+The [pack verification audit](../../docs/pack-verification-audit.md) records
+the independent Rust regressions and scoped mutation results.
+
+`REQ-PACK-PLAN-*` and `REQ-PACK-DELTA-*` distinguish standalone forest and
+framing theorems from these scalar MIR claims. The delta header loop reuses
+`pack::checked_size_digit` and `pack::valid_size_shift`; no duplicate positional
+arithmetic is introduced. `checked_copy_span` receives the suffix length only
+after the caller checks the offset. The two dimensions therefore establish
+`offset + size <= base_len` without overflowing an addition.
+
+The Stage-4 scalar checks byte representability. Its caller still checks the
+root residual role cap and global depth limit, while canonical rank makes
+cycles impossible. The standalone descendant theorem requires a valid input
+subtree and a residual cap for every descendant; a saturated subtraction on
+an invalid subtree is not that certificate. Forest traversals, operand-byte
+parsing, enum adapters, allocation effects, saturated pair-count products and
+commit savings thresholds remain Rust MBT/DST and boundary-test obligations.
+The MIR claims do not verify these whole loops or filesystem effects.

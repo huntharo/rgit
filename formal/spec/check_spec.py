@@ -17,9 +17,9 @@ CHANGES = SPEC / "evidence_changes.json"
 LEDGER = "formal/spec/requirements.json"
 FAMILIES = {
     "OBJ", "DAG", "PATH", "IDX", "WRITE", "REFTABLE", "FS", "APFS", "TRANSPORT", "MERGE",
-    "ANNEAL", "AUDIT", "PARITY", "PERF",
+    "ANNEAL", "AUDIT", "PARITY", "PERF", "PACK-PLAN", "PACK-DELTA",
 }
-REQUIREMENT = re.compile(r"REQ-([A-Z]+)-[0-9]{3}")
+REQUIREMENT = re.compile(r"REQ-([A-Z]+(?:-[A-Z]+)?)-[0-9]{3}")
 THEOREM = re.compile(r"RgitSpec\.(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*")
 RUST_SYMBOL = re.compile(r"(crates/(?:[\w-]+/)+[\w-]+\.rs)::([A-Za-z_][A-Za-z0-9_]*)")
 FORBIDDEN = re.compile(r"\b(?:sorry|admit|axiom|sorryAx|native_decide)\b")
@@ -128,7 +128,10 @@ def validate_entries(entries):
                     or not all(isinstance(root, str) and root in roots for root in targets)
                     or targets != sorted(set(targets))):
                 raise ValueError(f"{req_id} requires unique sorted roots in {REQUEST.name}")
-            symbols = [f"crates/rgit-kernel/src/{root.replace('::', '.rs::')}" for root in targets]
+            symbols = [
+                "crates/rgit-kernel/src/" + root.rsplit("::", 1)[0].replace("::", "/")
+                + ".rs::" + root.rsplit("::", 1)[1] for root in targets
+            ]
             if "rust_symbol" in entry and entry["rust_symbol"] not in symbols:
                 raise ValueError(f"{req_id} Rust symbol does not match its Anneal roots")
             for symbol in symbols:
