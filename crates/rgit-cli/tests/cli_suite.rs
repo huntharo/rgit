@@ -239,6 +239,7 @@ mod wave6_review;
 mod wave6_scaling;
 mod wave6_status_restore_worktree;
 mod wave6c_audit;
+mod wave7_dag_perf_log;
 mod wave7_worktree_apply;
 mod wave7b_audit;
 mod wave8b_audit;
