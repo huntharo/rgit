@@ -129,7 +129,13 @@ fn conflict(root: &Path, kind: HistoryKind) -> Result<HistoryOutcome> {
 
 #[test]
 fn conflict_barriers_only_reopen_affected_files() -> Result {
-    for (hash, n) in [("sha1", 16), ("sha256", 64), ("sha1", 256)] {
+    for (hash, n) in [
+        ("sha1", 16),
+        ("sha256", 64),
+        ("sha1", 64),
+        ("sha1", 128),
+        ("sha1", 256),
+    ] {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         divergent(root, hash, n)?;
@@ -143,6 +149,10 @@ fn conflict_barriers_only_reopen_affected_files() -> Result {
             assert_eq!(outcome?, HistoryOutcome::Conflicted(vec![b"c".to_vec()]));
             // Budget one initial inspection even on filesystems which
             // cannot trust stat data, plus metadata and the single conflict.
+            eprintln!(
+                "{hash} files={n} {kind:?} reads={} opens={}",
+                counts.file_reads, counts.file_opens
+            );
             assert!(counts.file_reads <= n + 32, "{n} {kind:?} {counts:?}");
             // A rebase also projects the upstream tree before its first pick.
             let budget = if kind == HistoryKind::Rebase {
@@ -178,48 +188,70 @@ fn assert_injected(mut err: &(dyn std::error::Error + 'static)) {
 fn interrupted_pick_keeps_conflict_recovery() -> Result {
     use rgit_core::write::HistoryAction;
     const CHILD: &str = "WAVE6_INTERRUPTED_PICK";
+    let kinds = [
+        ("CHERRY_PICK_HEAD", HistoryKind::CherryPick),
+        ("REVERT_HEAD", HistoryKind::Revert),
+        ("REBASE_HEAD", HistoryKind::Rebase),
+    ];
     if let Some(root) = std::env::var_os(CHILD) {
-        let Err(err) = conflict(Path::new(&root), HistoryKind::CherryPick) else {
+        let marker = std::env::var("WAVE6_REPLAY")?;
+        let (_, kind) = kinds
+            .into_iter()
+            .find(|(name, _)| *name == marker)
+            .ok_or("replay")?;
+        let Err(err) = conflict(Path::new(&root), kind) else {
             return Err("pick failpoint not reached".into());
         };
         assert_injected(err.as_ref());
         return Ok(());
     }
-    for cut in [
-        "integration.before-checkout",
-        "checkout.after-leaf",
-        "integration.stopped",
-    ] {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
-        divergent(root, "sha256", 3)?;
-        let before = git(root, &["rev-parse", "HEAD"])?.stdout;
-        let child = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "wave6_status_restore_worktree::interrupted_pick_keeps_conflict_recovery",
-            ])
-            .env(CHILD, root)
-            .env("RGIT_FAILPOINT", format!("{cut}:error"))
-            .output()?;
-        assert!(child.status.success(), "{cut}: {child:?}");
-        assert!(root.join(".git/CHERRY_PICK_HEAD").is_file());
-        assert!(root.join(".git/rgit-integration").is_file());
-        assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, before);
-        let unmerged = git(root, &["ls-files", "-u", "-z"])?.stdout;
-        assert_eq!(
-            unmerged.iter().filter(|&&b| b == 0).count(),
-            if cut == "integration.stopped" { 3 } else { 0 }
-        );
-        crate::common::fsck(root)?;
-        Repository::discover_integration(root)?.recover_history(
-            HistoryKind::CherryPick,
-            HistoryAction::Abort,
-            &request(),
-        )?;
-        assert_eq!(fs::read(root.join("c"))?, b"local\n");
-        assert!(!root.join(".git/rgit-integration").exists());
-        assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+    for (marker, kind) in kinds {
+        for cut in [
+            "integration.marker-written",
+            "integration.before-checkout",
+            "checkout.after-leaf",
+            "integration.stopped",
+        ] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            // Rebase checks out its upstream before attempting the first pick.
+            // Target the marker and stopped cuts of the actual conflict.
+            if kind == HistoryKind::Rebase
+                && matches!(cut, "integration.before-checkout" | "checkout.after-leaf")
+            {
+                continue;
+            }
+            divergent(root, "sha256", 3)?;
+            let before = git(root, &["rev-parse", "HEAD"])?.stdout;
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "wave6_status_restore_worktree::interrupted_pick_keeps_conflict_recovery",
+                ])
+                .env(CHILD, root)
+                .env("WAVE6_REPLAY", marker)
+                .env("RGIT_FAILPOINT", format!("{cut}:error"))
+                .output()?;
+            assert!(child.status.success(), "{cut}: {child:?}");
+            assert!(root.join(".git").join(marker).is_file(), "{kind:?} {cut}");
+            assert!(root.join(".git/rgit-integration").is_file());
+            assert_eq!(git(root, &["rev-parse", "main"])?.stdout, before);
+            let unmerged = git(root, &["ls-files", "-u", "-z"])?.stdout;
+            assert_eq!(
+                unmerged.iter().filter(|&&b| b == 0).count(),
+                if cut == "integration.stopped" { 3 } else { 0 }
+            );
+            crate::common::fsck(root)?;
+            Repository::discover_integration(root)?.recover_history(
+                kind,
+                HistoryAction::Abort,
+                &request(),
+            )?;
+            assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, before);
+            assert_eq!(fs::read(root.join("c"))?, b"local\n");
+            assert!(!root.join(".git/rgit-integration").exists());
+            assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+        }
     }
     Ok(())
 }
@@ -274,53 +306,64 @@ fn selecting_a_side_preserves_the_sequencer_and_foreign_lock() -> Result {
 fn interrupted_side_selection_retries_with_the_original_stages() -> Result {
     const CHILD: &str = "WAVE6_INTERRUPTED_RESTORE";
     if let Some(root) = std::env::var_os(CHILD) {
-        let Err(err) = restore_side(Path::new(&root), CheckoutStage::Theirs) else {
+        let stage = if std::env::var("WAVE6_SIDE")? == "ours" {
+            CheckoutStage::Ours
+        } else {
+            CheckoutStage::Theirs
+        };
+        let Err(err) = restore_side(Path::new(&root), stage) else {
             return Err("restore failpoint not reached".into());
         };
         assert_injected(err.as_ref());
         return Ok(());
     }
-    for cut in [
-        "checkout.paths-before-worktree",
-        "checkout.journal-published",
-        "checkout.after-leaf",
-        "checkout.paths-after-worktree",
+    for (name, stage, expected) in [
+        ("ours", CheckoutStage::Ours, "local\n"),
+        ("theirs", CheckoutStage::Theirs, "incoming\n"),
     ] {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
-        divergent(root, "sha1", 1)?;
-        assert!(matches!(
-            conflict(root, HistoryKind::CherryPick)?,
-            HistoryOutcome::Conflicted(_)
-        ));
-        let before = fs::read(root.join(".git/index"))?;
-        let marker = fs::read(root.join("c"))?;
-        let child = std::process::Command::new(std::env::current_exe()?)
+        for cut in [
+            "checkout.paths-before-worktree",
+            "checkout.journal-published",
+            "checkout.after-leaf",
+            "checkout.paths-after-worktree",
+        ] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            divergent(root, "sha1", 1)?;
+            assert!(matches!(
+                conflict(root, HistoryKind::CherryPick)?,
+                HistoryOutcome::Conflicted(_)
+            ));
+            let before = fs::read(root.join(".git/index"))?;
+            let marker = fs::read(root.join("c"))?;
+            let child = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "wave6_status_restore_worktree::interrupted_side_selection_retries_with_the_original_stages"])
             .env(CHILD, root)
+            .env("WAVE6_SIDE",name)
             .env("RGIT_FAILPOINT", format!("{cut}:error"))
             .output()?;
-        assert!(child.status.success(), "{cut}: {child:?}");
-        assert_eq!(fs::read(root.join(".git/index"))?, before);
-        let file = fs::read(root.join("c"))?;
-        if matches!(cut, "checkout.after-leaf" | "checkout.paths-after-worktree") {
-            assert_eq!(file, b"incoming\n");
-        } else {
-            assert_eq!(file, marker);
+            assert!(child.status.success(), "{cut}: {child:?}");
+            assert_eq!(fs::read(root.join(".git/index"))?, before);
+            let file = fs::read(root.join("c"))?;
+            if matches!(cut, "checkout.after-leaf" | "checkout.paths-after-worktree") {
+                assert_eq!(file, expected.as_bytes());
+            } else {
+                assert_eq!(file, marker);
+            }
+            restore_side(root, stage)?;
+            assert_eq!(fs::read(root.join("c"))?, expected.as_bytes());
+            assert!(!root.join(".git/checkout-projection.rgit").exists());
+            assert!(root.join(".git/CHERRY_PICK_HEAD").is_file());
+            assert_eq!(
+                git(root, &["ls-files", "-u", "-z"])?
+                    .stdout
+                    .iter()
+                    .filter(|&&b| b == 0)
+                    .count(),
+                3
+            );
+            crate::common::fsck(root)?;
         }
-        restore_side(root, CheckoutStage::Theirs)?;
-        assert_eq!(fs::read(root.join("c"))?, b"incoming\n");
-        assert!(!root.join(".git/checkout-projection.rgit").exists());
-        assert!(root.join(".git/CHERRY_PICK_HEAD").is_file());
-        assert_eq!(
-            git(root, &["ls-files", "-u", "-z"])?
-                .stdout
-                .iter()
-                .filter(|&&b| b == 0)
-                .count(),
-            3
-        );
-        crate::common::fsck(root)?;
     }
     Ok(())
 }

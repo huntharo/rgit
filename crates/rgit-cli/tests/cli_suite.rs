@@ -231,6 +231,7 @@ mod wave5_perf_cliffs;
 mod wave6_config_diff_rev_parse;
 mod wave6_dst;
 mod wave6_history_pretty;
+mod wave6_linux_hunt;
 mod wave6_mbt;
 mod wave6_parity;
 mod wave6_parsers;

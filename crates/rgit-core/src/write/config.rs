@@ -199,7 +199,18 @@ fn replace_all(
             .iter()
             .take_while(|v| v.start < bound)
             .last();
-        let pos = line_end(raw, last.map_or(header.end, |v| v.end));
+        // In an empty section Git inserts immediately after the header
+        // (and its line ending), before any inline whitespace or comment.
+        let pos = if let Some(variable) = last {
+            line_end(raw, variable.end)
+        } else {
+            header.end
+                + match &raw[header.end..] {
+                    [b'\r', b'\n', ..] => 2,
+                    [b'\n', ..] => 1,
+                    _ => 0,
+                }
+        };
         if !raw[..pos].ends_with(b"\n") {
             line.insert(0, b'\n');
         }
