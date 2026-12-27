@@ -17,6 +17,7 @@ use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
     diff::WorktreeRead,
     diff_options::{DiffAlgorithm, alignment::align_ids},
+    history_filter::LogGraph,
     inspection::{IdMap, InspectionObjects, decode_tree, store_corrupt, validate_path},
     log_show::Commit,
     store::commit_graph::{BitSet, WalkGraph},
@@ -753,6 +754,103 @@ struct BlameWalk<'a> {
     damaged: &'a AtomicBool,
 }
 
+/// Invert edges in the same date/arrival order as the object walk.
+/// Prepending each edge makes the oldest child the first candidate,
+/// including across merges. No object IDs or per-commit vectors are
+/// allocated for indexed history.
+struct ReverseChildren<'a> {
+    graph: LogGraph<'a>,
+    heads: Vec<u32>,
+    links: Vec<(u32, u32)>,
+}
+
+impl<'a> ReverseChildren<'a> {
+    fn build(
+        repo: &Repository,
+        rows: &'a WalkGraph,
+        objects: &mut InspectionObjects,
+        start: ObjectId,
+        end: ObjectId,
+        first_parent: bool,
+        damaged: &AtomicBool,
+    ) -> Result<Option<Self>, Error> {
+        let Some(bottom) = rows.position(start.oid()) else {
+            return Ok(None);
+        };
+        let Some((graph, top)) = LogGraph::checked_tip(rows, end, objects)? else {
+            return Ok(None);
+        };
+        let (_, data) = objects.read(start)?;
+        if !crate::rev_list::row_matches(rows, start.kind(), bottom, &data)? {
+            return Ok(None);
+        }
+        let floor = graph.rank(bottom)?;
+        let mut seen = BitSet::with_bits(graph.len());
+        seen.insert(top);
+        let mut heads = vec![u32::MAX; graph.len()];
+        let mut links = Vec::new();
+        let mut pending = BinaryHeap::from([(graph.time(top), Reverse(0usize), top)]);
+        while let Some((_, _, child)) = pending.pop() {
+            if damaged.load(Relaxed) {
+                return Err(store_corrupt("commit-graph changed during blame"));
+            }
+            if child == bottom {
+                continue;
+            }
+            crate::store::bump_graph_visited_nodes();
+            let parents = graph.parents(child);
+            for &parent in parents
+                .iter()
+                .take(if first_parent { 1 } else { parents.len() })
+            {
+                // Equal v1 generations can tie at saturation.
+                if graph.rank(parent)? < floor {
+                    crate::store::bump_graph_pruned_edges(1);
+                    continue;
+                }
+                let Ok(link) = u32::try_from(links.len()) else {
+                    return Ok(None);
+                };
+                if link == u32::MAX {
+                    return Ok(None);
+                }
+                links.push((child, std::mem::replace(&mut heads[parent as usize], link)));
+                if seen.insert(parent) {
+                    pending.push((graph.time(parent), Reverse(links.len()), parent));
+                }
+            }
+        }
+        let mut visited = seen.set_positions();
+        visited.truncate(visited.partition_point(|&p| (p as usize) < rows.len()));
+        if !repo
+            .inner
+            .object_database()?
+            .covers_graph_positions(rows, &visited)?
+        {
+            return Ok(None);
+        }
+        if !seen.contains(bottom) {
+            return Err(Error::UnsupportedHistory(
+                "reverse blame start is not an ancestor",
+            ));
+        }
+        Ok(Some(Self {
+            graph,
+            heads,
+            links,
+        }))
+    }
+
+    fn children(&self, pos: u32) -> impl Iterator<Item = u32> + '_ {
+        let mut link = self.heads[pos as usize];
+        std::iter::from_fn(move || {
+            let &(child, next) = self.links.get(link as usize)?;
+            link = next;
+            Some(child)
+        })
+    }
+}
+
 impl Repository {
     /// Blame committed data, using the tracked worktree file when no revision is provided.
     pub fn blame(
@@ -858,8 +956,7 @@ impl Repository {
         let mut objects = InspectionObjects::new(self, &common)?;
         objects.expect_long_walk();
         let hash = self.object_hash();
-        let use_bloom =
-            !options.reverse && self.config_bool("commitgraph.readchangedpaths")? != Some(false);
+        let use_bloom = self.config_bool("commitgraph.readchangedpaths")? != Some(false);
         let use_graph = shallow.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
             && !objects.has_replacements();
@@ -961,6 +1058,7 @@ impl Repository {
         let hash = self.object_hash();
         let name: &[u8] = revision.map_or(b"HEAD".as_slice(), AsRef::as_ref);
         let mut children = HashMap::<ObjectId, Vec<ObjectId>>::new();
+        let mut indexed_children = None;
         let (tip, excluded, use_worktree) = if let Some(tip) = &prepared {
             (tip.id, HashSet::new(), false)
         } else if options.reverse {
@@ -980,34 +1078,50 @@ impl Repository {
             };
             let endpoints = self.commit_ids(&[BStr::new(start), BStr::new(end_ref)])?;
             let (start, end) = (endpoints[0], endpoints[1]);
-            // Reverse only edges reachable from the requested end. The
-            // normal claim walk then starts at A and can only visit A's
-            // descendants. Stop building the graph at A, even on merges.
-            let mut graph = crate::rev_list::QueryWalk::new(self, limits)?;
-            let mut seen = HashSet::from([end]);
-            let mut pending = BinaryHeap::from([(graph.node(end)?.time, Reverse(0), end)]);
-            while let Some((_, _, child)) = pending.pop() {
-                if child == start {
-                    continue;
-                }
-                let mut parents = graph.node(child)?.parents.clone();
-                if options.first_parent {
-                    parents.truncate(1);
-                }
-                for parent in parents {
-                    children.entry(parent).or_default().push(child);
-                    if seen.insert(parent) {
-                        let time = graph.node(parent)?.time;
-                        pending.push((time, Reverse(seen.len()), parent));
+            if let Some(rows) = commit_graph
+                && !self.has_history_overrides(common, limits)?
+            {
+                indexed_children = ReverseChildren::build(
+                    self,
+                    rows,
+                    &mut objects,
+                    start,
+                    end,
+                    options.first_parent,
+                    damaged,
+                )?;
+            }
+            if indexed_children.is_none() {
+                commit_graph = None;
+                // Reverse only edges reachable from the requested end. The
+                // normal claim walk then starts at A and can only visit A's
+                // descendants. Stop building the graph at A, even on merges.
+                let mut graph = crate::rev_list::QueryWalk::new(self, limits)?;
+                let mut seen = HashSet::from([end]);
+                let mut pending = BinaryHeap::from([(graph.node(end)?.time, Reverse(0), end)]);
+                while let Some((_, _, child)) = pending.pop() {
+                    if child == start {
+                        continue;
+                    }
+                    let mut parents = graph.node(child)?.parents.clone();
+                    if options.first_parent {
+                        parents.truncate(1);
+                    }
+                    for parent in parents {
+                        children.entry(parent).or_default().push(child);
+                        if seen.insert(parent) {
+                            let time = graph.node(parent)?.time;
+                            pending.push((time, Reverse(seen.len()), parent));
+                        }
                     }
                 }
-            }
-            // The oldest child comes first.
-            children.values_mut().for_each(|ids| ids.reverse());
-            if !seen.contains(&start) {
-                return Err(Error::UnsupportedHistory(
-                    "reverse blame start is not an ancestor",
-                ));
+                // The oldest child comes first.
+                children.values_mut().for_each(|ids| ids.reverse());
+                if !seen.contains(&start) {
+                    return Err(Error::UnsupportedHistory(
+                        "reverse blame start is not an ancestor",
+                    ));
+                }
             }
             (start, HashSet::new(), false)
         } else if let Some(at) = name.windows(2).position(|pair| pair == b"..") {
@@ -1366,7 +1480,15 @@ impl Repository {
             let graph_pos = revision.graph_pos;
             let range_boundary = excluded.contains(&source.commit);
             let parents = if options.reverse {
-                children.get(&source.commit).cloned().unwrap_or_default()
+                if let Some(index) = &indexed_children {
+                    let pos = index
+                        .graph
+                        .position(source.commit)
+                        .ok_or(Error::GraphCycle)?;
+                    index.children(pos).map(|p| index.graph.id(p)).collect()
+                } else {
+                    children.get(&source.commit).cloned().unwrap_or_default()
+                }
             } else if range_boundary {
                 Vec::new()
             } else {
@@ -1382,14 +1504,30 @@ impl Repository {
             // first parent that has it unchanged, so a merge needs no look
             // at its other parents. A changed path falls through to the
             // general case, which finds these lookups cached.
-            if !options.reverse
+            if (!options.reverse || indexed_children.is_some())
                 && !parents.is_empty()
                 && let Some(pos) = graph_pos
                 && let Some(graph) = commit_graph
             {
                 let mut cur_pos = pos;
                 let mut current_tree = tree;
-                while let Some(&next) = graph.parents(cur_pos).first() {
+                // Bloom filters describe an edge to the first parent only.
+                // On a reverse walk the filter belongs to the child.
+                let step = |pos| {
+                    if let Some(index) = &indexed_children {
+                        let next = index.children(pos).next()?;
+                        if next as usize >= graph.len() {
+                            return None;
+                        }
+                        Some((
+                            next,
+                            graph.parents(next).first() == Some(&pos) && graph.unchanged(next),
+                        ))
+                    } else {
+                        Some((*graph.parents(pos).first()?, graph.unchanged(pos)))
+                    }
+                };
+                while let Some((next, unchanged)) = step(cur_pos) {
                     if cur_pos != pos
                         && !excluded.is_empty()
                         && excluded.contains(&ObjectId::from(graph.id(cur_pos)))
@@ -1397,8 +1535,7 @@ impl Repository {
                         break;
                     }
                     let next_tree = graph.tree(next)?.into();
-                    if !(use_bloom && source.path == path && graph.unchanged(cur_pos))
-                        && next_tree != current_tree
+                    if !(use_bloom && source.path == path && unchanged) && next_tree != current_tree
                     {
                         #[cfg(unix)]
                         if seen_commits >= next_batch && excluded.is_empty() {
@@ -1409,6 +1546,7 @@ impl Repository {
                                 &mut tree_components,
                                 graph,
                                 cur_pos,
+                                step,
                                 &source.path,
                                 // Filters describe the requested path only.
                                 use_bloom && source.path == path,
@@ -1445,10 +1583,12 @@ impl Repository {
                     }
                     // Let other branches catch up, so that claims meeting at
                     // a shared ancestor continue together.
-                    if pending
-                        .next_rank()
-                        .is_some_and(|rank| rank >= (graph.level(cur_pos), graph.time(cur_pos)))
-                    {
+                    let next_rank = if options.reverse {
+                        (0, graph.time(cur_pos).saturating_neg())
+                    } else {
+                        (graph.level(cur_pos), graph.time(cur_pos))
+                    };
+                    if pending.next_rank().is_some_and(|rank| rank >= next_rank) {
                         break;
                     }
                 }
@@ -1461,7 +1601,7 @@ impl Repository {
                         commit: parent,
                         path: source.path,
                     };
-                    let rank = (graph.level(cur_pos), graph.time(cur_pos));
+                    let rank = rank_of(&revisions[&parent]);
                     pending.push(rank, source, kind, file, claims);
                     continue;
                 }
@@ -1697,6 +1837,7 @@ fn batch_tree_entries(
     cache: &mut TreeEntryCache,
     graph: &WalkGraph,
     mut pos: u32,
+    step: impl Fn(u32) -> Option<(u32, bool)>,
     path: &[u8],
     filtered: bool,
     batch: usize,
@@ -1704,8 +1845,11 @@ fn batch_tree_entries(
 ) -> Result<(), Error> {
     let root = path.split(|&b| b == b'/').next().unwrap_or(path);
     let mut trees = Vec::new();
-    while trees.len() < batch && !(filtered && graph.unchanged(pos)) {
-        let Some(&parent) = graph.parents(pos).first() else {
+    while trees.len() < batch {
+        let Some((parent, unchanged)) = step(pos) else {
+            break;
+        };
+        if filtered && unchanged {
             break;
         };
         let tree = graph.tree(parent)?.into();
