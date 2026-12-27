@@ -482,21 +482,29 @@ pub fn run(
             let revisions = operands(&args.revisions)?;
             if args.contains {
                 opts.validate_length()?;
-                let names = repo.revision_names(&rgit_core::name_rev::NameRevOptions {
-                    tags: !args.all,
-                    name_only: true,
-                    patterns: opts.patterns,
-                    exclude: opts.exclude,
-                })?;
                 let default = [BStr::new(b"HEAD")];
-                let mut abbreviations = None;
-                for rev in if revisions.is_empty() {
+                let revisions = if revisions.is_empty() {
                     &default[..]
                 } else {
                     &revisions
-                } {
-                    let id =
-                        repo.resolve(BStr::new(&[rev.as_ref(), b"^{commit}".as_slice()].concat()))?;
+                };
+                let targets = revisions
+                    .iter()
+                    .map(|rev| {
+                        repo.resolve(BStr::new(&[rev.as_ref(), b"^{commit}".as_slice()].concat()))
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let names = repo.revision_names_for(
+                    &rgit_core::name_rev::NameRevOptions {
+                        tags: !args.all,
+                        name_only: true,
+                        patterns: opts.patterns,
+                        exclude: opts.exclude,
+                    },
+                    &targets,
+                )?;
+                let mut abbreviations = None;
+                for (rev, id) in revisions.iter().zip(targets) {
                     if let Some(name) = names.name(id) {
                         out.write_all(&name)?;
                         writeln!(out)?;

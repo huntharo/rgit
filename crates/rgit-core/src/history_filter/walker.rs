@@ -22,7 +22,7 @@ use crate::{
     log_show::{Commit, HistoryOptions},
     pathspec::Pathspecs,
     rename::Rename,
-    rev_list::Order,
+    rev_list::{ListedCommit, Order, RevListOptions, Side},
     store::{
         HashKind,
         commit_graph::{BitSet, MAX_LEVEL, Parents, WalkGraph},
@@ -334,10 +334,17 @@ impl<'a> Walker<'a> {
             crate::store::bump_graph_visited_nodes();
             self.rows += 1;
             self.edges = self.edges.saturating_add(self.graph.parents(pos).len());
-            if self.rows > self.options.limits.max_commits
-                || self.edges > self.options.limits.max_parent_links
-            {
-                return Err(limit_exceeded());
+            if self.rows > self.options.limits.max_commits {
+                return Err(Error::GraphLimit {
+                    resource: "commits",
+                    limit: self.options.limits.max_commits,
+                });
+            }
+            if self.edges > self.options.limits.max_parent_links {
+                return Err(Error::GraphLimit {
+                    resource: "parent links",
+                    limit: self.options.limits.max_parent_links,
+                });
             }
         }
         Ok(())
@@ -575,6 +582,80 @@ impl<'a> Walker<'a> {
     }
 }
 
+impl crate::Repository {
+    /// Share log's child-count frontier with the bounded revision listing.
+    /// The caller already checked the tips against the commit objects.
+    pub(crate) fn author_order_prefix(
+        &self,
+        rows: &WalkGraph,
+        start: u32,
+        side: Side,
+        excludes: &[ObjectId],
+        options: &RevListOptions,
+        limits: GraphLimits,
+    ) -> Result<Option<Vec<ListedCommit>>, Error> {
+        let Some(excludes) = excludes
+            .iter()
+            .map(|id| rows.position(id.oid()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let damaged = AtomicBool::new(false);
+        let Some(mut walker) = Walker::new(
+            LogGraph::new(rows),
+            TreeChanges::new(self)?,
+            &damaged,
+            WalkOptions {
+                order: Order::AuthorDate,
+                first_parent: options.first_parent,
+                since: None,
+                use_bloom: false,
+                specs: None,
+                hash: self.object_hash(),
+                limits,
+            },
+            &[start],
+            &excludes,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut skip = options.skip;
+        let mut result = Vec::new();
+        let limit = options.max_count.unwrap_or(usize::MAX);
+        while result.len() < limit
+            && let Some(pos) = walker.next()?
+        {
+            if options.selects_parent_count(walker.graph.parents(pos).len())
+                && super::past_skip(&mut skip)
+            {
+                result.push(ListedCommit {
+                    id: walker.graph.id(pos),
+                    time: walker.graph.time(pos),
+                    side,
+                    equivalent: false,
+                });
+            }
+            if result.len() < limit {
+                let (_, parents) = walker.decide(pos)?;
+                walker.advance(pos, &parents)?;
+            }
+        }
+        if !self
+            .inner
+            .object_database()?
+            .covers_graph_positions(rows, &walker.visited_rows())?
+        {
+            return Ok(None);
+        }
+        if options.reverse {
+            result.reverse();
+        }
+        Ok(Some(result))
+    }
+}
+
 /// Where a path came from: its rename or copy source, that source's entry,
 /// and whether the source was copied.
 pub(super) type Origin = (Rename, IndexEntry, bool);
@@ -677,13 +758,90 @@ impl<K: Copy + Eq + Hash> Follow<K> {
 /// Neighboring commits share most of their trees.
 #[derive(Default)]
 pub(super) struct PathMemo {
-    paths: Vec<Vec<u8>>,
+    paths: HashMap<Vec<u8>, usize>,
     recent: EntryMemo,
     older: EntryMemo,
+    layouts: HashMap<(usize, usize), TreeLayout>,
 }
 
 type TreeSlot = Option<(rgit_kernel::tree::TreeMode, ObjectId)>;
 type EntryMemo = HashMap<(ObjectId, usize, usize), TreeSlot>;
+
+/// Consecutive versions of a directory often differ only in their object
+/// names. Compare every mode, separator and filename against a previously
+/// validated tree. Only the fixed-width OID fields can then vary freely.
+struct TreeLayout {
+    data: Rc<Vec<u8>>,
+    offsets: Vec<usize>,
+    selected: Option<(rgit_kernel::tree::TreeMode, usize)>,
+}
+
+impl TreeLayout {
+    fn lookup(&self, data: &[u8], hash: HashKind) -> Option<TreeSlot> {
+        if self.data.len() != data.len() {
+            return None;
+        }
+        let mut start = 0;
+        for &offset in &self.offsets {
+            if self.data[start..offset] != data[start..offset] {
+                return None;
+            }
+            start = offset + hash.byte_len();
+        }
+        Some(match self.selected {
+            Some((mode, offset)) => {
+                let id = rgit_kernel::oid::Oid::from_bytes(
+                    hash,
+                    &data[offset..offset + hash.byte_len()],
+                )
+                .ok()?;
+                Some((mode, id.into()))
+            }
+            None => None,
+        })
+    }
+}
+
+impl PathMemo {
+    fn lookup(
+        &mut self,
+        key: (usize, usize),
+        data: Rc<Vec<u8>>,
+        hash: HashKind,
+        name: &[u8],
+    ) -> Result<TreeSlot, Error> {
+        if let Some(layout) = self.layouts.get(&key)
+            && let Some(slot) = layout.lookup(&data, hash)
+        {
+            return Ok(slot);
+        }
+        let entries = decode_tree(&data, hash)?;
+        let hit = entries.iter().position(|entry| entry.name == name);
+        let slot = hit.map(|i| (entries[i].mode, entries[i].oid.into()));
+        // Retain at most 1 MiB of tree bytes, even across many renames.
+        if data.len() <= 128 * 1024 {
+            if self.layouts.len() == 8 && !self.layouts.contains_key(&key) {
+                self.layouts.clear();
+            }
+            let offsets: Vec<_> = entries
+                .iter()
+                .map(|entry| {
+                    entry.name.as_ptr().addr() - data.as_ptr().addr() + entry.name.len() + 1
+                })
+                .collect();
+            let selected = hit.map(|i| (entries[i].mode, offsets[i]));
+            self.layouts.insert(
+                key,
+                TreeLayout {
+                    data,
+                    offsets,
+                    selected,
+                },
+            );
+        }
+        Ok(slot)
+    }
+}
 
 impl TreeChanges {
     /// Whether both trees hold the same thing at `path`. False is only a
@@ -730,11 +888,14 @@ impl TreeChanges {
     ) -> Result<TreeSlot, Error> {
         // Two generations bound the memory for any length of history.
         const GENERATION: usize = 1 << 14;
-        let known = self.memo.paths.iter().position(|known| known == path);
-        let index = known.unwrap_or(self.memo.paths.len());
-        if known.is_none() {
-            self.memo.paths.push(path.to_vec());
-        }
+        // A long rename chain can encounter a new spelling at every step.
+        let index = if let Some(&index) = self.memo.paths.get(path) {
+            index
+        } else {
+            let index = self.memo.paths.len();
+            self.memo.paths.insert(path.to_vec(), index);
+            index
+        };
         let key = (tree, index, name.start);
         if let Some(&slot) = self.memo.recent.get(&key) {
             return Ok(slot);
@@ -743,15 +904,59 @@ impl TreeChanges {
             slot
         } else {
             let data = self.read_tree(tree)?;
-            decode_tree(&data, tree.kind())?
-                .into_iter()
-                .find(|entry| entry.name == &path[name.clone()])
-                .map(|entry| (entry.mode, entry.oid.into()))
+            self.memo
+                .lookup((index, name.start), data, tree.kind(), &path[name])?
         };
         if self.memo.recent.len() >= GENERATION {
             self.memo.older = std::mem::take(&mut self.memo.recent);
         }
         self.memo.recent.insert(key, slot);
         Ok(slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inspection::DECODED_TREE_ROWS;
+    use rgit_kernel::tree::TreeMode;
+
+    #[test]
+    fn follow_reuses_only_identical_directory_layouts() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            for width in [32, 64, 128] {
+                let mut memo = PathMemo::default();
+                DECODED_TREE_ROWS.set(0);
+                let mut data = Vec::new();
+                for i in 0..width {
+                    data.extend_from_slice(format!("100644 file{i:03}\0").as_bytes());
+                    data.extend_from_slice(ObjectId::null(hash).as_bytes());
+                }
+                for step in 0..32 {
+                    // A fresh object name must be read even on a layout hit.
+                    let offset = b"100644 file000\0".len();
+                    data[offset] = step;
+                    let (mode, id) = memo
+                        .lookup((0, 0), Rc::new(data.clone()), hash, b"file000")?
+                        .ok_or_else(|| store_corrupt("missing test entry"))?;
+                    assert_eq!(mode, TreeMode::File);
+                    assert_eq!(id.as_bytes()[0], step);
+                }
+                assert_eq!(DECODED_TREE_ROWS.get(), width);
+                data[5] = b'5';
+                data[3] = b'7';
+                assert_eq!(
+                    memo.lookup((0, 0), Rc::new(data.clone()), hash, b"file000")?
+                        .map(|slot| slot.0),
+                    Some(TreeMode::Executable)
+                );
+                data[7] = b'z';
+                assert!(
+                    memo.lookup((0, 0), Rc::new(data), hash, b"file000")
+                        .is_err()
+                );
+            }
+        }
+        Ok(())
     }
 }

@@ -728,8 +728,18 @@ fn similarity(a: &[u8], b: &[u8]) -> usize {
     shared
 }
 
+/// A single positive revision can be inspected before deciding whether
+/// the walk will need an ancestry index. Reuse the reads in the walk.
+struct Tip {
+    id: ObjectId,
+    revision: Revision,
+    components: TreeEntryCache,
+    new_link: bool,
+}
+
 /// What [`Repository::blame_with_work`] prepares for the walk.
 struct BlameWalk<'a> {
+    prepared: Option<Tip>,
     revision: Option<&'a BStr>,
     path: &'a [u8],
     options: &'a BlameOptions,
@@ -850,10 +860,57 @@ impl Repository {
         let hash = self.object_hash();
         let use_bloom =
             !options.reverse && self.config_bool("commitgraph.readchangedpaths")? != Some(false);
-        let commit_graph = if shallow.is_empty()
+        let use_graph = shallow.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
-            && !objects.has_replacements()
+            && !objects.has_replacements();
+        let prepared = if use_graph
+            && !options.reverse
+            && options.contents.is_none()
+            && options.copies.is_none()
+            && let Some(name) = revision
+            && !name.windows(2).any(|pair| pair == b"..")
         {
+            let id = if name == b"HEAD" {
+                objects.head_commit(self)?
+            } else {
+                self.commit_id(name)?
+            };
+            let revision = read_commit(&mut objects, id, &shallow)?;
+            let mut components = TreeEntryCache::new();
+            let entry =
+                find_tree_entry_cached(&mut objects, &mut components, revision.tree, path, hash)?;
+            // A link introduced by this commit has no history to walk.
+            // Prove it against the actual trees, including exact renames,
+            // before paying to open and verify a repository-wide graph.
+            let new_link = if let Some((TreeMode::Symlink, target)) = entry
+                && let [parent] = revision.parents.as_slice()
+            {
+                let old = read_commit(&mut objects, *parent, &shallow)?;
+                find_tree_entry_cached(&mut objects, &mut components, old.tree, path, hash)?
+                    .is_none()
+                    && rename_candidates(
+                        &mut objects,
+                        revision.tree,
+                        old.tree,
+                        hash,
+                        FileKind::Symlink,
+                        target,
+                        rename_limit,
+                    )?
+                    .is_empty()
+            } else {
+                false
+            };
+            Some(Tip {
+                id,
+                revision,
+                components,
+                new_link,
+            })
+        } else {
+            None
+        };
+        let commit_graph = if use_graph && !prepared.as_ref().is_some_and(|tip| tip.new_link) {
             // Only the requested path has filter keys. Each row it answers
             // for skips reading that commit's trees.
             let keys = if use_bloom { &[path][..] } else { &[] };
@@ -865,6 +922,7 @@ impl Repository {
         // nothing is returned unless they pass.
         let walk = |damaged: &AtomicBool| {
             self.blame_walk(BlameWalk {
+                prepared,
                 revision,
                 path,
                 options,
@@ -887,6 +945,7 @@ impl Repository {
         use std::collections::hash_map::Entry;
 
         let BlameWalk {
+            prepared,
             revision,
             path,
             options,
@@ -902,7 +961,9 @@ impl Repository {
         let hash = self.object_hash();
         let name: &[u8] = revision.map_or(b"HEAD".as_slice(), AsRef::as_ref);
         let mut children = HashMap::<ObjectId, Vec<ObjectId>>::new();
-        let (tip, excluded, use_worktree) = if options.reverse {
+        let (tip, excluded, use_worktree) = if let Some(tip) = &prepared {
+            (tip.id, HashSet::new(), false)
+        } else if options.reverse {
             if revision.is_none() || options.contents.is_some() {
                 return Err(Error::UnsupportedCapability(
                     "reverse blame requires a starting revision",
@@ -1007,7 +1068,10 @@ impl Repository {
         let mut graph_seen = BitSet::with_bits(commit_graph.map_or(0, WalkGraph::len));
         let mut seen_commits = 0usize;
         let mut cached_files = IdMap::default();
-        let mut tree_components = TreeEntryCache::new();
+        let (mut prepared_revision, mut tree_components, new_link) = match prepared {
+            Some(tip) => (Some(tip.revision), tip.components, tip.new_link),
+            None => (None, TreeEntryCache::new(), false),
+        };
         #[cfg(unix)]
         let mut next_batch = 2048;
         #[cfg(unix)]
@@ -1147,7 +1211,10 @@ impl Repository {
         let mut sources = Vec::new();
         let mut found_in_parents = false;
         for commit in parents {
-            let mut parent = read_commit(&mut objects, commit, shallow)?;
+            let mut parent = match prepared_revision.take() {
+                Some(parent) => parent,
+                None => read_commit(&mut objects, commit, shallow)?,
+            };
             if let Some(graph) = commit_graph
                 && let Some(pos) = graph.position(commit.oid())
             {
@@ -1404,7 +1471,9 @@ impl Repository {
             // the first one with the same content takes every line.
             let mut found = Vec::new();
             let mut whole = None;
-            for parent in &parents {
+            // A proven addition has no candidate, but still has a parent
+            // (so the origin must not be marked as a root boundary).
+            for parent in parents.iter().filter(|_| !new_link) {
                 let previous = match revisions.entry(*parent) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {

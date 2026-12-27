@@ -369,7 +369,7 @@ impl Regex {
         Ok(count)
     }
 
-    fn find(
+    pub(super) fn find(
         &self,
         bytes: &[u8],
         start: usize,
@@ -438,7 +438,7 @@ impl Regex {
 }
 
 #[derive(Default)]
-struct Scratch {
+pub(super) struct Scratch {
     active: Vec<(usize, usize)>,
     next: Vec<(usize, usize)>,
     seen: Vec<(usize, usize)>,

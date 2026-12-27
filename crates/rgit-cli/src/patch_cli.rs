@@ -489,13 +489,15 @@ fn format_patch(
         )
     };
     let revision = args.body.revision.as_deref().map(os_bytes).transpose()?;
-    let patches = repo.format_patches(revision.map(BStr::new), args.output.count)?;
+    let patches = repo.format_patches_with_settings(
+        revision.map(BStr::new),
+        args.output.count,
+        Some(&settings),
+    )?;
     if patches.is_empty() {
         return Ok(());
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let committer =
-        crate::identity_with_stack(&repo, "COMMITTER", now.as_secs().try_into()?, &settings)?;
     let thread = if args.headers.no_thread {
         Thread::None
     } else {
@@ -559,9 +561,20 @@ fn format_patch(
             format!("{prefix} v{version}")
         };
     }
-    let signoff = (args.headers.signoff
-        || !args.headers.no_signoff && config(b"signoff").is_some_and(|value| truthy(&value)))
-    .then(|| {
+    let signoff = args.headers.signoff
+        || !args.headers.no_signoff && config(b"signoff").is_some_and(|value| truthy(&value));
+    // Plain patch mail gets its sender and date from the recorded author.
+    let committer = if cover || signoff || thread != Thread::None {
+        Some(crate::identity_with_stack(
+            &repo,
+            "COMMITTER",
+            now.as_secs().try_into()?,
+            &settings,
+        )?)
+    } else {
+        None
+    };
+    let signoff = committer.as_ref().filter(|_| signoff).map(|committer| {
         let mut line = b"Signed-off-by: ".to_vec();
         line.extend_from_slice(&committer.name);
         line.extend_from_slice(b" <");
@@ -622,7 +635,10 @@ fn format_patch(
         thread,
         in_reply_to: args.headers.in_reply_to.as_deref().map(message_id),
         stamp: now.as_secs(),
-        email: committer.email.clone(),
+        email: committer
+            .as_ref()
+            .map(|who| who.email.clone())
+            .unwrap_or_default(),
         signoff,
         base,
         zero_commit: args.body.zero_commit,
@@ -645,7 +661,7 @@ fn format_patch(
     let mut abbreviations = repo.abbreviations(None)?;
     let mut ids = Vec::new();
     let mut messages = Vec::new();
-    if cover {
+    if let Some(committer) = committer.as_ref().filter(|_| cover) {
         let tip = patches[total - 1].id;
         let id = format!(
             "<cover.{}.git.{}>",
@@ -657,9 +673,9 @@ fn format_patch(
             &repo,
             &series,
             &patches,
-            first_parent,
-            tip,
-            &committer,
+            (first_parent, tip),
+            &settings,
+            committer,
             headers,
         )?;
         ids.push(id);
@@ -890,6 +906,16 @@ fn sender(name: &[u8], email: &[u8]) -> Result<Vec<u8>> {
         patch_exchange::HeaderKind::Address,
         b"From: ".len(),
     )?);
+    // Encoded words can already span several lines. Fold the mailbox
+    // as one unit if it would take the final line beyond column 78.
+    let column = bytes
+        .rsplit(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default()
+        .len();
+    if column + email.len() + 3 > 78 {
+        bytes.push(b'\n');
+    }
     bytes.extend_from_slice(b" <");
     bytes.extend_from_slice(email);
     bytes.extend_from_slice(b">\n");
@@ -1014,11 +1040,16 @@ fn summary(patch: &[u8]) -> Vec<u8> {
 
 fn diffstat(stats: Vec<rgit_core::log_show::FileStat>, patch: &[u8]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    pretty::diff(
+    pretty::diff_stat(
         &mut bytes,
         &CommitDiff {
-            patch: Vec::new(),
             stats,
+            ..Default::default()
+        },
+        false,
+        pretty::StatLimits {
+            width: Some(72),
+            ..Default::default()
         },
     )?;
     bytes.extend_from_slice(&summary(patch));
@@ -1029,8 +1060,8 @@ fn cover_letter(
     repo: &Repository,
     series: &Series,
     patches: &[MailPatch],
-    first_parent: Option<rgit_core::ObjectId>,
-    tip: rgit_core::ObjectId,
+    (first_parent, tip): (Option<rgit_core::ObjectId>, rgit_core::ObjectId),
+    settings: &[rgit_core::store::config_stack::Setting],
     committer: &rgit_core::write::Signature,
     thread: Vec<u8>,
 ) -> Result<Vec<u8>> {
@@ -1081,7 +1112,7 @@ fn cover_letter(
         }
     }
     bytes.push(b'\n');
-    let (stats, patch) = repo.series_diff(first_parent, tip)?;
+    let (stats, patch) = repo.series_diff_with_settings(first_parent, tip, Some(settings))?;
     bytes.extend_from_slice(&diffstat(stats, &patch)?);
     bytes.push(b'\n');
     if let Some(base) = &series.base {

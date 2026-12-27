@@ -539,18 +539,21 @@ fn stat_blob(
     path: &[u8],
     endpoint: DiffEndpoint,
 ) -> Result<Version, Error> {
-    diff_blob(
-        objects,
-        &IndexEntry {
+    diff_blob(objects, &endpoint.entry(path))
+}
+
+impl DiffEndpoint {
+    pub(crate) fn entry(self, path: &[u8]) -> IndexEntry {
+        IndexEntry {
             path: path.to_vec(),
-            id: endpoint.id,
-            mode: endpoint.mode,
+            id: self.id,
+            mode: self.mode,
             stage: 0,
             assume_unchanged: false,
             skip_worktree: false,
             intent_to_add: false,
-        },
-    )
+        }
+    }
 }
 
 pub(crate) fn tree_root(

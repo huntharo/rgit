@@ -35,31 +35,61 @@ fn coalesce<'a>(existing: &mut Vec<(&'a [u8], u32)>, incoming: &[&'a [u8]], bit:
         return;
     }
     let (n, m) = (existing.len(), incoming.len());
-    let mut table = vec![0u32; (n + 1) * (m + 1)];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            table[i * (m + 1) + j] = if existing[i].0 == incoming[j] {
-                table[(i + 1) * (m + 1) + j + 1] + 1
+    if existing
+        .iter()
+        .map(|&(line, _)| line)
+        .eq(incoming.iter().copied())
+    {
+        for (_, mask) in existing {
+            *mask |= bit;
+        }
+        return;
+    }
+    // Keep exact small-block tie breaks, but never allocate an unbounded
+    // product of parent sizes for a whole-file deletion or rewrite.
+    if (n + 1).saturating_mul(m + 1) > 1 << 20 {
+        let lines: Vec<_> = existing.iter().map(|&(line, _)| line).collect();
+        let mut merged = Vec::with_capacity(n + m);
+        for op in line_ops(&lines, incoming, DiffAlgorithm::Myers) {
+            let (tag, old, new) = op.as_tag_tuple();
+            if tag == similar::DiffTag::Equal {
+                merged.extend(existing[old].iter().map(|&(line, mask)| (line, mask | bit)));
             } else {
-                table[(i + 1) * (m + 1) + j].max(table[i * (m + 1) + j + 1])
+                merged.extend_from_slice(&existing[old]);
+                merged.extend(incoming[new].iter().map(|&line| (line, bit)));
+            }
+        }
+        *existing = merged;
+        return;
+    }
+    let mut table = vec![0u32; (n + 1) * (m + 1)];
+    // Match equal lines from the end so a repeated deletion shares the
+    // last occurrence. On ties the earlier parent is printed first.
+    for i in 1..=n {
+        for j in 1..=m {
+            table[i * (m + 1) + j] = if existing[i - 1].0 == incoming[j - 1] {
+                table[(i - 1) * (m + 1) + j - 1] + 1
+            } else {
+                table[(i - 1) * (m + 1) + j].max(table[i * (m + 1) + j - 1])
             };
         }
     }
     let mut merged = Vec::with_capacity(n + m);
-    let (mut i, mut j) = (0, 0);
-    while i < n || j < m {
-        if i < n && j < m && existing[i].0 == incoming[j] {
+    let (mut i, mut j) = (n, m);
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && existing[i - 1].0 == incoming[j - 1] {
+            i -= 1;
+            j -= 1;
             merged.push((existing[i].0, existing[i].1 | bit));
-            i += 1;
-            j += 1;
-        } else if i < n && (j == m || table[(i + 1) * (m + 1) + j] >= table[i * (m + 1) + j + 1]) {
-            merged.push(existing[i]);
-            i += 1;
-        } else {
+        } else if j > 0 && (i == 0 || table[i * (m + 1) + j - 1] >= table[(i - 1) * (m + 1) + j]) {
+            j -= 1;
             merged.push((incoming[j], bit));
-            j += 1;
+        } else {
+            i -= 1;
+            merged.push(existing[i]);
         }
     }
+    merged.reverse();
     *existing = merged;
 }
 
@@ -72,6 +102,17 @@ pub fn combined_hunks(
     context: usize,
     algorithm: DiffAlgorithm,
 ) -> Vec<u8> {
+    combined_hunks_with_indent(parents, result, dense, context, algorithm, true)
+}
+
+fn combined_hunks_with_indent(
+    parents: &[CombinedSide<'_>],
+    result: &[u8],
+    dense: bool,
+    context: usize,
+    algorithm: DiffAlgorithm,
+    indent: bool,
+) -> Vec<u8> {
     let count = parents.len().min(32);
     let result_lines = lines(result);
     let n = result_lines.len();
@@ -82,7 +123,13 @@ pub fn combined_hunks(
         .collect();
     for (index, old) in parent_lines.iter().enumerate() {
         let bit = 1u32 << index;
-        for op in line_ops(old, &result_lines, algorithm) {
+        for op in crate::diff_options::alignment::align_text(
+            old,
+            &result_lines,
+            algorithm,
+            &[],
+            indent.then_some([old, &result_lines]),
+        ) {
             match op {
                 DiffOp::Equal { .. } => {}
                 DiffOp::Delete {
@@ -130,21 +177,21 @@ pub fn combined_hunks(
         }
     }
     if dense {
-        // Judge each run of changes separated by fewer than `context` unchanged
-        // lines on its own: a run in which the result matches one parent is
-        // not shown, though it may still appear as context of another run.
+        // A trivial resolution takes one of two variants throughout the
+        // run. Three distinct variants remain interesting even if one parent
+        // matches the result (an octopus merge).
+        let all = ((1u64 << count) - 1) as u32;
         let mut kept = Vec::with_capacity(events.len());
         let mut run: Vec<(usize, usize)> = Vec::new();
         let flush = |run: &mut Vec<(usize, usize)>, kept: &mut Vec<(usize, usize)>| {
-            let interesting = !(0..count).any(|index| {
-                let bit = 1u32 << index;
-                run.iter().all(|&(start, end)| {
-                    if start == end {
-                        rows[start].lost.iter().all(|(_, mask)| mask & bit == 0)
-                    } else {
-                        rows[start].added & bit == 0
-                    }
-                })
+            let mut first = None;
+            let mut changed = |mask| mask == all || *first.get_or_insert(mask) != mask;
+            let interesting = run.iter().any(|&(start, end)| {
+                if start == end {
+                    rows[start].lost.iter().any(|&(_, mask)| changed(mask))
+                } else {
+                    changed(rows[start].added)
+                }
             });
             if interesting {
                 kept.append(run);
@@ -152,7 +199,10 @@ pub fn combined_hunks(
             run.clear();
         };
         for event in events {
-            if run.last().is_some_and(|&(_, end)| event.0 >= end + context) {
+            if run
+                .last()
+                .is_some_and(|&(_, end)| event.0 >= end.saturating_add(context.max(1)))
+            {
                 flush(&mut run, &mut kept);
             }
             run.push(event);
@@ -163,7 +213,7 @@ pub fn combined_hunks(
     let mut hunks: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     for (start, end) in events {
         let low = start.saturating_sub(context);
-        let high = (end + context).min(n);
+        let high = end.saturating_add(context).min(n);
         match hunks.last_mut() {
             Some((_, last_high, positions)) if low <= *last_high => {
                 *last_high = (*last_high).max(high);
@@ -173,37 +223,55 @@ pub fn combined_hunks(
         }
     }
     let mut out = Vec::new();
+    let mut parent_starts = [0usize; 32];
+    let mut scanned = 0;
+    let mut previous_end = 0;
     for (low, high, positions) in hunks {
-        // Lost lines before the first row count toward each parent's range
-        // but show only when they belong to a shown change; those before the
-        // row after the hunk belong to the next hunk unless shown here.
-        let lost_rows = |j: usize| (j > low && j < high) || positions.contains(&j);
-        let lost = |range: &mut dyn Iterator<Item = usize>, bit: u32| {
-            range
-                .flat_map(|j| rows[j].lost.iter())
-                .filter(|(_, mask)| mask & bit != 0)
-                .count()
-        };
-        out.extend(std::iter::repeat_n(b'@', count + 1));
-        for index in 0..count {
-            let bit = 1u32 << index;
-            let before = (0..low)
-                .map(|j| usize::from(rows[j].added & bit == 0))
-                .sum::<usize>()
-                + lost(&mut (0..low), bit);
-            let inside = (low..high)
-                .map(|j| usize::from(rows[j].added & bit == 0))
-                .sum::<usize>()
-                + lost(
-                    &mut (low..=high.min(n)).filter(|&j| j < high || positions.contains(&j)),
-                    bit,
-                );
-            out.extend_from_slice(format!(" -{}", range(before, inside)).as_bytes());
+        let mut heading = None;
+        // Walk the prefix once across all hunks. Lost lines on the boundary
+        // belong to the hunk only when their change was selected.
+        for &line in &result_lines[previous_end..low] {
+            if line
+                .first()
+                .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$'))
+            {
+                // Combined headings use a separate 40-byte buffer. Git
+                // trims the line and reserves its final byte.
+                let prefix = &line[..line.len().min(40)];
+                let end = prefix
+                    .iter()
+                    .rposition(|c| !c.is_ascii_whitespace())
+                    .unwrap_or(0);
+                heading = Some(&prefix[..end]);
+            }
         }
+        previous_end = high;
+        let lost_rows = |j: usize| positions.binary_search(&j).is_ok();
+        out.extend(std::iter::repeat_n(b'@', count + 1));
+        for (index, before) in parent_starts.iter_mut().enumerate().take(count) {
+            let bit = 1u32 << index;
+            let lost = |j: usize| {
+                rows[j]
+                    .lost
+                    .iter()
+                    .filter(|(_, mask)| mask & bit != 0)
+                    .count()
+            };
+            let lines = |j: usize| usize::from(rows[j].added & bit == 0) + lost(j);
+            *before += (scanned..low).map(lines).sum::<usize>();
+            let inside = (low..high).map(lines).sum::<usize>()
+                + if lost_rows(high) { lost(high) } else { 0 };
+            out.extend_from_slice(format!(" -{}", range(*before, inside)).as_bytes());
+        }
+        scanned = low;
         out.extend_from_slice(format!(" +{} ", range(low, high - low)).as_bytes());
         out.extend(std::iter::repeat_n(b'@', count + 1));
+        if let Some(text) = heading.filter(|text| !text.is_empty()) {
+            out.push(b' ');
+            out.extend_from_slice(text);
+        }
         out.push(b'\n');
-        for j in low..=high.min(n) {
+        for j in low..=high {
             if lost_rows(j) {
                 for (line, mask) in &rows[j].lost {
                     for index in 0..count {
@@ -243,6 +311,105 @@ fn push_line(out: &mut Vec<u8>, line: &[u8]) {
 
 pub type CombinedPath = (Vec<u8>, Vec<u8>);
 
+/// A path changed from every parent, including missing sides.
+pub struct CombinedRow {
+    pub parents: Vec<Option<crate::IndexEntry>>,
+    pub result: Option<crate::IndexEntry>,
+}
+
+impl CombinedRow {
+    pub fn path(&self) -> &[u8] {
+        self.result
+            .as_ref()
+            .or_else(|| self.parents.iter().flatten().next())
+            .map_or(&[], |entry| &entry.path)
+    }
+
+    pub fn statuses(&self) -> impl Iterator<Item = u8> + '_ {
+        self.parents.iter().map(|old| match (old, &self.result) {
+            (None, _) => b'A',
+            (_, None) => b'D',
+            (Some(old), Some(new)) if old.path != new.path => b'R',
+            (Some(old), Some(new)) if old.mode & 0o170000 != new.mode & 0o170000 => b'T',
+            _ => b'M',
+        })
+    }
+}
+
+/// After the first parent, only paths still in the intersection can
+/// contribute rows. A topic branch can be thousands of unrelated changes
+/// behind the first parent. Read just its directories containing candidates.
+fn intersect_parent(
+    walk: &mut crate::history_filter::TreeChanges,
+    tree: crate::ObjectId,
+    common: &mut std::collections::BTreeMap<Vec<u8>, CombinedRow>,
+    renames: bool,
+) -> Result<bool, crate::Error> {
+    use crate::inspection::{decode_tree, tree_mode_bits};
+    use std::ops::Bound::{Included, Unbounded};
+
+    let mut found = std::collections::BTreeMap::new();
+    let mut pending = vec![(Vec::new(), tree)];
+    let mut entries = 0usize;
+    while let Some((mut path, id)) = pending.pop() {
+        let data = walk.read_tree(id)?;
+        let rows = decode_tree(&data, tree.kind())?;
+        entries = entries.saturating_add(rows.len());
+        if entries > 16_000_000 {
+            return Err(crate::Error::GraphLimit {
+                resource: "history tree entries",
+                limit: 16_000_000,
+            });
+        }
+        let prefix = path.len();
+        for entry in rows {
+            path.truncate(prefix);
+            path.extend_from_slice(entry.name);
+            if entry.mode == rgit_kernel::tree::TreeMode::Tree {
+                path.push(b'/');
+                if common
+                    .range::<[u8], _>((Included(path.as_slice()), Unbounded))
+                    .next()
+                    .is_some_and(|(key, _)| key.starts_with(&path))
+                {
+                    pending.push((path.clone(), entry.oid.into()));
+                }
+            } else if common.contains_key(&path) {
+                found.insert(
+                    path.clone(),
+                    crate::IndexEntry {
+                        path: path.clone(),
+                        mode: tree_mode_bits(entry.mode),
+                        id: entry.oid.into(),
+                        stage: 0,
+                        assume_unchanged: false,
+                        skip_worktree: false,
+                        intent_to_add: false,
+                    },
+                );
+            }
+        }
+    }
+    // An addition or deletion might be paired with a path outside the
+    // intersection. Leave the candidates intact for full rename detection.
+    if renames
+        && common
+            .iter()
+            .any(|(path, row)| found.contains_key(path) != row.result.is_some())
+    {
+        return Ok(false);
+    }
+    common.retain(|path, row| {
+        let old = found.remove(path);
+        if old == row.result {
+            return false;
+        }
+        row.parents.push(old);
+        true
+    });
+    Ok(true)
+}
+
 impl crate::Repository {
     /// The parents of a commit, in order.
     pub fn commit_parents(
@@ -281,41 +448,172 @@ impl crate::Repository {
         parents: &[&crate::BStr],
         options: &crate::diff_plumbing::TreeDiffOptions<'_>,
     ) -> Result<Vec<CombinedPath>, crate::Error> {
+        Ok(self
+            .combined_rows_with_options(result, parents, options)?
+            .into_iter()
+            .map(|row| (row.path().to_vec(), row.statuses().collect()))
+            .collect())
+    }
+
+    /// Depth-limited walks may emit trees. Preserve all endpoints until
+    /// intersection so a match on any parent selects the complete record.
+    pub fn combined_rows_with_options(
+        &self,
+        result: &crate::BStr,
+        parents: &[&crate::BStr],
+        options: &crate::diff_plumbing::TreeDiffOptions<'_>,
+    ) -> Result<Vec<CombinedRow>, crate::Error> {
         use crate::diff_plumbing::{TreeDiffInput, TreeDiffOptions};
-        let mut matches = std::collections::BTreeSet::new();
-        let mut common = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        if !options.show_trees
+            && options.max_depth.is_none()
+            && !options.similarity.active()
+            && options.recursive
+        {
+            let mut rows = self.combined_rows(result, parents, options.paths, options.renames)?;
+            if let Some(id) = options.find_object {
+                rows.retain(|row| {
+                    row.parents
+                        .iter()
+                        .chain([&row.result])
+                        .flatten()
+                        .any(|e| e.id == id)
+                });
+            }
+            return Ok(rows);
+        }
+        if !(2..=32).contains(&parents.len()) {
+            return Err(crate::Error::UnsupportedCapability(
+                "combined diff needs two to 32 parents",
+            ));
+        }
+        if options.similarity.active() {
+            return Err(crate::Error::UnsupportedCapability(
+                "combined copy and rewrite detection",
+            ));
+        }
+        let mut common = std::collections::BTreeMap::<Vec<u8>, CombinedRow>::new();
         for (index, parent) in parents.iter().enumerate() {
             let diff = self.diff_tree(
                 TreeDiffInput::Trees(parent, result),
                 &TreeDiffOptions {
-                    recursive: options.recursive,
-                    show_trees: options.show_trees,
-                    paths: options.paths,
-                    ..Default::default()
+                    find_object: None,
+                    stats: false,
+                    ..*options
                 },
             )?;
             for row in diff.rows {
-                if options
-                    .find_object
-                    .is_some_and(|id| row.old.iter().chain(&row.new).any(|e| e.id == id))
-                {
-                    matches.insert(row.path.clone());
-                }
+                let old = row
+                    .old
+                    .map(|e| e.entry(row.from.as_deref().unwrap_or(&row.path)));
                 if index == 0 {
-                    common.insert(row.path, vec![row.status]);
-                } else if let Some(codes) = common.get_mut(&row.path) {
-                    codes.push(row.status);
+                    let result = row.new.map(|e| e.entry(&row.path));
+                    common.insert(
+                        row.path,
+                        CombinedRow {
+                            parents: vec![old],
+                            result,
+                        },
+                    );
+                } else if let Some(record) = common.get_mut(&row.path) {
+                    record.parents.push(old);
                 }
             }
-            common.retain(|_, codes| codes.len() == index + 1);
+            common.retain(|_, row| row.parents.len() == index + 1);
             if common.is_empty() {
                 break;
             }
         }
-        if options.find_object.is_some() {
-            common.retain(|path, _| matches.contains(path));
+        Ok(common
+            .into_values()
+            .filter(|row| {
+                options.find_object.is_none_or(|id| {
+                    row.parents
+                        .iter()
+                        .chain([&row.result])
+                        .flatten()
+                        .any(|e| e.id == id)
+                })
+            })
+            .collect())
+    }
+
+    /// Intersect changed leaves across parents without expanding unchanged
+    /// subtrees. Keep the original parent order for raw records and hunks.
+    pub fn combined_rows(
+        &self,
+        result: &crate::BStr,
+        parents: &[&crate::BStr],
+        paths: &[Vec<u8>],
+        renames: Option<u8>,
+    ) -> Result<Vec<CombinedRow>, crate::Error> {
+        if !(2..=32).contains(&parents.len()) {
+            return Err(crate::Error::UnsupportedCapability(
+                "combined diff needs two to 32 parents",
+            ));
         }
-        Ok(common.into_iter().collect())
+        let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
+        let mut walk = crate::history_filter::TreeChanges::new(self)?;
+        let hash = self.object_hash();
+        let tree = walk.objects.tree_id(self.resolve(result)?, hash)?;
+        let mut common = std::collections::BTreeMap::<Vec<u8>, CombinedRow>::new();
+        for (index, parent) in parents.iter().enumerate() {
+            let before = walk.objects.tree_id(self.resolve(parent)?, hash)?;
+            if before == tree {
+                return Ok(Vec::new());
+            }
+            if index > 0 && intersect_parent(&mut walk, before, &mut common, renames.is_some())? {
+                if common.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            let mut changes = walk.between_with(Some(before), tree, &specs)?;
+            if let Some(threshold) = renames {
+                // Rename pairing precedes intersection. A moved path can
+                // otherwise look like an entire added file on one side.
+                let removed = changes
+                    .values()
+                    .filter(|c| c.after.is_none())
+                    .filter_map(|c| c.before.as_ref())
+                    .collect::<Vec<_>>();
+                let added = changes
+                    .values()
+                    .filter(|c| c.before.is_none())
+                    .filter_map(|c| c.after.as_ref())
+                    .collect::<Vec<_>>();
+                let pairs = crate::rename::detect_diff(
+                    &removed,
+                    &added,
+                    threshold,
+                    crate::rename::Mode::Renames,
+                    |entry| crate::diff::diff_blob(&mut walk.objects, entry).map(|blob| blob.data),
+                )?;
+                for (to, rename) in pairs {
+                    let source = changes.remove(&rename.from).and_then(|c| c.before);
+                    if let Some(row) = changes.get_mut(&to) {
+                        row.before = source;
+                    }
+                }
+            }
+            for (path, change) in changes {
+                if index == 0 {
+                    common.insert(
+                        path,
+                        CombinedRow {
+                            parents: vec![change.before],
+                            result: change.after,
+                        },
+                    );
+                } else if let Some(row) = common.get_mut(&path) {
+                    row.parents.push(change.before);
+                }
+            }
+            common.retain(|_, row| row.parents.len() == index + 1);
+            if common.is_empty() {
+                break;
+            }
+        }
+        Ok(common.into_values().collect())
     }
 
     /// Git displays the first-parent stat before the dense combined patch.
@@ -383,42 +681,27 @@ impl crate::Repository {
         dense: bool,
         content: &crate::diff_options::ContentDiff,
     ) -> Result<Vec<u8>, crate::Error> {
-        use std::collections::{BTreeMap, BTreeSet};
-        use std::io::Write;
+        let rows = self.combined_rows(result, parents, paths, None)?;
+        self.combined_patch(&rows, dense, content)
+    }
 
-        if parents.len() < 2 || parents.len() > 32 {
-            return Err(crate::Error::UnsupportedCapability(
-                "combined diff needs two to 32 parents",
-            ));
+    /// Render already intersected paths, sharing the selection with name
+    /// and raw output and keeping parent columns in commit order.
+    pub fn combined_patch(
+        &self,
+        rows: &[CombinedRow],
+        dense: bool,
+        content: &crate::diff_options::ContentDiff,
+    ) -> Result<Vec<u8>, crate::Error> {
+        use std::io::Write;
+        if rows.is_empty() {
+            return Ok(Vec::new());
         }
-        crate::diff::validate_literal_paths(paths)?;
-        let common = self.common_anchor()?;
-        let tree =
-            |revision: &crate::BStr| -> Result<BTreeMap<Vec<u8>, crate::IndexEntry>, crate::Error> {
-                let id = self.resolve(revision)?;
-                Ok(self
-                    .tree_entries_at(&common, id)?
-                    .into_iter()
-                    .map(|entry| (entry.path.clone(), entry))
-                    .collect())
-            };
-        let result = tree(result)?;
-        let parents = parents
-            .iter()
-            .map(|parent| tree(parent))
-            .collect::<Result<Vec<_>, _>>()?;
-        let selected = |path: &[u8]| {
-            paths.is_empty()
-                || paths
-                    .iter()
-                    .any(|spec| crate::log_show::matches_path(spec, path))
-        };
-        let all: BTreeSet<&Vec<u8>> = result
-            .keys()
-            .chain(parents.iter().flat_map(|parent| parent.keys()))
-            .filter(|path| selected(path))
-            .collect();
-        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        let indent = content
+            .indent_heuristic
+            .or(self.config_bool("diff.indentheuristic")?)
+            .unwrap_or(true);
+        let mut objects = crate::inspection::InspectionObjects::new(self, &self.common_anchor()?)?;
         let algorithm = content
             .algorithm
             .or_else(|| {
@@ -426,30 +709,39 @@ impl crate::Repository {
                     .and_then(|name| DiffAlgorithm::parse(name).ok())
             })
             .unwrap_or_default();
-        let abbreviate = |id: crate::ObjectId| {
-            let text = id.to_string();
-            let len = content
-                .abbreviation
-                .unwrap_or(text.len())
-                .clamp(4, text.len());
-            text[..len].to_owned()
-        };
-        let hash = self.object_hash();
-        let null = crate::ObjectId::null(hash);
+        let mut abbreviations = self.abbreviations(if content.auto_abbrev {
+            None
+        } else {
+            Some(content.abbreviation.unwrap_or(usize::MAX))
+        })?;
+        let null = crate::ObjectId::null(self.object_hash());
+        let mut attributes = crate::diff_options::heading::Headings::new(
+            self,
+            content.textconv_drivers,
+            content.config_settings,
+            Vec::new(),
+            false,
+        );
         let mut out = Vec::new();
-        for path in all {
-            let current = result.get(path);
-            let sides: Vec<_> = parents.iter().map(|parent| parent.get(path)).collect();
-            if sides
+        for row in rows {
+            if row
+                .parents
                 .iter()
-                .any(|side| side.map(|e| (e.mode, e.id)) == current.map(|e| (e.mode, e.id)))
+                .chain([&row.result])
+                .flatten()
+                .any(|entry| entry.mode == 0o040000)
             {
-                continue;
+                return Err(crate::Error::UnsupportedCapability(
+                    "combined patch for tree entries",
+                ));
             }
+            let path = row.path();
+            let current = row.result.as_ref();
+            let sides = &row.parents;
             let all_missing = sides.iter().all(Option::is_none);
             let deleted = current.is_none();
             let mut data = Vec::with_capacity(sides.len());
-            for side in &sides {
+            for side in sides {
                 data.push(match side {
                     Some(entry) => crate::diff::diff_blob(&mut objects, entry)?.data,
                     None => Vec::new(),
@@ -459,28 +751,30 @@ impl crate::Repository {
                 Some(entry) => crate::diff::diff_blob(&mut objects, entry)?.data,
                 None => Vec::new(),
             };
-            let binary = data
-                .iter()
-                .any(|side| content.is_binary(side, &result_data));
+            let binary = attributes.for_path(path)?.binary.unwrap_or_else(|| {
+                data.iter()
+                    .any(|side| content.is_binary(side, &result_data))
+            });
             let combined_sides: Vec<_> = data.iter().map(|data| CombinedSide { data }).collect();
             let hunks = if binary {
                 Vec::new()
             } else {
-                combined_hunks(
+                combined_hunks_with_indent(
                     &combined_sides,
                     &result_data,
                     dense,
                     content.context,
                     algorithm,
+                    indent,
                 )
             };
             let mode_changed = match current {
                 Some(entry) => sides
                     .iter()
-                    .any(|side| side.map_or(0, |e| e.mode) != entry.mode),
+                    .any(|side| side.as_ref().map_or(0, |e| e.mode) != entry.mode),
                 None => true,
             };
-            if dense && !binary && hunks.is_empty() && !mode_changed && !all_missing && !deleted {
+            if dense && !binary && hunks.is_empty() && !mode_changed {
                 continue;
             }
             out.extend_from_slice(if dense {
@@ -488,24 +782,24 @@ impl crate::Repository {
             } else {
                 b"diff --combined "
             });
-            out.extend_from_slice(path);
+            out.extend_from_slice(&crate::diff::patch_path(b"", path));
             out.push(b'\n');
             let ids = sides
                 .iter()
-                .map(|side| abbreviate(side.map_or(null, |entry| entry.id)))
-                .collect::<Vec<_>>()
+                .map(|side| abbreviations.diff_id(side.as_ref().map_or(null, |entry| entry.id)))
+                .collect::<Result<Vec<_>, _>>()?
                 .join(",");
             writeln!(
                 out,
                 "index {ids}..{}",
-                abbreviate(current.map_or(null, |entry| entry.id))
+                abbreviations.diff_id(current.map_or(null, |entry| entry.id))?
             )?;
             if all_missing && let Some(entry) = current {
                 writeln!(out, "new file mode {:06o}", entry.mode)?;
             } else if deleted {
                 let modes = sides
                     .iter()
-                    .map(|side| format!("{:06o}", side.map_or(0, |entry| entry.mode)))
+                    .map(|side| format!("{:06o}", side.as_ref().map_or(0, |entry| entry.mode)))
                     .collect::<Vec<_>>()
                     .join(",");
                 writeln!(out, "deleted file mode {modes}")?;
@@ -514,7 +808,7 @@ impl crate::Repository {
             {
                 let modes = sides
                     .iter()
-                    .map(|side| format!("{:06o}", side.map_or(0, |e| e.mode)))
+                    .map(|side| format!("{:06o}", side.as_ref().map_or(0, |e| e.mode)))
                     .collect::<Vec<_>>()
                     .join(",");
                 writeln!(out, "mode {modes}..{:06o}", entry.mode)?;
@@ -523,21 +817,18 @@ impl crate::Repository {
                 out.extend_from_slice(b"Binary files differ\n");
                 continue;
             }
-            if hunks.is_empty() {
-                continue;
-            }
             if all_missing {
                 out.extend_from_slice(b"--- /dev/null\n");
             } else {
-                out.extend_from_slice(b"--- a/");
-                out.extend_from_slice(path);
+                out.extend_from_slice(b"--- ");
+                out.extend_from_slice(&crate::diff::patch_path(b"a/", path));
                 out.push(b'\n');
             }
             if deleted {
                 out.extend_from_slice(b"+++ /dev/null\n");
             } else {
-                out.extend_from_slice(b"+++ b/");
-                out.extend_from_slice(path);
+                out.extend_from_slice(b"+++ ");
+                out.extend_from_slice(&crate::diff::patch_path(b"b/", path));
                 out.push(b'\n');
             }
             out.extend_from_slice(&hunks);

@@ -7,7 +7,10 @@ use std::ops::Range;
 
 use bstr::ByteSlice;
 
-use super::{Error, Pattern, Query, charge, dfa::Dfa, extended::Regex, word_end, word_start};
+use super::{
+    Error, Options, Pattern, Query, Scan, charge, dfa::Dfa, expression, extended::Regex, perl,
+    word_end, word_start,
+};
 
 /// Bytes to fold at a time, small enough to stay in a processor cache.
 const FOLD_WINDOW: usize = if cfg!(test) { 32 } else { 64 * 1024 };
@@ -16,6 +19,7 @@ const FOLD_WINDOW: usize = if cfg!(test) { 32 } else { 64 * 1024 };
 pub(super) enum Search {
     Literal(Vec<u8>, Box<bstr::Finder<'static>>),
     Regex(Regex),
+    Perl(perl::Regex),
     /// An empty pattern matches every line, but never a whole word.
     Empty,
     /// Lines cannot contain a newline.
@@ -23,6 +27,24 @@ pub(super) enum Search {
 }
 
 impl Search {
+    pub(super) fn compile_grep(
+        raw: &[u8],
+        query: &Query<'_>,
+        options: &Options<'_>,
+    ) -> Result<Self, Error> {
+        if !options.perl {
+            return Self::compile(raw, query);
+        }
+        if !raw.iter().any(|b| br"\.^$|()[]{}*+?".contains(b)) && !query.ignore_case {
+            return Ok(Self::literal(raw.to_vec()));
+        }
+        Ok(Self::Perl(perl::Regex::compile(
+            raw,
+            query.ignore_case,
+            options.unicode,
+        )?))
+    }
+
     pub(super) fn compile(raw: &[u8], query: &Query<'_>) -> Result<Self, Error> {
         let regex = if query.extended && !query.fixed {
             Regex::compile(raw, query.ignore_case)?
@@ -70,6 +92,8 @@ pub(super) struct Matcher<'a> {
     cursors: Vec<Cursor<'a>>,
     folded: Vec<u8>,
     states: Vec<bool>,
+    program: Option<&'a expression::Program>,
+    state: expression::State,
 }
 
 /// Where the search stands within one buffer.
@@ -83,7 +107,11 @@ pub(super) struct Lines<'m, 'a, 'd> {
 }
 
 impl<'a> Matcher<'a> {
-    pub(super) fn new(query: &'a Query<'a>, searches: &'a [Search]) -> Self {
+    pub(super) fn new(
+        query: &'a Query<'a>,
+        searches: &'a [Search],
+        program: Option<&'a expression::Program>,
+    ) -> Self {
         let cursors = searches.iter().map(|search| {
             let regex = match search {
                 Search::Regex(regex) => Some(regex),
@@ -105,6 +133,8 @@ impl<'a> Matcher<'a> {
             cursors: cursors.collect(),
             folded: Vec::new(),
             states: Vec::new(),
+            program: program.filter(|p| !p.is_empty()),
+            state: expression::State::default(),
         }
     }
 
@@ -114,6 +144,9 @@ impl<'a> Matcher<'a> {
         data: &'d [u8],
         budget: &mut usize,
     ) -> Result<Lines<'m, 'a, 'd>, Error> {
+        if let Some(program) = self.program {
+            self.state.reset(program);
+        }
         let mut lines = Lines {
             matcher: self,
             data,
@@ -178,6 +211,7 @@ impl Lines<'_, '_, '_> {
             cursors,
             folded,
             states,
+            ..
         } = &mut *self.matcher;
         let text = if query.ignore_case {
             folded.as_slice()
@@ -190,8 +224,15 @@ impl Lines<'_, '_, '_> {
             } else if cursor.next.as_ref().map(|l| l.start) != line {
                 continue;
             }
+            // Perl case flags can change mid-pattern. Preserve the original
+            // subject even when other cursors use an ASCII-folded window.
+            let subject = if matches!(cursor.search, Search::Perl(_)) {
+                &self.data[self.window.clone()]
+            } else {
+                text
+            };
             cursor.advance(
-                text,
+                subject,
                 self.at - self.window.start,
                 query.word,
                 states,
@@ -201,10 +242,39 @@ impl Lines<'_, '_, '_> {
         Ok(())
     }
 
+    pub(super) fn complete(&self) -> bool {
+        self.matcher.state.complete()
+    }
+
     /// The next selected line, without its newline.
     pub(super) fn next(&mut self, budget: &mut usize) -> Result<Option<Range<usize>>, Error> {
         loop {
             let base = self.window.start;
+            if let Some(program) = self.matcher.program
+                && self.at < self.window.end
+            {
+                let start = self.at;
+                let end = self.data[start..self.window.end]
+                    .find_byte(b'\n')
+                    .map_or(self.window.end, |i| start + i);
+                let cursors = &self.matcher.cursors;
+                let hit = program.evaluate(
+                    &mut self.matcher.state,
+                    |i| {
+                        cursors[i]
+                            .next
+                            .as_ref()
+                            .is_some_and(|l| l.start == start - base)
+                    },
+                    budget,
+                )?;
+                self.at = end + 1;
+                self.advance(Some(start - base), budget)?;
+                if hit != self.matcher.query.invert {
+                    return Ok(Some(start..end));
+                }
+                continue;
+            }
             let found = self.matcher.cursors.iter().filter_map(|c| c.next.clone());
             let found = found.min_by_key(|line| line.start);
             let invert = self.matcher.query.invert;
@@ -264,6 +334,17 @@ impl Cursor<'_> {
         while from < text.len() {
             let line = match self.search {
                 Search::Never => return Ok(()),
+                Search::Perl(regex) => {
+                    let line = line_at(text, from, from);
+                    if regex
+                        .find(&text[line.clone()], true, word, budget)?
+                        .is_none()
+                    {
+                        from = line.end + 1;
+                        continue;
+                    }
+                    line
+                }
                 Search::Empty if word => return Ok(()),
                 Search::Empty => line_at(text, from, from),
                 Search::Literal(needle, finder) => {
@@ -401,6 +482,148 @@ fn literal_word(
     Ok(false)
 }
 
+/// Output searches use the original byte offsets. Cache each pattern's next
+/// occurrence so a rare literal is not searched again after every common hit.
+#[derive(Default)]
+pub(super) struct Spans {
+    folded: Vec<u8>,
+    scratch: super::extended::Scratch,
+    next: Vec<Option<Range<usize>>>,
+}
+
+impl Spans {
+    pub fn emit(
+        &mut self,
+        scan: &Scan<'_>,
+        bytes: &[u8],
+        selected: bool,
+        budget: &mut usize,
+        mut emit: impl FnMut(Range<usize>, Option<usize>),
+    ) -> Result<(), Error> {
+        let query = scan.query;
+        let only = scan.options.only_matching && !query.invert;
+        if !only && !scan.options.column {
+            emit(0..bytes.len(), None);
+            return Ok(());
+        }
+        let line = if query.ignore_case && !scan.options.perl {
+            self.folded.clear();
+            self.folded.extend_from_slice(bytes);
+            self.folded.make_ascii_lowercase();
+            &self.folded[..]
+        } else {
+            bytes
+        };
+        let mut from = 0;
+        self.next.clear();
+        self.next.resize(scan.patterns.len(), None);
+        loop {
+            charge(budget, scan.patterns.len())?;
+            for (i, (pattern, slot)) in scan.patterns.iter().zip(&mut self.next).enumerate() {
+                if !only
+                    && scan.program.negated.get(i).copied().unwrap_or(false)
+                        != (query.invert && selected)
+                {
+                    continue;
+                }
+                if from > 0 && slot.as_ref().is_none_or(|r| r.start >= from) {
+                    // Git restarts Perl searches on a shorter subject. Most
+                    // cached hits (and misses) carry over. Only recheck
+                    // starts which can see the new left edge.
+                    let Search::Perl(re) = pattern else { continue };
+                    let window = re.restart_window.max(usize::from(query.word));
+                    if window == 0 {
+                        continue;
+                    }
+                    if slot.as_ref().is_none_or(|r| r.start - from >= window) {
+                        if let Some(hit) =
+                            re.find_before(&line[from..], false, query.word, budget, window)?
+                        {
+                            *slot = Some(from + hit.start..from + hit.end);
+                        }
+                        continue;
+                    }
+                    // An old hit inside the window can disappear. The rest
+                    // of the subject past that hit has not been searched.
+                }
+                *slot = pattern.find(line, from, query.word, budget, &mut self.scratch)?;
+            }
+            let best = self
+                .next
+                .iter()
+                .flatten()
+                .min_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+            if !only {
+                let column = best.map(|r| r.start + 1).or(selected.then_some(1));
+                emit(0..line.len(), column);
+                break;
+            }
+            // A zero-width first match selects the line but ends its output.
+            let Some(span) = best.filter(|r| !r.is_empty()) else {
+                if from == 0 {
+                    // Retain this logical row for the CLI's context and
+                    // file separators, even though it emits no substring.
+                    emit(0..0, None);
+                }
+                break;
+            };
+            charge(budget, size_of::<super::Line>())?;
+            emit(span.clone(), scan.options.column.then_some(span.start + 1));
+            from = span.end;
+            if from == line.len() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Search {
+    fn find(
+        &self,
+        line: &[u8],
+        mut from: usize,
+        word: bool,
+        budget: &mut usize,
+        scratch: &mut super::extended::Scratch,
+    ) -> Result<Option<Range<usize>>, Error> {
+        loop {
+            let span = match self {
+                Self::Empty => return Ok((!word).then_some(from..from)),
+                Self::Never => return Ok(None),
+                Self::Literal(needle, finder) => {
+                    let Some(offset) = finder.find(&line[from..]) else {
+                        return Ok(None);
+                    };
+                    let start = from + offset;
+                    start..start + needle.len()
+                }
+                Self::Regex(regex) => {
+                    let Some(span) = regex.find(line, from, false, budget, scratch)? else {
+                        return Ok(None);
+                    };
+                    span
+                }
+                Self::Perl(regex) => {
+                    return Ok(regex
+                        .find(&line[from..], from == 0, word, budget)?
+                        .map(|r| from + r.start..from + r.end));
+                }
+            };
+            if !word
+                || (!span.is_empty() && word_start(line, span.start) && word_end(line, span.end))
+            {
+                return Ok(Some(span));
+            }
+            if span.start == line.len() {
+                return Ok(None);
+            }
+            charge(budget, span.len().max(1))?;
+            from = span.start + 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,7 +707,7 @@ mod tests {
             .iter()
             .map(compile)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut matcher = Matcher::new(query, &searches);
+        let mut matcher = Matcher::new(query, &searches, None);
         let mut budget = 1 << 30;
         let mut lines = matcher.lines(text, &mut budget)?;
         std::iter::from_fn(|| lines.next(&mut budget).transpose()).collect()
@@ -613,7 +836,7 @@ mod tests {
                 let work = |n: usize| -> Result<usize, Error> {
                     let query = query(true, word, false);
                     let search = [Search::compile(pattern.as_bytes(), &query)?];
-                    let mut matcher = Matcher::new(&query, &search);
+                    let mut matcher = Matcher::new(&query, &search, None);
                     let mut budget = 1 << 40;
                     let text = unit.repeat(n);
                     let mut lines = matcher.lines(text.as_bytes(), &mut budget)?;
@@ -627,6 +850,52 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn perl_only_matching_does_not_rescan_an_absent_alternative() -> Result<(), Error> {
+        let query = query(false, false, false);
+        let options = Options {
+            perl: true,
+            only_matching: true,
+            ..Options::default()
+        };
+        let patterns = [
+            Search::compile_grep(b"[a]", &query, &options)?,
+            Search::compile_grep(b"[z]", &query, &options)?,
+            Search::compile_grep(br"(?<=a)z", &query, &options)?,
+            Search::compile_grep(br"\bz", &query, &options)?,
+        ];
+        let scan = Scan {
+            revision: &[],
+            prefix: &[],
+            attributes: crate::grep::AttributeSource {
+                repo: None,
+                index: None,
+            },
+            query: &query,
+            options: &options,
+            patterns: &patterns,
+            program: &expression::Program::default(),
+            stats: None,
+        };
+        let mut work = Vec::new();
+        for n in [128, 256, 512] {
+            let mut budget = 1_000_000;
+            let mut count = 0;
+            Spans::default().emit(&scan, &vec![b'a'; n], true, &mut budget, |span, _| {
+                assert_eq!(span, count..count + 1);
+                count += 1;
+            })?;
+            assert_eq!(count, n);
+            work.push(1_000_000 - budget);
+        }
+        eprintln!("span work {work:?}");
+        assert!(
+            work[1] <= work[0] * 2 + 32 && work[2] <= work[0] * 4 + 32,
+            "{work:?}"
+        );
         Ok(())
     }
 }

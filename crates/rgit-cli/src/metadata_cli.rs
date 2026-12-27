@@ -99,7 +99,18 @@ pub fn name_rev(
         patterns: &bytes(&args.patterns)?,
         exclude: &bytes(&args.exclude)?,
     };
-    let names = repo.revision_names(&options)?;
+    let mut resolved = Vec::new();
+    for revision in bytes(&args.revisions)? {
+        match repo.resolve(revision) {
+            Ok(id) => resolved.push((revision, id)),
+            Err(Error::Store(error)) if matches!(*error, store::Error::MissingRef(_)) => {
+                writeln!(err, "Could not get sha1 for {revision}. Skipping.")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let targets: Vec<_> = resolved.iter().map(|&(_, id)| id).collect();
+    let names = repo.revision_names_for(&options, &targets)?;
     if args.stdin {
         let mut input = crate::runner::stdin();
         let mut line = Vec::new();
@@ -135,14 +146,8 @@ pub fn name_rev(
             emit(row.id.to_string().as_bytes(), row.id)?;
         }
     } else {
-        for revision in bytes(&args.revisions)? {
-            match repo.resolve(revision) {
-                Ok(id) => emit(revision.as_ref(), id)?,
-                Err(Error::Store(error)) if matches!(*error, store::Error::MissingRef(_)) => {
-                    writeln!(err, "Could not get sha1 for {revision}. Skipping.")?;
-                }
-                Err(error) => return Err(error.into()),
-            }
+        for (revision, id) in resolved {
+            emit(revision.as_ref(), id)?;
         }
     }
     Ok(0)

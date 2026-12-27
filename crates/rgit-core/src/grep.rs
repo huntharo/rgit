@@ -28,6 +28,10 @@ use crate::{
 };
 
 mod dfa;
+mod expression;
+mod perl;
+use expression::Program;
+pub use expression::{Options, Token};
 pub(crate) mod extended;
 mod lines;
 
@@ -86,6 +90,8 @@ pub struct Matches {
     pub binary: bool,
     /// Selected lines. Reporting a binary file stops at its first.
     pub count: usize,
+    /// With only_matching, one row per nonempty span. An empty byte
+    /// range marks a silent line for context and separator accounting.
     pub lines: Vec<Line>,
 }
 
@@ -101,6 +107,8 @@ impl Matches {
 }
 
 pub struct Line {
+    /// One-based byte column. Unmatched context has no column.
+    pub column: Option<usize>,
     pub number: usize,
     pub selected: bool,
     pub bytes: LineBytes,
@@ -221,9 +229,19 @@ impl Repository {
         &self,
         query: &Query<'_>,
         source: Source,
+        visit: impl FnMut(Matches) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        self.grep_with_options(query, source, &Options::default(), visit)
+    }
+
+    pub fn grep_with_options(
+        &self,
+        query: &Query<'_>,
+        source: Source,
+        options: &Options<'_>,
         mut visit: impl FnMut(Matches) -> Result<(), Error>,
     ) -> Result<bool, Error> {
-        let mut search = Search::new(query, &mut visit, current_stats())?;
+        let mut search = Search::new(query, options, &mut visit, current_stats())?;
         if source == Source::Untracked {
             if query.recurse_submodules {
                 return Err(Error::UnsupportedCapability("recursive untracked grep"));
@@ -266,9 +284,18 @@ impl Repository {
 pub fn no_index(
     directory: &Path,
     query: &Query<'_>,
+    visit: impl FnMut(Matches) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    no_index_with_options(directory, query, &Options::default(), visit)
+}
+
+pub fn no_index_with_options(
+    directory: &Path,
+    query: &Query<'_>,
+    options: &Options<'_>,
     mut visit: impl FnMut(Matches) -> Result<(), Error>,
 ) -> Result<bool, Error> {
-    let mut search = Search::new(query, &mut visit, current_stats())?;
+    let mut search = Search::new(query, options, &mut visit, current_stats())?;
     let root = Anchor::open(directory, Root::Worktree)?;
     let paths: BTreeSet<_> = walk_worktree(&root)?
         .into_iter()
@@ -672,6 +699,8 @@ struct WorkerBatch {
 struct Search<'a, 'visit, F> {
     query: &'a Query<'a>,
     visit: &'visit mut F,
+    options: &'a Options<'a>,
+    program: Program,
     patterns: Vec<lines::Search>,
     found: bool,
     budget: usize,
@@ -683,6 +712,7 @@ struct Search<'a, 'visit, F> {
 impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
     fn new(
         query: &'a Query<'a>,
+        options: &'a Options<'a>,
         visit: &'visit mut F,
         stats: Option<Arc<AtomicStats>>,
     ) -> Result<Self, Error> {
@@ -693,14 +723,17 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             .filter(|item| item.has_wildcards())
             .map(|item| item.pattern.len())
             .sum();
+        let program = Program::compile(query.patterns.len(), options)?;
         let patterns = query
             .patterns
             .iter()
-            .map(|raw| lines::Search::compile(raw, query))
+            .map(|raw| lines::Search::compile_grep(raw, query, options))
             .collect::<Result<Vec<_>, Error>>()?;
         Ok(Self {
             query,
             visit,
+            options,
+            program,
             patterns,
             found: false,
             budget: FILE_LIMIT,
@@ -886,6 +919,8 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             prefix,
             attributes,
             query: self.query,
+            options: self.options,
+            program: &self.program,
             patterns: &self.patterns,
             stats: self.stats.as_deref(),
         };
@@ -1058,6 +1093,8 @@ struct Scan<'a> {
     prefix: &'a [u8],
     attributes: AttributeSource<'a>,
     query: &'a Query<'a>,
+    options: &'a Options<'a>,
+    program: &'a Program,
     patterns: &'a [lines::Search],
     stats: Option<&'a AtomicStats>,
 }
@@ -1072,7 +1109,7 @@ impl<'a> Scan<'a> {
                 source: self.attributes,
                 ..Default::default()
             },
-            matcher: Matcher::new(self.query, self.patterns),
+            matcher: Matcher::new(self.query, self.patterns, Some(self.program)),
         }
     }
 }
@@ -1204,16 +1241,19 @@ fn match_file(
     let (mut number, mut counted) = (0, 0);
     while let Some(line) = next {
         count += 1;
-        if binary && !query.summary {
+        if binary && !query.summary && lines.complete() {
             break;
         }
-        if !query.summary {
+        if !query.summary && !binary {
             charge(&mut budget, size_of::<Line>())?;
             number += count_newlines(&data[counted..line.start]);
             counted = line.start;
             selected.push((number, line));
         }
         next = lines.next(&mut budget)?;
+    }
+    if !lines.complete() {
+        return Ok(None);
     }
     let lines = if query.before == 0 && query.after == 0 {
         if lines.literal()
@@ -1236,24 +1276,40 @@ fn match_file(
     }
     let shared = Arc::new(bytes);
     let mut end = 0;
-    let lines = lines.into_iter().map(|(number, selected, line)| {
+    let mut result = Vec::with_capacity(lines.len());
+    let mut spans = lines::Spans::default();
+    let mut after = 0;
+    for (number, selected, line) in lines {
+        if selected {
+            after = number.saturating_add(query.after).saturating_add(1);
+        }
         let start = end;
         end += line.len();
-        Line {
-            number: number + 1,
-            selected,
-            bytes: LineBytes {
-                data: Arc::clone(&shared),
-                range: start..end,
-            },
+        let mut emit = |range: Range<usize>, column| {
+            result.push(Line {
+                number: number + 1,
+                selected,
+                column,
+                bytes: LineBytes {
+                    data: Arc::clone(&shared),
+                    range: start + range.start..start + range.end,
+                },
+            });
+        };
+        // Leading context has no recorded pattern column. Trailing
+        // context was searched and can have one even if an AND failed.
+        if scan.options.only_matching && !query.invert || scan.options.column && number < after {
+            spans.emit(scan, &data[line], selected, &mut budget, emit)?;
+        } else {
+            emit(0..line.len(), None);
         }
-    });
+    }
     Ok(Some(Matches {
         revision: scan.revision.to_vec(),
         path: [scan.prefix, path].concat(),
         binary,
         count,
-        lines: lines.collect(),
+        lines: result,
     }))
 }
 

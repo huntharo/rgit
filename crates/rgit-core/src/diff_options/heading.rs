@@ -40,6 +40,7 @@ pub(crate) struct Headings<'a> {
 #[derive(Default)]
 pub(crate) struct PathDiffAttributes<'a> {
     pub(crate) heading: Option<&'a Heading>,
+    pub(crate) words: super::WordDriver,
     pub(crate) binary: Option<bool>,
     /// True when an active `--attr-source` / `GIT_ATTR_SOURCE` / `attr.tree`
     /// supplied the path's attributes, superseding worktree/index snapshots.
@@ -278,6 +279,7 @@ impl<'a> Headings<'a> {
         let Some(attr) = attr else {
             return Ok(PathDiffAttributes {
                 heading: None,
+                words: Default::default(),
                 binary: None,
                 from_tree,
             });
@@ -286,6 +288,7 @@ impl<'a> Headings<'a> {
             Attribute::Set => {
                 return Ok(PathDiffAttributes {
                     heading: None,
+                    words: Default::default(),
                     binary: Some(false),
                     from_tree,
                 });
@@ -293,6 +296,7 @@ impl<'a> Headings<'a> {
             Attribute::Unset => {
                 return Ok(PathDiffAttributes {
                     heading: None,
+                    words: Default::default(),
                     binary: Some(true),
                     from_tree,
                 });
@@ -300,6 +304,7 @@ impl<'a> Headings<'a> {
             Attribute::Unspecified => {
                 return Ok(PathDiffAttributes {
                     heading: None,
+                    words: Default::default(),
                     binary: None,
                     from_tree,
                 });
@@ -318,10 +323,12 @@ impl<'a> Headings<'a> {
         if !self.headings {
             return Ok(PathDiffAttributes {
                 heading: None,
+                words: Default::default(),
                 binary,
                 from_tree,
             });
         }
+        let words = super::WordDriver::named(&name);
         let Some(driver) = self
             .drivers
             .get_mut(name.as_slice())
@@ -330,6 +337,7 @@ impl<'a> Headings<'a> {
             self.builtin = Builtin::named(&name).map(Heading::Builtin);
             return Ok(PathDiffAttributes {
                 heading: self.builtin.as_ref(),
+                words,
                 binary,
                 from_tree,
             });
@@ -378,6 +386,7 @@ impl<'a> Headings<'a> {
         }
         Ok(PathDiffAttributes {
             heading: driver.compiled.as_ref(),
+            words,
             binary,
             from_tree,
         })

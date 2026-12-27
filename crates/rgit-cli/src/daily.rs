@@ -100,6 +100,8 @@ struct LogSearchDisplay {
 #[derive(Args)]
 #[group(skip)]
 struct LogDiffMode {
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="", value_name="PARAMS", overrides_with="no_patch")]
+    dirstat: Option<String>,
     #[arg(long)]
     remerge_diff: bool,
     #[arg(short = 'g', long)]
@@ -179,18 +181,31 @@ struct ShowDiffMode {
 
 #[derive(Args)]
 #[group(skip)]
-struct ShowTargets {
+pub(crate) struct ShowCombined {
+    #[arg(short = 'c', conflicts_with = "remerge_diff", overrides_with = "cc")]
+    pub(crate) full: bool,
+    #[arg(long, conflicts_with = "remerge_diff", overrides_with = "full")]
+    pub(crate) cc: bool,
+    #[arg(short = 'p', long, overrides_with = "no_patch")]
+    pub(crate) patch: bool,
+    #[arg(long)]
+    no_commit_id: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct ShowTargets {
     #[arg(long, group = "show_diff")]
-    shortstat: bool,
+    pub(crate) shortstat: bool,
     #[arg(long, group = "show_diff")]
-    name_only: bool,
+    pub(crate) name_only: bool,
     #[arg(long, group = "show_diff")]
-    name_status: bool,
+    pub(crate) name_status: bool,
     #[arg(short = 's', long, group = "show_diff")]
-    no_patch: bool,
+    pub(crate) no_patch: bool,
     #[arg(default_value = "HEAD")]
     revision: OsString,
-    #[arg(last = true, requires = "remerge_diff")]
+    #[arg(last = true)]
     paths: Vec<OsString>,
 }
 
@@ -205,7 +220,9 @@ pub struct Show {
     #[command(flatten)]
     pub(crate) similarity: crate::diff_cli::SimilarityArgs,
     #[command(flatten)]
-    targets: ShowTargets,
+    pub(crate) targets: ShowTargets,
+    #[command(flatten)]
+    pub(crate) combined: ShowCombined,
 }
 
 impl Show {
@@ -523,6 +540,7 @@ pub fn run(
                     || args.targets.graph
                     || display.follow
                     || args.mode.stat
+                    || args.mode.dirstat.is_some()
                     || args.mode.patch
                     || args.mode.name_only
                     || args.mode.name_status
@@ -599,7 +617,7 @@ pub fn run(
                     Ok(LineTrace::new(path, &input[..colon])?)
                 })
                 .transpose()?;
-            let diff = if args.mode.stat && args.mode.patch {
+            let mut diff = if args.mode.stat && args.mode.patch {
                 HistoryDiff::StatPatch
             } else if args.mode.stat {
                 HistoryDiff::Stat
@@ -643,6 +661,21 @@ pub fn run(
             } else {
                 Order::Default
             };
+            if let Some(params) = &args.mode.dirstat
+                && !args.mode.name_only
+                && !args.mode.name_status
+            {
+                let mode = crate::diff_cli::Dirstat::parse(params)?;
+                diff = HistoryDiff::Dirstat {
+                    mode: mode.mode(),
+                    stat: args.mode.stat,
+                    patch: matches!(diff, HistoryDiff::Patch | HistoryDiff::StatPatch),
+                };
+                format.dirstat = Some(Box::new(pretty::LogDirstat {
+                    mode,
+                    show_stat: args.mode.stat,
+                }));
+            }
             let mut history = repo.history_filtered_with_mailmap(
                 &revisions,
                 &HistoryOptions {
@@ -737,7 +770,11 @@ pub fn run(
             let diff = if args.mode.binary || args.mode.raw {
                 HistoryDiff::None
             } else if args.mode.stat || args.targets.shortstat || args.mode.numstat {
-                HistoryDiff::Stat
+                if args.combined.patch {
+                    HistoryDiff::StatPatch
+                } else {
+                    HistoryDiff::Stat
+                }
             } else if args.targets.name_only {
                 HistoryDiff::NameOnly
             } else if args.targets.name_status {
@@ -762,15 +799,36 @@ pub fn run(
                 .show_signature
                 .then(|| signing_cli::verifier(&repo, &launcher, gpg::Trust::Undefined))
                 .transpose()?;
-            let mut shown = repo.show_object_with_similarity(
+            let combined_mode = args.combined.full
+                || args.combined.cc
+                || !args.targets.paths.is_empty() && !args.mode.remerge_diff;
+            let paths = crate::investigation::pathspecs(&repo, directory, &args.targets.paths)?;
+            let mut shown = repo.show_object_with_paths(
                 os_bytes(&args.targets.revision)?,
                 diff,
                 format.decorations(Decorate::No),
                 args.pretty.abbrev(),
                 args.similarity.options()?,
+                if combined_mode { &paths } else { &[] },
             )?;
+            let mut combined = None;
+            if combined_mode && (!args.targets.no_patch || !paths.is_empty()) {
+                for object in &shown {
+                    if let rgit_core::log_show::ShowObject::Commit(entry) = object
+                        && entry.display_parents.len() > 1
+                    {
+                        combined =
+                            crate::tree_plumbing_cli::show_combined(&repo, entry, &paths, args)?;
+                        if combined.is_none() {
+                            return Ok(Some(0));
+                        }
+                        if args.targets.no_patch {
+                            combined = None;
+                        }
+                    }
+                }
+            }
             if args.mode.remerge_diff && diff == HistoryDiff::Patch {
-                let paths = crate::investigation::pathspecs(&repo, directory, &args.targets.paths)?;
                 for object in &mut shown {
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object
                         && let Some(patch) = repo.remerge_patch(entry.id, &paths)?
@@ -795,13 +853,25 @@ pub fn run(
                 },
                 &mut verifier,
             )?;
-            if args.mode.binary || args.mode.raw {
+            if let Some(listing) = combined {
+                // show emits a separator even when dense filtering hid the
+                // entire patch. With --no-commit-id Git defers the metadata.
+                if args.combined.no_commit_id {
+                    out.write_all(&listing)?;
+                } else {
+                    if !output.is_empty() {
+                        output.push(b'\n');
+                    }
+                    output.extend_from_slice(&listing);
+                }
+            } else if args.mode.binary || args.mode.raw {
                 for object in &shown {
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object {
                         crate::tree_plumbing_cli::show_pairs(
                             &repo,
-                            rgit_core::BStr::new(entry.id.to_string().as_bytes()),
+                            entry,
                             args,
+                            &paths,
                             &mut output,
                         )?;
                     }

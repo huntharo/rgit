@@ -436,10 +436,17 @@ fn topic_parent_blame_and_byte_grep() -> Result {
         eprintln!("Git lacks PCRE support, using literal oracle");
         assert_eq!(run(root, &perl, true)?.stdout, git(root, &args)?.stdout);
     }
-    let refused = run(root, &["grep", "-P", "(?=x)"], true)?;
+    let look = run(
+        root,
+        &["grep", "-P", "-o", "BL(?=EUE)", "--", "latin"],
+        true,
+    )?;
+    assert!(look.status.success());
+    assert_eq!(look.stdout, b"latin:BL\n");
+    let refused = run(root, &["grep", "-P", "(?R)"], true)?;
     assert!(
         !refused.status.success()
-            && String::from_utf8_lossy(&refused.stderr).contains("non-literal Perl")
+            && String::from_utf8_lossy(&refused.stderr).contains("unsupported capability")
     );
     Ok(())
 }

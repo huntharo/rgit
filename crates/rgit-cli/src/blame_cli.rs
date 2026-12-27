@@ -369,7 +369,34 @@ fn blame_inner(
             (Some(value), false) if !value.is_empty() => Some(Some(
                 value.parse::<usize>().map_err(|_| "invalid --abbrev")?,
             )),
-            _ => Some(None),
+            _ => {
+                // The repository's default abbreviation does not include
+                // command-line or global overrides. Use the same stack as
+                // the other display settings, before adding marker columns.
+                let configured = setting(&settings, "core.abbrev")
+                    .and_then(|setting| setting.entry.value.as_deref());
+                match configured {
+                    None => Some(None),
+                    Some(raw) if raw.eq_ignore_ascii_case(b"auto") => Some(None),
+                    // With "no", a boundary marker precedes the full ID.
+                    // With -l, it replaces the first digit instead.
+                    Some(raw)
+                        if [b"no".as_slice(), b"off", b"false"]
+                            .iter()
+                            .any(|v| raw.eq_ignore_ascii_case(v)) =>
+                    {
+                        None
+                    }
+                    Some(raw) => {
+                        let n =
+                            usize::try_from(rgit_core::store::config_query::parse_integer(raw)?)?;
+                        if !(4..=repo.object_hash().byte_len() * 2).contains(&n) {
+                            return Err("core.abbrev length out of range".into());
+                        }
+                        Some(Some(n))
+                    }
+                }
+            }
         };
         let path = &normalized[0];
         human(
@@ -699,7 +726,9 @@ fn human(
             let prefix = markers(origin, line, display, compat);
             let digits = match width {
                 Some(width) => width.saturating_sub(prefix.len()).min(hex_len),
-                None => hex_len,
+                // Even with core.abbrev=no, Git caps the marked
+                // column at the maximum supported hex ID length.
+                None => hex_len.min(64 - prefix.len()),
             };
             write!(out, "{prefix}{}", &hex[..digits])?;
         }

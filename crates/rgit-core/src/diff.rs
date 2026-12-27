@@ -144,6 +144,9 @@ pub struct DiffReport {
     pub issues: Vec<CheckPath>,
     pub conversion_warnings: Vec<(Vec<u8>, &'static str)>,
     pub diff: CommitDiff,
+    /// Patch byte offsets with a language-specific word tokenizer. Native
+    /// paths never need to be recovered from quoted diff headers.
+    pub word_drivers: Vec<(usize, crate::diff_options::WordDriver)>,
     pub different: bool,
     /// Whitespace classes for the pair being reported by `--check`.
     pub(crate) check_rules: crate::diff_options::WhitespaceRules,
@@ -375,6 +378,17 @@ impl Repository {
         style: HistoryDiff,
         renames: Option<u8>,
     ) -> Result<(Vec<DiffChange>, CommitDiff), Error> {
+        self.diff_with_content(source, paths, style, renames, ContentDiff::default())
+    }
+
+    pub(crate) fn diff_with_content(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        style: HistoryDiff,
+        renames: Option<u8>,
+        content: ContentDiff<'_>,
+    ) -> Result<(Vec<DiffChange>, CommitDiff), Error> {
         let report = self.diff_report(
             source,
             paths,
@@ -385,7 +399,7 @@ impl Repository {
                 style,
                 renames,
                 similarity: SimilarityOptions::default(),
-                content: ContentDiff::default(),
+                content,
                 filter: &DiffFilter::default(),
                 order: Default::default(),
                 raw: false,
@@ -628,6 +642,7 @@ impl Repository {
         let request = &options;
         let DiffRequest { style, renames, .. } = *request;
         let payload = style != HistoryDiff::None || request.check;
+        let patch = matches!(style, HistoryDiff::Patch | HistoryDiff::StatPatch);
         let inspect_lines = request.check
             || request.pickaxe.object.is_some()
             || request.pickaxe.lines.is_some()
@@ -707,7 +722,10 @@ impl Repository {
             };
             new = after;
         } else {
-            self.inspection_execution_policy()?;
+            let worktree_source = matches!(source, IndexToWorktree | TreeToWorktree(_));
+            if !worktree_source {
+                self.inspection_execution_policy()?;
+            }
             // Keep tree-to-worktree expansion overlapped with index decoding.
             // Cached diffs need only the root until the index is available.
             let (view, baseline) =
@@ -744,16 +762,23 @@ impl Repository {
                         .map(EntryRef::to_index_entry),
                 );
             }
-            if matches!(source, IndexToWorktree | TreeToWorktree(_)) {
+            if worktree_source {
                 old = entries;
                 let anchor = self.worktree_anchor()?;
                 // Share status's held-directory metadata walk. Opening each
                 // ancestor from the root for every leaf directory dominated
                 // warm APFS diffs even when no tracked file was opened.
-                let mut worktree = WorktreeRead::new_lazy(
+                let ignorecase = self.config_bool("core.ignorecase")?.unwrap_or(false);
+                let mut worktree = WorktreeRead::new_lazy_with_snapshot(
                     self,
                     &anchor,
                     &common,
+                    ignorecase,
+                    MetadataSnapshot::for_worktree_diff(
+                        self,
+                        request.content.config_settings,
+                        ignorecase,
+                    )?,
                     (0..view.len())
                         .filter(|&pos| view.path(pos).ends_with(b".gitattributes"))
                         .filter_map(|pos| view.get(pos))
@@ -880,7 +905,7 @@ impl Repository {
                         && entry.mode != GITLINK
                     {
                         worktree.ensure_diff_metadata(entry.path)?;
-                        let attrs = worktree.snapshot.attributes(entry.path)?;
+                        let attrs = worktree.attributes(entry.path)?;
                         if let Some(binary) = binary_attribute(attrs.get(b"diff".as_slice())) {
                             binary_overrides.insert(entry.path.to_vec(), binary);
                         }
@@ -1092,26 +1117,25 @@ impl Repository {
             }
         };
         let mut whitespace = WhitespaceLookup::new(self, request)?;
-        let mut abbreviations =
-            if style == HistoryDiff::Patch && request.content.abbreviation.is_some() {
-                Some(
-                    self.abbreviations(
-                        request
-                            .content
-                            .abbreviation
-                            .filter(|_| !request.content.auto_abbrev),
-                    )?,
-                )
-            } else {
-                None
-            };
+        let mut abbreviations = if patch && request.content.abbreviation.is_some() {
+            Some(
+                self.abbreviations(
+                    request
+                        .content
+                        .abbreviation
+                        .filter(|_| !request.content.auto_abbrev),
+                )?,
+            )
+        } else {
+            None
+        };
         let mut headings = if payload || inspect_lines {
             Headings::new(
                 self,
                 request.content.textconv_drivers,
                 request.content.config_settings,
                 indexed_attributes,
-                style == HistoryDiff::Patch,
+                patch,
             )
         } else {
             Headings::default()
@@ -1322,6 +1346,7 @@ impl Repository {
                 }
                 // Path and raw rows describe the original pair. Content options
                 // affect patches, statistics, checks and the difference bit.
+                let patch_start = report.diff.patch.len();
                 stat = report_pair(
                     &mut report,
                     &pair,
@@ -1334,6 +1359,9 @@ impl Repository {
                     }),
                     abbreviations.as_mut(),
                 )?;
+                if report.diff.patch.len() > patch_start && path_attrs.words != Default::default() {
+                    report.word_drivers.push((patch_start, path_attrs.words));
+                }
                 // Only the recorded commit counts towards statistics; a
                 // dirty marker alone changes no lines.
                 if same_gitlink && let Some(row) = &mut stat {
@@ -2009,7 +2037,7 @@ enum Check {
     Clean,
     Missing,
     Changed(Version, Option<&'static str>),
-    IndexCrlf(u32, crate::conversion::Conversion, Vec<u8>),
+    IndexCrlf(u32, crate::conversion::Conversion, Vec<u8>, bool),
 }
 
 thread_local! {
@@ -2178,14 +2206,17 @@ impl<'a> ContentChecks<'a> {
             Check::Serial(meta) => return reader.change_row(entry, meta),
             Check::Read { .. } => return reader.change_row(entry, None),
             Check::Changed(version, warning) => (version, warning),
-            Check::IndexCrlf(mode, conversion, data) => {
+            Check::IndexCrlf(mode, conversion, data, size_changed) => {
                 let keep = reader.index_has_crlf(entry)?;
                 let (data, warning) = conversion.clean(data, keep, reader.warnings.is_some())?;
                 let id = hash_object(reader.repo.object_hash(), ObjectKind::Blob, &data)?;
-                (Version { mode, data, id }, warning)
+                (
+                    Version { mode, data, id },
+                    warning.filter(|_| size_changed || id != entry.id),
+                )
             }
         };
-        reader.warn(entry, version.id, warning);
+        reader.warn(entry, warning);
         reader.classify(entry, Some(version))
     }
 
@@ -2226,7 +2257,7 @@ impl<'a> ContentChecks<'a> {
                 *cacheable,
             );
             match slot {
-                Ok(Check::Changed(Version { data, .. }, _) | Check::IndexCrlf(_, _, data)) => {
+                Ok(Check::Changed(Version { data, .. }, _) | Check::IndexCrlf(_, _, data, _)) => {
                     retained += data.capacity();
                 }
                 Err(_) => break,
@@ -2480,6 +2511,7 @@ impl ContentPass<'_, '_> {
         let before = before_read(&file, opened, cacheable)?;
         let mode = regular_mode(self.filemode, opened, entry.mode);
         crate::fsx::read_regular_into(&mut file, opened.len, buffer)?;
+        let size_changed = opened.len != u64::from(entry.stat.size);
         let data = conversion.encoding.decode(std::mem::take(buffer))?;
         let hash = |bytes: &[u8]| hash_object(self.repo.object_hash(), ObjectKind::Blob, bytes);
         let (data, warning, id) = if !conversion.active() {
@@ -2490,7 +2522,7 @@ impl ContentPass<'_, '_> {
             // proves what the indexed bytes contain without opening a blob.
             let id = hash(&data)?;
             if self.replacements || id != entry.id {
-                return Ok(Check::IndexCrlf(mode, conversion, data));
+                return Ok(Check::IndexCrlf(mode, conversion, data, size_changed));
             }
             let len = data.len();
             let (data, warning) = conversion.clean(data, true, self.warnings)?;
@@ -2507,7 +2539,8 @@ impl ContentPass<'_, '_> {
         {
             apfs.record(entry, mode, id, data.len(), &file, before);
         }
-        if mode == entry.mode && id == entry.id {
+        let warning = warning.filter(|_| size_changed || id != entry.id);
+        if mode == entry.mode && id == entry.id && warning.is_none() {
             if data.capacity() <= 1024 * 1024 {
                 *buffer = data;
                 buffer.clear();
@@ -2616,23 +2649,39 @@ impl<'a> WorktreeRead<'a> {
         ignorecase: bool,
         candidates: impl IntoIterator<Item = IndexEntry>,
     ) -> Result<Self, Error> {
+        Self::new_lazy_with_snapshot(repo, anchor, common, ignorecase, None, candidates)
+    }
+
+    fn new_lazy_with_snapshot(
+        repo: &'a Repository,
+        anchor: &'a Anchor,
+        common: &'a Anchor,
+        ignorecase: bool,
+        snapshot: Option<MetadataSnapshot>,
+        candidates: impl IntoIterator<Item = IndexEntry>,
+    ) -> Result<Self, Error> {
         let mut objects = None;
         crate::write::failpoint("inspect.before-info-read")?;
-        let (exclude, attributes) = read_info_metadata(common)?;
-        let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
-        snapshot.read_directory(anchor, b"")?;
         // Only `.gitattributes` rows matter; callers may pass any rows.
         let indexed_attributes: BTreeMap<_, _> = candidates
             .into_iter()
             .filter(indexed_attributes)
             .map(|entry| (entry.path.clone(), entry))
             .collect();
-        if let Some(entry) = indexed_attributes.get(b".gitattributes".as_slice())
-            && snapshot.bytes(&entry.path).is_none()
-        {
-            let blob = diff_blob(objects.insert(InspectionObjects::new(repo, common)?), entry)?;
-            snapshot.insert(entry.path.clone(), blob.data);
-        }
+        let snapshot = if let Some(snapshot) = snapshot {
+            snapshot
+        } else {
+            let (exclude, attributes) = read_info_metadata(common)?;
+            let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
+            snapshot.read_directory(anchor, b"")?;
+            if let Some(entry) = indexed_attributes.get(b".gitattributes".as_slice())
+                && snapshot.bytes(&entry.path).is_none()
+            {
+                let blob = diff_blob(objects.insert(InspectionObjects::new(repo, common)?), entry)?;
+                snapshot.insert(entry.path.clone(), blob.data);
+            }
+            snapshot
+        };
         Ok(Self {
             anchor,
             repo,
@@ -2701,6 +2750,19 @@ impl<'a> WorktreeRead<'a> {
         Ok(())
     }
 
+    fn attributes(&mut self, path: &[u8]) -> Result<BTreeMap<Vec<u8>, Attribute>, Error> {
+        let Some(lazy) = &self.lazy else {
+            return self.snapshot.attributes(path);
+        };
+        self.snapshot.conversion_attributes(
+            self.repo,
+            self.common,
+            &mut self.objects,
+            path,
+            &lazy.indexed_attributes,
+        )
+    }
+
     /// A deletion still needs diff attributes. The anchored walk stops at
     /// the first absent parent, so only index rules can apply below it.
     fn ensure_diff_metadata(&mut self, path: &[u8]) -> Result<(), Error> {
@@ -2725,7 +2787,10 @@ impl<'a> WorktreeRead<'a> {
             return Ok(());
         };
         let directory = &path[..end];
-        if lazy.last_ensured.as_slice() == directory || lazy.ensured.contains(directory) {
+        if lazy.last_ensured.as_slice() == directory
+            || lazy.ensured.contains(directory)
+            || self.snapshot.has_diff_attributes()
+        {
             return Ok(());
         }
         let mut read = Vec::new();
@@ -2906,7 +2971,7 @@ impl<'a> WorktreeRead<'a> {
         {
             return Ok(false);
         }
-        let attrs = self.snapshot.attributes(path)?;
+        let attrs = self.attributes(path)?;
         Ok(!matches!(
             attrs.get(b"filter".as_slice()),
             Some(Attribute::Set | Attribute::Value(_))
@@ -2949,7 +3014,7 @@ impl<'a> WorktreeRead<'a> {
         {
             return Ok(Check::Serial(None));
         }
-        let attrs = self.snapshot.attributes(path)?;
+        let attrs = self.attributes(path)?;
         if matches!(
             attrs.get(b"filter".as_slice()),
             Some(Attribute::Value(_) | Attribute::Set)
@@ -3155,6 +3220,7 @@ impl<'a> WorktreeRead<'a> {
         let changed = || Error::UnsupportedCapability("tracked path changed while opening");
         let mut stat = Stat::default();
         let mut warning = None;
+        let mut size_changed = false;
         #[cfg(target_os = "macos")]
         let mut witness = None;
         let (mode, data) = match target {
@@ -3213,6 +3279,7 @@ impl<'a> WorktreeRead<'a> {
                     };
                     #[cfg(not(target_os = "macos"))]
                     let (data, issue) = self.convert(&mut file, opened.len, entry)?;
+                    size_changed = opened.len != u64::from(entry.stat.size);
                     warning = issue;
                     (mode, data)
                 };
@@ -3234,14 +3301,14 @@ impl<'a> WorktreeRead<'a> {
         if let (Some(apfs), Some((file, before))) = (&mut self.apfs, witness) {
             apfs.record(entry, mode, id, data.len(), &file, before);
         }
-        self.warn(entry, id, warning);
+        // Git also diagnoses a size change which normalizes back to the
+        // indexed bytes. Avoid warning on a clean file reread for verification.
+        self.warn(entry, warning.filter(|_| size_changed || id != entry.id));
         Ok(Some((Version { mode, data, id }, stat)))
     }
 
-    fn warn(&mut self, entry: EntryRef<'_>, id: ObjectId, warning: Option<&'static str>) {
-        if id != entry.id
-            && let (Some(reason), Some(warnings)) = (warning, &mut self.warnings)
-        {
+    fn warn(&mut self, entry: EntryRef<'_>, warning: Option<&'static str>) {
+        if let (Some(reason), Some(warnings)) = (warning, &mut self.warnings) {
             warnings.push((entry.path.to_vec(), reason));
         }
     }
@@ -3274,7 +3341,7 @@ impl<'a> WorktreeRead<'a> {
         expected_len: u64,
         entry: EntryRef<'_>,
     ) -> Result<(Vec<u8>, Option<&'static str>), Error> {
-        let attrs = self.snapshot.attributes(entry.path)?;
+        let attrs = self.attributes(entry.path)?;
         let conversion = crate::conversion::Conversion::new(self.conversion, &attrs)?;
         let mut data = std::mem::take(&mut self.read_buffer);
         crate::fsx::read_regular_into(file, expected_len, &mut data)?;

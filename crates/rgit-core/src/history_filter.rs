@@ -1131,7 +1131,12 @@ impl Repository {
                         || !paths.is_empty()
                         || options.follow
                         || pickaxe.is_some()
-                        || matches!(options.diff, HistoryDiff::Stat | HistoryDiff::StatPatch))
+                        || matches!(
+                            options.diff,
+                            HistoryDiff::Stat
+                                | HistoryDiff::StatPatch
+                                | HistoryDiff::Dirstat { .. }
+                        ))
                 {
                     return Err(Error::UnsupportedCapability(
                         "-L requires one starting revision and no path, follow, pickaxe or stat options",
@@ -1153,7 +1158,9 @@ impl Repository {
             && !walk.left_right
             && !walk.full_history
             && !options.show_pulls
-            && !walk.rewrite_merges()
+            // Without paths, --simplify-merges requests topological
+            // order but never rewrites an edge. Keep the bounded frontier.
+            && !walk.simplifies(paths)
             && !(walk.first_parent
                 && (walk.include_parents || options.graph)
                 && !paths.is_empty()
@@ -1191,7 +1198,10 @@ impl Repository {
                 || !paths.is_empty()
                 || options.follow
                 || pickaxe.is_some()
-                || matches!(options.diff, HistoryDiff::Stat | HistoryDiff::StatPatch))
+                || matches!(
+                    options.diff,
+                    HistoryDiff::Stat | HistoryDiff::StatPatch | HistoryDiff::Dirstat { .. }
+                ))
         {
             return Err(Error::UnsupportedCapability(
                 "-L requires one starting revision and no path, follow, pickaxe or stat options",
@@ -1691,6 +1701,7 @@ impl Repository {
                                 | HistoryDiff::NameStatus
                                 | HistoryDiff::Patch
                                 | HistoryDiff::StatPatch
+                                | HistoryDiff::Dirstat { .. }
                         )) {
                     changes.renames(&pair)?
                 } else {
@@ -2247,6 +2258,7 @@ impl Repository {
                                 | HistoryDiff::NameStatus
                                 | HistoryDiff::Patch
                                 | HistoryDiff::StatPatch
+                                | HistoryDiff::Dirstat { .. }
                         )) {
                     changes.renames(&pair)?
                 } else {
@@ -2498,6 +2510,7 @@ impl Repository {
                                 | HistoryDiff::NameStatus
                                 | HistoryDiff::Patch
                                 | HistoryDiff::StatPatch
+                                | HistoryDiff::Dirstat { .. }
                         )) {
                     changes.renames(&pair)?
                 } else {
@@ -2853,7 +2866,10 @@ pub(crate) fn render_classified_history(
                         .unwrap_or_default(),
                 });
             }
-            HistoryDiff::Patch | HistoryDiff::Stat | HistoryDiff::StatPatch => {
+            HistoryDiff::Patch
+            | HistoryDiff::Stat
+            | HistoryDiff::StatPatch
+            | HistoryDiff::Dirstat { .. } => {
                 let mut version = |entry: &&IndexEntry| diff_blob(objects, entry);
                 let before = old
                     .get(from)
@@ -2864,6 +2880,13 @@ pub(crate) fn render_classified_history(
                     .get(change.path.as_slice())
                     .map(&mut version)
                     .transpose()?;
+                let style =
+                    result
+                        .diff
+                        .history_pair(style, &change.path, before.as_ref(), after.as_ref());
+                if style == HistoryDiff::None {
+                    continue;
+                }
                 render_classified(
                     &mut result,
                     &change,
@@ -2895,7 +2918,10 @@ pub(crate) fn render_history_diff(
             .any(|e| e.mode == 0o040000)
             && matches!(
                 style,
-                HistoryDiff::Patch | HistoryDiff::Stat | HistoryDiff::StatPatch
+                HistoryDiff::Patch
+                    | HistoryDiff::Stat
+                    | HistoryDiff::StatPatch
+                    | HistoryDiff::Dirstat { .. }
             )
         {
             continue;
@@ -2919,9 +2945,16 @@ pub(crate) fn render_history_diff(
                     score: rename.map_or(0, |r| r.score),
                 });
             }
-            HistoryDiff::Patch | HistoryDiff::Stat | HistoryDiff::StatPatch => {
+            HistoryDiff::Patch
+            | HistoryDiff::Stat
+            | HistoryDiff::StatPatch
+            | HistoryDiff::Dirstat { .. } => {
                 let (old, new) =
                     crate::diff::diff_blob_pair(objects, row.before.as_ref(), row.after.as_ref())?;
+                let style = diff.history_pair(style, &path, old.as_ref(), new.as_ref());
+                if style == HistoryDiff::None {
+                    continue;
+                }
                 if matches!(style, HistoryDiff::Stat | HistoryDiff::StatPatch) {
                     let mut stat = file_stat(path.clone(), old.as_ref(), new.as_ref());
                     stat.from = rename.map(|r| r.from.clone());

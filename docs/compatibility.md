@@ -714,8 +714,12 @@ otherwise stay with the ignored commit. This heuristic can choose a
 different parent line than C Git. `blame.markIgnoredLines` and
 `blame.markUnblamableLines` add `?` and `*` markers and the porcelain
 `ignored` and `unblamable` lines. `blame.blankBoundary`, `blame.showRoot`,
-`blame.showEmail` and `blame.date` set the matching defaults. Line
-alignment follows `--diff-algorithm`, then `--minimal`, then
+`blame.showEmail` and `blame.date` set the matching defaults. Human blame
+uses the effective `core.abbrev` unless overridden by `-l` or `--abbrev`.
+With `core.abbrev=no`, `false` or `off`, a boundary caret precedes the full ID, up to a
+64-column limit. With `-l` the caret takes the place of one digit.
+Author and line-number widths depend on the selected lines, including
+for `-e -t -L`. Line alignment follows `--diff-algorithm`, then `--minimal`, then
 `diff.algorithm`, as in Git; `--patience` and `--histogram` are not blame
 options. The human format adds the file name column when a line came from
 another path. A configured textconv driver is refused, since rgit never runs
@@ -779,7 +783,7 @@ from C Git. Each marking invocation accepts one revision.
 | `apply [--check] [--stat] [--numstat] [--summary] [--apply] [--index\|--cached\|-N] [-R] [-p<n>] [--directory=<dir>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. See [apply options](#apply-options-pwr-658). |
 | `format-patch [-o <dir>\|--stdout] [-<n>] [-n\|-N] [--cover-letter] [-v <n>] [--subject-prefix=<p>] [--rfc] [--in-reply-to=<id>] [--thread[=shallow\|deep]\|--no-thread] [-s] [--base=<commit>] [--zero-commit] [--no-stat] [--[no-]signature[=<s>]] [<base>..<tip>\|<revision>]` | Emit UTF-8 patch mail for linear history (see [patch mail series](#patch-mail-series)). By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
 | `am [-3] [--whitespace=<action>] [--keep-cr] [--scissors] [-s] [-m] [--empty=(drop\|keep\|stop)] [--continue\|--skip\|--abort\|--allow-empty] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages, on files refs and reftable, SHA-1 and SHA-256, from a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. See [patch mail series](#patch-mail-series). |
-| `grep [--[no-]recurse-submodules] [-n] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-G\|-E] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, 128 on a search or repository error, and 129 on CLI option/usage errors. |
+| `grep [--[no-]recurse-submodules] [-n] [--column] [-o] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-G\|-E\|-P] [--all-match] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, 128 on a search or repository error, and 129 on CLI option/usage errors. |
 | `notes [--ref <ref>] [list\|show\|add\|append\|copy\|edit\|remove\|prune\|merge]` | Read flat and hexadecimal fanout notes trees and write standard notes commits on both ref backends. Notes accept `-m` and `-F`, default to HEAD, and select the ref from `--ref`, `GIT_NOTES_REF`, `core.notesRef`, then `refs/notes/commits`. |
 | `replace [-f] <object> <replacement>`, `replace -d <object>...`, `replace -l [<pattern>]`, `replace --graft <commit> [<parent>...]` | Read and write native replacement refs on both backends. Listing accepts `--format=short\|medium\|long`. Logical object reads follow replacement chains with a depth limit and cycle detection. |
 | `hash-object [-w] [-t <type>] [--no-filters\|--path=<path>] ([--stdin] [<file>...]\|--stdin-paths)` | Hash stdin first, then files, or read newline-delimited paths with Git quoting. File and `--path` inputs use built-in check-in conversions for blobs unless disabled. Uses the repository hash, or SHA-1 outside a repository. |
@@ -837,8 +841,15 @@ are refused.
 Basic grep expressions support literals, dot, brackets and ASCII classes,
 anchors, and repetition with `*`. Extended expressions add grouping,
 alternation and bounded repetition. Word boundaries and case folding are
-ASCII. Repeated `-e` patterns form alternatives. Backreferences and Boolean
-pattern operators are unsupported. Paths accept literal names, directory
+ASCII in these modes. Repeated `-e` patterns form alternatives. Group
+expressions with separate `(` and `)` arguments. `--not` binds more tightly
+than `--and`, which binds more tightly than implicit or explicit `--or`.
+With `--all-match`, each top-level alternative must match at least one
+line in the same file before inversion. `-o` or `--only-matching` prints
+non-overlapping, nonempty spans, one per row. An empty first match ends
+that line's output. `--column` reports one-based byte positions. Counts
+refer to selected lines, and `-v` prints whole selected lines even with
+`-o`. Paths accept literal names, directory
 prefixes and globs. Grep bounds regex construction, word-boundary retries and
 retained lines separately for each file, so repository size does not exhaust
 the budget. Other regex searches and patch context matching keep a fixed work
@@ -2915,7 +2926,10 @@ are verified before the walk.
 
 Blame walks a graph of that size beside its verification too. It also checks
 the Bloom layout of the requested path before the first row. Damage outranks
-any result or error of the walk and is reported.
+any result or error of the walk and is reported. For a committed symlink
+at a single-parent tip, blame can rule out an earlier origin by checking
+the parent tree and exact rename candidates directly. In this case it
+does not open the commit-graph.
 
 Shallow boundaries and grafts disable commit-graph acceleration for
 ancestry queries, including `merge-base --is-ancestor` and `--independent`.
@@ -4076,8 +4090,18 @@ shown commit, so `-n` and `--skip` bound the walk. A range reads its own
 commits and those as new as its bottom. Commits newer than the commit-graph are
 read first. Without a commit-graph these orders read the whole history, as in
 C Git. `--boundary`, `--cherry-mark`, `--left-right`, `--ancestry-path`,
-history simplification, `-L`, grafts, shallow boundaries and replacement
+path-based merge simplification, `-L`, grafts, shallow boundaries and replacement
 objects also still load the selected history before `log` shows a commit.
+
+For a single covered tip, `rev-list --author-date-order -n <n>` uses graph
+generations to find eligible commits and reads their author times from the
+objects. Path filters and object listings use the general walk. Without a
+path filter, `log --simplify-merges` can stop at the requested count.
+`log --follow` also works in bare repositories and reuses decoded path
+positions only while tree names and modes agree. For explicit targets,
+`name-rev` and `describe --contains` prune older graph generations. Without
+a graph they allow a day of timestamp skew. Grafts and replacement objects
+disable these naming shortcuts (PWR-1018).
 
 `log --graph` lays out topologically ordered commits with ASCII parent lanes.
 It supports two-dot and symmetric ranges, octopus merges, decoration, custom
@@ -4093,6 +4117,15 @@ parents, and rgit does not. Shallow boundaries end the displayed parent edges.
 `format:` or `tformat:` templates. Templates can display object and parent
 IDs, author and committer identities and dates, message fields, ref
 decorations, the source revision, literal bytes and ANSI color directives.
+`%as` and `%cs` use the recorded author and committer offsets for short
+dates. `%(trailers)` displays the final trailer block. Each `key=` implies
+`only`, so a later `only=false` preserves text such as a cherry-pick origin
+line. The formatter also accepts `unfold`, `keyonly`, `valueonly`,
+`separator=` and `key_value_separator=`. `log --dirstat` uses the directory
+modes and thresholds described below and yields to name listings. It counts
+the selected changes after pickaxe filtering and follows renamed paths across
+commits. Unknown
+options exit 128 for `show` and `log`, 129 for `diff` and `grep` (PWR-1017).
 `--abbrev=<n>` sets a minimum unique abbreviation, and `--no-abbrev-commit`
 prints a full ID in an `--oneline` header. `--date=` supports `default`,
 `iso`, `iso-strict`, `short`, `unix`, `raw`, `rfc2822`, `relative` and
@@ -4100,7 +4133,9 @@ prints a full ID in an `--oneline` header. `--date=` supports `default`,
 the corresponding author or committer timestamp. `show <rev>:<path>`
 prints blob bytes or immediate tree entries. Commit output can select
 `--no-patch` (`-s`), `--stat`, `--numstat`, `--shortstat`, `--name-only`
-or `--name-status`. Combined merge diffs remain outside this surface.
+or `--name-status`. For ordinary commits `show -p` appends the patch to
+statistics or raw output. A pathspec selects the commit even with `-s`.
+See [Combined diffs](#combined-diffs) for merge output.
 
 `diff` supports those statistics and name outputs plus `--raw`, `-U<n>`
 (`--unified=<n>`), `-w`, `-b`, `--ignore-space-at-eol`, `--ignore-cr-at-eol`,
@@ -4185,11 +4220,22 @@ and `binary`) are read from the full configuration stack, including `-c`
 overrides. An unsupported `core.attributesFile` path (such as a repo-local path
 escaping the repository) is refused explicitly, while a missing or unreadable
 attribute file (a symbolic link, a directory, an oversized or unreadable file)
-holds no rules for headings. C Git also warns about some of these. For
-worktree-side diffs, conversion attributes (`text`, `eol`, `crlf`, `filter` and
-`ident`) still consult the worktree snapshot rather than the selected attribute
-tree. Only `diff` applies drivers: `diff-tree -p` uses the default rule, and
-`show`, `log -p` and `format-patch` print no heading text.
+holds no rules for headings. C Git also warns about some of these.
+
+When comparing the worktree with the index (`diff`) or a tree (`diff <tree>`),
+the same source selection and precedence govern `text`, `eol`, `crlf`, `ident`,
+`working-tree-encoding` and `filter` before comparing file contents. The
+selected tree replaces only the per-directory rules. `info/attributes` still
+overrides them and `core.attributesFile` supplies defaults. Conversion
+refuses unsafe metadata reads and retains the existing filter execution
+and required-driver policies.
+
+`diff`, ordinary `show` patches and `format-patch` use driver headings,
+including configured `xfuncname` expressions. Mail output shares a
+changed-tree walk for the patch and diffstat, limits the stat to 72 columns
+and folds long sender addresses (PWR-1014). `diff.renames=false` shows
+deletions and additions in both individual messages and the cover letter.
+Ordinary `diff-tree -p` uses the default rule. `log -p` prints no heading text.
 
 `--ignore-cr-at-eol` ignores one CR before LF and preserves other
 whitespace and unterminated lines. `--ignore-blank-lines` drops a change of
@@ -4270,10 +4316,19 @@ Traversal continues across older commits to find ancestors with newer dates.
 patch. `--color-moved` classifies lines within each displayed patch.
 `blame --first-parent` follows the mainline in forward and reverse history.
 
-`grep -P` and `--perl-regexp` support literal byte patterns through the
-internal fixed-string matcher. Case folding is ASCII and preserves the
-original bytes, including ISO-8859-1 data. Patterns with Perl operators
-are explicitly unsupported. No external matcher is launched.
+`grep -P`, `--perl-regexp` and `grep.patternType=perl` use an internal
+ordered matcher. It accepts grouping, alternation, greedy and lazy repeats
+(including `{,n}`),
+positive and negative lookahead and fixed-width lookbehind, captures and
+backreferences `\1` through `\9`, word boundaries, bracket ranges, `\w`,
+`\s`, `\d` and their complements, and inline `(?i)` and `(?-i)` switches.
+UTF-8 locales use Unicode character classes and case comparisons. Other
+locales match bytes with ASCII classes and case folding. Byte positions
+and original output bytes are preserved. Unicode database versions and
+invalid UTF-8 handling can differ from PCRE2. Pattern nesting, expansion,
+saved backtracking state and match work are bounded. Unsupported constructs
+such as recursion, callouts and variable-width lookbehind, or an exhausted
+limit, return a capability error. No external matcher is launched.
 
 With `core.autocrlf=true`, `am -3` retains LF blobs and checks out CRLF
 text. The replay journal precomputes its index image before checkout, so
@@ -4333,9 +4388,9 @@ text patches keep the abbreviated IDs unless `--full-index` is given.
 `-p --raw` prints the raw rows, a blank line and then the patch.
 `--name-only` and `--name-status` refuse `-p` and `--stat`, and
 `--patch-with-raw`, `--patch-with-stat` and `--compact-summary` are refused,
-where C Git accepts them. `--word-diff` splits on whitespace for every path;
-C Git uses a built-in driver's word pattern where a `diff` attribute selects
-one, so word diffs of such files differ.
+where C Git accepts them. `--word-diff` recognizes the built-in `cpp`, `rust`
+and `dts` word boundaries. Other drivers and user-defined word patterns
+still use whitespace, so tokenization can differ from Git (PWR-1015).
 
 `diff-tree`, `diff-index` and `diff-files` support patch output and raw
 ID abbreviation. Read-only tree listings preserve duplicate file entries
@@ -4433,7 +4488,7 @@ use the integration journal; see
 [ADR-0003](decisions/0003-local-write-lifecycle.md#squash-merges-pwr-483).
 
 `diff --word-diff[=plain|porcelain|color|none]` re-renders each run of removed
-and added lines as whitespace-separated words, with `[-…-]` and `{+…+}`
+and added lines as words selected by the path's driver, with `[-…-]` and `{+…+}`
 markers that close at line breaks, or porcelain `-`/`+`/` `/`~` lines.
 The `color` mode uses ANSI red and green for changed words.
 `--summary` lists creations, deletions, mode changes, renames and copies.
@@ -4666,6 +4721,19 @@ a region still uses rgit's line aligner and may differ from C Git where
 repeated lines make alignments ambiguous.
 
 ## Combined diffs
+
+`show --cc`, `show -c`, `diff-tree --cc` and `diff-tree -c` compare a
+merge commit with all its parents. The full form shows each change to
+a path that differs from every parent. Dense output suppresses a run
+that simply chooses between two variants. Name and raw listings use
+the path intersection. Later parents need only visit directories that
+can contain remaining candidates, unless rename detection needs other
+paths (PWR-1016). First-parent statistics can include paths that match
+another parent. NUL-delimited rename counts preserve both pathnames.
+Combined patches honor per-path binary attributes. `--find-object` matches
+any side of a combined row. Depth limits can expose tree entries in raw and
+name output. A combined patch containing a tree entry or requesting copy
+or rewrite detection is refused.
 
 Unmerged worktree paths print Git's dense combined patch (`diff --cc`,
 the default, or `diff -c`) of the worktree against the "ours" and "theirs"

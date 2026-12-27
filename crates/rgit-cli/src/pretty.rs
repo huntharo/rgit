@@ -82,10 +82,17 @@ enum Layout<'a> {
     Template { text: &'a [u8], terminator: bool },
 }
 
+pub(crate) struct LogDirstat {
+    pub(crate) mode: crate::diff_cli::Dirstat,
+    pub(crate) show_stat: bool,
+}
+
 pub(crate) struct Format<'a> {
+    pub(crate) dirstat: Option<Box<LogDirstat>>,
     layout: Layout<'a>,
     date: Date<'a>,
     date_selected: bool,
+    trailers: Option<rgit_core::trailers::Config>,
     encoding: Encoding,
     tab_width: usize,
     abbreviate_header: bool,
@@ -233,6 +240,7 @@ impl PrettyArgs {
                 .unwrap_or_else(|| default.to_vec())
         };
         Ok(Format {
+            dirstat: None,
             layout,
             decoration_colors: DecorationColors {
                 head: slot(b"head", b"\x1b[1;36m"),
@@ -247,6 +255,16 @@ impl PrettyArgs {
             canonical,
             date: Date::parse(self.format.date.as_deref())?,
             date_selected: self.format.date.is_some(),
+            trailers: if matches!(layout, Layout::Template { text, .. } if text.windows(b"%(trailers".len()).any(|s| s == b"%(trailers"))
+            {
+                Some(rgit_core::trailers::Config::load(
+                    Some(repo),
+                    directory,
+                    overrides,
+                )?)
+            } else {
+                None
+            },
             abbreviate_header: self.format.oneline && !self.display.no_abbrev_commit,
             abbreviation: self.display.abbrev,
             color: self.color.mode_from_settings(b"ui", settings)?,
@@ -854,6 +872,17 @@ fn template(
                 out.write_all(body(commit.message))?;
                 1
             }
+            [b'(', ..]
+                if let Some(config) = &format.trailers
+                    && let Some((len, options)) = crate::log_trailers::parse(token) =>
+            {
+                out.write_all(&crate::log_trailers::render(
+                    commit.message,
+                    config,
+                    &options,
+                ))?;
+                len
+            }
             [b'B', ..] => {
                 out.write_all(commit.message)?;
                 1
@@ -861,7 +890,7 @@ fn template(
             [
                 identity @ (b'a' | b'c'),
                 field @ (b'n' | b'e' | b'N' | b'E' | b'l' | b'L' | b't' | b'd' | b'i' | b'I' | b'D'
-                | b'r'),
+                | b'r' | b's'),
                 ..,
             ] => {
                 let person = if *identity == b'a' {
@@ -889,6 +918,7 @@ fn template(
                             b'I' => Date::Strict,
                             b'D' => Date::Rfc,
                             b'r' => Date::Relative,
+                            b's' => Date::Short,
                             _ => format.date,
                         };
                         out.write_all(date.render(person).as_bytes())?;
@@ -1065,20 +1095,36 @@ fn append_diff(
     stats: StatFormat,
 ) -> Result<()> {
     let changes = &entry.diff;
-    if changes.patch.is_empty() && changes.stats.is_empty() && entry.files.is_empty() {
+    let mut directories = Vec::new();
+    let mut rows = changes.stats.as_slice();
+    if let Some(spec) = &format.dirstat {
+        spec.mode.write_parts(
+            &mut directories,
+            changes.damage.as_deref().unwrap_or_default(),
+            rows.iter().map(|stat| (stat.path.as_slice(), stat)),
+        )?;
+        if !spec.show_stat {
+            rows = &[];
+        }
+    }
+    if changes.damage.is_none()
+        && changes.patch.is_empty()
+        && changes.stats.is_empty()
+        && entry.files.is_empty()
+    {
         return Ok(());
     }
     if !out.is_empty() && !matches!(format.layout, Layout::Oneline) {
-        if !changes.stats.is_empty() && !changes.patch.is_empty() && entry.display_parents.len() < 2
+        if matches!(stats, StatFormat::Full)
+            && !rows.is_empty()
+            && !changes.patch.is_empty()
+            && entry.display_parents.len() < 2
         {
             out.write_all(b"---\n")?;
         } else {
             out.write_all(b"\n")?;
         }
-        if changes.stats.is_empty()
-            && !out[..out.len() - 1].ends_with(b"\n")
-            && !changes.patch.is_empty()
-        {
+        if rows.is_empty() && !out[..out.len() - 1].ends_with(b"\n") && !changes.patch.is_empty() {
             out.write_all(b"\n")?;
         }
     }
@@ -1096,40 +1142,32 @@ fn append_diff(
         write_entry_path(out, &change.path, false, false)?;
     }
     match stats {
-        StatFormat::Full if !changes.patch.is_empty() => {
-            if !changes.stats.is_empty() {
-                diff_colored(
-                    out,
-                    &CommitDiff {
-                        stats: changes.stats.clone(),
-                        patch: Vec::new(),
-                    },
-                    format.patch_color,
-                )?;
-                out.push(b'\n');
-            }
-            if format.patch_color {
-                if format.moved == rgit_core::diff_options::moved::ColorMoved::No {
-                    terminal::patch(out, &changes.patch)?;
-                } else {
-                    crate::diff_cli::history_patch(out, &changes.patch, format.moved)?;
-                }
-            } else {
-                out.extend_from_slice(&changes.patch);
-            }
-            Ok(())
-        }
-        StatFormat::Full => diff_colored(out, changes, format.patch_color),
-        StatFormat::Short => shortstat(out, &changes.stats),
+        StatFormat::Full => stat_rows(out, rows, format.patch_color, StatLimits::default())?,
+        StatFormat::Short => shortstat(out, rows)?,
         StatFormat::Numstat => {
-            for row in &changes.stats {
+            for row in rows {
                 numstat_counts(out, row)?;
                 stat_path(out, row.from.as_deref(), &row.path)?;
                 out.write_all(b"\n")?;
             }
-            Ok(())
         }
     }
+    out.extend_from_slice(&directories);
+    if !changes.patch.is_empty() {
+        if !changes.stats.is_empty() {
+            out.push(b'\n');
+        }
+        if format.patch_color {
+            if format.moved == rgit_core::diff_options::moved::ColorMoved::No {
+                terminal::patch(out, &changes.patch)?;
+            } else {
+                crate::diff_cli::history_patch(out, &changes.patch, format.moved)?;
+            }
+        } else {
+            out.extend_from_slice(&changes.patch);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn stat_path(out: &mut impl Write, from: Option<&[u8]>, path: &[u8]) -> Result<()> {
@@ -1173,7 +1211,7 @@ pub fn objects(
             ShowObject::Commit(entry) => {
                 history(
                     out,
-                    std::slice::from_ref(entry),
+                    std::slice::from_ref(entry.as_ref()),
                     format,
                     false,
                     stats,
@@ -1355,19 +1393,27 @@ pub(crate) fn diff_stat(
     } else {
         out.write_all(&changes.patch)?;
     }
-    if changes.stats.is_empty() {
+    stat_rows(out, &changes.stats, color, limits)
+}
+
+fn stat_rows(
+    out: &mut impl Write,
+    stats: &[FileStat],
+    color: bool,
+    limits: StatLimits,
+) -> Result<()> {
+    if stats.is_empty() {
         return Ok(());
     }
     let mut paths = Vec::new();
     let count = limits.count.filter(|&c| c != 0).unwrap_or(usize::MAX);
-    for stat in changes.stats.iter().take(count) {
+    for stat in stats.iter().take(count) {
         let mut path = Vec::new();
         stat_path(&mut path, stat.from.as_deref(), &stat.path)?;
         paths.push(path);
     }
     let name_width = paths.iter().map(Vec::len).max().unwrap_or_default();
-    let num_width = changes
-        .stats
+    let num_width = stats
         .iter()
         .take(count)
         .map(|stat| {
@@ -1385,8 +1431,7 @@ pub(crate) fn diff_stat(
         .unwrap_or(80)
         .max(num_width + 22);
     let available = width - num_width - 6;
-    let largest = changes
-        .stats
+    let largest = stats
         .iter()
         .take(count)
         .map(|s| s.insertions + s.deletions)
@@ -1412,7 +1457,7 @@ pub(crate) fn diff_stat(
             1 + lines.saturating_mul(cap - 1) / largest
         }
     };
-    for (path, stat) in paths.iter().zip(&changes.stats) {
+    for (path, stat) in paths.iter().zip(stats) {
         out.write_all(b" ")?;
         let used = if path.len() > name_width {
             out.write_all(b"...")?;
@@ -1474,10 +1519,10 @@ pub(crate) fn diff_stat(
             out.write_all(b"\n")?;
         }
     }
-    if changes.stats.len() > count {
+    if stats.len() > count {
         writeln!(out, " ...")?;
     }
-    shortstat(out, &changes.stats)
+    shortstat(out, stats)
 }
 
 pub(crate) fn shortstat(out: &mut impl Write, stats: &[FileStat]) -> Result<()> {

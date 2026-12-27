@@ -21,7 +21,7 @@ use rgit_core::{
 use crate::{
     Result, investigation, os_bytes, pretty, rename_threshold, write_entry_path, write_quoted_path,
 };
-use rgit_core::diff_options::{WordSegment, word_segments};
+use rgit_core::diff_options::{WordDriver, WordSegment, word_segments_for};
 
 #[derive(Args)]
 #[group(skip)]
@@ -901,9 +901,11 @@ impl DiffArgs {
                     out.write_all(if self.output.nul { b"\0" } else { b"\n" })?;
                 }
                 match word_diff {
-                    Some(mode) => {
-                        out.write_all(&render_word_diff(patch, mode, request.content.algorithm))?
-                    }
+                    Some(mode) => out.write_all(&render_word_diff(
+                        patch_report.as_ref().unwrap_or(&report),
+                        mode,
+                        request.content.algorithm,
+                    ))?,
                     None if color => colored_patch(out, patch, &moved)?,
                     None => out.write_all(patch)?,
                 }
@@ -1069,8 +1071,8 @@ impl DiffArgs {
                     pretty::diff_stat(
                         out,
                         &rgit_core::log_show::CommitDiff {
-                            patch: Vec::new(),
                             stats: stats.clone(),
+                            ..Default::default()
                         },
                         false,
                         limits,
@@ -1368,8 +1370,8 @@ impl DiffArgs {
                 pretty::diff_colored(
                     out,
                     &rgit_core::log_show::CommitDiff {
-                        patch: Vec::new(),
                         stats: report.diff.stats.clone(),
+                        ..Default::default()
                     },
                     color,
                 )?;
@@ -1716,22 +1718,17 @@ pub(crate) fn write_summary(out: &mut impl Write, rows: &[RawDiff]) -> Result<()
 }
 
 /// `--dirstat[=changes|lines|files|cumulative|noncumulative|<limit>]`.
-struct Dirstat {
+pub(crate) struct Dirstat {
     mode: DirstatMode,
     cumulative: bool,
     /// Minimum share in permille.
     limit: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DirstatMode {
-    Changes,
-    Lines,
-    Files,
-}
+use rgit_core::log_show::DirstatMode;
 
 impl Dirstat {
-    fn parse(spec: &str) -> Result<Self> {
+    pub(crate) fn parse(spec: &str) -> Result<Self> {
         let mut dirstat = Self {
             mode: DirstatMode::Changes,
             cumulative: false,
@@ -1764,31 +1761,46 @@ impl Dirstat {
         Ok(dirstat)
     }
 
-    fn write(&self, out: &mut impl Write, report: &DiffReport) -> Result<()> {
+    pub(crate) fn mode(&self) -> DirstatMode {
+        self.mode
+    }
+
+    pub(crate) fn write(&self, out: &mut impl Write, report: &DiffReport) -> Result<()> {
+        self.write_parts(
+            out,
+            &report.damage,
+            report
+                .raw
+                .iter()
+                .filter_map(|row| Some((row.path.as_slice(), row.stat.as_ref()?))),
+        )
+    }
+
+    pub(crate) fn write_parts<'a>(
+        &self,
+        out: &mut impl Write,
+        damage: &'a [(Vec<u8>, usize)],
+        stats: impl Iterator<Item = (&'a [u8], &'a rgit_core::log_show::FileStat)>,
+    ) -> Result<()> {
         use std::collections::BTreeMap;
         let entries: Vec<(&[u8], usize)> = match self.mode {
-            DirstatMode::Changes => report
-                .damage
+            DirstatMode::Changes => damage
                 .iter()
                 .map(|(path, damage)| (path.as_slice(), *damage))
                 .collect(),
-            DirstatMode::Lines => report
-                .raw
-                .iter()
-                .filter_map(|row| {
-                    let stat = row.stat.as_ref()?;
+            DirstatMode::Lines => stats
+                .map(|(path, stat)| {
                     // Git counts 64 bytes of a binary file as one line.
                     let lines = match stat.binary_sizes {
                         Some(_) if stat.unchanged_binary => 0,
                         Some((old, new)) => old.saturating_add(new).div_ceil(64),
                         None => stat.insertions + stat.deletions,
                     };
-                    Some((row.path.as_slice(), lines))
+                    (path, lines)
                 })
                 .collect(),
             // Only changed content counts: neither a new mode nor a new name.
-            DirstatMode::Files => report
-                .damage
+            DirstatMode::Files => damage
                 .iter()
                 .map(|(path, _)| (path.as_slice(), 1))
                 .collect(),
@@ -1840,7 +1852,11 @@ impl Dirstat {
         for child in children.get(dir).into_iter().flatten() {
             sum += self.visit(child, own, children, total, out);
         }
-        if dir.is_empty() {
+        // A path with only one changed subdirectory contributes to its
+        // parent but has no separate line, even in cumulative mode.
+        if dir.is_empty()
+            || (!own.contains_key(dir) && children.get(dir).is_some_and(|dirs| dirs.len() == 1))
+        {
             return sum;
         }
         let permille = sum * 1000 / total;
@@ -1857,19 +1873,23 @@ impl Dirstat {
 /// Re-render a unified patch with word-level changes inside each run of
 /// removed and added lines. File and hunk headers pass through unchanged.
 fn render_word_diff(
-    patch: &[u8],
+    report: &DiffReport,
     mode: WordDiff,
     algorithm: Option<rgit_core::diff_options::DiffAlgorithm>,
 ) -> Vec<u8> {
+    let patch = &report.diff.patch;
+    let mut driver = WordDriver::Whitespace;
+    let mut drivers = report.word_drivers.iter().copied().peekable();
+    let mut offset = 0;
     let mut out = Vec::new();
     let (mut minus, mut plus) = (Vec::new(), Vec::new());
     let mut in_hunk = false;
     let mut last_plus = false;
-    let flush = |out: &mut Vec<u8>, minus: &mut Vec<u8>, plus: &mut Vec<u8>| {
+    let flush = |out: &mut Vec<u8>, minus: &mut Vec<u8>, plus: &mut Vec<u8>, driver| {
         if minus.is_empty() && plus.is_empty() {
             return;
         }
-        let segments = word_segments(minus, plus, algorithm);
+        let segments = word_segments_for(minus, plus, algorithm, driver);
         match mode {
             WordDiff::Plain | WordDiff::Color => {
                 for segment in &segments {
@@ -1955,13 +1975,24 @@ fn render_word_diff(
             }
         } else {
             out.extend_from_slice(b"\x1b[1m");
+            if let Some(label) = content.strip_suffix(b"\t") {
+                out.extend_from_slice(label);
+                out.extend_from_slice(b"\x1b[m\t\n");
+                return;
+            }
             out.extend_from_slice(content);
         }
         out.extend_from_slice(b"\x1b[m\n");
     };
     for line in patch.split_inclusive(|&byte| byte == b'\n') {
+        let start = offset;
+        offset += line.len();
         if line.starts_with(b"diff --git ") {
-            flush(&mut out, &mut minus, &mut plus);
+            flush(&mut out, &mut minus, &mut plus, driver);
+            driver = drivers
+                .next_if(|(pos, _)| *pos == start)
+                .map(|(_, driver)| driver)
+                .unwrap_or_default();
             in_hunk = false;
             header(&mut out, line);
             continue;
@@ -1973,7 +2004,7 @@ fn render_word_diff(
         }
         match line.first() {
             Some(b'@') => {
-                flush(&mut out, &mut minus, &mut plus);
+                flush(&mut out, &mut minus, &mut plus, driver);
                 header(&mut out, line);
             }
             Some(b'-') => {
@@ -1991,7 +2022,7 @@ fn render_word_diff(
                 }
             }
             Some(b' ') => {
-                flush(&mut out, &mut minus, &mut plus);
+                flush(&mut out, &mut minus, &mut plus, driver);
                 match mode {
                     WordDiff::Color => {
                         let value = line[1..].strip_suffix(b"\n").unwrap_or(&line[1..]);
@@ -2013,11 +2044,11 @@ fn render_word_diff(
                 }
             }
             _ => {
-                flush(&mut out, &mut minus, &mut plus);
+                flush(&mut out, &mut minus, &mut plus, driver);
                 out.extend_from_slice(line);
             }
         }
     }
-    flush(&mut out, &mut minus, &mut plus);
+    flush(&mut out, &mut minus, &mut plus, driver);
     out
 }
