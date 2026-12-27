@@ -58,6 +58,90 @@ impl crate::Repository {
         mailmap: Option<&crate::mailmap::Mailmap>,
     ) -> Result<Option<Vec<HistoryEntry>>, Error> {
         let walk = &options.walk;
+        // A small page with no history predicates can use the lazy
+        // object heap for a named tip, just as it does for HEAD. Date order
+        // still needs verified generations to avoid showing a parent before
+        // a child behind a clock-skewed merge.
+        if revisions.len() <= 1
+            && (walk.order == Order::Date
+                || walk.order == Order::Default
+                    && revisions
+                        .first()
+                        .is_some_and(|name| *name != b"HEAD".as_slice()))
+            && walk.max_count.is_some_and(|n| (1..=256).contains(&n))
+            && walk.skip == 0
+            && !walk.has_ref_selectors()
+            && !walk.uses_graph_selection()
+            && !walk.left_right
+            && !walk.full_history
+            && !walk.rewrite_merges()
+            && !options.graph
+            && !options.follow
+            && options.paths.is_empty()
+            && options.line_trace.is_none()
+            && !options.show_pulls
+            && !options.filters.selective(walk)
+            && options.pickaxe.is_none()
+            && options.pickaxe_lines.is_none()
+            && options.find_object.is_none()
+        {
+            let common = self.common_anchor()?;
+            let limits = GraphLimits::default();
+            let store = common.sub(b"objects")?;
+            if self.config_bool("core.commitgraph")? != Some(false)
+                && WalkGraph::large_base(&store, self.object_hash())?
+            {
+                let mut objects = InspectionObjects::new(self, &common)?;
+                let specs = Pathspecs::with_attributes(&self.inner, options.paths)?;
+                if walk.order == Order::Date {
+                    if self.has_history_overrides(&common, limits)? || objects.has_replacements() {
+                        return Ok(None);
+                    }
+                    let rows = match WalkGraph::load(&store, self.object_hash()) {
+                        Ok(Some(rows)) => rows,
+                        // Preserve the standard walk's optional-graph fallback.
+                        Ok(None)
+                        | Err(
+                            crate::store::Error::Malformed(_)
+                            | crate::store::Error::Checksum(_)
+                            | crate::store::Error::GenerationMismatch(_),
+                        ) => return Ok(None),
+                        Err(error) => return Err(error.into()),
+                    };
+                    return self.history_walk_graph(
+                        &rows,
+                        &AtomicBool::new(false),
+                        false,
+                        revisions,
+                        options,
+                        walk.order,
+                        &specs,
+                        &mut options.filters.compile()?,
+                        &mut None,
+                        mailmap,
+                        limits,
+                    );
+                }
+                let (tips, exclusions) = self.log_starts(revisions, walk, &mut objects)?;
+                if tips.len() == 1 && exclusions.is_empty() {
+                    return self
+                        .history_lazy_odb_fast(
+                            &tips,
+                            self.parent_overrides(&common, limits)?,
+                            options,
+                            &specs,
+                            &mut objects,
+                            &mut TreeChanges::new(self)?,
+                            &mut options.filters.compile()?,
+                            &mut None,
+                            &mut self.abbreviations(options.abbreviation)?,
+                            mailmap,
+                            limits,
+                        )
+                        .map(Some);
+                }
+            }
+        }
         let line = options.line_trace;
         if walk.ancestry_path == line.is_some()
             || walk.max_count == Some(0)

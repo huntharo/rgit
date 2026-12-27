@@ -1,6 +1,7 @@
 //! Keep wire-format chunks in a private snapshot. The full graph decoder
 //! remains available for maintenance and verification.
 use super::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rgit_kernel::commit_graph::{
@@ -54,7 +55,7 @@ pub(crate) struct WalkGraph {
 }
 
 struct WalkLayer {
-    raw: crate::fsx::Snapshot,
+    raw: Arc<crate::fsx::Snapshot>,
     hash: HashKind,
     checksum: Oid,
     start: usize,
@@ -343,12 +344,25 @@ impl WalkGraph {
     ) -> Result<Option<Self>, Error> {
         let mut graph = Self::default();
         if let Some(raw) = snapshot(objects, GRAPH)? {
+            let raw = Arc::new(raw);
+            if !deferred && raw.len() >= 1024 * 1024 {
+                // A short ordered query cannot hide the checksum behind
+                // the walk. Start it before the first linear pass and
+                // overlap *all* structural checks on the same snapshot.
+                return Graph::with_checksum(hash, &raw, None, |_, _| {
+                    graph.append(Arc::clone(&raw), hash, None, paths, true)?;
+                    graph.uses_v2 = graph.layers[0].offsets.is_some();
+                    graph.verify_layer(0)?;
+                    graph.validate_generations()?;
+                    Ok(Some(graph))
+                });
+            }
             graph.append(raw, hash, None, paths, deferred)?;
         } else if let Some(chain) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? {
             for id in parse_chain(hash, &chain)? {
                 let raw = snapshot(objects, &layer_path(id))?
                     .ok_or(Error::Malformed("missing commit-graph chain layer"))?;
-                graph.append(raw, hash, Some(id), paths, deferred)?;
+                graph.append(Arc::new(raw), hash, Some(id), paths, deferred)?;
             }
         } else {
             return Ok(None);
@@ -452,7 +466,7 @@ impl WalkGraph {
 
     fn append(
         &mut self,
-        raw: crate::fsx::Snapshot,
+        raw: Arc<crate::fsx::Snapshot>,
         hash: HashKind,
         expected: Option<Oid>,
         paths: &[&[u8]],

@@ -253,18 +253,21 @@ impl PointIndex {
         pending: &mut [u32],
         id_at: impl Fn(u32) -> Oid + Sync,
     ) -> Result<(), Error> {
-        if pending.len() <= 64 {
+        let width = self.pack_hash.kind().byte_len();
+        let count = self.count();
+        // A small date-ordered page may settle hundreds of extra parent
+        // rows. Avoid streaming a multi-hundred-MiB name table to check
+        // them. Allow four pages per lookup for interpolation misses, and
+        // cap random reads even for very large or skewed fanout buckets.
+        let sparse = (count / (4 * (PAGE_BYTES / width))).clamp(64, 2048);
+        if pending.len() <= sparse {
             for pos in pending {
-                let id = id_at(*pos);
-                let row = self.lower_bound(id)?;
-                if row < self.count() && self.id(row)? == id {
+                if self.contains(id_at(*pos))? {
                     *pos = u32::MAX;
                 }
             }
             return Ok(());
         }
-        let width = self.pack_hash.kind().byte_len();
-        let count = self.count();
         // Disjoint fanout ranges share the held index via positional reads.
         // Each requested ID belongs to one range. No worker scans a second
         // worker's rows, even with uneven bucket sizes.
@@ -619,6 +622,22 @@ mod tests {
             for row in (0..65536).step_by(769) {
                 assert!(index.find(oid(row)?)?.is_some());
             }
+            // Crossing 64 probes must not switch a sparse query to a full
+            // index scan. Every requested name lives in a different page.
+            let probes = (0..70)
+                .map(|i| oid(i * 900))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut sparse: Vec<_> = (0..70).collect();
+            let before = names.page_reads;
+            names.mark_present(&mut sparse, |pos| probes[pos as usize])?;
+            assert!(sparse.iter().all(|&pos| pos == u32::MAX));
+            // The first page is cached. A lower bound at a page edge
+            // may additionally inspect its predecessor in this bucket.
+            let reads = names.page_reads - before;
+            assert!(
+                (69..=2 * probes.len()).contains(&reads),
+                "{hash:?}: {reads}"
+            );
             let mut pending: Vec<u32> = (0..65536).step_by(17).collect();
             let ids = pending
                 .iter()
