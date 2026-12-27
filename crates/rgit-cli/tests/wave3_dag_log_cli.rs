@@ -189,3 +189,47 @@ fn unknown_options_are_usage_errors_and_help_is_successful() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn direct_merge_parent_and_its_ancestors_keep_the_same_name() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::write(root.join("source"), b"a\n")?;
+    commit(root, "root", "1700000000 +0000", "1700000000 +0000")?;
+    let tree = String::from_utf8(git(root, &["rev-parse", "HEAD^{tree}"])?.stdout)?;
+    let mut serial = 0;
+    let mut node = |parents: &[&str]| -> Result<String> {
+        let mut cmd = git_command(root);
+        serial += 1;
+        cmd.args(["commit-tree", tree.trim(), "-m", &format!("c{serial}")]);
+        for parent in parents {
+            cmd.args(["-p", parent]);
+        }
+        let out = cmd.output()?;
+        assert!(out.status.success(), "{out:?}");
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    let shared = node(&["HEAD"])?;
+    let separate = node(&[])?;
+    let mut left = node(&[&separate, &shared])?;
+    for _ in 0..6 {
+        left = node(&[&left])?;
+    }
+    let mut right = shared.clone();
+    for _ in 0..3 {
+        right = node(&[&right])?;
+    }
+    let tip = node(&[&left, &right])?;
+    git(root, &["update-ref", "refs/heads/main", &tip])?;
+    git(root, &["tag", "-am", "marker", "marker", &tip])?;
+    git(root, &["commit-graph", "write", "--reachable"])?;
+    // main^2~3 is shorter in hops, but main~7^2 names the merge's
+    // second parent directly. It carries that name back to its parent.
+    compare(
+        root,
+        &["name-rev", "--refs=refs/heads/main", "main^2~3", "main^2~4"],
+    )?;
+    compare(root, &["describe", "--contains", "main^2~3", "main^2~4"])?;
+    Ok(())
+}

@@ -1,7 +1,7 @@
 //! Assign revision expressions by walking from named references.
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BinaryHeap, HashMap},
     rc::Rc,
 };
 
@@ -77,14 +77,21 @@ impl Name {
         result
     }
 
-    fn parent(&self, index: usize, merge_cost: u64, paths: &mut Vec<Path>) -> Self {
+    fn parent(&self, index: usize, paths: &mut Vec<Path>) -> Self {
         let mut parent = self.clone();
         parent.peeled = false;
+        // The merge's other parent is itself a named tip (e.g. main^2).
+        // Charge the side traversal only when continuing *beyond* that tip.
+        // Thus main^2 can beat main~7, yet main~7 can beat main^2~1.
+        parent.distance +=
+            if self.generation == 0 && matches!(paths[self.path], Path::MergeParent { .. }) {
+                MERGE_COST
+            } else {
+                1
+            };
         if index == 0 {
-            parent.distance += 1;
             parent.generation += 1;
         } else {
-            parent.distance += merge_cost;
             parent.path = paths.len();
             paths.push(Path::MergeParent {
                 previous: self.path,
@@ -186,7 +193,6 @@ impl Repository {
             }
         };
         let mut pending = BinaryHeap::new();
-        let mut tag_tips = BinaryHeap::new();
         let mut direct = HashMap::new();
         let mut paths = Vec::new();
         let mut budget = glob::budget();
@@ -258,9 +264,6 @@ impl Repository {
                 path: index,
                 peeled: id != row.oid.into(),
             };
-            if is_tag {
-                tag_tips.push(Reverse((name.clone(), id)));
-            }
             pending.push(Reverse((name, id)));
         }
         let mut known = HashMap::new();
@@ -273,43 +276,9 @@ impl Repository {
                 }
                 crate::store::bump_graph_visited_nodes();
                 for (index, parent) in node.parents.iter().enumerate() {
-                    let merge_cost = if name.class == 0 { 1 } else { MERGE_COST };
-                    pending.push(Reverse((
-                        name.parent(index, merge_cost, &mut paths),
-                        *parent,
-                    )));
+                    pending.push(Reverse((name.parent(index, &mut paths), *parent)));
                 }
                 entry.insert(name);
-            }
-        }
-        // Tags compete by unweighted distance. Once named, prefer a
-        // first-parent expression within the commits named by that tag.
-        // Every commit and parent edge is visited at most once in this pass.
-        if paths
-            .iter()
-            .any(|path| matches!(path, Path::MergeParent { .. }))
-        {
-            let mut assigned = HashSet::new();
-            while let Some(Reverse((name, id))) = tag_tips.pop() {
-                if let Some(best) = known.get_mut(&id)
-                    && best.reference == name.reference
-                    && assigned.insert(id)
-                {
-                    best.generation = name.generation;
-                    best.path = name.path;
-                    best.peeled = name.peeled;
-                    for (index, parent) in walk.node(id)?.parents.iter().enumerate() {
-                        if known
-                            .get(parent)
-                            .is_some_and(|best| best.reference == name.reference)
-                        {
-                            tag_tips.push(Reverse((
-                                name.parent(index, MERGE_COST, &mut paths),
-                                *parent,
-                            )));
-                        }
-                    }
-                }
             }
         }
         Ok(RevisionNames {
