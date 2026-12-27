@@ -76,3 +76,39 @@ fn interrupted_checkout_retries_pruning() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn merge_log_names_the_remaining_target_even_without_commit_identity() -> Result {
+    use rgit_core::{
+        Repository,
+        write::{MergePolicy, MergeRequest, MergeSettings, Signature},
+    };
+    for hash in ["sha1", "sha256"] {
+        let dir = branch_fixture(hash)?;
+        let root = dir.path();
+        git(root, &["switch", "-q", "main"])?;
+        let request = MergeRequest {
+            reflog_committer: Some(Signature {
+                name: b"Test".to_vec(),
+                email: b"test@example.invalid".to_vec(),
+                seconds: 1_700_000_000,
+                offset_minutes: 0,
+            }),
+            ..MergeRequest::default()
+        };
+        Repository::discover_integration(root)?.merge_heads_with_request(
+            &[b"HEAD", b"side", b"side"],
+            MergePolicy::FastForward,
+            &request,
+            None,
+            None,
+            &MergeSettings::default(),
+            &mut |_, _| {},
+        )?;
+        for log in ["HEAD", "refs/heads/main"] {
+            let bytes = fs::read(root.join(".git/logs").join(log))?;
+            assert!(bytes.ends_with(b"\tmerge side: Fast-forward\n"));
+        }
+    }
+    Ok(())
+}

@@ -169,3 +169,135 @@ fn prune_rechecks_the_parent_binding_after_unlink() -> Result {
     }
     Ok(())
 }
+
+fn merge_fixture(root: &Path) -> Result {
+    git(root, &["branch", "base"])?;
+    for branch in ["feat", "extra"] {
+        git(root, &["switch", "-qc", branch, "main"])?;
+        fs::write(root.join(branch), b"feature\n")?;
+        git(root, &["add", branch])?;
+        git(root, &["commit", "-qm", branch])?;
+    }
+    git(root, &["switch", "-q", "main"])?;
+    Ok(())
+}
+
+fn merge_logs(root: &Path) -> Result<[Vec<u8>; 2]> {
+    let log = |name| git(root, &["reflog", "show", "-1", "--format=%gs", name]).map(|o| o.stdout);
+    Ok([log("HEAD")?, log("main")?])
+}
+
+#[test]
+fn merge_actions_match_git_in_both_logs() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let dir = init(hash, refs)?;
+            let root = dir.path();
+            merge_fixture(root)?;
+            for args in [
+                &["merge", "feat"][..],
+                &["merge", "--no-ff", "-m", "m1", "feat"],
+                &["merge", "-s", "ours", "-m", "m2", "feat"],
+                &[
+                    "merge",
+                    "-s",
+                    "recursive",
+                    "--no-ff",
+                    "-m",
+                    "m3",
+                    "refs/heads/feat",
+                ],
+                &["merge", "-s", "subtree", "-m", "subtree", "feat"],
+                &["merge", "-s", "resolve", "--no-ff", "-m", "resolve", "feat"],
+                &["merge", "-m", "octopus", "feat", "extra"],
+                &["merge", "-s", "ours", "-m", "ours", "extra", "feat"],
+            ] {
+                git(root, args)?;
+                let expected = merge_logs(root)?;
+                git(root, &["reset", "--hard", "-q", "base"])?;
+                ok(root, args)?;
+                let actual = merge_logs(root)?;
+                crate::support::same(root, &["reflog", "show", "-1", "HEAD"])?;
+                for (log, reference) in actual.iter().zip(expected) {
+                    assert_eq!(
+                        String::from_utf8_lossy(log),
+                        String::from_utf8_lossy(&reference),
+                        "{hash} {refs} {args:?}"
+                    );
+                }
+                git(root, &["reset", "--hard", "-q", "base"])?;
+            }
+            let args = [
+                "merge",
+                "--no-commit",
+                "--no-ff",
+                "-m",
+                "custom title",
+                "feat",
+            ];
+            git(root, &args)?;
+            git(root, &["commit", "--no-edit"])?;
+            let expected = merge_logs(root)?;
+            git(root, &["reset", "--hard", "-q", "base"])?;
+            ok(root, &args)?;
+            ok(root, &["merge", "--continue"])?;
+            assert_eq!(merge_logs(root)?, expected);
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn publishing_recovery_keeps_the_octopus_action_once() -> Result {
+    for (hash, refs) in [("sha1", "files"), ("sha256", "reftable")] {
+        let dir = init(hash, refs)?;
+        let root = dir.path();
+        merge_fixture(root)?;
+        let args = ["merge", "-m", "custom", "feat", "extra"];
+        git(root, &args)?;
+        let expected = merge_logs(root)?;
+        git(root, &["reset", "--hard", "-q", "base"])?;
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("RGIT_FAILPOINT", "integration.after-index:error")
+            .args(args)
+            .output()?;
+        assert!(!out.status.success(), "{out:?}");
+        assert_ne!(merge_logs(root)?, expected);
+        ok(root, &["merge", "--continue"])?;
+        assert_eq!(merge_logs(root)?, expected);
+        git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn resolve_records_the_strategy_when_blobs_need_merging() -> Result {
+    let dir = init("sha1", "files")?;
+    let root = dir.path();
+    for (branch, body) in [
+        ("base", "a\nb\nc\nd\ne\nf\ng\nh\n"),
+        ("side", "A\nb\nc\nd\ne\nf\ng\nh\n"),
+        ("other", "a\nb\nc\nd\ne\nf\ng\nH\n"),
+    ] {
+        if branch != "base" {
+            git(root, &["switch", "-q", "-C", branch, "main"])?;
+        }
+        fs::write(root.join("a.txt"), body)?;
+        git(root, &["commit", "-qam", branch])?;
+    }
+    let args = ["merge", "-s", "resolve", "-m", "merged", "side"];
+    git(root, &args)?;
+    let expected = git(root, &["reflog", "-1", "--format=%gs"])?.stdout;
+    git(root, &["reset", "--hard", "-q", "HEAD^"])?;
+    ok(root, &args)?;
+    assert_eq!(
+        git(root, &["reflog", "-1", "--format=%gs"])?.stdout,
+        expected
+    );
+    Ok(())
+}
