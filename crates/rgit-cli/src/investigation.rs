@@ -598,7 +598,7 @@ fn archive(
                 stream.flush()?;
             }
             let _ = stream.into_parts();
-            result?;
+            crate::stdout_result(result)?;
         }
         return Ok(0);
     };

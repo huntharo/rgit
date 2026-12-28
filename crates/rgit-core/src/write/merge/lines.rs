@@ -32,7 +32,7 @@ pub(in crate::write) fn blob(
         },
         options.space,
         DiffAlgorithm::Histogram,
-    );
+    )?;
     Ok(if merged.conflicts == 0 {
         BlobPlan::Clean(merged.output)
     } else {
@@ -47,12 +47,12 @@ pub(in crate::write) fn file(
     options: &FileOptions<'_>,
 ) -> Result<FileMerge, MergeError> {
     merge::merge_file(base, ours, theirs, options).or_else(|MergeError::LineWorkLimit| {
-        Ok(combine(
+        combine(
             [base, ours, theirs],
             options,
             LineSpace::Exact,
             DiffAlgorithm::Myers,
-        ))
+        )
     })
 }
 
@@ -86,7 +86,18 @@ fn combine(
     options: &FileOptions<'_>,
     space: LineSpace,
     algorithm: DiffAlgorithm,
-) -> FileMerge {
+) -> Result<FileMerge, MergeError> {
+    // The kernel uses LineWorkLimit both for input admission and for
+    // alignment work. Only the latter may retry with a different algorithm.
+    const MAX_LINES: usize = 1_000_000;
+    if input.iter().any(|bytes| {
+        bytes
+            .split_inclusive(|&b| b == b'\n')
+            .nth(MAX_LINES)
+            .is_some()
+    }) {
+        return Err(MergeError::LineWorkLimit);
+    }
     let lines = input.map(|bytes| bytes.split_inclusive(|&b| b == b'\n').collect::<Vec<_>>());
     let normalized;
     let keys;
@@ -104,6 +115,12 @@ fn combine(
             .map(|side| side.iter().map(Vec::as_slice).collect::<Vec<_>>());
         keys.each_ref().map(Vec::as_slice)
     };
+    if base == left || base == right {
+        return Ok(FileMerge {
+            output: input[if base == left { 2 } else { 1 }].to_vec(),
+            conflicts: 0,
+        });
+    }
     let mut a = edits(base, left, algorithm).into_iter().peekable();
     let mut b = edits(base, right, algorithm).into_iter().peekable();
     let mut writer = Writer {
@@ -158,8 +175,12 @@ fn combine(
                 writer.append(2, r);
             } else {
                 let union = changed[1] && options.favor == Favor::Union;
+                let separate = union && !l.is_empty() && !r.is_empty();
                 writer.append(1, l);
                 if union {
+                    if separate && !writer.result.output.ends_with(b"\n") {
+                        writer.result.output.push(b'\n');
+                    }
                     writer.append(2, r);
                 }
             }
@@ -192,7 +213,7 @@ fn combine(
         pos = next;
     }
     writer.flush(left.len());
-    writer.result
+    Ok(writer.result)
 }
 
 struct Writer<'a> {
@@ -267,5 +288,84 @@ impl Writer<'_> {
             out.extend_from_slice(label);
         }
         out.extend_from_slice(ending);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const LABELS: MergeLabels<'static> = MergeLabels {
+        ours: b"L",
+        base: b"B",
+        theirs: b"R",
+    };
+
+    #[test]
+    fn neither_fallback_relaxes_line_admission() {
+        let input = vec![b'\n'; 1_000_001];
+        let options = FileOptions {
+            style: ConflictStyle::Merge,
+            favor: Favor::None,
+            labels: [b"L", b"B", b"R"],
+            marker_width: 7,
+        };
+        assert_eq!(
+            file(&input, b"ours", b"theirs", &options),
+            Err(MergeError::LineWorkLimit)
+        );
+        assert_eq!(
+            blob(
+                b"base",
+                &input,
+                b"theirs",
+                LABELS,
+                options.style,
+                BlobOptions::default()
+            ),
+            Err(MergeError::LineWorkLimit)
+        );
+    }
+
+    #[test]
+    fn dense_normalized_and_union_merges_preserve_whole_lines() {
+        let text = |prefix: &str| {
+            let mut data = String::new();
+            for i in 0..3200 {
+                data.push_str(&format!("{prefix}-{i}\nshared-{i}\n"));
+            }
+            data.push_str("a\nb\nc\nd\n");
+            data.push_str(prefix);
+            data
+        };
+        let base = text("base");
+        let theirs = text("right");
+        let normalized = base.replace('\n', "  \n");
+        let ours = text("left");
+        for (side, space, favor) in [
+            (&normalized, LineSpace::AtEol, Favor::None),
+            (&ours, LineSpace::Exact, Favor::Union),
+        ] {
+            let opts = BlobOptions {
+                space,
+                favor,
+                ..Default::default()
+            };
+            let style = ConflictStyle::Merge;
+            let inputs = [base.as_bytes(), side.as_bytes(), theirs.as_bytes()];
+            assert_eq!(
+                merge::merge_blob_styled_with_options(
+                    inputs[0], inputs[1], inputs[2], LABELS, style, opts
+                ),
+                Err(MergeError::LineWorkLimit)
+            );
+            let merged = blob(inputs[0], inputs[1], inputs[2], LABELS, style, opts);
+            if favor == Favor::None {
+                assert_eq!(merged, Ok(BlobPlan::Clean(theirs.as_bytes().to_vec())));
+            } else {
+                assert!(
+                    matches!(merged, Ok(BlobPlan::Clean(data)) if data.ends_with(b"a\nb\nc\nd\nleft\nright"))
+                );
+            }
+        }
     }
 }

@@ -309,21 +309,12 @@ impl DateChecks {
             else {
                 continue;
             };
-            let Some(date) = identity
-                .splitn(2, |&b| b == b'>')
-                .nth(1)
-                .and_then(|rest| rest.strip_prefix(b" "))
-            else {
-                continue;
-            };
-            let digits = date.iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits == 0 {
-                continue;
-            }
-            let (severity, message_id, detail) = match date[digits..].strip_prefix(b" ") {
-                Some(zone) if log_show::valid_timezone(zone) => continue,
-                Some(_) => (self.bad_timezone, "badTimezone", "bad time zone"),
-                None => (self.bad_date, "badDate", "bad date"),
+            let (severity, message_id, detail) = match log_show::date_problem(identity) {
+                None => continue,
+                Some(log_show::DateProblem::Zone) => {
+                    (self.bad_timezone, "badTimezone", "bad time zone")
+                }
+                Some(log_show::DateProblem::Date) => (self.bad_date, "badDate", "bad date"),
             };
             if severity == FsckSeverity::Ignore {
                 continue;

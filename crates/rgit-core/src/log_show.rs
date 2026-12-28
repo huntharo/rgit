@@ -36,6 +36,31 @@ pub(crate) fn valid_timezone(zone: &[u8]) -> bool {
     zone.len() == 5 && matches!(zone[0], b'+' | b'-') && zone[1..].iter().all(u8::is_ascii_digit)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DateProblem {
+    Date,
+    Zone,
+}
+
+// Validate the stored bytes, independently of the recovery used for
+// display and traversal. Extra spaces before the timestamp are allowed.
+pub(crate) fn date_problem(identity: &[u8]) -> Option<DateProblem> {
+    let close = identity.iter().position(|&b| b == b'>')?;
+    let Some(date) = identity[close + 1..].strip_prefix(b" ") else {
+        return Some(DateProblem::Date);
+    };
+    let date = date.trim_ascii_start();
+    let digits = date.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return Some(DateProblem::Date);
+    }
+    match date[digits..].strip_prefix(b" ") {
+        None => Some(DateProblem::Date),
+        Some(zone) if valid_timezone(zone) => None,
+        Some(_) => Some(DateProblem::Zone),
+    }
+}
+
 fn split_date(date: &[u8]) -> (&[u8], &[u8]) {
     let date = date.trim_ascii();
     let split = date
@@ -63,12 +88,14 @@ impl<'a> Person<'a> {
     /// The displayed date can be absent even when the commit's Unix timestamp
     /// is usable for ordering. Recover short zones from the unmodified header.
     pub fn display_zone(&self) -> Option<&str> {
-        if self.zone == "+0000"
-            && !self.raw.ends_with(b"+0000")
-            && let Some(close) = self.raw.iter().position(|&b| b == b'>')
-        {
-            numeric_zone(split_date(&self.raw[close + 1..]).1)
+        if let Some(close) = self.raw.iter().position(|&b| b == b'>') {
+            let (seconds, suffix) = split_date(&self.raw[close + 1..]);
+            if !seconds.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            numeric_zone(suffix)
         } else {
+            // Synthetic identities have no original header.
             Some(self.zone)
         }
     }

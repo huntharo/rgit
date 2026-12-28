@@ -99,6 +99,11 @@ impl Paused {
         Ok(paused)
     }
 
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    pub fn release_path(&self) -> &Path {
+        &self.release
+    }
+
     pub fn release(mut self) -> Result<Output> {
         std::fs::write(&self.release, b"go")?;
         finish(self.child.take().ok_or("child already finished")?, DEADLINE)

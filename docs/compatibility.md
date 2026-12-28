@@ -843,10 +843,12 @@ signature contract.
 Local `archive` streams tar, gzip and ZIP to stdout or a locked output
 file (PWR-1096). A late read or write error can leave a partial stdout
 stream. With `-o`, the complete file replaces the destination by atomic
-rename after a final check under the lock. Memory includes individual
-member data. ZIP spools its central directory and uses UTC for DOS
-timestamps and Unix headers for non-ASCII names. These headers and the
-DEFLATE bytes can differ from C Git. ZIP field widths still apply.
+rename after checking destination identity, metadata and content under
+the lock. Memory includes individual member data. Non-UTF-8 PAX path
+and link records declare `hdrcharset=BINARY`. ZIP spools its central
+directory and uses UTC for DOS timestamps and Unix headers for
+non-ASCII names. These headers and the DEFLATE bytes can differ from
+C Git. ZIP field widths still apply.
 
 Numeric `blame -L` ranges also accept `start,+count` and `start,-count`.
 Both count the starting line. The latter walks toward the start of the file.
@@ -914,7 +916,11 @@ refused before any output; other spellings stay literal, as in C Git.
 ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. Tar and ZIP store gitlinks as empty directories. A prefix ending in a slash
 creates a directory. An explicit `./` is preserved. Other safe prefixes are prepended literally to member names.
 Worktree directory rules match gitlinks before prefixing.
-Archive and bundle output is buffered and bounded. Bundle creation selects
+The encoder prepares substituted members before writing stdout or locking
+an output file. Their converted bytes spill to temporary storage above
+4 MiB. The buffered archive APIs and remote service cap output at 512 MiB
+and enforce that limit on tar bytes before gzip compression as well.
+Bundle output is buffered and bounded. Bundle creation selects
 v3 for SHA-256, `--version=3`, or a supported filter. Supported filters are
 `blob:none`, `blob:limit=<bytes>`, and `tree:0`. Filtered unbundle installs a
 promisor pack. A later operation that needs an omitted object still requires
@@ -1851,7 +1857,8 @@ add/add markers, competing renames and directory moves onto an added
 destination (PWR-1095). Even identical additions can leave conflict stages.
 Text conflict refinement and merges that exceed the kernel's line work
 budget use linear-space alignment with histogram and a bounded Myers
-fallback for repeated lines. The standalone file merge fallback uses Myers.
+fallback for repeated lines. Checkout and switch can retry file merges
+with Myers. Standalone `merge-file` still reports a work limit error.
 Space grows with the input lines and output. Dense changes can still
 require more than linear time.
 
@@ -2678,11 +2685,17 @@ Local indexed `verify-pack` and streaming `pack-objects` support up to
 64 GiB and 16,777,216 objects per pack (PWR-1091, PWR-1092). Decoding
 allows 256 MiB blobs, 64 MiB metadata and delta instructions, and delta
 depth 64. Encoder depth and window limits are separate. Verification
-streams records and keeps O(object count) metadata. When one indexed pack
-covers the walk and reuse options permit it, `pack-objects --revs` marks
-reachable ordinals and reuses verified records. Shared trees are visited
-once per walk. Stdout is spooled until source verification completes.
-Untrusted ingress and quarantine retain their existing limits.
+streams records and keeps O(object count) metadata. Each reader can
+retain one large predecessor beyond its 16 MiB delta cache. When one
+indexed pack covers the walk and reuse options permit it,
+`pack-objects --revs` marks reachable ordinals and reuses verified
+records. Revision ranges exclude the trees of boundary parents. Shared
+trees are visited once per walk. Stdout is spooled until source
+verification completes.
+Pack byte limits include the checksum. The buffered `pack_objects` API
+retains its 512 MiB limit. Untrusted ingress and quarantine retain their
+existing limits. Strict pack receivers validate stored author and
+committer dates before publication.
 
 The PWR-692 fixtures exercise both hash formats. The following limits apply.
 
@@ -3077,9 +3090,10 @@ another worktree's private refs; rgit retains them.
   these diagnostics.
 - Default, `--full` and `--strict` fsck inspect original author and
   committer dates (PWR-1094). The zone must have a sign followed by
-  exactly four digits. Other spellings report `badTimezone`. A timestamp
-  missing its following space reports `badDate`. Both default to errors
-  and honor `fsck.badTimezone` and `fsck.badDate` severities.
+  exactly four digits. Other spellings report `badTimezone`. A negative
+  timestamp or one missing its following space reports `badDate`.
+  Both default to errors and honor the configured `fsck.badTimezone`
+  and `fsck.badDate` severities.
   `--connectivity-only` skips these diagnostics.
 - Fsck checks physical loose objects and each indexed pack, including
   duplicate copies. It checks refs, reflogs, the index and its cache-tree,

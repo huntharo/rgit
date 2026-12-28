@@ -26,15 +26,44 @@ const INPUT_LIMIT: usize = 1024 * 1024 * 1024;
 // literal, plus base85 expansion. No line table is built for its payload.
 const BINARY_SECTION_LIMIT: usize = 3 * super::IMAGE_LIMIT;
 
-pub(super) fn binary_section(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"diff --git ")
-        && bytes[..bytes.len().min(64 * 1024)]
-            .find(b"\nGIT binary patch\n")
-            .is_some()
+// While buffering a partial section, admit only a marker in the Git
+// header. Final admission also requires successfully decoded binary data.
+fn binary_header(bytes: &[u8]) -> bool {
+    let mut lines = bytes[..bytes.len().min(64 * 1024)].split_inclusive(|&b| b == b'\n');
+    if !lines
+        .next()
+        .is_some_and(|line| line.starts_with(b"diff --git "))
+    {
+        return false;
+    }
+    for line in lines {
+        if line == b"GIT binary patch\n" {
+            return true;
+        }
+        if ![
+            b"index ".as_slice(),
+            b"old mode ",
+            b"new mode ",
+            b"new file mode ",
+            b"deleted file mode ",
+            b"similarity index ",
+            b"dissimilarity index ",
+            b"rename from ",
+            b"rename to ",
+            b"copy from ",
+            b"copy to ",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+        {
+            return false;
+        }
+    }
+    false
 }
 
 pub(super) fn section_too_large(bytes: &[u8]) -> bool {
-    bytes.len() > PATCH_LIMIT && (bytes.len() > BINARY_SECTION_LIMIT || !binary_section(bytes))
+    bytes.len() > PATCH_LIMIT && (bytes.len() > BINARY_SECTION_LIMIT || !binary_header(bytes))
 }
 
 const MAX_LINES: usize = 1_000_000;
@@ -200,19 +229,27 @@ fn parse_sections(
     for section in sections {
         let bytes = &text[section.clone()];
         let count = newlines(bytes);
-        if count + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n")) > MAX_LINES
-            && !binary_section(bytes)
-        {
+        let records = count + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+        let needs_binary = bytes.len() > PATCH_LIMIT || records > MAX_LINES;
+        if needs_binary && !binary_header(bytes) {
             return Err(LIMIT);
         }
-        for mut patch in parse_range(
+        let parsed = parse_range(
             text,
             section.clone(),
             strip,
             reverse,
             options,
             &mut remaining,
-        )? {
+        )?;
+        if needs_binary
+            && (parsed.files.len() != 1
+                || bytes.len() - parsed.payload.len() > PATCH_LIMIT
+                || records - newlines(&bytes[parsed.payload]) > MAX_LINES)
+        {
+            return Err(LIMIT);
+        }
+        for mut patch in parsed.files {
             for hunk in &mut patch.hunks {
                 hunk.number += lines;
             }
@@ -349,6 +386,19 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn binary_marker_does_not_exempt_text_or_trailing_lines() {
+        for mut body in [
+            b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\nGIT binary patch\n".to_vec(),
+            format!("diff --git a/f b/f\nindex {}..{} 100644\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n", "1".repeat(40), "2".repeat(40)).into_bytes()
+        ] {
+            let read = |bytes: &[u8]| ApplyInput::default().read(bytes,1,false,ParseOptions::default());
+            assert!(read(&body).is_ok());
+            body.extend(std::iter::repeat_n(b'\n', MAX_LINES + 1));
+            assert!(read(&body).is_err());
+        }
     }
 
     #[test]

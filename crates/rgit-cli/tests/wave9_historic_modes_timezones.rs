@@ -202,6 +202,7 @@ fn timezone_shape_is_checked_even_without_strict_or_a_graph() -> Result {
             (" +0200junk", " +0000", 1),
             (" +0000", " +", 1),
             (" +0000", " UTC", 1),
+            (" foo+0000", " +0000", 1),
             ("", " +0000", 1),
             (" +0000", "", 1),
         ] {
@@ -256,6 +257,118 @@ fn packed_historic_modes_and_oversized_zone_survive_export() -> Result {
             let actual = rgit(root, &args)?;
             assert!(actual.status.success(), "{actual:?}");
             assert_eq!(actual.stdout, oracle.stdout, "{hash} {format}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn restored_trees_and_reflog_selectors_match_git_in_both_walks() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = crate::support::fixture(hash)?;
+        let root = dir.path();
+        let path = root.join("file.txt");
+        let original = fs::read(&path)?;
+        for (msg, data) in [("changed", b"other".as_slice()), ("restored", &original)] {
+            fs::write(&path, data)?;
+            git(root, &["commit", "-qam", msg])?;
+        }
+        for packed in [false, true] {
+            if packed {
+                git(root, &["repack", "-adq"])?;
+            }
+            for rev in [
+                "HEAD~1..HEAD",
+                "HEAD@{1}",
+                "HEAD@{1}..HEAD",
+                "HEAD^{/changed}",
+            ] {
+                let list = git(root, &["rev-list", "--objects", "--no-object-names", rev])?;
+                let mut expected = std::str::from_utf8(&list.stdout)?
+                    .lines()
+                    .collect::<Vec<_>>();
+                expected.sort_unstable();
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+                cmd.current_dir(root).args([
+                    "pack-objects",
+                    "--revs",
+                    "--no-use-bitmap-index",
+                    "--stdout",
+                ]);
+                let output = in_process(&cmd, format!("{rev}\n").as_bytes())?;
+                assert!(output.status.success(), "{rev}: {output:?}");
+                assert_eq!(
+                    pack_ids(root, "result", &output.stdout)?,
+                    expected,
+                    "{packed} {rev}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_receivers_reject_historic_zones_before_publication() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = timezone_fixture(hash, " +051800", " +0000")?;
+        let pack = git(dir.path(), &["pack-objects", "--revs", "--all", "--stdout"])?;
+        for args in [
+            &["index-pack", "--strict", "--stdin"][..],
+            &["unpack-objects", "--strict"],
+        ] {
+            let receiver = tempfile::tempdir()?;
+            let root = receiver.path();
+            git(root, &["init", "-q", "-b", "main", "--object-format", hash])?;
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+            cmd.current_dir(root).args(args);
+            let output = in_process(&cmd, &pack.stdout)?;
+            assert_eq!(output.status.code(), Some(128), "{args:?} {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("badTimezone"),
+                "{output:?}"
+            );
+            assert!(
+                git(root, &["count-objects", "-v"])?
+                    .stdout
+                    .starts_with(b"count: 0\n")
+            );
+            assert!(
+                fs::read_dir(root.join(".git/objects/pack"))?
+                    .next()
+                    .is_none()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_date_diagnostics_and_archive_substitutions_match_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for date in [
+            "1312735823 +051800",
+            "1312735823 foo+0000",
+            "1312735823",
+            " 1111111111 +0",
+            "-2 +0000",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(root, &["init", "-q", "-b", "main", "--object-format", hash])?;
+            fs::write(root.join(".gitattributes"), b"f export-subst\n")?;
+            fs::write(root.join("f"), b"$Format:%at|%ai|%aI|%as|%ad|%cI$\n")?;
+            git(root, &["add", "."])?;
+            let tree = String::from_utf8(git(root, &["write-tree"])?.stdout)?;
+            let raw = format!(
+                "tree {tree}author A <a@b.c> {date}\ncommitter B <b@c.d> 1312735824 +051800\n\nhistoric\n"
+            );
+            let id = write_object(root, "commit", raw.as_bytes())?;
+            git(root, &["update-ref", "HEAD", &id])?;
+            compare_fsck(root, &["fsck", "--full"], 1)?;
+            if date.starts_with("1312735823") {
+                same(root, &["archive", "HEAD"])?;
+            }
         }
     }
     Ok(())

@@ -87,6 +87,15 @@ mod worktree_cli;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Restore the CLI's direct I/O error for writes to a closed stdout pipe.
+/// Keep file, transport and all other core failures on their normal paths.
+fn stdout_result<T>(result: std::result::Result<T, rgit_core::Error>) -> Result<T> {
+    match result {
+        Err(rgit_core::Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => Err(e.into()),
+        other => Ok(other?),
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "rgit",

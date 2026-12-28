@@ -230,7 +230,31 @@ fn copies_keep_the_original_binary_source_and_mode() -> Result {
         )?
         .stdout;
         assert!(patch.windows(10).any(|b| b == b"copy from "));
+        git(root, &["reset", "--hard", "-q"])?;
+        let index = fs::read(root.join(".git/index"))?;
+        let marker = b"GIT binary patch";
+        let end = patch
+            .windows(marker.len())
+            .position(|line| line == marker)
+            .ok_or("missing payload")?;
+        fs::write(root.join("patch"), &patch[..end])?;
+        for args in [
+            &["apply", "--check", "--index", "patch"][..],
+            &["apply", "--index", "patch"],
+        ] {
+            assert!(!rgit(root, args)?.status.success());
+            assert_eq!(fs::read(root.join(".git/index"))?, index);
+            assert!(!root.join("b").exists());
+        }
+        let unchanged = b"diff --git a/a b/b\nsimilarity index 100%\ncopy from a\ncopy to b\n";
+        fs::write(root.join("patch"), unchanged)?;
+        success(root, &["apply", "--index", "patch"])?;
+        assert_eq!(fs::read(root.join("b"))?, before);
+        git(root, &["reset", "--hard", "-q"])?;
         fs::write(root.join("patch"), patch)?;
+        success(root, &["apply", "--cached", "--3way", "patch"])?;
+        assert_eq!(git(root, &["write-tree"])?.stdout, tree);
+        assert!(!root.join("b").exists());
         git(root, &["reset", "--hard", "-q"])?;
         reports(root)?;
         success(root, &["apply", "--index", "patch"])?;

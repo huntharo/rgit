@@ -150,3 +150,129 @@ fn archive_output_crashes_publish_only_complete_files() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn unsupported_substitution_precedes_stdout_and_output_lock() -> Result {
+    let dir = fixture("sha1")?;
+    let root = dir.path();
+    fs::write(root.join(".gitattributes"), b"z export-subst\n")?;
+    fs::write(root.join("a"), vec![b'a'; 256 * 1024])?;
+    fs::write(root.join("z"), b"$Format:%ar$")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "export"])?;
+    fs::write(root.join("out"), b"previous")?;
+    fs::write(root.join("out.lock"), b"other writer")?;
+    for args in [&["archive", "HEAD"][..], &["archive", "-o", "out", "HEAD"]] {
+        let result = rgit(root, args)?;
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("export-subst"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(root.join("out"))?, b"previous");
+        assert_eq!(fs::read(root.join("out.lock"))?, b"other writer");
+    }
+    Ok(())
+}
+
+#[test]
+fn early_pipe_close_is_success_for_both_streamed_commands() -> Result {
+    use std::process::Stdio;
+    let dir = fixture("sha256")?;
+    let root = dir.path();
+    let mut state = 7u32;
+    let data = (0..512 * 1024)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        })
+        .collect::<Vec<_>>();
+    fs::write(root.join("data"), data)?;
+    git(root, &["add", "data"])?;
+    git(root, &["commit", "-qm", "large"])?;
+    for args in [
+        &["archive", "HEAD"][..],
+        &["pack-objects", "--stdout", "--revs", "--all"],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .current_dir(root)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        drop(child.stdout.take());
+        let output = child.wait_with_output()?;
+        assert!(output.status.success(), "{args:?} {output:?}");
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[test]
+fn archive_checks_the_mapped_destination_under_lock() -> Result {
+    use crate::{lifecycle_support::crash::Paused, lifecycle_write_gates::apfs};
+    for phase in ["live", "final-unmap"] {
+        let dir = fixture("sha1")?;
+        let root = dir.path();
+        fs::write(root.join("mapped"), vec![b'A'; 8192])?;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+        cmd.current_dir(root)
+            .args(["archive", "-o", "mapped", "HEAD"]);
+        let paused = Paused::spawn(&mut cmd, "archive.before-check")?;
+        // Release the publisher only after the mutation, and hold the
+        // mapping until the publisher has released its lock.
+        let barrier = r#"import sys, time, pathlib
+pathlib.Path(sys.argv[1]).touch()
+lock = pathlib.Path(sys.argv[2])
+end = time.monotonic() + 15
+while lock.exists():
+    assert time.monotonic() < end
+    time.sleep(0.005)
+"#;
+        let evidence = apfs::map_and_run(
+            root,
+            phase,
+            1_700_000_000,
+            &[vec![
+                "python3".into(),
+                "-c".into(),
+                barrier.into(),
+                paused.release_path().display().to_string(),
+                root.join("mapped.lock").display().to_string(),
+            ]],
+        )?;
+        if let Some(reason) = evidence.skipped {
+            assert!(std::env::var_os("CI").is_none(), "{reason}");
+            eprintln!("{reason}");
+            continue;
+        }
+        let out = paused.release()?;
+        assert_eq!(evidence.results[0].0, 0, "{:?}", evidence.results);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("archive output changed"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read(root.join("mapped"))?, apfs::changed_bytes());
+        assert!(!root.join("mapped.lock").exists());
+        eprintln!("PASS APFS destination {phase} {}", evidence.stat);
+    }
+    Ok(())
+}
+
+#[test]
+fn preflight_replays_substitutions_after_spilling_to_disk() -> Result {
+    let dir = fixture("sha1")?;
+    let root = dir.path();
+    fs::write(root.join(".gitattributes"), b"*.txt export-subst\n")?;
+    let mut data = vec![b'a'; 4 * 1024 * 1024];
+    data.extend_from_slice(b"$Format:%H$\n");
+    fs::write(root.join("a.txt"), data)?;
+    fs::write(root.join("z.txt"), b"$Format:%s$\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "spilled"])?;
+    same(root, &["archive", "HEAD"])?;
+    Ok(())
+}

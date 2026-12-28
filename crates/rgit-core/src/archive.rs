@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    io::{self, Write},
+    io::{self, Read, Write},
 };
 
 use rgit_kernel::tree::TreeMode;
@@ -17,6 +17,7 @@ use crate::{
     filter::{self, Direction},
     inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
     log_show::Commit,
+    maintenance::pack_plumbing::Spool,
     store::attributes::{Attribute, AttributeCache, AttributeRules, from_compiled_entry},
 };
 
@@ -55,6 +56,22 @@ enum AttributeSource {
     Worktree(AttributeCache),
 }
 
+struct Export<'a> {
+    id: ObjectId,
+    prefix: &'a [u8],
+    paths: &'a [Vec<u8>],
+    format: ArchiveFormat,
+    options: ArchiveOptions,
+    buffered: bool,
+}
+
+enum Pass<'a> {
+    // Run conversions and filters on substituted members exactly once.
+    // Spool only these members, spilling to private storage above 4 MiB.
+    Prepare(&'a mut dyn Write),
+    Emit(&'a mut dyn Read, &'a mut dyn Write),
+}
+
 impl Repository {
     pub fn archive(
         &self,
@@ -65,16 +82,7 @@ impl Repository {
     ) -> Result<Vec<u8>, Error> {
         // The in-memory upload-archive protocol uses this convenience API.
         // Its packet response remains bounded independently of local exports.
-        let mut bytes = LimitedArchive(Vec::new());
-        self.archive_into(
-            revision,
-            prefix,
-            paths,
-            format,
-            ArchiveOptions::default(),
-            &mut bytes,
-        )?;
-        Ok(bytes.0)
+        self.archive_with(revision, prefix, paths, format, ArchiveOptions::default())
     }
 
     /// Encode an archive, omitting `export-ignore` paths and expanding
@@ -87,9 +95,17 @@ impl Repository {
         format: ArchiveFormat,
         options: ArchiveOptions,
     ) -> Result<Vec<u8>, Error> {
-        let mut bytes = Vec::new();
-        self.archive_into(revision, prefix, paths, format, options, &mut bytes)?;
-        Ok(bytes)
+        let mut bytes = LimitedArchive(Vec::new());
+        let export = Export {
+            id: self.resolve(revision)?,
+            prefix,
+            paths,
+            format,
+            options,
+            buffered: true,
+        };
+        self.stream_export(&export, &mut bytes)?;
+        Ok(bytes.0)
     }
 
     /// Stream a local archive. Errors may leave a partial stream in the sink.
@@ -102,6 +118,34 @@ impl Repository {
         options: ArchiveOptions,
         output: &mut dyn Write,
     ) -> Result<(), Error> {
+        let export = Export {
+            id: self.resolve(revision)?,
+            prefix,
+            paths,
+            format,
+            options,
+            buffered: false,
+        };
+        self.stream_export(&export, output)
+    }
+
+    fn stream_export(&self, export: &Export<'_>, output: &mut dyn Write) -> Result<(), Error> {
+        let temp = std::cell::OnceCell::new();
+        let mut substitutions = Spool::new(&temp);
+        self.walk_archive(export, Pass::Prepare(&mut substitutions))?;
+        let mut reader = substitutions.reader()?;
+        self.walk_archive(export, Pass::Emit(&mut reader, output))
+    }
+
+    fn walk_archive(&self, export: &Export<'_>, pass: Pass<'_>) -> Result<(), Error> {
+        let Export {
+            id,
+            prefix,
+            paths,
+            format,
+            options,
+            buffered,
+        } = *export;
         validate_literal_paths(paths)?;
         // Preserve an explicit relative root in archive names, but validate
         // every component below it, including literal prefix joins.
@@ -110,7 +154,6 @@ impl Repository {
             validate_path(relative.strip_suffix(b"/").unwrap_or(relative))?;
         }
         let common = self.common_anchor()?;
-        let id = self.resolve(revision)?;
         let db = self.inner.object_database()?;
         let (id, root) = db.peel_tags(id.oid())?;
         let mut substitution = None;
@@ -143,28 +186,39 @@ impl Repository {
         selection.validate(&mut objects, tree)?;
 
         let mut gzip = None;
-        let sink: &mut dyn Write = if matches!(format, ArchiveFormat::TarGz) {
-            gzip.insert(Gzip::new(output)?)
-        } else {
-            output
-        };
         let temp = std::cell::OnceCell::new();
-        let mut archive = match format {
-            ArchiveFormat::Tar | ArchiveFormat::TarGz => {
-                let mut tar = Tar {
-                    bytes: sink,
-                    position: 0,
-                    time,
-                    mask: tar_mask(self.config_cow("tar.umask").as_deref(), options.user_umask)?,
+        let mask = if matches!(format, ArchiveFormat::Tar | ArchiveFormat::TarGz) {
+            tar_mask(self.config_cow("tar.umask").as_deref(), options.user_umask)?
+        } else {
+            0
+        };
+        let (mut archive, mut prepared) = match pass {
+            Pass::Prepare(writer) => (Archive::Check, Prepared::Save(writer, 0)),
+            Pass::Emit(reader, output) => {
+                let sink: &mut dyn Write = if matches!(format, ArchiveFormat::TarGz) {
+                    gzip.insert(Gzip::new(output, buffered)?)
+                } else {
+                    output
                 };
-                if let Some(id) = &comment {
-                    let mut pax = Vec::new();
-                    pax_record(&mut pax, b"comment", id.as_bytes())?;
-                    tar.member(b"pax_global_header", b'g', 0o666, b"", &pax)?;
-                }
-                Archive::Tar(tar)
+                let archive = match format {
+                    ArchiveFormat::Tar | ArchiveFormat::TarGz => {
+                        let mut tar = Tar {
+                            bytes: sink,
+                            position: 0,
+                            time,
+                            mask,
+                        };
+                        if let Some(id) = &comment {
+                            let mut pax = Vec::new();
+                            pax_record(&mut pax, b"comment", id.as_bytes())?;
+                            tar.member(b"pax_global_header", b'g', 0o666, b"", &pax)?;
+                        }
+                        Archive::Tar(tar)
+                    }
+                    ArchiveFormat::Zip => Archive::Zip(zip::Zip::new(time, comment, sink, &temp)),
+                };
+                (archive, Prepared::Replay(reader))
             }
-            ArchiveFormat::Zip => Archive::Zip(zip::Zip::new(time, comment, sink, &temp)),
         };
         if prefix.ends_with(b"/") {
             archive.entry(tree, prefix, b'5', 0o755, b"", b"")?;
@@ -297,20 +351,37 @@ impl Repository {
                     // Checkout order: line endings, ident and encoding, then
                     // the smudge filter, then export-subst on the result.
                     let rule = crate::conversion::Conversion::new(conversion, &attrs)?;
-                    let data = rule.checkout(read_kind(&mut objects, id, ObjectKind::Blob)?)?;
-                    let filtered = filter::convert(
-                        &self.inner,
-                        attrs.get(b"filter".as_slice()),
-                        Direction::Smudge,
-                        &path,
-                        &data,
-                    )?;
-                    let mut data = filtered.unwrap_or(data);
-                    if let Some(substitution) = &mut substitution
-                        && attrs.get(b"export-subst".as_slice()) == Some(&Attribute::Set)
-                    {
-                        data = substitution.expand(&data)?;
-                    }
+                    let subst = substitution
+                        .as_mut()
+                        .filter(|_| attrs.get(b"export-subst".as_slice()) == Some(&Attribute::Set));
+                    let mut convert = || -> Result<Vec<u8>, Error> {
+                        let data = rule.checkout(read_kind(&mut objects, id, ObjectKind::Blob)?)?;
+                        Ok(filter::convert(
+                            &self.inner,
+                            attrs.get(b"filter".as_slice()),
+                            Direction::Smudge,
+                            &path,
+                            &data,
+                        )?
+                        .unwrap_or(data))
+                    };
+                    let data = match (&mut prepared, subst) {
+                        (Prepared::Save(..), None) => continue,
+                        (Prepared::Save(writer, total), Some(subst)) => {
+                            let data = subst.expand(&convert()?)?;
+                            *total = total.saturating_add(data.len());
+                            if buffered && *total > MAX_ARCHIVE {
+                                return Err(store_corrupt("Archive exceeds output limit"));
+                            }
+                            writer.write_all(&(path.len() as u64).to_le_bytes())?;
+                            writer.write_all(&path)?;
+                            writer.write_all(&(data.len() as u64).to_le_bytes())?;
+                            writer.write_all(&data)?;
+                            continue;
+                        }
+                        (Prepared::Replay(reader), Some(_)) => read_substitution(*reader, &path)?,
+                        (Prepared::Replay(_), None) => convert()?,
+                    };
                     let permissions = if mode == TreeMode::Executable {
                         0o755
                     } else {
@@ -319,6 +390,9 @@ impl Repository {
                     archive.entry(id, &name, b'0', permissions, b"", &data)?;
                 }
                 TreeMode::Symlink => {
+                    if matches!(archive, Archive::Check) {
+                        continue;
+                    }
                     let target = read_kind(&mut objects, id, ObjectKind::Blob)?;
                     if target.is_empty() || target.contains(&0) {
                         return Err(store_corrupt("Invalid archived symlink target"));
@@ -329,6 +403,11 @@ impl Repository {
                     archive.entry(id, &[name.as_slice(), b"/"].concat(), b'5', 0o755, b"", b"")?;
                 }
             }
+        }
+        if let Prepared::Replay(reader) = prepared
+            && reader.read(&mut [0])? != 0
+        {
+            return Err(store_corrupt("Archive substitution selection changed"));
         }
         archive.finish()?;
         if let Some(gzip) = gzip {
@@ -361,25 +440,78 @@ impl Repository {
         if previous.is_some_and(|meta| !matches!(meta.kind, Kind::File { .. })) {
             return Err(Error::InvalidPath(name.to_vec()));
         }
-        let mut lock = crate::write::LockFile::acquire_at(&dir, name, FsyncComponent::Worktree)?;
-        let check = || {
+        let changed = || Error::Other("archive output changed during publication".into());
+        let snapshot = || -> Result<_, Error> {
+            let digest = if let Some(expected) = previous {
+                let (file, meta) = dir.open_read(name)?;
+                if meta != expected {
+                    return Err(changed());
+                }
+                Some(crate::store::loose::checksum(
+                    crate::store::HashKind::Sha256,
+                    file.take(expected.len.saturating_add(1)),
+                )?)
+            } else {
+                None
+            };
             if dir.lstat(name)? != previous {
-                return Err(Error::Other(
-                    "archive output changed during publication".into(),
-                ));
+                return Err(changed());
             }
-            Ok(())
+            Ok(digest)
         };
-        check()?;
+        let baseline = snapshot()?;
+        let export = Export {
+            id: self.resolve(revision)?,
+            prefix,
+            paths,
+            format,
+            options,
+            buffered: false,
+        };
+        let temp = std::cell::OnceCell::new();
+        let mut substitutions = Spool::new(&temp);
+        self.walk_archive(&export, Pass::Prepare(&mut substitutions))?;
+        let mut reader = substitutions.reader()?;
+        let mut lock = crate::write::LockFile::acquire_at(&dir, name, FsyncComponent::Worktree)?;
         {
             let mut output = io::BufWriter::with_capacity(64 * 1024, ArchiveFile(&mut lock));
-            self.archive_into(revision, prefix, paths, format, options, &mut output)?;
+            self.walk_archive(&export, Pass::Emit(&mut reader, &mut output))?;
             output.flush()?;
         }
         lock.sync_content()?;
-        check()?;
+        crate::write::failpoint("archive.before-check")?;
+        // A live writable mapping can change bytes without changing any
+        // lstat field, including the timestamps and generation on APFS.
+        if snapshot()? != baseline {
+            return Err(changed());
+        }
         lock.publish_synced()
     }
+}
+
+enum Prepared<'a> {
+    Save(&'a mut dyn Write, usize),
+    Replay(&'a mut dyn Read),
+}
+
+fn read_substitution(reader: &mut dyn Read, path: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut size = [0; 8];
+    reader.read_exact(&mut size)?;
+    if u64::from_le_bytes(size) != path.len() as u64 {
+        return Err(store_corrupt("Archive substitution selection changed"));
+    }
+    let mut name = vec![0; path.len()];
+    reader.read_exact(&mut name)?;
+    if name != path {
+        return Err(store_corrupt("Archive substitution selection changed"));
+    }
+    reader.read_exact(&mut size)?;
+    let mut data = Vec::new();
+    let len = u64::from_le_bytes(size);
+    if reader.take(len).read_to_end(&mut data)? as u64 != len {
+        return Err(store_corrupt("Truncated archive substitution"));
+    }
+    Ok(data)
 }
 
 struct PathSelection<'a> {
@@ -492,6 +624,7 @@ impl Write for LimitedArchive {
 }
 
 enum Archive<'a> {
+    Check,
     Tar(Tar<&'a mut dyn Write>),
     Zip(zip::Zip<'a>),
 }
@@ -499,6 +632,7 @@ enum Archive<'a> {
 impl Archive<'_> {
     fn finish(self) -> Result<(), Error> {
         match self {
+            Archive::Check => {}
             Archive::Tar(tar) => {
                 // Two zero headers, then pad to Git's 20-block record size.
                 let padding =
@@ -520,6 +654,7 @@ impl Archive<'_> {
         data: &[u8],
     ) -> Result<(), Error> {
         match self {
+            Self::Check => Ok(()),
             Self::Tar(tar) => tar.entry(id, path, kind, permissions, link, data),
             Self::Zip(zip) => {
                 let (mode, data) = match kind {
@@ -585,8 +720,14 @@ impl<W: Write> Tar<W> {
         data: &[u8],
     ) -> Result<(), Error> {
         let mut pax = Vec::new();
+        let needs_path = ustar_path(path).is_none();
+        if (needs_path && std::str::from_utf8(path).is_err())
+            || (link.len() > 100 && std::str::from_utf8(link).is_err())
+        {
+            pax_record(&mut pax, b"hdrcharset", b"BINARY")?;
+        }
         let long_name;
-        let path = if ustar_path(path).is_none() {
+        let path = if needs_path {
             pax_record(&mut pax, b"path", path)?;
             long_name = format!("{id}.data");
             long_name.as_bytes()
@@ -701,15 +842,21 @@ fn pax_record(bytes: &mut Vec<u8>, key: &[u8], value: &[u8]) -> Result<(), Error
 struct Gzip<'a> {
     output: &'a mut dyn Write,
     stream: Deflate,
+    input_limit: u64,
     crc: crc32fast::Hasher,
     buffer: Vec<u8>,
 }
 
 impl<'a> Gzip<'a> {
-    fn new(output: &'a mut dyn Write) -> io::Result<Self> {
+    fn new(output: &'a mut dyn Write, buffered: bool) -> io::Result<Self> {
         output.write_all(b"\x1f\x8b\x08\0\0\0\0\0\0\xff")?;
         Ok(Self {
             output,
+            input_limit: if buffered {
+                MAX_ARCHIVE as u64
+            } else {
+                u64::MAX
+            },
             stream: Deflate::new(6, false, 15),
             crc: crc32fast::Hasher::new(),
             buffer: vec![0; 32 * 1024],
@@ -740,6 +887,9 @@ impl<'a> Gzip<'a> {
 
 impl Write for Gzip<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() as u64 > self.input_limit - self.stream.total_in() {
+            return Err(io::Error::other("Archive exceeds output limit"));
+        }
         if data.is_empty() {
             return Ok(0);
         }
@@ -907,6 +1057,42 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_gzip_limits_tar_before_compression() -> io::Result<()> {
+        let mut data = LimitedArchive(Vec::new());
+        let mut encoder = Gzip::new(&mut data, true)?;
+        assert_eq!(encoder.input_limit, 512 * 1024 * 1024);
+        encoder.input_limit = 8192;
+        encoder.write_all(&[0; 8192])?;
+        assert!(encoder.write_all(&[0]).is_err());
+        encoder.finish()?;
+        assert!(data.0.len() < 8192);
+        Ok(())
+    }
+
+    #[test]
+    fn pax_declares_native_bytes_before_path_and_linkpath() -> Result<(), Error> {
+        let id = ObjectId::from_hex(&[b'1'; 40])?;
+        let native = [0xff; 101];
+        for (name, link, field) in [
+            (&native[..], b"target".as_slice(), b"path=".as_slice()),
+            (b"name", &native, b"linkpath="),
+        ] {
+            let mut tar = Tar {
+                time: 1,
+                mask: 2,
+                position: 0,
+                bytes: Vec::new(),
+            };
+            tar.entry(id, name, b'2', 0o777, link, b"")?;
+            let pax = &tar.bytes[BLOCK..2 * BLOCK];
+            let records = pax.split(|&b| b == b'\n').take(2).collect::<Vec<_>>();
+            assert!(records[0].ends_with(b" hdrcharset=BINARY"));
+            assert!(records[1].ends_with(&[field, &native].concat()));
+        }
+        Ok(())
+    }
 
     #[test]
     fn archive_path_selection_has_bounded_fanout() -> Result<(), Box<dyn std::error::Error>> {

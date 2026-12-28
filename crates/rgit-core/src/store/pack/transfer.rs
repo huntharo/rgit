@@ -480,6 +480,7 @@ impl LocalPack {
             cached: Default::default(),
             order: Default::default(),
             bytes: 0,
+            large: None,
         })
     }
 
@@ -570,6 +571,9 @@ struct LocalReader<'a> {
     source: &'a LocalPack,
     pack: super::Pack,
     decode: super::DecodeBuffers,
+    // A single large delta predecessor lets a physical chain advance
+    // without caching the entire chain or replaying it for each child.
+    large: Option<(usize, Rc<Object>)>,
     cached: HashMap<usize, Rc<Object>>,
     order: VecDeque<usize>,
     bytes: usize,
@@ -594,12 +598,21 @@ impl LocalReader<'_> {
     }
 
     fn read(&mut self, pos: usize) -> Result<Rc<Object>, Error> {
+        self.read_with_capacity(pos, 16 * 1024 * 1024)
+    }
+
+    fn read_with_capacity(&mut self, pos: usize, capacity: usize) -> Result<Rc<Object>, Error> {
         // Follow only ordinals to the nearest cached ancestor. In particular,
         // don't keep a stack of up to MAX_DEPTH oversized delta payloads.
         let mut chain = [0usize; MAX_DEPTH as usize + 1];
         let mut len = 0;
         let mut at = pos;
         let mut base = loop {
+            if let Some((key, object)) = &self.large
+                && *key == at
+            {
+                break Some(object.clone());
+            }
             if let Some(object) = self.cached.get(&at) {
                 break Some(object.clone());
             }
@@ -639,10 +652,9 @@ impl LocalReader<'_> {
             };
             let object = Rc::new(Object { kind, data });
             crate::store::loose::verify(id, &object)?;
-            const CACHE: usize = 16 * 1024 * 1024;
             let size = object.data.capacity();
-            if size <= CACHE {
-                while self.bytes + size > CACHE || self.order.len() >= 8192 {
+            if size <= capacity {
+                while self.bytes + size > capacity || self.order.len() >= 8192 {
                     let key = self
                         .order
                         .pop_front()
@@ -654,6 +666,8 @@ impl LocalReader<'_> {
                 self.bytes += size;
                 self.order.push_back(at);
                 self.cached.insert(at, object.clone());
+            } else {
+                self.large = Some((at, object.clone()));
             }
             base = Some(object);
         }
@@ -763,56 +777,92 @@ impl LocalPack {
         self.pack.check_trailer()?;
         let positions = Positions::new(&self.index);
         let marked: Vec<_> = (0..self.rows.len()).map(|_| AtomicU8::new(0)).collect();
-        for (roots, mark) in [(negative, EXCLUDED), (positive, INCLUDED)] {
-            if roots.is_empty() {
-                continue;
-            }
-            let claim = |pos: u32, expected: Option<ObjectKind>| -> Result<bool, Error> {
-                let actual = self.rows[pos as usize]
-                    .kind
-                    .ok_or(Error::Malformed("missing pack kind"))?;
-                if let Some(expected) = expected
-                    && actual != expected
-                {
-                    return Err(Error::UnexpectedKind { expected, actual });
-                }
-                let seen = &marked[pos as usize];
-                Ok(seen.load(Relaxed) == 0
-                    && seen.compare_exchange(0, mark, Relaxed, Relaxed).is_ok())
-            };
+        // A negative commit excludes its ancestry, but only the parents
+        // adjacent to selected commits exclude their trees. Delay claiming
+        // positive trees until those boundary parents have been discovered.
+        let mut boundary = std::collections::BTreeSet::new();
+        let mut omit = Vec::new();
+        let mut include = Vec::new();
+        let claim = |pos: u32, mark: u8| {
+            let seen = &marked[pos as usize];
+            seen.load(Relaxed) == 0 && seen.compare_exchange(0, mark, Relaxed, Relaxed).is_ok()
+        };
+        let kind_at = |pos: u32| {
+            self.rows[pos as usize]
+                .kind
+                .ok_or(Error::Malformed("missing pack kind"))
+        };
+        for (roots, mark, trees) in [
+            (negative, EXCLUDED, &mut omit),
+            (positive, INCLUDED, &mut include),
+        ] {
             let mut reader = self.reader()?;
             let mut stack = Vec::new();
-            let mut trees = Vec::new();
             for &id in roots {
                 let pos = positions.get(id)?;
-                if claim(pos, None)? {
+                if kind_at(pos)? == ObjectKind::Tree {
+                    trees.push(pos);
+                } else if claim(pos, mark) && kind_at(pos)? != ObjectKind::Blob {
                     stack.push(pos);
                 }
             }
             while let Some(pos) = stack.pop() {
-                match self.rows[pos as usize].kind {
-                    Some(ObjectKind::Blob) => continue,
-                    Some(ObjectKind::Tree) => {
-                        trees.push(pos);
-                        continue;
-                    }
-                    Some(ObjectKind::Commit | ObjectKind::Tag) => {}
-                    None => return Err(Error::Malformed("missing pack kind").into()),
-                }
                 let object = reader.read(pos as usize)?;
                 crate::store::count_work(|w| w.odb_frontier_visits += 1);
                 for (id, kind) in links(&object)? {
-                    let pos = positions.get(id)?;
-                    if claim(pos, Some(kind))? {
-                        match kind {
-                            ObjectKind::Tree => trees.push(pos),
-                            ObjectKind::Blob => {}
-                            ObjectKind::Commit | ObjectKind::Tag => stack.push(pos),
+                    if kind == ObjectKind::Tree
+                        && mark == EXCLUDED
+                        && object.kind == ObjectKind::Commit
+                    {
+                        continue;
+                    }
+                    let child = positions.get(id)?;
+                    let actual = kind_at(child)?;
+                    if actual != kind {
+                        return Err(Error::UnexpectedKind {
+                            expected: kind,
+                            actual,
                         }
+                        .into());
+                    }
+                    if kind == ObjectKind::Tree {
+                        trees.push(child);
+                    } else if claim(child, mark) {
+                        if kind != ObjectKind::Blob {
+                            stack.push(child);
+                        }
+                    } else if mark == INCLUDED
+                        && object.kind == ObjectKind::Commit
+                        && kind == ObjectKind::Commit
+                        && marked[child as usize].load(Relaxed) == EXCLUDED
+                    {
+                        boundary.insert(child);
                     }
                 }
             }
-            drop(reader);
+        }
+        if !boundary.is_empty() {
+            let mut reader = self.reader()?;
+            for pos in boundary {
+                let commit = reader.read(pos as usize)?;
+                for (id, kind) in links(&commit)? {
+                    if kind == ObjectKind::Tree {
+                        let pos = positions.get(id)?;
+                        let actual = kind_at(pos)?;
+                        if actual != kind {
+                            return Err(Error::UnexpectedKind {
+                                expected: kind,
+                                actual,
+                            }
+                            .into());
+                        }
+                        omit.push(pos);
+                    }
+                }
+            }
+        }
+        for (mut trees, mark) in [(omit, EXCLUDED), (include, INCLUDED)] {
+            trees.retain(|&pos| claim(pos, mark));
             while !trees.is_empty() {
                 trees.sort_unstable();
                 crate::store::count_work(|w| w.rev_list_tree_reads += trees.len());
@@ -829,7 +879,14 @@ impl LocalPack {
                             }
                         };
                         let pos = batch.lookup(&positions, entry.oid)?;
-                        if claim(pos, Some(kind))? && kind == ObjectKind::Tree {
+                        let actual = kind_at(pos)?;
+                        if actual != kind {
+                            return Err(Error::UnexpectedKind {
+                                expected: kind,
+                                actual,
+                            });
+                        }
+                        if claim(pos, mark) && kind == ObjectKind::Tree {
                             batch.next.push(pos);
                         }
                     }
@@ -1132,6 +1189,14 @@ mod tests {
             let pack = local_fixture(&chain_pack(count)?, HashKind::Sha1)?;
             RECORD_READS.set(0);
             pack.verify()?;
+            assert_eq!(RECORD_READS.get(), usize::from(count));
+            // Shrink the regular cache so every record is oversized. Each
+            // physical delta chain must still reconstruct each version once.
+            let mut reader = pack.reader()?;
+            RECORD_READS.set(0);
+            for pos in 0..usize::from(count) {
+                reader.read_with_capacity(pos, 0)?;
+            }
             assert_eq!(RECORD_READS.get(), usize::from(count));
         }
         for hash in [HashKind::Sha1, HashKind::Sha256] {

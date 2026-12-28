@@ -528,7 +528,8 @@ pub fn parse_with(
         reverse,
         options,
         &mut remaining,
-    )?;
+    )?
+    .files;
     if reverse {
         patches.reverse();
     }
@@ -537,6 +538,13 @@ pub fn parse_with(
 
 fn oversized() -> Error {
     Error::UnsupportedCapability("binary or oversized patch")
+}
+
+struct ParsedRange {
+    files: Vec<FilePatch>,
+    // Bytes consumed by the binary decoder, excluding the header and
+    // trailing text. Only a single-file section may use this allowance.
+    payload: Range<usize>,
 }
 
 /// Parse one range of `text`, sharing it with the hunks. Patches keep their
@@ -548,7 +556,8 @@ fn parse_range(
     reverse: bool,
     options: ParseOptions,
     remaining: &mut usize,
-) -> Result<Vec<FilePatch>, Error> {
+) -> Result<ParsedRange, Error> {
+    let mut payload = 0..0;
     let base = range.start;
     let input = text.get(range).ok_or_else(invalid)?;
     if stream::section_too_large(input) {
@@ -650,8 +659,10 @@ fn parse_range(
                         return Err(invalid());
                     }
                     lines.next();
+                    let start = offset_of(lines.peek().ok_or_else(invalid)?);
                     let forward = binary::parse_hunk(&mut lines)?.ok_or_else(invalid)?;
                     let reverse = binary::parse_hunk(&mut lines)?;
+                    payload = start..lines.peek().map_or(input.len(), |line| offset_of(line));
                     binary = Some(binary::BinaryPatch {
                         old: left,
                         new: right,
@@ -776,6 +787,16 @@ fn parse_range(
             hunk.body = Body::new(text.clone(), base + start..base + end, count);
             hunks.push(hunk);
         }
+        // A payload-free Git copy must explicitly describe identical
+        // images. A truncated modified copy must never stage the source
+        // bytes under the advertised destination name.
+        if copy == Some(true)
+            && binary.is_none()
+            && hunks.is_empty()
+            && (similarity != Some(100) || ids.is_some())
+        {
+            return Err(invalid());
+        }
         if binary.is_none() && hunks.is_empty() && old == new && old_mode == new_mode {
             return Err(invalid());
         }
@@ -811,7 +832,10 @@ fn parse_range(
     if patches.is_empty() && !options.allow_empty {
         return Err(invalid());
     }
-    Ok(patches)
+    Ok(ParsedRange {
+        files: patches,
+        payload,
+    })
 }
 
 fn invalid() -> Error {

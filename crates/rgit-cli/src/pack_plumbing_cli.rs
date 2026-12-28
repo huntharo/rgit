@@ -366,7 +366,7 @@ pub(crate) fn run(
             let write_rev_index =
                 resolve_write_rev_index(Some(repo), directory, overrides, false, false)?;
             let base = args.core.base.as_ref().map(|path| directory.join(path));
-            if let Some(id) = repo.pack_objects_to(
+            let result = repo.pack_objects_to(
                 crate::runner::stdin(),
                 PackOptions {
                     compression,
@@ -402,7 +402,13 @@ pub(crate) fn run(
                 args.core.non_empty,
                 base.as_deref(),
                 out,
-            )? {
+            );
+            let id = if base.is_none() {
+                crate::stdout_result(result)?
+            } else {
+                result?
+            };
+            if let Some(id) = id {
                 writeln!(out, "{id}")?;
             }
         }

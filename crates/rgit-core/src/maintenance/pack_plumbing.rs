@@ -33,6 +33,14 @@ use crate::{
 use super::{Storage, boxed, changed, check_file, lower_hex};
 
 const MAX_BUFFERED_PACK: u64 = 512 * 1024 * 1024;
+fn record_limit(limit: u64, hash: HashKind) -> Result<u64, Error> {
+    let end = limit.saturating_sub(hash.byte_len() as u64);
+    if end < 12 {
+        return Err(store::Error::Limit("pack size").into());
+    }
+    Ok(end)
+}
+
 const MIDX: &[u8] = b"multi-pack-index";
 const MIDX_DIR: &[u8] = b"multi-pack-index.d";
 const MIDX_CHAIN: &[u8] = b"multi-pack-index-chain";
@@ -163,6 +171,18 @@ impl<'a> Spool<'a> {
             file: None,
             bytes: Vec::new(),
             len: 0,
+        }
+    }
+
+    /// Borrow a freshly written spool for one sequential read.
+    pub(crate) fn reader(&mut self) -> Result<Box<dyn Read + '_>, Error> {
+        if let Some(file) = &mut self.file {
+            file.writer.flush()?;
+            Ok(Box::new(io::BufReader::new(
+                (&mut file.reader).take(self.len),
+            )))
+        } else {
+            Ok(Box::new(self.bytes.as_slice()))
         }
     }
 
@@ -638,7 +658,7 @@ impl Repository {
     ) -> Result<EncodedPack, Error> {
         let mut data = Vec::new();
         let mut pack = self
-            .encode_pack(input, options, false, &mut data)?
+            .encode_pack(input, options, false, &mut data, MAX_BUFFERED_PACK)?
             .ok_or(store::Error::Malformed("missing output pack"))?;
         pack.data = data;
         Ok(pack)
@@ -657,7 +677,9 @@ impl Repository {
         if let Some(base) = base {
             let (dir, _) = explicit(base)?;
             let mut file = StagedFile::new(&dir)?;
-            let Some(pack) = self.encode_pack(input, options, non_empty, &mut file.writer)? else {
+            let Some(pack) =
+                self.encode_pack(input, options, non_empty, &mut file.writer, MAX_STREAM_PACK)?
+            else {
                 return Ok(None);
             };
             file.writer.flush()?;
@@ -668,7 +690,7 @@ impl Repository {
             // escape to a caller, including when a later pack is corrupt.
             let temp = std::cell::OnceCell::new();
             let mut stream = Spool::new(&temp);
-            self.encode_pack(input, options, non_empty, &mut stream)?;
+            self.encode_pack(input, options, non_empty, &mut stream, MAX_STREAM_PACK)?;
             stream.finish(output)?;
             Ok(None)
         }
@@ -680,7 +702,10 @@ impl Repository {
         options: PackOptions,
         non_empty: bool,
         output: &mut dyn Write,
+        limit: u64,
     ) -> Result<Option<EncodedPack>, Error> {
+        // PackWriter counts header and records. PackStream adds the digest.
+        let records_end = record_limit(limit, self.object_hash())?;
         let compression = match options.compression.unwrap_or(-1) {
             -1 => 6,
             level @ 0..=9 => level as u8,
@@ -733,7 +758,7 @@ impl Repository {
                     };
                     let stream = PackStream::start(output, self.object_hash(), count)?;
                     let mut writer =
-                        PackWriter::new(stream, MAX_STREAM_PACK).with_compression(compression);
+                        PackWriter::new(stream, records_end).with_compression(compression);
                     if !options.delta_base_offset {
                         writer = writer.without_deltas();
                     }
@@ -802,7 +827,7 @@ impl Repository {
             return Ok(None);
         }
         let stream = PackStream::start(output, self.object_hash(), ids.len())?;
-        let mut writer = PackWriter::new(stream, MAX_STREAM_PACK).with_compression(compression);
+        let mut writer = PackWriter::new(stream, records_end).with_compression(compression);
         if options.delta_islands {
             // A full record is independent of every other island. Do not
             // introduce or reuse dependencies across ref groups.
@@ -1044,48 +1069,50 @@ impl Repository {
                 })?;
                 return Ok(Selection::Indexed(pack, selected));
             }
+            if !roots.negative.is_empty() {
+                // Without an ordinal index the revision walker already tracks
+                // boundary parents and explicit negative tree/blob roots.
+                return self.list_pack_ids(revisions, options);
+            }
             // The listing API materializes paths and reads blob contents.
             // Pack encoding needs only IDs until the verified copy pass.
             let mut read = ReadSession::new(&db);
             read.expect_long_walk();
             read.prepare_bulk_transfer()?;
-            let mut excluded = BTreeSet::new();
             let mut selected = BTreeSet::new();
-            for (tips, include) in [(roots.negative, false), (roots.positive, true)] {
-                let mut pending = Vec::new();
-                let mut claim = |id: Oid| -> Result<bool, Error> {
-                    let claimed = if include {
-                        !excluded.contains(&id) && selected.insert(id)
-                    } else {
-                        excluded.insert(id)
-                    };
-                    if excluded.len() > MAX_PACK_OBJECTS || selected.len() > MAX_PACK_OBJECTS {
-                        return Err(store::Error::Limit("pack object count").into());
-                    }
-                    Ok(claimed)
-                };
-                for id in tips {
-                    if claim(id)? {
-                        pending.push((id, None));
-                    }
+            let mut pending = Vec::new();
+            for id in roots.positive {
+                if selected.insert(id) {
+                    pending.push((id, None));
                 }
-                while let Some((id, expected)) = pending.pop() {
-                    let object = read.read_arc(id)?;
-                    super::expect_kind(expected, object.kind)?;
-                    store::count_work(|w| match object.kind {
-                        ObjectKind::Commit | ObjectKind::Tag => w.odb_frontier_visits += 1,
-                        ObjectKind::Tree => w.rev_list_tree_reads += 1,
-                        ObjectKind::Blob => {}
-                    });
-                    for (child, kind) in links(self.object_hash(), &object).map_err(boxed)? {
-                        if claim(child)? && kind != ObjectKind::Blob {
-                            pending.push((child, Some(kind)));
-                        }
+            }
+            while let Some((id, expected)) = pending.pop() {
+                let object = read.read_arc(id)?;
+                super::expect_kind(expected, object.kind)?;
+                store::count_work(|w| match object.kind {
+                    ObjectKind::Commit | ObjectKind::Tag => w.odb_frontier_visits += 1,
+                    ObjectKind::Tree => w.rev_list_tree_reads += 1,
+                    ObjectKind::Blob => {}
+                });
+                for (child, kind) in links(self.object_hash(), &object).map_err(boxed)? {
+                    if selected.insert(child) && kind != ObjectKind::Blob {
+                        pending.push((child, Some(kind)));
+                    }
+                    if selected.len() > MAX_PACK_OBJECTS {
+                        return Err(store::Error::Limit("pack object count").into());
                     }
                 }
             }
             return Ok(Selection::Ids(selected));
         }
+        self.list_pack_ids(revisions, options)
+    }
+
+    fn list_pack_ids(
+        &self,
+        revisions: &[&BStr],
+        options: &PackOptions,
+    ) -> Result<Selection, Error> {
         let result = self.rev_list(
             revisions,
             &RevListOptions {
@@ -1127,9 +1154,8 @@ impl Repository {
             {
                 return Ok(ObjectId::from_hex(name)?.oid());
             }
-            Ok(self
-                .inner
-                .resolve_with(if name.is_empty() { b"HEAD" } else { name }, &mut read)?)
+            let expanded = self.expand_revision(if name.is_empty() { b"HEAD" } else { name })?;
+            Ok(self.inner.resolve_with(&expanded, &mut read)?)
         };
         for revision in revisions {
             let raw: &[u8] = revision.as_ref();
@@ -1726,7 +1752,16 @@ fn validate_pack(
     for object in indexed.objects.values() {
         match object.kind {
             ObjectKind::Commit => {
-                crate::log_show::Commit::parse(&object.data, hash)?;
+                let commit = crate::log_show::Commit::parse(&object.data, hash)?;
+                for identity in [commit.author.raw, commit.committer.raw] {
+                    if let Some(problem) = crate::log_show::date_problem(identity) {
+                        let reason = match problem {
+                            crate::log_show::DateProblem::Zone => "badTimezone",
+                            crate::log_show::DateProblem::Date => "badDate",
+                        };
+                        return Err(store::Error::Malformed(reason).into());
+                    }
+                }
             }
             ObjectKind::Tag => {
                 crate::log_show::split_message(&object.data)?;
@@ -2180,6 +2215,41 @@ fn count_packs(
         {
             garbage(counts, b"pack", name, meta.len);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn complete_pack_limits_include_the_trailer() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let repo = crate::write::init(temp.path(), &crate::write::InitOptions::default())?;
+    let id = repo.write_blob(b"pack me")?;
+    let input = format!("{id}\n");
+    let encode = |limit| {
+        let mut output = Vec::new();
+        repo.encode_pack(
+            input.as_bytes(),
+            PackOptions::default(),
+            false,
+            &mut output,
+            limit,
+        )?;
+        Ok::<_, Error>(output)
+    };
+    let pack = encode(MAX_BUFFERED_PACK)?;
+    assert_eq!(pack, encode(pack.len() as u64)?);
+    assert!(encode(pack.len() as u64 - 1).is_err());
+    for hash in [HashKind::Sha1, HashKind::Sha256] {
+        let width = hash.byte_len() as u64;
+        assert_eq!(
+            record_limit(MAX_BUFFERED_PACK, hash)? + width,
+            512 * 1024 * 1024
+        );
+        assert_eq!(
+            record_limit(MAX_STREAM_PACK, hash)? + width,
+            64 * 1024 * 1024 * 1024
+        );
+        assert!(record_limit(11 + width, hash).is_err());
     }
     Ok(())
 }
