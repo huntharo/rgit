@@ -26,6 +26,7 @@ use crate::{
     fsx::{Anchor, Kind},
     inspection::{store_corrupt, validate_path},
     patch_exchange::FilePatch,
+    store::index::{Decoded, IndexView, cache_tree::Cache},
     store::odb::ObjectDatabase,
 };
 
@@ -165,7 +166,8 @@ impl Repository {
         if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
             return Err(changed(STATE));
         }
-        let plan = PatchPlan::prepare_expected(&local, &patches, target, Some(&expected), None)?;
+        let plan =
+            PatchPlan::prepare_expected(&local, &patches, target, Some(&expected), None, None)?;
         guard.confirm_ownership()?;
         plan.publish(&local, None)
     }
@@ -211,6 +213,14 @@ impl Repository {
             target,
             None,
             reject.then_some(&mut rejected),
+            if !reject
+                && matches!(target, ApplyTarget::Both | ApplyTarget::Index)
+                && patches.iter().all(|p| p.old.is_some() && p.old == p.new)
+            {
+                patch_view(&local)?
+            } else {
+                None
+            },
         )?;
         guard.confirm_ownership()?;
         plan.publish(&local, None)?;
@@ -305,7 +315,7 @@ impl Repository {
             .cloned()
             .collect();
         validate_names(&local, paths.iter().map(Vec::as_slice))?;
-        let merged = three_way(
+        let mut merged = three_way(
             self,
             &local,
             patches,
@@ -326,6 +336,14 @@ impl Repository {
         let Some(guard) = guard else {
             return Ok(outcome);
         };
+        // The three-way plan may replace its stage-zero image with conflict
+        // rows. Carry TREE only to the final image, from the checked snapshot.
+        if let Some((current, next)) = merged.plan.index.take() {
+            if current.as_deref() != snapshot.bytes() {
+                return Err(changed(b"index"));
+            }
+            merged.plan.index = Some(carry_trees(local.hash(), current, next)?);
+        }
         super::failpoint("apply.three-way-planned")?;
         guard.confirm_ownership()?;
         merged.plan.publish(&local, None)?;
@@ -373,13 +391,98 @@ impl Repository {
     }
 }
 
+fn carry_trees(
+    hash: HashKind,
+    before: Option<Vec<u8>>,
+    image: Vec<u8>,
+) -> Result<(Option<Vec<u8>>, Vec<u8>), Error> {
+    let after = match &before {
+        Some(old) => Cache::carry(hash, old, image)?,
+        None => image,
+    };
+    Ok((before, after))
+}
+
+/// An edit without path changes can keep all row offsets, even for v4.
+/// Leave sparse, split, version conversions and other extension policies to
+/// the complete index writer. Read and validate the entire preimage for CAS.
+fn patch_view(local: &LocalRepository) -> Result<Option<IndexView>, Error> {
+    for config in [Some(local.store.config()), local.store.worktree_config()]
+        .into_iter()
+        .flatten()
+    {
+        if config.boolean(b"core", b"sparsecheckout")? == Some(true)
+            || config.boolean(b"index", b"sparse")? == Some(true)
+        {
+            return Ok(None);
+        }
+    }
+    let snapshot = IndexSnapshot::read(&local.git)?;
+    let Some(bytes) = snapshot.bytes() else {
+        return Ok(None);
+    };
+    let version = local.index_version(Some(bytes))?;
+    if (version == 4) != bytes.starts_with(b"DIRC\0\0\0\x04") {
+        return Ok(None);
+    }
+    let Decoded::View(view) = IndexView::read(bytes.to_vec(), local.hash(), snapshot.modified())?
+    else {
+        return Ok(None);
+    };
+    if !view.can_refresh()
+        || view.extension(b"TREE").is_none()
+        || crate::index_ext::extensions(view.extension_bytes())?
+            .iter()
+            .any(|(tag, _)| !matches!(tag, b"TREE" | b"IEOT" | b"EOIE"))
+        || (0..view.len()).any(|i| !view.plain(i))
+    {
+        return Ok(None);
+    }
+    // IndexView already checked path components, order and D/F collisions.
+    if local.store.settings().ignore_case || cfg!(windows) {
+        validate_names(local, view.iter().map(|row| row.path))?;
+    }
+    Ok(Some(view))
+}
+
+fn patch_image(view: &IndexView, hash: HashKind, after: &Tree) -> Result<Vec<u8>, Error> {
+    let mut cache = Cache::read(view, hash).unwrap_or_default();
+    for (path, leaf) in after {
+        if !matches!(leaf.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
+            return Err(rgit_kernel::KernelError::InvalidIndexEntry.into());
+        }
+        let old = view.stage_zero(path).ok_or_else(|| changed(path))?;
+        if old.id.oid() != leaf.oid || old.mode != leaf.mode {
+            cache.invalidate(path);
+        }
+    }
+    cache.replace_with(view, |out| {
+        // Advancing index mtime must not turn a racy unchanged row clean.
+        let racy = super::index::stat::Racy::new(Some(view.modified()), hash, None);
+        for (i, row) in view.iter().enumerate() {
+            if row.mode != 0o160000 && racy.suspects(&row.stat) {
+                let size = view.record_offset(i) + 36;
+                out[size..size + 4].fill(0);
+            }
+        }
+        for (path, leaf) in after {
+            let offset = view.record_offset(view.lower_bound(path));
+            let row = &mut out[offset..offset + 40 + hash.byte_len()];
+            row[..40].fill(0);
+            row[24..28].copy_from_slice(&leaf.mode.to_be_bytes());
+            row[40..].copy_from_slice(leaf.oid.as_bytes());
+        }
+        Ok(())
+    })
+}
+
 impl PatchPlan {
     pub(super) fn prepare(
         local: &LocalRepository,
         patches: &[FilePatch],
         target: ApplyTarget,
     ) -> Result<Self, Error> {
-        let plan = Self::prepare_expected(local, patches, target, None, None)?;
+        let plan = Self::prepare_expected(local, patches, target, None, None, None)?;
         plan.check(local)?;
         Ok(plan)
     }
@@ -392,6 +495,7 @@ impl PatchPlan {
         target: ApplyTarget,
         expected: Option<&BTreeMap<Vec<u8>, Option<Leaf>>>,
         mut rejected: Option<&mut BTreeMap<Vec<u8>, Vec<u8>>>,
+        view: Option<IndexView>,
     ) -> Result<Self, Error> {
         let hash = local.hash();
         let worktree = if matches!(target, ApplyTarget::Index) {
@@ -436,6 +540,30 @@ impl PatchPlan {
             } else {
                 Tree::new()
             };
+            (None, staged)
+        } else if let Some(view) = &view {
+            // Only standalone apply can project the index this way. The am
+            // caller needs the complete staged tree to construct a commit.
+            let mut names = paths.clone();
+            names.insert(b".gitattributes".to_vec());
+            for path in &paths {
+                for parent in parents(path) {
+                    names.insert(join(parent, b".gitattributes"));
+                }
+            }
+            let staged = names
+                .into_iter()
+                .filter_map(|path| {
+                    let row = view.stage_zero(&path)?;
+                    Some((
+                        path,
+                        Leaf {
+                            mode: row.mode,
+                            oid: row.id.oid(),
+                        },
+                    ))
+                })
+                .collect();
             (None, staged)
         } else {
             let snapshot = IndexSnapshot::read(&local.git)?;
@@ -710,20 +838,25 @@ impl PatchPlan {
         if let Some((path, _)) = displaced.first_key_value() {
             return Err(changed(path));
         }
-        let mut index_tree = staged.clone();
+        let partial = rejected.as_ref().is_some_and(|files| !files.is_empty());
+        let mut index_tree = if partial || matches!(target, ApplyTarget::Intent) {
+            Tree::new()
+        } else {
+            std::mem::take(&mut staged)
+        };
         for path in &paths {
             index_tree.remove(path);
         }
         index_tree.extend(after.iter().map(|(path, leaf)| (path.clone(), *leaf)));
-        let partial = rejected.as_ref().is_some_and(|files| !files.is_empty());
         let index = if matches!(target, ApplyTarget::Worktree) {
             None
+        } else if let Some(view) = view {
+            let image = patch_image(&view, hash, &after)?;
+            Some((Some(view.into_image()), image))
         } else if partial {
             // Git discards the whole index transaction on any reject. Keep
             // the original image as a CAS guard across checkout and replay.
-            index_bytes
-                .as_ref()
-                .map(|bytes| (Some(bytes.clone()), bytes.clone()))
+            index_bytes.map(|bytes| (Some(bytes.clone()), bytes))
         } else if matches!(target, ApplyTarget::Intent) || !intents.is_empty() {
             let intent_only = matches!(target, ApplyTarget::Intent);
             // Only creations get an empty-blob placeholder. Existing tracked
@@ -757,13 +890,12 @@ impl PatchPlan {
                 })
                 .collect::<Vec<_>>();
             let version = local.index_version(index_bytes.as_deref())?;
-            Some((index_bytes.clone(), encode_index(hash, version, &entries)?))
+            let image = encode_index(hash, version, &entries)?;
+            Some(carry_trees(hash, index_bytes, image)?)
         } else {
             validate_names(local, index_tree.keys().map(Vec::as_slice))?;
-            Some((
-                index_bytes.clone(),
-                tree_index(local, index_bytes.as_deref(), &index_tree)?,
-            ))
+            let image = tree_index(local, index_bytes.as_deref(), &index_tree)?;
+            Some(carry_trees(hash, index_bytes, image)?)
         };
         let (before, mut after) = if let Some(rules) = &rules {
             // Use the preimage rules even when the patch deletes them.

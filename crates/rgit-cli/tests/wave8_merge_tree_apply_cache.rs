@@ -110,3 +110,217 @@ fn rename_destinations_directory_moves_and_file_directory_conflicts() -> Result 
     }
     Ok(())
 }
+
+const EDIT: &[u8] = b"diff --git a/hot/deep/file b/hot/deep/file\n--- a/hot/deep/file\n+++ b/hot/deep/file\n@@ -1 +1 @@\n-old\n+new\n";
+
+fn candidate(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = rgit(root, args)?;
+    assert!(output.status.success(), "{args:?} {output:?}");
+    Ok(output.stdout)
+}
+
+fn check_partial(root: &Path) -> Result {
+    let index = fs::read(root.join(".git/index"))?;
+    let tree = index
+        .windows(4)
+        .position(|tag| tag == b"TREE")
+        .ok_or("lost TREE")?;
+    let body = &index[tree + 8..];
+    assert!(body.starts_with(b"\0-1 "));
+    for record in [b"cold\x001 1\n".as_slice(), b"hot\0-1 ", b"deep\0-1 "] {
+        assert!(
+            body.windows(record.len()).any(|s| s == record),
+            "{record:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_patches_invalidate_only_edited_prefixes() -> Result {
+    use crate::wave6_support::{Driver, command, pipe};
+    for hash in ["sha1", "sha256"] {
+        for version in ["2", "4"] {
+            let dir = init(hash)?;
+            let root = dir.path();
+            let oracle = init(hash)?;
+            let expected = oracle.path();
+            for repo in [root, expected] {
+                let link = "a".repeat(if hash == "sha1" { 40 } else { 64 });
+                git(
+                    repo,
+                    &[
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        "160000",
+                        &link,
+                        "vendor/module",
+                    ],
+                )?;
+                git(repo, &["write-tree"])?;
+            }
+            // Seed both IEOT and EOIE on the v4 path.
+            candidate(root, &["update-index", "--index-version", version])?;
+            let old = fs::read(root.join(".git/index"))?;
+            assert_eq!(old[7], version.parse::<u8>()?);
+            if version == "4" {
+                assert!(old.windows(4).any(|w| w == b"IEOT"));
+                assert!(old.windows(4).any(|w| w == b"EOIE"));
+            }
+            let patch = ".git/input.patch";
+            fs::write(root.join(patch), EDIT)?;
+            candidate(root, &["apply", "--index", patch])?;
+            assert!(
+                pipe(
+                    command(Driver::Git, expected).args(["apply", "--index"]),
+                    EDIT
+                )?
+                .status
+                .success()
+            );
+            check_partial(root)?;
+            let partial = fs::read(root.join(".git/index"))?;
+            assert_eq!(&partial[..8], &old[..8]);
+            for tag in [b"EOIE", b"IEOT"] {
+                assert_eq!(
+                    old.windows(4).any(|w| w == tag),
+                    partial.windows(4).any(|w| w == tag)
+                );
+            }
+            let args = ["write-tree", "--prefix=cold/"];
+            assert_eq!(candidate(root, &args)?, git(expected, &args)?.stdout);
+            candidate(root, &["write-tree", "--missing-ok"])?;
+            assert_eq!(fs::read(root.join(".git/index"))?, partial);
+            let wanted = git(expected, &["write-tree"])?.stdout;
+            fs::write(root.join(".git/index.lock"), b"other writer")?;
+            assert_eq!(candidate(root, &["write-tree"])?, wanted);
+            assert_eq!(fs::read(root.join(".git/index.lock"))?, b"other writer");
+            assert_eq!(fs::read(root.join(".git/index"))?, partial);
+            fs::remove_file(root.join(".git/index.lock"))?;
+            assert_eq!(candidate(root, &["write-tree"])?, wanted);
+            assert_ne!(fs::read(root.join(".git/index"))?, partial);
+            assert_eq!(git(root, &["write-tree"])?.stdout, wanted);
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn index_rename_invalidates_both_parents() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        fs::write(root.join(".git/move.patch"), b"diff --git a/hot/deep/file b/dst/file\nsimilarity index 100%\nrename from hot/deep/file\nrename to dst/file\n")?;
+        candidate(root, &["apply", "--index", ".git/move.patch"])?;
+        check_partial(root)?;
+        let actual = candidate(root, &["write-tree"])?;
+        git(root, &["read-tree", "HEAD"])?;
+        git(root, &["add", "-A"])?;
+        assert_eq!(actual, git(root, &["write-tree"])?.stdout);
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn interrupted_apply_and_tree_refresh_preserve_published_images() -> Result {
+    use crate::lifecycle_support::crash::crash;
+    for hash in ["sha1", "sha256"] {
+        for (cut, refresh) in [
+            ("apply.worktree-published", "lock.before-rename"),
+            ("apply.index-published", "lock.after-rename"),
+        ] {
+            let dir = init(hash)?;
+            let root = dir.path();
+            let index = root.join(".git/index");
+            let old = fs::read(&index)?;
+            fs::write(root.join(".git/input.patch"), EDIT)?;
+            let args = ["apply", "--index", ".git/input.patch"];
+            crash(root, &args, cut).map_err(|e| format!("{hash} {cut}: {e}"))?;
+            assert!(index.exists(), "{hash} {cut}");
+            assert_eq!(fs::read(&index)? == old, cut == "apply.worktree-published");
+            candidate(root, &args)?;
+            check_partial(root)?;
+            let partial = fs::read(&index)?;
+            // Materialize the tree objects without refreshing the index so
+            // the lock cut in the next subprocess targets the cache refresh.
+            let expected = candidate(root, &["write-tree", "--missing-ok"])?;
+            crash(root, &["write-tree"], refresh).map_err(|e| format!("{hash} {refresh}: {e}"))?;
+            assert!(index.exists(), "{hash} {refresh}");
+            assert_eq!(
+                fs::read(&index)? == partial,
+                refresh == "lock.before-rename"
+            );
+            assert_eq!(candidate(root, &["write-tree"])?, expected);
+            assert_eq!(git(root, &["write-tree"])?.stdout, expected);
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v3_intent_rows_stay_out_of_the_tree_and_unmerged_rows_block_it() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        let expected = git(root, &["rev-parse", "HEAD^{tree}"])?.stdout;
+        fs::write(root.join("hot/intent"), b"future\n")?;
+        git(root, &["add", "-N", "hot/intent"])?;
+        let index = root.join(".git/index");
+        let before = fs::read(&index)?;
+        assert_eq!(before[7], 3);
+        assert_eq!(candidate(root, &["write-tree"])?, expected);
+        assert_eq!(fs::read(&index)?, before);
+        // Unmerged rows below an otherwise valid root must block publication.
+        let id = String::from_utf8(git(root, &["rev-parse", "HEAD:src/old"])?.stdout)?;
+        let conflict = format!(
+            "0 {}\tsrc/old\n100644 {} 2\tsrc/old\n",
+            "0".repeat(id.trim().len()),
+            id.trim()
+        );
+        let out = crate::wave6_support::pipe(
+            git_command(root).args(["update-index", "--index-info"]),
+            conflict.as_bytes(),
+        )?;
+        assert!(out.status.success(), "{out:?}");
+        let unmerged = fs::read(&index)?;
+        assert!(!rgit(root, &["write-tree"])?.status.success());
+        assert_eq!(fs::read(&index)?, unmerged);
+    }
+    Ok(())
+}
+
+#[test]
+fn three_way_conflict_invalidates_ancestors_and_keeps_siblings() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        // This case needs the normal text driver, not union.
+        fs::remove_file(root.join("hot/.gitattributes"))?;
+        commit(root)?;
+        let file = root.join("hot/deep/file");
+        fs::write(&file, b"theirs\n")?;
+        fs::write(
+            root.join(".git/theirs.patch"),
+            git(root, &["diff", "--full-index"])?.stdout,
+        )?;
+        fs::write(&file, b"ours\n")?;
+        commit(root)?;
+        let out = rgit(root, &["apply", "--3way", "--index", ".git/theirs.patch"])?;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        check_partial(root)?;
+        assert_eq!(
+            git(root, &["ls-files", "-u"])?
+                .stdout
+                .iter()
+                .filter(|&&c| c == b'\n')
+                .count(),
+            3
+        );
+        assert!(!rgit(root, &["write-tree"])?.status.success());
+    }
+    Ok(())
+}

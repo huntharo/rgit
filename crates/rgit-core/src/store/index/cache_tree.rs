@@ -223,9 +223,20 @@ impl Cache {
     /// Row offsets (including IEOT) stay valid. Rebuild a trailing EOIE
     /// because replacing TREE can change the order and sizes of headers.
     pub(crate) fn replace(&self, view: &IndexView) -> Result<Vec<u8>, Error> {
+        self.replace_with(view, |_| Ok(()))
+    }
+
+    /// Fixed-width row edits leave IEOT offsets intact. Apply them before
+    /// computing the single checksum covering both the rows and extensions.
+    pub(crate) fn replace_with(
+        &self,
+        view: &IndexView,
+        edit: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<Vec<u8>, Error> {
         use crate::inspection::{append_eoie, hash_bytes};
         let mut headers = view.extension(b"EOIE").map(|_| Vec::new());
         let mut out = view.data[..view.extensions.0].to_vec();
+        edit(&mut out)?;
         for (tag, data) in crate::index_ext::extensions(view.extension_bytes())? {
             if !matches!(&tag, b"TREE" | b"EOIE") {
                 let start = out.len();

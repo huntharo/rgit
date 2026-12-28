@@ -69,3 +69,40 @@ fn merge_opens_only_diverging_directories() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn apply_and_write_tree_rehash_only_touched_ancestors() -> Result {
+    use rgit_core::{patch_exchange::parse, write::ApplyTarget};
+
+    for n in [8, 32, 128] {
+        let dir = history(n)?;
+        let root = dir.path();
+        git(root, &["reset", "--hard", "main"])?;
+        git(root, &["write-tree"])?;
+        let patches = parse(
+            b"diff --git a/hot/a b/hot/a\n--- a/hot/a\n+++ b/hot/a\n@@ -1 +1 @@\n-old\n+new\n",
+            1,
+            false,
+        )?;
+        reset_hotpath_counters();
+        Repository::discover(root)?.apply_patches(&patches, ApplyTarget::Both, false)?;
+        let staged = Repository::discover(root)?.write_tree(false, None)?;
+        let work = hotpath_counters();
+        assert_eq!(work.tree_hashes, 2, "{n}: {work:?}");
+        assert!(
+            work.odb_tree_reads <= 2 && work.header_lookups <= 4,
+            "{n}: {work:?}"
+        );
+        reset_hotpath_counters();
+        assert_eq!(Repository::discover(root)?.write_tree(false, None)?, staged);
+        assert_eq!(hotpath_counters().tree_hashes, 0);
+        // Drop the candidate's cache. Git must derive the same tree from rows alone.
+        git(root, &["read-tree", "--empty"])?;
+        git(root, &["add", "-A"])?;
+        assert_eq!(
+            git(root, &["write-tree"])?.stdout,
+            format!("{staged}\n").as_bytes()
+        );
+    }
+    Ok(())
+}
