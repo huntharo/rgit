@@ -887,47 +887,8 @@ impl Repository {
                 if !movement.relocate(&mut plan.tree, &mut plan.conflicts) {
                     continue;
                 }
-                let (added, renamed) = if movement.ours {
-                    (ours.as_ref(), theirs.as_ref())
-                } else {
-                    (theirs.as_ref(), ours.as_ref())
-                };
-                let (from, to) = (movement.from.as_slice(), movement.to.as_slice());
-                let mut info = if movement.conflict {
-                    message(
-                        to,
-                        "CONFLICT (directory rename suggested)",
-                        &[
-                            b"CONFLICT (file location): ",
-                            from,
-                            b" added in ",
-                            added,
-                            b" inside a directory that was renamed in ",
-                            renamed,
-                            b", suggesting it should perhaps be moved to ",
-                            to,
-                            b".",
-                        ],
-                    )
-                } else {
-                    message(
-                        to,
-                        "Path updated due to directory rename",
-                        &[
-                            b"Path updated: ",
-                            from,
-                            b" added in ",
-                            added,
-                            b" inside a directory that was renamed in ",
-                            renamed,
-                            b"; moving it to ",
-                            to,
-                            b".",
-                        ],
-                    )
-                };
-                info.paths.push(movement.from.clone());
-                plan.messages.push(info);
+                plan.messages
+                    .push(location_message(&movement, labels, None));
             }
         }
 
@@ -1065,6 +1026,51 @@ fn renormalize_blobs(
     Ok(())
 }
 
+fn location_message(
+    movement: &directory::Movement,
+    [ours, theirs]: [&[u8]; 2],
+    source: Option<&[u8]>,
+) -> MergeTreeMessage {
+    let (added, renamed) = if movement.ours {
+        (ours, theirs)
+    } else {
+        (theirs, ours)
+    };
+    let (from, to) = (movement.from.as_slice(), movement.to.as_slice());
+    let (kind, prefix, suggestion): (_, &[u8], &[u8]) = if movement.conflict {
+        (
+            "CONFLICT (directory rename suggested)",
+            b"CONFLICT (file location): ",
+            b", suggesting it should perhaps be moved to ",
+        )
+    } else {
+        (
+            "Path updated due to directory rename",
+            b"Path updated: ",
+            b"; moving it to ",
+        )
+    };
+    let action = match source {
+        Some(old) => [old, b" renamed to ", from, b" in ", added, b","].concat(),
+        None => [from, b" added in ", added].concat(),
+    };
+    let mut info = message(
+        to,
+        kind,
+        &[
+            prefix,
+            &action,
+            b" inside a directory that was renamed in ",
+            renamed,
+            suggestion,
+            to,
+            b".",
+        ],
+    );
+    info.paths.push(movement.from.clone());
+    info
+}
+
 // Normalize file identities before entry selection in both planners. Only
 // split destinations and deletion conflicts need stages outside the usual
 // three-way comparison.
@@ -1087,10 +1093,44 @@ pub(super) fn align(
         .chain(right_renames.keys())
         .collect::<BTreeSet<_>>();
 
+    let moves: BTreeMap<_, _> = renames
+        .moves
+        .iter()
+        .filter(|_| depth == 0)
+        .map(|m| (&m.from, m))
+        .collect();
     for from in sources {
         let old = base[from];
         match (left_renames.get(from), right_renames.get(from)) {
             (Some(a), Some(b)) if a != b => {
+                // One side moved the directory and the other renamed a
+                // file within it. Resolve each destination before creating
+                // the split stages: later relocation cannot move a conflict.
+                let mut destinations = [a, b];
+                for (i, path) in destinations.iter_mut().enumerate() {
+                    if let Some(movement) = moves.get(*path)
+                        && movement.ours == (i == 0)
+                        && !base.contains_key(&movement.to)
+                        && !left.contains_key(&movement.to)
+                        && !right.contains_key(&movement.to)
+                    {
+                        let side = if movement.ours {
+                            &mut *left
+                        } else {
+                            &mut *right
+                        };
+                        if let Some(leaf) = side.remove(*path) {
+                            side.insert(movement.to.clone(), leaf);
+                            *path = &movement.to;
+                            plan.messages.push(location_message(
+                                movement,
+                                [ours, theirs],
+                                Some(from),
+                            ));
+                        }
+                    }
+                }
+                let [a, b] = destinations;
                 base.remove(from);
                 plan.conflicts.insert(
                     from.clone(),

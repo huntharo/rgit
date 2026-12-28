@@ -1,7 +1,7 @@
 //! Linear-space line merging for inputs beyond the kernel work budget and
 //! for conflict refinement. Use the same histogram alignment (including
 //! its bounded Myers fallback) as the repository diff engine.
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range};
 
 use crate::diff_options::{DiffAlgorithm, line_ops};
 use rgit_kernel::merge::{
@@ -18,7 +18,13 @@ pub(in crate::write) fn blob(
     style: ConflictStyle,
     options: BlobOptions,
 ) -> Result<BlobPlan, MergeError> {
-    match merge::merge_blob_styled_with_options(base, ours, theirs, labels, style, options) {
+    // The union driver joins the sides of each *refined* conflict.
+    // Defer that choice so shared context isn't emitted twice.
+    let mut initial = options;
+    if options.favor == Favor::Union {
+        initial.favor = Favor::None;
+    }
+    match merge::merge_blob_styled_with_options(base, ours, theirs, labels, style, initial) {
         Ok(BlobPlan::Conflict(_)) | Err(MergeError::LineWorkLimit) => {}
         other => return other,
     }
@@ -64,14 +70,51 @@ struct Edit {
 }
 
 fn edits(old: Lines<'_>, new: Lines<'_>, algorithm: DiffAlgorithm) -> Vec<Edit> {
-    line_ops(old, new, algorithm)
-        .into_iter()
-        .filter(|op| op.tag() != DiffTag::Equal)
-        .map(|op| Edit {
-            base: op.old_range(),
-            side: op.new_range(),
-        })
-        .collect()
+    let mut edits = Vec::new();
+    let mut pending = vec![(0..old.len(), 0..new.len())];
+    // A long chain of one-sided splits can exhaust histogram's depth or
+    // scan limit. Its Myers fallback can then discard even an uncommon
+    // shared line. Retry on either side of the longest established match,
+    // charging both slices to a linear budget across the entire script.
+    let mut remaining = (old.len() + new.len()) * 8;
+    while let Some((a, b)) = pending.pop() {
+        let (x, y) = (&old[a.clone()], &new[b.clone()]);
+        let ops = line_ops(x, y, algorithm);
+        let size = x.len() + y.len();
+        if algorithm == DiffAlgorithm::Histogram
+            && size <= remaining
+            && let Some(anchor) = ops
+                .iter()
+                .filter(|op| op.tag() == DiffTag::Equal)
+                .max_by_key(|op| op.old_range().len())
+            && ops.iter().any(|op| {
+                op.tag() == DiffTag::Replace && shared_line(&x[op.old_range()], &y[op.new_range()])
+            })
+        {
+            let (i, j) = (anchor.old_range(), anchor.new_range());
+            remaining -= size;
+            pending.push((a.start + i.end..a.end, b.start + j.end..b.end));
+            pending.push((a.start..a.start + i.start, b.start..b.start + j.start));
+            continue;
+        }
+        for op in ops.into_iter().filter(|op| op.tag() != DiffTag::Equal) {
+            let (i, j) = (op.old_range(), op.new_range());
+            edits.push(Edit {
+                base: a.start + i.start..a.start + i.end,
+                side: b.start + j.start..b.start + j.end,
+            });
+        }
+    }
+    edits
+}
+
+fn shared_line(a: Lines<'_>, b: Lines<'_>) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.len() <= 4 {
+        return short.iter().any(|line| long.contains(line));
+    }
+    let keys: HashSet<_> = short.iter().copied().collect();
+    long.iter().any(|line| keys.contains(line))
 }
 
 // Half-open coordinates of an overlapping region in all three inputs.
@@ -169,20 +212,13 @@ fn combine(
         let mut r = pos[2]..next[2];
         if left[l.clone()] == right[r.clone()] {
             // Identical edits count as shared lines between conflicts.
-        } else if !changed[0] || !changed[1] || options.favor != Favor::None {
+        } else if !changed[0] || !changed[1] || matches!(options.favor, Favor::Ours | Favor::Theirs)
+        {
             writer.flush(pos[1]);
             if !changed[0] || (changed[1] && options.favor == Favor::Theirs) {
                 writer.append(2, r);
             } else {
-                let union = changed[1] && options.favor == Favor::Union;
-                let separate = union && !l.is_empty() && !r.is_empty();
                 writer.append(1, l);
-                if union {
-                    if separate && !writer.result.output.ends_with(b"\n") {
-                        writer.result.output.push(b'\n');
-                    }
-                    writer.append(2, r);
-                }
             }
             writer.cursor = next[1];
         } else if options.style == ConflictStyle::Merge {
@@ -246,30 +282,43 @@ impl Writer<'_> {
 
     fn flush(&mut self, until: usize) {
         if let Some(c) = self.pending.take() {
-            self.result.conflicts += 1;
-            let crlf = if self.lines[0].is_empty() {
-                false
-            } else if self.result.output.is_empty() {
-                self.lines
-                    .iter()
-                    .all(|side| side.first().is_none_or(|s| s.ends_with(b"\r\n")))
-            } else {
-                self.result.output.ends_with(b"\r\n")
-            };
-            let [ours, base, theirs] = self.options.labels;
-            self.marker(b'<', ours, crlf);
             self.cursor = c.left.end;
-            self.append(1, c.left);
-            if self.options.style != ConflictStyle::Merge {
-                self.marker(b'|', base, crlf);
-                self.append(0, c.base);
+            if self.options.favor == Favor::Union {
+                let separate = !c.left.is_empty() && !c.right.is_empty();
+                self.append(1, c.left);
+                if separate && !self.result.output.ends_with(b"\n") {
+                    self.result.output.push(b'\n');
+                }
+                self.append(2, c.right);
+            } else {
+                self.mark_conflict(c);
             }
-            self.marker(b'=', b"", crlf);
-            self.append(2, c.right);
-            self.marker(b'>', theirs, crlf);
         }
         self.append(1, self.cursor..until);
         self.cursor = until;
+    }
+
+    fn mark_conflict(&mut self, c: Conflict) {
+        self.result.conflicts += 1;
+        let crlf = if self.lines[0].is_empty() {
+            false
+        } else if self.result.output.is_empty() {
+            self.lines
+                .iter()
+                .all(|side| side.first().is_none_or(|s| s.ends_with(b"\r\n")))
+        } else {
+            self.result.output.ends_with(b"\r\n")
+        };
+        let [ours, base, theirs] = self.options.labels;
+        self.marker(b'<', ours, crlf);
+        self.append(1, c.left);
+        if self.options.style != ConflictStyle::Merge {
+            self.marker(b'|', base, crlf);
+            self.append(0, c.base);
+        }
+        self.marker(b'=', b"", crlf);
+        self.append(2, c.right);
+        self.marker(b'>', theirs, crlf);
     }
 
     fn marker(&mut self, byte: u8, label: &[u8], crlf: bool) {
