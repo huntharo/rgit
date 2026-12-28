@@ -36,6 +36,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cli_diff_fuzz import fuzz_repo_cli  # noqa: E402
+
 HEX40_RE = re.compile(r"\b[0-9a-f]{40}\b")
 HEX64_RE = re.compile(r"\b[0-9a-f]{64}\b")
 HEX_SHORT_RE = re.compile(r"\b[0-9a-f]{7,12}\b")
@@ -222,7 +225,10 @@ def audit_repo(
     rgit_bin: str,
     work_dir: Path,
     replay_commits: int,
+    replay_windows: int,
     merge_samples: int,
+    fuzz_cli_cases: int,
+    fuzz_seed: int,
     cmd_timeout: int,
     keep_failed_repos: bool,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -462,7 +468,69 @@ def audit_repo(
             )
         compare_exact("commit_graph_verify", ["commit-graph", "verify"], rc_only=True)
 
-        # 10) pack-objects + verify-pack (bounded to objects from 200 recent commits)
+        # 10a) verify-pack on the repo's real existing full packs (side-by-side vs git 2.56.1)
+        pack_idxs = sorted((repo_dir / ".git" / "objects" / "pack").glob("*.idx"))
+        if pack_idxs:
+            vp_pass = 0
+            vp_fail = 0
+            vp_timeout = 0
+            vp_git_sec = 0.0
+            vp_rgit_sec = 0.0
+            for idx in pack_idxs:
+                g_rc, g_out, g_err, g_t, g_to = run_cmd(
+                    [git_bin, "verify-pack", "-s", str(idx)], cwd=repo_dir, timeout=cmd_timeout
+                )
+                r_rc, r_out, r_err, r_t, r_to = run_cmd(
+                    [rgit_bin, "verify-pack", "-s", str(idx)], cwd=repo_dir, timeout=cmd_timeout
+                )
+                vp_git_sec += g_t
+                vp_rgit_sec += r_t
+                if g_to or r_to:
+                    if r_to and not g_to:
+                        vp_fail += 1
+                        record_bug(
+                            "verify_existing_packs",
+                            "rgit_timeout",
+                            r_rc,
+                            g_rc,
+                            r_out,
+                            g_out,
+                            r_err,
+                            g_err,
+                            sub_id=idx.name,
+                            repro_cmd=f"rgit verify-pack -s .git/objects/pack/{idx.name}",
+                        )
+                    else:
+                        vp_timeout += 1
+                elif (g_rc == 0) != (r_rc == 0):
+                    vp_fail += 1
+                    record_bug(
+                        "verify_existing_packs",
+                        "exit_code_mismatch",
+                        r_rc,
+                        g_rc,
+                        r_out,
+                        g_out,
+                        r_err,
+                        g_err,
+                        sub_id=idx.name,
+                        repro_cmd=f"rgit verify-pack -s .git/objects/pack/{idx.name}",
+                    )
+                else:
+                    vp_pass += 1
+            checks["verify_existing_packs"] = {
+                "status": "fail" if vp_fail > 0 else ("timeout" if vp_timeout > 0 and vp_pass == 0 else "pass"),
+                "packs": len(pack_idxs),
+                "passed": vp_pass,
+                "failed": vp_fail,
+                "timed_out": vp_timeout,
+                "git_sec": round(vp_git_sec, 3),
+                "rgit_sec": round(vp_rgit_sec, 3),
+            }
+        else:
+            checks["verify_existing_packs"] = {"status": "skip", "reason": "no_existing_packs"}
+
+        # 10b) pack-objects + verify-pack (bounded to objects from 200 recent commits)
         t_pack0 = time.monotonic()
         rc_objs, objs_out, _, _, _ = run_cmd(
             [git_bin, "rev-list", "--objects", "-n", "200", "HEAD"], cwd=repo_dir, timeout=60
@@ -522,6 +590,200 @@ def audit_repo(
                 f.unlink(missing_ok=True)
         else:
             checks["pack_objects_verify"] = {"status": "skip", "reason": "no_commits"}
+
+        # 10c) Full-repo pack-objects --revs side-by-side vs git 2.56.1 (never hides full-repo pack limits/perf)
+        g_pack_prefix = aux_dir / "git-revs-pack"
+        r_pack_prefix = aux_dir / "rgit-revs-pack"
+        g_rc, g_out, g_err, g_t, g_to = run_cmd(
+            [git_bin, "pack-objects", "--revs", "-q", str(g_pack_prefix)],
+            cwd=repo_dir,
+            stdin_bytes=b"HEAD\n",
+            timeout=cmd_timeout,
+        )
+        r_rc, r_out, r_err, r_t, r_to = run_cmd(
+            [rgit_bin, "pack-objects", "--revs", "-q", str(r_pack_prefix)],
+            cwd=repo_dir,
+            stdin_bytes=b"HEAD\n",
+            timeout=cmd_timeout,
+        )
+        if g_to or r_to:
+            pr_status = "timeout"
+            if r_to and not g_to:
+                pr_status = "fail"
+                record_bug(
+                    "pack_objects_revs",
+                    "rgit_timeout",
+                    r_rc,
+                    g_rc,
+                    r_out,
+                    g_out,
+                    r_err,
+                    g_err,
+                    repro_cmd="printf 'HEAD\\n' | rgit pack-objects --revs -q /tmp/p",
+                )
+            checks["pack_objects_revs"] = {
+                "status": pr_status,
+                "git_sec": round(g_t, 3),
+                "rgit_sec": round(r_t, 3),
+                "git_rc": g_rc,
+                "rgit_rc": r_rc,
+            }
+        elif (g_rc == 0) != (r_rc == 0):
+            checks["pack_objects_revs"] = {
+                "status": "fail",
+                "git_sec": round(g_t, 3),
+                "rgit_sec": round(r_t, 3),
+                "git_rc": g_rc,
+                "rgit_rc": r_rc,
+            }
+            record_bug(
+                "pack_objects_revs",
+                "exit_code_mismatch",
+                r_rc,
+                g_rc,
+                r_out,
+                g_out,
+                r_err,
+                g_err,
+                repro_cmd="printf 'HEAD\\n' | rgit pack-objects --revs -q /tmp/p",
+            )
+        elif r_rc == 0:
+            g_idxs = sorted(aux_dir.glob("git-revs-pack-*.idx"))
+            r_idxs = sorted(aux_dir.glob("rgit-revs-pack-*.idx"))
+            if not r_idxs:
+                checks["pack_objects_revs"] = {"status": "fail", "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3)}
+                record_bug("pack_objects_revs", "no_idx_emitted", r_rc, g_rc, r_out, g_out, r_err, g_err)
+            else:
+                r_idx = r_idxs[0]
+                gv_rc, gv_out, gv_err, _, gv_to = run_cmd([git_bin, "verify-pack", "-s", str(r_idx)], cwd=repo_dir, timeout=cmd_timeout)
+                rv_rc, rv_out, rv_err, _, rv_to = run_cmd([rgit_bin, "verify-pack", "-s", str(r_idx)], cwd=repo_dir, timeout=cmd_timeout)
+                if gv_to or rv_to:
+                    pr_status = "fail" if (rv_to and not gv_to) else "timeout"
+                    if rv_to and not gv_to:
+                        record_bug("pack_objects_revs", "verify_pack_rgit_timeout", rv_rc, gv_rc, rv_out, gv_out, rv_err, gv_err)
+                    checks["pack_objects_revs"] = {"status": pr_status, "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3)}
+                elif gv_rc != 0 or rv_rc != 0:
+                    checks["pack_objects_revs"] = {"status": "fail", "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3), "git_rc": gv_rc, "rgit_rc": rv_rc}
+                    record_bug(
+                        "pack_objects_revs",
+                        "verify_pack_failed",
+                        rv_rc,
+                        gv_rc,
+                        rv_out,
+                        gv_out,
+                        rv_err,
+                        gv_err,
+                        repro_cmd=f"git verify-pack -s {r_idx.name} && rgit verify-pack -s {r_idx.name}",
+                    )
+                elif g_idxs:
+                    # Compare the packed object sets between git's reference pack and rgit's pack
+                    gsi_rc, gsi_out, gsi_err, _, gsi_to = run_cmd(
+                        [git_bin, "show-index"],
+                        cwd=repo_dir,
+                        stdin_bytes=g_idxs[0].read_bytes(),
+                        timeout=cmd_timeout,
+                    )
+                    rsi_rc, rsi_out, rsi_err, _, rsi_to = run_cmd(
+                        [git_bin, "show-index"],
+                        cwd=repo_dir,
+                        stdin_bytes=r_idx.read_bytes(),
+                        timeout=cmd_timeout,
+                    )
+                    if gsi_to or rsi_to:
+                        checks["pack_objects_revs"] = {"status": "timeout", "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3)}
+                    elif gsi_rc != 0 or rsi_rc != 0:
+                        checks["pack_objects_revs"] = {"status": "fail", "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3), "git_rc": gsi_rc, "rgit_rc": rsi_rc}
+                        record_bug(
+                            "pack_objects_revs",
+                            "show_index_failed",
+                            rsi_rc,
+                            gsi_rc,
+                            rsi_out,
+                            gsi_out,
+                            rsi_err,
+                            gsi_err,
+                            repro_cmd="printf 'HEAD\\n' | rgit pack-objects --revs -q /tmp/p",
+                        )
+                    else:
+                        g_oids = {
+                            parts[1]
+                            for ln in gsi_out.decode("ascii", errors="ignore").splitlines()
+                            for parts in (ln.split(),)
+                            if len(parts) >= 2
+                        }
+                        r_oids = {
+                            parts[1]
+                            for ln in rsi_out.decode("ascii", errors="ignore").splitlines()
+                            for parts in (ln.split(),)
+                            if len(parts) >= 2
+                        }
+                        if g_oids != r_oids:
+                            only_g = sorted(g_oids - r_oids)[:5]
+                            only_r = sorted(r_oids - g_oids)[:5]
+                            summary_msg = (
+                                f"git_objects={len(g_oids)} rgit_objects={len(r_oids)} "
+                                f"missing_from_rgit={only_g} extra_in_rgit={only_r}"
+                            )
+                            checks["pack_objects_revs"] = {
+                                "status": "fail",
+                                "git_sec": round(g_t, 3),
+                                "rgit_sec": round(r_t, 3),
+                                "git_objects": len(g_oids),
+                                "rgit_objects": len(r_oids),
+                            }
+                            record_bug(
+                                "pack_objects_revs",
+                                "packed_object_set_mismatch",
+                                r_rc,
+                                g_rc,
+                                summary_msg.encode(),
+                                b"",
+                                repro_cmd="printf 'HEAD\\n' | rgit pack-objects --revs -q /tmp/p",
+                            )
+                        else:
+                            checks["pack_objects_revs"] = {
+                                "status": "pass",
+                                "git_sec": round(g_t, 3),
+                                "rgit_sec": round(r_t, 3),
+                                "objects": len(r_oids),
+                            }
+                else:
+                    checks["pack_objects_revs"] = {
+                        "status": "pass",
+                        "git_sec": round(g_t, 3),
+                        "rgit_sec": round(r_t, 3),
+                    }
+        else:
+            checks["pack_objects_revs"] = {"status": "pass", "git_rc": g_rc, "rgit_rc": r_rc}
+        for f in list(aux_dir.glob("git-revs-pack-*")) + list(aux_dir.glob("rgit-revs-pack-*")):
+            f.unlink(missing_ok=True)
+
+        # 10d) Seeded CLI differential argument fuzzer (read-only valid/invalid/adversarial args)
+        if fuzz_cli_cases > 0:
+            repo_salt = int(hashlib.sha256(slug.encode("utf-8")).hexdigest()[:8], 16)
+            fuzz_stats, fuzz_bugs = fuzz_repo_cli(
+                git_bin=git_bin,
+                rgit_bin=rgit_bin,
+                repo_dir=repo_dir,
+                seed=(fuzz_seed ^ repo_salt),
+                max_cases=fuzz_cli_cases,
+            )
+            checks["cli_diff_fuzz"] = fuzz_stats
+            for fb in fuzz_bugs:
+                record_bug(
+                    "cli_diff_fuzz",
+                    f"{fb['kind']}:{fb['reason']}",
+                    fb["rgit_rc"],
+                    fb["git_rc"],
+                    fb["rgit_out"],
+                    fb["git_out"],
+                    fb["rgit_err"],
+                    fb["git_err"],
+                    sub_id=fb["argv"][0] if fb["argv"] else "",
+                    repro_cmd=fb["repro_cmd"],
+                )
+        else:
+            checks["cli_diff_fuzz"] = {"status": "skip", "reason": "disabled"}
 
         # ---- WRITE / MERGE CHECKS ----
         # 11) merge-tree --write-tree on up to N real 2-parent merges
@@ -604,179 +866,352 @@ def audit_repo(
             "elapsed_sec": round(time.monotonic() - t_mt0, 3),
         }
 
-        # 12) Commit replay: recent non-merge commits via `rgit apply --index` + `rgit commit`
-        t_rep0 = time.monotonic()
-        rc_rlist, out_rlist, _, _, _ = run_cmd(
-            [git_bin, "rev-list", "--first-parent", "--no-merges", "--reverse", "-n", str(replay_commits), "HEAD"],
+        # 11b) Criss-cross merges (2-parent merges with >= 2 merge-bases)
+        t_cc0 = time.monotonic()
+        rc_cc_list, out_cc_list, _, _, _ = run_cmd(
+            [git_bin, "rev-list", "--merges", "--min-parents=2", "--max-parents=2", "-n", "200", "HEAD"],
             cwd=repo_dir,
-            timeout=120,
+            timeout=60,
         )
-        replay_oids = [ln.strip() for ln in out_rlist.decode("ascii", errors="ignore").splitlines() if ln.strip()]
+        cc_candidates = [ln.strip() for ln in out_cc_list.decode("ascii", errors="ignore").splitlines() if ln.strip()]
+        cc_sampled = 0
+        cc_pass = 0
+        cc_fail = 0
+        cc_timeout = 0
+        for m_oid in cc_candidates:
+            if cc_sampled >= 5:
+                break
+            rc_p, out_p, _, _, _ = run_cmd([git_bin, "rev-list", "--parents", "-n", "1", m_oid], cwd=repo_dir, timeout=30)
+            parts = out_p.decode("ascii", errors="ignore").strip().split()
+            if rc_p != 0 or len(parts) != 3:
+                continue
+            p1, p2 = parts[1], parts[2]
+            mb_rc, mb_out, _, _, _ = run_cmd([git_bin, "merge-base", "--all", p1, p2], cwd=repo_dir, timeout=30)
+            bases = [ln.strip() for ln in mb_out.decode("ascii", errors="ignore").splitlines() if ln.strip()]
+            if mb_rc != 0 or len(bases) < 2:
+                continue
+            cc_sampled += 1
+            rmb_rc, rmb_out, rmb_err, _, rmb_to = run_cmd([rgit_bin, "merge-base", "--all", p1, p2], cwd=repo_dir, timeout=cmd_timeout)
+            if rmb_to or rmb_rc != mb_rc or rmb_out != mb_out:
+                cc_fail += 1
+                record_bug(
+                    "crisscross_merge",
+                    "merge_base_all_mismatch" if not rmb_to else "rgit_timeout",
+                    rmb_rc,
+                    mb_rc,
+                    rmb_out,
+                    mb_out,
+                    rmb_err,
+                    b"",
+                    sub_id=m_oid,
+                    repro_cmd=f"rgit merge-base --all {p1} {p2}",
+                )
+                continue
+            g_rc, g_out, g_err, _, g_to = run_cmd([git_bin, "merge-tree", "--write-tree", "--no-messages", p1, p2], cwd=repo_dir, timeout=cmd_timeout)
+            r_rc, r_out, r_err, _, r_to = run_cmd([rgit_bin, "merge-tree", "--write-tree", "--no-messages", p1, p2], cwd=repo_dir, timeout=cmd_timeout)
+            g_tree = g_out.splitlines()[0].strip() if g_out.splitlines() else b""
+            r_tree = r_out.splitlines()[0].strip() if r_out.splitlines() else b""
+            if g_to or r_to:
+                if r_to and not g_to:
+                    cc_fail += 1
+                    record_bug("crisscross_merge", "rgit_timeout", r_rc, g_rc, r_out, g_out, r_err, g_err, sub_id=m_oid, repro_cmd=f"rgit merge-tree --write-tree --no-messages {p1} {p2}")
+                else:
+                    cc_timeout += 1
+            elif g_rc != r_rc or g_tree != r_tree:
+                cc_fail += 1
+                record_bug("crisscross_merge", "exit_code_mismatch" if g_rc != r_rc else "tree_oid_mismatch", r_rc, g_rc, r_out, g_out, r_err, g_err, sub_id=m_oid, repro_cmd=f"rgit merge-tree --write-tree --no-messages {p1} {p2}")
+            else:
+                cc_pass += 1
+        if cc_sampled == 0:
+            cc_status = "skip"
+        elif cc_fail > 0:
+            cc_status = "fail"
+        elif cc_timeout > 0 and cc_pass == 0:
+            cc_status = "timeout"
+        else:
+            cc_status = "pass"
+        checks["crisscross_merge"] = {
+            "status": cc_status,
+            "sampled": cc_sampled,
+            "passed": cc_pass,
+            "failed": cc_fail,
+            "timed_out": cc_timeout,
+            "elapsed_sec": round(time.monotonic() - t_cc0, 3),
+        }
+
+        # 11c) Octopus merges (>= 3 parents): show --cc and log -m --stat parity
+        t_oct0 = time.monotonic()
+        rc_oct, out_oct, _, _, _ = run_cmd(
+            [git_bin, "rev-list", "--merges", "--min-parents=3", "-n", "5", "HEAD"],
+            cwd=repo_dir,
+            timeout=60,
+        )
+        oct_oids = [ln.strip() for ln in out_oct.decode("ascii", errors="ignore").splitlines() if ln.strip()]
+        oct_pass = 0
+        oct_fail = 0
+        oct_timeout = 0
+        for o_oid in oct_oids:
+            ok_this = True
+            timed_out_this = False
+            for sub_args in (
+                ["show", "--cc", "--no-color", "--format=%H %P", o_oid],
+                ["log", "-n", "1", "-m", "--stat", "--no-color", "--format=%H", o_oid],
+            ):
+                g_rc, g_out, g_err, _, g_to = run_cmd([git_bin, *sub_args], cwd=repo_dir, timeout=cmd_timeout)
+                r_rc, r_out, r_err, _, r_to = run_cmd([rgit_bin, *sub_args], cwd=repo_dir, timeout=cmd_timeout)
+                if g_to or r_to:
+                    if r_to and not g_to:
+                        ok_this = False
+                        record_bug("octopus_merge", "rgit_timeout", r_rc, g_rc, r_out, g_out, r_err, g_err, sub_id=o_oid, repro_cmd=f"rgit {' '.join(sub_args)}")
+                    else:
+                        timed_out_this = True
+                elif g_rc != r_rc or g_out != r_out:
+                    ok_this = False
+                    record_bug("octopus_merge", "exit_code_mismatch" if g_rc != r_rc else "stdout_mismatch", r_rc, g_rc, r_out, g_out, r_err, g_err, sub_id=o_oid, repro_cmd=f"rgit {' '.join(sub_args)}")
+            if not ok_this:
+                oct_fail += 1
+            elif timed_out_this:
+                oct_timeout += 1
+            else:
+                oct_pass += 1
+        if not oct_oids:
+            oct_status = "skip"
+        elif oct_fail > 0:
+            oct_status = "fail"
+        elif oct_timeout > 0 and oct_pass == 0:
+            oct_status = "timeout"
+        else:
+            oct_status = "pass"
+        checks["octopus_merge"] = {
+            "status": oct_status,
+            "sampled": len(oct_oids),
+            "passed": oct_pass,
+            "failed": oct_fail,
+            "timed_out": oct_timeout,
+            "elapsed_sec": round(time.monotonic() - t_oct0, 3),
+        }
+
+        # 12) Stratified multi-starting-point forward commit replay (`rgit apply --index` + `rgit commit`)
+        t_rep0 = time.monotonic()
+        rc_orig, out_orig, _, _, _ = run_cmd([git_bin, "rev-parse", "HEAD"], cwd=repo_dir, timeout=30)
+        orig_head = out_orig.decode("ascii", errors="ignore").strip() if rc_orig == 0 and out_orig.strip() else "HEAD"
+        rc_cnt, out_cnt, _, _, _ = run_cmd([git_bin, "rev-list", "--no-merges", "--count", orig_head], cwd=repo_dir, timeout=60)
+        total_nonmerge = int(out_cnt.decode("ascii", errors="ignore").strip() or "0") if rc_cnt == 0 else 0
+        if replay_windows <= 1 or total_nonmerge <= replay_commits * 2:
+            skip_offsets = [0]
+        else:
+            step = max(replay_commits, (total_nonmerge - replay_commits) // replay_windows)
+            skip_offsets = sorted({min(i * step, max(0, total_nonmerge - replay_commits)) for i in range(replay_windows)})
+
+        rep_attempted = 0
         rep_pass = 0
         rep_fail = 0
         rep_git_parity_noncanon = 0
         rep_git_also_failed = 0
         current_head = ""
 
-        for c_oid in replay_oids:
-            rc_p, out_p, _, _, _ = run_cmd([git_bin, "rev-list", "--parents", "-n", "1", c_oid], cwd=repo_dir, timeout=30)
-            parts = out_p.decode("ascii", errors="ignore").strip().split()
-            if rc_p != 0 or len(parts) != 2:
-                continue  # skip root commit or unexpected parent count
-            p_oid = parts[1]
-
-            if current_head != p_oid:
-                run_cmd([git_bin, "checkout", "--detach", "--force", p_oid], cwd=repo_dir, timeout=cmd_timeout)
-                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
-                current_head = p_oid
-
-            rc_t, out_t, _, _, _ = run_cmd([git_bin, "rev-parse", f"{c_oid}^{{tree}}"], cwd=repo_dir, timeout=30)
-            expected_tree = out_t.decode("ascii", errors="ignore").strip()
-            rc_d, patch_bytes, _, _, _ = run_cmd(
-                [git_bin, "diff", "--binary", "--full-index", p_oid, c_oid], cwd=repo_dir, timeout=cmd_timeout
-            )
-            if rc_t != 0 or rc_d != 0:
-                current_head = ""
-                continue
-
-            # Extract author/committer metadata + raw commit message
-            rc_meta, meta_out, _, _, _ = run_cmd(
-                [git_bin, "show", "-s", "--date=raw", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%B", c_oid],
+        for skip_off in skip_offsets:
+            # Fast topological slice without `--reverse` in rev-list (avoids full-history walk),
+            # then reverse in Python for forward `(parent -> child)` chronological replay.
+            # Always query `orig_head` because previous windows mutate detached `HEAD`.
+            rc_rlist, out_rlist, _, _, _ = run_cmd(
+                [
+                    git_bin,
+                    "rev-list",
+                    "--topo-order",
+                    "--no-merges",
+                    f"--skip={skip_off}",
+                    f"--max-count={replay_commits + 20}",
+                    "--format=%H %P|%T",
+                    orig_head,
+                ],
                 cwd=repo_dir,
-                timeout=30,
+                timeout=120,
             )
-            meta_parts = meta_out.split(b"\x00", 6)
-            if rc_meta != 0 or len(meta_parts) < 7:
-                current_head = ""
-                continue
-            commit_env = {
-                "GIT_AUTHOR_NAME": meta_parts[0].decode("utf-8", errors="replace") or "Author",
-                "GIT_AUTHOR_EMAIL": meta_parts[1].decode("utf-8", errors="replace") or "a@example.com",
-                "GIT_AUTHOR_DATE": meta_parts[2].decode("ascii", errors="ignore").strip() or "1700000000 +0000",
-                "GIT_COMMITTER_NAME": meta_parts[3].decode("utf-8", errors="replace") or "Committer",
-                "GIT_COMMITTER_EMAIL": meta_parts[4].decode("utf-8", errors="replace") or "c@example.com",
-                "GIT_COMMITTER_DATE": meta_parts[5].decode("ascii", errors="ignore").strip() or "1700000000 +0000",
-            }
-            commit_msg = meta_parts[6] if meta_parts[6].strip() else b"replay commit\n"
+            window_commits: List[Tuple[str, str, str]] = []
+            if rc_rlist == 0:
+                for line in out_rlist.decode("ascii", errors="ignore").splitlines():
+                    if line.startswith("commit ") or "|" not in line:
+                        continue
+                    left, tree_oid = line.split("|", 1)
+                    parts = left.strip().split()
+                    if len(parts) == 2:
+                        window_commits.append((parts[0], parts[1], tree_oid.strip()))
+            window_commits = window_commits[:replay_commits]
+            window_commits.reverse()
+            rep_attempted += len(window_commits)
 
-            if patch_bytes:
-                ra_rc, ra_out, ra_err, _, ra_to = run_cmd(
-                    [rgit_bin, "apply", "--index"],
+            for c_oid, p_oid, expected_tree in window_commits:
+                if current_head != p_oid:
+                    run_cmd([git_bin, "checkout", "--detach", "--force", p_oid], cwd=repo_dir, timeout=cmd_timeout)
+                    run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                    current_head = p_oid
+
+                rc_d, patch_bytes, _, _, _ = run_cmd(
+                    [git_bin, "diff", "--binary", "--full-index", p_oid, c_oid], cwd=repo_dir, timeout=cmd_timeout
+                )
+                if rc_d != 0:
+                    current_head = ""
+                    continue
+
+                # Extract author/committer metadata + raw commit message
+                rc_meta, meta_out, _, _, _ = run_cmd(
+                    [git_bin, "show", "-s", "--date=raw", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%B", c_oid],
                     cwd=repo_dir,
-                    stdin_bytes=patch_bytes,
-                    timeout=cmd_timeout,
+                    timeout=30,
                 )
-            else:
-                ra_rc, ra_out, ra_err, ra_to = 0, b"", b"", False
+                meta_parts = meta_out.split(b"\x00", 6)
+                if rc_meta != 0 or len(meta_parts) < 7:
+                    current_head = ""
+                    continue
+                commit_env = {
+                    "GIT_AUTHOR_NAME": meta_parts[0].decode("utf-8", errors="replace") or "Author",
+                    "GIT_AUTHOR_EMAIL": meta_parts[1].decode("utf-8", errors="replace") or "a@example.com",
+                    "GIT_AUTHOR_DATE": meta_parts[2].decode("ascii", errors="ignore").strip() or "1700000000 +0000",
+                    "GIT_COMMITTER_NAME": meta_parts[3].decode("utf-8", errors="replace") or "Committer",
+                    "GIT_COMMITTER_EMAIL": meta_parts[4].decode("utf-8", errors="replace") or "c@example.com",
+                    "GIT_COMMITTER_DATE": meta_parts[5].decode("ascii", errors="ignore").strip() or "1700000000 +0000",
+                }
+                commit_msg = meta_parts[6] if meta_parts[6].strip() else b"replay commit\n"
 
-            if ra_to or ra_rc != 0:
-                # Cross-check with git 2.56.1 from clean P
-                run_cmd([git_bin, "reset", "--hard", p_oid], cwd=repo_dir, timeout=cmd_timeout)
-                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
-                ga_rc, ga_out, ga_err, _, _ = run_cmd(
-                    [git_bin, "apply", "--index"],
-                    cwd=repo_dir,
-                    stdin_bytes=patch_bytes,
-                    timeout=cmd_timeout,
-                )
-                if ga_rc == 0:
-                    rep_fail += 1
-                    record_bug(
-                        "commit_replay_apply",
-                        "rgit_apply_failed_git_succeeded" if not ra_to else "rgit_timeout",
-                        ra_rc,
-                        ga_rc,
-                        ra_out,
-                        ga_out,
-                        ra_err,
-                        ga_err,
-                        sub_id=c_oid,
-                        repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index",
-                    )
-                else:
-                    rep_git_also_failed += 1
-                # Resync to C
-                run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=repo_dir, timeout=cmd_timeout)
-                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
-                current_head = c_oid
-                continue
-
-            rc_rc, rc_out, rc_err, _, rc_to = run_cmd(
-                [rgit_bin, "commit", "--allow-empty", "-F", "-"],
-                cwd=repo_dir,
-                stdin_bytes=commit_msg,
-                env=commit_env,
-                timeout=cmd_timeout,
-            )
-            if rc_to or rc_rc != 0:
-                rep_fail += 1
-                record_bug(
-                    "commit_replay_commit",
-                    "rgit_commit_failed" if not rc_to else "rgit_timeout",
-                    rc_rc,
-                    0,
-                    rc_out,
-                    b"",
-                    rc_err,
-                    b"",
-                    sub_id=c_oid,
-                    repro_cmd=f"rgit commit --allow-empty (replaying {c_oid})",
-                )
-                run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=repo_dir, timeout=cmd_timeout)
-                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
-                current_head = c_oid
-                continue
-
-            act_rc, act_out, act_err, _, act_to = run_cmd([git_bin, "rev-parse", "HEAD^{tree}"], cwd=repo_dir, timeout=30)
-            actual_tree = act_out.decode("ascii", errors="ignore").strip() if act_rc == 0 and not act_to else ""
-            if actual_tree and actual_tree == expected_tree:
-                rep_pass += 1
-                current_head = c_oid
-            else:
-                # Cross-check with git 2.56.1 apply + write-tree from clean P
-                diff_stat_out = b""
-                if actual_tree:
-                    _, diff_stat_out, _, _, _ = run_cmd(
-                        [git_bin, "diff", "--name-status", expected_tree, actual_tree], cwd=repo_dir, timeout=60
-                    )
-                run_cmd([git_bin, "reset", "--hard", p_oid], cwd=repo_dir, timeout=cmd_timeout)
-                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
                 if patch_bytes:
-                    ga_rc, _, _, _, _ = run_cmd(
-                        [git_bin, "apply", "--index"],
+                    ra_rc, ra_out, ra_err, _, ra_to = run_cmd(
+                        [rgit_bin, "apply", "--index"],
                         cwd=repo_dir,
                         stdin_bytes=patch_bytes,
                         timeout=cmd_timeout,
                     )
                 else:
-                    ga_rc = 0
-                gt_rc, gt_out, _, _, _ = run_cmd([git_bin, "write-tree"], cwd=repo_dir, timeout=60)
-                git_tree = gt_out.decode("ascii", errors="ignore").strip() if ga_rc == 0 and gt_rc == 0 else ""
+                    ra_rc, ra_out, ra_err, ra_to = 0, b"", b"", False
 
-                if actual_tree and git_tree and git_tree == actual_tree:
-                    rep_git_parity_noncanon += 1
-                    rep_pass += 1
-                else:
+                if ra_to or ra_rc != 0:
+                    # Cross-check with git 2.56.1 from clean P
+                    run_cmd([git_bin, "reset", "--hard", p_oid], cwd=repo_dir, timeout=cmd_timeout)
+                    run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                    ga_rc, ga_out, ga_err, _, _ = run_cmd(
+                        [git_bin, "apply", "--index"],
+                        cwd=repo_dir,
+                        stdin_bytes=patch_bytes,
+                        timeout=cmd_timeout,
+                    )
+                    if ga_rc == 0:
+                        rep_fail += 1
+                        record_bug(
+                            "commit_replay_apply",
+                            "rgit_apply_failed_git_succeeded" if not ra_to else "rgit_timeout",
+                            ra_rc,
+                            ga_rc,
+                            ra_out,
+                            ga_out,
+                            ra_err,
+                            ga_err,
+                            sub_id=c_oid,
+                            repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index",
+                        )
+                    else:
+                        rep_git_also_failed += 1
+                    # Resync to C
+                    run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=repo_dir, timeout=cmd_timeout)
+                    run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                    current_head = c_oid
+                    continue
+
+                rc_rc, rc_out, rc_err, _, rc_to = run_cmd(
+                    [rgit_bin, "commit", "--allow-empty", "-F", "-"],
+                    cwd=repo_dir,
+                    stdin_bytes=commit_msg,
+                    env=commit_env,
+                    timeout=cmd_timeout,
+                )
+                if rc_to or rc_rc != 0:
                     rep_fail += 1
                     record_bug(
-                        "commit_replay_tree",
-                        "head_tree_rev_parse_failed" if not actual_tree else "tree_mismatch_vs_git",
-                        act_rc,
+                        "commit_replay_commit",
+                        "rgit_commit_failed" if not rc_to else "rgit_timeout",
+                        rc_rc,
                         0,
-                        f"rgit_tree={actual_tree}\ndiff:\n".encode() + diff_stat_out,
-                        f"expected_tree={expected_tree} git_apply_tree={git_tree}".encode(),
-                        rgit_err=act_err,
-                        repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index && rgit commit",
+                        rc_out,
+                        b"",
+                        rc_err,
+                        b"",
                         sub_id=c_oid,
+                        repro_cmd=f"rgit commit --allow-empty (replaying {c_oid})",
                     )
-                # Resync to ground truth C
-                run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=repo_dir, timeout=cmd_timeout)
-                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
-                current_head = c_oid
+                    run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=repo_dir, timeout=cmd_timeout)
+                    run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                    current_head = c_oid
+                    continue
+
+                act_rc, act_out, act_err, _, act_to = run_cmd([git_bin, "rev-parse", "HEAD^{tree}"], cwd=repo_dir, timeout=30)
+                actual_tree = act_out.decode("ascii", errors="ignore").strip() if act_rc == 0 and not act_to else ""
+                if actual_tree and actual_tree == expected_tree:
+                    rep_pass += 1
+                    current_head = c_oid
+                else:
+                    # Cross-check with git 2.56.1 apply + write-tree from clean P
+                    diff_raw_out = b""
+                    if actual_tree:
+                        _, diff_raw_out, _, _, _ = run_cmd(
+                            [git_bin, "diff-tree", "-r", "--raw", expected_tree, actual_tree], cwd=repo_dir, timeout=60
+                        )
+                    run_cmd([git_bin, "reset", "--hard", p_oid], cwd=repo_dir, timeout=cmd_timeout)
+                    run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                    if patch_bytes:
+                        ga_rc, _, _, _, _ = run_cmd(
+                            [git_bin, "apply", "--index"],
+                            cwd=repo_dir,
+                            stdin_bytes=patch_bytes,
+                            timeout=cmd_timeout,
+                        )
+                    else:
+                        ga_rc = 0
+                    gt_rc, gt_out, _, _, _ = run_cmd([git_bin, "write-tree"], cwd=repo_dir, timeout=60)
+                    git_tree = gt_out.decode("ascii", errors="ignore").strip() if ga_rc == 0 and gt_rc == 0 else ""
+
+                    if actual_tree and git_tree and git_tree == actual_tree:
+                        rep_git_parity_noncanon += 1
+                        rep_pass += 1
+                    else:
+                        rep_fail += 1
+                        record_bug(
+                            "commit_replay_tree",
+                            "head_tree_rev_parse_failed" if not actual_tree else "tree_mismatch_vs_git",
+                            act_rc,
+                            0,
+                            f"rgit_tree={actual_tree}\ndiff-tree:\n".encode() + diff_raw_out,
+                            f"expected_tree={expected_tree} git_apply_tree={git_tree}".encode(),
+                            rgit_err=act_err,
+                            repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index && rgit commit",
+                            sub_id=c_oid,
+                        )
+                    # Resync to ground truth C
+                    run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=repo_dir, timeout=cmd_timeout)
+                    run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                    current_head = c_oid
+
+            # End-of-window integrity checkpoint (status parity after cumulative rgit commits)
+            if window_commits:
+                gs_rc, gs_out, _, _, gs_to = run_cmd([git_bin, "status", "--porcelain=v2"], cwd=repo_dir, timeout=60)
+                rs_rc, rs_out, rs_err, _, rs_to = run_cmd([rgit_bin, "status", "--porcelain=v2"], cwd=repo_dir, timeout=60)
+                if not gs_to and (rs_to or gs_rc != rs_rc or gs_out != rs_out):
+                    rep_fail += 1
+                    record_bug(
+                        "commit_replay_checkpoint",
+                        "rgit_timeout" if rs_to else ("exit_code_mismatch" if gs_rc != rs_rc else "status_mismatch"),
+                        rs_rc,
+                        gs_rc,
+                        rs_out,
+                        gs_out,
+                        rs_err,
+                        b"",
+                        sub_id=f"skip={skip_off}",
+                        repro_cmd="rgit status --porcelain=v2",
+                    )
 
         checks["commit_replay"] = {
-            "status": "skip" if not replay_oids else ("pass" if rep_fail == 0 else "fail"),
-            "attempted": len(replay_oids),
+            "status": "skip" if rep_attempted == 0 else ("pass" if rep_fail == 0 else "fail"),
+            "windows": len(skip_offsets),
+            "attempted": rep_attempted,
             "passed": rep_pass,
             "failed": rep_fail,
             "git_parity_noncanonical": rep_git_parity_noncanon,
@@ -824,14 +1259,27 @@ def main() -> int:
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp/corpus-audit-work"))
     parser.add_argument("--smoke-only", action="store_true", help="Only run repos marked smoke=true")
     parser.add_argument("--repos", default="", help="Optional comma-separated subset of repo slugs")
-    parser.add_argument("--replay-commits", type=int, default=50, help="Recent non-merge commits to replay per repo")
-    parser.add_argument("--merge-samples", type=int, default=15, help="Recent 2-parent merges to test per repo")
+    parser.add_argument("--replay-commits", type=int, default=None, help="Non-merge commits to replay per window (default 50, --deep 150)")
+    parser.add_argument("--replay-windows", type=int, default=None, help="Stratified historical starting points per repo (default 1, --deep 4)")
+    parser.add_argument("--merge-samples", type=int, default=None, help="Recent 2-parent merges to test per repo (default 15, --deep 40)")
+    parser.add_argument("--fuzz-cli-cases", type=int, default=None, help="Seeded CLI differential fuzz cases per repo (default 40, --deep 120, 0=off)")
+    parser.add_argument("--fuzz-seed", type=int, default=42, help="Base seed for CLI differential fuzzer")
+    parser.add_argument("--deep", action="store_true", help="Enable deep mode (4 replay windows x 150 commits, 40 merges, 120 CLI fuzz cases)")
     parser.add_argument("--cmd-timeout", type=int, default=300, help="Per-command timeout in seconds")
     parser.add_argument("--resume", action="store_true", help="Skip repos already in shard results JSONL")
     parser.add_argument("--keep-failed-repos", action="store_true", help="Keep repo dir on disk when bugs are found")
     parser.add_argument("--print-shards", action="store_true", help="Print shard assignment and exit")
     parser.add_argument("--allow-any-git-version", action="store_true", help="Local dry-run escape hatch only")
     args = parser.parse_args()
+
+    if args.replay_commits is None:
+        args.replay_commits = 150 if args.deep else 50
+    if args.replay_windows is None:
+        args.replay_windows = 4 if args.deep else 1
+    if args.merge_samples is None:
+        args.merge_samples = 40 if args.deep else 15
+    if args.fuzz_cli_cases is None:
+        args.fuzz_cli_cases = 120 if args.deep else 40
 
     if not args.manifest.exists():
         print(f"ERROR: manifest not found: {args.manifest}", file=sys.stderr)
@@ -885,8 +1333,12 @@ def main() -> int:
         "rgit_version": rgit_ver,
         "hostname": socket.gethostname(),
         "platform": platform.platform(),
+        "deep_mode": args.deep,
         "replay_commits": args.replay_commits,
+        "replay_windows": args.replay_windows,
         "merge_samples": args.merge_samples,
+        "fuzz_cli_cases": args.fuzz_cli_cases,
+        "fuzz_seed": args.fuzz_seed,
         "assigned_repos": len(shards[args.shard]),
         "skipped_resumed": len(completed_slugs),
         "started_at": utc_now(),
@@ -912,7 +1364,10 @@ def main() -> int:
             rgit_bin=args.rgit,
             work_dir=args.work_dir,
             replay_commits=args.replay_commits,
+            replay_windows=args.replay_windows,
             merge_samples=args.merge_samples,
+            fuzz_cli_cases=args.fuzz_cli_cases,
+            fuzz_seed=args.fuzz_seed,
             cmd_timeout=args.cmd_timeout,
             keep_failed_repos=args.keep_failed_repos,
         )
