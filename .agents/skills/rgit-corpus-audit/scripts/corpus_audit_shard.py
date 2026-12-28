@@ -280,9 +280,7 @@ def audit_repo(
     aux_dir.mkdir(parents=True, exist_ok=True)
 
     t_repo_start = time.monotonic()
-    prior_run_ids = [w.get("run_id") for w in (completed_windows or {}).values() if w.get("run_id")]
-    run_id = prior_run_ids[-1] if prior_run_ids else uuid.uuid4().hex[:12]
-    prior_bug_count = sum(int(w.get("bugs", 0)) for w in (completed_windows or {}).values())
+    run_id = uuid.uuid4().hex[:12]
     checks: Dict[str, Dict[str, Any]] = {}
     bugs: List[Dict[str, Any]] = []
     bugs_lock = threading.Lock()
@@ -948,7 +946,7 @@ def audit_repo(
             }
 
         # 11b) Criss-cross merges (2-parent merges with >= 2 merge-bases)
-        if want_check("crisscross_merge"):
+        if want_check("crisscross_merge") and (window_shards == 1 or window_shard == 0):
             t_cc0 = time.monotonic()
             rc_cc_list, out_cc_list, _, _, _ = run_cmd(
                 [git_bin, "rev-list", "--merges", "--min-parents=2", "--max-parents=2", "-n", "200", "HEAD"],
@@ -1022,7 +1020,7 @@ def audit_repo(
             }
 
         # 11c) Octopus merges (>= 3 parents): show --cc and log -m --stat parity
-        if want_check("octopus_merge"):
+        if want_check("octopus_merge") and (window_shards == 1 or window_shard == 0):
             t_oct0 = time.monotonic()
             rc_oct, out_oct, _, _, _ = run_cmd(
                 [git_bin, "rev-list", "--merges", "--min-parents=3", "-n", "5", "HEAD"],
@@ -1113,6 +1111,17 @@ def audit_repo(
                     rep_fail += int(prev.get("failed", 0))
                     rep_git_parity_noncanon += int(prev.get("git_parity_noncanonical", 0))
                     rep_git_also_failed += int(prev.get("git_also_failed", 0))
+                    for old_evt in prev.get("bug_events") or []:
+                        replayed_evt = dict(old_evt)
+                        replayed_evt["run_id"] = run_id
+                        with bugs_lock:
+                            bugs.append(replayed_evt)
+                        if streaming_bugs_path is not None:
+                            lock = checkpoint_lock or bugs_lock
+                            with lock:
+                                with streaming_bugs_path.open("a", encoding="utf-8") as bf:
+                                    bf.write(json.dumps(replayed_evt) + "\n")
+                                    bf.flush()
                     resumed_win_count += 1
                 else:
                     pending_windows.append((win_idx, win_id, base_ref, skip_off))
@@ -1124,7 +1133,7 @@ def audit_repo(
                 w_fail = 0
                 w_noncanon = 0
                 w_git_also_failed = 0
-                w_bugs = 0
+                w_bug_events: List[Dict[str, Any]] = []
                 w_repo_dir = repo_dir
                 created_clone = False
                 try:
@@ -1132,16 +1141,28 @@ def audit_repo(
                         w_repo_dir = work_dir / f"{safe_name}.__w{win_idx:03d}"
                         if w_repo_dir.exists():
                             shutil.rmtree(w_repo_dir, ignore_errors=True)
-                        c_rc, _, _, _, c_to = run_cmd(
+                        c_rc, _, c_err, _, c_to = run_cmd(
                             [git_bin, "clone", "--shared", "--no-checkout", "--quiet", str(local_bare), str(w_repo_dir)],
                             timeout=max(cmd_timeout, 300),
                         )
                         if c_rc != 0 or c_to:
+                            record_bug(
+                                "commit_replay_window_clone",
+                                "window_clone_timeout" if c_to else "window_clone_failed",
+                                c_rc,
+                                0,
+                                b"",
+                                b"",
+                                c_err,
+                                b"",
+                                sub_id=win_id,
+                                repro_cmd=f"git clone --shared --no-checkout {local_bare} {w_repo_dir}",
+                            )
                             return {
                                 "window_id": win_id,
                                 "attempted": 0,
                                 "passed": 0,
-                                "failed": 0,
+                                "failed": 1,
                                 "git_parity_noncanonical": 0,
                                 "git_also_failed": 0,
                                 "elapsed_sec": round(time.monotonic() - t_w0, 3),
@@ -1234,18 +1255,19 @@ def audit_repo(
                             )
                             if ga_rc == 0:
                                 w_fail += 1
-                                w_bugs += 1
-                                record_bug(
-                                    "commit_replay_apply",
-                                    "rgit_apply_failed_git_succeeded" if not ra_to else "rgit_timeout",
-                                    ra_rc,
-                                    ga_rc,
-                                    ra_out,
-                                    ga_out,
-                                    ra_err,
-                                    ga_err,
-                                    sub_id=c_oid,
-                                    repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index",
+                                w_bug_events.append(
+                                    record_bug(
+                                        "commit_replay_apply",
+                                        "rgit_apply_failed_git_succeeded" if not ra_to else "rgit_timeout",
+                                        ra_rc,
+                                        ga_rc,
+                                        ra_out,
+                                        ga_out,
+                                        ra_err,
+                                        ga_err,
+                                        sub_id=c_oid,
+                                        repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index",
+                                    )
                                 )
                             else:
                                 w_git_also_failed += 1
@@ -1263,18 +1285,19 @@ def audit_repo(
                         )
                         if rc_to or rc_rc != 0:
                             w_fail += 1
-                            w_bugs += 1
-                            record_bug(
-                                "commit_replay_commit",
-                                "rgit_commit_failed" if not rc_to else "rgit_timeout",
-                                rc_rc,
-                                0,
-                                rc_out,
-                                b"",
-                                rc_err,
-                                b"",
-                                sub_id=c_oid,
-                                repro_cmd=f"rgit commit --allow-empty (replaying {c_oid})",
+                            w_bug_events.append(
+                                record_bug(
+                                    "commit_replay_commit",
+                                    "rgit_commit_failed" if not rc_to else "rgit_timeout",
+                                    rc_rc,
+                                    0,
+                                    rc_out,
+                                    b"",
+                                    rc_err,
+                                    b"",
+                                    sub_id=c_oid,
+                                    repro_cmd=f"rgit commit --allow-empty (replaying {c_oid})",
+                                )
                             )
                             run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=w_repo_dir, timeout=cmd_timeout)
                             run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=w_repo_dir, timeout=cmd_timeout)
@@ -1311,17 +1334,18 @@ def audit_repo(
                                 w_pass += 1
                             else:
                                 w_fail += 1
-                                w_bugs += 1
-                                record_bug(
-                                    "commit_replay_tree",
-                                    "head_tree_rev_parse_failed" if not actual_tree else "tree_mismatch_vs_git",
-                                    act_rc,
-                                    0,
-                                    f"rgit_tree={actual_tree}\ndiff-tree:\n".encode() + diff_raw_out,
-                                    f"expected_tree={expected_tree} git_apply_tree={git_tree}".encode(),
-                                    rgit_err=act_err,
-                                    repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index && rgit commit",
-                                    sub_id=c_oid,
+                                w_bug_events.append(
+                                    record_bug(
+                                        "commit_replay_tree",
+                                        "head_tree_rev_parse_failed" if not actual_tree else "tree_mismatch_vs_git",
+                                        act_rc,
+                                        0,
+                                        f"rgit_tree={actual_tree}\ndiff-tree:\n".encode() + diff_raw_out,
+                                        f"expected_tree={expected_tree} git_apply_tree={git_tree}".encode(),
+                                        rgit_err=act_err,
+                                        repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index && rgit commit",
+                                        sub_id=c_oid,
+                                    )
                                 )
                             run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=w_repo_dir, timeout=cmd_timeout)
                             run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=w_repo_dir, timeout=cmd_timeout)
@@ -1333,18 +1357,19 @@ def audit_repo(
                         rs_rc, rs_out, rs_err, _, rs_to = run_cmd([rgit_bin, "status", "--porcelain=v2"], cwd=w_repo_dir, timeout=60)
                         if not gs_to and (rs_to or gs_rc != rs_rc or gs_out != rs_out):
                             w_fail += 1
-                            w_bugs += 1
-                            record_bug(
-                                "commit_replay_checkpoint",
-                                "rgit_timeout" if rs_to else ("exit_code_mismatch" if gs_rc != rs_rc else "status_mismatch"),
-                                rs_rc,
-                                gs_rc,
-                                rs_out,
-                                gs_out,
-                                rs_err,
-                                b"",
-                                sub_id=win_id,
-                                repro_cmd="rgit status --porcelain=v2",
+                            w_bug_events.append(
+                                record_bug(
+                                    "commit_replay_checkpoint",
+                                    "rgit_timeout" if rs_to else ("exit_code_mismatch" if gs_rc != rs_rc else "status_mismatch"),
+                                    rs_rc,
+                                    gs_rc,
+                                    rs_out,
+                                    gs_out,
+                                    rs_err,
+                                    b"",
+                                    sub_id=win_id,
+                                    repro_cmd="rgit status --porcelain=v2",
+                                )
                             )
 
                     w_summary = {
@@ -1354,7 +1379,8 @@ def audit_repo(
                         "attempted": w_attempted,
                         "passed": w_pass,
                         "failed": w_fail,
-                        "bugs": w_bugs,
+                        "bugs": len(w_bug_events),
+                        "bug_events": w_bug_events,
                         "git_parity_noncanonical": w_noncanon,
                         "git_also_failed": w_git_also_failed,
                         "elapsed_sec": round(time.monotonic() - t_w0, 3),
@@ -1395,7 +1421,7 @@ def audit_repo(
                     rep_git_also_failed += ws["git_also_failed"]
 
             checks["commit_replay"] = {
-                "status": "skip" if rep_attempted == 0 else ("pass" if rep_fail == 0 else "fail"),
+                "status": "fail" if rep_fail > 0 else ("skip" if rep_attempted == 0 else "pass"),
                 "windows": len(my_window_specs),
                 "windows_resumed": resumed_win_count,
                 "attempted": rep_attempted,
@@ -1406,8 +1432,7 @@ def audit_repo(
                 "elapsed_sec": round(time.monotonic() - t_rep0, 3),
             }
 
-        total_repo_bugs = len(bugs) + prior_bug_count
-        overall_status = "fail" if total_repo_bugs > 0 else "pass"
+        overall_status = "fail" if bugs else "pass"
         return (
             {
                 "run_id": run_id,
@@ -1419,7 +1444,7 @@ def audit_repo(
                 "clone_sec": round(clone_sec, 3),
                 "total_sec": round(time.monotonic() - t_repo_start, 3),
                 "checks": checks,
-                "bug_count": total_repo_bugs,
+                "bug_count": len(bugs),
                 "ts": utc_now(),
             },
             bugs,
@@ -1633,7 +1658,7 @@ def main() -> int:
                 rf.write(json.dumps(res) + "\n")
                 rf.flush()
             done_count += 1
-            total_bugs += len(repo_bugs)
+            total_bugs += res["bug_count"]
             print(
                 f"[shard {effective_shard:02d}] ({done_count}/{len(my_repos)}) {res['repo']} "
                 f"status={res['status']} bugs={res['bug_count']} time={res['total_sec']}s",

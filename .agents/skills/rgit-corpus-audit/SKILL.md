@@ -144,7 +144,7 @@ python3 .agents/skills/rgit-corpus-audit/scripts/cli_diff_fuzz.py \
 
 ## Phase 3: TTL Roll Procedure (If a Shard Approaches Sandbox TTL)
 
-1. Download `/tmp/corpus-audit-out/shard_<K>_{meta.json,results.jsonl,bugs.jsonl}` from the expiring sandbox.
+1. Download `/tmp/corpus-audit-out/shard_<K>_{meta.json,results.jsonl,bugs.jsonl,windows.jsonl}` from the expiring sandbox.
 2. Delete the expiring sandbox and `fork_sandbox` a fresh replacement from the stopped golden base.
 3. Upload the partial `shard_<K>_*.jsonl` files into `/tmp/corpus-audit-out/` and re-launch with `--resume`.
 
