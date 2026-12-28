@@ -14,7 +14,8 @@ Run a clean-room differential audit of release `rgit` against **`git version 2.5
 ## Files
 
 - [corpus_manifest.json](scripts/corpus_manifest.json) — 82 stratified public GitHub repos (~36.2 GB total, 5 `smoke: true` repos covering all 5 categories).
-- [corpus_audit_shard.py](scripts/corpus_audit_shard.py) — Per-sandbox shard runner with deterministic LPT bin-packing by `size_mb_est`, 12 differential check suites, append-only JSONL logging (`run_id`-tagged), immediate cleanup, and `--resume`.
+- [corpus_audit_shard.py](scripts/corpus_audit_shard.py) — Per-sandbox shard runner with deterministic LPT bin-packing by `size_mb_est`, read/storage checks (including full-repo `verify-pack` and side-by-side `pack-objects --revs` vs. `git 2.56.1`), stratified multi-starting-point forward commit replay (`--deep`), 2-parent/criss-cross/octopus merge checks, seeded CLI argument fuzzing, immediate cleanup, and `--resume`.
+- [cli_diff_fuzz.py](scripts/cli_diff_fuzz.py) — Seeded CLI differential argument fuzzer (standalone or invoked per-repo by `corpus_audit_shard.py`) enforcing zero crashes/panics, 2 MiB streaming output cap + 15s timeout, valid-boundary parity, and clean invalid-argument rejection.
 - [aggregate_corpus.py](scripts/aggregate_corpus.py) — Merges `shard_*` JSONL outputs, filters stale bugs from superseded repo runs, deduplicates into root-cause clusters by `(check, signature)`, and writes `corpus-summary.{md,json}`.
 
 ## Phase 1: Build Golden Base Sandbox (1 `small` sandbox)
@@ -49,7 +50,7 @@ sudo cp /home/user/rgit/target/release/rgit /usr/local/bin/rgit
 
 # 4. Stage audit harness & clean cargo build scratch
 mkdir -p /home/user/corpus-audit /tmp/corpus-audit-out /tmp/corpus-audit-work
-cp /home/user/rgit/.agents/skills/rgit-corpus-audit/scripts/{corpus_manifest.json,corpus_audit_shard.py,aggregate_corpus.py} /home/user/corpus-audit/
+cp /home/user/rgit/.agents/skills/rgit-corpus-audit/scripts/{corpus_manifest.json,corpus_audit_shard.py,cli_diff_fuzz.py,aggregate_corpus.py} /home/user/corpus-audit/
 chmod +x /home/user/corpus-audit/*.py
 rm -rf /home/user/rgit/target
 
@@ -96,6 +97,28 @@ python3 /home/user/corpus-audit/corpus_audit_shard.py \
 ```
 
 Delete each worker sandbox as soon as its shard finishes and its `/tmp/corpus-audit-out/shard_<K>_{meta.json,results.jsonl,bugs.jsonl}` files are downloaded locally.
+
+### Option C: Deep Mode (`--deep`, Multi-Starting-Point Replay + Expanded Merges + Heavy CLI Fuzz)
+
+Add `--deep` to run 4 stratified historical replay windows × 150 commits (600 commits/repo across epochs using fast `--topo-order --skip` slicing), 40 2-parent merges + criss-cross/octopus merge checks, and 120 seeded CLI differential fuzz cases per repo:
+
+```bash
+python3 /home/user/corpus-audit/corpus_audit_shard.py \
+  --manifest /home/user/corpus-audit/corpus_manifest.json \
+  --deep --shard "$K" --num-shards 10 --workers 2 \
+  --rgit /usr/local/bin/rgit \
+  --out-dir /tmp/corpus-audit-out \
+  --work-dir /tmp/corpus-audit-work
+```
+
+### Standalone CLI Differential Argument Fuzzer
+
+Run `cli_diff_fuzz.py` directly against any local Git repository to fuzz valid boundary args and adversarial/invalid parameters with a 2 MiB output cap and 15s per-case timeout:
+
+```bash
+python3 .agents/skills/rgit-corpus-audit/scripts/cli_diff_fuzz.py \
+  --repo /path/to/repo --rgit /path/to/rgit --seed 42 --cases 100
+```
 
 ## Phase 3: TTL Roll Procedure (If a Shard Approaches Sandbox TTL)
 
