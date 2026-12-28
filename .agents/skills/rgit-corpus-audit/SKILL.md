@@ -111,6 +111,28 @@ python3 /home/user/corpus-audit/corpus_audit_shard.py \
   --work-dir /tmp/corpus-audit-work
 ```
 
+### Option D: Single Mega-Repo 100k Commit Sweep (`--local-bare` + Intra-Repo Window Sharding)
+
+For a 10-sandbox 100k sweep against a pre-cloned bare mega-repo (such as Linux at `/home/user/linux.git`), use `--local-bare` (clones via `git clone --shared --no-checkout` with zero packfile duplication), `--window-shard K --window-shards 10` (partitions replay windows and merge samples across all 10 sandboxes, running `--workers 2` parallel window clones per sandbox), `--skip-read-checks` on shards `1..9` (so only Shard 0 runs `fsck`, `pack-objects --revs`, `archive`, and `cli_diff_fuzz`), optional `--window-refs` (comma-separated epoch tags to avoid deep `--skip` overhead), and per-window checkpointing in `shard_<K>_windows.jsonl` for idempotent `--resume` across TTL rolls:
+
+```bash
+# Shard 0 (read/storage/fuzzer checks + 10 replay windows x 1000 commits + merge slice)
+python3 /home/user/corpus-audit/corpus_audit_shard.py \
+  --local-bare /home/user/linux.git --repo-slug torvalds/linux \
+  --window-shard 0 --window-shards 10 --workers 2 \
+  --replay-windows 100 --replay-commits 1000 --merge-samples 250 \
+  --fuzz-cli-cases 120 --rgit /usr/local/bin/rgit \
+  --out-dir /tmp/corpus-audit-out --work-dir /tmp/corpus-audit-work
+
+# Shards K=1..9 (disjoint replay windows + merge slice only; --skip-read-checks)
+python3 /home/user/corpus-audit/corpus_audit_shard.py \
+  --local-bare /home/user/linux.git --repo-slug torvalds/linux \
+  --window-shard "$K" --window-shards 10 --workers 2 \
+  --replay-windows 100 --replay-commits 1000 --merge-samples 250 \
+  --skip-read-checks --rgit /usr/local/bin/rgit \
+  --out-dir /tmp/corpus-audit-out --work-dir /tmp/corpus-audit-work
+```
+
 ### Standalone CLI Differential Argument Fuzzer
 
 Run `cli_diff_fuzz.py` directly against any local Git repository to fuzz valid boundary args and adversarial/invalid parameters with a 2 MiB output cap and 15s per-case timeout:
@@ -122,7 +144,7 @@ python3 .agents/skills/rgit-corpus-audit/scripts/cli_diff_fuzz.py \
 
 ## Phase 3: TTL Roll Procedure (If a Shard Approaches Sandbox TTL)
 
-1. Download `/tmp/corpus-audit-out/shard_<K>_{meta.json,results.jsonl,bugs.jsonl}` from the expiring sandbox.
+1. Download `/tmp/corpus-audit-out/shard_<K>_{meta.json,results.jsonl,bugs.jsonl,windows.jsonl}` from the expiring sandbox.
 2. Delete the expiring sandbox and `fork_sandbox` a fresh replacement from the stopped golden base.
 3. Upload the partial `shard_<K>_*.jsonl` files into `/tmp/corpus-audit-out/` and re-launch with `--resume`.
 
