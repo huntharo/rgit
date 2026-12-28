@@ -477,13 +477,14 @@ empty ancestors under the same rules as a branch switch.
 `--check` are read-only unless paired with `--apply`. `--allow-empty` accepts
 input with no patches. `--recount` derives hunk sizes from the body.
 `--binary` and `--allow-binary-replacement` are accepted for compatibility.
-`apply` streams Git file sections from stdin and named files. Each section
-and decoded binary payload is limited to 128 MiB. Traditional unified diffs
-without Git headers share one section. The input and the transaction's
-retained blobs each have a 256 MiB aggregate budget. A section can contain
-up to one million lines, including an unterminated final line. The parser
-charges file and hunk records against a shared one-million-record limit as
-it reads them. Mail input retains its 128 MiB limit.
+`apply` reads stdin and named files in 8 MiB batches, retaining a partial
+Git file section across reads (PWR-1097). The aggregate input and the
+transaction's retained file images each have a separate 1 GiB limit.
+Each preimage or postimage is limited to 256 MiB. A binary section may use
+768 MiB for both directions and base85 framing. Text sections retain the
+128 MiB and one-million-line limits, including an unterminated final line.
+Traditional unified diffs without Git headers share one section. File and
+hunk records share a one-million-record limit. Mail input stays at 128 MiB.
 
 `apply --include=<pattern>` and `--exclude=<pattern>` select whole file
 patches in argument order (PWR-1073). The first match wins. An unmatched
@@ -839,6 +840,14 @@ signature contract.
 | `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar applies `tar.umask` (default `0002`, or `user` on Unix) to directories and regular files, keeping symlinks at `0777`. The Unix CLI captures the user mask at startup. Library callers must supply `ArchiveOptions.user_umask` for `user`, or archiving fails. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
+Local `archive` streams tar, gzip and ZIP to stdout or a locked output
+file (PWR-1096). A late read or write error can leave a partial stdout
+stream. With `-o`, the complete file replaces the destination by atomic
+rename after a final check under the lock. Memory includes individual
+member data. ZIP spools its central directory and uses UTC for DOS
+timestamps and Unix headers for non-ASCII names. These headers and the
+DEFLATE bytes can differ from C Git. ZIP field widths still apply.
+
 Numeric `blame -L` ranges also accept `start,+count` and `start,-count`.
 Both count the starting line. The latter walks toward the start of the file.
 
@@ -939,7 +948,7 @@ from C Git. Each marking invocation accepts one revision.
 | Invocation | Contract |
 | --- | --- |
 | `apply -3\|--3way [--index\|--cached] [-R] [--check] [<patch>...]` | Three-way apply. See [apply --3way](#apply---3way-pwr-599). |
-| `apply [--check] [--stat] [--numstat] [--summary] [--apply] [--index\|--cached\|-N] [-R] [-p<n>] [--directory=<dir>] [--include=<pattern>\|--exclude=<pattern>]... [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. See [apply options](#apply-options-pwr-658). |
+| `apply [--check] [--stat] [--numstat] [--summary] [--apply] [--index\|--cached\|-N] [-R] [-p<n>] [--directory=<dir>] [--include=<pattern>\|--exclude=<pattern>]... [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, binary copies, executable mode, and symlink targets. See [apply options](#apply-options-pwr-658). |
 | `format-patch [-o <dir>\|--stdout] [-<n>] [-n\|-N] [--cover-letter] [-v <n>] [--subject-prefix=<p>] [--rfc] [--in-reply-to=<id>] [--thread[=shallow\|deep]\|--no-thread] [-s] [--base=<commit>] [--zero-commit] [--no-stat] [--[no-]signature[=<s>]] [<base>..<tip>\|<revision>]` | Emit UTF-8 patch mail for linear history (see [patch mail series](#patch-mail-series)). By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
 | `am [-3] [--whitespace=<action>] [--keep-cr] [--scissors] [-s] [-m] [--empty=(drop\|keep\|stop)] [--continue\|--skip\|--abort\|--allow-empty] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages, on files refs and reftable, SHA-1 and SHA-256, from a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. See [patch mail series](#patch-mail-series). |
 | `grep [--[no-]recurse-submodules] [-p\|--show-function] [-W\|--function-context] [-n] [--column] [-o] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-G\|-E\|-P] [--all-match] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, 128 on a search or repository error, and 129 on CLI option/usage errors. |
@@ -1233,13 +1242,14 @@ PWR-488 adds one byte-preserving pathspec engine (`rgit-core::pathspec`) for
 - **Tree walks.** `log` and tree diffs also match a glob against the rest of a
   path whose leading directories equal the pattern's leading bytes, as C Git's
   tree walk does.
-- **Historic file modes (PWR-880).** Readers, including blame, diff,
-  checkout and merge, accept regular tree modes `100000` through `100777`
-  in octal. Only owner execute selects `100755`. All others become `100644`,
-  including early Linux's `100664`. This leaves existing object bytes intact.
-  Writers still emit canonical modes. Normal reads reject special permission
-  bits, unknown types, malformed digits and zero padding even where C Git
-  tolerates them. A directory is stored as `40000` and displayed as `040000`.
+- **Historic file modes (PWR-880, PWR-1093).** Repository readers accept
+  octal modes with leading zeroes or extra permission bits. The file type
+  selects directories, symlinks, gitlinks or regular files. Only the owner
+  execute bit selects `100755` for a regular file. For example, `100664`
+  reads as `100644`, and `040000` names a directory. Malformed digits,
+  overflow and unknown types still fail. Reads and repacking preserve
+  stored bytes and IDs. New trees use canonical modes, the kernel parser
+  stays strict and `fsck` checks the original spelling.
 - **ls-tree** accepts only literal items with `top` and `literal` magic; glob
   characters are literal and other magic refuses with C Git's wording.
   A trailing slash, dot or parent component selects directory contents.
@@ -1409,8 +1419,16 @@ Diffs support text patches, binary change notices, modes and symlink targets.
 `diff --binary` emits reversible Git binary patches with full object IDs.
 For inputs up to 256 KiB it tries the pack writer's bounded delta matcher
 and emits a delta when smaller, otherwise a literal. Match choices and
-compressed bytes can differ from Git. Apply accepts Git literal and pack-delta hunks and verifies the
-full preimage and postimage IDs before worktree or index publication.
+compressed bytes can differ from Git. `apply` accepts Git binary literal
+and pack-delta hunks, including binary copies. A copy reads the original
+source without consuming it. Text copy patches remain unsupported. Before
+publication, apply checks full binary preimage and postimage IDs and
+verifies that a supplied reverse hunk restores the original bytes. `-R`
+exchanges the two directions. For copies, it exchanges the endpoints
+and refuses to overwrite an existing destination. Invalid binary data
+aborts the entire plan, even when Git diagnoses a corrupt hunk and exits
+zero. A NUL after the first 8,000 bytes of either image may appear in a
+text hunk. Patch framing still rejects NULs.
 Unmerged paths print combined conflict patches. Gitlinks render as in
 [submodule inspection](#submodule-status-and-diff). See
 [revision diff and literal path filtering](#investigation-and-interchange-experimental). Name output can report conflicts
@@ -1828,6 +1846,15 @@ criss-cross histories selects `upstream..HEAD` by reachability without requiring
 a unique merge base. Unrelated top-level histories remain refused unless
 `--allow-unrelated-histories` is given.
 
+`merge-tree --write-tree` and `merge` share conflict handling for CRLF
+add/add markers, competing renames and directory moves onto an added
+destination (PWR-1095). Even identical additions can leave conflict stages.
+Text conflict refinement and merges that exceed the kernel's line work
+budget use linear-space alignment with histogram and a bounded Myers
+fallback for repeated lines. The standalone file merge fallback uses Myers.
+Space grows with the input lines and output. Dense changes can still
+require more than linear time.
+
 A conflict exits 1 and leaves stage 1 (base), 2 (ours), and 3 (theirs) for
 the sides present. Text edits separated by unchanged lines are combined.
 Overlapping or adjacent text edits can leave `<<<<<<<`, `=======`, and
@@ -2176,7 +2203,8 @@ single indexed pack when all its objects belong to the selected history.
   `git://` daemon or external SSH service. The local path uses the built-in encoder.
   SSH accepts a literal executable name or path and the explicit
   `rgit upload-archive` service spelling. `upload-archive` accepts named refs and their subtrees by
-  default, with tar, tar.gz or ZIP output.
+  default, with tar, tar.gz or ZIP output. Remote `upload-archive` retains
+  the 512 MiB buffered output limit.
 - `credential fill|approve|reject` uses configured helpers and the
   existing execution trust checks. A blank helper entry resets the chain.
   A complete fill preserves its input path regardless of `useHttpPath`.
@@ -2646,6 +2674,16 @@ The command line overrides `pack.compression`, then `core.compression`.
 This applies to newly encoded objects and deltas. Use `--no-reuse-object`
 to recompress existing packed records. Cyclic REF_DELTA lookups fail.
 
+Local indexed `verify-pack` and streaming `pack-objects` support up to
+64 GiB and 16,777,216 objects per pack (PWR-1091, PWR-1092). Decoding
+allows 256 MiB blobs, 64 MiB metadata and delta instructions, and delta
+depth 64. Encoder depth and window limits are separate. Verification
+streams records and keeps O(object count) metadata. When one indexed pack
+covers the walk and reuse options permit it, `pack-objects --revs` marks
+reachable ordinals and reuses verified records. Shared trees are visited
+once per walk. Stdout is spooled until source verification completes.
+Untrusted ingress and quarantine retain their existing limits.
+
 The PWR-692 fixtures exercise both hash formats. The following limits apply.
 
 - `cat-file` accepts `-z` for NUL input with newline output and `-Z` for NUL
@@ -3037,6 +3075,12 @@ another worktree's private refs; rgit retains them.
   leaves the exit status unchanged. `zeroPaddedFilemode` is a warning by
   default and an error under `--strict`. Connectivity-only walks skip
   these diagnostics.
+- Default, `--full` and `--strict` fsck inspect original author and
+  committer dates (PWR-1094). The zone must have a sign followed by
+  exactly four digits. Other spellings report `badTimezone`. A timestamp
+  missing its following space reports `badDate`. Both default to errors
+  and honor `fsck.badTimezone` and `fsck.badDate` severities.
+  `--connectivity-only` skips these diagnostics.
 - Fsck checks physical loose objects and each indexed pack, including
   duplicate copies. It checks refs, reflogs, the index and its cache-tree,
   MIDX mappings, the commit-graph (single file and every chain layer,
@@ -3065,6 +3109,12 @@ another worktree's private refs; rgit retains them.
   and double-force removal of nested clones are unsupported.
 
 ## Commit ancestry
+
+History walks and commit-graph generation use the stored timestamp even
+when a historic timezone is malformed (PWR-1094). Log and show preserve
+the raw identity. The Rails offset `+051800` displays as `+51800` or
+`+518:00` in formatted dates. Graph verification and history traversal
+remain independent of the zone diagnostics in `fsck`.
 
 For large graphs a short verified chain of object parents can prove
 `merge-base --is-ancestor` directly. For `rev-list --count --first-parent A..B`

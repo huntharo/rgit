@@ -10611,6 +10611,174 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave8_show_m_rename_similarity.rs::multi_show_discovers_decorations_once"
     },
+    "REQ-PARITY-1150": {
+      "statement": "Local verification reads 262,145 packed objects without raising the count limit for unpack-objects or index-pack verification.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave9_pack_archive_limits.rs::local_pack_above_transfer_count_is_verified_but_ingress_stays_bounded"
+    },
+    "REQ-PARITY-1151": {
+      "statement": "Local pack verification checks the trailer, record CRCs and reconstructed object identities.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave9_pack_archive_limits.rs::local_verification_rejects_bad_trailers_and_rechecks_crc_and_id"
+    },
+    "REQ-PARITY-1152": {
+      "statement": "Overlapping revision tips, exclusions and ranges select the same packed object set as Git and both verifiers agree on the records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_pack_archive_limits.rs::overlapping_tips_ranges_and_reused_deltas_match_git"
+    },
+    "REQ-PARITY-1153": {
+      "statement": "Duplicate tips over a growing packed history expand each shared tree once and avoid reads of excluded blobs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave9_pack_archive_limits.rs::increasing_shared_history_expands_each_object_once"
+    },
+    "REQ-PARITY-1154": {
+      "statement": "Walks and checkout normalize historic modes while pack output preserves the original tree identities and fsck checks the stored mode bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_historic_modes_timezones.rs::historic_tree_walks_and_packs_keep_the_original_objects"
+    },
+    "REQ-PARITY-1155": {
+      "statement": "Historic octal mode decoding rejects overflow, malformed digits, unsupported types and invalid tree entries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave9_historic_modes_timezones.rs::historic_modes_are_bounded_by_type_and_path_validation"
+    },
+    "REQ-PARITY-1156": {
+      "statement": "History and graph readers preserve timestamps with oversized zones and fsck honors badTimezone severity for loose and packed commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_historic_modes_timezones.rs::rails_offset_survives_history_and_cross_implementation_commit_graphs"
+    },
+    "REQ-PARITY-1157": {
+      "statement": "Malformed and missing timezone fields retain Git history output and full fsck diagnostics for both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_historic_modes_timezones.rs::timezone_shape_is_checked_even_without_strict_or_a_graph"
+    },
+    "REQ-PARITY-1158": {
+      "statement": "A packed history with zero-padded directories, 100664 files and +051800 zones retains all original IDs and exports matching tar and ZIP members.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_historic_modes_timezones.rs::packed_historic_modes_and_oversized_zone_survive_export"
+    },
+    "REQ-PARITY-1159": {
+      "statement": "Conflict tree IDs and stages match Git for CRLF additions, repeated lines and short common edits in both merge orders.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_merge_conflict_binary_apply.rs::empty_base_crlf_repeated_lines_and_short_identical_edits"
+    },
+    "REQ-PARITY-1160": {
+      "statement": "An identical addition at a relocated destination preserves the conflict stages and tree in either merge order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_merge_conflict_binary_apply.rs::directory_move_onto_an_identical_addition"
+    },
+    "REQ-PARITY-1161": {
+      "statement": "Competing renames use unrounded similarity and retain the correct stages when a split destination already agrees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_merge_conflict_binary_apply.rs::competing_renames_and_already_resolved_split_destination"
+    },
+    "REQ-PARITY-1162": {
+      "statement": "Disjoint and overlapping edits that exceed the kernel line work budget produce Git-compatible tree IDs and conflict status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave9_merge_conflict_binary_apply.rs::dense_disjoint_and_overlapping_edits_outlive_the_kernel_budget"
+    },
+    "REQ-PARITY-1163": {
+      "statement": "Interrupted dense merge-tree publication preserves the index and a stopped merge can abort to the original tip, index and worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_merge_conflict_binary_apply.rs::dense_merge_crashes_preserve_the_old_tip_and_allow_abort"
+    },
+    "REQ-PARITY-1164": {
+      "statement": "Streaming archive output bounds individual writes and propagates sink failures.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave9_pack_archive_limits.rs::streaming_sinks_are_chunked_and_propagate_errors"
+    },
+    "REQ-PARITY-1165": {
+      "statement": "Archive stdout and named output match Git for the covered tar and ZIP fixtures and failed selection preserves the prior output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_pack_archive_limits.rs::archives_match_git_on_both_sinks_and_preserve_failed_output"
+    },
+    "REQ-PARITY-1166": {
+      "statement": "A crash before or after output rename exposes only the previous file or the complete tar, gzip or ZIP stream and retries respect existing locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_pack_archive_limits.rs::archive_output_crashes_publish_only_complete_files"
+    },
+    "REQ-PARITY-1167": {
+      "statement": "Binary literals and deltas, renames and text with late NULs round-trip through check, index, cached and worktree application.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_merge_conflict_binary_apply.rs::literal_delta_rename_and_late_nul_round_trip"
+    },
+    "REQ-PARITY-1168": {
+      "statement": "A binary copy retains the original source and stages the intended destination data and mode.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_merge_conflict_binary_apply.rs::copies_keep_the_original_binary_source_and_mode"
+    },
+    "REQ-PARITY-1169": {
+      "statement": "Invalid binary framing, compressed bytes or object IDs in a multi-file plan leave worktree and index unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave9_merge_conflict_binary_apply.rs::corrupt_binary_in_either_direction_aborts_the_whole_plan"
+    },
+    "REQ-PARITY-1170": {
+      "statement": "A streamed series beyond 256 MiB preserves split headers and reverses the section order across batches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave9_merge_conflict_binary_apply.rs::streamed_series_crosses_the_old_cumulative_limit_in_reverse_order"
+    },
+    "REQ-PARITY-1171": {
+      "statement": "A split-header binary copy and literal reject late corruption before publication and recover across journal, worktree and index crash cuts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_merge_conflict_binary_apply.rs::streamed_binary_copy_plan_is_atomic_and_replayable"
+    },
+    "REQ-PARITY-1172": {
+      "statement": "Live and final-unmap APFS edits prevent stale binary apply and merge writes while archive output reflects the committed tree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_merge_conflict_binary_apply.rs::native_apfs_binary_apply_merge_and_archive"
+    },
+    "REQ-PARITY-1173": {
+      "statement": "Text hunks round-trip changes at a late NUL while framing NULs and binary prefixes remain refused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_merge_conflict_binary_apply.rs::late_nul_in_changed_text_is_data_only_inside_a_hunk"
+    },
+    "REQ-PARITY-1174": {
+      "statement": "Local verification reads each tested delta ancestor once and streams large full blobs with fixed scratch space.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/pack/transfer.rs::local_verification_reuses_ancestors_and_streams_full_blobs"
+    },
+    "REQ-PARITY-1175": {
+      "statement": "Tar streams more than the buffered interchange limit without growing its write chunks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/archive.rs::tar_emits_beyond_the_buffered_interchange_limit_in_fixed_chunks"
+    },
+    "REQ-PARITY-1176": {
+      "statement": "ZIP directory spill bounds buffered metadata while retaining central directory order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/archive/zip.rs::directory_spill_bounds_metadata_and_preserves_order"
+    },
+    "REQ-PARITY-1177": {
+      "statement": "Replaying a reverse binary delta after worktree publication restores the indexed source image.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave9_merge_conflict_binary_apply.rs::reverse_delta_recovers_after_worktree_publication"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",
