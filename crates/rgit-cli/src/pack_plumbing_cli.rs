@@ -606,11 +606,10 @@ fn verify_pack(
                 continue;
             }
         };
-        if !args.verbose && !args.stat_only {
-            continue;
-        }
-        report_records(records.records(), args.verbose, out)?;
-        if args.verbose {
+        if args.stat_only {
+            report_histogram(records.chain_counts(), out)?;
+        } else if args.verbose {
+            report_records(records.records(), true, out)?;
             out.write_all(shown.as_os_str().as_encoded_bytes())?;
             writeln!(out, ": ok")?;
         }
@@ -645,6 +644,12 @@ fn report_records(
             writeln!(out)?;
         }
     }
+    report_histogram(histogram, &mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn report_histogram(mut histogram: BTreeMap<u8, usize>, out: &mut impl Write) -> Result<()> {
     if let Some(full) = histogram.remove(&0) {
         writeln!(out, "non delta: {full} object{}", plural(full))?;
     }
@@ -655,7 +660,6 @@ fn report_records(
             plural(count)
         )?;
     }
-    out.flush()?;
     Ok(())
 }
 

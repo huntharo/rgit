@@ -160,12 +160,12 @@ impl FilePatch {
         match &self.binary {
             Some(binary) if binary.old != old => Err(mismatch(path)),
             Some(binary) => binary.edit(old, data),
-            None => self.edit(data, path),
+            None => Ok(self.edit_text(data, path, Some(old), None)?.0),
         }
     }
 
     fn edit_with_work(&self, data: &[u8], path: &[u8]) -> Result<(Vec<u8>, usize), Error> {
-        self.edit_text(data, path, None)
+        self.edit_text(data, path, None, None)
     }
 
     pub(crate) fn edit_rejecting(
@@ -178,27 +178,45 @@ impl FilePatch {
         if self.binary.is_some() {
             return self.edit_blob(data, path, old);
         }
-        Ok(self.edit_text(data, path, Some(rejected))?.0)
+        Ok(self.edit_text(data, path, Some(old), Some(rejected))?.0)
+    }
+
+    // A diff attribute can force unified hunks for binary-looking data
+    // (for example, UTF-16 resources). Only accept exact blob endpoints,
+    // including the null name on creation or deletion.
+    fn binary_text_target(&self, path: &[u8], old: Option<ObjectId>) -> Result<ObjectId, Error> {
+        let (Some(old), Some((before, after))) = (old, &self.ids) else {
+            return Err(Error::UnsupportedCapability("patching binary content"));
+        };
+        if old != ObjectId::from_hex(before)? {
+            return Err(mismatch(path));
+        }
+        let new = ObjectId::from_hex(after)?;
+        if new.kind() != old.kind() || new.is_null() != self.new.is_none() {
+            return Err(invalid());
+        }
+        Ok(new)
     }
 
     fn edit_text(
         &self,
         data: &[u8],
         path: &[u8],
+        old: Option<ObjectId>,
         mut rejected: Option<&mut Vec<u8>>,
     ) -> Result<(Vec<u8>, usize), Error> {
         // A metadata-only binary copy has no binary header. Keep the
         // existing refusal for unsupported text copy patches.
         let binary = crate::diff_options::is_binary(data, b"");
-        if self.copy && !binary {
+        if self.copy && (!binary || !self.hunks.is_empty()) {
             return Err(Error::UnsupportedCapability("text copy patches"));
         }
         if self.hunks.is_empty() {
             return Ok((data.to_vec(), 0));
         }
-        if binary {
-            return Err(Error::UnsupportedCapability("patching binary content"));
-        }
+        let mut target = binary
+            .then(|| self.binary_text_target(path, old))
+            .transpose()?;
         let source: Vec<&[u8]> = data.lines_with_terminator().collect();
         let mut output = Vec::with_capacity(data.len() + self.text_len());
         // Copy unchanged lines together: they are adjacent in `data`.
@@ -319,8 +337,11 @@ impl FilePatch {
             cursor = position + old.len();
         }
         output.extend_from_slice(span(cursor..source.len()));
-        if crate::diff_options::is_binary(b"", &output) {
-            return Err(Error::UnsupportedCapability("patching binary content"));
+        if target.is_none() && crate::diff_options::is_binary(b"", &output) {
+            target = Some(self.binary_text_target(path, old)?);
+        }
+        if let Some(id) = target {
+            binary::check_output(id, &output)?;
         }
         Ok((output, limit - budget))
     }
@@ -563,9 +584,9 @@ fn parse_range(
     if stream::section_too_large(input) {
         return Err(oversized());
     }
-    // Git can emit a text hunk with NULs past the 8,000-byte prefix.
-    // Only hunk bodies may contain them. Check the actual images when
-    // applying, since a hunk's byte offset is relative to the patch.
+    // Hunk bodies and the optional function text after the closing @@
+    // can quote arbitrary source bytes. The ranges themselves are parsed
+    // strictly by hunk_header. Reject NUL everywhere else in the framing.
     let mut framing = 0;
     let offset_of = |line: &[u8]| line.as_ptr() as usize - input.as_ptr() as usize;
     let mut lines = input.lines_with_terminator().peekable();
@@ -752,7 +773,7 @@ fn parse_range(
             );
             let (mut before, mut after) = (old_count, new_count);
             let start = offset + header.len();
-            if input[framing..start].find_byte(0).is_some() {
+            if input[framing..offset].find_byte(0).is_some() {
                 return Err(oversized());
             }
             let mut end = start;
@@ -929,7 +950,7 @@ fn hunk_header(header: &[u8]) -> Result<(Hunk, usize, usize), Error> {
     let (old, next) = split_once(header, b' ').ok_or_else(invalid)?;
     let (new, end) =
         split_once(next.strip_prefix(b"+").ok_or_else(invalid)?, b' ').ok_or_else(invalid)?;
-    if !end.starts_with(b"@@") {
+    if !end.starts_with(b"@@") || (!end.starts_with(b"@@ ") && end.contains(&0)) {
         return Err(invalid());
     }
     let parse = |input: &[u8]| -> Result<(usize, usize), Error> {

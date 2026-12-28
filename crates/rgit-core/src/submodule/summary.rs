@@ -106,7 +106,7 @@ impl Repository {
             if old == new {
                 continue;
             }
-            let child = self.gitlink_repository(&path)?;
+            let child = self.lookup_gitlink(&path, Self::gitlink_metadata)?;
             let short = |id: Option<ObjectId>| -> Result<String, Error> {
                 match (&child, id) {
                     (Some(child), Some(id)) if has_commit(child, id)? => child.abbreviate(id),
@@ -193,7 +193,7 @@ impl Repository {
         if change.modified {
             line(out, b"contains modified content");
         }
-        let child = self.gitlink_repository(change.path)?;
+        let child = self.lookup_gitlink(change.path, Self::gitlink_metadata)?;
         let hash = self.object_hash();
         let null = ObjectId::null(hash);
         let (old, new) = (change.old.unwrap_or(null), change.new.unwrap_or(null));
@@ -327,6 +327,14 @@ impl Repository {
     /// The checked-out repository at a gitlink path, or else its absorbed
     /// Git directory under `modules/`, which still holds its history.
     pub(crate) fn gitlink_repository(&self, path: &[u8]) -> Result<Option<Repository>, Error> {
+        self.lookup_gitlink(path, Self::gitmodules)
+    }
+
+    fn lookup_gitlink(
+        &self,
+        path: &[u8],
+        load: fn(&Self, super::GitModulesSource<'_>) -> Result<super::GitModules, Error>,
+    ) -> Result<Option<Repository>, Error> {
         let common: &Anchor = self.inner.shared();
         if let Some(wt) = self.inner.worktree_anchor()
             && let Some(child) = open_child(wt, common, path)?
@@ -334,12 +342,12 @@ impl Repository {
             return Ok(Some(child));
         }
         let mut modules = if self.inner.worktree_anchor().is_some() {
-            self.gitmodules(super::GitModulesSource::Worktree)?
+            load(self, super::GitModulesSource::Worktree)?
         } else {
-            self.gitmodules(super::GitModulesSource::Index)?
+            load(self, super::GitModulesSource::Index)?
         };
         if modules.by_path(path).is_none() && self.inner.head_id()?.is_some() {
-            modules = self.gitmodules(super::GitModulesSource::Revision(BStr::new(b"HEAD")))?;
+            modules = load(self, super::GitModulesSource::Revision(BStr::new(b"HEAD")))?;
         }
         let name = modules
             .by_path(path)

@@ -45,8 +45,8 @@ pub(crate) struct PrettyArgs {
 struct PrettyFormat {
     #[arg(long, conflicts_with = "format")]
     oneline: bool,
-    #[arg(long, visible_alias = "pretty", num_args = 0..=1, require_equals = true, default_missing_value = "medium")]
-    format: Option<String>,
+    #[arg(long, visible_alias = "pretty", num_args = 0..=1, require_equals = true, default_missing_value = "medium", action = clap::ArgAction::Append)]
+    format: Vec<String>,
     #[arg(long)]
     date: Option<String>,
     #[arg(long)]
@@ -60,7 +60,8 @@ struct PrettyFormat {
 struct PrettyDisplay {
     #[arg(long, overrides_with = "expand_tabs")]
     no_expand_tabs: bool,
-    #[arg(long)]
+    #[arg(long, num_args = 0..=1, require_equals = true,
+          value_parser = crate::history_cli::abbreviation, overrides_with = "abbrev")]
     abbrev: Option<usize>,
     #[arg(long)]
     no_abbrev_commit: bool,
@@ -113,6 +114,42 @@ pub(crate) struct Format<'a> {
     notes: Option<NotesDisplay<'a>>,
 }
 
+pub(crate) fn validated_format(values: &[String]) -> Result<Option<&str>> {
+    for value in values {
+        layout(Some(value), false)?;
+    }
+    Ok(values.last().map(String::as_str))
+}
+
+fn layout(value: Option<&str>, oneline: bool) -> Result<Layout<'_>> {
+    let layout = match value {
+        None if oneline => Layout::Oneline,
+        None | Some("medium") => Layout::Medium,
+        Some("oneline") => Layout::Oneline,
+        Some("short") => Layout::Short,
+        Some("full") => Layout::Full,
+        Some("fuller") => Layout::Fuller,
+        Some("raw") => Layout::Raw,
+        Some("reference") => Layout::Reference,
+        Some(value) => {
+            let (text, terminator) = if let Some(value) = value.strip_prefix("format:") {
+                (value, false)
+            } else if let Some(value) = value.strip_prefix("tformat:") {
+                (value, true)
+            } else if value.contains('%') || value.is_empty() {
+                (value, !value.is_empty())
+            } else {
+                return Err(format!("unrecognized log format '{value}'").into());
+            };
+            Layout::Template {
+                text: text.as_bytes(),
+                terminator,
+            }
+        }
+    };
+    Ok(layout)
+}
+
 impl PrettyArgs {
     pub(crate) fn abbrev(&self) -> Option<usize> {
         self.display.abbrev
@@ -121,7 +158,7 @@ impl PrettyArgs {
     pub(crate) fn with_format(format: String) -> Self {
         Self {
             format: PrettyFormat {
-                format: Some(format),
+                format: vec![format],
                 ..Default::default()
             },
             ..Default::default()
@@ -131,7 +168,7 @@ impl PrettyArgs {
         Self {
             format: PrettyFormat {
                 oneline: format.is_none(),
-                format,
+                format: format.into_iter().collect(),
                 ..Default::default()
             },
             ..Default::default()
@@ -157,31 +194,7 @@ impl PrettyArgs {
         filter_identity: bool,
         settings: &[rgit_core::store::config_stack::Setting],
     ) -> Result<Format<'a>> {
-        let layout = match self.format.format.as_deref() {
-            None if self.format.oneline => Layout::Oneline,
-            None | Some("medium") => Layout::Medium,
-            Some("oneline") => Layout::Oneline,
-            Some("short") => Layout::Short,
-            Some("full") => Layout::Full,
-            Some("fuller") => Layout::Fuller,
-            Some("raw") => Layout::Raw,
-            Some("reference") => Layout::Reference,
-            Some(value) => {
-                let (text, terminator) = if let Some(value) = value.strip_prefix("format:") {
-                    (value, false)
-                } else if let Some(value) = value.strip_prefix("tformat:") {
-                    (value, true)
-                } else if value.contains('%') || value.is_empty() {
-                    (value, !value.is_empty())
-                } else {
-                    return Err(format!("unrecognized log format '{value}'").into());
-                };
-                Layout::Template {
-                    text: text.as_bytes(),
-                    terminator,
-                }
-            }
-        };
+        let layout = layout(validated_format(&self.format.format)?, self.format.oneline)?;
         let enabled = if self.display.no_mailmap {
             Some(false)
         } else if self.display.mailmap {
@@ -314,7 +327,7 @@ impl<'a> Format<'a> {
         overrides: &[OsString],
     ) -> Result<()> {
         let template = matches!(self.layout, Layout::Template { text, .. } if text.windows(2).any(|pair| pair == b"%N"));
-        let implicit = !pretty.format.oneline && pretty.format.format.is_none();
+        let implicit = !pretty.format.oneline && pretty.format.format.is_empty();
         if args.no_notes || (args.notes.is_empty() && !implicit && !template) {
             return Ok(());
         }

@@ -5717,7 +5717,12 @@ impl IntegrationPlan {
                 .worktree
                 .remove(&path)
                 .ok_or(WorkflowError::Malformed("file/directory plan"))?;
-            let tag = if ours.contains_key(&path) {
+            let stages = plan.stages.remove(&path).unwrap_or(Stages {
+                base: base.get(&path).copied(),
+                ours: ours.get(&path).copied(),
+                theirs: theirs.get(&path).copied(),
+            });
+            let tag = if stages.ours.is_some() {
                 b"HEAD".to_vec()
             } else {
                 label
@@ -5739,11 +5744,6 @@ impl IntegrationPlan {
                 }
                 sibling = [stem.as_slice(), format!("_{count}").as_bytes()].concat();
             }
-            let stages = plan.stages.remove(&path).unwrap_or(Stages {
-                base: base.get(&path).copied(),
-                ours: ours.get(&path).copied(),
-                theirs: theirs.get(&path).copied(),
-            });
             plan.worktree.insert(sibling.clone(), leaf);
             plan.stages.insert(sibling, stages);
         }

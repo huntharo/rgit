@@ -161,7 +161,7 @@ pub(crate) fn align_ids(
 /// Number of whole trailing lines Git ignores before a zero-context diff.
 /// It compares fixed-size blocks from the end and then gives back the
 /// partial line at the cut.
-pub(super) fn common_tail_lines(old: &[u8], new: &[u8]) -> usize {
+pub(crate) fn common_tail_lines(old: &[u8], new: &[u8]) -> usize {
     let mut trimmed = 0;
     while trimmed + TAIL_BLOCK <= old.len().min(new.len())
         && old[old.len() - trimmed - TAIL_BLOCK..old.len() - trimmed]

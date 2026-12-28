@@ -1038,7 +1038,7 @@ impl Repository {
             && let Some(roots) = self.pack_roots(revisions, options.all)?
         {
             let db = self.inner.object_database()?;
-            if !options.no_bitmap
+            let bitmap = if !options.no_bitmap
                 && let Some(files) =
                     store::bitmap::BitmapFiles::open(&self.common_anchor()?.sub(b"objects")?)?
                 && let Some(store::bitmap::Answer::Objects(objects)) = files.query(
@@ -1047,12 +1047,11 @@ impl Repository {
                     &roots.positive,
                     &roots.negative,
                     store::bitmap::Query::Pack,
-                )?
-            {
-                return Ok(Selection::Ids(
-                    objects.into_iter().map(|(_, id)| id).collect(),
-                ));
-            }
+                )? {
+                Some(objects)
+            } else {
+                None
+            };
             // A complete indexed pack can keep both the walk and the output
             // index in ordinal space. Respect every option that changes reuse.
             if !options.incremental
@@ -1064,10 +1063,19 @@ impl Repository {
                 && let Some((file, index)) = db.single_pack(MAX_STREAM_PACK)?
             {
                 let pack = Box::new(LocalPack::open(file, index, self.object_hash())?);
-                let selected = pack.reachable(&roots.positive, &roots.negative, |object| {
-                    links(self.object_hash(), object).map_err(boxed)
-                })?;
+                let selected = if let Some(objects) = bitmap {
+                    pack.bitmap_selection(objects)?
+                } else {
+                    pack.reachable(&roots.positive, &roots.negative, |object| {
+                        links(self.object_hash(), object).map_err(boxed)
+                    })?
+                };
                 return Ok(Selection::Indexed(pack, selected));
+            }
+            if let Some(objects) = bitmap {
+                return Ok(Selection::Ids(
+                    objects.into_iter().map(|(_, id)| id).collect(),
+                ));
             }
             if !roots.negative.is_empty() {
                 // Without an ordinal index the revision walker already tracks
@@ -1608,6 +1616,12 @@ impl Repository {
 pub struct VerifiedPack(LocalPack);
 
 impl VerifiedPack {
+    /// Count records by resolved delta depth without decoding their index
+    /// entries again. Depth zero denotes non-delta records.
+    pub fn chain_counts(&self) -> BTreeMap<u8, usize> {
+        self.0.chain_counts()
+    }
+
     pub fn records(&self) -> impl Iterator<Item = Result<VerifiedRecord, Error>> + '_ {
         self.0.records().map(|row| Ok(verified_record(row?)))
     }

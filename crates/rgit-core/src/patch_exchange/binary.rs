@@ -41,15 +41,20 @@ impl BinaryPatch {
         {
             return Err(invalid());
         }
-        if self.new.is_null() {
-            if !output.is_empty() {
-                return Err(invalid());
-            }
-        } else if hash_object(self.new.kind(), ObjectKind::Blob, &output)? != self.new {
-            return Err(invalid());
-        }
+        check_output(self.new, &output)?;
         Ok(output)
     }
+}
+
+pub(super) fn check_output(id: ObjectId, output: &[u8]) -> Result<(), Error> {
+    if id.is_null() {
+        if !output.is_empty() {
+            return Err(invalid());
+        }
+    } else if hash_object(id.kind(), ObjectKind::Blob, output)? != id {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 impl Hunk {

@@ -393,6 +393,7 @@ struct LocalRow {
     size: u32,
     kind: Option<ObjectKind>,
     depth: u8,
+    is_base: bool,
 }
 
 impl LocalPack {
@@ -447,6 +448,7 @@ impl LocalPack {
                 size: size as u32,
                 kind,
                 depth: 0,
+                is_base: false,
             });
         }
         let mut pending = Vec::new();
@@ -460,6 +462,7 @@ impl LocalPack {
                 pos = rows[pos].base as usize;
             }
             while let Some(child) = pending.pop() {
+                rows[pos].is_base = true;
                 let base = rows[pos];
                 if base.depth >= MAX_DEPTH {
                     return Err(Error::Limit("pack delta depth"));
@@ -484,51 +487,53 @@ impl LocalPack {
         })
     }
 
-    // Workers claim consecutive physical runs. Adjacent deltas tend to
-    // share bases, and the byte budget is independent of pack size.
+    // Keep each run on one reader so adjacent objects share its cache.
     fn parallel<T>(
         &self,
         len: usize,
+        batch: usize,
         visit: impl Fn(&mut LocalReader<'_>, usize, &mut T) -> Result<(), Error> + Sync,
     ) -> Result<Vec<T>, Error>
     where
         T: Default + Send,
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        const BATCH: usize = 2048;
         let next = AtomicUsize::new(0);
         let work = || -> Result<T, Error> {
             let mut reader = self.reader()?;
             let mut result = T::default();
             loop {
-                let first = next.fetch_add(BATCH, Ordering::Relaxed);
+                let first = next.fetch_add(batch, Ordering::Relaxed);
                 if first >= len {
                     break;
                 }
-                for i in first..len.min(first + BATCH) {
+                for i in first..len.min(first + batch) {
                     visit(&mut reader, i, &mut result)?;
                 }
             }
             Ok(result)
         };
-        let workers = if cfg!(unix) && len >= BATCH * 2 {
+        let workers = if cfg!(unix) && len >= batch * 2 {
             std::thread::available_parallelism()
-                .map_or(1, |n| n.get().min(12).min(len.div_ceil(BATCH)))
+                .map_or(1, |n| n.get().min(12).min(len.div_ceil(batch)))
         } else {
             1
         };
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 1..workers {
-                handles.push(std::thread::Builder::new().spawn_scoped(scope, work)?);
+                handles.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, || (work(), crate::store::hotpath_counters()))?,
+                );
             }
             let mut results = vec![work()?];
             for thread in handles {
-                results.push(
-                    thread
-                        .join()
-                        .map_err(|_| Error::Malformed("pack reader failed"))??,
-                );
+                let (result, counters) = thread
+                    .join()
+                    .map_err(|_| Error::Malformed("pack reader failed"))?;
+                crate::store::add_scan_work(&counters);
+                results.push(result?);
             }
             Ok(results)
         })
@@ -536,10 +541,81 @@ impl LocalPack {
 
     pub(crate) fn verify(&self) -> Result<(), Error> {
         self.pack.check_trailer()?;
-        self.parallel(self.rows.len(), |reader, pos, _: &mut ()| {
-            reader.verify(pos)
+        self.verify_selected(|_, _| true).map(drop)
+    }
+
+    /// Walk each delta tree in preorder, including through unselected
+    /// ancestors. Only selected records and bases needed to reconstruct
+    /// them are inflated. The index and output retain physical order.
+    fn verify_selected(&self, selected: impl Fn(usize, &LocalRow) -> bool) -> Result<usize, Error> {
+        // Two links per ordinal. Build in reverse to keep siblings in
+        // physical order, even for forward REF_DELTA references.
+        let mut children = vec![FULL; self.rows.len()];
+        let mut siblings = vec![FULL; self.rows.len()];
+        for (pos, row) in self.rows.iter().enumerate().rev() {
+            if row.base != FULL {
+                siblings[pos] = std::mem::replace(&mut children[row.base as usize], pos as u32);
+            }
+        }
+        let mut order = Vec::new();
+        let mut ends = Vec::new();
+        let mut start = 0;
+        for (root, row) in self.rows.iter().enumerate() {
+            if row.base != FULL {
+                continue;
+            }
+            let mut pos = root;
+            loop {
+                if selected(pos, &self.rows[pos]) {
+                    order.push(pos as u32);
+                    // Prefer splitting between independent trees. Bound
+                    // the size of jobs for a single giant delta family.
+                    if order.len() - start == 2048 {
+                        start = order.len();
+                        ends.push(start);
+                    }
+                }
+                if children[pos] != FULL {
+                    pos = children[pos] as usize;
+                    continue;
+                }
+                while pos != root && siblings[pos] == FULL {
+                    pos = self.rows[pos].base as usize;
+                }
+                if pos == root {
+                    break;
+                }
+                pos = siblings[pos] as usize;
+            }
+            if order.len() - start >= 512 {
+                start = order.len();
+                ends.push(start);
+            }
+        }
+        drop((children, siblings));
+        if order.len() != start {
+            ends.push(order.len());
+        }
+        self.parallel(ends.len(), 1, |reader, run, _: &mut ()| {
+            let start = if run == 0 { 0 } else { ends[run - 1] };
+            for &pos in &order[start..ends[run]] {
+                reader.verify(pos as usize)?;
+            }
+            Ok(())
         })?;
-        Ok(())
+        Ok(order.len())
+    }
+
+    pub(crate) fn chain_counts(&self) -> BTreeMap<u8, usize> {
+        let mut counts = [0usize; MAX_DEPTH as usize + 1];
+        for row in &self.rows {
+            counts[usize::from(row.depth)] += 1;
+        }
+        counts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(depth, n)| (n > 0).then_some((depth as u8, n)))
+            .collect()
     }
 
     pub(crate) fn records(&self) -> impl Iterator<Item = Result<PackRecord, Error>> + '_ {
@@ -582,7 +658,11 @@ struct LocalReader<'a> {
 impl LocalReader<'_> {
     fn verify(&mut self, pos: usize) -> Result<(), Error> {
         let row = self.source.rows[pos];
-        if row.base == FULL && row.kind == Some(ObjectKind::Blob) && row.size >= 1024 * 1024 {
+        if !row.is_base
+            && row.base == FULL
+            && row.kind == Some(ObjectKind::Blob)
+            && row.size >= 1024 * 1024
+        {
             let entry = self.source.index.entry_at(pos)?;
             let id = entry.oid.ok_or(Error::Malformed("missing indexed id"))?;
             let (_, _, size, _) = self
@@ -652,6 +732,11 @@ impl LocalReader<'_> {
             };
             let object = Rc::new(Object { kind, data });
             crate::store::loose::verify(id, &object)?;
+            // A leaf will never be requested as an ancestor. In a wide
+            // fan-out retaining leaves evicts the very base they share.
+            if !row.is_base {
+                return Ok(object);
+            }
             let size = object.data.capacity();
             if size <= capacity {
                 while self.bytes + size > capacity || self.order.len() >= 8192 {
@@ -763,9 +848,33 @@ const EXCLUDED: u8 = 1;
 const INCLUDED: u8 = 2;
 
 impl LocalPack {
+    /// A bitmap supplies membership, never object integrity. Keep the
+    /// selection in ordinal space and authenticate it just like a graph walk.
+    pub(crate) fn bitmap_selection(
+        &self,
+        objects: Vec<(ObjectKind, Oid)>,
+    ) -> Result<Vec<u8>, Error> {
+        self.pack.check_trailer()?;
+        let positions = Positions::new(&self.index);
+        let mut selected = vec![0; self.rows.len()];
+        for (expected, id) in objects {
+            let pos = positions.get(id)? as usize;
+            let actual = self.rows[pos]
+                .kind
+                .ok_or(Error::Malformed("missing pack kind"))?;
+            if actual != expected {
+                return Err(Error::UnexpectedKind { expected, actual });
+            }
+            selected[pos] = INCLUDED;
+        }
+        drop(positions);
+        self.verify_selected(|pos, _| selected[pos] == INCLUDED)?;
+        Ok(selected)
+    }
+
     /// Walk exclusions first. An ordinal is claimed before queueing it, so
     /// overlapping tips and reused subtrees cost one expansion each. Blobs
-    /// are leaves and are authenticated in physical order, never in tree order.
+    /// are leaves and are authenticated in delta dependency order.
     pub(crate) fn reachable(
         &self,
         positive: &[Oid],
@@ -866,32 +975,33 @@ impl LocalPack {
             while !trees.is_empty() {
                 trees.sort_unstable();
                 crate::store::count_work(|w| w.rev_list_tree_reads += trees.len());
-                let batches = self.parallel(trees.len(), |reader, i, batch: &mut TreeBatch| {
-                    let tree = reader.read(trees[i] as usize)?;
-                    let entries = crate::inspection::decode_tree(&tree.data, self.index.kind)
-                        .map_err(Error::Filesystem)?;
-                    for entry in entries {
-                        let kind = match entry.mode {
-                            TreeMode::Gitlink => continue,
-                            TreeMode::Tree => ObjectKind::Tree,
-                            TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
-                                ObjectKind::Blob
+                let batches =
+                    self.parallel(trees.len(), 2048, |reader, i, batch: &mut TreeBatch| {
+                        let tree = reader.read(trees[i] as usize)?;
+                        let entries = crate::inspection::decode_tree(&tree.data, self.index.kind)
+                            .map_err(Error::Filesystem)?;
+                        for entry in entries {
+                            let kind = match entry.mode {
+                                TreeMode::Gitlink => continue,
+                                TreeMode::Tree => ObjectKind::Tree,
+                                TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
+                                    ObjectKind::Blob
+                                }
+                            };
+                            let pos = batch.lookup(&positions, entry.oid)?;
+                            let actual = kind_at(pos)?;
+                            if actual != kind {
+                                return Err(Error::UnexpectedKind {
+                                    expected: kind,
+                                    actual,
+                                });
                             }
-                        };
-                        let pos = batch.lookup(&positions, entry.oid)?;
-                        let actual = kind_at(pos)?;
-                        if actual != kind {
-                            return Err(Error::UnexpectedKind {
-                                expected: kind,
-                                actual,
-                            });
+                            if claim(pos, mark) && kind == ObjectKind::Tree {
+                                batch.next.push(pos);
+                            }
                         }
-                        if claim(pos, mark) && kind == ObjectKind::Tree {
-                            batch.next.push(pos);
-                        }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    })?;
                 trees.clear();
                 for batch in batches {
                     trees.extend(batch.next);
@@ -900,14 +1010,10 @@ impl LocalPack {
         }
         drop(positions);
         let selected: Vec<_> = marked.into_iter().map(AtomicU8::into_inner).collect();
-        let blobs = self.parallel(self.rows.len(), |reader, pos, count: &mut usize| {
-            if selected[pos] == INCLUDED && self.rows[pos].kind == Some(ObjectKind::Blob) {
-                reader.verify(pos)?;
-                *count += 1;
-            }
-            Ok(())
+        let blobs = self.verify_selected(|pos, row| {
+            selected[pos] == INCLUDED && row.kind == Some(ObjectKind::Blob)
         })?;
-        crate::store::count_work(|w| w.rev_list_blob_reads += blobs.into_iter().sum::<usize>());
+        crate::store::count_work(|w| w.rev_list_blob_reads += blobs);
         Ok(selected)
     }
 

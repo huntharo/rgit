@@ -486,6 +486,15 @@ Each preimage or postimage is limited to 256 MiB. A binary section may use
 Traditional unified diffs without Git headers share one section. File and
 hunk records share a one-million-record limit. Mail input stays at 128 MiB.
 
+Unified patches may contain NUL in hunk body bytes and in source text
+after the closing `@@` of a hunk header (PWR-1104). Paths, range fields
+and other framing still reject NUL. If either image contains NUL in its
+first 8,000 bytes, the patch must supply full old and new object IDs
+matching the preimage and the reconstructed postimage. An absent endpoint
+uses the full zero ID. Preflight checks both before publication, including
+for reversed patches. Patch limits and preservation of unaffected
+cache-tree entries are unchanged.
+
 `apply --include=<pattern>` and `--exclude=<pattern>` select whole file
 patches in argument order (PWR-1073). The first match wins. An unmatched
 file is selected only when there is no inclusion rule. Matching uses the
@@ -2001,6 +2010,17 @@ refinement for one kernel merge. Sparse changes can span large files.
 High edit distance and repeated scans of ambiguous regions can still
 exhaust the budget. Equally valid alignments can differ from C Git.
 
+The union driver refines conflicts before joining their sides in merge
+and zdiff3 styles. Both share the trailing context. The diff3 style keeps
+both complete sides (PWR-1103). If repeated lines obscure a match, the
+repository merge can retry histogram alignment around an established
+anchor. Each split charges both input slices against a budget of eight
+times the initial combined line count per alignment. When a file rename
+on one side overlaps a directory move on the other, the merge resolves
+the split rename destinations before assigning conflict stages. Occupied
+destinations keep both sides for add/add resolution. File/directory
+conflicts name the file sibling after its originating side.
+
 History replay is limited to 10,000 steps. Octopus merge replay, revision
 ranges for pick/revert, custom merge drivers and
 custom conflict styles remain outside this slice. Clean and smudge filters
@@ -2685,13 +2705,17 @@ Local indexed `verify-pack` and streaming `pack-objects` support up to
 64 GiB and 16,777,216 objects per pack (PWR-1091, PWR-1092). Decoding
 allows 256 MiB blobs, 64 MiB metadata and delta instructions, and delta
 depth 64. Encoder depth and window limits are separate. Verification
-streams records and keeps O(object count) metadata. Each reader can
-retain one large predecessor beyond its 16 MiB delta cache. When one
-indexed pack covers the walk and reuse options permit it,
+streams records in dependency order, including forward references, and
+keeps O(object count) metadata (PWR-1107). Readers cache only delta bases,
+with one large predecessor allowed beyond each 16 MiB cache. `-s` counts
+verified depths without formatting individual records. `-v` reports records
+in physical order. When one indexed pack covers the walk and reuse options
+permit it,
 `pack-objects --revs` marks reachable ordinals and reuses verified
-records. Revision ranges exclude the trees of boundary parents. Shared
-trees are visited once per walk. Stdout is spooled until source
-verification completes.
+records. A single-pack bitmap can supply the selection. The same object
+and pack integrity checks still apply. Revision ranges exclude the trees
+of boundary parents. Shared trees are visited once per walk. Stdout is
+spooled until source verification completes.
 Pack byte limits include the checksum. The buffered `pack_objects` API
 retains its 512 MiB limit. Untrusted ingress and quarantine retain their
 existing limits. Strict pack receivers validate stored author and
@@ -3456,8 +3480,9 @@ library can also read it from a revision. A symlinked or special
 `.gitmodules` entry is refused. Module names and paths must be valid
 repository paths with no `.`, `..` or `.git` aliases, no separator other than
 `/`, no control bytes and no component starting with `-`. A path cannot start
-with `.gitmodules`. URLs refuse a leading `-`, control bytes, helper syntax
-and SSH hosts spelled as options. Duplicate paths, unknown `update` or
+with `.gitmodules`. Checkout, merge, submodule writes and transport
+retain strict URL validation. They reject a leading `-`, control bytes,
+helper syntax and SSH hosts spelled as options. Duplicate paths, unknown `update` or
 `ignore` values and `update=!<command>` are refused, including in repository
 configuration, where C Git would run the command. `--depth` is also honored
 for native local paths, where C Git ignores it with a warning. A shallow
@@ -3477,6 +3502,11 @@ C Git for the command, but an operator command may run any program.
 
 ### Submodule status and diff
 
+Read-only gitlink inspection in `status` and `diff` discards historical
+`.gitmodules` URL values (PWR-1105). It retains the file-kind and size
+checks, path and name validation, and option checks. These records cannot
+supply a transport URL.
+
 Status and worktree diffs open each populated gitlink through the held roots
 and compare its HEAD with the recorded commit. Under the default ignore mode,
 tracked changes and untracked files inside the module are reported,
@@ -3486,11 +3516,13 @@ Porcelain v1 shows ` M` and porcelain v2 reports `S<c><m><u>`. An
 unpopulated or uninitialized gitlink is unchanged, and a missing checkout
 directory is a deletion. `--ignore-submodules[=none|untracked|dirty|all]`
 overrides `submodule.<name>.ignore` from repository configuration, then
-`.gitmodules`, then `diff.ignoreSubmodules`. `all` also hides staged gitlink
-changes. As in C Git, diff ignores untracked module content unless `none` is
-selected, `status -uno` hides untracked content inside modules, and each
-nested module keeps the `ignore` setting from its own superproject's
-configuration; the outer mode only limits how deeply a module is scanned.
+`.gitmodules`, then `diff.ignoreSubmodules`. In `status`, configured
+`ignore=all` hides worktree dirt. Only explicit `--ignore-submodules=all`
+also hides staged gitlink changes. As in C Git, diff ignores untracked
+module content unless `none` is selected, `status -uno` hides untracked
+content inside modules, and each nested module keeps the `ignore` setting
+from its own superproject. The outer mode only limits how deeply a module
+is scanned.
 
 Patches show `Subproject commit <id>` lines, with `-dirty` for a modified
 checkout and no index line when the commit is unchanged. Statistics count
@@ -4352,6 +4384,32 @@ The source of product requirements is the
 
 ## History display and diff output
 
+An empty revision exits 128 before any history output (PWR-1108–PWR-1112).
+Bare `..` can start an implicit path list subject to worktree bounds.
+Each subsequent literal path must exist relative to the invocation
+directory. An explicit `--` permits unmatched pathspecs. A path alone
+does not provide a revision source for `rev-list`. Bare
+`...` is a symmetric range with both endpoints defaulting to HEAD.
+If a path of that name exists, including the Win32 current-directory
+alias, `show`, `diff` and `rev-list` require `... --` to select the range.
+`log` and `rev-parse` still accept the range without the separator.
+`rev-parse` preserves a leading `--` and treats all following arguments
+as literals, applying the selected output masks.
+
+Negative history counts mean unlimited and negative `--skip` means zero.
+A negative `--abbrev=` selects full IDs in `log`, `show`, `diff` and
+`rev-list`. In `describe` and `rev-parse --short=` it selects the minimum
+length of four. Ranges and explicit counts make `show` walk history.
+These walks retain the source tip for `%S` and count matches after
+`--diff-filter`. Without a walk, `--skip` counts distinct peeled commits
+and preserves tag messages and non-commit objects. Plain `show` uses dense
+combined patches for merges. Merge statistics compare the first parent
+and name listings use the intersection of changes against all parents.
+`log`, `show`, `rev-list` and `diff` validate each pretty format and use
+the last valid selection. `diff` also parses revision limits.
+A single-tree comparison, including implicit
+HEAD with `--cached`, rejects explicit counts other than `-1`.
+
 `log`, `show` and `diff-tree` apply `--diff-filter` to classified pairs,
 including detected renames. Uppercase status letters include, lowercase
 letters exclude, and `*` keeps the whole change set when a pair matches.
@@ -5053,6 +5111,10 @@ a region still uses rgit's line aligner and may differ from C Git where
 repeated lines make alignments ambiguous.
 
 ## Combined diffs
+
+Each parent aligns against the result with zero context before the
+combined patch adds display context (PWR-1106). This also applies to
+octopus merges with repeated lines and long common tails.
 
 `show --cc`, `show -c`, `diff-tree --cc` and `diff-tree -c` compare a
 merge commit with all its parents. The full form shows each change to

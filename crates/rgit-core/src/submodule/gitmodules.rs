@@ -103,8 +103,17 @@ pub enum GitModulesSource<'a> {
     Revision(&'a BStr),
 }
 
+enum UrlPolicy {
+    Validate,
+    Discard,
+}
+
 impl GitModules {
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        Self::parse_with_urls(bytes, UrlPolicy::Validate)
+    }
+
+    fn parse_with_urls(bytes: &[u8], urls: UrlPolicy) -> Result<Self, Error> {
         let config = Config::parse(bytes.to_vec())?;
         let mut modules: Vec<ModuleEntry> = Vec::new();
         // Name to record index: one lookup per entry keeps parsing linear in
@@ -138,6 +147,7 @@ impl GitModules {
                         return Err(store_corrupt("Duplicate submodule path setting"));
                     }
                 }
+                b"url" if matches!(urls, UrlPolicy::Discard) => {}
                 b"url" => {
                     let url = text()?;
                     validate_url(url)?;
@@ -368,6 +378,18 @@ impl Repository {
     pub fn gitmodules(&self, source: GitModulesSource<'_>) -> Result<GitModules, Error> {
         match self.gitmodules_bytes(source)? {
             Some(bytes) => GitModules::parse(&bytes),
+            None => Ok(GitModules::default()),
+        }
+    }
+
+    /// Gitlink inspection never accesses a remote. Discard URL values entirely
+    /// so these records cannot supply an unvalidated transport address.
+    pub(super) fn gitlink_metadata(
+        &self,
+        source: GitModulesSource<'_>,
+    ) -> Result<GitModules, Error> {
+        match self.gitmodules_bytes(source)? {
+            Some(bytes) => GitModules::parse_with_urls(&bytes, UrlPolicy::Discard),
             None => Ok(GitModules::default()),
         }
     }

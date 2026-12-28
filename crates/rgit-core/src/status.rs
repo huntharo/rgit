@@ -332,6 +332,7 @@ impl Repository {
             if !ignore_modes.contains_key(path) {
                 let probe = match &mut probe {
                     Some(probe) => probe,
+                    None if checkout => probe.insert(GitlinkProbe::for_checkout(self, depth)?),
                     None => probe.insert(GitlinkProbe::new(self, depth)?),
                 };
                 let mode =
@@ -339,7 +340,12 @@ impl Repository {
                 ignore_modes.insert(path.to_vec(), mode);
             }
         }
-        let hidden = |path: &[u8]| ignore_modes.get(path) == Some(&IgnoreSubmodules::All);
+        // Configured ignore modes control worktree dirt. Only an explicit
+        // --ignore-submodules=all suppresses staged changes in status.
+        let hidden = |path: &[u8]| {
+            (checkout || options.ignore_submodules == Some(IgnoreSubmodules::All))
+                && ignore_modes.get(path) == Some(&IgnoreSubmodules::All)
+        };
         let mut staged = staged_against(&head, index)
             .into_iter()
             .filter(|(path, _)| !hidden(path))

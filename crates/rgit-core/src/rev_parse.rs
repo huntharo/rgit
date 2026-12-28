@@ -373,16 +373,46 @@ impl Repository {
         let Ok(prefix) = directory.strip_prefix(root.display_path()) else {
             return Ok(false);
         };
-        let mut name = Vec::new();
-        for component in prefix.components() {
-            name.extend_from_slice(component.as_os_str().as_encoded_bytes());
-            name.push(b'/');
+        // These directories always exist. Recognize them lexically for
+        // revision disambiguation without looking outside the anchor. A
+        // subsequent pathspec parse still enforces worktree containment.
+        // Win32 also treats a bare "..." as the current directory.
+        // Recognize that alias only for disambiguation. Never pass it to
+        // anchored filesystem operations or relax path validation.
+        if matches!(raw, b"." | b"..") || cfg!(windows) && raw == b"..." {
+            return Ok(true);
         }
-        name.extend_from_slice(raw.strip_prefix(b"./").unwrap_or(raw));
+        let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
+        if raw.is_empty() || separators.contains(&raw[0]) {
+            return Ok(false);
+        }
+        // Normalize only the lookup key. Never follow a parent outside
+        // the anchor or rewrite the bytes printed by rev-parse.
+        let mut parts: Vec<_> = prefix
+            .components()
+            .map(|component| component.as_os_str().as_encoded_bytes())
+            .collect();
+        for part in raw.split(|byte| separators.contains(byte)) {
+            match part {
+                b"" | b"." => {}
+                b".." => {
+                    if parts.pop().is_none() {
+                        return Ok(false);
+                    }
+                }
+                part => parts.push(part),
+            }
+        }
+        if parts.is_empty() {
+            return Ok(true);
+        }
+        let name = parts.join(&b'/');
         if crate::inspection::validate_path(&name).is_err() {
             return Ok(false);
         }
-        Ok(root.lstat(&name)?.is_some())
+        Ok(root.lstat(&name)?.is_some_and(|meta| {
+            !separators.contains(&raw[raw.len() - 1]) || meta.kind == crate::fsx::Kind::Dir
+        }))
     }
 }
 
@@ -532,11 +562,11 @@ impl Repository {
     /// Expand A..B and A...B into positive revisions and excluded bases.
     /// Paths and message search patterns can contain literal dots.
     pub fn range_set(&self, raw: &[u8]) -> Result<Option<Vec<RevisionTerm>>, Error> {
-        let range = raw.split(|&c| c == b':').next().unwrap_or_default();
+        let range = super::range_prefix(raw);
         let Some(at) = range.windows(2).position(|p| p == b"..") else {
             return Ok(None);
         };
-        if raw == b".." || raw.windows(3).any(|p| p == b"^{/") {
+        if raw == b".." {
             return Ok(None);
         }
         let symmetric = raw[at..].starts_with(b"...");

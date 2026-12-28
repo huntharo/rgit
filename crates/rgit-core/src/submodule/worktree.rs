@@ -54,9 +54,17 @@ impl<'a> GitlinkProbe<'a> {
         })
     }
 
+    /// Checkout preflight shares the status scanner, but keeps the full
+    /// configuration checks used by operations that change the repository.
+    pub(crate) fn for_checkout(repo: &'a Repository, depth: usize) -> Result<Self, Error> {
+        let mut probe = Self::new(repo, depth)?;
+        probe.modules = Some(repo.gitmodules(GitModulesSource::Worktree)?);
+        Ok(probe)
+    }
+
     fn modules(&mut self) -> Result<&GitModules, Error> {
         if self.modules.is_none() {
-            self.modules = Some(self.repo.gitmodules(GitModulesSource::Worktree)?);
+            self.modules = Some(self.repo.gitlink_metadata(GitModulesSource::Worktree)?);
         }
         Ok(self.modules.get_or_insert_with(GitModules::default))
     }

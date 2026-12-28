@@ -123,12 +123,17 @@ fn combined_hunks_with_indent(
         .collect();
     for (index, old) in parent_lines.iter().enumerate() {
         let bit = 1u32 << index;
+        // Align each parent as a zero-context diff. The combined renderer
+        // adds display context only after collecting all parent changes.
+        let tail = crate::diff_options::alignment::common_tail_lines(parents[index].data, result);
+        let old = &old[..old.len() - tail];
+        let new = &result_lines[..n - tail];
         for op in crate::diff_options::alignment::align_text(
             old,
-            &result_lines,
+            new,
             algorithm,
             &[],
-            indent.then_some([old, &result_lines]),
+            indent.then_some([old, new]),
         ) {
             match op {
                 DiffOp::Equal { .. } => {}

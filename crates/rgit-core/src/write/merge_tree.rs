@@ -887,47 +887,8 @@ impl Repository {
                 if !movement.relocate(&mut plan.tree, &mut plan.conflicts) {
                     continue;
                 }
-                let (added, renamed) = if movement.ours {
-                    (ours.as_ref(), theirs.as_ref())
-                } else {
-                    (theirs.as_ref(), ours.as_ref())
-                };
-                let (from, to) = (movement.from.as_slice(), movement.to.as_slice());
-                let mut info = if movement.conflict {
-                    message(
-                        to,
-                        "CONFLICT (directory rename suggested)",
-                        &[
-                            b"CONFLICT (file location): ",
-                            from,
-                            b" added in ",
-                            added,
-                            b" inside a directory that was renamed in ",
-                            renamed,
-                            b", suggesting it should perhaps be moved to ",
-                            to,
-                            b".",
-                        ],
-                    )
-                } else {
-                    message(
-                        to,
-                        "Path updated due to directory rename",
-                        &[
-                            b"Path updated: ",
-                            from,
-                            b" added in ",
-                            added,
-                            b" inside a directory that was renamed in ",
-                            renamed,
-                            b"; moving it to ",
-                            to,
-                            b".",
-                        ],
-                    )
-                };
-                info.paths.push(movement.from.clone());
-                plan.messages.push(info);
+                plan.messages
+                    .push(location_message(&movement, labels, None));
             }
         }
 
@@ -940,11 +901,12 @@ impl Repository {
                 .tree
                 .remove(&path)
                 .ok_or(WorkflowError::Malformed("merge-tree file/directory plan"))?;
-            let source = if left.contains_key(&path) {
-                ours
-            } else {
-                theirs
-            };
+            let stages = plan.conflicts.remove(&path).unwrap_or(Stages {
+                base: base.get(&path).copied(),
+                ours: left.get(&path).copied(),
+                theirs: right.get(&path).copied(),
+            });
+            let source = if stages.ours.is_some() { ours } else { theirs };
             let tag = source
                 .iter()
                 .map(|&byte| if byte == b'/' { b'_' } else { byte })
@@ -968,11 +930,6 @@ impl Repository {
                             .is_some_and(|path| path.starts_with(&prefix))
                 })
                 .ok_or(WorkflowError::Limit("merge-tree conflict names"))?;
-            let stages = plan.conflicts.remove(&path).unwrap_or(Stages {
-                base: base.get(&path).copied(),
-                ours: left.get(&path).copied(),
-                theirs: right.get(&path).copied(),
-            });
             plan.tree.insert(sibling.clone(), leaf);
             let mut info = message(
                 &sibling,
@@ -1065,6 +1022,51 @@ fn renormalize_blobs(
     Ok(())
 }
 
+fn location_message(
+    movement: &directory::Movement,
+    [ours, theirs]: [&[u8]; 2],
+    source: Option<&[u8]>,
+) -> MergeTreeMessage {
+    let (added, renamed) = if movement.ours {
+        (ours, theirs)
+    } else {
+        (theirs, ours)
+    };
+    let (from, to) = (movement.from.as_slice(), movement.to.as_slice());
+    let (kind, prefix, suggestion): (_, &[u8], &[u8]) = if movement.conflict {
+        (
+            "CONFLICT (directory rename suggested)",
+            b"CONFLICT (file location): ",
+            b", suggesting it should perhaps be moved to ",
+        )
+    } else {
+        (
+            "Path updated due to directory rename",
+            b"Path updated: ",
+            b"; moving it to ",
+        )
+    };
+    let action = match source {
+        Some(old) => [old, b" renamed to ", from, b" in ", added, b","].concat(),
+        None => [from, b" added in ", added].concat(),
+    };
+    let mut info = message(
+        to,
+        kind,
+        &[
+            prefix,
+            &action,
+            b" inside a directory that was renamed in ",
+            renamed,
+            suggestion,
+            to,
+            b".",
+        ],
+    );
+    info.paths.push(movement.from.clone());
+    info
+}
+
 // Normalize file identities before entry selection in both planners. Only
 // split destinations and deletion conflicts need stages outside the usual
 // three-way comparison.
@@ -1087,10 +1089,63 @@ pub(super) fn align(
         .chain(right_renames.keys())
         .collect::<BTreeSet<_>>();
 
+    // Resolve directory moves against the original split destinations.
+    // Consuming even one split first can hide an opposing stage at the
+    // same destination and turn an add/add into a one-sided conflict.
+    let mut relocated = BTreeMap::new();
+    let mut collisions = BTreeSet::new();
+    if depth == 0 && !renames.moves.is_empty() {
+        let mut splits = BTreeMap::new();
+        for &from in &sources {
+            if let (Some(a), Some(b)) = (left_renames.get(from), right_renames.get(from))
+                && a != b
+            {
+                splits.insert((true, a), from);
+                splits.insert((false, b), from);
+            }
+        }
+        for movement in &renames.moves {
+            let key = (movement.ours, &movement.from);
+            let Some(&from) = splits.get(&key) else {
+                continue;
+            };
+            let (side, other) = if movement.ours {
+                (&mut *left, &*right)
+            } else {
+                (&mut *right, &*left)
+            };
+            let to = &movement.to;
+            let occupied = other.contains_key(to);
+            if base.contains_key(to)
+                || side.contains_key(to)
+                || (occupied && !splits.contains_key(&(!movement.ours, to)))
+            {
+                continue;
+            }
+            if let Some(leaf) = side.remove(&movement.from) {
+                side.insert(to.clone(), leaf);
+                relocated.insert(key, to);
+                plan.messages
+                    .push(location_message(movement, [ours, theirs], Some(from)));
+                if occupied {
+                    collisions.insert(to);
+                    plan.marker_paths.0.insert(
+                        to.clone(),
+                        RenameSource {
+                            from: movement.from.clone(),
+                            left: !movement.ours,
+                        },
+                    );
+                }
+            }
+        }
+    }
     for from in sources {
         let old = base[from];
         match (left_renames.get(from), right_renames.get(from)) {
             (Some(a), Some(b)) if a != b => {
+                let a = relocated.get(&(true, a)).copied().unwrap_or(a);
+                let b = relocated.get(&(false, b)).copied().unwrap_or(b);
                 base.remove(from);
                 plan.conflicts.insert(
                     from.clone(),
@@ -1125,7 +1180,7 @@ pub(super) fn align(
                             (a, right.get(a) == Some(&a_leaf), merged_a, a_leaf),
                             (b, left.get(b) == Some(&b_leaf), b_leaf, merged_b),
                         ] {
-                            if same {
+                            if same && !collisions.contains(path) {
                                 plan.tree.insert(path.clone(), ours);
                                 plan.conflicts.insert(
                                     path.clone(),

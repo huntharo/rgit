@@ -208,6 +208,45 @@ impl GraphArgs {
     }
 }
 
+/// Revision options shared by the history commands and accepted by diff.
+/// An explicit negative count still requests a walk in show.
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct WalkLimits {
+    #[arg(
+        short = 'n',
+        long,
+        allow_negative_numbers = true,
+        overrides_with = "max_count"
+    )]
+    pub(crate) max_count: Option<i32>,
+    #[arg(
+        long,
+        default_value_t = 0,
+        allow_negative_numbers = true,
+        overrides_with = "skip"
+    )]
+    skip: i32,
+}
+
+impl WalkLimits {
+    pub(crate) fn max_count(&self) -> Option<usize> {
+        self.max_count.and_then(|n| usize::try_from(n).ok())
+    }
+
+    pub(crate) fn skip(&self) -> usize {
+        usize::try_from(self.skip).unwrap_or_default()
+    }
+}
+
+/// History and diff treat a negative abbreviation as full width. The
+/// repository clamps the requested width to its object format.
+pub(crate) fn abbreviation(value: &str) -> std::result::Result<usize, std::num::ParseIntError> {
+    value
+        .parse::<i64>()
+        .map(|n| usize::try_from(n).unwrap_or(HashKind::Sha256.byte_len() * 2))
+}
+
 #[derive(Args)]
 pub struct WalkArgs {
     #[arg(long)]
@@ -224,10 +263,8 @@ pub struct WalkArgs {
     merges: bool,
     #[arg(long, overrides_with_all = ["max_parents", "no_max_parents"])]
     no_merges: bool,
-    #[arg(short = 'n', long)]
-    max_count: Option<usize>,
-    #[arg(long, default_value_t = 0)]
-    skip: usize,
+    #[command(flatten)]
+    limits: WalkLimits,
     #[arg(long)]
     reverse: bool,
 }
@@ -250,8 +287,8 @@ impl WalkArgs {
             first_parent: self.first_parent,
             merges: self.merges,
             no_merges: self.no_merges,
-            max_count: self.max_count,
-            skip: self.skip,
+            max_count: self.limits.max_count(),
+            skip: self.limits.skip(),
             reverse: self.reverse,
             ..RevListOptions::default()
         }
