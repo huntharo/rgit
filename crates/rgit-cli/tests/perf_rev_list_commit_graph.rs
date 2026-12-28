@@ -197,6 +197,8 @@ fn verified_but_wrong_tip_parents_are_ignored() -> Result {
                 .position(|bytes| bytes == id.as_slice())
                 .ok_or("row")?)
         };
+        git(root, &["branch", "joined", "HEAD^"])?;
+        git(root, &["tag", "-am", "first parent", "v-left", "left"])?;
         // Swap equal-level parents of the merge. Generations, corrected
         // dates, bounds and the recomputed checksum all remain valid.
         let at = data + row("HEAD^")? * (width + 16) + width;
@@ -212,6 +214,11 @@ fn verified_but_wrong_tip_parents_are_ignored() -> Result {
             };
             bad[end..].copy_from_slice(&digest);
             overwrite(&path, &bad)?;
+            let count = rgit(
+                root,
+                &["rev-list", "--count", "--first-parent", "v-left..joined"],
+            )?;
+            assert_eq!(count.stdout, b"1\n", "{hash} {count:?}");
             let expected = git(
                 root,
                 &[
@@ -839,6 +846,93 @@ fn interrupted_changed_path_writes_leave_a_valid_graph() -> Result {
             assert!(out.status.success(), "{hash} {point}: {out:?}");
             git(root, &["commit-graph", "verify"])?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn final_painted_base_must_match_object_parents() -> Result {
+    use crate::w50_read_hotspot_audit::{import, init};
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        let mut stream = Vec::new();
+        for (i, (name, parents)) in [
+            ("o", &[][..]),
+            ("t", &[1]),
+            ("b", &[2]),
+            ("m", &[3]),
+            ("x", &[]),
+            ("left", &[3, 4, 5]),
+            ("right", &[3, 4]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writeln!(
+                stream,
+                "commit refs/heads/{name}\nmark :{}\ncommitter A <a@a> {} +0000\ndata 1\nx",
+                i + 1,
+                1700000000 + i
+            )?;
+            for (j, parent) in parents.iter().enumerate() {
+                writeln!(
+                    stream,
+                    "{} :{parent}",
+                    if j == 0 { "from" } else { "merge" }
+                )?;
+            }
+            writeln!(stream)?;
+        }
+        import(root, &stream)?;
+        git(root, &["config", "commitGraph.generationVersion", "1"])?;
+        git(root, &["commit-graph", "write", "--reachable"])?;
+        let path = root.join(".git/objects/info/commit-graph");
+        let mut bytes = fs::read(&path)?;
+        let width = if hash == "sha1" { 20 } else { 32 };
+        let ids = chunk(&bytes, b"OIDL")?;
+        let data = chunk(&bytes, b"CDAT")?;
+        let row = |name: &str| -> Result<usize> {
+            let hex = git(root, &["rev-parse", name])?.stdout;
+            let id = rgit_core::ObjectId::from_hex(hex.trim_ascii())?;
+            bytes[ids..data]
+                .chunks_exact(width)
+                .position(|b| b == id.as_slice())
+                .ok_or_else(|| "missing graph row".into())
+        };
+        let root_pos = row("o")? as u32;
+        let offset = |n| data + n * (width + 16) + width;
+        let m = offset(row("m")?);
+        let left = offset(row("left")?);
+        let right = offset(row("right")?);
+        // M actually descends from B. Make it appear to be a sibling of T,
+        // with internally consistent v1 generations and a correct trailer.
+        bytes[m..m + 4].copy_from_slice(&root_pos.to_be_bytes());
+        for (at, level) in [(m, 2_u32), (left, 4), (right, 4)] {
+            bytes[at + 8..at + 12].copy_from_slice(&(level << 2).to_be_bytes());
+        }
+        let end = bytes.len() - width;
+        let digest = if width == 20 {
+            sha::sha1(&bytes[..end]).to_vec()
+        } else {
+            sha::sha256(&bytes[..end]).to_vec()
+        };
+        bytes[end..].copy_from_slice(&digest);
+        overwrite(&path, &bytes)?;
+        let expected = git(
+            root,
+            &[
+                "-c",
+                "core.commitGraph=false",
+                "merge-base",
+                "--all",
+                "left",
+                "right",
+            ],
+        )?;
+        assert_eq!(expected.stdout, git(root, &["rev-parse", "m"])?.stdout);
+        let got = rgit(root, &["merge-base", "--all", "left", "right"])?;
+        assert_eq!(got.stdout, expected.stdout, "{got:?}");
     }
     Ok(())
 }

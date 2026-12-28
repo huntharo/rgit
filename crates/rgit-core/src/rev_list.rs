@@ -2126,7 +2126,8 @@ impl Repository {
                 .resolve_name_only(name, &refs)?
                 .map(ObjectId::from))
         };
-        let resolve_pos = |name: &[u8]| -> Result<Option<u32>, Error> {
+        let mut peeled = HashSet::new();
+        let mut resolve_pos = |name: &[u8]| -> Result<Option<u32>, Error> {
             let Some(id) = resolve_id(name)? else {
                 return Ok(None);
             };
@@ -2139,7 +2140,11 @@ impl Repository {
             let Some(pos) = graph.position(oid) else {
                 return Ok(None);
             };
-            Ok(row_matches(graph, self.object_hash(), pos, &object.data)?.then_some(pos))
+            if !row_matches(graph, self.object_hash(), pos, &object.data)? {
+                return Ok(None);
+            }
+            peeled.insert(pos);
+            Ok(Some(pos))
         };
         let mut uncovered = None;
         let mut positive = Vec::new();
@@ -2184,6 +2189,22 @@ impl Repository {
                 return Ok(None);
             };
             positive.push(pos);
+        }
+        // A tag miss used to enter the checked listing. Preserve its
+        // endpoint checks for every other tip in the same count query.
+        if !peeled.is_empty() {
+            let common = self.common_anchor()?;
+            let mut objects = InspectionObjects::new(self, &common)?;
+            for &pos in positive.iter().chain(&negative) {
+                if peeled.insert(pos) {
+                    let (kind, data) = objects.read(graph.id(pos).into())?;
+                    if kind != ObjectKind::Commit
+                        || !row_matches(graph, self.object_hash(), pos, &data)?
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
         }
         let mut rows = 0;
         let mut edges = 0usize;

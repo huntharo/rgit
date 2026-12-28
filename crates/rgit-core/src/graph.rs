@@ -147,15 +147,13 @@ impl Paint {
                 return Ok(None);
             };
             let mut flags = std::mem::replace(&mut slab[pos as usize % 1024], POPPED);
+            let base = flags == BOTH;
             if flags & COVERED == 0 {
                 for (count, side) in self.live.iter_mut().zip([1, 2]) {
                     *count -= usize::from(flags & side != 0);
                 }
-                if flags == BOTH {
+                if base {
                     bases.push(pos);
-                    if self.live.contains(&0) {
-                        break;
-                    }
                     flags = COVERED;
                 }
             }
@@ -163,6 +161,11 @@ impl Paint {
             self.charge_links(parents.len(), limits)?;
             if !validate(pos, &parents)? {
                 return Ok(None);
+            }
+            // The last base's edges can reveal that it dominates
+            // an earlier result. Only stop after validating those edges.
+            if base && self.live.contains(&0) {
+                break;
             }
             for &p in parents.iter() {
                 if !self.mark(graph, p, flags, limits)? {
