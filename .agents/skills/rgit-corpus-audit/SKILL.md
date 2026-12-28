@@ -1,6 +1,6 @@
 ---
 name: rgit-corpus-audit
-description: Run Boat-powered real-world multi-repo differential audits of release rgit against git 2.56.1 (ppa:git-core/ppa) across 82 stratified public GitHub repositories (read/storage checks, 50-commit apply+commit replay, and 15 real 2-parent merge-tree checks). Use for explicit corpus parity sweeps, smoke tests, or post-wave re-verification, not routine CI.
+description: Run Boat-powered real-world multi-repo differential audits and head-to-head upstream performance matrix benchmarks (`p0000`–`p9999`) of release rgit against git 2.56.1 (ppa:git-core/ppa) across 82 stratified public GitHub repositories, `linux.git`, and clean-room synthetic mega-fixtures. Use for explicit corpus parity sweeps, head-to-head perf scorecards, smoke tests, or post-wave re-verification, not routine CI.
 ---
 
 # Real-World Multi-Repo Corpus Differential Audit
@@ -17,6 +17,7 @@ Run a clean-room differential audit of release `rgit` against **`git version 2.5
 - [corpus_audit_shard.py](scripts/corpus_audit_shard.py) — Per-sandbox shard runner with deterministic LPT bin-packing by `size_mb_est`, read/storage checks (including full-repo `verify-pack` and side-by-side `pack-objects --revs` vs. `git 2.56.1`), stratified multi-starting-point forward commit replay (`--deep`), 2-parent/criss-cross/octopus merge checks, seeded CLI argument fuzzing, immediate cleanup, and `--resume`.
 - [cli_diff_fuzz.py](scripts/cli_diff_fuzz.py) — Seeded CLI differential argument fuzzer (standalone or invoked per-repo by `corpus_audit_shard.py`) enforcing zero crashes/panics, 2 MiB streaming output cap + 15s timeout, valid-boundary parity, and clean invalid-argument rejection.
 - [aggregate_corpus.py](scripts/aggregate_corpus.py) — Merges `shard_*` JSONL outputs, filters stale bugs from superseded repo runs, deduplicates into root-cause clusters by `(check, signature)`, and writes `corpus-summary.{md,json}`.
+- [bench_upstream_perf_matrix.py](../../../scripts/bench_upstream_perf_matrix.py) — Self-contained clean-room head-to-head performance suite mapping [docs/upstream-perf-matrix.md](../../../docs/upstream-perf-matrix.md) (`p0000`–`p9999`) onto `linux.git` + synthetic mega-fixtures (`n / 2n / 4n` scaling ladders, cone sparse-checkout, 50k+ refs/reftable tombstones, multi-pack MIDX/bitmaps) with `wait4` wall/CPU/RSS capture, stdout SHA-256 parity checks, `--shard`/`--resume`, and built-in `--aggregate-dir` scorecard generation. All runs use 100% standard C Git on-disk repository formats.
 
 ## Phase 1: Build Golden Base Sandbox (1 `small` sandbox)
 
@@ -48,9 +49,10 @@ CARGO_BUILD_JOBS=1 cargo build --release --locked -p rgit-cli --bin rgit
 sudo cp /home/user/rgit/target/release/rgit /usr/local/bin/rgit
 /usr/local/bin/rgit --version
 
-# 4. Stage audit harness & clean cargo build scratch
-mkdir -p /home/user/corpus-audit /tmp/corpus-audit-out /tmp/corpus-audit-work
+# 4. Stage audit & perf harness & clean cargo build scratch
+mkdir -p /home/user/corpus-audit /tmp/corpus-audit-out /tmp/corpus-audit-work /tmp/perf-matrix-out
 cp /home/user/rgit/.agents/skills/rgit-corpus-audit/scripts/{corpus_manifest.json,corpus_audit_shard.py,cli_diff_fuzz.py,aggregate_corpus.py} /home/user/corpus-audit/
+cp /home/user/rgit/scripts/bench_upstream_perf_matrix.py /home/user/corpus-audit/
 chmod +x /home/user/corpus-audit/*.py
 rm -rf /home/user/rgit/target
 
@@ -132,6 +134,44 @@ python3 /home/user/corpus-audit/corpus_audit_shard.py \
   --skip-read-checks --rgit /usr/local/bin/rgit \
   --out-dir /tmp/corpus-audit-out --work-dir /tmp/corpus-audit-work
 ```
+
+### Option E: Head-to-Head Upstream Performance Matrix (`p0000`–`p9999`, `linux.git` + Synthetic Mega-Fixtures)
+
+Benchmark release `rgit` head-to-head against `git version 2.56.1` across the clean-room [upstream performance matrix](../../../docs/upstream-perf-matrix.md) using **100% standard C Git on-disk formats** (`wait4` wall ms, CPU ms, peak RSS MiB, and stdout SHA-256 parity).
+
+1. **Single-sandbox Wave 11 + `linux.git` mega-repo check** (on warm snapshot `bx_4pqtkghy` with `/home/user/linux.git`):
+
+```bash
+mkdir -p /tmp/perf-matrix-out /tmp/perf-matrix-work
+python3 /home/user/corpus-audit/bench_upstream_perf_matrix.py \
+  --linux-repo /home/user/linux.git --materialize-worktree \
+  --rgit /usr/local/bin/rgit --git /usr/bin/git \
+  --samples 3 --cmd-timeout 180 \
+  --out-dir /tmp/perf-matrix-out --work-dir /tmp/perf-matrix-work
+```
+
+Pass `--only W11-P1,W11-P2,W11-P3,W11-P4` for a focused ~2-minute Wave 11 verification gate.
+
+2. **Full sharded Boat fleet (`K = 0..4`, 5 `small` sandboxes)**: fan out both `--linux-repo /home/user/linux.git` and `--synthetic-suite --scale mega` across 5 sandboxes:
+
+```bash
+python3 /home/user/corpus-audit/bench_upstream_perf_matrix.py \
+  --linux-repo /home/user/linux.git --materialize-worktree \
+  --synthetic-suite --scale mega \
+  --shard "$K" --num-shards 5 --resume \
+  --rgit /usr/local/bin/rgit --git /usr/bin/git \
+  --samples 3 --cmd-timeout 180 \
+  --out-dir /tmp/perf-matrix-out --work-dir /tmp/perf-matrix-work
+```
+
+3. **Aggregate locally** after downloading `/tmp/perf-matrix-out/perf_shard_*.{jsonl,json}` into `.local/perf-matrix/results/<run-id>/`:
+
+```bash
+python3 scripts/bench_upstream_perf_matrix.py \
+  --aggregate-dir .local/perf-matrix/results/<run-id>
+```
+
+Inspect `perf-matrix-scorecard.md` and `perf-matrix-scorecard.json` (includes the Wave 11 tracker, top `rgit / git` slowdowns, `rgit` wins, `n / 2n / 4n` scaling cliff flags, and parity errors).
 
 ### Standalone CLI Differential Argument Fuzzer
 
