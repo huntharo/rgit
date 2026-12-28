@@ -1,6 +1,9 @@
 //! Encode an archive directly from validated Git tree and blob objects.
 
-use std::{collections::BTreeMap, io::Write};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+};
 
 use rgit_kernel::tree::TreeMode;
 use zlib_rs::{Deflate, DeflateFlush, Status};
@@ -60,7 +63,18 @@ impl Repository {
         paths: &[Vec<u8>],
         format: ArchiveFormat,
     ) -> Result<Vec<u8>, Error> {
-        self.archive_with(revision, prefix, paths, format, ArchiveOptions::default())
+        // The in-memory upload-archive protocol uses this convenience API.
+        // Its packet response remains bounded independently of local exports.
+        let mut bytes = LimitedArchive(Vec::new());
+        self.archive_into(
+            revision,
+            prefix,
+            paths,
+            format,
+            ArchiveOptions::default(),
+            &mut bytes,
+        )?;
+        Ok(bytes.0)
     }
 
     /// Encode an archive, omitting `export-ignore` paths and expanding
@@ -73,6 +87,21 @@ impl Repository {
         format: ArchiveFormat,
         options: ArchiveOptions,
     ) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        self.archive_into(revision, prefix, paths, format, options, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Stream a local archive. Errors may leave a partial stream in the sink.
+    pub fn archive_into(
+        &self,
+        revision: &BStr,
+        prefix: &[u8],
+        paths: &[Vec<u8>],
+        format: ArchiveFormat,
+        options: ArchiveOptions,
+        output: &mut dyn Write,
+    ) -> Result<(), Error> {
         validate_literal_paths(paths)?;
         // Preserve an explicit relative root in archive names, but validate
         // every component below it, including literal prefix joins.
@@ -109,10 +138,22 @@ impl Repository {
             }
         };
 
+        let mut objects = InspectionObjects::new(self, &common)?;
+        let selection = PathSelection::new(paths);
+        selection.validate(&mut objects, tree)?;
+
+        let mut gzip = None;
+        let sink: &mut dyn Write = if matches!(format, ArchiveFormat::TarGz) {
+            gzip.insert(Gzip::new(output)?)
+        } else {
+            output
+        };
+        let temp = std::cell::OnceCell::new();
         let mut archive = match format {
             ArchiveFormat::Tar | ArchiveFormat::TarGz => {
                 let mut tar = Tar {
-                    bytes: Vec::new(),
+                    bytes: sink,
+                    position: 0,
                     time,
                     mask: tar_mask(self.config_cow("tar.umask").as_deref(), options.user_umask)?,
                 };
@@ -123,12 +164,11 @@ impl Repository {
                 }
                 Archive::Tar(tar)
             }
-            ArchiveFormat::Zip => Archive::Zip(zip::Zip::new(time, comment)),
+            ArchiveFormat::Zip => Archive::Zip(zip::Zip::new(time, comment, sink, &temp)),
         };
         if prefix.ends_with(b"/") {
-            archive.entry(prefix, b'5', 0o755, b"", b"")?;
+            archive.entry(tree, prefix, b'5', 0o755, b"", b"")?;
         }
-        let mut objects = InspectionObjects::new(self, &common)?;
         let mut attributes = if options.worktree_attributes {
             AttributeSource::Worktree(AttributeCache::default())
         } else {
@@ -146,13 +186,10 @@ impl Repository {
             AttributeSource::Worktree(_) => None,
         };
         let mut attribute_roots: Vec<(usize, Vec<u8>)> = Vec::new();
-        let mut selection = PathSelection::new(paths);
-        // The last field marks an export-ignored subtree that is still walked
-        // (without output) only so explicit paths beneath it count as matched.
-        let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0, selection.all, false)];
+        let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0, selection.all)];
         let mut zip_directories: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut visited = 0usize;
-        while let Some((path, mode, id, depth, subtree, ignored)) = pending.pop() {
+        while let Some((path, mode, id, depth, subtree)) = pending.pop() {
             visited += 1;
             if depth > 256 || visited > 1_000_000 {
                 return Err(store_corrupt("Archive tree traversal limit exceeded"));
@@ -185,7 +222,7 @@ impl Repository {
                 continue;
             }
             let tree_entry = matches!(mode, TreeMode::Tree | TreeMode::Gitlink);
-            let attrs = if ignored || path.is_empty() {
+            let attrs = if path.is_empty() {
                 BTreeMap::new()
             } else {
                 match &mut attributes {
@@ -205,27 +242,11 @@ impl Repository {
                 }
             };
             // Only a set `export-ignore` omits; `export-ignore=<value>` does not.
-            let ignored =
-                ignored || attrs.get(b"export-ignore".as_slice()) == Some(&Attribute::Set);
-            if ignored {
+            if attrs.get(b"export-ignore".as_slice()) == Some(&Attribute::Set) {
                 if !path.is_empty() {
                     // Directory members still appear when every child is ignored.
                     for (_, directory) in zip_directories.drain(..) {
-                        archive.entry(&directory, b'5', 0o755, b"", b"")?;
-                    }
-                }
-                if mode == TreeMode::Tree && !selection.specs.is_empty() {
-                    let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
-                    for entry in decode_tree(&data, self.object_hash())?.into_iter().rev() {
-                        let child = [path.as_slice(), b"/", entry.name].concat();
-                        pending.push((
-                            child,
-                            entry.mode,
-                            entry.oid.into(),
-                            depth + 1,
-                            subtree,
-                            true,
-                        ));
+                        archive.entry(id, &directory, b'5', 0o755, b"", b"")?;
                     }
                 }
                 continue;
@@ -236,7 +257,7 @@ impl Repository {
             }
             if mode != TreeMode::Tree {
                 for (_, directory) in zip_directories.drain(..) {
-                    archive.entry(&directory, b'5', 0o755, b"", b"")?;
+                    archive.entry(id, &directory, b'5', 0o755, b"", b"")?;
                 }
             }
             match mode {
@@ -247,7 +268,7 @@ impl Repository {
                             // Emit the ancestor chain when a selected member is found.
                             zip_directories.push((depth, directory));
                         } else {
-                            archive.entry(&directory, b'5', 0o755, b"", b"")?;
+                            archive.entry(id, &directory, b'5', 0o755, b"", b"")?;
                         }
                     }
                     let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
@@ -269,14 +290,7 @@ impl Repository {
                             rules.insert(child.clone(), compiled);
                             attribute_roots.push((depth, child.clone()));
                         }
-                        pending.push((
-                            child,
-                            entry.mode,
-                            entry.oid.into(),
-                            depth + 1,
-                            subtree,
-                            false,
-                        ));
+                        pending.push((child, entry.mode, entry.oid.into(), depth + 1, subtree));
                     }
                 }
                 TreeMode::File | TreeMode::Executable => {
@@ -302,96 +316,203 @@ impl Repository {
                     } else {
                         0o644
                     };
-                    archive.entry(&name, b'0', permissions, b"", &data)?;
+                    archive.entry(id, &name, b'0', permissions, b"", &data)?;
                 }
                 TreeMode::Symlink => {
                     let target = read_kind(&mut objects, id, ObjectKind::Blob)?;
                     if target.is_empty() || target.contains(&0) {
                         return Err(store_corrupt("Invalid archived symlink target"));
                     }
-                    archive.entry(&name, b'2', 0o777, &target, b"")?;
+                    archive.entry(id, &name, b'2', 0o777, &target, b"")?;
                 }
                 TreeMode::Gitlink => {
-                    archive.entry(&[name.as_slice(), b"/"].concat(), b'5', 0o755, b"", b"")?;
+                    archive.entry(id, &[name.as_slice(), b"/"].concat(), b'5', 0o755, b"", b"")?;
                 }
             }
         }
-        if let Some(path) = paths
-            .iter()
-            .find(|path| selection.specs.get(path.as_slice()) == Some(&false))
+        archive.finish()?;
+        if let Some(gzip) = gzip {
+            gzip.finish()?;
+        }
+        Ok(())
+    }
+
+    /// Keep an incomplete archive private until the output lock is synced.
+    pub fn archive_to_file(
+        &self,
+        revision: &BStr,
+        prefix: &[u8],
+        paths: &[Vec<u8>],
+        format: ArchiveFormat,
+        options: ArchiveOptions,
+        path: &std::path::Path,
+    ) -> Result<(), Error> {
+        use crate::fsx::{Anchor, FsyncComponent, Kind, Root};
+        let leaf = path.file_name().ok_or(Error::UnsupportedCapability(
+            "archive output must name a file",
+        ))?;
+        let name = crate::submodule::native_bytes(leaf)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let dir = Anchor::open(parent, Root::Worktree)?;
+        let previous = dir.lstat(name)?;
+        if previous.is_some_and(|meta| !matches!(meta.kind, Kind::File { .. })) {
+            return Err(Error::InvalidPath(name.to_vec()));
+        }
+        let mut lock = crate::write::LockFile::acquire_at(&dir, name, FsyncComponent::Worktree)?;
+        let check = || {
+            if dir.lstat(name)? != previous {
+                return Err(Error::Other(
+                    "archive output changed during publication".into(),
+                ));
+            }
+            Ok(())
+        };
+        check()?;
         {
-            return Err(Error::InvalidPath(path.clone()));
+            let mut output = io::BufWriter::with_capacity(64 * 1024, ArchiveFile(&mut lock));
+            self.archive_into(revision, prefix, paths, format, options, &mut output)?;
+            output.flush()?;
         }
-        match archive {
-            Archive::Tar(mut tar) => {
-                tar.bytes.resize(tar.bytes.len() + BLOCK * 2, 0);
-                if matches!(format, ArchiveFormat::TarGz) {
-                    gzip(&tar.bytes)
-                } else {
-                    Ok(tar.bytes)
-                }
-            }
-            Archive::Zip(zip) => Ok(zip.finish()),
-        }
+        lock.sync_content()?;
+        check()?;
+        lock.publish_synced()
     }
 }
 
 struct PathSelection<'a> {
-    specs: BTreeMap<&'a [u8], bool>,
+    specs: std::collections::BTreeSet<&'a [u8]>,
     all: bool,
 }
 
 impl<'a> PathSelection<'a> {
     fn new(paths: &'a [Vec<u8>]) -> Self {
-        let mut specs: BTreeMap<_, _> = paths.iter().map(|path| (path.as_slice(), false)).collect();
+        let mut specs: std::collections::BTreeSet<_> = paths.iter().map(Vec::as_slice).collect();
         let mut all = paths.is_empty();
         for root in [b".".as_slice(), b"./"] {
-            all |= specs.remove(root).is_some();
+            all |= specs.remove(root);
         }
         Self { specs, all }
     }
 
-    fn mark(&mut self, path: &[u8]) -> bool {
-        #[cfg(test)]
-        PATH_PROBES.with(|probes| probes.set(probes.get() + 1));
-        self.specs.get_mut(path).is_some_and(|matched| {
-            *matched = true;
-            true
-        })
+    /// Validate explicit names before the first header, including names under
+    /// export-ignored directories. Visit each requested prefix only once and
+    /// never read a blob just to check a path.
+    fn validate(&self, objects: &mut InspectionObjects, root: ObjectId) -> Result<(), Error> {
+        if self.specs.is_empty() {
+            return Ok(());
+        }
+        let mut missing = self.specs.clone();
+        let mut pending = vec![(Vec::new(), root, 0usize)];
+        let mut visited = 1usize;
+        while let Some((prefix, tree, depth)) = pending.pop() {
+            let data = read_kind(objects, tree, ObjectKind::Tree)?;
+            for entry in decode_tree(&data, tree.kind())? {
+                visited += 1;
+                if depth >= 256 || visited > 1_000_000 {
+                    return Err(store_corrupt("Archive tree traversal limit exceeded"));
+                }
+                let mut path = [prefix.as_slice(), entry.name].concat();
+                missing.remove(path.as_slice());
+                if matches!(entry.mode, TreeMode::Tree | TreeMode::Gitlink) {
+                    path.push(b'/');
+                    missing.remove(path.as_slice());
+                    if entry.mode == TreeMode::Tree && self.descends(&path) {
+                        pending.push((path, entry.oid.into(), depth + 1));
+                    }
+                }
+                if missing.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(path) = missing.first() {
+            return Err(Error::InvalidPath(path.to_vec()));
+        }
+        Ok(())
     }
 
-    fn visit(&mut self, path: &[u8], tree: bool, subtree: bool) -> (bool, bool) {
-        if path.is_empty() || self.specs.is_empty() {
+    fn descends(&self, prefix: &[u8]) -> bool {
+        #[cfg(test)]
+        PATH_PROBES.with(|probes| probes.set(probes.get() + 1));
+        self.specs
+            .range::<[u8], _>((
+                std::ops::Bound::Excluded(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|spec| spec.starts_with(prefix))
+    }
+
+    fn visit(&self, path: &[u8], tree: bool, subtree: bool) -> (bool, bool) {
+        if path.is_empty() || self.specs.is_empty() || subtree {
             return (true, subtree);
         }
-        let exact = self.mark(path);
-        if !tree {
-            return (subtree || exact, false);
-        }
-        let prefix = [path, b"/"].concat();
-        let full = subtree | exact | self.mark(&prefix);
-        if full {
-            return (true, true);
-        }
         #[cfg(test)]
         PATH_PROBES.with(|probes| probes.set(probes.get() + 1));
-        let descends = self
-            .specs
-            .range(prefix.as_slice()..)
-            .next()
-            .is_some_and(|(spec, _)| spec.starts_with(&prefix));
-        (descends, false)
+        let exact = self.specs.contains(path);
+        if !tree {
+            return (exact, false);
+        }
+        let prefix = [path, b"/"].concat();
+        if exact || self.specs.contains(prefix.as_slice()) {
+            return (true, true);
+        }
+        (self.descends(&prefix), false)
     }
 }
 
-enum Archive {
-    Tar(Tar),
-    Zip(zip::Zip),
+struct ArchiveFile<'a, 'b>(&'a mut crate::write::LockFile<'b>);
+
+impl Write for ArchiveFile<'_, '_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.write_all(data).map_err(io::Error::other)?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-impl Archive {
+struct LimitedArchive(Vec<u8>);
+
+impl Write for LimitedArchive {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_ARCHIVE - self.0.len() {
+            return Err(io::Error::other("Archive exceeds output limit"));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+enum Archive<'a> {
+    Tar(Tar<&'a mut dyn Write>),
+    Zip(zip::Zip<'a>),
+}
+
+impl Archive<'_> {
+    fn finish(self) -> Result<(), Error> {
+        match self {
+            Archive::Tar(tar) => {
+                // Two zero headers, then pad to Git's 20-block record size.
+                let padding =
+                    (tar.position + BLOCK * 2).next_multiple_of(BLOCK * 20) - tar.position;
+                tar.bytes.write_all(&[0; BLOCK * 21][..padding])?;
+            }
+            Archive::Zip(zip) => zip.finish()?,
+        }
+        Ok(())
+    }
+
     fn entry(
         &mut self,
+        id: ObjectId,
         path: &[u8],
         kind: u8,
         permissions: u32,
@@ -399,7 +520,7 @@ impl Archive {
         data: &[u8],
     ) -> Result<(), Error> {
         match self {
-            Self::Tar(tar) => tar.entry(path, kind, permissions, link, data),
+            Self::Tar(tar) => tar.entry(id, path, kind, permissions, link, data),
             Self::Zip(zip) => {
                 let (mode, data) = match kind {
                     b'0' => (0o100000 | permissions, data),
@@ -446,15 +567,17 @@ fn tar_mask(value: Option<&[u8]>, user: Option<u32>) -> Result<u32, Error> {
     }
 }
 
-struct Tar {
+struct Tar<W> {
     mask: u32,
     time: i64,
-    bytes: Vec<u8>,
+    bytes: W,
+    position: usize,
 }
 
-impl Tar {
+impl<W: Write> Tar<W> {
     fn entry(
         &mut self,
+        id: ObjectId,
         path: &[u8],
         kind: u8,
         mode: u32,
@@ -462,20 +585,19 @@ impl Tar {
         data: &[u8],
     ) -> Result<(), Error> {
         let mut pax = Vec::new();
-        let binary_path = std::str::from_utf8(path).is_err();
-        let binary_link = std::str::from_utf8(link).is_err();
-        if binary_path || binary_link {
-            pax_record(&mut pax, b"hdrcharset", b"BINARY")?;
-        }
-        let path = if ustar_path(path).is_none() || binary_path {
+        let long_name;
+        let path = if ustar_path(path).is_none() {
             pax_record(&mut pax, b"path", path)?;
-            b"PaxEntry"
+            long_name = format!("{id}.data");
+            long_name.as_bytes()
         } else {
             path
         };
-        let link = if link.len() > 100 || binary_link {
+        let long_link;
+        let link = if link.len() > 100 {
             pax_record(&mut pax, b"linkpath", link)?;
-            b"PaxLink"
+            long_link = format!("see {id}.paxheader");
+            long_link.as_bytes()
         } else {
             link
         };
@@ -483,7 +605,7 @@ impl Tar {
             pax_record(&mut pax, b"mtime", self.time.to_string().as_bytes())?;
         }
         if !pax.is_empty() {
-            self.member(b"PaxHeaders/entry", b'x', 0o666, b"", &pax)?;
+            self.member(format!("{id}.paxheader").as_bytes(), b'x', 0o666, b"", &pax)?;
         }
         // Symlinks and synthetic PAX records are independent of tar.umask.
         let mode = match kind {
@@ -520,19 +642,19 @@ impl Tar {
         header[148..156].fill(b' ');
         header[156] = kind;
         header[257..265].copy_from_slice(b"ustar\0\x30\x30");
+        header[265..269].copy_from_slice(b"root");
+        header[297..301].copy_from_slice(b"root");
+        octal(&mut header[329..337], 0)?;
+        octal(&mut header[337..345], 0)?;
         let checksum = header.iter().map(|&byte| u64::from(byte)).sum();
-        octal(&mut header[148..155], checksum)?;
-        let end = self
-            .bytes
-            .len()
-            .saturating_add(BLOCK)
-            .saturating_add(data.len().next_multiple_of(BLOCK));
-        if end > MAX_ARCHIVE - BLOCK * 2 {
-            return Err(store_corrupt("Archive exceeds output limit"));
+        octal(&mut header[148..156], checksum)?;
+        self.bytes.write_all(&header)?;
+        for chunk in data.chunks(64 * 1024) {
+            self.bytes.write_all(chunk)?;
         }
-        self.bytes.extend_from_slice(&header);
-        self.bytes.extend_from_slice(data);
-        self.bytes.resize(end, 0);
+        let padded = data.len().next_multiple_of(BLOCK);
+        self.bytes.write_all(&[0; BLOCK][..padded - data.len()])?;
+        self.position = (self.position + BLOCK + padded) % (20 * BLOCK);
         Ok(())
     }
 }
@@ -576,14 +698,69 @@ fn pax_record(bytes: &mut Vec<u8>, key: &[u8], value: &[u8]) -> Result<(), Error
     Ok(())
 }
 
-fn gzip(input: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut output = b"\x1f\x8b\x08\0\0\0\0\0\0\xff".to_vec();
-    let crc = crc32fast::hash(input);
-    let size = input.len() as u32;
-    deflate(input, &mut output)?;
-    output.extend_from_slice(&crc.to_le_bytes());
-    output.extend_from_slice(&size.to_le_bytes());
-    Ok(output)
+struct Gzip<'a> {
+    output: &'a mut dyn Write,
+    stream: Deflate,
+    crc: crc32fast::Hasher,
+    buffer: Vec<u8>,
+}
+
+impl<'a> Gzip<'a> {
+    fn new(output: &'a mut dyn Write) -> io::Result<Self> {
+        output.write_all(b"\x1f\x8b\x08\0\0\0\0\0\0\xff")?;
+        Ok(Self {
+            output,
+            stream: Deflate::new(6, false, 15),
+            crc: crc32fast::Hasher::new(),
+            buffer: vec![0; 32 * 1024],
+        })
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        loop {
+            let before = self.stream.total_out();
+            let status = self
+                .stream
+                .compress(&[], &mut self.buffer, DeflateFlush::Finish)
+                .map_err(|e| io::Error::other(e.as_str()))?;
+            let written = (self.stream.total_out() - before) as usize;
+            self.output.write_all(&self.buffer[..written])?;
+            if status == Status::StreamEnd {
+                break;
+            }
+            if written == 0 {
+                return Err(io::Error::other("incomplete gzip stream"));
+            }
+        }
+        self.output.write_all(&self.crc.finalize().to_le_bytes())?;
+        self.output
+            .write_all(&(self.stream.total_in() as u32).to_le_bytes())
+    }
+}
+
+impl Write for Gzip<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let before = (self.stream.total_in(), self.stream.total_out());
+            self.stream
+                .compress(data, &mut self.buffer, DeflateFlush::NoFlush)
+                .map_err(|e| io::Error::other(e.as_str()))?;
+            let read = (self.stream.total_in() - before.0) as usize;
+            let written = (self.stream.total_out() - before.1) as usize;
+            self.output.write_all(&self.buffer[..written])?;
+            if read > 0 || written == 0 {
+                self.crc.update(&data[..read]);
+                return Ok(read);
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
 }
 
 fn deflate(mut input: &[u8], output: &mut Vec<u8>) -> Result<(), Error> {
@@ -627,7 +804,9 @@ pub fn diagnostic_archive(
         log.push_str("Not in a repository\n");
         Default::default()
     };
-    let mut zip = zip::Zip::new(seconds, None);
+    let mut bytes = LimitedArchive(Vec::new());
+    let temp = std::cell::OnceCell::new();
+    let mut zip = zip::Zip::new(seconds, None, &mut bytes, &temp);
     zip.entry(b"diagnostics.log", 0o100600, log.as_bytes())?;
     zip.entry(
         b"packs-local.txt",
@@ -655,14 +834,15 @@ pub fn diagnostic_archive(
         let mut remaining = MAX_ARCHIVE;
         diagnostic_files(&mut zip, root, b".git", 0, &mut remaining)?;
     }
-    Ok(zip.finish())
+    zip.finish()?;
+    Ok(bytes.0)
 }
 
 // Enumerate only the requested metadata directories, never following a
 // link or walking into objects, refs, worktrees or submodule repositories.
 // Bound both the input bytes (even if highly compressible) and nesting.
 fn diagnostic_files(
-    zip: &mut zip::Zip,
+    zip: &mut zip::Zip<'_>,
     dir: &crate::fsx::Anchor,
     prefix: &[u8],
     depth: usize,
@@ -772,13 +952,49 @@ mod tests {
     }
 
     #[test]
+    fn tar_emits_beyond_the_buffered_interchange_limit_in_fixed_chunks() -> Result<(), Error> {
+        #[derive(Default)]
+        struct Sink {
+            total: usize,
+            chunk: usize,
+        }
+        impl Write for Sink {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.total += data.len();
+                self.chunk = self.chunk.max(data.len());
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut tar = Tar {
+            bytes: Sink::default(),
+            position: 0,
+            time: 1,
+            mask: 2,
+        };
+        let blob = vec![0; 1024 * 1024];
+        let id = ObjectId::from_hex(&[b'1'; 40])?;
+        for count in 1..=513 {
+            tar.entry(id, b"data", b'0', 0o644, b"", &blob)?;
+            assert_eq!(tar.bytes.total, count * (BLOCK + blob.len()));
+            assert!(tar.bytes.chunk <= 64 * 1024);
+        }
+        assert!(tar.bytes.total > MAX_ARCHIVE);
+        Ok(())
+    }
+
+    #[test]
     fn ustar_pax_member_sizes_and_checksums_follow_the_field_boundaries() -> Result<(), Error> {
         for count in [10, 100, 1_000] {
             let mut tar = Tar {
                 time: 1,
                 mask: 0o022,
                 bytes: Vec::new(),
+                position: 0,
             };
+            let id = ObjectId::from_hex(&[b'1'; 40])?;
             let mut expected_blocks = 0;
             for n in 0..count {
                 let (path, link, kind) = match n % 5 {
@@ -793,7 +1009,7 @@ mod tests {
                     _ => (b"link".to_vec(), vec![b'a'; 101], b'2'),
                 };
                 let start = tar.bytes.len();
-                tar.entry(&path, kind, 0o755, &link, b"")?;
+                tar.entry(id, &path, kind, 0o755, &link, b"")?;
                 let extended = matches!(n % 5, 1 | 4);
                 expected_blocks += if extended { 3 } else { 1 };
                 let header = &tar.bytes[start..start + BLOCK];
@@ -804,7 +1020,7 @@ mod tests {
                     .enumerate()
                     .map(|(i, &byte)| u64::from(if (148..156).contains(&i) { b' ' } else { byte }))
                     .sum();
-                let octal = std::str::from_utf8(&header[148..154])
+                let octal = std::str::from_utf8(&header[148..155])
                     .map_err(|_| store_corrupt("checksum digits"))?;
                 assert_eq!(u64::from_str_radix(octal, 8).ok(), Some(want));
                 if extended {
