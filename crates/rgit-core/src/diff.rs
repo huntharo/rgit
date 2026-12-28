@@ -163,6 +163,8 @@ pub enum Combined {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SimilarityOptions {
+    /// An explicit -l or diff.renameLimit. Zero disables the matrix limit.
+    pub rename_limit: Option<usize>,
     /// Effective log/show rename policy. Other diff callers supply a threshold directly.
     pub history_renames: Option<bool>,
     pub copies: Option<u8>,
@@ -172,6 +174,24 @@ pub struct SimilarityOptions {
 }
 
 impl SimilarityOptions {
+    pub fn parse_rename_limit(value: &[u8]) -> Result<usize, &'static str> {
+        let n = crate::store::config_query::parse_integer(value)?;
+        let n = i32::try_from(n).map_err(|_| "out of range")?;
+        Ok(usize::try_from(n).unwrap_or(rename::DEFAULT_DIFF_LIMIT))
+    }
+
+    pub(crate) fn configure_limit(&mut self, repo: &Repository) -> Result<(), Error> {
+        if self.rename_limit.is_none()
+            && let Some(value) = repo.config_cow("diff.renamelimit")
+        {
+            self.rename_limit = Some(
+                Self::parse_rename_limit(&value)
+                    .map_err(|_| Error::UnsupportedCapability("diff.renameLimit"))?,
+            );
+        }
+        Ok(())
+    }
+
     pub fn history_threshold(self) -> Option<u8> {
         self.copies
             .or(self.history_renames.unwrap_or(true).then_some(50))
@@ -184,6 +204,8 @@ impl SimilarityOptions {
 
 #[derive(Default)]
 pub struct DiffReport {
+    /// Largest remaining side when exhaustive rename detection was skipped.
+    pub needed_rename_limit: usize,
     pub entries: Vec<DiffChange>,
     pub raw: Vec<RawDiff>,
     pub issues: Vec<CheckPath>,
@@ -693,6 +715,7 @@ impl Repository {
             HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees, TreesById,
         };
         let mut options = *request;
+        options.similarity.configure_limit(self)?;
         if options.content.indent_heuristic.is_none() {
             options.content.indent_heuristic = self.config_bool("diff.indentheuristic")?;
         }
@@ -1231,7 +1254,7 @@ impl Repository {
             .filter(|entry| entry.stage == 0 && !entry.intent_to_add)
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
-        let hashed = classify_similarity(
+        let (hashed, needed) = classify_similarity(
             &mut changes,
             &before,
             &after,
@@ -1243,6 +1266,7 @@ impl Repository {
                 None => Ok(diff_blob(&mut objects, entry)?.data),
             },
         )?;
+        report.needed_rename_limit = needed;
         if let Some(id) = request.pickaxe.object {
             changes.retain(|change| {
                 let path = change.path.as_slice();
@@ -1303,7 +1327,29 @@ impl Repository {
         });
         request.order.apply(&mut changes, |c| &c.path)?;
         let worktree = matches!(source, IndexToWorktree | TreeToWorktree(_));
-        for mut change in changes {
+        // Keep attribute selection, abbreviation, alignment and output on this
+        // thread. Overlap only independent local packed reads, in path order.
+        let mut reads = Vec::new();
+        if cfg!(unix)
+            && patch
+            && matches!(source, Trees(..) | TreesById(..))
+            && changes.len() >= 4096
+            && request.submodule == SubmoduleFormat::Short
+            && self.can_overlap_tree_diff()
+        {
+            for change in &changes {
+                let path = change.path.as_slice();
+                let from = change.rename.as_ref().map_or(path, |rename| &rename.from);
+                reads.push((
+                    before.get(from).copied().filter(|_| change.code != b'A'),
+                    after.get(path).copied(),
+                ));
+            }
+        }
+        let mut render = |mut change: DiffChange,
+                          objects: &mut InspectionObjects,
+                          ready: Option<PatchRead>|
+         -> Result<(), Error> {
             let original;
             let path = if request.relative.is_empty() {
                 change.path.as_slice()
@@ -1370,16 +1416,18 @@ impl Repository {
                     ));
                 }
                 report.entries.push(change);
-                continue;
+                return Ok(());
             }
             if change.code != b'U' && (payload || inspect_lines) {
                 let (old, new) = if let Some(version) = versions.remove(path) {
                     (
-                        old_entry.map(|e| diff_blob(&mut objects, e)).transpose()?,
+                        old_entry.map(|e| diff_blob(objects, e)).transpose()?,
                         Some(version),
                     )
+                } else if let Some(pair) = ready {
+                    pair?
                 } else {
-                    diff_blob_pair(&mut objects, old_entry.copied(), new_entry.copied())?
+                    diff_blob_pair(objects, old_entry.copied(), new_entry.copied())?
                 };
                 let path_attrs = headings.for_path(path)?;
                 let binary = if path_attrs.from_tree {
@@ -1394,7 +1442,7 @@ impl Repository {
                     )
                 });
                 if interactive && binary {
-                    continue;
+                    return Ok(());
                 }
                 let display = change.rename.as_ref().map_or_else(
                     || change.path.clone(),
@@ -1464,7 +1512,7 @@ impl Repository {
                 {
                     let current = unmerged_worktree.remove(path).flatten();
                     if check_worktree && let Some(ours) = &stages[1] {
-                        let old = diff_blob(&mut objects, ours)?;
+                        let old = diff_blob(objects, ours)?;
                         let shown = [prefix, shown].concat();
                         report.check_rules = whitespace.rules(path)?;
                         report_pair(
@@ -1492,7 +1540,7 @@ impl Repository {
                             shown,
                             stages,
                             current,
-                            &mut objects,
+                            objects,
                             &options,
                         )?;
                     }
@@ -1509,9 +1557,76 @@ impl Repository {
                 ));
             }
             report.entries.push(change);
+            Ok(())
+        };
+        if reads.is_empty() {
+            for change in changes {
+                render(change, &mut objects, None)?;
+            }
+        } else {
+            std::thread::scope(|scope| {
+                let readers = patch_readers(scope, &objects, &reads);
+                for (index, change) in changes.into_iter().enumerate() {
+                    let ready =
+                        if !readers.is_empty()
+                            && let Some(reader) = &readers[index % readers.len()]
+                        {
+                            Some(reader.recv().map_err(|_| {
+                                crate::inspection::store_corrupt("diff reader failed")
+                            })?)
+                        } else {
+                            None
+                        };
+                    render(change, &mut objects, ready)?;
+                }
+                Ok::<_, Error>(())
+            })?;
         }
         Ok(report)
     }
+}
+
+type PatchRead = Result<(Option<Version>, Option<Version>), Error>;
+
+/// At most one outstanding pair per reader. Dropping the receivers on an
+/// early return cancels the workers before the enclosing scope exits.
+fn patch_readers<'scope>(
+    _scope: &'scope std::thread::Scope<'scope, '_>,
+    _objects: &InspectionObjects,
+    _reads: &'scope [(Option<&IndexEntry>, Option<&IndexEntry>)],
+) -> Vec<Option<std::sync::mpsc::Receiver<PatchRead>>> {
+    #[cfg(unix)]
+    {
+        let count =
+            std::thread::available_parallelism().map_or(0, |n| n.get().saturating_sub(1).min(3));
+        (0..count)
+            .map(|lane| {
+                let mut reader = _objects.history_reader()?;
+                reader.expect_long_walk();
+                let io = crate::fsx::current_io_scope();
+                let (send, receive) = std::sync::mpsc::sync_channel(0);
+                std::thread::Builder::new()
+                    .spawn_scoped(_scope, move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        for &(old, new) in _reads[lane..].iter().step_by(count) {
+                            let result = (|| {
+                                Ok((
+                                    old.map(|e| diff_blob(&mut reader, e)).transpose()?,
+                                    new.map(|e| diff_blob(&mut reader, e)).transpose()?,
+                                ))
+                            })();
+                            if send.send(result).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()?;
+                Some(receive)
+            })
+            .collect()
+    }
+    #[cfg(not(unix))]
+    Vec::new()
 }
 
 fn relative_name<'a>(path: &'a [u8], prefix: &[u8]) -> &'a [u8] {
@@ -1785,7 +1900,7 @@ pub(crate) fn classify_similarity(
     options: SimilarityOptions,
     unhashed: impl Fn(&[u8]) -> bool,
     mut read: impl FnMut(&IndexEntry, bool) -> Result<Vec<u8>, Error>,
-) -> Result<BTreeSet<Vec<u8>>, Error> {
+) -> Result<(BTreeSet<Vec<u8>>, usize), Error> {
     let copies = options.copies.or(options.copies_harder.then_some(50));
     let mut broken = BTreeSet::new();
     if let Some((rename_threshold, rewrite_threshold)) = options.rewrites {
@@ -1826,7 +1941,7 @@ pub(crate) fn classify_similarity(
         }
     }
     let Some(threshold) = renames.or(copies) else {
-        return Ok(broken);
+        return Ok((broken, 0));
     };
     let sources: Vec<_> = changes
         .iter()
@@ -1840,7 +1955,7 @@ pub(crate) fn classify_similarity(
         .filter_map(|row| after.get(row.path.as_slice()).copied())
         .collect();
     if additions.is_empty() {
-        return Ok(broken);
+        return Ok((broken, 0));
     }
     let eligible: Vec<_> = if copies.is_none() {
         Vec::new()
@@ -1869,15 +1984,19 @@ pub(crate) fn classify_similarity(
     } else {
         rename::Mode::Rewrites(&offered)
     };
-    let pairs = rename::detect_diff(&sources, &additions, threshold, mode, |entry| {
-        read(
-            entry,
-            before
-                .get(entry.path.as_slice())
-                .is_some_and(|prior| prior.id == entry.id),
-        )
-    })?;
-    let copied = if let Some(threshold) = copies {
+    let mut limit = rename::Limit::new(options.rename_limit.unwrap_or(rename::DEFAULT_DIFF_LIMIT));
+    let pairs =
+        rename::detect_limited(&sources, &additions, threshold, mode, &mut limit, |entry| {
+            read(
+                entry,
+                before
+                    .get(entry.path.as_slice())
+                    .is_some_and(|prior| prior.id == entry.id),
+            )
+        })?;
+    let copied = if let Some(threshold) = copies
+        && limit.needed == 0
+    {
         let unpaired: Vec<_> = additions
             .into_iter()
             .filter(|entry| !pairs.contains_key(&entry.path))
@@ -1930,7 +2049,7 @@ pub(crate) fn classify_similarity(
             change.rename = Some(pair.clone());
         }
     }
-    Ok(hashed)
+    Ok((hashed, limit.needed))
 }
 
 pub(crate) fn detect_renames(

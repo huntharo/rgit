@@ -853,6 +853,34 @@ impl Repository {
     pub fn history_with_diff_filter(
         &self,
         revisions: &[&BStr],
+        options: HistoryOptions<'_>,
+        mailmap: Option<&crate::mailmap::Mailmap>,
+        filter: Option<&DiffFilter>,
+        merge: MergeDiff,
+    ) -> Result<Vec<HistoryEntry>, Error> {
+        self.history_diff_report(revisions, options, mailmap, filter, merge)
+            .map(|(entries, _)| entries)
+    }
+
+    /// Return the largest skipped rename matrix side even when the final
+    /// status filter removes every commit from the output.
+    pub fn history_diff_report(
+        &self,
+        revisions: &[&BStr],
+        mut options: HistoryOptions<'_>,
+        mailmap: Option<&crate::mailmap::Mailmap>,
+        filter: Option<&DiffFilter>,
+        merge: MergeDiff,
+    ) -> Result<(Vec<HistoryEntry>, usize), Error> {
+        options.similarity.configure_limit(self)?;
+        crate::rename::with_history_limit(options.similarity.rename_limit, || {
+            self.walk_with_diff_filter(revisions, options, mailmap, filter, merge)
+        })
+    }
+
+    fn walk_with_diff_filter(
+        &self,
+        revisions: &[&BStr],
         mut options: HistoryOptions<'_>,
         mailmap: Option<&crate::mailmap::Mailmap>,
         filter: Option<&DiffFilter>,
@@ -1468,6 +1496,31 @@ impl Repository {
     }
 
     pub fn show_object_selected(
+        &self,
+        revision: &BStr,
+        decorate: Decorate,
+        abbreviation: Option<usize>,
+        selection: ShowDiff<'_>,
+    ) -> Result<Vec<ShowObject>, Error> {
+        self.show_object_report(revision, decorate, abbreviation, selection)
+            .map(|(objects, _)| objects)
+    }
+
+    /// Include the rename warning for a filtered or empty object display.
+    pub fn show_object_report(
+        &self,
+        revision: &BStr,
+        decorate: Decorate,
+        abbreviation: Option<usize>,
+        mut selection: ShowDiff<'_>,
+    ) -> Result<(Vec<ShowObject>, usize), Error> {
+        selection.similarity.configure_limit(self)?;
+        crate::rename::with_history_limit(selection.similarity.rename_limit, || {
+            self.show_selected(revision, decorate, abbreviation, selection)
+        })
+    }
+
+    fn show_selected(
         &self,
         revision: &BStr,
         decorate: Decorate,

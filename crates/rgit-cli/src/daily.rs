@@ -342,7 +342,7 @@ impl Show {
         revisions: &[OsString],
         selection: &rgit_core::log_show::ShowDiff<'_>,
         separate: bool,
-    ) -> Result<Option<Vec<rgit_core::log_show::HistoryEntry>>> {
+    ) -> Result<Option<(Vec<rgit_core::log_show::HistoryEntry>, usize)>> {
         use rgit_core::{log_show::MergeDiff, rev_list::RevListOptions};
         let roots = revisions
             .iter()
@@ -382,7 +382,7 @@ impl Show {
             decorate: Decorate::No,
             abbreviation: self.pretty.abbrev(),
         };
-        Ok(Some(repo.history_with_diff_filter(
+        Ok(Some(repo.history_diff_report(
             &roots,
             options,
             None,
@@ -1172,7 +1172,7 @@ pub fn run(
                 }));
             }
             use rgit_core::log_show::MergeDiff;
-            let mut history = repo.history_with_diff_filter(
+            let (mut history, needed) = repo.history_diff_report(
                 &revisions,
                 HistoryOptions {
                     walk,
@@ -1227,6 +1227,7 @@ pub fn run(
                     MergeDiff::Ordinary
                 },
             )?;
+            crate::diff_cli::warn_rename_limit(needed);
             if !decoration_filter.is_empty() {
                 repo.decorate_filtered(&mut history, decorate, &decoration_filter)?;
             }
@@ -1343,6 +1344,7 @@ pub fn run(
             } else {
                 None
             };
+            let mut needed = walked.as_ref().map_or(0, |(_, limit)| *limit);
             let mut skip = if walked.is_none() {
                 args.limits.skip()
             } else {
@@ -1351,13 +1353,17 @@ pub fn run(
             // Walked entries already carry the source tip, effective parents,
             // abbreviations and filtered changes from a shared read session.
             let operands = if walked.is_some() { &[] } else { revisions };
-            let commits = walked.into_iter().flatten().map(|entry| {
-                Ok(vec![rgit_core::log_show::ShowObject::Commit(Box::new(
-                    entry,
-                ))])
-            });
+            let commits = walked
+                .into_iter()
+                .flat_map(|(entries, _)| entries)
+                .map(|entry| {
+                    Ok((
+                        vec![rgit_core::log_show::ShowObject::Commit(Box::new(entry))],
+                        0,
+                    ))
+                });
             let objects = operands.iter().map(|revision| -> Result<_> {
-                Ok(repo.show_object_selected(
+                Ok(repo.show_object_report(
                     os_bytes(revision)?,
                     Decorate::No,
                     args.pretty.abbrev(),
@@ -1377,7 +1383,8 @@ pub fn run(
             let mut seen = std::collections::BTreeSet::new();
             let mut decorations = repo.history_decorations(format.decorations(Decorate::No))?;
             'revisions: for result in commits.chain(objects) {
-                let mut shown = result?;
+                let (mut shown, limit) = result?;
+                needed = needed.max(limit);
                 if let Some(rgit_core::log_show::ShowObject::Commit(entry)) = shown.last_mut() {
                     if let Some(filters) = &filters
                         && !entry.matches_filters(filters)?
@@ -1541,6 +1548,7 @@ pub fn run(
                     }
                 }
             }
+            crate::diff_cli::warn_rename_limit(needed);
             out.write_all(&output)?;
         }
         Command::Daily(DailyCommand::Tag(args)) => {

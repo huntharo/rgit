@@ -248,13 +248,72 @@ fn file_type(entry: &IndexEntry) -> u32 {
     entry.mode & 0o170000
 }
 
+pub(crate) const DEFAULT_DIFF_LIMIT: usize = 1000;
+
+/// The limit applies only to the exhaustive pass, after exact matches and
+/// unambiguous basename matches. Zero requests an unlimited search.
+pub(crate) struct Limit {
+    maximum: usize,
+    pub needed: usize,
+}
+
+impl Limit {
+    pub fn new(maximum: usize) -> Self {
+        Self { maximum, needed: 0 }
+    }
+
+    fn exceeded(&mut self, sources: usize, destinations: usize) -> bool {
+        if self.maximum != 0
+            && sources as u128 * destinations as u128 > (self.maximum as u128).pow(2)
+        {
+            self.needed = sources.max(destinations);
+            if let Some((maximum, needed)) = HISTORY_LIMIT.get() {
+                HISTORY_LIMIT.set(Some((maximum, needed.max(self.needed))));
+            }
+            return true;
+        }
+        false
+    }
+}
+
+// A history walk can classify many parents through both the lightweight
+// tree matcher and the full diff machinery. Scope the policy and maximum
+// recommendation to this synchronous walk, including nested walks.
+thread_local! {
+    static HISTORY_LIMIT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn with_history_limit<T>(
+    maximum: Option<usize>,
+    walk: impl FnOnce() -> Result<T, Error>,
+) -> Result<(T, usize), Error> {
+    struct Restore(Option<(usize, usize)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HISTORY_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(HISTORY_LIMIT.replace(Some((maximum.unwrap_or(DEFAULT_DIFF_LIMIT), 0))));
+    let result = walk()?;
+    Ok((result, HISTORY_LIMIT.get().map_or(0, |(_, needed)| needed)))
+}
+
 pub(crate) fn detect(
     removed: &[&IndexEntry],
     added: &[&IndexEntry],
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, Mode::Plain, read_blob)?.0)
+    let mut limit = Limit::new(HISTORY_LIMIT.get().map_or(0, |(maximum, _)| maximum));
+    Ok(detect_with_work(
+        removed,
+        added,
+        threshold,
+        Mode::Plain,
+        &mut limit,
+        read_blob,
+    )?
+    .0)
 }
 
 /// Pairs renames for a merge, to which only `relevant` sources matter.
@@ -266,7 +325,15 @@ pub(crate) fn detect_merge(
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
     let mode = Mode::Merge(&relevant);
-    Ok(detect_with_work(removed, added, threshold, mode, read_blob)?.0)
+    Ok(detect_with_work(
+        removed,
+        added,
+        threshold,
+        mode,
+        &mut Limit::new(0),
+        read_blob,
+    )?
+    .0)
 }
 
 /// Pairs renames for `diff`, `status` and blame.
@@ -277,7 +344,25 @@ pub(crate) fn detect_diff(
     mode: Mode<'_>,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, mode, read_blob)?.0)
+    detect_limited(
+        removed,
+        added,
+        threshold,
+        mode,
+        &mut Limit::new(DEFAULT_DIFF_LIMIT),
+        read_blob,
+    )
+}
+
+pub(crate) fn detect_limited(
+    removed: &[&IndexEntry],
+    added: &[&IndexEntry],
+    threshold: u8,
+    mode: Mode<'_>,
+    limit: &mut Limit,
+    read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
+) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
+    Ok(detect_with_work(removed, added, threshold, mode, limit, read_blob)?.0)
 }
 
 pub(crate) fn copies(
@@ -286,7 +371,15 @@ pub(crate) fn copies(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(sources, added, threshold, Mode::Copies, read_blob)?.0)
+    Ok(detect_with_work(
+        sources,
+        added,
+        threshold,
+        Mode::Copies,
+        &mut Limit::new(0),
+        read_blob,
+    )?
+    .0)
 }
 
 /// Whether files of these sizes can still reach the similarity `threshold`.
@@ -419,11 +512,11 @@ fn detect_with_work(
     added: &[&IndexEntry],
     threshold: u8,
     mode: Mode<'_>,
+    limit: &mut Limit,
     mut read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<(BTreeMap<Vec<u8>, Rename>, usize), Error> {
     let reusable = matches!(mode, Mode::Copies);
     let plain = matches!(mode, Mode::Plain | Mode::Merge(_));
-    let diff_limit = !(plain || reusable);
     let slotted = !plain;
     let reused = match mode {
         Mode::Copies => Some(removed),
@@ -435,7 +528,10 @@ fn detect_with_work(
         used.extend((0..removed.len()).filter(|&source| !relevant(removed[source])));
     }
     let mut work = 0;
-    if threshold == 100 || used.len() == removed.len() || paired.len() == added.len() {
+    if threshold == 100
+        || paired.len() == added.len()
+        || (used.len() == removed.len() && !matches!(mode, Mode::WithCopies(_)))
+    {
         return Ok((paired, work));
     }
     // A name that is unique on both sides needs only half of the remaining
@@ -481,10 +577,15 @@ fn detect_with_work(
             }
         }
     }
-    // Beyond the default diff.renameLimit, stop there rather than build a
-    // repository-wide signature index.
-    if diff_limit
-        && (removed.len() - used.len()).saturating_mul(added.len() - paired.len()) > 1_000_000
+    // Copy sources remain available even when already paired. Check the
+    // entire offer here so the copy pass cannot restart a skipped search.
+    let sources_left = match mode {
+        Mode::WithCopies(all) => all.len(),
+        _ => removed.len() - used.len(),
+    };
+    if limit.exceeded(sources_left, added.len() - paired.len())
+        || used.len() == removed.len()
+        || paired.len() == added.len()
     {
         return Ok((paired, work));
     }
@@ -791,6 +892,7 @@ mod tests {
                 &added.iter().collect::<Vec<_>>(),
                 50,
                 Mode::Plain,
+                &mut Limit::new(0),
                 |entry| {
                     Ok([
                         b"content shared by every candidate\n".as_slice(),
@@ -943,6 +1045,7 @@ mod tests {
             &added.iter().collect::<Vec<_>>(),
             50,
             mode,
+            &mut Limit::new(0),
             |entry| Ok(tie_blob(entry)),
         )?;
         Ok(pairs
