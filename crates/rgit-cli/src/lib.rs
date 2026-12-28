@@ -1404,7 +1404,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
             // Keep the two spellings in one ordered list. The shorthand
             // changes the mode without resetting the threshold or recursion.
-            if command.as_deref() == Some("diff")
+            if matches!(command.as_deref(), Some("diff" | "show"))
                 && (text == "--dirstat-by-file" || text.starts_with("--dirstat-by-file="))
             {
                 let params = text.strip_prefix("--dirstat-by-file=").unwrap_or_default();
@@ -1862,6 +1862,22 @@ fn dispatch_args(
         let show_current = matches
             .subcommand()
             .is_some_and(|(name, args)| name == "branch" && args.get_flag("show_current"));
+        let mut show_order = None;
+        if let Some(("show", args)) = matches.subcommand() {
+            // -s clears previous output flags. A subsequent name selector
+            // conflicts with -s instead of re-enabling the diff.
+            if args.get_flag("no_patch")
+                && ["name_only", "name_status"].iter().any(|name| {
+                    args.get_flag(name) && args.index_of(name) > args.index_of("no_patch")
+                })
+            {
+                diagnostic!(
+                    "fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together"
+                );
+                return Ok(128);
+            }
+            show_order = Some(daily::ShowOrder::from_matches(args));
+        }
         let inputs = matches
             .subcommand()
             .and_then(|(name, args)| (name == "rev-list").then_some(args))
@@ -1885,6 +1901,11 @@ fn dispatch_args(
         } else if cli.options.directory.as_ref() != start {
             cli.options.directory =
                 dunce::canonicalize(cwd.join(&cli.options.directory))?.into_boxed_path();
+        }
+        if let (Command::Daily(daily::DailyCommand::Show(args)), Some(order)) =
+            (&mut cli.command, show_order)
+        {
+            args.apply_order(order);
         }
         if let (Command::Object(plumbing_cli::ObjectCommand::Grep(args)), Some(terms)) =
             (&mut cli.command, grep_terms)
@@ -6401,6 +6422,15 @@ mod tests {
                     "--break-rewrites=30%/65%",
                 ],
                 &["rgit", "show", "--find-copies"],
+                &[
+                    "rgit",
+                    "show",
+                    "-m",
+                    "--stat",
+                    "--format=%H",
+                    "HEAD",
+                    "HEAD^",
+                ],
                 &["rgit", "notes", "merge", "-s", "cat_sort_uniq", "review"],
                 &[
                     "rgit",

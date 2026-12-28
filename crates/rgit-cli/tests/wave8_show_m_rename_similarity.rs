@@ -106,3 +106,223 @@ fn linux_release_summaries() -> Result {
     }
     Ok(())
 }
+
+fn merges(hash: &str) -> Result<tempfile::TempDir> {
+    use crate::w50_read_hotspot_audit::{import, init};
+    let dir = init(hash)?;
+    import(
+        dir.path(),
+        b"commit refs/heads/root
+mark :1
+committer Test <t@example.com> 1700000000 +0000
+data 4
+base
+M 100644 inline same
+data 5
+base
+
+M 100644 inline untouched
+data 2
+u
+
+commit refs/heads/left
+mark :2
+committer Test <t@example.com> 1700000001 +0000
+data 4
+left
+from :1
+M 100644 inline one/left
+data 2
+l
+
+M 100644 inline same
+data 5
+left
+
+commit refs/heads/right
+mark :3
+committer Test <t@example.com> 1700000002 +0000
+data 5
+right
+from :1
+M 100644 inline two/right
+data 2
+r
+
+M 100644 inline same
+data 6
+right
+
+commit refs/heads/main
+mark :4
+committer Test <t@example.com> 1700000003 +0000
+data 5
+merge
+from :2
+merge :3
+M 100644 inline two/right
+data 2
+r
+
+M 100644 inline same
+data 6
+merge
+
+commit refs/heads/octopus
+mark :5
+committer Test <t@example.com> 1700000004 +0000
+data 4
+octo
+from :2
+merge :3
+merge :1
+M 100644 inline two/right
+data 2
+r
+
+M 100644 inline same
+data 6
+merge
+
+commit refs/heads/single
+mark :6
+committer Test <t@example.com> 1700000005 +0000
+data 6
+single
+from :4
+merge :2
+
+commit refs/heads/empty
+mark :7
+committer Test <t@example.com> 1700000006 +0000
+data 5
+empty
+from :4
+merge :5
+
+",
+    )?;
+    Ok(dir)
+}
+
+#[test]
+fn separate_merge_headers_paths_and_output_modes() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = merges(hash)?;
+        let root = dir.path();
+        for options in [
+            "",
+            "-p",
+            "--stat",
+            "--stat -p",
+            "--raw",
+            "--raw -p",
+            "--numstat",
+            "--shortstat",
+            "--name-only",
+            "--name-status",
+            "--summary",
+            "--compact-summary",
+            "--dirstat",
+            "--dirstat=lines,0",
+            "--dirstat-by-file",
+            "-s",
+            "--no-patch",
+            "--raw --stat --summary -p",
+        ] {
+            let args: Vec<_> = ["show", "-m"]
+                .into_iter()
+                .chain(options.split_whitespace())
+                .collect();
+            same(root, &args)?;
+            same(root, &[&args[..], &["--format=%H"]].concat())?;
+        }
+        for options in [
+            "--oneline --abbrev=10 --stat",
+            "--format=%h:%P:%s --name-status",
+            "--format= --name-only",
+            "--format= --stat",
+            "--format=format:%h -p",
+            "--format=format:%h --name-only main left root",
+            "--no-commit-id --raw",
+            "--no-commit-id --name-only",
+            "--raw --name-only",
+            "--stat --numstat --shortstat --summary",
+            "--format=format:%s --stat",
+            "--format=raw --name-only",
+            "--format=fuller -s",
+            "--stat -- one",
+            "--name-only -- two",
+            "--name-status -- same",
+            "--stat -- untouched",
+            "-s -- one",
+            "--diff-filter=A --name-status",
+            "--diff-filter=D --name-only",
+            "--summary -- same",
+            "--stat --format=%H octopus",
+            "--oneline --name-status octopus",
+            "octopus",
+            "single",
+            "empty",
+            "left",
+            "root",
+            "--stat main left root",
+            "--name-status --oneline root main octopus",
+            "--format=%H --stat octopus main main",
+            "--name-only main left root -- one",
+        ] {
+            let args: Vec<_> = ["show", "-m"]
+                .into_iter()
+                .chain(options.split_whitespace())
+                .collect();
+            same(root, &args)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn last_merge_option_wins_and_first_parent_keeps_pretty_parents() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = merges(hash)?;
+        for options in [
+            "-m -m",
+            "-m --first-parent",
+            "--first-parent -m",
+            "-m --first-parent -- one",
+            "-m -c",
+            "-c -m",
+            "--cc -m",
+            "-m --cc",
+            "-m --cc --first-parent",
+            "-m --cc -- one",
+            "-m -c -- two",
+            "-m --cc -- untouched",
+            "-m --cc --first-parent -- one",
+            "-m --cc --summary",
+            "-m --cc --compact-summary",
+            "-m --cc --dirstat",
+            "-m --remerge-diff -- one",
+            "-m --remerge-diff --raw",
+            "-m --remerge-diff",
+            "--remerge-diff -m",
+            "-m -p -s",
+            "-m -s -p",
+            "-m --stat -s",
+            "-m --name-status -s",
+            "-m -s --name-only",
+            "-m -s --stat",
+        ] {
+            let args: Vec<_> = ["show"]
+                .into_iter()
+                .chain(options.split_whitespace())
+                .collect();
+            same(dir.path(), &args)?;
+            same(
+                dir.path(),
+                &[&["show", "--format=%H:%P", "--stat"], &args[1..]].concat(),
+            )?;
+        }
+    }
+    Ok(())
+}
