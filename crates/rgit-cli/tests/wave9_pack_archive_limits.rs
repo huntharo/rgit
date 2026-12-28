@@ -116,3 +116,37 @@ fn archives_match_git_on_both_sinks_and_preserve_failed_output() -> Result {
     }
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn archive_output_crashes_publish_only_complete_files() -> Result {
+    use crate::lifecycle_support::crash::crash;
+    let dir = fixture("sha256")?;
+    let root = dir.path();
+    for format in ["tar", "tar.gz", "zip"] {
+        let option = format!("--format={format}");
+        let complete = rgit(root, &["archive", &option, "HEAD"])?;
+        assert!(complete.status.success() && !complete.stdout.is_empty());
+        let output = root.join("out");
+        let lock = root.join("out.lock");
+        let args = ["archive", &option, "-o", "out", "HEAD"];
+        for cut in ["lock.acquired", "lock.before-rename", "lock.after-rename"] {
+            fs::write(&output, b"old")?;
+            crash(root, &args, cut)?;
+            if cut == "lock.after-rename" {
+                assert_eq!(fs::read(&output)?, complete.stdout);
+                assert!(!lock.exists());
+            } else {
+                assert_eq!(fs::read(&output)?, b"old");
+                let held = fs::read(&lock)?;
+                assert!(!rgit(root, &args)?.status.success());
+                assert_eq!(fs::read(&lock)?, held);
+                assert_eq!(fs::read(&output)?, b"old");
+                fs::remove_file(&lock)?;
+                assert!(rgit(root, &args)?.status.success());
+                assert_eq!(fs::read(&output)?, complete.stdout);
+            }
+        }
+    }
+    Ok(())
+}

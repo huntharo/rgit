@@ -319,6 +319,9 @@ impl FilePatch {
             cursor = position + old.len();
         }
         output.extend_from_slice(span(cursor..source.len()));
+        if crate::diff_options::is_binary(b"", &output) {
+            return Err(Error::UnsupportedCapability("patching binary content"));
+        }
         Ok((output, limit - budget))
     }
 
@@ -548,9 +551,13 @@ fn parse_range(
 ) -> Result<Vec<FilePatch>, Error> {
     let base = range.start;
     let input = text.get(range).ok_or_else(invalid)?;
-    if stream::section_too_large(input) || input.find_byte(0).is_some() {
+    if stream::section_too_large(input) {
         return Err(oversized());
     }
+    // Git can emit a text hunk with NULs past the 8,000-byte prefix.
+    // Only hunk bodies may contain them. Check the actual images when
+    // applying, since a hunk's byte offset is relative to the patch.
+    let mut framing = 0;
     let offset_of = |line: &[u8]| line.as_ptr() as usize - input.as_ptr() as usize;
     let mut lines = input.lines_with_terminator().peekable();
     let mut patches = Vec::new();
@@ -734,6 +741,9 @@ fn parse_range(
             );
             let (mut before, mut after) = (old_count, new_count);
             let start = offset + header.len();
+            if input[framing..start].find_byte(0).is_some() {
+                return Err(oversized());
+            }
             let mut end = start;
             let mut count = Count::default();
             while before != 0 || after != 0 {
@@ -762,6 +772,7 @@ fn parse_range(
                     }
                 }
             }
+            framing = end;
             hunk.body = Body::new(text.clone(), base + start..base + end, count);
             hunks.push(hunk);
         }
@@ -793,6 +804,9 @@ fn parse_range(
             patch.reverse();
         }
         patches.push(patch);
+    }
+    if input[framing..].find_byte(0).is_some() {
+        return Err(oversized());
     }
     if patches.is_empty() && !options.allow_empty {
         return Err(invalid());

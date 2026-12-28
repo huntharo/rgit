@@ -219,3 +219,44 @@ fn timezone_shape_is_checked_even_without_strict_or_a_graph() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn packed_historic_modes_and_oversized_zone_survive_export() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        let blob = write_object(root, "blob", b"historic\n")?;
+        let mut entries = Vec::new();
+        row(&mut entries, "100664", "file", &blob)?;
+        let child = write_object(root, "tree", &entries)?;
+        entries.clear();
+        row(&mut entries, "040000", "dir", &child)?;
+        let tree = write_object(root, "tree", &entries)?;
+        let who = "A <a@example.org> 1312735823 +051800";
+        let raw = format!("tree {tree}\nauthor {who}\ncommitter {who}\n\nlegacy\n");
+        let tip = write_object(root, "commit", raw.as_bytes())?;
+        git(root, &["update-ref", "HEAD", &tip])?;
+        git(root, &["repack", "-adq"])?;
+        same(root, &["rev-list", "--objects", "HEAD"])?;
+        same(root, &["log", "--format=%at %ct %ai %cI"])?;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+        cmd.current_dir(root)
+            .args(["pack-objects", "--revs", "--stdout"]);
+        let pack = in_process(&cmd, b"HEAD\nHEAD\n")?;
+        assert!(pack.status.success(), "{pack:?}");
+        let mut expected = vec![blob, child, tree, tip];
+        expected.sort_unstable();
+        assert_eq!(pack_ids(root, "local", &pack.stdout)?, expected);
+        same(root, &["verify-pack", "-v", "local.idx"])?;
+        for format in ["--format=tar", "--format=zip"] {
+            let args = ["archive", format, "HEAD"];
+            let oracle = git_command(root).env("TZ", "UTC").args(args).output()?;
+            assert!(oracle.status.success(), "{oracle:?}");
+            let actual = rgit(root, &args)?;
+            assert!(actual.status.success(), "{actual:?}");
+            assert_eq!(actual.stdout, oracle.stdout, "{hash} {format}");
+        }
+    }
+    Ok(())
+}
