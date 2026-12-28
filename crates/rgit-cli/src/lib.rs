@@ -1866,7 +1866,8 @@ fn dispatch_args(
         if let Some(("show", args)) = matches.subcommand() {
             // -s clears previous output flags. A subsequent name selector
             // conflicts with -s instead of re-enabling the diff.
-            if args.get_flag("no_patch")
+            let order = daily::ShowOrder::from_matches(args);
+            if order.no_patch
                 && ["name_only", "name_status"].iter().any(|name| {
                     args.get_flag(name) && args.index_of(name) > args.index_of("no_patch")
                 })
@@ -1876,7 +1877,7 @@ fn dispatch_args(
                 );
                 return Ok(128);
             }
-            show_order = Some(daily::ShowOrder::from_matches(args));
+            show_order = Some(order);
         }
         let inputs = matches
             .subcommand()

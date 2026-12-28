@@ -2827,7 +2827,8 @@ impl Repository {
         self.collect_decorations(style, |label, _| label)
     }
 
-    pub(crate) fn history_decorations(
+    /// Collect labels once for a command displaying multiple revisions.
+    pub fn history_decorations(
         &self,
         style: Decorate,
     ) -> Result<HashMap<ObjectId, Vec<Decoration>>, Error> {
@@ -2875,6 +2876,7 @@ impl Repository {
             },
             true,
         )?;
+        crate::store::count_work(|c| c.decoration_refs += refs.len());
         for reference in refs.into_iter().rev() {
             if branch.as_deref() == Some(reference.name.as_slice()) {
                 continue;

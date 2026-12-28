@@ -180,15 +180,15 @@ pub struct Log {
 struct ShowDiffMode {
     #[arg(long, overrides_with_all = ["full", "cc"])]
     remerge_diff: bool,
-    #[arg(long, overrides_with = "no_patch")]
+    #[arg(long)]
     binary: bool,
-    #[arg(long, overrides_with = "no_patch")]
+    #[arg(long)]
     raw: bool,
     #[arg(long)]
     show_signature: bool,
-    #[arg(long, overrides_with = "no_patch")]
+    #[arg(long)]
     stat: bool,
-    #[arg(long, overrides_with = "no_patch")]
+    #[arg(long)]
     numstat: bool,
 }
 
@@ -200,12 +200,12 @@ struct ShowPresentation {
     split_merges: bool,
     #[arg(long)]
     first_parent: bool,
-    #[arg(long, overrides_with = "no_patch")]
+    #[arg(long)]
     summary: bool,
-    #[arg(long, overrides_with = "no_patch")]
+    #[arg(long)]
     compact_summary: bool,
-    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="", overrides_with="no_patch")]
-    dirstat: Option<String>,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
+    dirstat: Vec<String>,
 }
 
 #[derive(Args)]
@@ -220,7 +220,7 @@ pub(crate) struct ShowCombined {
     pub(crate) full: bool,
     #[arg(long, overrides_with_all = ["full", "remerge_diff"])]
     pub(crate) cc: bool,
-    #[arg(short = 'p', long, overrides_with = "no_patch")]
+    #[arg(short = 'p', long)]
     pub(crate) patch: bool,
     #[arg(long)]
     no_commit_id: bool,
@@ -229,7 +229,7 @@ pub(crate) struct ShowCombined {
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct ShowTargets {
-    #[arg(long, overrides_with = "no_patch")]
+    #[arg(long)]
     pub(crate) shortstat: bool,
     #[arg(long, group = "show_diff")]
     pub(crate) name_only: bool,
@@ -267,13 +267,55 @@ pub struct Show {
 pub(crate) struct ShowOrder {
     separated_template: bool,
     split_last: bool,
+    cleared: Vec<&'static str>,
+    skip_dirs: usize,
+    pub(crate) no_patch: bool,
 }
 
 impl ShowOrder {
     pub(crate) fn from_matches(args: &clap::ArgMatches) -> Self {
+        // Keep the position of -s even when a later -p turns patches
+        // back on. All earlier selectors remain cleared.
+        let cut = args
+            .get_flag("no_patch")
+            .then(|| args.index_of("no_patch"))
+            .flatten();
+        let mut no_patch = cut.is_some();
+        let mut cleared = Vec::new();
+        for name in [
+            "patch",
+            "binary",
+            "stat",
+            "shortstat",
+            "numstat",
+            "raw",
+            "summary",
+            "compact_summary",
+            "name_only",
+            "name_status",
+        ] {
+            if args.get_flag(name) {
+                if args.index_of(name) < cut {
+                    cleared.push(name);
+                } else if !matches!(name, "name_only" | "name_status") {
+                    no_patch = false;
+                }
+            }
+        }
+        let mut skip_dirs = 0;
+        for idx in args.indices_of("dirstat").into_iter().flatten() {
+            if Some(idx) < cut {
+                skip_dirs += 1;
+            } else {
+                no_patch = false;
+            }
+        }
         // Even when a later -c, --cc or --remerge-diff changes the output,
         // -m still selects commits by changes against any walked parent.
         Self {
+            cleared,
+            no_patch,
+            skip_dirs,
             separated_template: args
                 .get_one::<String>("format")
                 .is_some_and(|spec| spec.starts_with("format:")),
@@ -288,6 +330,18 @@ impl ShowOrder {
 impl Show {
     pub(crate) fn apply_order(&mut self, order: ShowOrder) {
         self.separated_template = order.separated_template;
+        self.targets.no_patch = order.no_patch;
+        self.presentation.dirstat.drain(..order.skip_dirs);
+        self.mode.binary &= !order.cleared.contains(&"binary");
+        self.mode.raw &= !order.cleared.contains(&"raw");
+        self.mode.stat &= !order.cleared.contains(&"stat");
+        self.mode.numstat &= !order.cleared.contains(&"numstat");
+        self.combined.patch &= !order.cleared.contains(&"patch");
+        self.targets.shortstat &= !order.cleared.contains(&"shortstat");
+        self.targets.name_only &= !order.cleared.contains(&"name_only");
+        self.targets.name_status &= !order.cleared.contains(&"name_status");
+        self.presentation.summary &= !order.cleared.contains(&"summary");
+        self.presentation.compact_summary &= !order.cleared.contains(&"compact_summary");
         if order.split_last {
             self.combined.full = false;
             self.combined.cc = false;
@@ -321,8 +375,8 @@ impl Show {
         }
     }
 
-    fn extra_output(&self) -> bool {
-        self.presentation.dirstat.is_some()
+    pub(crate) fn extra_output(&self) -> bool {
+        !self.presentation.dirstat.is_empty()
             || self.presentation.summary
             || self.presentation.compact_summary
             || self.multiple_stats()
@@ -392,8 +446,13 @@ impl Show {
             ..Default::default()
         };
         let reports = if self.mode.remerge_diff && merge {
-            let Some(report) =
-                repo.remerge_diff(entry.id, selection.paths, selection.filter, selection.style)?
+            let Some(report) = repo.remerge_diff_with_content(
+                entry.id,
+                selection.paths,
+                selection.filter,
+                selection.style,
+                content,
+            )?
             else {
                 return Ok(());
             };
@@ -423,6 +482,23 @@ impl Show {
         if reports.is_empty() {
             return Ok(());
         }
+        // Combined raw rows describe paths changed against every parent.
+        // The summary still uses the first parent's ordinary pairs.
+        let combined_raw = if combined && self.mode.raw && self.extra_output() {
+            Some(
+                crate::tree_plumbing_cli::show_combined(
+                    repo,
+                    entry,
+                    selection.paths,
+                    self,
+                    selection.similarity,
+                    selection.filter,
+                )?
+                .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
         let mut print = |out: &mut Vec<u8>, entry: &rgit_core::log_show::HistoryEntry| {
             pretty::history(
                 out,
@@ -435,7 +511,7 @@ impl Show {
         };
         for report in reports {
             if defer {
-                self.write_report(out, repo, report, format)?;
+                self.write_report(out, repo, report, format, combined_raw.as_deref())?;
                 continue;
             }
             if !out.is_empty() && (format.separates() || self.separated_template) {
@@ -461,7 +537,7 @@ impl Show {
                         out.push(b'\n');
                     }
                 }
-                self.write_report(out, repo, report, format)?;
+                self.write_report(out, repo, report, format, combined_raw.as_deref())?;
             }
         }
         if defer {
@@ -476,6 +552,7 @@ impl Show {
         repo: &Repository,
         mut report: rgit_core::DiffReport,
         format: &pretty::Format<'_>,
+        combined_raw: Option<&[u8]>,
     ) -> Result<()> {
         if self.targets.no_patch {
             return Ok(());
@@ -490,7 +567,7 @@ impl Show {
         }
         let start = out.len();
         let patch = std::mem::take(&mut report.diff.patch);
-        if self.mode.raw {
+        if self.mode.raw && combined_raw.is_none() {
             crate::diff_cli::write_raw(
                 out,
                 &report.raw,
@@ -509,9 +586,9 @@ impl Show {
             }
         }
         if self.presentation.compact_summary {
-            crate::diff_cli::compact_stat(out, &report, false, Default::default())?;
+            crate::diff_cli::compact_stat(out, &report, format.patch_color, Default::default())?;
         } else if self.stat() {
-            pretty::diff(out, &report.diff)?;
+            pretty::diff_colored(out, &report.diff, format.patch_color)?;
         }
         if self.targets.shortstat {
             pretty::shortstat(out, &report.diff.stats)?;
@@ -530,11 +607,14 @@ impl Show {
         if self.presentation.summary {
             crate::diff_cli::write_summary(out, &report.raw)?;
         }
+        if let Some(rows) = combined_raw {
+            out.extend_from_slice(rows);
+        }
         if !patch.is_empty() {
             if out.len() != start {
                 out.push(b'\n');
             }
-            out.extend_from_slice(&patch);
+            pretty::write_history_patch(out, &patch, format)?;
         }
         Ok(())
     }
@@ -1130,12 +1210,14 @@ pub fn run(
             let separate =
                 !combined && !args.mode.remerge_diff && (split || args.presentation.first_parent)
                     || args.extra_output() && !args.targets.name_only && !args.targets.name_status
-                    || args.mode.remerge_diff && args.mode.raw;
-            let dirs = args
-                .presentation
-                .dirstat
-                .as_deref()
-                .map(crate::diff_cli::Dirstat::parse)
+                    || args.mode.remerge_diff && (args.mode.raw || args.mode.binary)
+                    || !combined
+                        && args.mode.raw
+                        && (args.targets.name_only
+                            || args.targets.name_status
+                            || args.targets.shortstat);
+            let dirs = (!args.presentation.dirstat.is_empty())
+                .then(|| crate::diff_cli::Dirstat::parse(&args.presentation.dirstat.join(",")))
                 .transpose()?;
             let diff = if !separate && (args.mode.raw || args.mode.binary) {
                 HistoryDiff::None
@@ -1169,10 +1251,11 @@ pub fn run(
                 filter: filter.as_ref(),
             };
             let mut seen = std::collections::BTreeSet::new();
+            let mut decorations = repo.history_decorations(format.decorations(Decorate::No))?;
             'revisions: for revision in &args.targets.revisions {
                 let mut shown = repo.show_object_selected(
                     os_bytes(revision)?,
-                    format.decorations(Decorate::No),
+                    Decorate::No,
                     args.pretty.abbrev(),
                     if separate {
                         // Select against each requested parent below.
@@ -1186,11 +1269,19 @@ pub fn run(
                         rgit_core::log_show::ShowDiff { ..selection }
                     },
                 )?;
-                if let Some(rgit_core::log_show::ShowObject::Commit(entry)) = shown.last()
-                    && !seen.insert(entry.id)
-                {
-                    continue;
+                if let Some(rgit_core::log_show::ShowObject::Commit(entry)) = shown.last_mut() {
+                    if seen.insert(entry.id) {
+                        entry.decorations = decorations.remove(&entry.id).unwrap_or_default();
+                    } else {
+                        // Explicitly requested tags each have their own message.
+                        // Only the peeled commit is subject to deduplication.
+                        shown.pop();
+                    }
                 }
+                let starts_with_tag = matches!(
+                    shown.first(),
+                    Some(rgit_core::log_show::ShowObject::Tag { .. })
+                );
                 let select_by_parent =
                     split && (combined || args.mode.remerge_diff) && !paths.is_empty();
                 if select_by_parent
@@ -1205,6 +1296,9 @@ pub fn run(
                     continue;
                 }
                 if separate {
+                    if starts_with_tag && !output.is_empty() {
+                        output.push(b'\n');
+                    }
                     for object in &mut shown {
                         if let rgit_core::log_show::ShowObject::Commit(entry) = object {
                             args.write_sections(
@@ -1260,7 +1354,13 @@ pub fn run(
                                         Default::default(),
                                         false,
                                     )? {
-                                        args.write_report(&mut listing, &repo, report, &format)?;
+                                        args.write_report(
+                                            &mut listing,
+                                            &repo,
+                                            report,
+                                            &format,
+                                            None,
+                                        )?;
                                     }
                                 }
                                 combined = Some(listing);
@@ -1286,9 +1386,12 @@ pub fn run(
                         }
                     }
                 }
-                if !shown.is_empty()
-                    && !output.is_empty()
-                    && (format.separates() || args.separated_template)
+                if !output.is_empty()
+                    && (starts_with_tag
+                        || matches!(
+                            shown.first(),
+                            Some(rgit_core::log_show::ShowObject::Commit(_))
+                        ) && (format.separates() || args.separated_template))
                 {
                     output.push(b'\n');
                 }

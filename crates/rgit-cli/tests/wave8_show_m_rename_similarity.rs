@@ -108,11 +108,13 @@ fn linux_release_summaries() -> Result {
 }
 
 fn merges(hash: &str) -> Result<tempfile::TempDir> {
+    merges_at(hash, "same")
+}
+
+fn merges_at(hash: &str, path: &str) -> Result<tempfile::TempDir> {
     use crate::w50_read_hotspot_audit::{import, init};
     let dir = init(hash)?;
-    import(
-        dir.path(),
-        b"commit refs/heads/root
+    let history = "commit refs/heads/root
 mark :1
 committer Test <t@example.com> 1700000000 +0000
 data 4
@@ -200,7 +202,12 @@ empty
 from :4
 merge :5
 
-",
+";
+    import(
+        dir.path(),
+        history
+            .replace("inline same", &format!("inline {path}"))
+            .as_bytes(),
     )?;
     Ok(dir)
 }
@@ -323,6 +330,133 @@ fn last_merge_option_wins_and_first_parent_keeps_pretty_parents() -> Result {
                 &[&["show", "--format=%H:%P", "--stat"], &args[1..]].concat(),
             )?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn eligible_smaller_sources_do_not_displace_an_earlier_match() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = fixture(hash)?;
+        let root = dir.path();
+        fs::write(root.join("a"), format!("{}o\n", "h\n".repeat(9)))?;
+        for i in 0..16 {
+            fs::write(root.join(format!("b{i:02}")), "h\nz\nz\nz\nz\nz\n")?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "before"])?;
+        git(root, &["rm", "-q", "a", "b??"])?;
+        fs::write(root.join("new"), format!("{}n\n", "h\n".repeat(9)))?;
+        git(root, &["add", "new"])?;
+        let args = ["diff", "--cached", "-M50%", "--name-status"];
+        assert!(String::from_utf8(git(root, &args)?.stdout)?.contains("R090\ta\tnew"));
+        same(root, &args)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn show_output_options_compose_in_argument_order() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = merges(hash)?;
+        for args in [
+            "-m --cc --raw --summary --format= main",
+            "-m -c --raw --summary --format= main",
+            "-m --cc --raw --stat --summary --format= -p main",
+            "--format= --raw --name-only left",
+            "--format= --raw --name-status left",
+            "--format= --raw --shortstat left",
+            "-m --format= --dirstat=100 --dirstat-by-file main",
+            "-m --name-status -s -p main",
+            "-m --name-only -s --stat main",
+            "-m --color=always --format= --stat --summary -p main",
+            "-m --color=always --format= --compact-summary -p main",
+        ] {
+            same(
+                dir.path(),
+                &std::iter::once("show")
+                    .chain(args.split_ascii_whitespace())
+                    .collect::<Vec<_>>(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn show_keeps_annotated_objects_and_unframed_blob_bytes() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = merges(hash)?;
+        let root = dir.path();
+        fs::write(root.join("a"), b"A")?;
+        fs::write(root.join("b"), b"B")?;
+        git(root, &["add", "a", "b"])?;
+        same(root, &["show", ":a", ":b"])?;
+        for name in ["v1", "v2"] {
+            git(root, &["tag", "-am", name, name, "main"])?;
+        }
+        for args in [
+            "show -s v1 v2",
+            "show -s main v1",
+            "show -s v1 v1",
+            "show -s main main",
+            "show -m -s v1 v2",
+            "show -s --format=%H%d v1 left v2",
+            "show left:one/left right:two/right",
+        ] {
+            same(root, &args.split_ascii_whitespace().collect::<Vec<_>>())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn remerge_keeps_directory_statistics_and_binary_patches() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = merges_at(hash, "sub/file")?;
+        let root = dir.path();
+        for args in [
+            "show -m --remerge-diff --dirstat=files,0 --stat -p main",
+            "show --remerge-diff --binary -p main",
+            "show -m --remerge-diff --binary -p main",
+        ] {
+            same(root, &args.split_ascii_whitespace().collect::<Vec<_>>())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_show_discovers_decorations_once() -> Result {
+    use crate::w50_read_hotspot_audit::{import, init};
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+    use std::io::Write;
+    for n in [8, 16, 32] {
+        let dir = init("sha1")?;
+        let root = dir.path();
+        let mut stream = Vec::new();
+        let mut tags = Vec::new();
+        for i in 1..=n {
+            writeln!(
+                stream,
+                "commit refs/heads/main\nmark :{i}\ncommitter A <a@a> {} +0000\ndata 1\nx\n",
+                1700000000 + i
+            )?;
+            writeln!(
+                stream,
+                "tag t{i}\nfrom :{i}\ntagger A <a@a> {} +0000\ndata 1\nx",
+                1700000000 + i
+            )?;
+            tags.push(format!("t{i}"));
+        }
+        import(root, &stream)?;
+        let mut args = vec!["show", "-m", "-s", "--format=%H%d"];
+        args.extend(tags.iter().map(String::as_str));
+        reset_hotpath_counters();
+        same(root, &args)?;
+        let work = hotpath_counters();
+        assert!((n..=n + 2).contains(&work.decoration_refs), "{n} {work:?}");
+        eprintln!("tags={n} refs={}", work.decoration_refs);
     }
     Ok(())
 }

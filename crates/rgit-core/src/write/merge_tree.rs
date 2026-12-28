@@ -175,6 +175,26 @@ impl Repository {
         filter: Option<&crate::diff_options::DiffFilter>,
         style: crate::log_show::HistoryDiff,
     ) -> Result<Option<crate::DiffReport>, Error> {
+        self.remerge_diff_with_content(
+            id,
+            paths,
+            filter,
+            style,
+            crate::diff_options::ContentDiff {
+                abbreviation: Some(7),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn remerge_diff_with_content(
+        &self,
+        id: ObjectId,
+        paths: &[Vec<u8>],
+        filter: Option<&crate::diff_options::DiffFilter>,
+        style: crate::log_show::HistoryDiff,
+        content: crate::diff_options::ContentDiff<'_>,
+    ) -> Result<Option<crate::DiffReport>, Error> {
         use crate::diff::{DiffChange, Version, render_classified};
         use crate::diff_plumbing::{DiffEndpoint, RawDiff};
         use crate::log_show::{Commit, HistoryDiff, commit_subject};
@@ -349,16 +369,16 @@ impl Repository {
                 rename: None,
                 dissimilarity: None,
             };
+            let style = result
+                .diff
+                .history_pair(style, path, old.as_ref(), new.as_ref());
             render_classified(
                 &mut report,
                 &change,
                 old.as_ref(),
                 new.as_ref(),
                 style,
-                crate::diff_options::ContentDiff {
-                    abbreviation: Some(7),
-                    ..Default::default()
-                },
+                content,
             )?;
             raw.stat = report.diff.stats.first().cloned();
             result.raw.push(raw);

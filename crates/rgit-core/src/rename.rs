@@ -489,7 +489,8 @@ fn detect_with_work(
         return Ok((paired, work));
     }
     let mut sources = BTreeMap::new();
-    let mut inverted: BTreeMap<(u64, usize), Vec<usize>> = BTreeMap::new();
+    let mut first = BTreeMap::<u64, Vec<usize>>::new();
+    let mut inverted = BTreeMap::<(u64, usize), Vec<usize>>::new();
     for (index, entry) in removed.iter().enumerate() {
         if used.contains(&index) || file_type(entry) != 0o100000 {
             continue;
@@ -500,8 +501,15 @@ fn detect_with_work(
             // In a large diff a common header can fill the posting list
             // with files too large to match a small destination. Index
             // by size too, so the lookup cap applies to eligible sources.
-            let size = if slotted { signature.size } else { 0 };
-            let posting = inverted.entry((seed, size)).or_default();
+            let early = first.entry(seed).or_default();
+            if early.len() < POSTINGS {
+                early.push(index);
+                continue;
+            }
+            if !slotted {
+                continue;
+            }
+            let posting = inverted.entry((seed, signature.size)).or_default();
             if posting.len() < POSTINGS {
                 posting.push(index);
             }
@@ -561,11 +569,32 @@ fn detect_with_work(
                 (0, usize::MAX)
             };
             for &seed in signature.seeds() {
-                for &source in inverted
-                    .range((seed, min)..=(seed, max))
-                    .flat_map(|(_, posting)| posting)
-                    .take(POSTINGS)
-                {
+                // Keep the original path-order votes when eligible. Fill
+                // vacant slots from nearby sizes, bounding both directions
+                // so a common header never requires a full source scan.
+                let early = first
+                    .get(&seed)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&i| (min..=max).contains(&sources[i].size));
+                let smaller = inverted
+                    .range((seed, min)..(seed, signature.size))
+                    .rev()
+                    .flat_map(|(_, posting)| posting);
+                let larger = inverted
+                    .range((seed, signature.size)..=(seed, max))
+                    .flat_map(|(_, posting)| posting);
+                let mut smaller = smaller.peekable();
+                let mut larger = larger.peekable();
+                let nearby = std::iter::from_fn(|| {
+                    let rank = |i: &&usize| (sources[*i].size.abs_diff(signature.size), **i);
+                    match (smaller.peek(), larger.peek()) {
+                        (Some(a), Some(b)) if rank(a) < rank(b) => smaller.next(),
+                        (_, Some(_)) => larger.next(),
+                        _ => smaller.next(),
+                    }
+                });
+                for &source in early.chain(nearby).take(POSTINGS) {
                     work += 1;
                     *votes.entry(source).or_default() += 1;
                 }

@@ -98,7 +98,7 @@ pub(crate) struct Format<'a> {
     abbreviate_header: bool,
     abbreviation: Option<usize>,
     color: Color,
-    patch_color: bool,
+    pub(crate) patch_color: bool,
     pub(crate) moved: rgit_core::diff_options::moved::ColorMoved,
     pub(crate) show_parents: bool,
     children: HashMap<ObjectId, Vec<ObjectId>>,
@@ -1455,15 +1455,20 @@ fn append_diff(
         if !changes.stats.is_empty() {
             out.push(b'\n');
         }
-        if format.patch_color {
-            if format.moved == rgit_core::diff_options::moved::ColorMoved::No {
-                terminal::patch(out, &changes.patch)?;
-            } else {
-                crate::diff_cli::history_patch(out, &changes.patch, format.moved)?;
-            }
-        } else {
-            out.extend_from_slice(&changes.patch);
-        }
+        write_history_patch(out, &changes.patch, format)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_history_patch(
+    out: &mut Vec<u8>,
+    patch: &[u8],
+    format: &Format<'_>,
+) -> Result<()> {
+    if !format.patch_color {
+        out.extend_from_slice(patch);
+    } else {
+        crate::diff_cli::history_patch(out, patch, format.moved)?;
     }
     Ok(())
 }
@@ -1504,7 +1509,7 @@ pub fn objects(
     stats: StatFormat,
     verifier: &mut Option<Verifier<'_>>,
 ) -> Result<()> {
-    for object in objects {
+    for (i, object) in objects.iter().enumerate() {
         match object {
             ShowObject::Commit(entry) => {
                 history(
@@ -1550,16 +1555,20 @@ pub fn objects(
                 signing_cli::show(out, verifier, ObjectKind::Tag, data)?;
                 if let Some(tagger) = tagger {
                     person(out, b"Tagger: ", &tagger)?;
-                    writeln!(out, "Date:   {}", format.date.render(&tagger))?;
+                    if format.separates() {
+                        writeln!(out, "Date:   {}", format.date.render(&tagger))?;
+                    }
                 }
                 if !message.is_empty() {
                     out.write_all(b"\n")?;
                     out.write_all(message)?;
-                    if !message.ends_with(b"\n") {
+                    if format.separates() && !message.ends_with(b"\n") {
                         out.write_all(b"\n")?;
                     }
                 }
-                out.write_all(b"\n")?;
+                if i + 1 < objects.len() && format.separates() {
+                    out.write_all(b"\n")?;
+                }
             }
         }
     }

@@ -1200,19 +1200,21 @@ pub(crate) fn show_combined(
     similarity: rgit_core::SimilarityOptions,
     filter: Option<&rgit_core::diff_options::DiffFilter>,
 ) -> Result<Option<Vec<u8>>> {
+    let raw_only = args.raw() && args.extra_output();
     let output = DiffOutput {
         format: DiffFormat {
             abbrev: Some(args.pretty.abbrev().unwrap_or(7)),
-            patch: args.combined.patch
-                || !(args.stat() || args.numstat() || args.targets.shortstat || args.raw()),
+            patch: !raw_only
+                && (args.combined.patch
+                    || !(args.stat() || args.numstat() || args.targets.shortstat || args.raw())),
             ..Default::default()
         },
         summary: DiffSummary {
             raw: args.raw(),
             name_only: args.targets.name_only,
             name_status: args.targets.name_status,
-            stat: args.stat() || args.targets.shortstat,
-            numstat: args.numstat(),
+            stat: !raw_only && (args.stat() || args.targets.shortstat),
+            numstat: !raw_only && args.numstat(),
             ..Default::default()
         },
     };
