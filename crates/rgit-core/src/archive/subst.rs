@@ -175,7 +175,11 @@ impl<'a> Substitution<'a> {
                         });
                     }
                     b'd' | b'D' | b'i' | b'I' | b't' | b's' => {
-                        out.extend_from_slice(date(person, *field).as_bytes());
+                        if person.display_zone().is_some() {
+                            out.extend_from_slice(date(person, *field).as_bytes());
+                        } else if matches!(field, b'I' | b's') {
+                            out.extend_from_slice(&[b'%', *identity, *field]);
+                        }
                     }
                     b'r' | b'h' => return Err(unsupported()),
                     _ => return Ok(None),
@@ -395,62 +399,17 @@ fn sanitized_subject(subject: &[u8]) -> Vec<u8> {
     result
 }
 
-const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// Render a stored timestamp in its own offset: `d` default, `D` RFC 2822,
-/// `i` ISO-like, `I` strict ISO 8601, `t` Unix seconds, `s` short date.
 fn date(person: &Person<'_>, mode: u8) -> String {
-    if mode == b't' {
-        return person.seconds.to_string();
-    }
-    let zone = person.zone;
-    let digits = zone.get(1..).and_then(|digits| digits.parse::<i64>().ok());
-    let offset = digits.map_or(0, |value| {
-        (value / 100 * 60 + value % 100) * if zone.starts_with('-') { -60 } else { 60 }
-    });
-    let stamp = person.seconds.saturating_add(offset);
-    let days = stamp.div_euclid(86_400);
-    let clock = stamp.rem_euclid(86_400);
-    let (year, month, day) = civil_date(days);
-    let (hour, minute, second) = (clock / 3600, clock % 3600 / 60, clock % 60);
-    let weekday = WEEKDAYS[(days + 4).rem_euclid(7) as usize];
-    let month_name = MONTHS[(month - 1).clamp(0, 11) as usize];
+    use crate::date_format::Date;
     match mode {
-        b'D' => format!(
-            "{weekday}, {day} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} {zone}"
-        ),
-        b'i' => {
-            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {zone}")
-        }
-        b'I' if offset == 0 => {
-            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-        }
-        b'I' => format!(
-            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{}:{}",
-            zone.get(..3).unwrap_or("+00"),
-            zone.get(3..).unwrap_or("00")
-        ),
-        b's' => format!("{year:04}-{month:02}-{day:02}"),
-        _ => format!(
-            "{weekday} {month_name} {day} {hour:02}:{minute:02}:{second:02} {year:04} {zone}"
-        ),
+        b'D' => Date::Rfc,
+        b'i' => Date::Iso,
+        b'I' => Date::Strict,
+        b't' => Date::Unix,
+        b's' => Date::Short,
+        _ => Date::Default,
     }
-}
-
-/// Proleptic Gregorian (year, month, day) for days since 1970-01-01.
-fn civil_date(days: i64) -> (i64, i64, i64) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let within = days.rem_euclid(146_097);
-    let year = (within - within / 1460 + within / 36524 - within / 146_096) / 365;
-    let ordinal = within - (365 * year + year / 4 - year / 100);
-    let march_month = (5 * ordinal + 2) / 153;
-    let day = ordinal - (153 * march_month + 2) / 5 + 1;
-    let month = (march_month + 2) % 12 + 1;
-    (year + era * 400 + i64::from(month < 3), month, day)
+    .render_at(person, 0)
 }
 
 #[cfg(test)]

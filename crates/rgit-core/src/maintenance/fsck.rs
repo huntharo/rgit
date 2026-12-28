@@ -24,7 +24,7 @@ use crate::{
         odb::{Object, ReadSession},
         read_optional,
     },
-    transport::object_links,
+    transport::{object_links, quarantine::FsckSeverity},
     write::{LockFile, failpoint},
 };
 
@@ -110,6 +110,8 @@ pub struct FsckReport {
     pub errors: Vec<Error>,
     pub missing_taggers: Vec<ObjectId>,
     pub tree_modes: Vec<(ObjectId, TreeModeProblem)>,
+    /// Invalid dates in commit identities, checked against the original bytes.
+    pub commit_dates: Vec<CommitDateProblem>,
     /// `.gitmodules` findings, with the kind and ID of the object at fault.
     pub gitmodules: Vec<(crate::ObjectKind, ObjectId, super::GitmodulesProblem)>,
     /// Bits for object/storage (1), connectivity (2), refs (8), and commit-graph (16).
@@ -128,6 +130,7 @@ impl FsckReport {
             && self.errors.is_empty()
             && self.missing_taggers.is_empty()
             && self.tree_modes.is_empty()
+            && self.commit_dates.is_empty()
             && self.gitmodules.is_empty()
     }
 
@@ -138,6 +141,7 @@ impl FsckReport {
         self.checked.extend(other.checked);
         self.missing_taggers.extend(other.missing_taggers);
         self.tree_modes.extend(other.tree_modes);
+        self.commit_dates.extend(other.commit_dates);
         self.gitmodules.extend(other.gitmodules);
     }
 
@@ -257,6 +261,79 @@ fn inspect_tree<'a>(
 
 type DecodedCommits = HashMap<ObjectId, Result<rgit_kernel::commit_graph::Commit, Error>>;
 
+/// One named fsck finding for a commit identity.
+#[derive(Clone, Copy, Debug)]
+pub struct CommitDateProblem {
+    pub commit: ObjectId,
+    pub error: bool,
+    pub message_id: &'static str,
+    pub detail: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct DateChecks {
+    bad_date: FsckSeverity,
+    bad_timezone: FsckSeverity,
+}
+
+impl DateChecks {
+    fn configured(repo: &Repository) -> Result<Self, Error> {
+        let severity = |key| match repo.config_cow(key).as_deref() {
+            None => Ok(FsckSeverity::Error),
+            Some(value) => FsckSeverity::parse(value).ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "Unknown fsck message type: '{}'",
+                        String::from_utf8_lossy(value)
+                    )
+                    .into(),
+                )
+            }),
+        };
+        Ok(Self {
+            bad_date: severity("fsck.badDate")?,
+            bad_timezone: severity("fsck.badTimezone")?,
+        })
+    }
+
+    /// Inspect the original bytes even when normal history reads can recover
+    /// the timestamp. Git stops at the first error but reports both warnings.
+    fn inspect(self, id: Oid, data: &[u8], report: &mut FsckReport) {
+        let lines = data
+            .split(|&b| b == b'\n')
+            .take_while(|line| !line.is_empty());
+        for line in lines {
+            let Some(identity) = line
+                .strip_prefix(b"author ")
+                .or_else(|| line.strip_prefix(b"committer "))
+            else {
+                continue;
+            };
+            let (severity, message_id, detail) = match log_show::date_problem(identity) {
+                None => continue,
+                Some(log_show::DateProblem::Zone) => {
+                    (self.bad_timezone, "badTimezone", "bad time zone")
+                }
+                Some(log_show::DateProblem::Date) => (self.bad_date, "badDate", "bad date"),
+            };
+            if severity == FsckSeverity::Ignore {
+                continue;
+            }
+            let error = severity == FsckSeverity::Error;
+            report.commit_dates.push(CommitDateProblem {
+                commit: id.into(),
+                error,
+                message_id,
+                detail,
+            });
+            if error {
+                report.status |= 1;
+                break;
+            }
+        }
+    }
+}
+
 /// What one pass over the objects collects. Workers share it. The registry
 /// takes the traffic; the locks guard values few objects contribute to.
 struct Inspector<'a> {
@@ -264,6 +341,7 @@ struct Inspector<'a> {
     options: FsckOptions,
     shallow: &'a BTreeSet<Oid>,
     retain_commits: bool,
+    dates: DateChecks,
     scan: Registry,
     gitmodules: Mutex<BTreeSet<Oid>>,
     commits: Mutex<DecodedCommits>,
@@ -278,6 +356,7 @@ impl<'a> Inspector<'a> {
         options: FsckOptions,
         shallow: &'a BTreeSet<Oid>,
         retain_commits: bool,
+        dates: DateChecks,
         scan: Registry,
     ) -> Self {
         Self {
@@ -285,6 +364,7 @@ impl<'a> Inspector<'a> {
             options,
             shallow,
             retain_commits,
+            dates,
             scan,
             gitmodules: Mutex::default(),
             commits: Mutex::default(),
@@ -351,11 +431,13 @@ impl<'a> Inspector<'a> {
         }
         let mut link =
             |target, kind| reference(scan, target, Some(kind), Some(key), queue.as_deref_mut());
-        if !options.connectivity_only
-            && matches!(object.kind, ObjectKind::Commit | ObjectKind::Tag)
-            && let Err(error) = check_header(&object.data)
+        if !options.connectivity_only && matches!(object.kind, ObjectKind::Commit | ObjectKind::Tag)
         {
-            report.error(1, object_error(id, error));
+            if let Err(error) = check_header(&object.data) {
+                report.error(1, object_error(id, error));
+            } else if object.kind == ObjectKind::Commit {
+                self.dates.inspect(id, &object.data, report);
+            }
         }
         match object.kind {
             ObjectKind::Blob => return Ok(()),
@@ -595,6 +677,7 @@ impl Repository {
         // Git reads this repository setting before its fsck walk. Reject a
         // malformed value instead of reporting a clean object graph.
         self.config_bool("core.filemode")?;
+        let dates = DateChecks::configured(self)?;
         let storage = Storage::open(self)?;
         let shallow = storage.graph_policy()?;
         let reflogs = options.reflogs && !options.lost_found;
@@ -615,6 +698,7 @@ impl Repository {
                 options,
                 &shallow,
                 retain_commits,
+                dates,
                 scan,
             ))
         };
@@ -1367,6 +1451,10 @@ fn object_error(id: Oid, source: Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const DATES: DateChecks = DateChecks {
+        bad_date: FsckSeverity::Error,
+        bad_timezone: FsckSeverity::Error,
+    };
 
     #[test]
     fn parent_names_follow_first_parent_generations() {
@@ -1389,7 +1477,7 @@ mod tests {
         let shallow = BTreeSet::new();
         let scan = registry(&[])?;
         let hash = rgit_kernel::oid::HashKind::Sha1;
-        let inspector = Inspector::new(hash, options, &shallow, false, scan);
+        let inspector = Inspector::new(hash, options, &shallow, false, DATES, scan);
         let mut expected = Vec::new();
         for (byte, kind) in [
             (3, ObjectKind::Blob),
@@ -1502,7 +1590,7 @@ mod tests {
             ..Default::default()
         };
         let hash = rgit_kernel::oid::HashKind::Sha1;
-        let inspector = Inspector::new(hash, options, &shallow, false, registry(&ids)?);
+        let inspector = Inspector::new(hash, options, &shallow, false, DATES, registry(&ids)?);
         for &id in &ids {
             inspector.inspect(id, &tree, Some(&mut queue), &mut report)?;
         }

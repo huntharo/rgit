@@ -52,6 +52,9 @@ pub use mail::{HeaderKind, MailInfo, encode_header, mail_header, mail_info, spli
 pub(crate) use select::select;
 
 const PATCH_LIMIT: usize = 128 * 1024 * 1024;
+/// Match the object store's maximum blob size. The cumulative patch
+/// input and the preflight working set are accounted separately.
+pub(crate) const IMAGE_LIMIT: usize = 256 * 1024 * 1024;
 const NO_NEWLINE: &[u8] = b"\\ No newline at end of file\n";
 
 #[derive(Clone, Debug)]
@@ -66,6 +69,8 @@ pub struct FilePatch {
     options: ParseOptions,
     fix_eol: Option<bool>,
     pub similarity: Option<u8>,
+    /// A copy reads the original source without consuming it.
+    pub copy: bool,
     hunks: Vec<Hunk>,
     binary: Option<binary::BinaryPatch>,
 }
@@ -182,10 +187,16 @@ impl FilePatch {
         path: &[u8],
         mut rejected: Option<&mut Vec<u8>>,
     ) -> Result<(Vec<u8>, usize), Error> {
+        // A metadata-only binary copy has no binary header. Keep the
+        // existing refusal for unsupported text copy patches.
+        let binary = crate::diff_options::is_binary(data, b"");
+        if self.copy && !binary {
+            return Err(Error::UnsupportedCapability("text copy patches"));
+        }
         if self.hunks.is_empty() {
             return Ok((data.to_vec(), 0));
         }
-        if data.contains(&0) {
+        if binary {
             return Err(Error::UnsupportedCapability("patching binary content"));
         }
         let source: Vec<&[u8]> = data.lines_with_terminator().collect();
@@ -308,6 +319,9 @@ impl FilePatch {
             cursor = position + old.len();
         }
         output.extend_from_slice(span(cursor..source.len()));
+        if crate::diff_options::is_binary(b"", &output) {
+            return Err(Error::UnsupportedCapability("patching binary content"));
+        }
         Ok((output, limit - budget))
     }
 
@@ -501,7 +515,9 @@ pub fn parse_with(
     options: ParseOptions,
 ) -> Result<Vec<FilePatch>, Error> {
     if input.len() > PATCH_LIMIT {
-        return Err(oversized());
+        let mut stream = ApplyInput::default();
+        stream.read(input, strip, reverse, options)?;
+        return Ok(stream.finish());
     }
     let text = Arc::new(input.to_vec());
     let mut remaining = usize::MAX;
@@ -512,7 +528,8 @@ pub fn parse_with(
         reverse,
         options,
         &mut remaining,
-    )?;
+    )?
+    .files;
     if reverse {
         patches.reverse();
     }
@@ -521,6 +538,13 @@ pub fn parse_with(
 
 fn oversized() -> Error {
     Error::UnsupportedCapability("binary or oversized patch")
+}
+
+struct ParsedRange {
+    files: Vec<FilePatch>,
+    // Bytes consumed by the binary decoder, excluding the header and
+    // trailing text. Only a single-file section may use this allowance.
+    payload: Range<usize>,
 }
 
 /// Parse one range of `text`, sharing it with the hunks. Patches keep their
@@ -532,12 +556,17 @@ fn parse_range(
     reverse: bool,
     options: ParseOptions,
     remaining: &mut usize,
-) -> Result<Vec<FilePatch>, Error> {
+) -> Result<ParsedRange, Error> {
+    let mut payload = 0..0;
     let base = range.start;
     let input = text.get(range).ok_or_else(invalid)?;
-    if input.len() > PATCH_LIMIT || input.find_byte(0).is_some() {
+    if stream::section_too_large(input) {
         return Err(oversized());
     }
+    // Git can emit a text hunk with NULs past the 8,000-byte prefix.
+    // Only hunk bodies may contain them. Check the actual images when
+    // applying, since a hunk's byte offset is relative to the patch.
+    let mut framing = 0;
     let offset_of = |line: &[u8]| line.as_ptr() as usize - input.as_ptr() as usize;
     let mut lines = input.lines_with_terminator().peekable();
     let mut patches = Vec::new();
@@ -563,6 +592,7 @@ fn parse_range(
         let mut new_mode = None;
         let mut lifecycle = (false, false);
         let mut rename = (None, None);
+        let mut copy = None;
         let mut headers = false;
         let mut binary = None;
         let mut ids = None;
@@ -584,10 +614,25 @@ fn parse_range(
                 } else if let Some(raw) = line.strip_prefix(b"deleted file mode ") {
                     old_mode = Some(mode(raw)?);
                     lifecycle.1 = true;
-                } else if let Some(raw) = line.strip_prefix(b"rename from ") {
-                    rename.0 = Some(rename_path(raw, b"a/", strip)?);
-                } else if let Some(raw) = line.strip_prefix(b"rename to ") {
-                    rename.1 = Some(rename_path(raw, b"b/", strip)?);
+                } else if let Some(raw) = line
+                    .strip_prefix(b"rename ")
+                    .or_else(|| line.strip_prefix(b"copy "))
+                {
+                    let is_copy = line.starts_with(b"copy ");
+                    if copy.replace(is_copy).is_some_and(|was| was != is_copy) {
+                        return Err(invalid());
+                    }
+                    if let Some(from) = raw.strip_prefix(b"from ")
+                        && rename.0.is_none()
+                    {
+                        rename.0 = Some(rename_path(from, b"a/", strip)?);
+                    } else if let Some(to) = raw.strip_prefix(b"to ")
+                        && rename.1.is_none()
+                    {
+                        rename.1 = Some(rename_path(to, b"b/", strip)?);
+                    } else {
+                        return Err(invalid());
+                    }
                 } else if let Some(raw) = line.strip_prefix(b"index ") {
                     let (pair, modes) =
                         split_once(raw, b' ').map_or((raw, None), |(a, b)| (a, Some(b)));
@@ -614,8 +659,10 @@ fn parse_range(
                         return Err(invalid());
                     }
                     lines.next();
+                    let start = offset_of(lines.peek().ok_or_else(invalid)?);
                     let forward = binary::parse_hunk(&mut lines)?.ok_or_else(invalid)?;
                     let reverse = binary::parse_hunk(&mut lines)?;
+                    payload = start..lines.peek().map_or(input.len(), |line| offset_of(line));
                     binary = Some(binary::BinaryPatch {
                         old: left,
                         new: right,
@@ -623,9 +670,9 @@ fn parse_range(
                         reverse,
                     });
                     break;
-                } else if line.starts_with(b"Binary files ") || line.starts_with(b"copy ") {
+                } else if line.starts_with(b"Binary files ") {
                     return Err(Error::UnsupportedCapability(
-                        "binary notices and copy patches",
+                        "binary change notice without patch data",
                     ));
                 } else if let Some(percent) = line.strip_prefix(b"similarity index ") {
                     similarity = percent
@@ -656,7 +703,7 @@ fn parse_range(
             }
             _ => return Err(invalid()),
         }
-        if old.is_none() && new.is_none() {
+        if (old.is_none() && new.is_none()) || (copy == Some(true) && old == new) {
             return Err(invalid());
         }
         if binary.as_ref().is_some_and(|binary| {
@@ -705,6 +752,9 @@ fn parse_range(
             );
             let (mut before, mut after) = (old_count, new_count);
             let start = offset + header.len();
+            if input[framing..start].find_byte(0).is_some() {
+                return Err(oversized());
+            }
             let mut end = start;
             let mut count = Count::default();
             while before != 0 || after != 0 {
@@ -733,8 +783,19 @@ fn parse_range(
                     }
                 }
             }
+            framing = end;
             hunk.body = Body::new(text.clone(), base + start..base + end, count);
             hunks.push(hunk);
+        }
+        // A payload-free Git copy must explicitly describe identical
+        // images. A truncated modified copy must never stage the source
+        // bytes under the advertised destination name.
+        if copy == Some(true)
+            && binary.is_none()
+            && hunks.is_empty()
+            && (similarity != Some(100) || ids.is_some())
+        {
+            return Err(invalid());
         }
         if binary.is_none() && hunks.is_empty() && old == new && old_mode == new_mode {
             return Err(invalid());
@@ -756,6 +817,7 @@ fn parse_range(
             options,
             fix_eol: None,
             similarity,
+            copy: copy.unwrap_or(false),
             hunks,
             binary,
         };
@@ -764,10 +826,16 @@ fn parse_range(
         }
         patches.push(patch);
     }
+    if input[framing..].find_byte(0).is_some() {
+        return Err(oversized());
+    }
     if patches.is_empty() && !options.allow_empty {
         return Err(invalid());
     }
-    Ok(patches)
+    Ok(ParsedRange {
+        files: patches,
+        payload,
+    })
 }
 
 fn invalid() -> Error {

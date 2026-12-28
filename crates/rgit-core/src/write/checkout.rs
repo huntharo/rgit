@@ -1348,7 +1348,7 @@ impl LocalRepository {
                         "checkout --merge of binary files",
                     ));
                 }
-                let merged = rgit_kernel::merge::merge_file(
+                let merged = super::merge::lines::file(
                     &base,
                     &left,
                     &right,

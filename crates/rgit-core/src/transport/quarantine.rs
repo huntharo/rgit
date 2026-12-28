@@ -1500,10 +1500,21 @@ fn validate_graph<'r>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FsckSeverity {
+pub(crate) enum FsckSeverity {
     Ignore,
     Warn,
     Error,
+}
+
+impl FsckSeverity {
+    pub(crate) fn parse(value: &[u8]) -> Option<Self> {
+        match value {
+            b"ignore" => Some(Self::Ignore),
+            b"warn" => Some(Self::Warn),
+            b"error" => Some(Self::Error),
+            _ => None,
+        }
+    }
 }
 
 /// Incoming object validation policy resolved from `fetch.fsckObjects`,
@@ -1552,12 +1563,9 @@ impl IncomingFsck {
         }
         let mut overrides = BTreeMap::new();
         for (name, value) in raw_overrides {
-            let severity = match value.as_deref().map(|v| v.to_ascii_lowercase()).as_deref() {
-                Some(b"ignore") => FsckSeverity::Ignore,
-                Some(b"warn") => FsckSeverity::Warn,
-                Some(b"error") => FsckSeverity::Error,
-                _ => return Err(Error::Protocol("invalid fetch.fsck severity")),
-            };
+            let severity = value
+                .and_then(|v| FsckSeverity::parse(&v.to_ascii_lowercase()))
+                .ok_or(Error::Protocol("invalid fetch.fsck severity"))?;
             overrides.insert(name, severity);
         }
         Ok(Some(Self { overrides }))
@@ -1988,7 +1996,7 @@ fn check_ident_fsck(oid: Oid, ident: &[u8], fsck: &IncomingFsck) -> Result<(), E
             "invalid author/committer line - date causes integer overflow",
         )?;
     }
-    if tz.len() != 5 || !matches!(tz[0], b'+' | b'-') || !tz[1..].iter().all(u8::is_ascii_digit) {
+    if !crate::log_show::valid_timezone(tz) {
         fsck.report(
             oid,
             "badTimezone",

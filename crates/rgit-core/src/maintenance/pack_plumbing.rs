@@ -18,12 +18,12 @@ use crate::{
         self, loose, midx,
         odb::{Object, ObjectDatabase, ReadSession},
         pack::{
-            MAX_PACK_OBJECTS, MAX_STREAM_PACK, StreamIndex, index_stream,
+            MAX_PACK_OBJECTS, MAX_STREAM_PACK, PackStream, StreamIndex, index_stream,
             transfer::{
-                IndexedPack, encode_index_with_limit, index_ids, index_pack, index_pack_from,
-                reformat_index, verify_pack,
+                IndexedPack, LocalPack, PackRecord, encode_index_with_limit, index_ids, index_pack,
+                index_pack_from, reformat_index, verify_pack,
             },
-            write::{HEADER, PackWriter},
+            write::PackWriter,
         },
     },
     transport::quarantine::{Quarantine, links},
@@ -33,6 +33,14 @@ use crate::{
 use super::{Storage, boxed, changed, check_file, lower_hex};
 
 const MAX_BUFFERED_PACK: u64 = 512 * 1024 * 1024;
+fn record_limit(limit: u64, hash: HashKind) -> Result<u64, Error> {
+    let end = limit.saturating_sub(hash.byte_len() as u64);
+    if end < 12 {
+        return Err(store::Error::Limit("pack size").into());
+    }
+    Ok(end)
+}
+
 const MIDX: &[u8] = b"multi-pack-index";
 const MIDX_DIR: &[u8] = b"multi-pack-index.d";
 const MIDX_CHAIN: &[u8] = b"multi-pack-index-chain";
@@ -110,9 +118,116 @@ pub struct PackOptions {
     pub no_bitmap: bool,
 }
 
+struct PackRoots {
+    positive: Vec<Oid>,
+    negative: Vec<Oid>,
+}
+
+enum Selection {
+    Ids(BTreeSet<Oid>),
+    Indexed(Box<LocalPack>, Vec<u8>),
+}
+
 /// Bounds the objects a thin pack may use as unsent delta bases.
 const MAX_THIN_BASES: usize = 4_096;
 const MAX_THIN_BASE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Keep small deferred output in memory. A larger stream gets a private
+/// owner-only file with separate, identity-checked write and read handles.
+/// Both handles close before the staging directory is removed.
+pub(crate) struct Spool<'a> {
+    temp: &'a std::cell::OnceCell<Anchor>,
+    file: Option<Box<StagedFile<'a>>>,
+    bytes: Vec<u8>,
+    len: u64,
+}
+
+struct StagedFile<'a> {
+    writer: io::BufWriter<File>,
+    reader: File,
+    _directory: Quarantine<'a>,
+}
+
+impl<'a> StagedFile<'a> {
+    fn new(dir: &'a Anchor) -> Result<Self, Error> {
+        let stage = Quarantine::new(dir).map_err(boxed)?;
+        let writer = stage.create_pack().map_err(boxed)?;
+        let reader = stage.open_pack().map_err(boxed)?;
+        if crate::fsx::file_id(&reader)? != crate::fsx::file_id(&writer)? {
+            return Err(changed("staged output"));
+        }
+        Ok(Self {
+            writer: io::BufWriter::with_capacity(256 * 1024, writer),
+            reader,
+            _directory: stage,
+        })
+    }
+}
+
+impl<'a> Spool<'a> {
+    pub(crate) fn new(temp: &'a std::cell::OnceCell<Anchor>) -> Self {
+        Self {
+            temp,
+            file: None,
+            bytes: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// Borrow a freshly written spool for one sequential read.
+    pub(crate) fn reader(&mut self) -> Result<Box<dyn Read + '_>, Error> {
+        if let Some(file) = &mut self.file {
+            file.writer.flush()?;
+            Ok(Box::new(io::BufReader::new(
+                (&mut file.reader).take(self.len),
+            )))
+        } else {
+            Ok(Box::new(self.bytes.as_slice()))
+        }
+    }
+
+    pub(crate) fn finish(mut self, sink: &mut dyn Write) -> Result<u64, Error> {
+        if let Some(mut file) = self.file.take() {
+            file.writer.flush()?;
+            if io::copy(&mut file.reader.take(self.len), sink)? != self.len {
+                return Err(changed("staged output length"));
+            }
+        } else {
+            for chunk in self.bytes.chunks(64 * 1024) {
+                sink.write_all(chunk)?;
+            }
+        }
+        Ok(self.len)
+    }
+}
+
+impl Write for Spool<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.file.is_none() && data.len() > 4 * 1024 * 1024 - self.bytes.len() {
+            let root = Anchor::open(&std::env::temp_dir(), Root::ExplicitDiff)
+                .map_err(io::Error::other)?;
+            let mut file =
+                StagedFile::new(self.temp.get_or_init(|| root)).map_err(io::Error::other)?;
+            file.writer.write_all(&self.bytes)?;
+            self.bytes = Vec::new();
+            self.file = Some(Box::new(file));
+        }
+        if let Some(file) = &mut self.file {
+            file.writer.write_all(data)?;
+        } else {
+            self.bytes.extend_from_slice(data);
+        }
+        self.len += data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(file) = &mut self.file {
+            file.writer.flush()?;
+        }
+        Ok(())
+    }
+}
 
 /// A generated pack, v2 index, and optional `.mtimes` / `.rev` sidecars.
 pub struct EncodedPack {
@@ -137,6 +252,10 @@ impl EncodedPack {
     }
 
     pub fn publish(&self, base: &Path) -> Result<(), Error> {
+        self.publish_from(base, self.data.as_slice())
+    }
+
+    fn publish_from(&self, base: &Path, data: impl Read) -> Result<(), Error> {
         let mut stem = base.as_os_str().to_os_string();
         stem.push(format!("-{}", self.id));
         let mut pack_path = stem.clone();
@@ -156,7 +275,7 @@ impl EncodedPack {
         publish_pack_files(
             Path::new(&pack_path),
             Path::new(&idx_path),
-            self.data.as_slice(),
+            data,
             &self.index,
             mtimes_path
                 .as_deref()
@@ -537,6 +656,56 @@ impl Repository {
         input: impl Read,
         options: PackOptions,
     ) -> Result<EncodedPack, Error> {
+        let mut data = Vec::new();
+        let mut pack = self
+            .encode_pack(input, options, false, &mut data, MAX_BUFFERED_PACK)?
+            .ok_or(store::Error::Malformed("missing output pack"))?;
+        pack.data = data;
+        Ok(pack)
+    }
+
+    /// A named pack's final path depends on the digest of its last record.
+    /// Stage it beside the destination and reuse the normal lock/CAS publisher.
+    pub fn pack_objects_to(
+        &self,
+        input: impl Read,
+        options: PackOptions,
+        non_empty: bool,
+        base: Option<&Path>,
+        output: &mut dyn Write,
+    ) -> Result<Option<ObjectId>, Error> {
+        if let Some(base) = base {
+            let (dir, _) = explicit(base)?;
+            let mut file = StagedFile::new(&dir)?;
+            let Some(pack) =
+                self.encode_pack(input, options, non_empty, &mut file.writer, MAX_STREAM_PACK)?
+            else {
+                return Ok(None);
+            };
+            file.writer.flush()?;
+            pack.publish_from(base, file.reader)?;
+            Ok(Some(pack.id))
+        } else {
+            // REQ-PERF-965: no bytes of a failed source verification may
+            // escape to a caller, including when a later pack is corrupt.
+            let temp = std::cell::OnceCell::new();
+            let mut stream = Spool::new(&temp);
+            self.encode_pack(input, options, non_empty, &mut stream, MAX_STREAM_PACK)?;
+            stream.finish(output)?;
+            Ok(None)
+        }
+    }
+
+    fn encode_pack(
+        &self,
+        input: impl Read,
+        options: PackOptions,
+        non_empty: bool,
+        output: &mut dyn Write,
+        limit: u64,
+    ) -> Result<Option<EncodedPack>, Error> {
+        // PackWriter counts header and records. PackStream adds the digest.
+        let records_end = record_limit(limit, self.object_hash())?;
         let compression = match options.compression.unwrap_or(-1) {
             -1 => 6,
             level @ 0..=9 => level as u8,
@@ -576,7 +745,38 @@ impl Repository {
             )?
         } else if options.revisions || options.all {
             let revisions = lines.map(BStr::new).collect::<Vec<_>>();
-            (self.pack_revision_ids(&revisions, &options)?, None)
+            match self.pack_revision_ids(&revisions, &options)? {
+                Selection::Ids(ids) => (ids, None),
+                Selection::Indexed(pack, selected) => {
+                    let count = LocalPack::selected_count(&selected);
+                    if count == 0 && non_empty {
+                        return Ok(None);
+                    }
+                    let reverse = match options.write_rev_index {
+                        Some(value) => value,
+                        None => write_rev_index_configured(Some(self))?,
+                    };
+                    let stream = PackStream::start(output, self.object_hash(), count)?;
+                    let mut writer =
+                        PackWriter::new(stream, records_end).with_compression(compression);
+                    if !options.delta_base_offset {
+                        writer = writer.without_deltas();
+                    }
+                    let result = pack.emit(
+                        &selected,
+                        writer.with_limits(options.depth, options.window),
+                        options.offset_limit,
+                        reverse,
+                    )?;
+                    return Ok(Some(EncodedPack {
+                        id: result.hash.into(),
+                        data: Vec::new(),
+                        index: result.index,
+                        mtimes: None,
+                        reverse: result.reverse,
+                    }));
+                }
+            }
         } else {
             (
                 lines
@@ -623,9 +823,11 @@ impl Repository {
         if ids.len() > MAX_PACK_OBJECTS {
             return Err(store::Error::Limit("pack object count").into());
         }
-        let mut data = HEADER.to_vec();
-        data.extend_from_slice(&(ids.len() as u32).to_be_bytes());
-        let mut writer = PackWriter::new(data, MAX_BUFFERED_PACK).with_compression(compression);
+        if non_empty && ids.is_empty() {
+            return Ok(None);
+        }
+        let stream = PackStream::start(output, self.object_hash(), ids.len())?;
+        let mut writer = PackWriter::new(stream, records_end).with_compression(compression);
         if options.delta_islands {
             // A full record is independent of every other island. Do not
             // introduce or reuse dependencies across ref groups.
@@ -678,9 +880,8 @@ impl Repository {
         for &id in ids.difference(&reused) {
             writer.add(id, read.read(id)?)?;
         }
-        let (mut data, _, entries) = writer.finish()?;
-        let id = loose::checksum(self.object_hash(), data.as_slice())?;
-        data.extend_from_slice(id.as_bytes());
+        let (stream, _, entries) = writer.finish()?;
+        let id = stream.finish()?;
         let index = encode_index_with_limit(id, &entries, options.offset_limit)?;
         let mtimes = cruft_mtimes
             .as_ref()
@@ -693,13 +894,13 @@ impl Repository {
         let reverse = write_rev
             .then(|| store::pack::encode_reverse(id, &entries))
             .transpose()?;
-        Ok(EncodedPack {
+        Ok(Some(EncodedPack {
             id: id.into(),
-            data,
+            data: Vec::new(),
             index,
             mtimes,
             reverse,
-        })
+        }))
     }
 
     fn stdin_pack_ids_and_mtimes<'a>(
@@ -831,14 +1032,87 @@ impl Repository {
         &self,
         revisions: &[&BStr],
         options: &PackOptions,
-    ) -> Result<BTreeSet<Oid>, Error> {
-        if !options.no_bitmap
-            && options.filter.is_none()
+    ) -> Result<Selection, Error> {
+        if options.filter.is_none()
             && options.missing == MissingAction::Error
-            && let Some(objects) = self.pack_bitmap_ids(revisions, options.all)?
+            && let Some(roots) = self.pack_roots(revisions, options.all)?
         {
-            return Ok(objects.into_iter().map(|(_, id)| id).collect());
+            let db = self.inner.object_database()?;
+            if !options.no_bitmap
+                && let Some(files) =
+                    store::bitmap::BitmapFiles::open(&self.common_anchor()?.sub(b"objects")?)?
+                && let Some(store::bitmap::Answer::Objects(objects)) = files.query(
+                    &db,
+                    self.object_hash(),
+                    &roots.positive,
+                    &roots.negative,
+                    store::bitmap::Query::Pack,
+                )?
+            {
+                return Ok(Selection::Ids(
+                    objects.into_iter().map(|(_, id)| id).collect(),
+                ));
+            }
+            // A complete indexed pack can keep both the walk and the output
+            // index in ordinal space. Respect every option that changes reuse.
+            if !options.incremental
+                && !options.delta_islands
+                && !options.include_tag
+                && !options.thin
+                && !options.no_reuse_delta
+                && !options.no_reuse_object
+                && let Some((file, index)) = db.single_pack(MAX_STREAM_PACK)?
+            {
+                let pack = Box::new(LocalPack::open(file, index, self.object_hash())?);
+                let selected = pack.reachable(&roots.positive, &roots.negative, |object| {
+                    links(self.object_hash(), object).map_err(boxed)
+                })?;
+                return Ok(Selection::Indexed(pack, selected));
+            }
+            if !roots.negative.is_empty() {
+                // Without an ordinal index the revision walker already tracks
+                // boundary parents and explicit negative tree/blob roots.
+                return self.list_pack_ids(revisions, options);
+            }
+            // The listing API materializes paths and reads blob contents.
+            // Pack encoding needs only IDs until the verified copy pass.
+            let mut read = ReadSession::new(&db);
+            read.expect_long_walk();
+            read.prepare_bulk_transfer()?;
+            let mut selected = BTreeSet::new();
+            let mut pending = Vec::new();
+            for id in roots.positive {
+                if selected.insert(id) {
+                    pending.push((id, None));
+                }
+            }
+            while let Some((id, expected)) = pending.pop() {
+                let object = read.read_arc(id)?;
+                super::expect_kind(expected, object.kind)?;
+                store::count_work(|w| match object.kind {
+                    ObjectKind::Commit | ObjectKind::Tag => w.odb_frontier_visits += 1,
+                    ObjectKind::Tree => w.rev_list_tree_reads += 1,
+                    ObjectKind::Blob => {}
+                });
+                for (child, kind) in links(self.object_hash(), &object).map_err(boxed)? {
+                    if selected.insert(child) && kind != ObjectKind::Blob {
+                        pending.push((child, Some(kind)));
+                    }
+                    if selected.len() > MAX_PACK_OBJECTS {
+                        return Err(store::Error::Limit("pack object count").into());
+                    }
+                }
+            }
+            return Ok(Selection::Ids(selected));
         }
+        self.list_pack_ids(revisions, options)
+    }
+
+    fn list_pack_ids(
+        &self,
+        revisions: &[&BStr],
+        options: &PackOptions,
+    ) -> Result<Selection, Error> {
         let result = self.rev_list(
             revisions,
             &RevListOptions {
@@ -850,23 +1124,18 @@ impl Repository {
             },
             GraphLimits::default(),
         )?;
-        Ok(result
-            .commits
-            .into_iter()
-            .map(|row| row.id.oid())
-            .chain(result.objects.into_iter().map(|row| row.id.oid()))
-            .collect())
+        Ok(Selection::Ids(
+            result
+                .commits
+                .into_iter()
+                .map(|row| row.id.oid())
+                .chain(result.objects.into_iter().map(|row| row.id.oid()))
+                .collect(),
+        ))
     }
 
-    fn pack_bitmap_ids(
-        &self,
-        revisions: &[&BStr],
-        all: bool,
-    ) -> Result<Option<Vec<(ObjectKind, Oid)>>, Error> {
+    fn pack_roots(&self, revisions: &[&BStr], all: bool) -> Result<Option<PackRoots>, Error> {
         let common = self.common_anchor()?;
-        let Some(files) = store::bitmap::BitmapFiles::open(&common.sub(b"objects")?)? else {
-            return Ok(None);
-        };
         if !self
             .history_boundaries(&common, GraphLimits::default())?
             .is_empty()
@@ -877,17 +1146,25 @@ impl Repository {
         }
         let mut positive = Vec::new();
         let mut negative = Vec::new();
-        let resolve = |name: &[u8]| {
-            self.resolve(BStr::new(if name.is_empty() {
-                b"HEAD".as_slice()
-            } else {
-                name
-            }))
-            .map(ObjectId::oid)
+        let db = self.inner.object_database()?;
+        let mut read = ReadSession::new(&db);
+        let mut resolve = |name: &[u8]| -> Result<Oid, Error> {
+            if name.len() == 2 * self.object_hash().byte_len()
+                && name.iter().all(u8::is_ascii_hexdigit)
+            {
+                return Ok(ObjectId::from_hex(name)?.oid());
+            }
+            let expanded = self.expand_revision(if name.is_empty() { b"HEAD" } else { name })?;
+            Ok(self.inner.resolve_with(&expanded, &mut read)?)
         };
         for revision in revisions {
             let raw: &[u8] = revision.as_ref();
-            if raw.contains(&b':') {
+            if raw.contains(&b':')
+                || raw.starts_with(b"-")
+                || raw.ends_with(b"^!")
+                || raw.ends_with(b"^@")
+                || raw.windows(2).any(|w| w == b"^-")
+            {
                 return Ok(None);
             }
             if let Some(split) = raw.windows(2).position(|part| part == b"..") {
@@ -914,17 +1191,7 @@ impl Repository {
             );
             positive.extend(self.inner.head_id()?);
         }
-        let answer = files.query(
-            &self.inner.object_database()?,
-            self.object_hash(),
-            &positive,
-            &negative,
-            store::bitmap::Query::Pack,
-        )?;
-        Ok(match answer {
-            Some(store::bitmap::Answer::Objects(objects)) => Some(objects),
-            _ => None,
-        })
+        Ok(Some(PackRoots { positive, negative }))
     }
 
     pub fn write_multi_pack_index(&self) -> Result<(), Error> {
@@ -1336,23 +1603,44 @@ impl Repository {
     }
 }
 
-pub fn verify_pack_file(path: &Path, hash: HashKind) -> Result<Vec<VerifiedRecord>, Error> {
-    let pack = path.with_extension("pack");
+/// An authenticated local pack. Report rows are projected on demand from
+/// compact physical ordinals, without a second collection of OIDs and bases.
+pub struct VerifiedPack(LocalPack);
+
+impl VerifiedPack {
+    pub fn records(&self) -> impl Iterator<Item = Result<VerifiedRecord, Error>> + '_ {
+        self.0.records().map(|row| Ok(verified_record(row?)))
+    }
+}
+
+fn verified_record(row: PackRecord) -> VerifiedRecord {
+    VerifiedRecord {
+        id: row.id.into(),
+        kind: row.kind.into(),
+        offset: row.offset,
+        packed_size: row.packed_size,
+        size: row.size,
+        delta: row.delta.map(|(id, depth)| (id.into(), depth)),
+    }
+}
+
+fn open_pair(path: &Path, hash: HashKind) -> Result<(File, Vec<u8>), Error> {
     let index = path.with_extension("idx");
     let (dir, name) = explicit(&index)?;
     let raw = store::pack::read_index(&dir, name, hash, store::odb::PACK_INDEX_LIMIT)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pack index"))?;
-    Ok(verify_pack(open(&pack)?, raw, hash)?
-        .into_iter()
-        .map(|row| VerifiedRecord {
-            id: row.id.into(),
-            kind: row.kind.into(),
-            offset: row.offset,
-            packed_size: row.packed_size,
-            size: row.size,
-            delta: row.delta.map(|(id, depth)| (id.into(), depth)),
-        })
-        .collect())
+    Ok((open(&path.with_extension("pack"))?, raw))
+}
+
+pub fn verify_local_pack(path: &Path, hash: HashKind) -> Result<VerifiedPack, Error> {
+    let (file, raw) = open_pair(path, hash)?;
+    let pack = LocalPack::open(file, raw, hash)?;
+    pack.verify()?;
+    Ok(VerifiedPack(pack))
+}
+
+pub fn verify_pack_file(path: &Path, hash: HashKind) -> Result<Vec<VerifiedRecord>, Error> {
+    verify_local_pack(path, hash)?.records().collect()
 }
 
 /// Verify the existing index pair without rewriting either file.
@@ -1361,7 +1649,12 @@ pub fn verify_index_pack(
     hash: HashKind,
     reverse: bool,
 ) -> Result<Vec<VerifiedRecord>, Error> {
-    let records = verify_pack_file(path, hash)?;
+    // index-pack still accepts untrusted input and uses the bounded decoder.
+    let (file, raw) = open_pair(path, hash)?;
+    let records = verify_pack(file, raw, hash)?
+        .into_iter()
+        .map(verified_record)
+        .collect();
     if reverse {
         let index = path.with_extension("idx");
         let (dir, name) = explicit(&index)?;
@@ -1459,7 +1752,16 @@ fn validate_pack(
     for object in indexed.objects.values() {
         match object.kind {
             ObjectKind::Commit => {
-                crate::log_show::Commit::parse(&object.data, hash)?;
+                let commit = crate::log_show::Commit::parse(&object.data, hash)?;
+                for identity in [commit.author.raw, commit.committer.raw] {
+                    if let Some(problem) = crate::log_show::date_problem(identity) {
+                        let reason = match problem {
+                            crate::log_show::DateProblem::Zone => "badTimezone",
+                            crate::log_show::DateProblem::Date => "badDate",
+                        };
+                        return Err(store::Error::Malformed(reason).into());
+                    }
+                }
             }
             ObjectKind::Tag => {
                 crate::log_show::split_message(&object.data)?;
@@ -1913,6 +2215,41 @@ fn count_packs(
         {
             garbage(counts, b"pack", name, meta.len);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn complete_pack_limits_include_the_trailer() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let repo = crate::write::init(temp.path(), &crate::write::InitOptions::default())?;
+    let id = repo.write_blob(b"pack me")?;
+    let input = format!("{id}\n");
+    let encode = |limit| {
+        let mut output = Vec::new();
+        repo.encode_pack(
+            input.as_bytes(),
+            PackOptions::default(),
+            false,
+            &mut output,
+            limit,
+        )?;
+        Ok::<_, Error>(output)
+    };
+    let pack = encode(MAX_BUFFERED_PACK)?;
+    assert_eq!(pack, encode(pack.len() as u64)?);
+    assert!(encode(pack.len() as u64 - 1).is_err());
+    for hash in [HashKind::Sha1, HashKind::Sha256] {
+        let width = hash.byte_len() as u64;
+        assert_eq!(
+            record_limit(MAX_BUFFERED_PACK, hash)? + width,
+            512 * 1024 * 1024
+        );
+        assert_eq!(
+            record_limit(MAX_STREAM_PACK, hash)? + width,
+            64 * 1024 * 1024 * 1024
+        );
+        assert!(record_limit(11 + width, hash).is_err());
     }
     Ok(())
 }

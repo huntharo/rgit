@@ -1434,7 +1434,7 @@ impl LocalRepository {
                     if loaded > CONTENT_LIMIT {
                         return Err(WorkflowError::Limit("stash merge bytes").into());
                     }
-                    let outcome = rgit_kernel::merge::merge_blob_styled_with_options(
+                    let outcome = super::merge::lines::blob(
                         &old_bytes,
                         &ours_bytes,
                         &theirs_bytes,

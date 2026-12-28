@@ -652,7 +652,7 @@ impl Repository {
                                     options,
                                 )
                             } else {
-                                merge::merge_blob_styled_with_options(
+                                super::merge::lines::blob(
                                     &old,
                                     &ours_bytes,
                                     &theirs_bytes,
@@ -795,7 +795,7 @@ impl Repository {
                                     options,
                                 )
                             } else {
-                                merge::merge_blob_styled_with_options(
+                                super::merge::lines::blob(
                                     &old,
                                     &left,
                                     &right,
@@ -831,7 +831,6 @@ impl Repository {
                         || aligned.nested_conflicts.contains(*path);
                     match outcome {
                         BlobPlan::Clean(data) | BlobPlan::Conflict(data) => {
-                            // Conflict markers are supplied by the kernel.
                             if conflicted {
                                 plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
                             }
@@ -885,14 +884,9 @@ impl Repository {
         // moves are disabled inside recursive virtual merge bases.
         if depth == 0 {
             for movement in renames.moves {
-                if plan.tree.contains_key(&movement.to)
-                    || plan.conflicts.contains_key(&movement.from)
-                {
+                if !movement.relocate(&mut plan.tree, &mut plan.conflicts) {
                     continue;
                 }
-                let Some(leaf) = plan.tree.remove(&movement.from) else {
-                    continue;
-                };
                 let (added, renamed) = if movement.ours {
                     (ours.as_ref(), theirs.as_ref())
                 } else {
@@ -900,14 +894,6 @@ impl Repository {
                 };
                 let (from, to) = (movement.from.as_slice(), movement.to.as_slice());
                 let mut info = if movement.conflict {
-                    plan.conflicts.insert(
-                        movement.to.clone(),
-                        Stages {
-                            base: None,
-                            ours: movement.ours.then_some(leaf),
-                            theirs: (!movement.ours).then_some(leaf),
-                        },
-                    );
                     message(
                         to,
                         "CONFLICT (directory rename suggested)",
@@ -942,7 +928,6 @@ impl Repository {
                 };
                 info.paths.push(movement.from.clone());
                 plan.messages.push(info);
-                plan.tree.insert(movement.to, leaf);
             }
         }
 
@@ -1132,6 +1117,27 @@ pub(super) fn align(
                         fallback,
                         stages,
                     )?;
+                    // A destination independently added with the same bytes
+                    // was already resolved. Keep stage 2 in the tree while
+                    // exposing both split-rename stages to the user.
+                    if depth == 0 {
+                        for (path, same, ours, theirs) in [
+                            (a, right.get(a) == Some(&a_leaf), merged_a, a_leaf),
+                            (b, left.get(b) == Some(&b_leaf), b_leaf, merged_b),
+                        ] {
+                            if same {
+                                plan.tree.insert(path.clone(), ours);
+                                plan.conflicts.insert(
+                                    path.clone(),
+                                    Stages {
+                                        base: None,
+                                        ours: Some(ours),
+                                        theirs: Some(theirs),
+                                    },
+                                );
+                            }
+                        }
+                    }
                     left.insert(a.clone(), merged_a);
                     right.insert(b.clone(), merged_b);
                 }

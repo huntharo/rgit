@@ -34,7 +34,11 @@ const STATE: &[u8] = b"rgit-apply";
 const PRIVATE_HEADER: &[u8] = b"rgit apply 2\n";
 const GUARD: &[u8] = b"rgit-apply-operation";
 const INDEX_LIMIT: usize = 512 * 1024 * 1024;
-const DATA_LIMIT: usize = 128 * 1024 * 1024;
+// A reversible series can touch two whole file images per patch, even
+// when each diff contains just a few changed lines. Bound each allocation
+// independently from the total deduplicated pre/postimage working set.
+const FILE_LIMIT: usize = crate::patch_exchange::IMAGE_LIMIT;
+const DATA_LIMIT: usize = 1024 * 1024 * 1024;
 pub(super) const JOURNAL_LIMIT: usize = INDEX_LIMIT * 2 + DATA_LIMIT;
 
 impl FilePatch {
@@ -677,7 +681,8 @@ impl PatchPlan {
         // Renames within one diff can form cycles. Displace an occupied
         // destination only when a later move will consume that preimage.
         // Ordinary edits still read the previous hunk's result.
-        let rename = |p: &FilePatch| p.old.is_some() && p.new.is_some() && p.old != p.new;
+        let rename =
+            |p: &FilePatch| !p.copy && p.old.is_some() && p.new.is_some() && p.old != p.new;
         let mut pending: BTreeSet<_> = patches
             .iter()
             .filter(|p| rename(p))
@@ -694,6 +699,9 @@ impl PatchPlan {
                 .old
                 .as_ref()
                 .map(|path| {
+                    if patch.copy {
+                        return source.get(path).copied().ok_or_else(|| changed(path));
+                    }
                     if rename(patch) {
                         pending.remove(path);
                         if let Some(leaf) = displaced.remove(path) {
@@ -1681,7 +1689,7 @@ fn inspect_leaf(
 
 fn add_size(previous: usize, length: usize) -> Result<usize, Error> {
     let size = previous.saturating_add(length);
-    if length > DATA_LIMIT || size > 2 * DATA_LIMIT {
+    if length > FILE_LIMIT || size > DATA_LIMIT {
         return Err(Error::UnsupportedCapability("patch data limit"));
     }
     Ok(size)
@@ -1719,25 +1727,8 @@ pub(super) fn three_way(
     // Resolve all preimages before installing blobs. Scan and sort each
     // local loose fanout only once, even for a batch of colliding prefixes.
     let mut loose = crate::store::odb::LoosePrefixes::default();
-    let mut blobs = BTreeMap::<Oid, Vec<u8>>::new();
-    let load =
-        |session: &mut crate::store::odb::ReadSession<&crate::store::odb::ObjectDatabase>,
-         oid: Oid,
-         blobs: &mut BTreeMap<Oid, Vec<u8>>|
-         -> Result<Vec<u8>, Error> {
-            if let Some(data) = blobs.get(&oid) {
-                return Ok(data.clone());
-            }
-            let object = session.read(oid)?;
-            if object.kind != crate::store::ObjectKind::Blob {
-                return Err(Error::UnexpectedKind {
-                    expected: ObjectKind::Blob,
-                    actual: object.kind.into(),
-                });
-            }
-            blobs.insert(oid, object.data.clone());
-            Ok(object.data)
-        };
+    let mut blobs = Blobs::new();
+    let mut bytes = 0;
     let mut base = Tree::new();
     let mut modes = Vec::with_capacity(files.len());
     for patch in files {
@@ -1792,11 +1783,26 @@ pub(super) fn three_way(
         };
         base.entry(path.clone()).or_insert(leaf);
     }
+    let mut load =
+        |oid: Oid, blobs: &mut Blobs, bytes: &mut usize| -> Result<Arc<Vec<u8>>, Error> {
+            if let Some(data) = blobs.get(&oid) {
+                return Ok(Arc::clone(data));
+            }
+            let object = session.read(oid)?;
+            if object.kind != crate::store::ObjectKind::Blob {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Blob,
+                    actual: object.kind.into(),
+                });
+            }
+            put_blob(blobs, bytes, oid, object.data)?;
+            blobs.get(&oid).cloned().ok_or_else(bad_journal)
+        };
     let mut theirs = base.clone();
     // Mirror `PatchPlan::prepare_expected`: renames within one diff can form
     // cycles (`a -> b`, `b -> a`). Displace an occupied destination when a
     // later rename will consume its original preimage rather than overwriting it.
-    let rename = |p: &FilePatch| p.old.is_some() && p.new.is_some() && p.old != p.new;
+    let rename = |p: &FilePatch| !p.copy && p.old.is_some() && p.new.is_some() && p.old != p.new;
     let mut pending: BTreeSet<_> = files
         .iter()
         .filter(|p| rename(p))
@@ -1806,7 +1812,9 @@ pub(super) fn three_way(
     for patch in files {
         let old = match &patch.old {
             Some(path) => {
-                let leaf = if rename(patch) {
+                let leaf = if patch.copy {
+                    base.get(path).copied().ok_or_else(|| changed(path))?
+                } else if rename(patch) {
                     pending.remove(path);
                     displaced
                         .remove(path)
@@ -1832,8 +1840,8 @@ pub(super) fn three_way(
             .or(patch.old.as_deref())
             .ok_or_else(bad_journal)?;
         let input = match old {
-            Some(leaf) => load(&mut session, leaf.oid, &mut blobs)?,
-            None => Vec::new(),
+            Some(leaf) => load(leaf.oid, &mut blobs, &mut bytes)?,
+            None => Arc::default(),
         };
         let old_id = old.map_or(ObjectId::null(hash), |leaf| leaf.oid.into());
         let data = patch.edit_blob(&input, name, old_id)?;
@@ -1843,7 +1851,7 @@ pub(super) fn three_way(
                 .or(old.map(|leaf| leaf.mode))
                 .unwrap_or(0o100644);
             let oid = hash_object(hash, ObjectKind::Blob, &data)?.oid();
-            blobs.insert(oid, data);
+            put_blob(&mut blobs, &mut bytes, oid, data)?;
             theirs.insert(path.clone(), Leaf { oid, mode });
         } else if !data.is_empty() {
             // A deletion must consume the whole preimage.
@@ -1887,25 +1895,35 @@ pub(super) fn three_way(
                 }
             }
             EntryPlan::MergeBlob { mode, stages } => {
-                let mut side = |leaf: Option<Leaf>, blobs: &mut BTreeMap<Oid, Vec<u8>>| {
-                    leaf.map_or(Ok(Vec::new()), |leaf| load(&mut session, leaf.oid, blobs))
+                let mut side = |leaf: Option<Leaf>, blobs: &mut Blobs| {
+                    leaf.map_or_else(
+                        || Ok(Arc::default()),
+                        |leaf| load(leaf.oid, blobs, &mut bytes),
+                    )
                 };
                 let old = side(stages.base, &mut blobs)?;
                 let left = side(stages.ours, &mut blobs)?;
                 let right = side(stages.theirs, &mut blobs)?;
-                let outcome = merge::merge_blob_styled(&old, &left, &right, labels, style, 7)
-                    .map_err(|_| WorkflowError::Limit("three-way line merge work"))?;
+                let outcome = super::merge::lines::blob(
+                    &old,
+                    &left,
+                    &right,
+                    labels,
+                    style,
+                    merge::BlobOptions::default(),
+                )
+                .map_err(|_| WorkflowError::Limit("three-way line merge work"))?;
                 match outcome {
                     BlobPlan::Clean(data) => {
                         let oid = hash_object(hash, ObjectKind::Blob, &data)?.oid();
-                        blobs.insert(oid, data);
+                        put_blob(&mut blobs, &mut bytes, oid, data)?;
                         let leaf = Leaf { oid, mode };
                         worktree.insert(path.clone(), leaf);
                         staged.push((path.clone(), leaf, 0));
                     }
                     BlobPlan::Conflict(data) => {
                         let oid = hash_object(hash, ObjectKind::Blob, &data)?.oid();
-                        blobs.insert(oid, data);
+                        put_blob(&mut blobs, &mut bytes, oid, data)?;
                         worktree.insert(path.clone(), Leaf { oid, mode });
                         conflict(stages, &mut staged);
                     }
@@ -1937,6 +1955,9 @@ pub(super) fn three_way(
             return Err(store_corrupt("patch blob hash mismatch"));
         }
     }
+    // The checkout planner has its own image budget. Release the
+    // now-installed three-way images before it starts reading blobs.
+    drop(blobs);
     let mut plan = if index_only {
         let current = read(&local.git, b"index", INDEX_LIMIT)?;
         let next = tree_index(local, current.as_deref(), &worktree)?;
@@ -1980,4 +2001,18 @@ fn bad_journal() -> Error {
 
 fn changed(path: &[u8]) -> Error {
     super::branch::WorkflowError::ChangedPath(path.to_vec()).into()
+}
+
+#[test]
+fn retained_images_are_charged_once_before_insertion() -> Result<(), Error> {
+    let mut bytes = DATA_LIMIT - 1;
+    let mut blobs = Blobs::new();
+    let first = ObjectId::from_hex(&[b'1'; 40])?.oid();
+    let second = ObjectId::from_hex(&[b'2'; 40])?.oid();
+    put_blob(&mut blobs, &mut bytes, first, vec![1])?;
+    put_blob(&mut blobs, &mut bytes, first, vec![1])?;
+    assert_eq!(bytes, DATA_LIMIT);
+    assert!(put_blob(&mut blobs, &mut bytes, second, vec![2]).is_err());
+    assert!(!blobs.contains_key(&second));
+    Ok(())
 }

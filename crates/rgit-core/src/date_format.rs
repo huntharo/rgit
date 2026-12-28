@@ -48,11 +48,12 @@ impl<'a> Date<'a> {
 
     /// Deterministic date rendering relative to an explicit `now` timestamp.
     pub fn render_at(self, person: &Person<'_>, now: i64) -> String {
-        let zone = person.zone;
-        let offset = zone[1..].parse::<i64>().unwrap_or_default();
-        let offset =
-            (offset / 100 * 60 + offset % 100) * if zone.starts_with('-') { -60 } else { 60 };
-        let stamp = person.seconds.saturating_add(offset);
+        let (seconds, hhmm) = person.display_zone().map_or((0, 0), |zone| {
+            (person.seconds, zone.parse::<i32>().unwrap_or_default())
+        });
+        // The offset in seconds is a signed 32-bit quantity in Git.
+        let offset = (hhmm / 100 * 60 + hhmm % 100).wrapping_mul(60);
+        let stamp = seconds.saturating_add(i64::from(offset));
         let days = stamp.div_euclid(86400);
         let clock = stamp.rem_euclid(86400);
         let (year, month, day) = civil_date(days);
@@ -70,24 +71,25 @@ impl<'a> Date<'a> {
             second,
             weekday,
             month_index,
-            zone,
+            zone: hhmm,
             clock: &clock,
-            seconds: person.seconds,
+            seconds,
         };
         match self {
             Self::Default => values.custom("%a %b %-d %T %Y %z"),
             Self::Iso => values.custom("%F %T %z"),
-            Self::Strict if zone == "+0000" => format!("{year:04}-{month:02}-{day:02}T{clock}Z"),
+            Self::Strict if hhmm == 0 => format!("{year:04}-{month:02}-{day:02}T{clock}Z"),
             Self::Strict => format!(
-                "{year:04}-{month:02}-{day:02}T{clock}{}:{}",
-                &zone[..3],
-                &zone[3..]
+                "{year:04}-{month:02}-{day:02}T{clock}{}{:02}:{:02}",
+                if hhmm < 0 { '-' } else { '+' },
+                hhmm.unsigned_abs() / 100,
+                hhmm.unsigned_abs() % 100
             ),
             Self::Short => values.custom("%F"),
-            Self::Unix => person.seconds.to_string(),
-            Self::Raw => format!("{} {zone}", person.seconds),
+            Self::Unix => seconds.to_string(),
+            Self::Raw => format!("{seconds} {hhmm:+05}"),
             Self::Rfc => values.custom("%a, %-d %b %Y %T %z"),
-            Self::Relative => relative_at(person.seconds, now),
+            Self::Relative => relative_at(seconds, now),
             Self::Custom(pattern) => values.custom(pattern),
         }
     }
@@ -127,7 +129,7 @@ struct Calendar<'a> {
     second: i64,
     weekday: usize,
     month_index: usize,
-    zone: &'a str,
+    zone: i32,
     clock: &'a str,
     seconds: i64,
 }
@@ -231,7 +233,7 @@ impl Calendar<'_> {
             'W' => write!(out, "{:02}", (ordinal + 8 - iso_day as i64) / 7),
             'y' => write!(out, "{:02}", year.rem_euclid(100)),
             'Y' => write!(out, "{year:04}"),
-            'z' => out.write_str(self.zone),
+            'z' => write!(out, "{:+05}", self.zone),
             'Z' => Ok(()),
             '%' => out.write_char('%'),
             other => write!(out, "%{other}"),

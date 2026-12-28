@@ -576,16 +576,31 @@ fn archive(
         )?
     } else {
         let repo = Repository::discover_history(directory)?;
-        repo.archive_with(
-            revision,
-            prefix,
-            &paths(&repo, directory, &args.paths)?,
-            format,
-            ArchiveOptions {
-                worktree_attributes: args.worktree_attributes,
-                user_umask: crate::STARTUP_UMASK.get().copied(),
-            },
-        )?
+        let paths = paths(&repo, directory, &args.paths)?;
+        let options = ArchiveOptions {
+            worktree_attributes: args.worktree_attributes,
+            user_umask: crate::STARTUP_UMASK.get().copied(),
+        };
+        if let Some(path) = &args.output {
+            repo.archive_to_file(
+                revision,
+                prefix,
+                &paths,
+                format,
+                options,
+                &directory.join(path),
+            )?;
+        } else {
+            // Coalesce small headers and discard buffered bytes on early errors.
+            let mut stream = std::io::BufWriter::with_capacity(64 * 1024, out);
+            let result = repo.archive_into(revision, prefix, &paths, format, options, &mut stream);
+            if result.is_ok() {
+                stream.flush()?;
+            }
+            let _ = stream.into_parts();
+            crate::stdout_result(result)?;
+        }
+        return Ok(0);
     };
     if let Some(path) = &args.output {
         publish_interchange_file(&directory.join(path), &bytes)?;

@@ -1,13 +1,14 @@
 //! Verify a self-contained transfer and construct the native v2 index.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     fs::File,
     io::{self, BufRead, BufReader, Read},
+    rc::Rc,
 };
 
 use super::{
-    Error, HashKind, Kind, Oid, PACK_HEADER, apply_delta_bounded, checksum,
+    Error, HashKind, Kind, ObjectKind, Oid, PACK_HEADER, apply_delta_bounded, checksum,
     compressed_limit_for_kind, inflate_stream, read_header,
 };
 use crate::store::{
@@ -376,6 +377,664 @@ fn index_transfer(
     })
 }
 
+/// A local index gives us authenticated lengths and random access to bases.
+/// Never use this for incoming pack streams: those have separate cumulative
+/// allocation, object-count and recovery limits in index_transfer.
+pub(crate) struct LocalPack {
+    pack: super::Pack,
+    index: super::Index,
+    rows: Vec<LocalRow>,
+}
+
+const FULL: u32 = u32::MAX;
+#[derive(Clone, Copy)]
+struct LocalRow {
+    base: u32,
+    size: u32,
+    kind: Option<ObjectKind>,
+    depth: u8,
+}
+
+impl LocalPack {
+    pub(crate) fn open(mut file: File, raw: Vec<u8>, hash: HashKind) -> Result<Self, Error> {
+        let index = super::Index::parse(hash, raw)?;
+        let len = file.metadata()?.len();
+        if len > super::MAX_STREAM_PACK {
+            return Err(Error::Limit("pack size"));
+        }
+        let end = len
+            .checked_sub(hash.byte_len() as u64)
+            .filter(|&n| n >= PACK_HEADER)
+            .ok_or(Error::Malformed("pack trailer"))?;
+        let count = super::read_pack_header(&mut file)?;
+        if count != index.object_count()
+            || index
+                .by_offset
+                .last()
+                .map_or(end != PACK_HEADER, |&i| index.offsets[i as usize] >= end)
+        {
+            return Err(Error::Malformed("pack count or bounds"));
+        }
+        let mut pack = super::Pack {
+            file,
+            end,
+            hash,
+            expected: index.pack_hash(),
+            verified: false,
+            connectivity: false,
+            windows: super::PackWindowCache::new(len),
+        };
+        let positions = super::PackPositions::new(&index);
+        let mut names = None;
+        let mut rows = Vec::with_capacity(count);
+        // Physical order is not dependency order for forward REF_DELTA.
+        // Keep only ordinals and report fields, never the inflated pack.
+        for entry in index.entries_in_pack_order() {
+            let entry = entry?;
+            let (kind, size) = pack.windowed_header(entry)?;
+            let (base, kind) = match kind {
+                Kind::Object(kind) => (FULL, Some(kind)),
+                Kind::Offset(offset) => (positions.at(&index, offset)?.position, None),
+                Kind::Reference(id) => (
+                    names
+                        .get_or_insert_with(|| Positions::new(&index))
+                        .get(id)?,
+                    None,
+                ),
+            };
+            rows.push(LocalRow {
+                base,
+                size: size as u32,
+                kind,
+                depth: 0,
+            });
+        }
+        let mut pending = Vec::new();
+        for start in 0..count {
+            let mut pos = start;
+            while rows[pos].kind.is_none() {
+                if pending.len() >= usize::from(MAX_DEPTH) {
+                    return Err(Error::Limit("pack delta depth"));
+                }
+                pending.push(pos);
+                pos = rows[pos].base as usize;
+            }
+            while let Some(child) = pending.pop() {
+                let base = rows[pos];
+                if base.depth >= MAX_DEPTH {
+                    return Err(Error::Limit("pack delta depth"));
+                }
+                rows[child].kind = base.kind;
+                rows[child].depth = base.depth + 1;
+                pos = child;
+            }
+        }
+        Ok(Self { pack, index, rows })
+    }
+
+    fn reader(&self) -> Result<LocalReader<'_>, Error> {
+        Ok(LocalReader {
+            source: self,
+            pack: self.pack.concurrent_reader()?,
+            decode: Default::default(),
+            cached: Default::default(),
+            order: Default::default(),
+            bytes: 0,
+            large: None,
+        })
+    }
+
+    // Workers claim consecutive physical runs. Adjacent deltas tend to
+    // share bases, and the byte budget is independent of pack size.
+    fn parallel<T>(
+        &self,
+        len: usize,
+        visit: impl Fn(&mut LocalReader<'_>, usize, &mut T) -> Result<(), Error> + Sync,
+    ) -> Result<Vec<T>, Error>
+    where
+        T: Default + Send,
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const BATCH: usize = 2048;
+        let next = AtomicUsize::new(0);
+        let work = || -> Result<T, Error> {
+            let mut reader = self.reader()?;
+            let mut result = T::default();
+            loop {
+                let first = next.fetch_add(BATCH, Ordering::Relaxed);
+                if first >= len {
+                    break;
+                }
+                for i in first..len.min(first + BATCH) {
+                    visit(&mut reader, i, &mut result)?;
+                }
+            }
+            Ok(result)
+        };
+        let workers = if cfg!(unix) && len >= BATCH * 2 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(12).min(len.div_ceil(BATCH)))
+        } else {
+            1
+        };
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 1..workers {
+                handles.push(std::thread::Builder::new().spawn_scoped(scope, work)?);
+            }
+            let mut results = vec![work()?];
+            for thread in handles {
+                results.push(
+                    thread
+                        .join()
+                        .map_err(|_| Error::Malformed("pack reader failed"))??,
+                );
+            }
+            Ok(results)
+        })
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), Error> {
+        self.pack.check_trailer()?;
+        self.parallel(self.rows.len(), |reader, pos, _: &mut ()| {
+            reader.verify(pos)
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn records(&self) -> impl Iterator<Item = Result<PackRecord, Error>> + '_ {
+        self.rows.iter().enumerate().map(|(pos, row)| {
+            let entry = self.index.entry_at(pos)?;
+            let delta = if row.base == FULL {
+                None
+            } else {
+                let base = self.index.entry_at(row.base as usize)?;
+                Some((
+                    base.oid.ok_or(Error::Malformed("missing base id"))?,
+                    row.depth,
+                ))
+            };
+            Ok(PackRecord {
+                id: entry.oid.ok_or(Error::Malformed("missing indexed id"))?,
+                crc: entry.crc.ok_or(Error::Malformed("missing indexed CRC"))?,
+                kind: row.kind.ok_or(Error::Malformed("unresolved delta"))?,
+                offset: entry.offset,
+                packed_size: self.pack.record_len(entry)?,
+                size: row.size as usize,
+                delta,
+            })
+        })
+    }
+}
+
+struct LocalReader<'a> {
+    source: &'a LocalPack,
+    pack: super::Pack,
+    decode: super::DecodeBuffers,
+    // A single large delta predecessor lets a physical chain advance
+    // without caching the entire chain or replaying it for each child.
+    large: Option<(usize, Rc<Object>)>,
+    cached: HashMap<usize, Rc<Object>>,
+    order: VecDeque<usize>,
+    bytes: usize,
+}
+
+impl LocalReader<'_> {
+    fn verify(&mut self, pos: usize) -> Result<(), Error> {
+        let row = self.source.rows[pos];
+        if row.base == FULL && row.kind == Some(ObjectKind::Blob) && row.size >= 1024 * 1024 {
+            let entry = self.source.index.entry_at(pos)?;
+            let id = entry.oid.ok_or(Error::Malformed("missing indexed id"))?;
+            let (_, _, size, _) = self
+                .pack
+                .verify_raw_base_streaming(entry, id, 0, false, &mut self.decode)?
+                .ok_or(Error::Malformed("expected blob"))?;
+            if size != row.size {
+                return Err(Error::Malformed("pack record changed"));
+            }
+            return Ok(());
+        }
+        self.read(pos).map(drop)
+    }
+
+    fn read(&mut self, pos: usize) -> Result<Rc<Object>, Error> {
+        self.read_with_capacity(pos, 16 * 1024 * 1024)
+    }
+
+    fn read_with_capacity(&mut self, pos: usize, capacity: usize) -> Result<Rc<Object>, Error> {
+        // Follow only ordinals to the nearest cached ancestor. In particular,
+        // don't keep a stack of up to MAX_DEPTH oversized delta payloads.
+        let mut chain = [0usize; MAX_DEPTH as usize + 1];
+        let mut len = 0;
+        let mut at = pos;
+        let mut base = loop {
+            if let Some((key, object)) = &self.large
+                && *key == at
+            {
+                break Some(object.clone());
+            }
+            if let Some(object) = self.cached.get(&at) {
+                break Some(object.clone());
+            }
+            chain[len] = at;
+            len += 1;
+            let parent = self.source.rows[at].base;
+            if parent == FULL {
+                break None;
+            }
+            at = parent as usize;
+        };
+        for &at in chain[..len].iter().rev() {
+            let row = self.source.rows[at];
+            let entry = self.source.index.entry_at(at)?;
+            let id = entry.oid.ok_or(Error::Malformed("missing indexed id"))?;
+            let (header, data) = self.pack.read(entry, &mut self.decode, None)?;
+            let kind = row.kind.ok_or(Error::Malformed("unresolved delta"))?;
+            let valid = match header {
+                Kind::Object(actual) => row.base == FULL && kind == actual,
+                Kind::Offset(offset) => {
+                    row.base != FULL
+                        && self.source.index.offset_at_order(row.base as usize) == offset
+                }
+                Kind::Reference(oid) => {
+                    row.base != FULL
+                        && self.source.index.entry_at(row.base as usize)?.oid == Some(oid)
+                }
+            };
+            if !valid || data.len() != row.size as usize {
+                return Err(Error::Malformed("pack record changed"));
+            }
+            let data = match base.take() {
+                None => data,
+                Some(parent) => {
+                    apply_delta_bounded(&parent.data, &data, object_limit_for_kind(kind))?
+                }
+            };
+            let object = Rc::new(Object { kind, data });
+            crate::store::loose::verify(id, &object)?;
+            let size = object.data.capacity();
+            if size <= capacity {
+                while self.bytes + size > capacity || self.order.len() >= 8192 {
+                    let key = self
+                        .order
+                        .pop_front()
+                        .ok_or(Error::Malformed("delta cache"))?;
+                    if let Some(old) = self.cached.remove(&key) {
+                        self.bytes -= old.data.capacity();
+                    }
+                }
+                self.bytes += size;
+                self.order.push_back(at);
+                self.cached.insert(at, object.clone());
+            } else {
+                self.large = Some((at, object.clone()));
+            }
+            base = Some(object);
+        }
+        base.ok_or(Error::Malformed("missing delta base"))
+    }
+}
+
+/// Map the authenticated, sorted name table to physical ordinals. Keep a
+/// narrow prefix directory instead of a second hash table of full OIDs.
+struct Positions<'a> {
+    index: &'a super::Index,
+    by_name: Vec<u32>,
+    buckets: Vec<u32>,
+    shift: u32,
+}
+
+impl<'a> Positions<'a> {
+    fn new(index: &'a super::Index) -> Self {
+        let count = index.object_count();
+        let buckets = count.next_power_of_two().max(256) / 4;
+        let shift = 32 - buckets.ilog2();
+        let mut starts = Vec::with_capacity(buckets + 1);
+        for (i, name) in index
+            .raw_oids()
+            .chunks_exact(index.kind.byte_len())
+            .enumerate()
+        {
+            let slot = Self::prefix(name) >> shift;
+            if slot as usize >= starts.len() {
+                starts.resize(slot as usize + 1, i as u32);
+            }
+        }
+        starts.resize(buckets + 1, count as u32);
+        let mut by_name = vec![0; count];
+        for (pos, &row) in index.by_offset.iter().enumerate() {
+            by_name[row as usize] = pos as u32;
+        }
+        Self {
+            index,
+            by_name,
+            buckets: starts,
+            shift,
+        }
+    }
+
+    fn prefix(name: &[u8]) -> u32 {
+        u32::from_be_bytes([name[0], name[1], name[2], name[3]])
+    }
+
+    fn get(&self, id: Oid) -> Result<u32, Error> {
+        let bucket = (Self::prefix(id.as_bytes()) >> self.shift) as usize;
+        let mut lo = self.buckets[bucket] as usize;
+        let mut hi = self.buckets[bucket + 1] as usize;
+        let width = self.index.kind.byte_len();
+        let ids = self.index.raw_oids();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match ids[mid * width..][..width].cmp(id.as_bytes()) {
+                std::cmp::Ordering::Equal => return Ok(self.by_name[mid]),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        Err(Error::MissingObject(id))
+    }
+}
+
+#[derive(Default)]
+struct TreeBatch {
+    next: Vec<u32>,
+    // Adjacent revisions of a directory repeat most of their entries.
+    recent: Vec<Option<(Oid, u32)>>,
+}
+
+impl TreeBatch {
+    fn lookup(&mut self, positions: &Positions<'_>, id: Oid) -> Result<u32, Error> {
+        if self.recent.is_empty() {
+            self.recent.resize(8192, None);
+        }
+        let slot = &mut self.recent[Positions::prefix(id.as_bytes()) as usize & 8191];
+        if let Some((key, pos)) = *slot
+            && key == id
+        {
+            return Ok(pos);
+        }
+        let pos = positions.get(id)?;
+        *slot = Some((id, pos));
+        Ok(pos)
+    }
+}
+
+const EXCLUDED: u8 = 1;
+const INCLUDED: u8 = 2;
+
+impl LocalPack {
+    /// Walk exclusions first. An ordinal is claimed before queueing it, so
+    /// overlapping tips and reused subtrees cost one expansion each. Blobs
+    /// are leaves and are authenticated in physical order, never in tree order.
+    pub(crate) fn reachable(
+        &self,
+        positive: &[Oid],
+        negative: &[Oid],
+        links: impl Fn(&Object) -> Result<Vec<(Oid, ObjectKind)>, crate::Error>,
+    ) -> Result<Vec<u8>, crate::Error> {
+        use rgit_kernel::tree::TreeMode;
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        self.pack.check_trailer()?;
+        let positions = Positions::new(&self.index);
+        let marked: Vec<_> = (0..self.rows.len()).map(|_| AtomicU8::new(0)).collect();
+        // A negative commit excludes its ancestry, but only the parents
+        // adjacent to selected commits exclude their trees. Delay claiming
+        // positive trees until those boundary parents have been discovered.
+        let mut boundary = std::collections::BTreeSet::new();
+        let mut omit = Vec::new();
+        let mut include = Vec::new();
+        let claim = |pos: u32, mark: u8| {
+            let seen = &marked[pos as usize];
+            seen.load(Relaxed) == 0 && seen.compare_exchange(0, mark, Relaxed, Relaxed).is_ok()
+        };
+        let kind_at = |pos: u32| {
+            self.rows[pos as usize]
+                .kind
+                .ok_or(Error::Malformed("missing pack kind"))
+        };
+        for (roots, mark, trees) in [
+            (negative, EXCLUDED, &mut omit),
+            (positive, INCLUDED, &mut include),
+        ] {
+            let mut reader = self.reader()?;
+            let mut stack = Vec::new();
+            for &id in roots {
+                let pos = positions.get(id)?;
+                if kind_at(pos)? == ObjectKind::Tree {
+                    trees.push(pos);
+                } else if claim(pos, mark) && kind_at(pos)? != ObjectKind::Blob {
+                    stack.push(pos);
+                }
+            }
+            while let Some(pos) = stack.pop() {
+                let object = reader.read(pos as usize)?;
+                crate::store::count_work(|w| w.odb_frontier_visits += 1);
+                for (id, kind) in links(&object)? {
+                    if kind == ObjectKind::Tree
+                        && mark == EXCLUDED
+                        && object.kind == ObjectKind::Commit
+                    {
+                        continue;
+                    }
+                    let child = positions.get(id)?;
+                    let actual = kind_at(child)?;
+                    if actual != kind {
+                        return Err(Error::UnexpectedKind {
+                            expected: kind,
+                            actual,
+                        }
+                        .into());
+                    }
+                    if kind == ObjectKind::Tree {
+                        trees.push(child);
+                    } else if claim(child, mark) {
+                        if kind != ObjectKind::Blob {
+                            stack.push(child);
+                        }
+                    } else if mark == INCLUDED
+                        && object.kind == ObjectKind::Commit
+                        && kind == ObjectKind::Commit
+                        && marked[child as usize].load(Relaxed) == EXCLUDED
+                    {
+                        boundary.insert(child);
+                    }
+                }
+            }
+        }
+        if !boundary.is_empty() {
+            let mut reader = self.reader()?;
+            for pos in boundary {
+                let commit = reader.read(pos as usize)?;
+                for (id, kind) in links(&commit)? {
+                    if kind == ObjectKind::Tree {
+                        let pos = positions.get(id)?;
+                        let actual = kind_at(pos)?;
+                        if actual != kind {
+                            return Err(Error::UnexpectedKind {
+                                expected: kind,
+                                actual,
+                            }
+                            .into());
+                        }
+                        omit.push(pos);
+                    }
+                }
+            }
+        }
+        for (mut trees, mark) in [(omit, EXCLUDED), (include, INCLUDED)] {
+            trees.retain(|&pos| claim(pos, mark));
+            while !trees.is_empty() {
+                trees.sort_unstable();
+                crate::store::count_work(|w| w.rev_list_tree_reads += trees.len());
+                let batches = self.parallel(trees.len(), |reader, i, batch: &mut TreeBatch| {
+                    let tree = reader.read(trees[i] as usize)?;
+                    let entries = crate::inspection::decode_tree(&tree.data, self.index.kind)
+                        .map_err(Error::Filesystem)?;
+                    for entry in entries {
+                        let kind = match entry.mode {
+                            TreeMode::Gitlink => continue,
+                            TreeMode::Tree => ObjectKind::Tree,
+                            TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
+                                ObjectKind::Blob
+                            }
+                        };
+                        let pos = batch.lookup(&positions, entry.oid)?;
+                        let actual = kind_at(pos)?;
+                        if actual != kind {
+                            return Err(Error::UnexpectedKind {
+                                expected: kind,
+                                actual,
+                            });
+                        }
+                        if claim(pos, mark) && kind == ObjectKind::Tree {
+                            batch.next.push(pos);
+                        }
+                    }
+                    Ok(())
+                })?;
+                trees.clear();
+                for batch in batches {
+                    trees.extend(batch.next);
+                }
+            }
+        }
+        drop(positions);
+        let selected: Vec<_> = marked.into_iter().map(AtomicU8::into_inner).collect();
+        let blobs = self.parallel(self.rows.len(), |reader, pos, count: &mut usize| {
+            if selected[pos] == INCLUDED && self.rows[pos].kind == Some(ObjectKind::Blob) {
+                reader.verify(pos)?;
+                *count += 1;
+            }
+            Ok(())
+        })?;
+        crate::store::count_work(|w| w.rev_list_blob_reads += blobs.into_iter().sum::<usize>());
+        Ok(selected)
+    }
+
+    pub(crate) fn selected_count(selected: &[u8]) -> usize {
+        selected.iter().filter(|&&v| v == INCLUDED).count()
+    }
+
+    /// Reuse authenticated records in physical order. A cut or forward
+    /// dependency becomes a full object. Build the new index directly in
+    /// source OID order without per-object BTreeMap nodes or an OID sort.
+    pub(crate) fn emit(
+        &self,
+        selected: &[u8],
+        mut writer: super::write::PackWriter<super::PackStream<&mut dyn io::Write>>,
+        limit: Option<u32>,
+        reverse: bool,
+    ) -> Result<LocalOutput, crate::Error> {
+        let mut reader = self.reader()?;
+        let mut bytes = Vec::new();
+        let mut offsets = vec![0u64; self.rows.len()];
+        let mut crcs = vec![0u32; self.rows.len()];
+        let mut depths = vec![0u8; self.rows.len()];
+        for (pos, row) in self.rows.iter().enumerate() {
+            if selected[pos] != INCLUDED {
+                continue;
+            }
+            let entry = self.index.entry_at(pos)?;
+            let len = reader.pack.record_len(entry)?;
+            let reused = if row.base == FULL && len > 1024 * 1024 {
+                Some(
+                    writer
+                        .emit_reused_stream(len, |out| reader.pack.stream_raw_record(entry, out))?,
+                )
+            } else {
+                let record = reader.pack.read_compressed(entry, &mut bytes)?;
+                let parent = row.base as usize;
+                let base = if parent < pos && offsets[parent] != 0 {
+                    let id = self
+                        .index
+                        .entry_at(parent)?
+                        .oid
+                        .ok_or(Error::Malformed("missing base id"))?;
+                    Some((id, offsets[parent], depths[parent]))
+                } else {
+                    None
+                };
+                writer.emit_reused(&record, base)?
+            };
+            let (offset, crc, depth) = match reused {
+                Some(result) => result,
+                None => writer.emit_base(&*reader.read(pos)?)?,
+            };
+            offsets[pos] = offset;
+            crcs[pos] = crc;
+            depths[pos] = depth;
+        }
+        drop(reader);
+        drop(depths);
+        let (stream, _, _) = writer.finish()?;
+        let hash = stream.finish()?;
+        let count = Self::selected_count(selected);
+        let width = hash.kind().byte_len();
+        let start = 8 + super::FANOUT_SIZE;
+        let cutoff = u64::from(limit.unwrap_or(super::LARGE - 1).min(super::LARGE - 1));
+        let large = offsets.iter().filter(|&&offset| offset > cutoff).count();
+        let mut index = Vec::with_capacity(super::index_size(hash.kind(), count, large)?);
+        index.extend_from_slice(b"\xfftOc\0\0\0\x02");
+        index.resize(start, 0);
+        let mut order = vec![0u32; self.rows.len()];
+        let mut next = 0u32;
+        for (pos, &row) in self.index.by_offset.iter().enumerate() {
+            order[row as usize] = pos as u32;
+        }
+        let mut rev = reverse.then(|| vec![0; self.rows.len()]);
+        for (oid, &pos) in self.index.raw_oids().chunks_exact(width).zip(&order) {
+            if offsets[pos as usize] == 0 {
+                continue;
+            }
+            index.extend_from_slice(oid);
+            if let Some(rev) = &mut rev {
+                rev[pos as usize] = next;
+            }
+            next += 1;
+        }
+        let fanout = rgit_kernel::commit_graph::fanout(&index[start..], width)?;
+        index[8..start].copy_from_slice(&fanout);
+        for &pos in &order {
+            if offsets[pos as usize] != 0 {
+                index.extend_from_slice(&crcs[pos as usize].to_be_bytes());
+            }
+        }
+        drop(crcs);
+        let index = append_offsets(
+            hash,
+            index,
+            order
+                .into_iter()
+                .map(|pos| offsets[pos as usize])
+                .filter(|&n| n != 0),
+            limit,
+        )?;
+        let reverse = rev
+            .map(|rows| {
+                super::encode_reverse_rows(
+                    hash,
+                    rows.into_iter()
+                        .zip(offsets)
+                        .filter_map(|(row, off)| (off != 0).then_some(row)),
+                    count,
+                    hash.kind(),
+                )
+            })
+            .transpose()?;
+        Ok(LocalOutput {
+            hash,
+            index,
+            reverse,
+        })
+    }
+}
+
+pub(crate) struct LocalOutput {
+    pub hash: Oid,
+    pub index: Vec<u8>,
+    pub reverse: Option<Vec<u8>>,
+}
+
 pub(crate) fn verify_pack(
     file: File,
     index: Vec<u8>,
@@ -509,6 +1168,58 @@ pub(super) fn object_header(pack: &mut Vec<u8>, kind: u8, mut size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_fixture(raw: &[u8], hash: HashKind) -> Result<LocalPack, Error> {
+        use std::io::{Seek, Write};
+        let index = index_pack_from(raw, raw.len() as u64, hash, || Ok(()), |_| Ok(None))?;
+        let mut file = tempfile::tempfile()?;
+        file.write_all(raw)?;
+        file.rewind()?;
+        LocalPack::open(file, index.index, hash)
+    }
+
+    #[test]
+    fn local_verification_reuses_ancestors_and_streams_full_blobs() -> Result<(), Error> {
+        use super::super::{
+            PackStream, RECORD_READS, STREAM_VERIFY_CHUNK, VERIFY_STREAM_BYTES,
+            VERIFY_STREAM_MAX_SCRATCH, chain_pack,
+        };
+        use std::io::Write;
+        for count in [8, 32, 128] {
+            let pack = local_fixture(&chain_pack(count)?, HashKind::Sha1)?;
+            RECORD_READS.set(0);
+            pack.verify()?;
+            assert_eq!(RECORD_READS.get(), usize::from(count));
+            // Shrink the regular cache so every record is oversized. Each
+            // physical delta chain must still reconstruct each version once.
+            let mut reader = pack.reader()?;
+            RECORD_READS.set(0);
+            for pos in 0..usize::from(count) {
+                reader.read_with_capacity(pos, 0)?;
+            }
+            assert_eq!(RECORD_READS.get(), usize::from(count));
+        }
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            for size in [1024 * 1024, 4 * 1024 * 1024] {
+                let mut bytes = Vec::new();
+                let mut pack = PackStream::start(&mut bytes, hash, 1)?;
+                let mut record = Vec::new();
+                full_object_header(&mut record, ObjectKind::Blob, size);
+                crate::write::object::compress_at(&mut record, &[], &vec![13; size], 1)?;
+                pack.write_all(&record)?;
+                pack.finish()?;
+                let pack = local_fixture(&bytes, hash)?;
+                VERIFY_STREAM_MAX_SCRATCH.set(0);
+                VERIFY_STREAM_BYTES.set(0);
+                RECORD_READS.set(0);
+                pack.verify()?;
+                assert_eq!(RECORD_READS.get(), 0);
+                assert_eq!(VERIFY_STREAM_BYTES.get(), size);
+                assert_eq!(VERIFY_STREAM_MAX_SCRATCH.get(), STREAM_VERIFY_CHUNK);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn v2_index_round_trips_a_large_offset() -> Result<(), Error> {

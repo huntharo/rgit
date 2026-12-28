@@ -34,6 +34,7 @@ type Blobs = BTreeMap<Oid, Vec<u8>>;
 pub(super) mod directory;
 #[path = "rebase/history.rs"]
 mod history;
+pub(super) mod lines;
 pub(super) mod patience;
 pub use history::HistoryEdit;
 
@@ -5446,7 +5447,7 @@ impl IntegrationPlan {
                                     options,
                                 )
                             } else {
-                                merge::merge_blob_styled_with_options(
+                                lines::blob(
                                     &old,
                                     &ours_bytes,
                                     &theirs_bytes,
@@ -5635,9 +5636,7 @@ impl IntegrationPlan {
                         if strategy.patience {
                             patience::merge([&base, &ours, &theirs], labels, style, options)
                         } else {
-                            merge::merge_blob_styled_with_options(
-                                &base, &ours, &theirs, labels, style, options,
-                            )
+                            lines::blob(&base, &ours, &theirs, labels, style, options)
                         }
                     });
                     let mode_conflict = base_leaf.is_none()
@@ -5694,23 +5693,7 @@ impl IntegrationPlan {
             }
         }
         for movement in renames.moves {
-            if plan.worktree.contains_key(&movement.to) || plan.stages.contains_key(&movement.from)
-            {
-                continue;
-            }
-            if let Some(leaf) = plan.worktree.remove(&movement.from) {
-                if movement.conflict {
-                    plan.stages.insert(
-                        movement.to.clone(),
-                        Stages {
-                            base: None,
-                            ours: movement.ours.then_some(leaf),
-                            theirs: (!movement.ours).then_some(leaf),
-                        },
-                    );
-                }
-                plan.worktree.insert(movement.to, leaf);
-            }
+            movement.relocate(&mut plan.worktree, &mut plan.stages);
         }
         // A directory and a file cannot occupy the same path. Keep the
         // descendants and put the obstructing file at a conflict sibling.

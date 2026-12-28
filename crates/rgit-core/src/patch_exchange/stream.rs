@@ -18,6 +18,54 @@ pub struct ApplyInput {
 }
 
 pub(super) const LIMIT: Error = Error::UnsupportedCapability("patch input exceeds byte limit");
+// Keep text bodies shared within a batch. Once the complete binary
+// sections have been decoded, their base85 input can be discarded.
+const BATCH: usize = 8 * 1024 * 1024;
+const INPUT_LIMIT: usize = 1024 * 1024 * 1024;
+// A single binary section can contain both a forward and a reverse
+// literal, plus base85 expansion. No line table is built for its payload.
+const BINARY_SECTION_LIMIT: usize = 3 * super::IMAGE_LIMIT;
+
+// While buffering a partial section, admit only a marker in the Git
+// header. Final admission also requires successfully decoded binary data.
+fn binary_header(bytes: &[u8]) -> bool {
+    let mut lines = bytes[..bytes.len().min(64 * 1024)].split_inclusive(|&b| b == b'\n');
+    if !lines
+        .next()
+        .is_some_and(|line| line.starts_with(b"diff --git "))
+    {
+        return false;
+    }
+    for line in lines {
+        if line == b"GIT binary patch\n" {
+            return true;
+        }
+        if ![
+            b"index ".as_slice(),
+            b"old mode ",
+            b"new mode ",
+            b"new file mode ",
+            b"deleted file mode ",
+            b"similarity index ",
+            b"dissimilarity index ",
+            b"rename from ",
+            b"rename to ",
+            b"copy from ",
+            b"copy to ",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+        {
+            return false;
+        }
+    }
+    false
+}
+
+pub(super) fn section_too_large(bytes: &[u8]) -> bool {
+    bytes.len() > PATCH_LIMIT && (bytes.len() > BINARY_SECTION_LIMIT || !binary_header(bytes))
+}
+
 const MAX_LINES: usize = 1_000_000;
 const MAX_RECORDS: usize = 1_000_000;
 const HEADER: &[u8] = b"\ndiff --git ";
@@ -27,25 +75,70 @@ const PARALLEL: usize = 1024 * 1024;
 impl ApplyInput {
     /// Expect about this many more bytes, as far as the size is known.
     pub fn reserve(&mut self, bytes: u64) {
-        self.expected = usize::try_from(bytes).unwrap_or(0).min(2 * PATCH_LIMIT);
+        self.expected = usize::try_from(bytes).unwrap_or(0).min(BATCH);
     }
 
-    /// Read a whole patch file. Its sections share the text read here, so
-    /// keeping every patch until publication costs one copy of the input.
+    /// Frame batches at complete Git file boundaries. Keep the final
+    /// partial section for the next read, even across a split header.
     pub fn read(
         &mut self,
-        reader: impl BufRead,
+        mut reader: impl BufRead,
         strip: usize,
         reverse: bool,
         options: ParseOptions,
     ) -> Result<(), Error> {
         let mut text = Vec::with_capacity(std::mem::take(&mut self.expected));
-        let allowed = (2 * PATCH_LIMIT).saturating_sub(self.bytes);
-        reader.take(allowed as u64 + 1).read_to_end(&mut text)?;
-        if text.len() > allowed {
-            return Err(LIMIT);
+        let first = self.patches.len();
+        let records = self.records;
+        let mut lines = 0;
+        let mut scan = 0;
+        let result = (|| {
+            loop {
+                let allowed = INPUT_LIMIT.saturating_sub(self.bytes);
+                let take = BATCH.min(allowed + 1);
+                let read = reader.by_ref().take(take as u64).read_to_end(&mut text)?;
+                if read > allowed {
+                    return Err(LIMIT);
+                }
+                self.bytes += read;
+                if read < take {
+                    self.batch(text, strip, reverse, options, lines)?;
+                    break;
+                }
+                if let Some(at) = text[scan..].rfind(HEADER) {
+                    let tail = text.split_off(scan + at + 1);
+                    lines += self.batch(text, strip, reverse, options, lines)?;
+                    text = tail;
+                }
+                // A header straddling the next read may begin here.
+                scan = text.len().saturating_sub(HEADER.len() - 1);
+                if section_too_large(&text[..scan]) {
+                    return Err(LIMIT);
+                }
+            }
+            if first == self.patches.len() && !options.allow_empty {
+                return Err(invalid());
+            }
+            if reverse {
+                self.patches[first..].reverse();
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.patches.truncate(first);
+            self.records = records;
         }
-        self.bytes += text.len();
+        result
+    }
+
+    fn batch(
+        &mut self,
+        text: Vec<u8>,
+        strip: usize,
+        reverse: bool,
+        options: ParseOptions,
+        offset: usize,
+    ) -> Result<usize, Error> {
         let text = Arc::new(text);
         let mut sections = Vec::new();
         let remaining = MAX_RECORDS - self.records;
@@ -101,26 +194,19 @@ impl ApplyInput {
             })
         };
         // The first error in input order wins, as in one pass.
-        let first = self.patches.len();
         let mut lines = 0;
         for group in parsed {
             let (patches, count) = group?;
             for mut patch in patches {
                 for hunk in &mut patch.hunks {
-                    hunk.number += lines;
+                    hunk.number += offset + lines;
                 }
                 self.records += 1 + patch.hunks.len();
                 self.patches.push(patch);
             }
             lines += count;
         }
-        if first == self.patches.len() && !options.allow_empty {
-            return Err(invalid());
-        }
-        if reverse {
-            self.patches[first..].reverse();
-        }
-        Ok(())
+        Ok(lines)
     }
 
     pub fn finish(self) -> Vec<FilePatch> {
@@ -143,17 +229,27 @@ fn parse_sections(
     for section in sections {
         let bytes = &text[section.clone()];
         let count = newlines(bytes);
-        if count + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n")) > MAX_LINES {
+        let records = count + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+        let needs_binary = bytes.len() > PATCH_LIMIT || records > MAX_LINES;
+        if needs_binary && !binary_header(bytes) {
             return Err(LIMIT);
         }
-        for mut patch in parse_range(
+        let parsed = parse_range(
             text,
             section.clone(),
             strip,
             reverse,
             options,
             &mut remaining,
-        )? {
+        )?;
+        if needs_binary
+            && (parsed.files.len() != 1
+                || bytes.len() - parsed.payload.len() > PATCH_LIMIT
+                || records - newlines(&bytes[parsed.payload]) > MAX_LINES)
+        {
+            return Err(LIMIT);
+        }
+        for mut patch in parsed.files {
             for hunk in &mut patch.hunks {
                 hunk.number += lines;
             }
@@ -293,6 +389,19 @@ mod tests {
     }
 
     #[test]
+    fn binary_marker_does_not_exempt_text_or_trailing_lines() {
+        for mut body in [
+            b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\nGIT binary patch\n".to_vec(),
+            format!("diff --git a/f b/f\nindex {}..{} 100644\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n", "1".repeat(40), "2".repeat(40)).into_bytes()
+        ] {
+            let read = |bytes: &[u8]| ApplyInput::default().read(bytes,1,false,ParseOptions::default());
+            assert!(read(&body).is_ok());
+            body.extend(std::iter::repeat_n(b'\n', MAX_LINES + 1));
+            assert!(read(&body).is_err());
+        }
+    }
+
+    #[test]
     fn record_budget_is_charged_while_parsing() -> Result<(), Error> {
         let options = ParseOptions::default();
         let mode = b"diff --git a/a b/a\nold mode 100644\nnew mode 100755\n";
@@ -350,7 +459,7 @@ mod tests {
     #[test]
     fn cumulative_limit_includes_skipped_headers() {
         let mut input = ApplyInput {
-            bytes: 2 * PATCH_LIMIT - 1,
+            bytes: INPUT_LIMIT - 1,
             ..Default::default()
         };
         assert!(

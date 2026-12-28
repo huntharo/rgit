@@ -2074,7 +2074,7 @@ impl Checkout {
                         self.clean.insert(path.clone(), preimage);
                         continue;
                     }
-                    let merged = rgit_kernel::merge::merge_file(
+                    let merged = super::merge::lines::file(
                         base_data,
                         &chosen_data,
                         &data,

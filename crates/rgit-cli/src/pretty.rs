@@ -1176,6 +1176,13 @@ fn template(
                     b'e' => out.write_all(person.email)?,
                     b'N' => out.write_all(format.canonical().map_person(person).name)?,
                     b'E' => out.write_all(format.canonical().map_person(person).email)?,
+                    // With no parseable zone Git leaves the short and strict
+                    // ISO placeholders literal and expands other dates to empty.
+                    mode if person.display_zone().is_none() => {
+                        if matches!(mode, b'I' | b's') {
+                            out.write_all(&[b'%', *identity, *mode])?;
+                        }
+                    }
                     mode => {
                         let date = match mode {
                             b't' => Date::Unix,
