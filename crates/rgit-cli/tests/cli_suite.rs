@@ -248,6 +248,7 @@ mod wave8_merge_tree_apply_cache;
 mod wave8_show_m_rename_similarity;
 mod wave8b_audit;
 mod wave9_historic_modes_timezones;
+mod wave9_merge_conflict_binary_apply;
 mod wave9_pack_archive_limits;
 mod workflow_ergonomics;
 mod worktree_checkout_p0_matrix;

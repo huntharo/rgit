@@ -33,7 +33,7 @@ pub(super) fn merge(
         .iter()
         .any(|data| data.iter().take(8000).copied().any(merge::binary_byte))
     {
-        return merge::merge_blob_styled_with_options(base, ours, theirs, labels, style, options);
+        return super::lines::blob(base, ours, theirs, labels, style, options);
     }
     let lines = inputs.map(|data| data.split_inclusive(|&c| c == b'\n').collect::<Vec<_>>());
     let (left, right) = if options.space == merge::LineSpace::Exact {
@@ -60,7 +60,7 @@ pub(super) fn merge(
     for end in anchors.chain([lines.each_ref().map(Vec::len)]) {
         if start != end {
             let [old, a, b] = [0, 1, 2].map(|i| lines[i][start[i]..end[i]].concat());
-            match merge::merge_blob_styled_with_options(&old, &a, &b, labels, style, options)? {
+            match super::lines::blob(&old, &a, &b, labels, style, options)? {
                 BlobPlan::Clean(data) => out.extend(data),
                 BlobPlan::Conflict(data) => {
                     conflict = true;

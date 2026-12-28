@@ -6,7 +6,7 @@ use std::{
 use crate::{Error, IndexEntry, Repository};
 
 use super::super::{branch::parents, switch::exclusive_names};
-use super::{Leaf, Tree};
+use super::{Leaf, Stages, Tree};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Policy {
@@ -46,6 +46,40 @@ pub(in crate::write) struct Movement {
     pub(in crate::write) to: Vec<u8>,
     pub(in crate::write) ours: bool,
     pub(in crate::write) conflict: bool,
+}
+
+impl Movement {
+    /// Only coalesce independently added destinations with identical
+    /// content and mode. Never replace an unresolved entry.
+    pub(in crate::write) fn relocate(
+        &self,
+        tree: &mut Tree,
+        conflicts: &mut BTreeMap<Vec<u8>, Stages>,
+    ) -> bool {
+        let Some(&leaf) = tree.get(&self.from) else {
+            return false;
+        };
+        let existing = tree.get(&self.to).copied();
+        if conflicts.contains_key(&self.from)
+            || conflicts.contains_key(&self.to)
+            || existing.is_some_and(|other| other != leaf)
+        {
+            return false;
+        }
+        tree.remove(&self.from);
+        tree.insert(self.to.clone(), leaf);
+        if self.conflict {
+            conflicts.insert(
+                self.to.clone(),
+                Stages {
+                    base: None,
+                    ours: self.ours.then_some(leaf).or(existing),
+                    theirs: (!self.ours).then_some(leaf).or(existing),
+                },
+            );
+        }
+        true
+    }
 }
 
 pub(in crate::write) type Pairs = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -150,9 +184,14 @@ pub(in crate::write) fn renames(
             };
             // A collapsed tree is a directory, not an occupied file.
             // merge-tree will expose its children for the D/F check.
-            if [renamed, added]
-                .iter()
-                .any(|tree| tree.get(&to).is_some_and(|leaf| leaf.mode != 0o040000))
+            // Both sides can independently add the very same file under
+            // the old and new directory names. Retain both stages at the
+            // new location when the directory move needs confirmation.
+            if added.get(&to).is_some_and(|leaf| leaf.mode != 0o040000)
+                || renamed.get(&to).is_some_and(|leaf| {
+                    leaf.mode != 0o040000
+                        && (base.contains_key(&to) || Some(leaf) != added.get(path))
+                })
             {
                 continue;
             }
@@ -216,7 +255,7 @@ fn detect(
     added: &[(&Vec<u8>, &Leaf)],
     threshold: u8,
     relevant: impl Fn(&[u8]) -> bool,
-    read: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
+    mut read: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
     let convert = |rows: &[(&Vec<u8>, &Leaf)]| -> Vec<_> {
         rows.iter()
@@ -237,13 +276,45 @@ fn detect(
     if removed.is_empty() || added.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let pairs = crate::rename::detect_merge(
+    // Exact matches can consume an otherwise irrelevant source. Only
+    // after that pass can we restrict inexact comparisons to paths the
+    // other side changed. Use the diff engine's full score and four
+    // candidate slots to arbitrate competing inexact destinations.
+    let mut pairs = crate::rename::detect_merge(
         &removed.iter().collect::<Vec<_>>(),
         &added.iter().collect::<Vec<_>>(),
-        threshold,
-        |entry| relevant(&entry.path),
-        read,
+        100,
+        |_| true,
+        &mut read,
     )?;
+    if threshold < 100 {
+        let used = pairs
+            .values()
+            .map(|pair| &pair.from)
+            .collect::<BTreeSet<_>>();
+        let sources = removed
+            .iter()
+            .filter(|e| !used.contains(&e.path) && relevant(&e.path))
+            .collect::<Vec<_>>();
+        let targets = added
+            .iter()
+            .filter(|e| !pairs.contains_key(&e.path))
+            .collect::<Vec<_>>();
+        if !sources.is_empty() && !targets.is_empty() {
+            let more = if sources.len().saturating_mul(targets.len()) > 1_000_000 {
+                crate::rename::detect_merge(&sources, &targets, threshold, |_| true, read)?
+            } else {
+                crate::rename::detect_diff(
+                    &sources,
+                    &targets,
+                    threshold,
+                    crate::rename::Mode::Renames,
+                    read,
+                )?
+            };
+            pairs.extend(more);
+        }
+    }
     Ok(pairs
         .into_iter()
         .map(|(to, pair)| (pair.from, to))
