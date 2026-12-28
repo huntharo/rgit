@@ -432,12 +432,30 @@ impl Repository {
             });
         }
         let ctx = MergeContext::open(self, &common, VirtualOptions::default())?;
-        let mut virtuals = VirtualBases::default();
-        let (base, label, virtual_blobs) = virtuals.fold(self, &mut objects, &ctx, bases, 1)?;
+        let ([base, left, right], label, virtual_blobs) = if let Some(root) = single {
+            let trees = merge_snapshots(self, &mut objects, [root, left, right])?;
+            (
+                trees,
+                bases[0].to_string().as_bytes()[..7].to_vec(),
+                Pending::new(),
+            )
+        } else {
+            let (base, label, blobs) =
+                VirtualBases::default().fold(self, &mut objects, &ctx, bases, 1)?;
+            (
+                [
+                    base,
+                    snapshot(self, &mut objects, left)?,
+                    snapshot(self, &mut objects, right)?,
+                ],
+                label,
+                blobs,
+            )
+        };
         let inputs = MergeInputs {
             base,
-            left: snapshot(self, &mut objects, left)?,
-            right: snapshot(self, &mut objects, right)?,
+            left,
+            right,
             ours,
             theirs,
             base_label: &label,
@@ -445,6 +463,7 @@ impl Repository {
         };
         let plan = self.plan_merge(&mut objects, &ctx, inputs, virtual_blobs)?;
         let mut checked = BTreeSet::new();
+        let mut checked_dirs = BTreeSet::new();
         let files = plan
             .tree
             .iter()
@@ -452,14 +471,16 @@ impl Repository {
             .collect::<Vec<_>>();
         let trees = Self::plan_trees(self.object_hash(), &files)?;
         for &(_, mode, id) in &files {
-            if mode != 0o160000 && checked.insert(id) && !plan.blobs.contains_key(&id) {
-                let (actual, _) = objects.header(id)?;
-                if actual != ObjectKind::Blob {
-                    return Err(Error::UnexpectedKind {
-                        expected: ObjectKind::Blob,
-                        actual,
-                    });
-                }
+            let expected = match mode {
+                0o160000 => continue,
+                DIRECTORY if checked_dirs.insert(id) => ObjectKind::Tree,
+                DIRECTORY => continue,
+                _ if checked.insert(id) && !plan.blobs.contains_key(&id) => ObjectKind::Blob,
+                _ => continue,
+            };
+            let (actual, _) = objects.header(id)?;
+            if actual != expected {
+                return Err(Error::UnexpectedKind { expected, actual });
             }
         }
         // Intermediate blobs stay virtual unless the output tree or a
@@ -504,6 +525,47 @@ impl Repository {
         } = inputs;
         let style = ctx.style;
         let info = ctx.info_attrs.as_deref();
+        let mut renames = directory::renames(
+            self,
+            &base,
+            &left,
+            &right,
+            ctx.options.rename_threshold,
+            |entry| pending_blob(objects, &blobs, entry.id),
+        )?;
+        // A relocation can introduce a path inside a directory that was
+        // identical in all three inputs. Expose its occupants before deciding
+        // whether the destination is free and before reading its attributes.
+        let mut expanded = false;
+        for movement in &renames.moves {
+            for dir in
+                super::branch::parents(&movement.to).chain(std::iter::once(movement.to.as_slice()))
+            {
+                if let Some(leaf) = base.get(dir).filter(|entry| entry.mode == DIRECTORY) {
+                    let contents = snapshot(self, objects, leaf.oid.into())?;
+                    for tree in [&mut base, &mut left, &mut right] {
+                        tree.remove(dir);
+                        tree.extend(
+                            contents
+                                .iter()
+                                .map(|(name, entry)| (super::branch::join(dir, name), *entry)),
+                        );
+                    }
+                    expanded = true;
+                    break;
+                }
+            }
+        }
+        if expanded {
+            renames = directory::renames(
+                self,
+                &base,
+                &left,
+                &right,
+                ctx.options.rename_threshold,
+                |entry| pending_blob(objects, &blobs, entry.id),
+            )?;
+        }
         let mut attribute_files = BTreeMap::new();
         for (path, leaf) in &left {
             if path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
@@ -516,14 +578,6 @@ impl Repository {
                 attribute_files.insert(path.clone(), data);
             }
         }
-        let renames = directory::renames(
-            self,
-            &base,
-            &left,
-            &right,
-            ctx.options.rename_threshold,
-            |entry| pending_blob(objects, &blobs, entry.id),
-        )?;
         let labels = [ours.as_ref(), theirs.as_ref()];
         let mut virtual_bytes: usize = blobs.values().map(Vec::len).sum();
         let mut aligned = align(
@@ -1401,6 +1455,118 @@ fn pending_blob(
         Some(bytes) => Ok(bytes.clone()),
         None => blob(objects, id),
     }
+}
+
+const DIRECTORY: u32 = 0o040000;
+
+/// Walk corresponding directories together. A resolved directory is a single
+/// entry in all three maps, so it survives tree assembly but never participates
+/// in similarity matching, blob resolution or conflict stages.
+fn merge_snapshots(
+    repo: &Repository,
+    objects: &mut InspectionObjects,
+    roots: [ObjectId; 3],
+) -> Result<[Tree; 3], Error> {
+    let mut trees = [Tree::new(), Tree::new(), Tree::new()];
+    let mut pending = vec![(Vec::new(), roots.map(Some), 0)];
+    let mut deferred = Vec::new();
+    let mut need_pairs = false;
+    let mut shared_deletion = false;
+    let mut possible_destination = false;
+    let mut visited = 0u64;
+    loop {
+        while let Some((dir, ids, depth)) = pending.pop() {
+            if depth >= 128 {
+                return Err(Error::UnsupportedCapability("tree plumbing depth limit"));
+            }
+            let mut children = BTreeMap::<Vec<u8>, [Option<Leaf>; 3]>::new();
+            for (side, id) in ids.into_iter().enumerate() {
+                let Some(id) = id else { continue };
+                let (actual, data) = objects.read(id)?;
+                if actual != ObjectKind::Tree {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Tree,
+                        actual,
+                    });
+                }
+                for entry in crate::inspection::decode_tree(&data, repo.object_hash())? {
+                    visited += 1;
+                    if visited > u64::from(u32::MAX) {
+                        return Err(Error::UnsupportedCapability("tree plumbing entry limit"));
+                    }
+                    let path = super::branch::join(&dir, entry.name);
+                    crate::inspection::validate_path(&path)?;
+                    let slot = &mut children.entry(path).or_default()[side];
+                    if slot.is_some() {
+                        return Err(rgit_kernel::KernelError::InvalidTreeOrder.into());
+                    }
+                    *slot = Some(Leaf {
+                        mode: crate::inspection::tree_mode_bits(entry.mode),
+                        oid: entry.oid,
+                    });
+                }
+            }
+            for (path, entries @ [old, a, b]) in children {
+                let subtrees = entries.map(|e| {
+                    e.filter(|e| e.mode == DIRECTORY)
+                        .map(|e| ObjectId::from(e.oid))
+                });
+                let directory = subtrees.iter().any(Option::is_some);
+                let file = entries.iter().flatten().any(|e| e.mode != DIRECTORY);
+                // A removal matters to rename detection only if the other
+                // side also changed the source or added under an emptied
+                // directory. A shared edit can hide a shared deletion.
+                if old.is_some() && old != a && old != b {
+                    if a == b {
+                        shared_deletion |= directory || a.is_none();
+                    } else if a.is_none() || b.is_none() {
+                        need_pairs = true;
+                    }
+                }
+                possible_destination |= a != b
+                    && (old.is_none()
+                        || directory && ((old == a && b.is_some()) || (old == b && a.is_some())));
+                need_pairs |= (directory && file) || (shared_deletion && possible_destination);
+                if file {
+                    for (tree, entry) in trees.iter_mut().zip(entries) {
+                        if let Some(leaf) = entry.filter(|e| e.mode != DIRECTORY) {
+                            tree.insert(path.clone(), leaf);
+                        }
+                    }
+                }
+                if !directory {
+                    continue;
+                }
+                if !file && old == a && a == b {
+                    if let Some(leaf) = old {
+                        for tree in &mut trees {
+                            tree.insert(path.clone(), leaf);
+                        }
+                    }
+                } else if !file && !need_pairs && (a == b || old == a || old == b) {
+                    let winner = if old == a { b } else { a };
+                    deferred.push(((path, subtrees, depth + 1), winner));
+                } else {
+                    pending.push((path, subtrees, depth + 1));
+                }
+            }
+        }
+        if !need_pairs || deferred.is_empty() {
+            break;
+        }
+        // A relevant rename can cross any directory boundary. Reopen only
+        // changed branches, including otherwise irrelevant exact matches
+        // which can consume a destination ahead of a relevant source.
+        pending.extend(deferred.drain(..).map(|(item, _)| item));
+    }
+    for ((path, _, _), winner) in deferred {
+        if let Some(leaf) = winner {
+            for tree in &mut trees {
+                tree.insert(path.clone(), leaf);
+            }
+        }
+    }
+    Ok(trees)
 }
 
 fn snapshot(

@@ -70,3 +70,4 @@ mod wave6_status_restore_worktree;
 mod wave7_dag_perf_log;
 mod wave7_grep_diff_flags;
 mod wave7_worktree_apply;
+mod wave8_merge_tree_apply_cache;
