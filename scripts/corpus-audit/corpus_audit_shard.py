@@ -1,0 +1,917 @@
+#!/usr/bin/env python3
+"""
+rgit Real-World Multi-Repo Corpus Differential Audit — Shard Runner.
+
+Compares release `rgit` against `git version 2.56.1` (ppa:git-core/ppa) across
+read/storage checks, commit replay (`apply --index` + `commit`), and 2-parent
+`merge-tree --write-tree` checks.
+
+Features:
+- Strict `git version 2.56.1` enforcement (refuses stock Ubuntu 2.43.0).
+- Deterministic LPT bin-packing shard assignment balanced by `size_mb_est`.
+- Per-sandbox concurrency (`--workers`, default 2 for Boat `small` 2 vCPU).
+- Immediate per-repo cleanup after audit so 79 GB sandbox disk never fills.
+- Append-only JSONL output with `--resume` support for seamless Boat TTL rolls.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HEX40_RE = re.compile(r"\b[0-9a-f]{40}\b")
+HEX64_RE = re.compile(r"\b[0-9a-f]{64}\b")
+HEX_SHORT_RE = re.compile(r"\b[0-9a-f]{7,12}\b")
+TMP_PATH_RE = re.compile(r"/tmp/[^\s:'\"]+")
+
+BASE_ENV_OVERRIDES = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "LC_ALL": "C",
+    "GIT_PAGER": "cat",
+    "PAGER": "cat",
+    "NO_COLOR": "1",
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def make_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = os.environ.copy()
+    env.update(BASE_ENV_OVERRIDES)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_cmd(
+    argv: List[str],
+    cwd: Optional[Path] = None,
+    stdin_bytes: Optional[bytes] = None,
+    env: Optional[Dict[str, str]] = None,
+    timeout: int = 300,
+) -> Tuple[int, bytes, bytes, float, bool]:
+    """Run a command capturing raw bytes. Returns (rc, stdout, stderr, elapsed_s, timed_out)."""
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd) if cwd else None,
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=make_env(env),
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr, time.monotonic() - t0, False
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, bytes) else b""
+        err = exc.stderr if isinstance(exc.stderr, bytes) else b""
+        return -9, out, err + b"\n<TIMEOUT>", time.monotonic() - t0, True
+
+
+def excerpt(data: bytes, limit: int = 600) -> str:
+    text = data.decode("utf-8", errors="replace")
+    if len(text) > limit:
+        return text[:limit] + f"... <+{len(text) - limit} chars>"
+    return text
+
+
+def normalize_signature(check: str, reason: str, detail: bytes = b"") -> str:
+    """Create a cluster-friendly normalized signature for deduplication."""
+    first_line = ""
+    if detail:
+        for line in detail.decode("utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if s:
+                first_line = s
+                break
+    raw = f"{reason} | {first_line}" if first_line else reason
+    raw = TMP_PATH_RE.sub("<TMP>", raw)
+    raw = HEX64_RE.sub("<OID64>", raw)
+    raw = HEX40_RE.sub("<OID>", raw)
+    raw = re.sub(r"line \d+", "line <N>", raw)
+    raw = re.sub(r"at offset \d+", "at offset <N>", raw)
+    if len(raw) > 180:
+        raw = raw[:180]
+    return f"{check}::{raw}"
+
+
+def assign_shards(repos: List[Dict[str, Any]], num_shards: int) -> List[List[Dict[str, Any]]]:
+    """Deterministic LPT (Longest-Processing-Time-First) bin packing by size_mb_est."""
+    if num_shards < 1:
+        raise ValueError("num_shards must be >= 1")
+    buckets: List[List[Dict[str, Any]]] = [[] for _ in range(num_shards)]
+    loads = [0 for _ in range(num_shards)]
+    ordered = sorted(repos, key=lambda r: (-int(r.get("size_mb_est", 100)), r["slug"]))
+    for repo in ordered:
+        # Pick shard with smallest current load (tie-break by lowest shard index)
+        idx = min(range(num_shards), key=lambda i: (loads[i], i))
+        buckets[idx].append(repo)
+        loads[idx] += int(repo.get("size_mb_est", 100))
+    return buckets
+
+
+def verify_toolchains(git_bin: str, rgit_bin: str, allow_any_git: bool) -> Tuple[str, str]:
+    rc_g, out_g, err_g, _, _ = run_cmd([git_bin, "--version"], timeout=30)
+    if rc_g != 0:
+        raise RuntimeError(f"Failed to run {git_bin} --version: {excerpt(err_g)}")
+    git_ver = out_g.decode("utf-8", errors="replace").strip()
+    if not allow_any_git and not git_ver.startswith("git version 2.56.1"):
+        raise RuntimeError(
+            f"Refusing to run against {git_ver!r}. "
+            "This audit requires `git version 2.56.1` (ppa:git-core/ppa), NEVER stock Ubuntu 2.43.0."
+        )
+
+    rc_r, out_r, err_r, _, _ = run_cmd([rgit_bin, "--version"], timeout=30)
+    if rc_r != 0:
+        raise RuntimeError(f"Failed to run {rgit_bin} --version: {excerpt(err_r)}")
+    rgit_ver = out_r.decode("utf-8", errors="replace").strip()
+    return git_ver, rgit_ver
+
+
+def inspect_tar_semantics(tar_path: Path) -> Tuple[Optional[List[Tuple[Any, ...]]], Optional[str]]:
+    """Extract normalized tar entries (name, type, size, mode, linkname, content_sha256)."""
+    entries: List[Tuple[Any, ...]] = []
+    try:
+        with tarfile.open(tar_path, "r:") as tf:
+            for member in tf.getmembers():
+                content_hash = ""
+                if member.isfile():
+                    fobj = tf.extractfile(member)
+                    h = hashlib.sha256()
+                    if fobj is not None:
+                        while True:
+                            chunk = fobj.read(65536)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                    content_hash = h.hexdigest()
+                entries.append(
+                    (
+                        member.name,
+                        member.type,
+                        member.size,
+                        member.mode & 0o777,
+                        member.linkname,
+                        content_hash,
+                    )
+                )
+        entries.sort(key=lambda e: e[0])
+        return entries, None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def pick_hot_text_file(git_bin: str, repo_dir: Path, timeout: int) -> Optional[str]:
+    """Pick a frequently modified, existing, small non-binary file at HEAD for blame."""
+    rc, out, _, _, _ = run_cmd(
+        [git_bin, "log", "-n", "200", "--name-only", "--pretty=format:"],
+        cwd=repo_dir,
+        timeout=timeout,
+    )
+    if rc != 0:
+        return None
+    counts: Dict[str, int] = {}
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        p = line.strip()
+        if not p:
+            continue
+        counts[p] = counts.get(p, 0) + 1
+    for path, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        full = repo_dir / path
+        if not full.is_file() or full.is_symlink():
+            continue
+        try:
+            st = full.stat()
+            if st.st_size == 0 or st.st_size > 200_000:
+                continue
+            with full.open("rb") as fh:
+                sample = fh.read(8000)
+            if b"\x00" in sample:
+                continue
+            return path
+        except OSError:
+            continue
+    return None
+
+
+def audit_repo(
+    repo: Dict[str, Any],
+    git_bin: str,
+    rgit_bin: str,
+    work_dir: Path,
+    replay_commits: int,
+    merge_samples: int,
+    cmd_timeout: int,
+    keep_failed_repos: bool,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    slug = repo["slug"]
+    category = repo["category"]
+    safe_name = slug.replace("/", "__")
+    repo_dir = work_dir / safe_name
+    aux_dir = work_dir / f"{safe_name}.__aux"
+
+    if repo_dir.exists():
+        shutil.rmtree(repo_dir, ignore_errors=True)
+    if aux_dir.exists():
+        shutil.rmtree(aux_dir, ignore_errors=True)
+    aux_dir.mkdir(parents=True, exist_ok=True)
+
+    t_repo_start = time.monotonic()
+    checks: Dict[str, Dict[str, Any]] = {}
+    bugs: List[Dict[str, Any]] = []
+    clone_sec = 0.0
+
+    def record_bug(
+        check: str,
+        reason: str,
+        rgit_rc: int,
+        git_rc: int,
+        rgit_out: bytes = b"",
+        git_out: bytes = b"",
+        rgit_err: bytes = b"",
+        git_err: bytes = b"",
+        sub_id: str = "",
+        repro_cmd: str = "",
+    ) -> None:
+        sig = normalize_signature(check, reason, rgit_err or rgit_out or git_err)
+        bugs.append(
+            {
+                "repo": slug,
+                "category": category,
+                "check": check,
+                "sub_id": sub_id,
+                "reason": reason,
+                "signature": sig,
+                "rgit_rc": rgit_rc,
+                "git_rc": git_rc,
+                "rgit_stdout_excerpt": excerpt(rgit_out),
+                "git_stdout_excerpt": excerpt(git_out),
+                "rgit_stderr_excerpt": excerpt(rgit_err),
+                "git_stderr_excerpt": excerpt(git_err),
+                "repro_cmd": repro_cmd,
+                "ts": utc_now(),
+            }
+        )
+
+    def compare_exact(check_name: str, args: List[str], rc_only: bool = False) -> None:
+        g_rc, g_out, g_err, g_t, g_to = run_cmd([git_bin, *args], cwd=repo_dir, timeout=cmd_timeout)
+        r_rc, r_out, r_err, r_t, r_to = run_cmd([rgit_bin, *args], cwd=repo_dir, timeout=cmd_timeout)
+        status = "pass"
+        if g_to or r_to:
+            status = "timeout"
+            if r_to and not g_to:
+                record_bug(
+                    check_name,
+                    "rgit_timeout",
+                    r_rc,
+                    g_rc,
+                    r_out,
+                    g_out,
+                    r_err,
+                    g_err,
+                    repro_cmd=f"rgit {' '.join(args)}",
+                )
+        elif (g_rc == 0) != (r_rc == 0) if rc_only else (g_rc != r_rc or g_out != r_out):
+            status = "fail"
+            reason = "exit_code_mismatch" if g_rc != r_rc else "stdout_mismatch"
+            record_bug(
+                check_name,
+                reason,
+                r_rc,
+                g_rc,
+                r_out,
+                g_out,
+                r_err,
+                g_err,
+                repro_cmd=f"rgit {' '.join(args)}",
+            )
+        checks[check_name] = {
+            "status": status,
+            "git_sec": round(g_t, 3),
+            "rgit_sec": round(r_t, 3),
+            "git_rc": g_rc,
+            "rgit_rc": r_rc,
+        }
+
+    try:
+        # 1. Clone repo with git 2.56.1
+        rc_c, _, err_c, clone_sec, to_c = run_cmd(
+            [git_bin, "clone", "--no-hardlinks", "--quiet", repo["url"], str(repo_dir)],
+            timeout=max(cmd_timeout * 2, 600),
+        )
+        if rc_c != 0 or to_c:
+            return (
+                {
+                    "repo": slug,
+                    "category": category,
+                    "language": repo.get("language", ""),
+                    "size_mb_est": repo.get("size_mb_est", 0),
+                    "status": "timeout" if to_c else "clone_error",
+                    "clone_sec": round(clone_sec, 3),
+                    "total_sec": round(time.monotonic() - t_repo_start, 3),
+                    "error": excerpt(err_c),
+                    "checks": {},
+                    "bug_count": 0,
+                    "ts": utc_now(),
+                },
+                [],
+            )
+
+        # ---- READ / STORAGE CHECKS ----
+        # 1) fsck
+        compare_exact("fsck", ["fsck", "--full"], rc_only=True)
+
+        # 2) rev-list --all --count
+        compare_exact("rev_list_all_count", ["rev-list", "--all", "--count"])
+
+        # 3) log (format + name-status)
+        compare_exact(
+            "log_format",
+            [
+                "log",
+                "-n",
+                "50",
+                "--format=%H%x09%P%x09%an%x09%ae%x09%at%x09%cn%x09%ce%x09%ct%x09%s",
+            ],
+        )
+        compare_exact("log_name_status", ["log", "-n", "20", "--name-status", "--no-color"])
+
+        # 4) diff --summary & --stat
+        rc_rev, out_rev, _, _, _ = run_cmd(
+            [git_bin, "rev-list", "-n", "21", "HEAD"], cwd=repo_dir, timeout=60
+        )
+        rev_lines = [ln.strip() for ln in out_rev.decode("ascii", errors="ignore").splitlines() if ln.strip()]
+        if rc_rev == 0 and len(rev_lines) >= 2:
+            base_rev = rev_lines[-1]
+            compare_exact("diff_summary", ["diff", "--summary", "--no-color", base_rev, "HEAD"])
+            compare_exact("diff_stat", ["diff", "--stat", "--no-color", base_rev, "HEAD"])
+        else:
+            checks["diff_summary"] = {"status": "skip", "reason": "fewer_than_2_commits"}
+            checks["diff_stat"] = {"status": "skip", "reason": "fewer_than_2_commits"}
+
+        # 5) status --porcelain=v2
+        compare_exact("status_porcelain_v2", ["status", "--porcelain=v2", "--branch"])
+
+        # 6) blame on sample hot text file
+        hot_file = pick_hot_text_file(git_bin, repo_dir, timeout=60)
+        if hot_file:
+            compare_exact("blame_hot_file", ["blame", "--porcelain", "HEAD", "--", hot_file])
+            checks["blame_hot_file"]["file"] = hot_file
+        else:
+            checks["blame_hot_file"] = {"status": "skip", "reason": "no_eligible_text_file"}
+
+        # 7) describe
+        compare_exact("describe", ["describe", "--always", "--tags", "--long"])
+
+        # 8) archive --format=tar (tests export-ignore / export-subst)
+        git_tar = aux_dir / "git.tar"
+        rgit_tar = aux_dir / "rgit.tar"
+        g_rc, _, g_err, g_t, g_to = run_cmd(
+            [git_bin, "archive", "--format=tar", "-o", str(git_tar), "HEAD"],
+            cwd=repo_dir,
+            timeout=cmd_timeout,
+        )
+        r_rc, _, r_err, r_t, r_to = run_cmd(
+            [rgit_bin, "archive", "--format=tar", "-o", str(rgit_tar), "HEAD"],
+            cwd=repo_dir,
+            timeout=cmd_timeout,
+        )
+        if g_to or r_to:
+            checks["archive_tar"] = {"status": "timeout", "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3)}
+            if r_to and not g_to:
+                record_bug("archive_tar", "rgit_timeout", r_rc, g_rc, b"", b"", r_err, g_err, repro_cmd="rgit archive --format=tar HEAD")
+        elif g_rc != r_rc:
+            checks["archive_tar"] = {"status": "fail", "git_rc": g_rc, "rgit_rc": r_rc, "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3)}
+            record_bug("archive_tar", "exit_code_mismatch", r_rc, g_rc, b"", b"", r_err, g_err, repro_cmd="rgit archive --format=tar HEAD")
+        elif g_rc == 0:
+            g_entries, g_parse_err = inspect_tar_semantics(git_tar)
+            r_entries, r_parse_err = inspect_tar_semantics(rgit_tar)
+            if g_parse_err or r_parse_err:
+                checks["archive_tar"] = {"status": "fail", "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3)}
+                record_bug(
+                    "archive_tar",
+                    "tar_parse_error",
+                    r_rc,
+                    g_rc,
+                    (r_parse_err or "").encode(),
+                    (g_parse_err or "").encode(),
+                    repro_cmd="rgit archive --format=tar HEAD",
+                )
+            elif g_entries != r_entries:
+                g_map = {e[0]: e for e in (g_entries or [])}
+                r_map = {e[0]: e for e in (r_entries or [])}
+                only_g = sorted(set(g_map) - set(r_map))[:5]
+                only_r = sorted(set(r_map) - set(g_map))[:5]
+                diff_entries = [k for k in sorted(set(g_map) & set(r_map)) if g_map[k] != r_map[k]][:5]
+                summary_msg = f"only_git={only_g} only_rgit={only_r} modified={diff_entries}"
+                checks["archive_tar"] = {"status": "fail", "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3)}
+                record_bug(
+                    "archive_tar",
+                    "tar_content_mismatch",
+                    r_rc,
+                    g_rc,
+                    summary_msg.encode(),
+                    b"",
+                    repro_cmd="rgit archive --format=tar HEAD",
+                )
+            else:
+                checks["archive_tar"] = {
+                    "status": "pass",
+                    "entries": len(g_entries or []),
+                    "git_sec": round(g_t, 3),
+                    "rgit_sec": round(r_t, 3),
+                }
+        else:
+            checks["archive_tar"] = {"status": "pass", "git_rc": g_rc, "rgit_rc": r_rc}
+        for tf in (git_tar, rgit_tar):
+            if tf.exists():
+                tf.unlink()
+
+        # 9) commit-graph verify (generate via git 2.56.1 if absent)
+        cg_single = repo_dir / ".git" / "objects" / "info" / "commit-graph"
+        cg_chain = repo_dir / ".git" / "objects" / "info" / "commit-graphs" / "commit-graph-chain"
+        if not cg_single.exists() and not cg_chain.exists():
+            run_cmd(
+                [git_bin, "commit-graph", "write", "--reachable", "--changed-paths"],
+                cwd=repo_dir,
+                timeout=cmd_timeout,
+            )
+        compare_exact("commit_graph_verify", ["commit-graph", "verify"], rc_only=True)
+
+        # 10) pack-objects + verify-pack
+        t_pack0 = time.monotonic()
+        rc_revs, revs_out, _, _, _ = run_cmd([git_bin, "rev-list", "-n", "200", "HEAD"], cwd=repo_dir, timeout=60)
+        if rc_revs == 0 and revs_out.strip():
+            pack_prefix = aux_dir / "rgit-test-pack"
+            r_rc, r_out, r_err, r_t, r_to = run_cmd(
+                [rgit_bin, "pack-objects", "--revs", str(pack_prefix)],
+                cwd=repo_dir,
+                stdin_bytes=revs_out,
+                timeout=cmd_timeout,
+            )
+            if r_to or r_rc != 0:
+                checks["pack_objects_verify"] = {"status": "timeout" if r_to else "fail", "rgit_sec": round(r_t, 3)}
+                record_bug(
+                    "pack_objects_verify",
+                    "pack_objects_failed" if not r_to else "rgit_timeout",
+                    r_rc,
+                    0,
+                    r_out,
+                    b"",
+                    r_err,
+                    b"",
+                    repro_cmd="git rev-list -n 200 HEAD | rgit pack-objects --revs /tmp/p",
+                )
+            else:
+                idx_files = sorted(aux_dir.glob("rgit-test-pack-*.idx"))
+                if not idx_files:
+                    checks["pack_objects_verify"] = {"status": "fail"}
+                    record_bug("pack_objects_verify", "no_idx_emitted", r_rc, 0, r_out, b"", r_err, b"")
+                else:
+                    idx = idx_files[0]
+                    gv_rc, gv_out, gv_err, _, _ = run_cmd([git_bin, "verify-pack", "-v", str(idx)], cwd=repo_dir, timeout=cmd_timeout)
+                    rv_rc, rv_out, rv_err, _, _ = run_cmd([rgit_bin, "verify-pack", "-v", str(idx)], cwd=repo_dir, timeout=cmd_timeout)
+                    if gv_rc != 0 or rv_rc != 0:
+                        checks["pack_objects_verify"] = {"status": "fail", "git_rc": gv_rc, "rgit_rc": rv_rc}
+                        record_bug(
+                            "pack_objects_verify",
+                            "verify_pack_failed",
+                            rv_rc,
+                            gv_rc,
+                            rv_out,
+                            gv_out,
+                            rv_err,
+                            gv_err,
+                            repro_cmd=f"git verify-pack -v {idx.name} && rgit verify-pack -v {idx.name}",
+                        )
+                    else:
+                        checks["pack_objects_verify"] = {
+                            "status": "pass",
+                            "elapsed_sec": round(time.monotonic() - t_pack0, 3),
+                        }
+            for f in aux_dir.glob("rgit-test-pack-*"):
+                f.unlink(missing_ok=True)
+        else:
+            checks["pack_objects_verify"] = {"status": "skip", "reason": "no_commits"}
+
+        # ---- WRITE / MERGE CHECKS ----
+        # 11) merge-tree --write-tree on up to N real 2-parent merges
+        t_mt0 = time.monotonic()
+        rc_m, out_m, _, _, _ = run_cmd(
+            [git_bin, "rev-list", "--merges", "--min-parents=2", "--max-parents=2", "-n", str(merge_samples), "HEAD"],
+            cwd=repo_dir,
+            timeout=120,
+        )
+        merges = [ln.strip() for ln in out_m.decode("ascii", errors="ignore").splitlines() if ln.strip()]
+        mt_pass = 0
+        mt_fail = 0
+        for m_oid in merges:
+            rc_p, out_p, _, _, _ = run_cmd([git_bin, "rev-list", "--parents", "-n", "1", m_oid], cwd=repo_dir, timeout=30)
+            parts = out_p.decode("ascii", errors="ignore").strip().split()
+            if rc_p != 0 or len(parts) != 3:
+                continue
+            p1, p2 = parts[1], parts[2]
+            g_rc, g_out, g_err, _, g_to = run_cmd(
+                [git_bin, "merge-tree", "--write-tree", "--no-messages", p1, p2],
+                cwd=repo_dir,
+                timeout=cmd_timeout,
+            )
+            r_rc, r_out, r_err, _, r_to = run_cmd(
+                [rgit_bin, "merge-tree", "--write-tree", "--no-messages", p1, p2],
+                cwd=repo_dir,
+                timeout=cmd_timeout,
+            )
+            g_tree = g_out.splitlines()[0].strip() if g_out.splitlines() else b""
+            r_tree = r_out.splitlines()[0].strip() if r_out.splitlines() else b""
+            if r_to and not g_to:
+                mt_fail += 1
+                record_bug(
+                    "merge_tree",
+                    "rgit_timeout",
+                    r_rc,
+                    g_rc,
+                    r_out,
+                    g_out,
+                    r_err,
+                    g_err,
+                    sub_id=m_oid,
+                    repro_cmd=f"rgit merge-tree --write-tree --no-messages {p1} {p2}",
+                )
+            elif g_rc != r_rc or g_tree != r_tree:
+                mt_fail += 1
+                reason = "exit_code_mismatch" if g_rc != r_rc else "tree_oid_mismatch"
+                record_bug(
+                    "merge_tree",
+                    reason,
+                    r_rc,
+                    g_rc,
+                    r_out,
+                    g_out,
+                    r_err,
+                    g_err,
+                    sub_id=m_oid,
+                    repro_cmd=f"rgit merge-tree --write-tree --no-messages {p1} {p2}",
+                )
+            else:
+                mt_pass += 1
+        checks["merge_tree"] = {
+            "status": "skip" if not merges else ("pass" if mt_fail == 0 else "fail"),
+            "sampled": len(merges),
+            "passed": mt_pass,
+            "failed": mt_fail,
+            "elapsed_sec": round(time.monotonic() - t_mt0, 3),
+        }
+
+        # 12) Commit replay: recent non-merge commits via `rgit apply --index` + `rgit commit`
+        t_rep0 = time.monotonic()
+        rc_rlist, out_rlist, _, _, _ = run_cmd(
+            [git_bin, "rev-list", "--first-parent", "--no-merges", "--reverse", "-n", str(replay_commits), "HEAD"],
+            cwd=repo_dir,
+            timeout=120,
+        )
+        replay_oids = [ln.strip() for ln in out_rlist.decode("ascii", errors="ignore").splitlines() if ln.strip()]
+        rep_pass = 0
+        rep_fail = 0
+        rep_git_parity_noncanon = 0
+        rep_git_also_failed = 0
+        current_head = ""
+
+        for c_oid in replay_oids:
+            rc_p, out_p, _, _, _ = run_cmd([git_bin, "rev-list", "--parents", "-n", "1", c_oid], cwd=repo_dir, timeout=30)
+            parts = out_p.decode("ascii", errors="ignore").strip().split()
+            if rc_p != 0 or len(parts) != 2:
+                continue  # skip root commit or unexpected parent count
+            p_oid = parts[1]
+
+            if current_head != p_oid:
+                run_cmd([git_bin, "checkout", "--detach", "--force", p_oid], cwd=repo_dir, timeout=cmd_timeout)
+                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                current_head = p_oid
+
+            rc_t, out_t, _, _, _ = run_cmd([git_bin, "rev-parse", f"{c_oid}^{{tree}}"], cwd=repo_dir, timeout=30)
+            expected_tree = out_t.decode("ascii", errors="ignore").strip()
+            rc_d, patch_bytes, _, _, _ = run_cmd(
+                [git_bin, "diff", "--binary", "--full-index", p_oid, c_oid], cwd=repo_dir, timeout=cmd_timeout
+            )
+            if rc_t != 0 or rc_d != 0:
+                current_head = ""
+                continue
+
+            # Extract author/committer metadata + raw commit message
+            rc_meta, meta_out, _, _, _ = run_cmd(
+                [git_bin, "show", "-s", "--date=raw", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%B", c_oid],
+                cwd=repo_dir,
+                timeout=30,
+            )
+            meta_parts = meta_out.split(b"\x00", 6)
+            if rc_meta != 0 or len(meta_parts) < 7:
+                current_head = ""
+                continue
+            commit_env = {
+                "GIT_AUTHOR_NAME": meta_parts[0].decode("utf-8", errors="replace") or "Author",
+                "GIT_AUTHOR_EMAIL": meta_parts[1].decode("utf-8", errors="replace") or "a@example.com",
+                "GIT_AUTHOR_DATE": meta_parts[2].decode("ascii", errors="ignore").strip() or "1700000000 +0000",
+                "GIT_COMMITTER_NAME": meta_parts[3].decode("utf-8", errors="replace") or "Committer",
+                "GIT_COMMITTER_EMAIL": meta_parts[4].decode("utf-8", errors="replace") or "c@example.com",
+                "GIT_COMMITTER_DATE": meta_parts[5].decode("ascii", errors="ignore").strip() or "1700000000 +0000",
+            }
+            commit_msg = meta_parts[6] if meta_parts[6].strip() else b"replay commit\n"
+
+            if patch_bytes:
+                ra_rc, ra_out, ra_err, _, ra_to = run_cmd(
+                    [rgit_bin, "apply", "--index"],
+                    cwd=repo_dir,
+                    stdin_bytes=patch_bytes,
+                    timeout=cmd_timeout,
+                )
+            else:
+                ra_rc, ra_out, ra_err, ra_to = 0, b"", b"", False
+
+            if ra_to or ra_rc != 0:
+                # Cross-check with git 2.56.1 from clean P
+                run_cmd([git_bin, "reset", "--hard", p_oid], cwd=repo_dir, timeout=cmd_timeout)
+                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                ga_rc, ga_out, ga_err, _, _ = run_cmd(
+                    [git_bin, "apply", "--index"],
+                    cwd=repo_dir,
+                    stdin_bytes=patch_bytes,
+                    timeout=cmd_timeout,
+                )
+                if ga_rc == 0:
+                    rep_fail += 1
+                    record_bug(
+                        "commit_replay_apply",
+                        "rgit_apply_failed_git_succeeded" if not ra_to else "rgit_timeout",
+                        ra_rc,
+                        ga_rc,
+                        ra_out,
+                        ga_out,
+                        ra_err,
+                        ga_err,
+                        sub_id=c_oid,
+                        repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index",
+                    )
+                else:
+                    rep_git_also_failed += 1
+                # Resync to C
+                run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=repo_dir, timeout=cmd_timeout)
+                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                current_head = c_oid
+                continue
+
+            rc_rc, rc_out, rc_err, _, rc_to = run_cmd(
+                [rgit_bin, "commit", "--allow-empty", "-F", "-"],
+                cwd=repo_dir,
+                stdin_bytes=commit_msg,
+                env=commit_env,
+                timeout=cmd_timeout,
+            )
+            if rc_to or rc_rc != 0:
+                rep_fail += 1
+                record_bug(
+                    "commit_replay_commit",
+                    "rgit_commit_failed" if not rc_to else "rgit_timeout",
+                    rc_rc,
+                    0,
+                    rc_out,
+                    b"",
+                    rc_err,
+                    b"",
+                    sub_id=c_oid,
+                    repro_cmd=f"rgit commit --allow-empty (replaying {c_oid})",
+                )
+                run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=repo_dir, timeout=cmd_timeout)
+                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                current_head = c_oid
+                continue
+
+            _, act_out, _, _, _ = run_cmd([git_bin, "rev-parse", "HEAD^{tree}"], cwd=repo_dir, timeout=30)
+            actual_tree = act_out.decode("ascii", errors="ignore").strip()
+            if actual_tree == expected_tree:
+                rep_pass += 1
+                current_head = c_oid
+            else:
+                # Cross-check with git 2.56.1 apply + write-tree from clean P
+                _, diff_stat_out, _, _, _ = run_cmd(
+                    [git_bin, "diff", "--name-status", expected_tree, actual_tree], cwd=repo_dir, timeout=60
+                )
+                run_cmd([git_bin, "reset", "--hard", p_oid], cwd=repo_dir, timeout=cmd_timeout)
+                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                ga_rc, _, _, _, _ = run_cmd(
+                    [git_bin, "apply", "--index"],
+                    cwd=repo_dir,
+                    stdin_bytes=patch_bytes,
+                    timeout=cmd_timeout,
+                )
+                gt_rc, gt_out, _, _, _ = run_cmd([git_bin, "write-tree"], cwd=repo_dir, timeout=60)
+                git_tree = gt_out.decode("ascii", errors="ignore").strip() if ga_rc == 0 and gt_rc == 0 else ""
+
+                if git_tree == actual_tree:
+                    rep_git_parity_noncanon += 1
+                    rep_pass += 1
+                else:
+                    rep_fail += 1
+                    record_bug(
+                        "commit_replay_tree",
+                        "tree_mismatch_vs_git",
+                        0,
+                        0,
+                        f"rgit_tree={actual_tree}\ndiff:\n".encode() + diff_stat_out,
+                        f"expected_tree={expected_tree} git_apply_tree={git_tree}".encode(),
+                        repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index && rgit commit",
+                        sub_id=c_oid,
+                    )
+                # Resync to ground truth C
+                run_cmd([git_bin, "checkout", "--detach", "--force", c_oid], cwd=repo_dir, timeout=cmd_timeout)
+                run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
+                current_head = c_oid
+
+        checks["commit_replay"] = {
+            "status": "skip" if not replay_oids else ("pass" if rep_fail == 0 else "fail"),
+            "attempted": len(replay_oids),
+            "passed": rep_pass,
+            "failed": rep_fail,
+            "git_parity_noncanonical": rep_git_parity_noncanon,
+            "git_also_failed": rep_git_also_failed,
+            "elapsed_sec": round(time.monotonic() - t_rep0, 3),
+        }
+
+        overall_status = "fail" if bugs else "pass"
+        return (
+            {
+                "repo": slug,
+                "category": category,
+                "language": repo.get("language", ""),
+                "size_mb_est": repo.get("size_mb_est", 0),
+                "status": overall_status,
+                "clone_sec": round(clone_sec, 3),
+                "total_sec": round(time.monotonic() - t_repo_start, 3),
+                "checks": checks,
+                "bug_count": len(bugs),
+                "ts": utc_now(),
+            },
+            bugs,
+        )
+    finally:
+        if aux_dir.exists():
+            shutil.rmtree(aux_dir, ignore_errors=True)
+        if repo_dir.exists() and not (keep_failed_repos and bugs):
+            shutil.rmtree(repo_dir, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run one shard of the rgit real-world corpus differential audit.")
+    parser.add_argument("--manifest", type=Path, default=Path("scripts/corpus-audit/corpus_manifest.json"))
+    parser.add_argument("--shard", type=int, default=0, help="0-indexed shard ID")
+    parser.add_argument("--num-shards", type=int, default=1, help="Total number of shards (1..10)")
+    parser.add_argument("--workers", type=int, default=2, help="Parallel repos per sandbox (default 2)")
+    parser.add_argument("--rgit", default=os.environ.get("RGIT_BIN", "/workspace/rgit/target/release/rgit"))
+    parser.add_argument("--git", default=os.environ.get("GIT_BIN", "git"))
+    parser.add_argument("--out-dir", type=Path, default=Path("/tmp/corpus-audit-out"))
+    parser.add_argument("--work-dir", type=Path, default=Path("/tmp/corpus-audit-work"))
+    parser.add_argument("--smoke-only", action="store_true", help="Only run repos marked smoke=true")
+    parser.add_argument("--repos", default="", help="Optional comma-separated subset of repo slugs")
+    parser.add_argument("--replay-commits", type=int, default=50, help="Recent non-merge commits to replay per repo")
+    parser.add_argument("--merge-samples", type=int, default=15, help="Recent 2-parent merges to test per repo")
+    parser.add_argument("--cmd-timeout", type=int, default=300, help="Per-command timeout in seconds")
+    parser.add_argument("--resume", action="store_true", help="Skip repos already in shard results JSONL")
+    parser.add_argument("--keep-failed-repos", action="store_true", help="Keep repo dir on disk when bugs are found")
+    parser.add_argument("--print-shards", action="store_true", help="Print shard assignment and exit")
+    parser.add_argument("--allow-any-git-version", action="store_true", help="Local dry-run escape hatch only")
+    args = parser.parse_args()
+
+    if not args.manifest.exists():
+        print(f"ERROR: manifest not found: {args.manifest}", file=sys.stderr)
+        return 2
+    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    repos: List[Dict[str, Any]] = manifest["repos"]
+
+    if args.smoke_only:
+        repos = [r for r in repos if r.get("smoke")]
+    if args.repos:
+        wanted = {s.strip() for s in args.repos.split(",") if s.strip()}
+        repos = [r for r in repos if r["slug"] in wanted]
+
+    if args.shard < 0 or args.shard >= args.num_shards:
+        print(f"ERROR: --shard {args.shard} out of range for --num-shards {args.num_shards}", file=sys.stderr)
+        return 2
+
+    shards = assign_shards(repos, args.num_shards)
+
+    if args.print_shards:
+        for idx, bucket in enumerate(shards):
+            total_mb = sum(int(r.get("size_mb_est", 0)) for r in bucket)
+            print(f"Shard {idx:02d}: {len(bucket):2d} repos, ~{total_mb:5d} MB  ({', '.join(r['slug'] for r in bucket)})")
+        return 0
+
+    git_ver, rgit_ver = verify_toolchains(args.git, args.rgit, args.allow_any_git_version)
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+
+    results_path = args.out_dir / f"shard_{args.shard:02d}_results.jsonl"
+    bugs_path = args.out_dir / f"shard_{args.shard:02d}_bugs.jsonl"
+    meta_path = args.out_dir / f"shard_{args.shard:02d}_meta.json"
+
+    completed_slugs = set()
+    if args.resume and results_path.exists():
+        for line in results_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                completed_slugs.add(json.loads(line)["repo"])
+            except Exception:
+                pass
+
+    my_repos = [r for r in shards[args.shard] if r["slug"] not in completed_slugs]
+    meta = {
+        "shard": args.shard,
+        "num_shards": args.num_shards,
+        "workers": args.workers,
+        "git_version": git_ver,
+        "rgit_version": rgit_ver,
+        "hostname": socket.gethostname(),
+        "platform": platform.platform(),
+        "replay_commits": args.replay_commits,
+        "merge_samples": args.merge_samples,
+        "assigned_repos": len(shards[args.shard]),
+        "skipped_resumed": len(completed_slugs),
+        "started_at": utc_now(),
+        "finished_at": None,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        f"[shard {args.shard:02d}/{args.num_shards}] git={git_ver!r} rgit={rgit_ver!r} "
+        f"repos={len(my_repos)} (resumed={len(completed_slugs)}) workers={args.workers}",
+        flush=True,
+    )
+
+    write_lock = threading.Lock()
+    done_count = 0
+    total_bugs = 0
+
+    def run_one(repo_entry: Dict[str, Any]) -> None:
+        nonlocal done_count, total_bugs
+        res, repo_bugs = audit_repo(
+            repo=repo_entry,
+            git_bin=args.git,
+            rgit_bin=args.rgit,
+            work_dir=args.work_dir,
+            replay_commits=args.replay_commits,
+            merge_samples=args.merge_samples,
+            cmd_timeout=args.cmd_timeout,
+            keep_failed_repos=args.keep_failed_repos,
+        )
+        with write_lock:
+            with results_path.open("a", encoding="utf-8") as rf:
+                rf.write(json.dumps(res) + "\n")
+                rf.flush()
+            if repo_bugs:
+                with bugs_path.open("a", encoding="utf-8") as bf:
+                    for b in repo_bugs:
+                        bf.write(json.dumps(b) + "\n")
+                    bf.flush()
+            done_count += 1
+            total_bugs += len(repo_bugs)
+            print(
+                f"[shard {args.shard:02d}] ({done_count}/{len(my_repos)}) {res['repo']} "
+                f"status={res['status']} bugs={res['bug_count']} time={res['total_sec']}s",
+                flush=True,
+            )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futs = [pool.submit(run_one, r) for r in my_repos]
+        for f in concurrent.futures.as_completed(futs):
+            f.result()
+
+    meta["finished_at"] = utc_now()
+    meta["total_bugs"] = total_bugs
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(f"[shard {args.shard:02d}] DONE. repos={done_count} bugs={total_bugs}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
