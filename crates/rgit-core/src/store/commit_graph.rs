@@ -1158,6 +1158,73 @@ mod tests {
         Ok(())
     }
 
+    /// Exceed both production scheduling thresholds. If either check
+    /// runs synchronously, the corresponding fault prevents the callback.
+    /// If a worker's verdict is lost, its speculative result escapes.
+    #[test]
+    fn speculative_bloom_walk_cannot_escape_failed_workers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const N: u32 = 18_800;
+        let mut bloom = BloomChunks {
+            index: (1..=N).flat_map(u32::to_be_bytes).collect(),
+            data: [2u32, 7, 10]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect(),
+        };
+        bloom.data.resize(12 + N as usize, 0);
+        bloom.data[12] = 0xff;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let width = hash.byte_len();
+            let tree = oid(hash, 250)?;
+            let mut commits = Vec::new();
+            for i in 1..=N {
+                let mut bytes = [0; 32];
+                bytes[..4].copy_from_slice(&i.to_be_bytes());
+                commits.push(Commit {
+                    id: Oid::from_bytes(hash, &bytes[..width]).map_err(Error::from)?,
+                    tree,
+                    parents: Vec::new(),
+                    time: 10,
+                });
+            }
+            let mut raw = Graph::default().encode_layer(hash, &commits, true, Some(&bloom))?;
+            let end = raw.len() - width;
+            assert!(end >= 1024 * 1024);
+            let dir = tempfile::tempdir()?;
+            std::fs::create_dir(dir.path().join("info"))?;
+            let objects = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+            let run = |bytes: &[u8]| -> Result<Option<u32>, Error> {
+                std::fs::write(dir.path().join("info/commit-graph"), bytes)?;
+                let mut visited = false;
+                let verdict =
+                    WalkGraph::with_verified_walk(&objects, hash, &[b"file"], |graph, _| {
+                        visited = true;
+                        assert!(!graph.unchanged(0));
+                        assert!(graph.unchanged(1));
+                        42
+                    });
+                assert!(visited, "no speculative Bloom probe: {verdict:?}");
+                verdict
+            };
+            assert_eq!(run(&raw)?, Some(42));
+            raw[end] ^= 1;
+            assert!(matches!(run(&raw), Err(Error::Checksum(_))));
+
+            let (_, rows) = read_chunks(&raw[..end], raw[6] as usize)?
+                .into_iter()
+                .find(|(id, _)| id == b"CDAT")
+                .ok_or("missing CDAT")?;
+            // A root at level two, with a correct checksum.
+            let level = rows.start + width + 8;
+            raw[level..level + 4].copy_from_slice(&(2_u32 << 2).to_be_bytes());
+            let trailer = loose::checksum(hash, &raw[..end])?;
+            raw[end..].copy_from_slice(trailer.as_bytes());
+            assert!(matches!(run(&raw), Err(Error::GenerationMismatch(_))));
+        }
+        Ok(())
+    }
+
     /// Everything `load_deferred` postpones, `verify_deferred` must decide.
     /// Together they accept exactly the files `load` accepts and expose the
     /// same rows. Sweep bit flips and truncations over every layer of a
@@ -1172,6 +1239,13 @@ mod tests {
             Refused,
             Failed(String),
         }
+        fn observed(graph: &WalkGraph) -> Verdict {
+            Verdict::Accepted(
+                (0..graph.len() as u32)
+                    .map(|pos| (graph.id(pos), graph.parents(pos).to_vec(), graph.time(pos)))
+                    .collect(),
+            )
+        }
         fn judge(loaded: Result<Option<WalkGraph>, Error>, deferred: bool) -> Verdict {
             let checked = loaded.and_then(|graph| match graph {
                 Some(graph) if deferred => graph.verify_deferred().map(|()| Some(graph)),
@@ -1179,11 +1253,7 @@ mod tests {
             });
             match checked {
                 Ok(None) => Verdict::Absent,
-                Ok(Some(graph)) => Verdict::Accepted(
-                    (0..graph.len() as u32)
-                        .map(|pos| (graph.id(pos), graph.parents(pos).to_vec(), graph.time(pos)))
-                        .collect(),
-                ),
+                Ok(Some(graph)) => observed(&graph),
                 // Each of these selects the object walk in every caller.
                 Err(Error::Malformed(_) | Error::GenerationMismatch(_) | Error::Checksum(_)) => {
                     Verdict::Refused
@@ -1273,6 +1343,17 @@ mod tests {
                     let paths = [b"file".as_slice()];
                     let limited = WalkGraph::load_deferred_for_paths(&objects, hash, &paths);
                     assert_eq!(eager, judge(limited, true), "{hash:?} paths {label}");
+                    for keys in [&[][..], &paths[..]] {
+                        let walked =
+                            WalkGraph::with_verified_walk(&objects, hash, keys, |graph, _| {
+                                observed(graph)
+                            });
+                        let verdict = match walked {
+                            Ok(value) => value.unwrap_or(Verdict::Absent),
+                            Err(error) => judge(Err(error), false),
+                        };
+                        assert_eq!(eager, verdict, "{hash:?} walk split={split:?} {label}");
+                    }
                     let ok = matches!(eager, Verdict::Accepted(_));
                     (eager, ok)
                 };

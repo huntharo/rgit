@@ -39,7 +39,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> rebase [--autosquash] [--onto <newbase>] [--keep-empty] [--empty=(drop\|keep\|stop)] [--update-refs] <upstream> [<branch>]` | Replay the selected branch. `--root [<branch>]` includes the root. Accepts `--continue`, `--skip`, `--quit` and `--abort`. See [rebase options](#rebase-options-and-history-edits-pwr-659) and [empty replays](#empty-replays-pwr-599). |
 | `rgit -C <directory> pull --ff-only\|--no-rebase\|--rebase [--[no-]verify-signatures] [<remote-or-url> [<branch>]]` | Fetch the advertised remote branch using the connected transport and integrate its exact fetched commit under the requested policy. |
 | `rgit log [-n <count>] [-m\|-c\|--cc] [--oneline\|--format=<format>] [--stat\|--name-only\|--name-status\|-p] [--graph] [<revisions>...] [-- <paths>...]` | Walk reachable commits. Default revision is HEAD. See [history search](#history-search-and-patch-equivalence). |
-| `rgit show [--stat\|--no-patch] [--oneline\|--format=<format>] [<object>]` | Display one commit, annotated tag and its target, tree, or blob. Accepts `rev:path`. |
+| `rgit show [-m] [--stat\|--no-patch] [--oneline\|--format=<format>] [<object>...]` | Display a commit, annotated tag and its target, tree, or blob. Accepts `rev:path`. |
 | `rgit restore [-S/--staged] [-W/--worktree] [-s/--source <tree-ish>] <paths>...` | Restore selected index entries, worktree leaves, or both. |
 | `rgit rm [--cached] [-r] [-f] [-n] [-q] [--sparse] [--ignore-unmatch] <paths>...` | Remove tracked files from the index and, by default, the worktree. |
 | `rgit mv [-n] [-f] <source> <destination>` | Move one tracked file or directory and its index entries. `-n` previews the resolved destination and tracked children without acquiring the index lock. |
@@ -621,6 +621,50 @@ command.
   and `--cc` (dense combined) selects the merge format. Combined log
   output computes `--dirstat` against the first parent and preserves
   the combined patch when requested.
+
+## Linux merges, staging and history (PWR-1081–PWR-1087)
+
+- With a single base, `merge-tree --write-tree` reuses a subtree ID when
+  the sides agree or one matches the base. Rename detection can reopen
+  changed branches and directory moves can reopen an unchanged destination.
+  A nested addition follows the nearest established directory move.
+  Multiple best bases still use the virtual-base fold. In a synthetic
+  conflict involving a directory move, direct and nested additions and a
+  file/directory collision, Git 2.56 can drop `dst/nested/keep`. rgit keeps
+  that unchanged file beside the relocated addition. The stages agree,
+  but the resulting tree IDs differ.
+- `apply --index` and `apply --cached` retain valid `TREE` records for
+  unaffected directories. An edit invalidates its ancestors, a rename
+  invalidates both paths, and three-way conflicts invalidate the affected
+  ancestors. `write-tree` can reuse the remaining subtrees. Unmerged
+  stages still block publication, intent-to-add entries stay out of the
+  tree and a gitlink records the child commit ID.
+- For a short `rev-list --first-parent A..B` range on a large graph,
+  reaching A through B's actual first parents proves the cut. Other
+  ranges retain full exclusion semantics. A graph-backed `--count` can
+  peel an annotated endpoint and advance the negative frontier only as
+  far as the current candidate's generation. `merge-base` stops painting
+  when either side has no uncovered candidates left. The last painted
+  base still needs a parent check. A mixed annotated and direct range
+  checks both endpoints against the commit objects.
+- Bounded `log --date-order` delays checking a parent's remaining children
+  until its date reaches the front of the queue. A changed-path Bloom
+  miss on a merge proves the selected path unchanged against the first
+  parent for ordinary history simplification. Equal directory IDs also
+  avoid descending a literal path. Walks using the graph still check the
+  entire snapshot's checksum, layout, edges and generation data.
+- `show -m` compares a merge with each parent separately. It accepts
+  paths, patch, raw, name, summary and statistics output, including
+  `--numstat`, `--compact-summary` and `--dirstat`. `--first-parent`
+  limits comparisons while pretty formats can still print all parents.
+  The last of `-m`, `-c`, `--cc` and `--remerge-diff` selects the mode.
+  Repeated directory statistics options accumulate in order. With a
+  combined diff, `--raw` reports changes against all parents and the
+  summary describes the first-parent comparison. Distinct annotated
+  tags retain their messages when they name the same commit.
+- Rename similarity counts shared bytes in Git's 107,927 span buckets,
+  including collisions, before scoring and threshold checks. Only
+  size-eligible sources consume the shortlist for a shared span.
 
 ## Linux history and worktree queries (PWR-1063–PWR-1068)
 
@@ -4475,10 +4519,6 @@ Seeded comparisons with Git 2.56.0 and 2.56.1 leave these differences:
 - `--histogram`, `--patience` and `--anchored` can still select different
   matches on ambiguous inputs. In particular, rgit falls back to Myers
   when it reaches the anchor recursion or scan limit.
-- C Git's similarity hash can collide, and rgit's does not. Scores then differ
-  slightly, most visibly for long runs of one byte, and can change which of
-  several near-equal files pair. This affected 3 of 1,200 random trees with
-  `-M` and 17 of 1,200 with `-B`.
 - `rev-list A..B -- <path>`, also with `--full-history`, `--boundary` or
   `--ancestry-path`, can list or omit a merge, or keep a parent, that C Git
   treats otherwise. This needs a merge in the range with an excluded parent

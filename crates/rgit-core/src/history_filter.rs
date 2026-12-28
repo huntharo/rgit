@@ -2022,24 +2022,28 @@ impl Repository {
                         Store::Malformed(_) | Store::GenerationMismatch(_) | Store::Checksum(_)
                     )
         };
-        let loaded = match &bloom_keys {
-            Some(keys) => WalkGraph::load_deferred_for_paths(&objects, self.object_hash(), keys),
-            None => WalkGraph::load_deferred(&objects, self.object_hash()),
-        };
-        let graph = match loaded {
-            Ok(Some(graph)) => graph,
-            Ok(None) => return without_graph(filter, pickaxe),
-            Err(error) if damaged(&error) => return without_graph(filter, pickaxe),
-            Err(error) => return Err(error.into()),
-        };
-        let use_bloom = bloom_keys.is_some();
-        match graph.verified_beside(|damaged| {
-            self.history_walk_graph(
-                &graph, damaged, use_bloom, revisions, options, order, specs, filter, pickaxe,
-                mailmap, limits,
-            )
-        }) {
-            Ok(entries) => entries,
+        match WalkGraph::with_verified_walk(
+            &objects,
+            self.object_hash(),
+            bloom_keys.as_deref().unwrap_or_default(),
+            |graph, damaged| {
+                self.history_walk_graph(
+                    graph,
+                    damaged,
+                    bloom_keys.is_some(),
+                    revisions,
+                    options,
+                    order,
+                    specs,
+                    filter,
+                    pickaxe,
+                    mailmap,
+                    limits,
+                )
+            },
+        ) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => without_graph(filter, pickaxe),
             Err(error) if damaged(&error) => without_graph(filter, pickaxe),
             Err(error) => Err(error.into()),
         }
@@ -2450,7 +2454,16 @@ impl Repository {
                 }
             }
             if !replayed && entries.len() < limit {
-                walker.advance(pos, &following)?;
+                if order == crate::rev_list::Order::Date
+                    && walk.max_count.is_some()
+                    && tips.len() == 1
+                    && excludes.is_empty()
+                    && options.paths.is_empty()
+                {
+                    walker.queue_dates(&following);
+                } else {
+                    walker.advance(pos, &following)?;
+                }
             }
         }
         let visited = walker.visited_rows();
@@ -2814,7 +2827,8 @@ impl Repository {
         self.collect_decorations(style, |label, _| label)
     }
 
-    pub(crate) fn history_decorations(
+    /// Collect labels once for a command displaying multiple revisions.
+    pub fn history_decorations(
         &self,
         style: Decorate,
     ) -> Result<HashMap<ObjectId, Vec<Decoration>>, Error> {
@@ -2862,6 +2876,7 @@ impl Repository {
             },
             true,
         )?;
+        crate::store::count_work(|c| c.decoration_refs += refs.len());
         for reference in refs.into_iter().rev() {
             if branch.as_deref() == Some(reference.name.as_slice()) {
                 continue;

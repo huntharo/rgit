@@ -822,6 +822,7 @@ impl IndexSnapshot {
         let modified = file.metadata()?.modified()?;
         let mut bytes = Vec::with_capacity(meta.len as usize);
         file.take(INDEX_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        crate::store::count_work(|work| work.index_snapshot_bytes += bytes.len());
         if bytes.len() > INDEX_LIMIT {
             return Err(WorkflowError::Limit("repository metadata").into());
         }
@@ -843,8 +844,29 @@ impl IndexSnapshot {
         self.bytes.as_deref()
     }
 
+    pub(super) fn into_bytes(self) -> Option<Vec<u8>> {
+        self.bytes
+    }
+
     pub(super) fn modified(&self) -> std::time::SystemTime {
         self.modified
+    }
+
+    /// Transfer the preimage to the checked view. Leave it available to
+    /// the owned decoder when a split or sparse index needs expansion.
+    pub(super) fn take_view(&mut self, repo: &LocalRepository) -> Result<Option<IndexView>, Error> {
+        refuse_sparse_config(repo)?;
+        repo.index_version(self.bytes())?;
+        let Some(bytes) = self.bytes.take() else {
+            return Ok(None);
+        };
+        match IndexView::read(bytes, repo.hash(), self.modified)? {
+            Decoded::View(view) => Ok(Some(view)),
+            Decoded::Sparse(bytes) => {
+                self.bytes = Some(bytes);
+                Ok(None)
+            }
+        }
     }
 
     /// The stage-zero leaves among `names`, without building the other rows.
@@ -855,18 +877,8 @@ impl IndexSnapshot {
         repo: &LocalRepository,
         names: impl Iterator<Item = &'a [u8]>,
     ) -> Result<Tree, Error> {
-        refuse_sparse_config(repo)?;
-        repo.index_version(self.bytes())?;
-        let Some(bytes) = self.bytes.take() else {
-            return Ok(Tree::new());
-        };
-        let view = match IndexView::read(bytes, repo.hash(), self.modified)? {
-            Decoded::View(view) => view,
-            // The owned reader combines a split index with its shared rows.
-            Decoded::Sparse(bytes) => {
-                self.bytes = Some(bytes);
-                return indexed_gitlinks(&self.decode(repo)?.entries, false);
-            }
+        let Some(view) = self.take_view(repo)? else {
+            return indexed_gitlinks(&self.decode(repo)?.entries, false);
         };
         if let Some(special) = (0..view.len()).find(|&row| !view.plain(row)) {
             return Err(if view.stage(special) != 0 {

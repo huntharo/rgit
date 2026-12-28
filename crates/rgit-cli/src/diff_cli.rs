@@ -1632,60 +1632,23 @@ impl DiffArgs {
             return print_issues(out, report);
         }
         if self.output.name_only || self.output.name_status && !self.selection.no_index {
-            for entry in &report.entries {
-                if self.output.name_status {
-                    status(
-                        out,
-                        entry.code,
-                        entry
-                            .rename
-                            .as_ref()
-                            .map(|rename| rename.score)
-                            .or(entry.dissimilarity),
-                        self.output.nul,
-                    )?;
-                    if let Some(rename) = &entry.rename {
-                        path_field(out, &rename.from, self.output.nul)?;
-                    }
-                }
-                write_entry_path(out, &entry.path, self.output.nul, false)?;
-            }
+            write_names(
+                out,
+                &report.entries,
+                self.output.name_status,
+                self.output.nul,
+            )?;
         }
-        let mut ids = repo
-            .filter(|_| self.output.raw)
-            .map(|repo| repo.abbreviations(abbrev))
-            .transpose()?;
-        for row in &report.raw {
-            if self.output.raw {
-                let endpoint = |pair: Option<rgit_core::diff_plumbing::DiffEndpoint>| {
-                    pair.map_or((0, ObjectId::null(hash)), |version| {
-                        (version.mode, version.id)
-                    })
-                };
-                let ((old_mode, old), (new_mode, new)) = (endpoint(row.old), endpoint(row.new));
-                let mut id = |oid: ObjectId| -> Result<String> {
-                    if let Some(ids) = &mut ids {
-                        return Ok(ids.diff_id(oid)?);
-                    }
-                    let full = oid.to_string();
-                    Ok(full[..abbrev.unwrap_or(7).clamp(4, full.len())].to_owned())
-                };
-                write!(
-                    out,
-                    ":{old_mode:06o} {new_mode:06o} {} {} ",
-                    id(old)?,
-                    id(new)?
-                )?;
-            }
-            if self.output.raw || self.output.name_status && self.selection.no_index {
-                status(out, row.status, row.similarity, self.output.nul)?;
-                if (!self.selection.no_index || matches!(row.status, b'R' | b'C'))
-                    && let Some(from) = &row.from
-                {
-                    path_field(out, from, self.output.nul)?;
-                }
-                write_entry_path(out, &row.path, self.output.nul, false)?;
-            }
+        if self.output.raw || self.output.name_status && self.selection.no_index {
+            write_raw(
+                out,
+                &report.raw,
+                (hash, abbrev),
+                repo,
+                self.output.raw,
+                self.selection.no_index,
+                self.output.nul,
+            )?;
         }
         if self.summaries.numstat {
             for row in &report.raw {
@@ -1752,9 +1715,82 @@ impl DiffArgs {
     }
 }
 
+pub(crate) fn write_names(
+    out: &mut impl Write,
+    entries: &[rgit_core::DiffChange],
+    name_status: bool,
+    nul: bool,
+) -> Result<()> {
+    for entry in entries {
+        if name_status {
+            status(
+                out,
+                entry.code,
+                entry
+                    .rename
+                    .as_ref()
+                    .map(|rename| rename.score)
+                    .or(entry.dissimilarity),
+                nul,
+            )?;
+            if let Some(rename) = &entry.rename {
+                path_field(out, &rename.from, nul)?;
+            }
+        }
+        write_entry_path(out, &entry.path, nul, false)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_raw(
+    out: &mut impl Write,
+    rows: &[RawDiff],
+    (hash, abbrev): (HashKind, Option<usize>),
+    repo: Option<&Repository>,
+    raw: bool,
+    no_index: bool,
+    nul: bool,
+) -> Result<()> {
+    let mut ids = repo
+        .filter(|_| raw)
+        .map(|repo| repo.abbreviations(abbrev))
+        .transpose()?;
+    for row in rows {
+        if raw {
+            let endpoint = |pair: Option<rgit_core::diff_plumbing::DiffEndpoint>| {
+                pair.map_or((0, ObjectId::null(hash)), |version| {
+                    (version.mode, version.id)
+                })
+            };
+            let ((old_mode, old), (new_mode, new)) = (endpoint(row.old), endpoint(row.new));
+            let mut id = |oid: ObjectId| -> Result<String> {
+                if let Some(ids) = &mut ids {
+                    return Ok(ids.diff_id(oid)?);
+                }
+                let full = oid.to_string();
+                Ok(full[..abbrev.unwrap_or(7).clamp(4, full.len())].to_owned())
+            };
+            write!(
+                out,
+                ":{old_mode:06o} {new_mode:06o} {} {} ",
+                id(old)?,
+                id(new)?
+            )?;
+        }
+        status(out, row.status, row.similarity, nul)?;
+        if (!no_index || matches!(row.status, b'R' | b'C'))
+            && let Some(from) = &row.from
+        {
+            path_field(out, from, nul)?;
+        }
+        write_entry_path(out, &row.path, nul, false)?;
+    }
+    Ok(())
+}
+
 /// Compact labels follow the quoted or collapsed path. Include them in
 /// the width calculation and truncate the whole label as one column.
-fn compact_stat(
+pub(crate) fn compact_stat(
     out: &mut impl Write,
     report: &DiffReport,
     color: bool,

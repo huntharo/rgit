@@ -536,6 +536,14 @@ pub enum ShowObject {
     Blob(Vec<u8>),
 }
 
+fn history_content(abbreviation: Option<usize>) -> ContentDiff<'static> {
+    ContentDiff {
+        abbreviation: Some(abbreviation.unwrap_or(7)),
+        auto_abbrev: abbreviation.is_none(),
+        ..Default::default()
+    }
+}
+
 /// Diff selection for a commit display, independent of its pretty format.
 pub struct ShowDiff<'a> {
     pub style: HistoryDiff,
@@ -846,26 +854,23 @@ impl Repository {
         options: &HistoryOptions<'_>,
     ) -> Result<Vec<HistoryEntry>, Error> {
         let mut sections = Vec::new();
-        for &parent in &entry.display_parents {
-            let report = self.selected_commit_diff(
-                entry.id,
-                &[parent],
-                selection,
-                options.abbreviation,
-                crate::history_filter::PickaxeOptions {
-                    object: options.find_object,
-                    needle: options.pickaxe,
-                    regex: options.pickaxe_regex,
-                    lines: options.pickaxe_lines,
-                    all: options.pickaxe_all,
-                },
-            )?;
-            if report.entries.is_empty() {
-                continue;
-            }
+        let reports = self.parent_reports(
+            entry,
+            selection,
+            false,
+            history_content(options.abbreviation),
+            false,
+            crate::history_filter::PickaxeOptions {
+                object: options.find_object,
+                needle: options.pickaxe,
+                regex: options.pickaxe_regex,
+                lines: options.pickaxe_lines,
+                all: options.pickaxe_all,
+            },
+        )?;
+        for report in reports {
             let mut section = entry.clone();
             section.diff = report.diff;
-            section.diff.from_parent = Some(parent);
             section.name_status = selection.style == HistoryDiff::NameStatus;
             if matches!(
                 selection.style,
@@ -973,10 +978,155 @@ impl Repository {
         abbreviation: Option<usize>,
         pickaxe: crate::history_filter::PickaxeOptions<'_>,
     ) -> Result<crate::DiffReport, Error> {
-        let base = parents
-            .first()
-            .copied()
-            .unwrap_or_else(|| ObjectId::empty_tree(self.object_hash()));
+        self.commit_comparison(
+            id,
+            parents.first().copied(),
+            selection,
+            history_content(abbreviation),
+            false,
+            pickaxe,
+        )
+    }
+
+    /// A later change to combined or remerge presentation doesn't undo
+    /// the path selection requested by -m.
+    pub fn show_merge_matches_paths(
+        &self,
+        entry: &HistoryEntry,
+        paths: &[Vec<u8>],
+        first_parent: bool,
+    ) -> Result<bool, Error> {
+        let mut changes = crate::history_filter::TreeChanges::new(self)?;
+        let tree = Commit::parse(&entry.data, self.object_hash())?.tree;
+        for &parent in &entry.display_parents {
+            let (_, data) = changes.objects.read(parent)?;
+            let old = Commit::parse(&data, self.object_hash())?.tree;
+            if !changes.between(Some(old), tree, paths)?.is_empty() {
+                return Ok(true);
+            }
+            if first_parent {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Combined summaries describe the first-parent pairs, even when
+    /// the patch which follows has no paths common to every parent.
+    pub fn show_combined_summary(
+        &self,
+        entry: &HistoryEntry,
+        selection: &ShowDiff<'_>,
+        abbreviation: Option<usize>,
+        full: bool,
+    ) -> Result<crate::DiffReport, Error> {
+        let (style, patch) = match selection.style {
+            HistoryDiff::StatPatch => (HistoryDiff::Stat, true),
+            HistoryDiff::Patch => (HistoryDiff::None, true),
+            HistoryDiff::Dirstat { mode, stat, patch } => (
+                HistoryDiff::Dirstat {
+                    mode,
+                    stat,
+                    patch: false,
+                },
+                patch,
+            ),
+            other => (other, false),
+        };
+        let mut report = self.commit_comparison(
+            entry.id,
+            entry.display_parents.first().copied(),
+            &ShowDiff {
+                style,
+                ..*selection
+            },
+            history_content(abbreviation),
+            true,
+            Default::default(),
+        )?;
+        if patch {
+            report.diff.patch = self
+                .log_combined_diff(
+                    entry,
+                    &ShowDiff {
+                        style: HistoryDiff::Patch,
+                        ..*selection
+                    },
+                    abbreviation,
+                    if full {
+                        MergeDiff::FullCombined
+                    } else {
+                        MergeDiff::Combined
+                    },
+                )?
+                .patch;
+        }
+        Ok(report)
+    }
+
+    /// Compare each effective parent independently. Keep the full parent
+    /// list on the commit for pretty formats, even with --first-parent.
+    pub fn show_diff_sections(
+        &self,
+        entry: &HistoryEntry,
+        selection: &ShowDiff<'_>,
+        first_parent: bool,
+        content: ContentDiff<'_>,
+        raw: bool,
+    ) -> Result<Vec<crate::DiffReport>, Error> {
+        let mut reports = self.parent_reports(
+            entry,
+            selection,
+            first_parent,
+            content,
+            raw,
+            Default::default(),
+        )?;
+        // Without path or status selection, even an empty commit (or a
+        // merge identical to every parent) gets one ordinary header.
+        if reports.is_empty() && selection.paths.is_empty() && selection.filter.is_none() {
+            reports.push(crate::DiffReport::default());
+        }
+        Ok(reports)
+    }
+
+    fn parent_reports(
+        &self,
+        entry: &HistoryEntry,
+        selection: &ShowDiff<'_>,
+        first_parent: bool,
+        content: ContentDiff<'_>,
+        raw: bool,
+        pickaxe: crate::history_filter::PickaxeOptions<'_>,
+    ) -> Result<Vec<crate::DiffReport>, Error> {
+        let mut reports = Vec::new();
+        let parents = &entry.display_parents;
+        let split = !first_parent && parents.len() > 1;
+        // A root has a single comparison against the empty tree.
+        for index in 0..if split { parents.len() } else { 1 } {
+            let parent = parents.get(index).copied();
+            let mut report =
+                self.commit_comparison(entry.id, parent, selection, content, raw, pickaxe)?;
+            if !report.entries.is_empty() {
+                if split {
+                    report.diff.from_parent = parent;
+                }
+                reports.push(report);
+            }
+        }
+        Ok(reports)
+    }
+
+    fn commit_comparison(
+        &self,
+        id: ObjectId,
+        parent: Option<ObjectId>,
+        selection: &ShowDiff<'_>,
+        content: ContentDiff<'_>,
+        raw: bool,
+        pickaxe: crate::history_filter::PickaxeOptions<'_>,
+    ) -> Result<crate::DiffReport, Error> {
+        let base = parent.unwrap_or_else(|| ObjectId::empty_tree(self.object_hash()));
         let style = match selection.style {
             HistoryDiff::NameOnly | HistoryDiff::NameStatus => HistoryDiff::None,
             HistoryDiff::Dirstat { patch: true, .. } => HistoryDiff::StatPatch,
@@ -993,13 +1143,9 @@ impl Repository {
                 renames: selection.similarity.history_threshold(),
                 similarity: selection.similarity,
                 filter: selection.filter.unwrap_or(&DiffFilter::default()),
-                content: ContentDiff {
-                    abbreviation: Some(abbreviation.unwrap_or(7)),
-                    auto_abbrev: abbreviation.is_none(),
-                    ..Default::default()
-                },
+                content,
                 dirstat_changes: matches!(selection.style, HistoryDiff::Dirstat { .. }),
-                raw: false,
+                raw,
                 order: Default::default(),
                 check: false,
                 submodule: crate::submodule::SubmoduleFormat::Short,

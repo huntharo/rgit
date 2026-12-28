@@ -469,6 +469,7 @@ impl IndexView {
         hash: HashKind,
         modified: SystemTime,
     ) -> Result<Decoded, Error> {
+        crate::store::count_work(|work| work.checked_index_decodes += 1);
         let slot = OnceLock::new();
         let loaded = Self::read_with(&slot, data, hash, modified, || (), |_| ()).0?;
         Ok(match loaded {

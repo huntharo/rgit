@@ -124,12 +124,18 @@ pub(in crate::write) fn renames(
         if pairs.is_empty() {
             continue;
         }
+        let emptied = if ours { &right_emptied } else { &left_emptied };
         let directories = directories(renamed, pairs);
         for path in new
             .iter()
             .map(|(path, _)| *path)
             .filter(|path| !renamed.contains_key(*path))
         {
+            // A direct addition triggers relocation below the emptied
+            // ancestor. Use the most specific mapping established there.
+            if !under(emptied, path) {
+                continue;
+            }
             let Some((old, new)) = parents(path)
                 .rev()
                 .find_map(|part| directories.get_key_value(part))
@@ -142,7 +148,12 @@ pub(in crate::write) fn renames(
             } else {
                 [new.as_slice(), b"/", suffix].concat()
             };
-            if renamed.contains_key(&to) || added.contains_key(&to) {
+            // A collapsed tree is a directory, not an occupied file.
+            // merge-tree will expose its children for the D/F check.
+            if [renamed, added]
+                .iter()
+                .any(|tree| tree.get(&to).is_some_and(|leaf| leaf.mode != 0o040000))
+            {
                 continue;
             }
             if !destinations.insert(to.clone()) {
@@ -185,10 +196,12 @@ fn emptied<'a>(base: &Tree, side: &Tree, added: &[(&'a Vec<u8>, &Leaf)]) -> BTre
     let mut seen = BTreeSet::new();
     let mut found = BTreeSet::new();
     for (path, _) in added {
-        for dir in parents(path) {
-            if seen.insert(dir) && !holds(side, dir) && holds(base, dir) {
-                found.insert(dir);
-            }
+        // A file in an entirely new child directory does not by itself
+        // trigger a relocation of the parent. Once a direct addition
+        // triggers it, the other additions below that parent follow too.
+        let dir = parent(path);
+        if !dir.is_empty() && seen.insert(dir) && !holds(side, dir) && holds(base, dir) {
+            found.insert(dir);
         }
     }
     found

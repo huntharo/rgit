@@ -358,13 +358,7 @@ impl WalkGraph {
                 });
             }
             graph.append(raw, hash, None, paths, deferred)?;
-        } else if let Some(chain) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? {
-            for id in parse_chain(hash, &chain)? {
-                let raw = snapshot(objects, &layer_path(id))?
-                    .ok_or(Error::Malformed("missing commit-graph chain layer"))?;
-                graph.append(Arc::new(raw), hash, Some(id), paths, deferred)?;
-            }
-        } else {
+        } else if !graph.append_chain(objects, hash, paths, deferred)? {
             return Ok(None);
         }
         graph.uses_v2 = graph.layers.iter().all(|l| l.offsets.is_some());
@@ -374,12 +368,75 @@ impl WalkGraph {
         Ok(Some(graph))
     }
 
+    fn append_chain(
+        &mut self,
+        objects: &Anchor,
+        hash: HashKind,
+        paths: &[&[u8]],
+        deferred: bool,
+    ) -> Result<bool, Error> {
+        let Some(chain) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? else {
+            return Ok(false);
+        };
+        for id in parse_chain(hash, &chain)? {
+            let raw = snapshot(objects, &layer_path(id))?
+                .ok_or(Error::Malformed("missing commit-graph chain layer"))?;
+            self.append(Arc::new(raw), hash, Some(id), paths, deferred)?;
+        }
+        Ok(true)
+    }
+
     /// Decode only what makes positions, parents and IDs safe to read:
     /// header, chunk table, base links, sorted fanout and edge bounds.
     /// The answer of a query over this graph may be used only after
     /// [`Self::verify_deferred`] accepts the same snapshot.
     pub(crate) fn load_deferred(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
         Self::load_deferred_for_paths(objects, hash, &[])
+    }
+
+    /// Start a single layer's checksum before even the fanout and edge
+    /// scans. The same private bytes back both workers and the walk. Never
+    /// expose its result (including errors) before both verdicts are in.
+    pub(crate) fn with_verified_walk<T>(
+        objects: &Anchor,
+        hash: HashKind,
+        paths: &[&[u8]],
+        walk: impl FnOnce(&Self, &AtomicBool) -> T,
+    ) -> Result<Option<T>, Error> {
+        let Some(raw) = snapshot(objects, GRAPH)? else {
+            // A split chain has its own layer checksum schedule.
+            let mut graph = Self::default();
+            match graph.append_chain(objects, hash, paths, true) {
+                Ok(false) => return Ok(None),
+                Ok(true) => graph.uses_v2 = graph.layers.iter().all(|l| l.offsets.is_some()),
+                // Preserve checksum failure precedence for malformed layers.
+                Err(_) => {
+                    return Self::load_for_paths(objects, hash, paths)
+                        .map(|loaded| loaded.map(|graph| walk(&graph, &AtomicBool::new(false))));
+                }
+            }
+            return graph
+                .verified_beside(|damaged| walk(&graph, damaged))
+                .map(Some);
+        };
+        let raw = Arc::new(raw);
+        Graph::with_checksum(hash, &raw, None, |_, _| {
+            let mut graph = Self::default();
+            graph.append(Arc::clone(&raw), hash, None, paths, true)?;
+            graph.uses_v2 = graph.layers[0].offsets.is_some();
+            graph
+                .check_beside(
+                    || {
+                        // Path probes already checked the Bloom offsets in append.
+                        if paths.is_empty() {
+                            graph.verify_layer(0)?;
+                        }
+                        graph.validate_generations()
+                    },
+                    |damaged| walk(&graph, damaged),
+                )
+                .map(Some)
+        })
     }
 
     /// The checks `load_deferred` postponed: trailer checksums, duplicate
@@ -428,20 +485,28 @@ impl WalkGraph {
         &self,
         walk: impl FnOnce(&AtomicBool) -> T,
     ) -> Result<T, Error> {
+        self.check_beside(|| self.verify_deferred(), walk)
+    }
+
+    fn check_beside<T>(
+        &self,
+        verify: impl Fn() -> Result<(), Error> + Sync,
+        walk: impl FnOnce(&AtomicBool) -> T,
+    ) -> Result<T, Error> {
         const CONCURRENT: usize = 4096;
         let damaged = AtomicBool::new(false);
         if self.len() < CONCURRENT {
-            self.verify_deferred()?;
+            verify()?;
             return Ok(walk(&damaged));
         }
         std::thread::scope(|scope| {
             let task = std::thread::Builder::new().spawn_scoped(scope, || {
-                let checked = self.verify_deferred();
+                let checked = verify();
                 damaged.store(checked.is_err(), Ordering::Relaxed);
                 checked
             });
             let Ok(task) = task else {
-                self.verify_deferred()?;
+                verify()?;
                 return Ok(walk(&damaged));
             };
             let result = walk(&damaged);

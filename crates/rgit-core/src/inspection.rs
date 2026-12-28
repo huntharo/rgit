@@ -179,6 +179,7 @@ pub(crate) struct RawIndex<'a> {
 }
 
 pub(crate) fn decode_raw_index(data: &[u8], hash: HashKind) -> Result<RawIndex<'_>, Error> {
+    crate::store::count_work(|work| work.checked_index_decodes += 1);
     let (body, stored) = index::split_checksum(data, hash)?;
     if stored.as_bytes().iter().any(|&byte| byte != 0) {
         index::verify_checksum(stored, hash_bytes(hash, body)?.oid())?;
