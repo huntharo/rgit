@@ -165,3 +165,40 @@ fn octopus_aligns_parents_before_adding_context() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn bitmap_and_walk_reuse_the_same_verified_records() -> Result {
+    use crate::support::in_process;
+    use std::process::Command;
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root, hash)?;
+        for i in 0..4 {
+            fs::write(
+                root.join("f"),
+                format!("{}change {i}\n", "line\n".repeat(1000)),
+            )?;
+            git(root, &["add", "f"])?;
+            git(root, &["commit", "-qm", "change"])?;
+        }
+        git(root, &["repack", "-adb"])?;
+        for tips in ["HEAD\n", "HEAD\n^HEAD~2\n"] {
+            let pack = |flag: &str| -> Result<Vec<u8>> {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+                cmd.current_dir(root)
+                    .args(["pack-objects", "--revs", "--stdout", flag]);
+                let out = in_process(&cmd, tips.as_bytes())?;
+                assert!(out.status.success(), "{out:?}");
+                Ok(out.stdout)
+            };
+            let bytes = pack("--use-bitmap-index")?;
+            assert_eq!(bytes, pack("--no-use-bitmap-index")?);
+            fs::write(root.join("check.pack"), bytes)?;
+            git(root, &["index-pack", "check.pack"])?;
+            same(root, &["verify-pack", "-s", "check.idx"])?;
+            same(root, &["verify-pack", "-v", "check.idx"])?;
+        }
+    }
+    Ok(())
+}
