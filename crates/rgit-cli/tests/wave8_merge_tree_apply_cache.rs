@@ -6,6 +6,9 @@ fn init(hash: &str) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     git(root, &["init", "-qb", "main", "--object-format", hash])?;
+    // A detached Git maintenance process can remove its lock during the
+    // crash oracle's snapshot. Keep the fixture single-writer.
+    git(root, &["config", "maintenance.auto", "false"])?;
     git(root, &["config", "core.autocrlf", "false"])?;
     for path in [
         "src/old",
@@ -229,6 +232,7 @@ fn interrupted_apply_and_tree_refresh_preserve_published_images() -> Result {
     use crate::lifecycle_support::crash::crash;
     for hash in ["sha1", "sha256"] {
         for (cut, refresh) in [
+            ("apply.journal-published", "lock.before-rename"),
             ("apply.worktree-published", "lock.before-rename"),
             ("apply.index-published", "lock.after-rename"),
         ] {
@@ -240,13 +244,36 @@ fn interrupted_apply_and_tree_refresh_preserve_published_images() -> Result {
             let args = ["apply", "--index", ".git/input.patch"];
             crash(root, &args, cut).map_err(|e| format!("{hash} {cut}: {e}"))?;
             assert!(index.exists(), "{hash} {cut}");
-            assert_eq!(fs::read(&index)? == old, cut == "apply.worktree-published");
+            assert_eq!(fs::read(&index)? == old, cut != "apply.index-published");
+            let bytes = fs::read(root.join("hot/deep/file"))?;
+            assert_eq!(
+                bytes,
+                if cut == "apply.journal-published" {
+                    b"old\n"
+                } else {
+                    b"new\n"
+                }
+            );
             candidate(root, &args)?;
             check_partial(root)?;
             let partial = fs::read(&index)?;
             // Materialize the tree objects without refreshing the index so
             // the lock cut in the next subprocess targets the cache refresh.
-            let expected = candidate(root, &["write-tree", "--missing-ok"])?;
+            let actual = candidate(root, &["write-tree", "--missing-ok"])?;
+            // Rebuild from worktree bytes with no inherited TREE records.
+            let fresh = root.join(".git/fresh-index");
+            let oracle = |args: &[&str]| -> Result<Vec<u8>> {
+                let out = git_command(root)
+                    .env("GIT_INDEX_FILE", &fresh)
+                    .args(args)
+                    .output()?;
+                assert!(out.status.success(), "{args:?} {out:?}");
+                Ok(out.stdout)
+            };
+            oracle(&["add", "-A"])?;
+            let expected = oracle(&["write-tree"])?;
+            assert_eq!(actual, expected);
+            assert_eq!(fs::read(&index)?, partial);
             crash(root, &["write-tree"], refresh).map_err(|e| format!("{hash} {refresh}: {e}"))?;
             assert!(index.exists(), "{hash} {refresh}");
             assert_eq!(
@@ -255,6 +282,25 @@ fn interrupted_apply_and_tree_refresh_preserve_published_images() -> Result {
             );
             assert_eq!(candidate(root, &["write-tree"])?, expected);
             assert_eq!(git(root, &["write-tree"])?.stdout, expected);
+            let output = crate::checkout_index_refs_geometric::native(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+                .args(["commit", "-qm", "recovered"])
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            let commit = git_command(root)
+                .args([
+                    "commit-tree",
+                    std::str::from_utf8(&expected)?.trim(),
+                    "-p",
+                    "HEAD^",
+                    "-m",
+                    "recovered",
+                ])
+                .output()?;
+            assert!(commit.status.success(), "{commit:?}");
+            assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, commit.stdout);
             git(root, &["fsck", "--strict"])?;
         }
     }

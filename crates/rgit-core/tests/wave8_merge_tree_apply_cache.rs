@@ -59,6 +59,10 @@ fn merge_opens_only_diverging_directories() -> Result {
         let merged = merged?;
         assert!((6..=9).contains(&counts.tree_reads), "{n}: {counts:?}");
         let work = hotpath_counters();
+        eprintln!(
+            "siblings={n} trees={} built={}",
+            counts.tree_reads, work.tree_builds
+        );
         assert!(merged.conflicts.is_empty());
         assert!(
             work.odb_tree_reads <= 9 && work.tree_builds <= 2 && work.header_lookups <= 8,
@@ -88,6 +92,10 @@ fn apply_and_write_tree_rehash_only_touched_ancestors() -> Result {
         Repository::discover(root)?.apply_patches(&patches, ApplyTarget::Both, false)?;
         let staged = Repository::discover(root)?.write_tree(false, None)?;
         let work = hotpath_counters();
+        eprintln!(
+            "siblings={n} rehashed={} trees={}",
+            work.tree_hashes, work.odb_tree_reads
+        );
         assert_eq!(work.tree_hashes, 2, "{n}: {work:?}");
         assert!(
             work.odb_tree_reads <= 2 && work.header_lookups <= 4,
