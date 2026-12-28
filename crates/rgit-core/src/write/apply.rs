@@ -34,7 +34,11 @@ const STATE: &[u8] = b"rgit-apply";
 const PRIVATE_HEADER: &[u8] = b"rgit apply 2\n";
 const GUARD: &[u8] = b"rgit-apply-operation";
 const INDEX_LIMIT: usize = 512 * 1024 * 1024;
-const DATA_LIMIT: usize = 128 * 1024 * 1024;
+// A reversible series can touch two whole file images per patch, even
+// when each diff contains just a few changed lines. Bound each allocation
+// independently from the total deduplicated pre/postimage working set.
+const FILE_LIMIT: usize = crate::patch_exchange::IMAGE_LIMIT;
+const DATA_LIMIT: usize = 1024 * 1024 * 1024;
 pub(super) const JOURNAL_LIMIT: usize = INDEX_LIMIT * 2 + DATA_LIMIT;
 
 impl FilePatch {
@@ -677,7 +681,8 @@ impl PatchPlan {
         // Renames within one diff can form cycles. Displace an occupied
         // destination only when a later move will consume that preimage.
         // Ordinary edits still read the previous hunk's result.
-        let rename = |p: &FilePatch| p.old.is_some() && p.new.is_some() && p.old != p.new;
+        let rename =
+            |p: &FilePatch| !p.copy && p.old.is_some() && p.new.is_some() && p.old != p.new;
         let mut pending: BTreeSet<_> = patches
             .iter()
             .filter(|p| rename(p))
@@ -694,6 +699,9 @@ impl PatchPlan {
                 .old
                 .as_ref()
                 .map(|path| {
+                    if patch.copy {
+                        return source.get(path).copied().ok_or_else(|| changed(path));
+                    }
                     if rename(patch) {
                         pending.remove(path);
                         if let Some(leaf) = displaced.remove(path) {
@@ -1681,7 +1689,7 @@ fn inspect_leaf(
 
 fn add_size(previous: usize, length: usize) -> Result<usize, Error> {
     let size = previous.saturating_add(length);
-    if length > DATA_LIMIT || size > 2 * DATA_LIMIT {
+    if length > FILE_LIMIT || size > DATA_LIMIT {
         return Err(Error::UnsupportedCapability("patch data limit"));
     }
     Ok(size)
@@ -1796,7 +1804,7 @@ pub(super) fn three_way(
     // Mirror `PatchPlan::prepare_expected`: renames within one diff can form
     // cycles (`a -> b`, `b -> a`). Displace an occupied destination when a
     // later rename will consume its original preimage rather than overwriting it.
-    let rename = |p: &FilePatch| p.old.is_some() && p.new.is_some() && p.old != p.new;
+    let rename = |p: &FilePatch| !p.copy && p.old.is_some() && p.new.is_some() && p.old != p.new;
     let mut pending: BTreeSet<_> = files
         .iter()
         .filter(|p| rename(p))
@@ -1806,7 +1814,9 @@ pub(super) fn three_way(
     for patch in files {
         let old = match &patch.old {
             Some(path) => {
-                let leaf = if rename(patch) {
+                let leaf = if patch.copy {
+                    base.get(path).copied().ok_or_else(|| changed(path))?
+                } else if rename(patch) {
                     pending.remove(path);
                     displaced
                         .remove(path)

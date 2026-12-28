@@ -52,6 +52,9 @@ pub use mail::{HeaderKind, MailInfo, encode_header, mail_header, mail_info, spli
 pub(crate) use select::select;
 
 const PATCH_LIMIT: usize = 128 * 1024 * 1024;
+/// Match the object store's maximum blob size. The cumulative patch
+/// input and the preflight working set are accounted separately.
+pub(crate) const IMAGE_LIMIT: usize = 256 * 1024 * 1024;
 const NO_NEWLINE: &[u8] = b"\\ No newline at end of file\n";
 
 #[derive(Clone, Debug)]
@@ -66,6 +69,8 @@ pub struct FilePatch {
     options: ParseOptions,
     fix_eol: Option<bool>,
     pub similarity: Option<u8>,
+    /// A copy reads the original source without consuming it.
+    pub copy: bool,
     hunks: Vec<Hunk>,
     binary: Option<binary::BinaryPatch>,
 }
@@ -182,10 +187,16 @@ impl FilePatch {
         path: &[u8],
         mut rejected: Option<&mut Vec<u8>>,
     ) -> Result<(Vec<u8>, usize), Error> {
+        // A metadata-only binary copy has no binary header. Keep the
+        // existing refusal for unsupported text copy patches.
+        let binary = crate::diff_options::is_binary(data, b"");
+        if self.copy && !binary {
+            return Err(Error::UnsupportedCapability("text copy patches"));
+        }
         if self.hunks.is_empty() {
             return Ok((data.to_vec(), 0));
         }
-        if data.contains(&0) {
+        if binary {
             return Err(Error::UnsupportedCapability("patching binary content"));
         }
         let source: Vec<&[u8]> = data.lines_with_terminator().collect();
@@ -501,7 +512,9 @@ pub fn parse_with(
     options: ParseOptions,
 ) -> Result<Vec<FilePatch>, Error> {
     if input.len() > PATCH_LIMIT {
-        return Err(oversized());
+        let mut stream = ApplyInput::default();
+        stream.read(input, strip, reverse, options)?;
+        return Ok(stream.finish());
     }
     let text = Arc::new(input.to_vec());
     let mut remaining = usize::MAX;
@@ -535,7 +548,7 @@ fn parse_range(
 ) -> Result<Vec<FilePatch>, Error> {
     let base = range.start;
     let input = text.get(range).ok_or_else(invalid)?;
-    if input.len() > PATCH_LIMIT || input.find_byte(0).is_some() {
+    if stream::section_too_large(input) || input.find_byte(0).is_some() {
         return Err(oversized());
     }
     let offset_of = |line: &[u8]| line.as_ptr() as usize - input.as_ptr() as usize;
@@ -563,6 +576,7 @@ fn parse_range(
         let mut new_mode = None;
         let mut lifecycle = (false, false);
         let mut rename = (None, None);
+        let mut copy = None;
         let mut headers = false;
         let mut binary = None;
         let mut ids = None;
@@ -584,10 +598,25 @@ fn parse_range(
                 } else if let Some(raw) = line.strip_prefix(b"deleted file mode ") {
                     old_mode = Some(mode(raw)?);
                     lifecycle.1 = true;
-                } else if let Some(raw) = line.strip_prefix(b"rename from ") {
-                    rename.0 = Some(rename_path(raw, b"a/", strip)?);
-                } else if let Some(raw) = line.strip_prefix(b"rename to ") {
-                    rename.1 = Some(rename_path(raw, b"b/", strip)?);
+                } else if let Some(raw) = line
+                    .strip_prefix(b"rename ")
+                    .or_else(|| line.strip_prefix(b"copy "))
+                {
+                    let is_copy = line.starts_with(b"copy ");
+                    if copy.replace(is_copy).is_some_and(|was| was != is_copy) {
+                        return Err(invalid());
+                    }
+                    if let Some(from) = raw.strip_prefix(b"from ")
+                        && rename.0.is_none()
+                    {
+                        rename.0 = Some(rename_path(from, b"a/", strip)?);
+                    } else if let Some(to) = raw.strip_prefix(b"to ")
+                        && rename.1.is_none()
+                    {
+                        rename.1 = Some(rename_path(to, b"b/", strip)?);
+                    } else {
+                        return Err(invalid());
+                    }
                 } else if let Some(raw) = line.strip_prefix(b"index ") {
                     let (pair, modes) =
                         split_once(raw, b' ').map_or((raw, None), |(a, b)| (a, Some(b)));
@@ -623,9 +652,9 @@ fn parse_range(
                         reverse,
                     });
                     break;
-                } else if line.starts_with(b"Binary files ") || line.starts_with(b"copy ") {
+                } else if line.starts_with(b"Binary files ") {
                     return Err(Error::UnsupportedCapability(
-                        "binary notices and copy patches",
+                        "binary change notice without patch data",
                     ));
                 } else if let Some(percent) = line.strip_prefix(b"similarity index ") {
                     similarity = percent
@@ -656,7 +685,7 @@ fn parse_range(
             }
             _ => return Err(invalid()),
         }
-        if old.is_none() && new.is_none() {
+        if (old.is_none() && new.is_none()) || (copy == Some(true) && old == new) {
             return Err(invalid());
         }
         if binary.as_ref().is_some_and(|binary| {
@@ -756,6 +785,7 @@ fn parse_range(
             options,
             fix_eol: None,
             similarity,
+            copy: copy.unwrap_or(false),
             hunks,
             binary,
         };

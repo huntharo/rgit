@@ -263,15 +263,18 @@ fn summary_line(out: &mut impl Write, patch: &FilePatch) -> Result<()> {
     match (&patch.old, &patch.new) {
         (Some(from), Some(to)) => {
             if from != to {
-                out.write_all(b" rename ")?;
+                out.write_all(if patch.copy { b" copy " } else { b" rename " })?;
                 out.write_all(&rgit_core::rename_stat_path(from, to))?;
                 writeln!(out, " ({}%)", patch.similarity.unwrap_or(0))?;
             }
             if let (Some(old), Some(new)) = (patch.old_mode, patch.new_mode)
                 && old != new
             {
-                write!(out, " mode change {old:o} => {new:o} ")?;
-                out.write_all(to)?;
+                write!(out, " mode change {old:o} => {new:o}")?;
+                if from == to {
+                    out.write_all(b" ")?;
+                    out.write_all(to)?;
+                }
                 out.write_all(b"\n")?;
             }
         }

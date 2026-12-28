@@ -18,6 +18,25 @@ pub struct ApplyInput {
 }
 
 pub(super) const LIMIT: Error = Error::UnsupportedCapability("patch input exceeds byte limit");
+// Keep text bodies shared within a batch. Once the complete binary
+// sections have been decoded, their base85 input can be discarded.
+const BATCH: usize = 8 * 1024 * 1024;
+const INPUT_LIMIT: usize = 1024 * 1024 * 1024;
+// A single binary section can contain both a forward and a reverse
+// literal, plus base85 expansion. No line table is built for its payload.
+const BINARY_SECTION_LIMIT: usize = 3 * super::IMAGE_LIMIT;
+
+pub(super) fn binary_section(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"diff --git ")
+        && bytes[..bytes.len().min(64 * 1024)]
+            .find(b"\nGIT binary patch\n")
+            .is_some()
+}
+
+pub(super) fn section_too_large(bytes: &[u8]) -> bool {
+    bytes.len() > PATCH_LIMIT && (bytes.len() > BINARY_SECTION_LIMIT || !binary_section(bytes))
+}
+
 const MAX_LINES: usize = 1_000_000;
 const MAX_RECORDS: usize = 1_000_000;
 const HEADER: &[u8] = b"\ndiff --git ";
@@ -27,25 +46,70 @@ const PARALLEL: usize = 1024 * 1024;
 impl ApplyInput {
     /// Expect about this many more bytes, as far as the size is known.
     pub fn reserve(&mut self, bytes: u64) {
-        self.expected = usize::try_from(bytes).unwrap_or(0).min(2 * PATCH_LIMIT);
+        self.expected = usize::try_from(bytes).unwrap_or(0).min(BATCH);
     }
 
-    /// Read a whole patch file. Its sections share the text read here, so
-    /// keeping every patch until publication costs one copy of the input.
+    /// Frame batches at complete Git file boundaries. Keep the final
+    /// partial section for the next read, even across a split header.
     pub fn read(
         &mut self,
-        reader: impl BufRead,
+        mut reader: impl BufRead,
         strip: usize,
         reverse: bool,
         options: ParseOptions,
     ) -> Result<(), Error> {
         let mut text = Vec::with_capacity(std::mem::take(&mut self.expected));
-        let allowed = (2 * PATCH_LIMIT).saturating_sub(self.bytes);
-        reader.take(allowed as u64 + 1).read_to_end(&mut text)?;
-        if text.len() > allowed {
-            return Err(LIMIT);
+        let first = self.patches.len();
+        let records = self.records;
+        let mut lines = 0;
+        let mut scan = 0;
+        let result = (|| {
+            loop {
+                let allowed = INPUT_LIMIT.saturating_sub(self.bytes);
+                let take = BATCH.min(allowed + 1);
+                let read = reader.by_ref().take(take as u64).read_to_end(&mut text)?;
+                if read > allowed {
+                    return Err(LIMIT);
+                }
+                self.bytes += read;
+                if read < take {
+                    self.batch(text, strip, reverse, options, lines)?;
+                    break;
+                }
+                if let Some(at) = text[scan..].rfind(HEADER) {
+                    let tail = text.split_off(scan + at + 1);
+                    lines += self.batch(text, strip, reverse, options, lines)?;
+                    text = tail;
+                }
+                // A header straddling the next read may begin here.
+                scan = text.len().saturating_sub(HEADER.len() - 1);
+                if section_too_large(&text[..scan]) {
+                    return Err(LIMIT);
+                }
+            }
+            if first == self.patches.len() && !options.allow_empty {
+                return Err(invalid());
+            }
+            if reverse {
+                self.patches[first..].reverse();
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.patches.truncate(first);
+            self.records = records;
         }
-        self.bytes += text.len();
+        result
+    }
+
+    fn batch(
+        &mut self,
+        text: Vec<u8>,
+        strip: usize,
+        reverse: bool,
+        options: ParseOptions,
+        offset: usize,
+    ) -> Result<usize, Error> {
         let text = Arc::new(text);
         let mut sections = Vec::new();
         let remaining = MAX_RECORDS - self.records;
@@ -101,26 +165,19 @@ impl ApplyInput {
             })
         };
         // The first error in input order wins, as in one pass.
-        let first = self.patches.len();
         let mut lines = 0;
         for group in parsed {
             let (patches, count) = group?;
             for mut patch in patches {
                 for hunk in &mut patch.hunks {
-                    hunk.number += lines;
+                    hunk.number += offset + lines;
                 }
                 self.records += 1 + patch.hunks.len();
                 self.patches.push(patch);
             }
             lines += count;
         }
-        if first == self.patches.len() && !options.allow_empty {
-            return Err(invalid());
-        }
-        if reverse {
-            self.patches[first..].reverse();
-        }
-        Ok(())
+        Ok(lines)
     }
 
     pub fn finish(self) -> Vec<FilePatch> {
@@ -143,7 +200,9 @@ fn parse_sections(
     for section in sections {
         let bytes = &text[section.clone()];
         let count = newlines(bytes);
-        if count + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n")) > MAX_LINES {
+        if count + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n")) > MAX_LINES
+            && !binary_section(bytes)
+        {
             return Err(LIMIT);
         }
         for mut patch in parse_range(
@@ -350,7 +409,7 @@ mod tests {
     #[test]
     fn cumulative_limit_includes_skipped_headers() {
         let mut input = ApplyInput {
-            bytes: 2 * PATCH_LIMIT - 1,
+            bytes: INPUT_LIMIT - 1,
             ..Default::default()
         };
         assert!(

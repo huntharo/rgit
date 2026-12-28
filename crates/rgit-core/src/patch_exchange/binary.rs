@@ -4,7 +4,7 @@ use std::{io::Write, iter::Peekable};
 
 use crate::{Error, ObjectId, ObjectKind, store, write::hash_object};
 
-use super::{PATCH_LIMIT, invalid};
+use super::{IMAGE_LIMIT, PATCH_LIMIT, invalid};
 
 const ALPHABET: &[u8; 85] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
@@ -33,15 +33,14 @@ impl BinaryPatch {
             return Err(invalid());
         }
         let hunk = self.forward.as_ref().ok_or_else(invalid)?;
-        let bytes = store::loose::inflate(&hunk.compressed, hunk.size)?;
-        if bytes.len() != hunk.size {
+        let output = hunk.apply(input, IMAGE_LIMIT)?;
+        // Validate the unused direction too. A corrupt reverse delta must
+        // fail the entire plan before any object, index or worktree write.
+        if let Some(reverse) = &self.reverse
+            && reverse.apply(&output, input.len())? != input
+        {
             return Err(invalid());
         }
-        let output = if hunk.delta {
-            store::pack::apply_delta_bounded(input, &bytes, PATCH_LIMIT)?
-        } else {
-            bytes
-        };
         if self.new.is_null() {
             if !output.is_empty() {
                 return Err(invalid());
@@ -50,6 +49,23 @@ impl BinaryPatch {
             return Err(invalid());
         }
         Ok(output)
+    }
+}
+
+impl Hunk {
+    fn apply(&self, input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+        if !self.delta && self.size > limit {
+            return Err(invalid());
+        }
+        let bytes = store::loose::inflate(&self.compressed, self.size)?;
+        if bytes.len() != self.size {
+            return Err(invalid());
+        }
+        Ok(if self.delta {
+            store::pack::apply_delta_bounded(input, &bytes, limit)?
+        } else {
+            bytes
+        })
     }
 }
 
@@ -80,7 +96,7 @@ pub(super) fn parse_hunk<'a>(
     let size = std::str::from_utf8(size)
         .ok()
         .and_then(|size| size.parse::<usize>().ok())
-        .filter(|&size| size <= PATCH_LIMIT)
+        .filter(|&size| size <= IMAGE_LIMIT)
         .ok_or_else(invalid)?;
     let mut compressed = Vec::new();
     for line in lines {
@@ -124,7 +140,12 @@ fn decode_line(line: &[u8], output: &mut Vec<u8>) -> Result<(), Error> {
                 .and_then(|value| value.checked_add(u32::from(digit)))
                 .ok_or_else(invalid)?;
         }
-        output.extend_from_slice(&value.to_be_bytes()[..(length - 4 * index).min(4)]);
+        let bytes = value.to_be_bytes();
+        let used = (length - 4 * index).min(4);
+        if bytes[used..].iter().any(|&byte| byte != 0) {
+            return Err(invalid());
+        }
+        output.extend_from_slice(&bytes[..used]);
     }
     Ok(())
 }
