@@ -1172,6 +1172,13 @@ mod tests {
             Refused,
             Failed(String),
         }
+        fn observed(graph: &WalkGraph) -> Verdict {
+            Verdict::Accepted(
+                (0..graph.len() as u32)
+                    .map(|pos| (graph.id(pos), graph.parents(pos).to_vec(), graph.time(pos)))
+                    .collect(),
+            )
+        }
         fn judge(loaded: Result<Option<WalkGraph>, Error>, deferred: bool) -> Verdict {
             let checked = loaded.and_then(|graph| match graph {
                 Some(graph) if deferred => graph.verify_deferred().map(|()| Some(graph)),
@@ -1179,11 +1186,7 @@ mod tests {
             });
             match checked {
                 Ok(None) => Verdict::Absent,
-                Ok(Some(graph)) => Verdict::Accepted(
-                    (0..graph.len() as u32)
-                        .map(|pos| (graph.id(pos), graph.parents(pos).to_vec(), graph.time(pos)))
-                        .collect(),
-                ),
+                Ok(Some(graph)) => observed(&graph),
                 // Each of these selects the object walk in every caller.
                 Err(Error::Malformed(_) | Error::GenerationMismatch(_) | Error::Checksum(_)) => {
                     Verdict::Refused
@@ -1273,6 +1276,17 @@ mod tests {
                     let paths = [b"file".as_slice()];
                     let limited = WalkGraph::load_deferred_for_paths(&objects, hash, &paths);
                     assert_eq!(eager, judge(limited, true), "{hash:?} paths {label}");
+                    for keys in [&[][..], &paths[..]] {
+                        let walked =
+                            WalkGraph::with_verified_walk(&objects, hash, keys, |graph, _| {
+                                observed(graph)
+                            });
+                        let verdict = match walked {
+                            Ok(value) => value.unwrap_or(Verdict::Absent),
+                            Err(error) => judge(Err(error), false),
+                        };
+                        assert_eq!(eager, verdict, "{hash:?} walk split={split:?} {label}");
+                    }
                     let ok = matches!(eager, Verdict::Accepted(_));
                     (eager, ok)
                 };

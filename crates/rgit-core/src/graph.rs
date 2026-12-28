@@ -54,7 +54,7 @@ const PAINT_LANES: usize = 6;
 struct Paint {
     slabs: Vec<Option<Box<[u8; 1024]>>>,
     pending: BinaryHeap<(u64, i64, u32)>,
-    live: usize,
+    live: [usize; 2],
     rows: usize,
     links: usize,
 }
@@ -109,20 +109,23 @@ impl Paint {
             charge(&mut self.rows, 1, "commits", limits.max_commits)?;
             self.pending
                 .push((graph.unproven_generation(pos)?, graph.time(pos), pos));
-            self.live += 1;
         }
-        if bits & COVERED != 0 && *flags & COVERED == 0 {
-            self.live -= 1;
+        let next = *flags | bits;
+        for (count, side) in self.live.iter_mut().zip([1, 2]) {
+            // A covered row cannot contribute a new base on either side.
+            let live = |flags: u8| usize::from(flags & (COVERED | side) == side);
+            *count = *count - live(*flags) + live(next);
         }
-        *flags |= bits;
+        *flags = next;
         Ok(true)
     }
 
     // Strictly descending generations ensure all child colors arrive before
     // a row is popped. The graph is still being verified, so give up on one
     // that breaks this instead of counting a row twice. Covered rows must
-    // still propagate while any live row remains, or a redundant older common
-    // ancestor might escape.
+    // still propagate while both sides have live rows, or a redundant
+    // older common ancestor might escape. Once either side runs out, all
+    // further intersections are ancestors of an already collected base.
     fn bases(
         &mut self,
         graph: &WalkGraph,
@@ -136,7 +139,7 @@ impl Paint {
             }
         }
         let mut bases = Vec::new();
-        while self.live != 0 {
+        while !self.live.contains(&0) {
             let Some((_, _, pos)) = self.pending.pop() else {
                 return Ok(None);
             };
@@ -145,14 +148,16 @@ impl Paint {
             };
             let mut flags = std::mem::replace(&mut slab[pos as usize % 1024], POPPED);
             if flags & COVERED == 0 {
-                self.live -= 1;
+                for (count, side) in self.live.iter_mut().zip([1, 2]) {
+                    *count -= usize::from(flags & side != 0);
+                }
                 if flags == BOTH {
                     bases.push(pos);
+                    if self.live.contains(&0) {
+                        break;
+                    }
                     flags = COVERED;
                 }
-            }
-            if self.live == 0 && flags == COVERED {
-                break;
             }
             let parents = graph.parents(pos);
             self.charge_links(parents.len(), limits)?;
@@ -251,31 +256,14 @@ impl Repository {
         if self.config_bool("core.commitgraph")? == Some(false) {
             return self.painted_bases_odb(&common, roots, limits);
         }
-        let graph = match WalkGraph::load_deferred(&common.sub(b"objects")?, self.object_hash()) {
-            Ok(Some(graph)) => graph,
-            Ok(None) => return self.painted_bases_odb(&common, roots, limits),
-            Err(error) if distrusted(&error) => {
-                return self.painted_bases_odb(&common, roots, limits);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        // The walk needs a fraction of the rows, and the checks cover all of
-        // them. Run both at once and use the answer only when both succeed.
-        let (proven, walked) = std::thread::scope(|scope| {
-            let verify = std::thread::Builder::new()
-                .name("rgit-graph-verify".into())
-                .spawn_scoped(scope, || graph.verify_deferred());
-            let walked = self.paint_graph(&graph, roots, limits, &common);
-            let proven = match verify {
-                Ok(worker) => worker
-                    .join()
-                    .unwrap_or(Err(crate::store::Error::Malformed("graph check failed"))),
-                Err(_) => graph.verify_deferred(),
-            };
-            (proven, walked)
-        });
-        match proven {
-            Ok(()) => walked,
+        match WalkGraph::with_verified_walk(
+            &common.sub(b"objects")?,
+            self.object_hash(),
+            &[],
+            |graph, _| self.paint_graph(graph, roots, limits, &common),
+        ) {
+            Ok(Some(walked)) => walked,
+            Ok(None) => self.painted_bases_odb(&common, roots, limits),
             Err(error) if distrusted(&error) => self.painted_bases_odb(&common, roots, limits),
             Err(error) => Err(error.into()),
         }
