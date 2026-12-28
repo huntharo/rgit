@@ -46,6 +46,7 @@ Use the project skills under `.agents/skills/` (symlinked at `.claude/skills`) t
 - `loc-accounting`: clean-room `loccount 2.29` snapshots for `rgit`, `gitoxide`, and `git` (saved under ignored `.local/loc-accounting/`).
 - `model-based-bug-hunt` & `dst-state-machine-audit`: seeded MBT/oracles and deterministic crash/interleaving simulation (`--features failpoints`).
 - `rgit-crash-fuzz-audit`: seeded real-process SIGKILL storms and disk-byte corruption comparisons against C Git, with replayable scorecards; run for explicit crash/fsck parity audits rather than routine CI.
+- `rgit-corpus-audit`: Boat-powered 82-repo real-world differential audit of release `rgit` against `git 2.56.1` (`ppa:git-core/ppa`) covering read/storage checks, commit replay, and 2-parent `merge-tree` (outputs saved under ignored `.local/corpus-audit/results/`).
 - `boundary-mutation-policy-audit`: exhaustive policy matrices, `formal/anneal/check_mutations.py`, and scoped `cargo-mutants` in `.local/`.
 - `rgit-parity-audit`, `rgit-scaling-audit`, & `runtime-tripwires-and-fanout-budgets`: multi-axis parity (SHA-1/SHA-256, files/reftable, loose/pack/MIDX, Linux/macOS/Windows, C Git), `O(n²)` cliff detection, and 10×/100× deterministic work budgets.
 

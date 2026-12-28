@@ -1,0 +1,755 @@
+{
+  "schema_version": 1,
+  "description": "Stratified 80-repo real-world public GitHub corpus for rgit vs git 2.56.1 differential auditing. Excludes C Git (GPL-2.0 clean-room) and >2.5 GB archives so every shard fits comfortably inside a 79 GB Boat small sandbox.",
+  "categories": {
+    "crlf_attributes": "CRLF, .gitattributes filters, export-ignore, export-subst (Windows & cross-platform)",
+    "submodules_gitlinks": "Submodules (.gitmodules) and tree gitlink (160000) entries",
+    "exotic_paths_refs": "Non-UTF-8/Unicode filenames, spaces, symlinks, deep paths, mailmaps, signed tags, octopus merges",
+    "binary_delta_stress": "Binary-heavy repositories, wide asset trees, and pathological delta chains",
+    "mainstream_polyglot": "High-star mainstream repositories across C, Rust, Go, Python, JS/TS, Ruby, C#, Java, and C++"
+  },
+  "repos": [
+    {
+      "slug": "composer/composer",
+      "url": "https://github.com/composer/composer.git",
+      "category": "crlf_attributes",
+      "language": "PHP",
+      "size_mb_est": 45,
+      "smoke": true,
+      "traits": ["export-ignore", "gitattributes", "cross-platform"]
+    },
+    {
+      "slug": "libuv/libuv",
+      "url": "https://github.com/libuv/libuv.git",
+      "category": "crlf_attributes",
+      "language": "C",
+      "size_mb_est": 35,
+      "smoke": false,
+      "traits": ["gitattributes", "crlf", "cross-platform"]
+    },
+    {
+      "slug": "chocolatey/choco",
+      "url": "https://github.com/chocolatey/choco.git",
+      "category": "crlf_attributes",
+      "language": "C#",
+      "size_mb_est": 55,
+      "smoke": false,
+      "traits": ["crlf", "gitattributes", "windows"]
+    },
+    {
+      "slug": "jgm/pandoc",
+      "url": "https://github.com/jgm/pandoc.git",
+      "category": "crlf_attributes",
+      "language": "Haskell",
+      "size_mb_est": 130,
+      "smoke": false,
+      "traits": ["gitattributes", "unicode-fixtures", "binary-tests"]
+    },
+    {
+      "slug": "wixtoolset/wix",
+      "url": "https://github.com/wixtoolset/wix.git",
+      "category": "crlf_attributes",
+      "language": "C#",
+      "size_mb_est": 120,
+      "smoke": false,
+      "traits": ["crlf", "gitattributes", "windows"]
+    },
+    {
+      "slug": "notepad-plus-plus/notepad-plus-plus",
+      "url": "https://github.com/notepad-plus-plus/notepad-plus-plus.git",
+      "category": "crlf_attributes",
+      "language": "C++",
+      "size_mb_est": 140,
+      "smoke": false,
+      "traits": ["crlf", "mixed-encodings", "windows", "gitattributes"]
+    },
+    {
+      "slug": "dosbox-staging/dosbox-staging",
+      "url": "https://github.com/dosbox-staging/dosbox-staging.git",
+      "category": "crlf_attributes",
+      "language": "C++",
+      "size_mb_est": 160,
+      "smoke": false,
+      "traits": ["gitattributes", "crlf", "cross-platform"]
+    },
+    {
+      "slug": "curl/curl",
+      "url": "https://github.com/curl/curl.git",
+      "category": "crlf_attributes",
+      "language": "C",
+      "size_mb_est": 170,
+      "smoke": false,
+      "traits": ["gitattributes", "export-ignore", "crlf-test-data"]
+    },
+    {
+      "slug": "microsoft/terminal",
+      "url": "https://github.com/microsoft/terminal.git",
+      "category": "crlf_attributes",
+      "language": "C++",
+      "size_mb_est": 200,
+      "smoke": false,
+      "traits": ["crlf", "gitattributes", "windows", "submodules"]
+    },
+    {
+      "slug": "laravel/framework",
+      "url": "https://github.com/laravel/framework.git",
+      "category": "crlf_attributes",
+      "language": "PHP",
+      "size_mb_est": 200,
+      "smoke": false,
+      "traits": ["export-ignore", "gitattributes", "many-merges"]
+    },
+    {
+      "slug": "PowerShell/PowerShell",
+      "url": "https://github.com/PowerShell/PowerShell.git",
+      "category": "crlf_attributes",
+      "language": "C#",
+      "size_mb_est": 260,
+      "smoke": false,
+      "traits": ["crlf", "gitattributes", "cross-platform"]
+    },
+    {
+      "slug": "symfony/symfony",
+      "url": "https://github.com/symfony/symfony.git",
+      "category": "crlf_attributes",
+      "language": "PHP",
+      "size_mb_est": 380,
+      "smoke": false,
+      "traits": ["export-ignore", "gitattributes", "many-merges"]
+    },
+    {
+      "slug": "microsoft/PowerToys",
+      "url": "https://github.com/microsoft/PowerToys.git",
+      "category": "crlf_attributes",
+      "language": "C#",
+      "size_mb_est": 480,
+      "smoke": false,
+      "traits": ["crlf", "gitattributes", "windows"]
+    },
+    {
+      "slug": "dotnet/runtime",
+      "url": "https://github.com/dotnet/runtime.git",
+      "category": "crlf_attributes",
+      "language": "C#",
+      "size_mb_est": 1250,
+      "smoke": false,
+      "traits": ["crlf", "gitattributes", "large-monorepo"]
+    },
+
+    {
+      "slug": "Byron/gitoxide",
+      "url": "https://github.com/Byron/gitoxide.git",
+      "category": "submodules_gitlinks",
+      "language": "Rust",
+      "size_mb_est": 110,
+      "smoke": true,
+      "traits": ["gitattributes", "submodules", "git-edge-fixtures"]
+    },
+    {
+      "slug": "obsproject/obs-studio",
+      "url": "https://github.com/obsproject/obs-studio.git",
+      "category": "submodules_gitlinks",
+      "language": "C",
+      "size_mb_est": 230,
+      "smoke": false,
+      "traits": ["submodules", "gitlinks", "gitattributes"]
+    },
+    {
+      "slug": "protocolbuffers/protobuf",
+      "url": "https://github.com/protocolbuffers/protobuf.git",
+      "category": "submodules_gitlinks",
+      "language": "C++",
+      "size_mb_est": 360,
+      "smoke": false,
+      "traits": ["submodules", "gitlinks", "gitattributes"]
+    },
+    {
+      "slug": "envoyproxy/envoy",
+      "url": "https://github.com/envoyproxy/envoy.git",
+      "category": "submodules_gitlinks",
+      "language": "C++",
+      "size_mb_est": 360,
+      "smoke": false,
+      "traits": ["submodules", "gitlinks", "deep-paths"]
+    },
+    {
+      "slug": "apache/arrow",
+      "url": "https://github.com/apache/arrow.git",
+      "category": "submodules_gitlinks",
+      "language": "C++",
+      "size_mb_est": 420,
+      "smoke": false,
+      "traits": ["submodules", "gitlinks", "polyglot"]
+    },
+    {
+      "slug": "grpc/grpc",
+      "url": "https://github.com/grpc/grpc.git",
+      "category": "submodules_gitlinks",
+      "language": "C++",
+      "size_mb_est": 480,
+      "smoke": false,
+      "traits": ["submodules", "many-gitlinks", "gitattributes"]
+    },
+    {
+      "slug": "espressif/esp-idf",
+      "url": "https://github.com/espressif/esp-idf.git",
+      "category": "submodules_gitlinks",
+      "language": "C",
+      "size_mb_est": 720,
+      "smoke": false,
+      "traits": ["many-submodules", "gitlinks", "tags"]
+    },
+    {
+      "slug": "PX4/PX4-Autopilot",
+      "url": "https://github.com/PX4/PX4-Autopilot.git",
+      "category": "submodules_gitlinks",
+      "language": "C++",
+      "size_mb_est": 760,
+      "smoke": false,
+      "traits": ["many-submodules", "gitlinks", "many-merges"]
+    },
+    {
+      "slug": "qemu/qemu",
+      "url": "https://github.com/qemu/qemu.git",
+      "category": "submodules_gitlinks",
+      "language": "C",
+      "size_mb_est": 920,
+      "smoke": false,
+      "traits": ["submodules", "mailmap", "signed-tags", "many-merges"]
+    },
+    {
+      "slug": "ClickHouse/ClickHouse",
+      "url": "https://github.com/ClickHouse/ClickHouse.git",
+      "category": "submodules_gitlinks",
+      "language": "C++",
+      "size_mb_est": 1200,
+      "smoke": false,
+      "traits": ["massive-submodules", "gitlinks", "many-merges"]
+    },
+    {
+      "slug": "pytorch/pytorch",
+      "url": "https://github.com/pytorch/pytorch.git",
+      "category": "submodules_gitlinks",
+      "language": "Python",
+      "size_mb_est": 1250,
+      "smoke": false,
+      "traits": ["many-submodules", "gitlinks", "gitattributes"]
+    },
+    {
+      "slug": "rust-lang/rust",
+      "url": "https://github.com/rust-lang/rust.git",
+      "category": "submodules_gitlinks",
+      "language": "Rust",
+      "size_mb_est": 1550,
+      "smoke": false,
+      "traits": ["submodules", "gitlinks", "deep-history", "many-merges"]
+    },
+
+    {
+      "slug": "github/gitignore",
+      "url": "https://github.com/github/gitignore.git",
+      "category": "exotic_paths_refs",
+      "language": "Text",
+      "size_mb_est": 8,
+      "smoke": false,
+      "traits": ["spaces-in-paths", "many-merges"]
+    },
+    {
+      "slug": "ohmyzsh/ohmyzsh",
+      "url": "https://github.com/ohmyzsh/ohmyzsh.git",
+      "category": "exotic_paths_refs",
+      "language": "Shell",
+      "size_mb_est": 30,
+      "smoke": true,
+      "traits": ["unicode", "symlinks", "spaces-in-paths"]
+    },
+    {
+      "slug": "EbookFoundation/free-programming-books",
+      "url": "https://github.com/EbookFoundation/free-programming-books.git",
+      "category": "exotic_paths_refs",
+      "language": "Markdown",
+      "size_mb_est": 35,
+      "smoke": false,
+      "traits": ["unicode-paths", "cjk-arabic-cyrillic"]
+    },
+    {
+      "slug": "CyC2018/CS-Notes",
+      "url": "https://github.com/CyC2018/CS-Notes.git",
+      "category": "exotic_paths_refs",
+      "language": "Markdown",
+      "size_mb_est": 125,
+      "smoke": false,
+      "traits": ["cjk-paths", "spaces-in-paths", "images"]
+    },
+    {
+      "slug": "harfbuzz/harfbuzz",
+      "url": "https://github.com/harfbuzz/harfbuzz.git",
+      "category": "exotic_paths_refs",
+      "language": "C++",
+      "size_mb_est": 190,
+      "smoke": false,
+      "traits": ["unicode-tests", "binary-fonts", "gitattributes"]
+    },
+    {
+      "slug": "neovim/neovim",
+      "url": "https://github.com/neovim/neovim.git",
+      "category": "exotic_paths_refs",
+      "language": "C",
+      "size_mb_est": 260,
+      "smoke": false,
+      "traits": ["unicode-fixtures", "symlinks", "mailmap"]
+    },
+    {
+      "slug": "bitcoin/bitcoin",
+      "url": "https://github.com/bitcoin/bitcoin.git",
+      "category": "exotic_paths_refs",
+      "language": "C++",
+      "size_mb_est": 310,
+      "smoke": false,
+      "traits": ["signed-tags", "mailmap", "subtree-merges"]
+    },
+    {
+      "slug": "vim/vim",
+      "url": "https://github.com/vim/vim.git",
+      "category": "exotic_paths_refs",
+      "language": "C",
+      "size_mb_est": 320,
+      "smoke": false,
+      "traits": ["non-utf8", "many-tags", "gitattributes"]
+    },
+    {
+      "slug": "systemd/systemd",
+      "url": "https://github.com/systemd/systemd.git",
+      "category": "exotic_paths_refs",
+      "language": "C",
+      "size_mb_est": 340,
+      "smoke": false,
+      "traits": ["mailmap", "symlinks", "deep-paths", "octopus-merges"]
+    },
+    {
+      "slug": "ruby/ruby",
+      "url": "https://github.com/ruby/ruby.git",
+      "category": "exotic_paths_refs",
+      "language": "C",
+      "size_mb_est": 460,
+      "smoke": false,
+      "traits": ["non-utf8", "symlinks", "mailmap", "gitattributes"]
+    },
+    {
+      "slug": "unicode-org/icu",
+      "url": "https://github.com/unicode-org/icu.git",
+      "category": "exotic_paths_refs",
+      "language": "C++",
+      "size_mb_est": 460,
+      "smoke": false,
+      "traits": ["unicode-data", "deep-paths", "gitattributes"]
+    },
+    {
+      "slug": "FFmpeg/FFmpeg",
+      "url": "https://github.com/FFmpeg/FFmpeg.git",
+      "category": "exotic_paths_refs",
+      "language": "C",
+      "size_mb_est": 470,
+      "smoke": false,
+      "traits": ["mailmap", "signed-tags", "complex-merges"]
+    },
+    {
+      "slug": "Kitware/CMake",
+      "url": "https://github.com/Kitware/CMake.git",
+      "category": "exotic_paths_refs",
+      "language": "C++",
+      "size_mb_est": 480,
+      "smoke": false,
+      "traits": ["spaces-in-paths", "symlinks", "export-ignore", "crlf-tests"]
+    },
+    {
+      "slug": "perl/perl5",
+      "url": "https://github.com/perl/perl5.git",
+      "category": "exotic_paths_refs",
+      "language": "Perl",
+      "size_mb_est": 560,
+      "smoke": false,
+      "traits": ["non-utf8", "mailmap", "symlinks", "deep-history"]
+    },
+    {
+      "slug": "python/cpython",
+      "url": "https://github.com/python/cpython.git",
+      "category": "exotic_paths_refs",
+      "language": "Python",
+      "size_mb_est": 680,
+      "smoke": false,
+      "traits": ["non-utf8-tests", "mailmap", "symlinks", "gitattributes"]
+    },
+    {
+      "slug": "emacs-mirror/emacs",
+      "url": "https://github.com/emacs-mirror/emacs.git",
+      "category": "exotic_paths_refs",
+      "language": "C",
+      "size_mb_est": 920,
+      "smoke": false,
+      "traits": ["non-utf8", "mailmap", "symlinks", "deep-history"]
+    },
+
+    {
+      "slug": "JetBrains/JetBrainsMono",
+      "url": "https://github.com/JetBrains/JetBrainsMono.git",
+      "category": "binary_delta_stress",
+      "language": "Python",
+      "size_mb_est": 120,
+      "smoke": true,
+      "traits": ["binary-fonts", "delta-chains"]
+    },
+    {
+      "slug": "simple-icons/simple-icons",
+      "url": "https://github.com/simple-icons/simple-icons.git",
+      "category": "binary_delta_stress",
+      "language": "JavaScript",
+      "size_mb_est": 130,
+      "smoke": false,
+      "traits": ["wide-trees", "svg-assets", "high-churn"]
+    },
+    {
+      "slug": "twitter/twemoji",
+      "url": "https://github.com/twitter/twemoji.git",
+      "category": "binary_delta_stress",
+      "language": "JavaScript",
+      "size_mb_est": 160,
+      "smoke": false,
+      "traits": ["binary-pngs", "wide-trees"]
+    },
+    {
+      "slug": "mermaid-js/mermaid",
+      "url": "https://github.com/mermaid-js/mermaid.git",
+      "category": "binary_delta_stress",
+      "language": "TypeScript",
+      "size_mb_est": 210,
+      "smoke": false,
+      "traits": ["binary-snapshots", "many-merges"]
+    },
+    {
+      "slug": "tesseract-ocr/tessdata_fast",
+      "url": "https://github.com/tesseract-ocr/tessdata_fast.git",
+      "category": "binary_delta_stress",
+      "language": "Binary",
+      "size_mb_est": 220,
+      "smoke": false,
+      "traits": ["large-binary-blobs"]
+    },
+    {
+      "slug": "FontAwesome/Font-Awesome",
+      "url": "https://github.com/FontAwesome/Font-Awesome.git",
+      "category": "binary_delta_stress",
+      "language": "JavaScript",
+      "size_mb_est": 260,
+      "smoke": false,
+      "traits": ["binary-fonts", "wide-trees", "delta-chains"]
+    },
+    {
+      "slug": "google/material-design-icons",
+      "url": "https://github.com/google/material-design-icons.git",
+      "category": "binary_delta_stress",
+      "language": "Binary",
+      "size_mb_est": 420,
+      "smoke": false,
+      "traits": ["massive-asset-tree", "binary-pngs"]
+    },
+    {
+      "slug": "opencv/opencv",
+      "url": "https://github.com/opencv/opencv.git",
+      "category": "binary_delta_stress",
+      "language": "C++",
+      "size_mb_est": 520,
+      "smoke": false,
+      "traits": ["binary-test-data", "gitattributes"]
+    },
+    {
+      "slug": "kamranahmedse/developer-roadmap",
+      "url": "https://github.com/kamranahmedse/developer-roadmap.git",
+      "category": "binary_delta_stress",
+      "language": "TypeScript",
+      "size_mb_est": 950,
+      "smoke": false,
+      "traits": ["binary-pdfs-images", "delta-chains"]
+    },
+    {
+      "slug": "mrdoob/three.js",
+      "url": "https://github.com/mrdoob/three.js.git",
+      "category": "binary_delta_stress",
+      "language": "JavaScript",
+      "size_mb_est": 1400,
+      "smoke": false,
+      "traits": ["binary-3d-textures", "large-packs"]
+    },
+    {
+      "slug": "godotengine/godot",
+      "url": "https://github.com/godotengine/godot.git",
+      "category": "binary_delta_stress",
+      "language": "C++",
+      "size_mb_est": 1500,
+      "smoke": false,
+      "traits": ["binary-assets", "large-history", "gitattributes"]
+    },
+    {
+      "slug": "fz139/vigruzki",
+      "url": "https://github.com/fz139/vigruzki.git",
+      "category": "binary_delta_stress",
+      "language": "Data",
+      "size_mb_est": 1600,
+      "smoke": false,
+      "traits": ["pathological-delta-chains", "append-only-large-files"]
+    },
+
+    {
+      "slug": "pallets/flask",
+      "url": "https://github.com/pallets/flask.git",
+      "category": "mainstream_polyglot",
+      "language": "Python",
+      "size_mb_est": 18,
+      "smoke": false,
+      "traits": ["clean-python", "tags", "merges"]
+    },
+    {
+      "slug": "BurntSushi/ripgrep",
+      "url": "https://github.com/BurntSushi/ripgrep.git",
+      "category": "mainstream_polyglot",
+      "language": "Rust",
+      "size_mb_est": 22,
+      "smoke": false,
+      "traits": ["rust", "gitattributes", "tags"]
+    },
+    {
+      "slug": "tokio-rs/tokio",
+      "url": "https://github.com/tokio-rs/tokio.git",
+      "category": "mainstream_polyglot",
+      "language": "Rust",
+      "size_mb_est": 65,
+      "smoke": true,
+      "traits": ["rust-workspace", "tags", "merges"]
+    },
+    {
+      "slug": "vuejs/core",
+      "url": "https://github.com/vuejs/core.git",
+      "category": "mainstream_polyglot",
+      "language": "TypeScript",
+      "size_mb_est": 70,
+      "smoke": false,
+      "traits": ["typescript-monorepo", "tags"]
+    },
+    {
+      "slug": "Homebrew/brew",
+      "url": "https://github.com/Homebrew/brew.git",
+      "category": "mainstream_polyglot",
+      "language": "Ruby",
+      "size_mb_est": 130,
+      "smoke": false,
+      "traits": ["ruby", "symlinks", "many-merges"]
+    },
+    {
+      "slug": "redis/redis",
+      "url": "https://github.com/redis/redis.git",
+      "category": "mainstream_polyglot",
+      "language": "C",
+      "size_mb_est": 150,
+      "smoke": false,
+      "traits": ["c", "tags", "merges"]
+    },
+    {
+      "slug": "scikit-learn/scikit-learn",
+      "url": "https://github.com/scikit-learn/scikit-learn.git",
+      "category": "mainstream_polyglot",
+      "language": "Python",
+      "size_mb_est": 160,
+      "smoke": false,
+      "traits": ["python", "mailmap", "gitattributes"]
+    },
+    {
+      "slug": "astral-sh/ruff",
+      "url": "https://github.com/astral-sh/ruff.git",
+      "category": "mainstream_polyglot",
+      "language": "Rust",
+      "size_mb_est": 170,
+      "smoke": false,
+      "traits": ["rust", "snapshot-tests", "high-velocity"]
+    },
+    {
+      "slug": "prometheus/prometheus",
+      "url": "https://github.com/prometheus/prometheus.git",
+      "category": "mainstream_polyglot",
+      "language": "Go",
+      "size_mb_est": 190,
+      "smoke": false,
+      "traits": ["go", "tags", "merges"]
+    },
+    {
+      "slug": "denoland/deno",
+      "url": "https://github.com/denoland/deno.git",
+      "category": "mainstream_polyglot",
+      "language": "Rust",
+      "size_mb_est": 220,
+      "smoke": false,
+      "traits": ["rust", "typescript", "merges"]
+    },
+    {
+      "slug": "ggerganov/llama.cpp",
+      "url": "https://github.com/ggerganov/llama.cpp.git",
+      "category": "mainstream_polyglot",
+      "language": "C++",
+      "size_mb_est": 220,
+      "smoke": false,
+      "traits": ["cpp", "high-velocity", "merges"]
+    },
+    {
+      "slug": "apache/kafka",
+      "url": "https://github.com/apache/kafka.git",
+      "category": "mainstream_polyglot",
+      "language": "Java",
+      "size_mb_est": 260,
+      "smoke": false,
+      "traits": ["java", "deep-paths", "gitattributes"]
+    },
+    {
+      "slug": "django/django",
+      "url": "https://github.com/django/django.git",
+      "category": "mainstream_polyglot",
+      "language": "Python",
+      "size_mb_est": 310,
+      "smoke": false,
+      "traits": ["python", "deep-history", "gitattributes"]
+    },
+    {
+      "slug": "facebook/react",
+      "url": "https://github.com/facebook/react.git",
+      "category": "mainstream_polyglot",
+      "language": "JavaScript",
+      "size_mb_est": 310,
+      "smoke": false,
+      "traits": ["javascript", "merges", "tags"]
+    },
+    {
+      "slug": "spring-projects/spring-framework",
+      "url": "https://github.com/spring-projects/spring-framework.git",
+      "category": "mainstream_polyglot",
+      "language": "Java",
+      "size_mb_est": 320,
+      "smoke": false,
+      "traits": ["java", "deep-package-trees", "gitattributes"]
+    },
+    {
+      "slug": "duckdb/duckdb",
+      "url": "https://github.com/duckdb/duckdb.git",
+      "category": "mainstream_polyglot",
+      "language": "C++",
+      "size_mb_est": 350,
+      "smoke": false,
+      "traits": ["cpp", "many-merges", "gitattributes"]
+    },
+    {
+      "slug": "sqlite/sqlite",
+      "url": "https://github.com/sqlite/sqlite.git",
+      "category": "mainstream_polyglot",
+      "language": "C",
+      "size_mb_est": 360,
+      "smoke": false,
+      "traits": ["c", "deep-history", "mirror"]
+    },
+    {
+      "slug": "openssl/openssl",
+      "url": "https://github.com/openssl/openssl.git",
+      "category": "mainstream_polyglot",
+      "language": "C",
+      "size_mb_est": 360,
+      "smoke": false,
+      "traits": ["c", "signed-tags", "mailmap", "branches"]
+    },
+    {
+      "slug": "moby/moby",
+      "url": "https://github.com/moby/moby.git",
+      "category": "mainstream_polyglot",
+      "language": "Go",
+      "size_mb_est": 370,
+      "smoke": false,
+      "traits": ["go", "many-merges", "gitattributes"]
+    },
+    {
+      "slug": "rails/rails",
+      "url": "https://github.com/rails/rails.git",
+      "category": "mainstream_polyglot",
+      "language": "Ruby",
+      "size_mb_est": 380,
+      "smoke": false,
+      "traits": ["ruby", "deep-history", "many-merges"]
+    },
+    {
+      "slug": "huggingface/transformers",
+      "url": "https://github.com/huggingface/transformers.git",
+      "category": "mainstream_polyglot",
+      "language": "Python",
+      "size_mb_est": 380,
+      "smoke": false,
+      "traits": ["python", "wide-trees", "high-velocity"]
+    },
+    {
+      "slug": "golang/go",
+      "url": "https://github.com/golang/go.git",
+      "category": "mainstream_polyglot",
+      "language": "Go",
+      "size_mb_est": 470,
+      "smoke": false,
+      "traits": ["go", "deep-history", "gitattributes"]
+    },
+    {
+      "slug": "postgres/postgres",
+      "url": "https://github.com/postgres/postgres.git",
+      "category": "mainstream_polyglot",
+      "language": "C",
+      "size_mb_est": 520,
+      "smoke": false,
+      "traits": ["c", "30yr-history", "gitattributes"]
+    },
+    {
+      "slug": "dotnet/roslyn",
+      "url": "https://github.com/dotnet/roslyn.git",
+      "category": "mainstream_polyglot",
+      "language": "C#",
+      "size_mb_est": 820,
+      "smoke": false,
+      "traits": ["csharp", "crlf", "gitattributes"]
+    },
+    {
+      "slug": "microsoft/vscode",
+      "url": "https://github.com/microsoft/vscode.git",
+      "category": "mainstream_polyglot",
+      "language": "TypeScript",
+      "size_mb_est": 980,
+      "smoke": false,
+      "traits": ["typescript", "deep-history", "gitattributes"]
+    },
+    {
+      "slug": "nodejs/node",
+      "url": "https://github.com/nodejs/node.git",
+      "category": "mainstream_polyglot",
+      "language": "JavaScript",
+      "size_mb_est": 1100,
+      "smoke": false,
+      "traits": ["javascript", "cpp", "mailmap", "gitattributes"]
+    },
+    {
+      "slug": "kubernetes/kubernetes",
+      "url": "https://github.com/kubernetes/kubernetes.git",
+      "category": "mainstream_polyglot",
+      "language": "Go",
+      "size_mb_est": 1350,
+      "smoke": false,
+      "traits": ["go", "massive-tree", "many-merges"]
+    },
+    {
+      "slug": "microsoft/TypeScript",
+      "url": "https://github.com/microsoft/TypeScript.git",
+      "category": "mainstream_polyglot",
+      "language": "TypeScript",
+      "size_mb_est": 1850,
+      "smoke": false,
+      "traits": ["typescript", "massive-baselines", "crlf"]
+    }
+  ]
+}

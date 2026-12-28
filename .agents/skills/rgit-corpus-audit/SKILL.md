@@ -1,0 +1,115 @@
+---
+name: rgit-corpus-audit
+description: Run Boat-powered real-world multi-repo differential audits of release rgit against git 2.56.1 (ppa:git-core/ppa) across 82 stratified public GitHub repositories (read/storage checks, 50-commit apply+commit replay, and 15 real 2-parent merge-tree checks). Use for explicit corpus parity sweeps, smoke tests, or post-wave re-verification, not routine CI.
+---
+
+# Real-World Multi-Repo Corpus Differential Audit
+
+Run a clean-room differential audit of release `rgit` against **`git version 2.56.1`** (`ppa:git-core/ppa`) across 82 curated public GitHub repositories stratified by category (`crlf_attributes`, `submodules_gitlinks`, `exotic_paths_refs`, `binary_delta_stress`, `mainstream_polyglot`).
+
+- **Oracle:** `git version 2.56.1` (strictly enforced at startup; stock Ubuntu `2.43.0` is refused; no `gix`).
+- **Clean-room:** C Git (`git/git`) is excluded from the corpus. All ephemeral clones and run outputs stay under ignored `.local/corpus-audit/results/<run-id>/`.
+- **Fleet cap:** `<= 10` Boat `small` sandboxes (2 vCPU / 4 GB RAM / 79 GB disk), 2 worker threads per sandbox, immediate per-repo disk cleanup after each repo.
+
+## Files
+
+- [corpus_manifest.json](scripts/corpus_manifest.json) — 82 stratified public GitHub repos (~36.2 GB total, 5 `smoke: true` repos covering all 5 categories).
+- [corpus_audit_shard.py](scripts/corpus_audit_shard.py) — Per-sandbox shard runner with deterministic LPT bin-packing by `size_mb_est`, 12 differential check suites, append-only JSONL logging (`run_id`-tagged), immediate cleanup, and `--resume`.
+- [aggregate_corpus.py](scripts/aggregate_corpus.py) — Merges `shard_*` JSONL outputs, filters stale bugs from superseded repo runs, deduplicates into root-cause clusters by `(check, signature)`, and writes `corpus-summary.{md,json}`.
+
+## Phase 1: Build Golden Base Sandbox (1 `small` sandbox)
+
+Create **one** Boat `small` sandbox (`type: "small"`), push this thread's `rgit` workspace (`push_workspace` -> `/home/user/rgit`), then run detached:
+
+```bash
+set -euo pipefail
+
+# 1. Install git 2.56.1 from ppa:git-core/ppa (~35s) — NEVER use stock Ubuntu 2.43.0
+sudo apt-get update -qq
+sudo apt-get install -y -qq software-properties-common build-essential pkg-config libssl-dev zlib1g-dev curl ca-certificates
+sudo add-apt-repository -y ppa:git-core/ppa
+sudo apt-get update -qq
+sudo apt-get install -y -qq git
+git --version | grep -q "^git version 2\.56\.1"
+
+# 2. Ensure pinned Rust 1.100.1 toolchain (Boat preinstalls rustup under /usr/local/cargo)
+if ! command -v rustup >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
+rustup toolchain install 1.100.1 --profile minimal
+rustup default 1.100.1
+rustc --version
+
+# 3. Build release rgit (CARGO_BUILD_JOBS=1 fits comfortably in 4 GB RAM)
+cd /home/user/rgit
+CARGO_BUILD_JOBS=1 cargo build --release --locked -p rgit-cli --bin rgit
+sudo cp /home/user/rgit/target/release/rgit /usr/local/bin/rgit
+/usr/local/bin/rgit --version
+
+# 4. Stage audit harness & clean cargo build scratch
+mkdir -p /home/user/corpus-audit /tmp/corpus-audit-out /tmp/corpus-audit-work
+cp /home/user/rgit/.agents/skills/rgit-corpus-audit/scripts/{corpus_manifest.json,corpus_audit_shard.py,aggregate_corpus.py} /home/user/corpus-audit/
+chmod +x /home/user/corpus-audit/*.py
+rm -rf /home/user/rgit/target
+
+# 5. Verify golden base health & free disk
+git --version && rgit --version && df -h /
+```
+
+Once verified, call **`stop_sandbox`** on the golden base. It becomes a warm snapshot that forks in `< 15s`.
+
+## Phase 2: Fan-Out via `fork_sandbox`
+
+### Option A: 1-Sandbox Smoke Test (5 repos, ~2 min)
+
+Fork 1 `small` sandbox from the stopped golden base and run detached:
+
+```bash
+mkdir -p /tmp/corpus-audit-out /tmp/corpus-audit-work
+rm -rf /tmp/corpus-audit-out/* /tmp/corpus-audit-work/*
+python3 /home/user/corpus-audit/corpus_audit_shard.py \
+  --manifest /home/user/corpus-audit/corpus_manifest.json \
+  --smoke-only \
+  --shard 0 --num-shards 1 --workers 2 \
+  --rgit /usr/local/bin/rgit \
+  --out-dir /tmp/corpus-audit-out \
+  --work-dir /tmp/corpus-audit-work
+```
+
+### Option B: Full 10-Sandbox Fleet (82 repos, 8–9 repos/shard, ~30–40 min)
+
+Fork 10 `small` sandboxes from the stopped golden base. On shard `K` (`0..9`), run detached:
+
+```bash
+mkdir -p /tmp/corpus-audit-out /tmp/corpus-audit-work
+rm -rf /tmp/corpus-audit-out/* /tmp/corpus-audit-work/*
+python3 /home/user/corpus-audit/corpus_audit_shard.py \
+  --manifest /home/user/corpus-audit/corpus_manifest.json \
+  --shard "$K" --num-shards 10 --workers 2 \
+  --rgit /usr/local/bin/rgit \
+  --replay-commits 50 \
+  --merge-samples 15 \
+  --cmd-timeout 300 \
+  --out-dir /tmp/corpus-audit-out \
+  --work-dir /tmp/corpus-audit-work
+```
+
+Delete each worker sandbox as soon as its shard finishes and its `/tmp/corpus-audit-out/shard_<K>_{meta.json,results.jsonl,bugs.jsonl}` files are downloaded locally.
+
+## Phase 3: TTL Roll Procedure (If a Shard Approaches Sandbox TTL)
+
+1. Download `/tmp/corpus-audit-out/shard_<K>_{meta.json,results.jsonl,bugs.jsonl}` from the expiring sandbox.
+2. Delete the expiring sandbox and `fork_sandbox` a fresh replacement from the stopped golden base.
+3. Upload the partial `shard_<K>_*.jsonl` files into `/tmp/corpus-audit-out/` and re-launch with `--resume`.
+
+## Phase 4: Aggregate & Report
+
+Save all shard outputs into `.local/corpus-audit/results/<run-id>/` and run:
+
+```bash
+python3 .agents/skills/rgit-corpus-audit/scripts/aggregate_corpus.py \
+  --input-dir .local/corpus-audit/results/<run-id>
+```
+
+Inspect `corpus-summary.md` and `corpus-summary.json`. Report exact audited repo counts, clone errors/timeouts, replay and merge-tree pass rates, and deduplicated bug clusters with repro commands. Keep the stopped golden base only if planning an immediate follow-up run; otherwise delete it too.
