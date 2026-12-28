@@ -1528,10 +1528,9 @@ fn historic_modes_in_unix_only_tree_names() -> Result<(), Error> {
         );
         assert!(audit.legacy_664 && !audit.bad_mode && !audit.zero_padded);
         bytes.insert(0, b'0');
-        assert!(matches!(
-            decode_tree(&bytes, kind),
-            Err(Error::Kernel(KernelError::InvalidTreeMode))
-        ));
+        assert_eq!(decode_tree(&bytes, kind)?[0].mode, tree::TreeMode::File);
+        decode_tree_entries(&bytes, kind, Some(&mut audit))?;
+        assert!(audit.zero_padded);
     }
     Ok(())
 }
@@ -1541,8 +1540,31 @@ std::thread_local! {
     pub(crate) static DECODED_TREE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(unix)]
-fn unix_tree_entry<'a>(
+/// Historic writers included leading zeroes and extra permission bits.
+/// Interpret only the file type and owner execute bit. Keep this separate
+/// from ModeAudit, which also follows edges through unsupported file types.
+pub(crate) fn read_tree_mode(raw: &[u8]) -> Result<tree::TreeMode, KernelError> {
+    if let Ok(mode) = tree::TreeMode::parse(raw) {
+        return Ok(mode);
+    }
+    let mut mode = 0u32;
+    for &digit in raw {
+        if !matches!(digit, b'0'..=b'7') || mode > 0o17777 {
+            return Err(KernelError::InvalidTreeMode);
+        }
+        mode = mode * 8 + u32::from(digit - b'0');
+    }
+    match mode & 0o170000 {
+        0o040000 => Ok(tree::TreeMode::Tree),
+        0o100000 if mode & 0o100 != 0 => Ok(tree::TreeMode::Executable),
+        0o100000 => Ok(tree::TreeMode::File),
+        0o120000 => Ok(tree::TreeMode::Symlink),
+        0o160000 => Ok(tree::TreeMode::Gitlink),
+        _ => Err(KernelError::InvalidTreeMode),
+    }
+}
+
+fn native_tree_entry<'a>(
     rest: &mut &'a [u8],
     kind: HashKind,
     audit: Option<&mut tree::ModeAudit>,
@@ -1554,7 +1576,7 @@ fn unix_tree_entry<'a>(
     let raw = take(rest, space)?;
     let mode = match audit {
         Some(checks) => checks.inspect(raw)?,
-        None => tree::TreeMode::parse(raw)?,
+        None => read_tree_mode(raw)?,
     };
     take(rest, 1)?;
     let nul = rest
@@ -1562,9 +1584,12 @@ fn unix_tree_entry<'a>(
         .position(|&byte| byte == 0)
         .ok_or(KernelError::Truncated)?;
     let name = take(rest, nul)?;
+    #[cfg(unix)]
     if !valid_unix_component(name) {
         return Err(Error::InvalidPath(name.to_vec()));
     }
+    #[cfg(not(unix))]
+    rgit_kernel::path::validate_component(name)?;
     take(rest, 1)?;
     let oid = Oid::from_bytes(kind, take(rest, kind.byte_len())?)?;
     Ok(tree::TreeEntry { mode, name, oid })
@@ -1592,7 +1617,8 @@ fn next_tree_entry_with_audit<'a>(
             Ok(entry)
         }
         #[cfg(unix)]
-        Err(KernelError::InvalidPath) => unix_tree_entry(rest, kind, audit),
+        Err(KernelError::InvalidPath) => native_tree_entry(rest, kind, audit),
+        Err(KernelError::InvalidTreeMode) if audit.is_none() => native_tree_entry(rest, kind, None),
         Err(err) => Err(err.into()),
     }
 }
@@ -1620,6 +1646,7 @@ pub(crate) fn decode_tree(data: &[u8], kind: HashKind) -> Result<Vec<tree::TreeE
         Ok(entries) => entries,
         #[cfg(unix)]
         Err(KernelError::InvalidPath) => decode_tree_entries(data, kind, None)?,
+        Err(KernelError::InvalidTreeMode) => decode_tree_entries(data, kind, None)?,
         Err(error) => return Err(error.into()),
     };
     #[cfg(test)]

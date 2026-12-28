@@ -18,7 +18,9 @@ use crate::{
     diff::WorktreeRead,
     diff_options::{DiffAlgorithm, alignment::align_ids},
     history_filter::LogGraph,
-    inspection::{IdMap, InspectionObjects, decode_tree, store_corrupt, validate_path},
+    inspection::{
+        IdMap, InspectionObjects, decode_tree, read_tree_mode, store_corrupt, validate_path,
+    },
     log_show::Commit,
     store::commit_graph::{BitSet, WalkGraph},
 };
@@ -1978,7 +1980,7 @@ fn scan_tree_entry(
             .iter()
             .position(|&b| b == b' ')
             .ok_or(rgit_kernel::KernelError::InvalidTreeMode)?;
-        let mode = TreeMode::parse(&rest[..space])?;
+        let mode = read_tree_mode(&rest[..space])?;
         let after_space = &rest[space + 1..];
         let nul = after_space
             .iter()

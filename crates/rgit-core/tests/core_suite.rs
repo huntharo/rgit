@@ -73,4 +73,5 @@ mod wave7_worktree_apply;
 mod wave8_dag_merge_base_log_perf;
 mod wave8_merge_tree_apply_cache;
 mod wave8_show_m_rename_similarity;
+mod wave9_historic_modes_timezones;
 mod wave9_pack_archive_limits;

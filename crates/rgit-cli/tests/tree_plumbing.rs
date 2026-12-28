@@ -1025,7 +1025,9 @@ fn historic_modes_match_git_across_readers_and_worktree_updates() -> Result {
     for (hash, backend) in [("sha1", "files"), ("sha256", "reftable")] {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path();
-        let modes = ["100664", "100640", "100600", "100775", "100645"];
+        let modes = [
+            "100664", "100640", "100600", "100775", "100645", "0100644", "104755",
+        ];
         historic_topic(root, hash, backend, &modes)?;
         same(root, &["ls-tree", "topic"])?;
         same(root, &["cat-file", "-p", "topic^{tree}"])?;
@@ -1066,7 +1068,7 @@ fn historic_modes_keep_non_regular_types_distinct() -> Result {
         root,
         "sha1",
         "files",
-        &["40000", "120000", "160000", "100664"],
+        &["40000", "040000", "120000", "160000", "100664"],
     )?;
     same(root, &["ls-tree", "topic"])?;
     compare_mode_diagnostics(root)
@@ -1083,7 +1085,7 @@ fn historic_modes_fsck_preserves_the_100664_exception() -> Result {
 
 #[test]
 fn historic_modes_reject_invalid_wire_modes_before_writing() -> Result {
-    for mode in ["000000", "0100644", "040000", "140000", "100888", "104755"] {
+    for mode in ["000000", "010644", "020600", "060644", "140000", "100888"] {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path();
         historic_topic(root, "sha1", "files", &[mode])?;
