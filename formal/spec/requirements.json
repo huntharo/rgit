@@ -10522,7 +10522,7 @@
       "rust_symbol": "crates/rgit-cli/tests/wave8_dag_merge_base_log_perf.rs::skewed_criss_cross_and_octopus"
     },
     "REQ-PARITY-1135": {
-      "statement": "Overlapping a walk with graph validation preserves the eager reader’s acceptance and row results under graph file faults.",
+      "statement": "Deferred and eager graph verification agree on acceptance and row results under faults in a single graph or a split chain.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/store/commit_graph.rs::deferred_verification_agrees_with_eager_loading_under_faults"
@@ -10556,6 +10556,60 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/wave8_show_m_rename_similarity.rs::oversized_sources_cannot_hide_a_short_file_with_a_common_header"
+    },
+    "REQ-PARITY-1141": {
+      "statement": "Concurrent checksum and generation checks must discard a speculative Bloom walk on either worker failure for both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph.rs::speculative_bloom_walk_cannot_escape_failed_workers"
+    },
+    "REQ-PARITY-1142": {
+      "statement": "The last painted base must agree with the commit object before side exhaustion can end the walk.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::final_painted_base_must_match_object_parents"
+    },
+    "REQ-PARITY-1143": {
+      "statement": "A triggered directory relocation follows the nearest established mapping for nested additions in either merge order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_merge_tree_apply_cache.rs::most_specific_directory_move_wins_below_a_triggered_parent"
+    },
+    "REQ-PARITY-1144": {
+      "statement": "Same-path edits without TREE or with an untracked cache read one planning snapshot and check its rows once as siblings grow.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave8_merge_tree_apply_cache.rs::full_index_edits_reuse_the_checked_preimage"
+    },
+    "REQ-PARITY-1145": {
+      "statement": "Size filtering preserves the early eligible rename source when numerous shorter candidates share its only matching seed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_show_m_rename_similarity.rs::eligible_smaller_sources_do_not_displace_an_earlier_match"
+    },
+    "REQ-PARITY-1146": {
+      "statement": "Combined raw output, summary colors, repeated directory parameters and ordered patch selectors compose like Git show.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_show_m_rename_similarity.rs::show_output_options_compose_in_argument_order"
+    },
+    "REQ-PARITY-1147": {
+      "statement": "Multiple show revisions preserve annotations for a shared target and concatenate raw blob bytes without separators.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_show_m_rename_similarity.rs::show_keeps_annotated_objects_and_unframed_blob_bytes"
+    },
+    "REQ-PARITY-1148": {
+      "statement": "A manual merge resolution remains visible in remerge patches requested with binary output or directory statistics.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_show_m_rename_similarity.rs::remerge_keeps_directory_statistics_and_binary_patches"
+    },
+    "REQ-PARITY-1149": {
+      "statement": "Decorated multi-revision show visits the available refs once as the tag set grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_show_m_rename_similarity.rs::multi_show_discovers_decorations_once"
     },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",

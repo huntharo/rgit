@@ -627,6 +627,7 @@ command.
 - With a single base, `merge-tree --write-tree` reuses a subtree ID when
   the sides agree or one matches the base. Rename detection can reopen
   changed branches and directory moves can reopen an unchanged destination.
+  A nested addition follows the nearest established directory move.
   Multiple best bases still use the virtual-base fold. In a synthetic
   conflict involving a directory move, direct and nested additions and a
   file/directory collision, Git 2.56 can drop `dst/nested/keep`. rgit keeps
@@ -643,7 +644,9 @@ command.
   ranges retain full exclusion semantics. A graph-backed `--count` can
   peel an annotated endpoint and advance the negative frontier only as
   far as the current candidate's generation. `merge-base` stops painting
-  when either side has no uncovered candidates left.
+  when either side has no uncovered candidates left. The last painted
+  base still needs a parent check. A mixed annotated and direct range
+  checks both endpoints against the commit objects.
 - Bounded `log --date-order` delays checking a parent's remaining children
   until its date reaches the front of the queue. A changed-path Bloom
   miss on a merge proves the selected path unchanged against the first
@@ -655,6 +658,10 @@ command.
   `--numstat`, `--compact-summary` and `--dirstat`. `--first-parent`
   limits comparisons while pretty formats can still print all parents.
   The last of `-m`, `-c`, `--cc` and `--remerge-diff` selects the mode.
+  Repeated directory statistics options accumulate in order. With a
+  combined diff, `--raw` reports changes against all parents and the
+  summary describes the first-parent comparison. Distinct annotated
+  tags retain their messages when they name the same commit.
 - Rename similarity counts shared bytes in Git's 107,927 span buckets,
   including collisions, before scoring and threshold checks. Only
   size-eligible sources consume the shortlist for a shared span.
