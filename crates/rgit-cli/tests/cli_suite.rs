@@ -217,6 +217,7 @@ mod w55_log_scale_mbt;
 mod wave10_cli_fuzzer_parity;
 mod wave10_gitmodules_octopus_pack;
 mod wave10_merge_apply_followups;
+mod wave11_apply_write_tree_perf;
 mod wave11_lazy_graph_lca_topo_bloom;
 mod wave20b_audit;
 mod wave21_audit;

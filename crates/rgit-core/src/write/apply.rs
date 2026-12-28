@@ -32,6 +32,8 @@ use crate::{
 
 const STATE: &[u8] = b"rgit-apply";
 const PRIVATE_HEADER: &[u8] = b"rgit apply 2\n";
+const BLOCK_HEADER: &[u8] = b"rgit apply 3\n";
+const BLOCK: usize = 4096;
 const GUARD: &[u8] = b"rgit-apply-operation";
 const INDEX_LIMIT: usize = 512 * 1024 * 1024;
 // A reversible series can touch two whole file images per patch, even
@@ -429,14 +431,7 @@ fn patch_image(view: &IndexView, hash: HashKind, after: &Tree) -> Result<Vec<u8>
         }
     }
     cache.replace_with(view, |out| {
-        // Advancing index mtime must not turn a racy unchanged row clean.
-        let racy = super::index::stat::Racy::new(Some(view.modified()), hash, None);
-        for (i, row) in view.iter().enumerate() {
-            if row.mode != 0o160000 && racy.suspects(&row.stat) {
-                let size = view.record_offset(i) + 36;
-                out[size..size + 4].fill(0);
-            }
-        }
+        super::index::stat::smudge_view(view, hash, out);
         for (path, leaf) in after {
             let offset = view.record_offset(view.lower_bound(path));
             let row = &mut out[offset..offset + 40 + hash.byte_len()];
@@ -1115,7 +1110,7 @@ impl PatchPlan {
             // the journal and as close to the first change as possible.
             let late = self.index.is_none() && !super::object::failpoint_active();
             let effects = self.effects(local, false, false, Images::shared(&self.blobs), late)?;
-            self.write_journal(&mut |bytes| state_lock.write_all(bytes))?;
+            self.write_journal(local.hash(), &mut |bytes| state_lock.write_all(bytes))?;
             state_lock.commit()?;
             published = local.git.lstat(STATE)?;
             super::failpoint("apply.journal-published")?;
@@ -1155,7 +1150,41 @@ impl PatchPlan {
     }
 
     /// Stream the journal, borrowing each image instead of copying them all.
-    fn write_journal(&self, put: &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
+    fn write_journal(
+        &self,
+        hash: HashKind,
+        put: &mut dyn FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        // In a normal indexed apply the two images dwarf the rest of
+        // the journal. Emit the same length-prefixed fields directly,
+        // without first allocating another two index-sized buffers.
+        if !self.private_images
+            && let Some((old, new)) = &self.index
+        {
+            let blocks = changed_blocks(old.as_deref().unwrap_or_default(), new, hash);
+            let mut header = self.encode_header(blocks.is_none())?;
+            let old = old.as_deref().unwrap_or_default();
+            let size = header
+                .len()
+                .saturating_add(8)
+                .saturating_add(old.len())
+                .saturating_add(new.len());
+            if size > JOURNAL_LIMIT {
+                return Err(Error::UnsupportedCapability("patch journal byte limit"));
+            }
+            if let Some(blocks) = blocks {
+                // The embedded plan contains only worktree transitions.
+                put(BLOCK_HEADER)?;
+                put(&(header.len() as u32).to_be_bytes())?;
+                put(&header)?;
+                return put(&blocks);
+            }
+            header.extend_from_slice(&(old.len() as u32).to_be_bytes());
+            put(&header)?;
+            put(old)?;
+            put(&(new.len() as u32).to_be_bytes())?;
+            return put(new);
+        }
         let plan = self.encode()?;
         if !self.private_images {
             return put(&plan);
@@ -1219,18 +1248,27 @@ impl PatchPlan {
         if let Some((before, after)) = &self.index {
             let mut lock =
                 LockFile::acquire_at(&local.git, b"index", crate::fsx::FsyncComponent::Index)?;
-            let current = read(&local.git, b"index", INDEX_LIMIT)?;
-            // Checkout publishes its planned index with the stat data of the
-            // files it installed, so its own postimage may differ there.
-            let published = current.as_deref().is_some_and(|current| {
-                current == after.as_slice()
-                    || checkout_recovery
-                        && super::index::stat::same_except_stats(current, after, local.hash())
-            });
-            if !published {
-                if &current != before {
+            // Stream the usual byte-for-byte CAS under the lock. For a
+            // replay (or a competing writer) retain the full comparison,
+            // including checkout's exception for its own installed stats.
+            let published = if !recovery
+                && before.as_ref() != Some(after)
+                && super::index::matches_index_snapshot(&local.git, before.as_deref())?
+            {
+                false
+            } else {
+                let current = read(&local.git, b"index", INDEX_LIMIT)?;
+                let published = current.as_deref().is_some_and(|current| {
+                    current == after.as_slice()
+                        || checkout_recovery
+                            && super::index::stat::same_except_stats(current, after, local.hash())
+                });
+                if !published && &current != before {
                     return Err(changed(b"index"));
                 }
+                published
+            };
+            if !published {
                 lock.write_all(after)?;
                 lock.sync_content()?;
                 write_index = true;
@@ -1297,7 +1335,7 @@ impl PatchPlan {
         })
     }
 
-    pub(super) fn encode(&self) -> Result<Vec<u8>, Error> {
+    fn encode_header(&self, indexed: bool) -> Result<Vec<u8>, Error> {
         let mut out = b"rgit apply 1\n".to_vec();
         for tree in [&self.before, &self.after] {
             put_field(&mut out, &tree.len().to_be_bytes())?;
@@ -1307,13 +1345,15 @@ impl PatchPlan {
                 put_field(&mut out, leaf.oid.as_bytes())?;
             }
         }
-        match &self.index {
-            Some((old, new)) => {
-                out.push(1);
-                put_field(&mut out, old.as_deref().unwrap_or_default())?;
-                put_field(&mut out, new)?;
-            }
-            None => out.push(0),
+        out.push(u8::from(indexed));
+        Ok(out)
+    }
+
+    pub(super) fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut out = self.encode_header(self.index.is_some())?;
+        if let Some((old, new)) = &self.index {
+            put_field(&mut out, old.as_deref().unwrap_or_default())?;
+            put_field(&mut out, new)?;
         }
         Ok(out)
     }
@@ -1419,12 +1459,102 @@ impl Effects<'_> {
     }
 }
 
+/// Index rename is atomic, so either complete image supplies the shared
+/// bytes on replay. Save both tails (including both original checksums)
+/// and both versions of every differing block. For broad edits, omitted
+/// checksums or small files use the full, self-contained v1 journal.
+fn changed_blocks(old: &[u8], new: &[u8], hash: HashKind) -> Option<Vec<u8>> {
+    let width = hash.byte_len();
+    let common = old.len().min(new.len()).checked_sub(width)? / BLOCK * BLOCK;
+    if common < 256 * 1024
+        || old.len().max(new.len()) > INDEX_LIMIT
+        || [old, new]
+            .iter()
+            .any(|b| b[b.len() - width..].iter().all(|&c| c == 0))
+    {
+        return None;
+    }
+    let limit = (common / 2).min(2 * 1024 * 1024);
+    if old.len().abs_diff(new.len()) + 2 * (BLOCK + width) > limit {
+        return None;
+    }
+    let mut out = (common as u32).to_be_bytes().to_vec();
+    put_field(&mut out, &old[common..]).ok()?;
+    put_field(&mut out, &new[common..]).ok()?;
+    for pos in (0..common).step_by(BLOCK) {
+        let before = &old[pos..pos + BLOCK];
+        let after = &new[pos..pos + BLOCK];
+        if before != after {
+            if out.len() + 4 + 2 * BLOCK > limit {
+                return None;
+            }
+            out.extend_from_slice(&(pos as u32).to_be_bytes());
+            out.extend_from_slice(before);
+            out.extend_from_slice(after);
+        }
+    }
+    Some(out)
+}
+
+/// The journal supplies the expected digests, never the current index.
+/// A modified shared byte invalidates both images even if another writer
+/// recomputed its own trailer. The normal under-lock byte CAS still follows.
+fn recover_blocks(local: &LocalRepository, mut data: &[u8]) -> Result<PatchPlan, Error> {
+    let hash = local.hash();
+    let mut plan = PatchPlan::decode(field(&mut data)?, hash)?;
+    let (size, mut data) = data.split_at_checked(4).ok_or_else(bad_journal)?;
+    let common = u32::from_be_bytes(size.try_into().map_err(|_| bad_journal())?) as usize;
+    let tails = [field(&mut data)?, field(&mut data)?];
+    if plan.index.is_some()
+        || !common.is_multiple_of(BLOCK)
+        || common > INDEX_LIMIT
+        || tails
+            .iter()
+            .any(|tail| tail.len() > INDEX_LIMIT - common || tail.len() < hash.byte_len())
+    {
+        return Err(bad_journal());
+    }
+    let mut old = read(&local.git, b"index", INDEX_LIMIT)?.ok_or_else(|| changed(b"index"))?;
+    if old.len() < common {
+        return Err(changed(b"index"));
+    }
+    old.truncate(common);
+    let mut new = old.clone();
+    let mut end = 0;
+    while !data.is_empty() {
+        let (record, rest) = data
+            .split_at_checked(4 + 2 * BLOCK)
+            .ok_or_else(bad_journal)?;
+        data = rest;
+        let pos = u32::from_be_bytes(record[..4].try_into().map_err(|_| bad_journal())?) as usize;
+        if pos < end || !pos.is_multiple_of(BLOCK) || pos >= common {
+            return Err(bad_journal());
+        }
+        end = pos + BLOCK;
+        old[pos..end].copy_from_slice(&record[4..4 + BLOCK]);
+        new[pos..end].copy_from_slice(&record[4 + BLOCK..]);
+    }
+    for (image, tail) in [&mut old, &mut new].into_iter().zip(tails) {
+        image.extend_from_slice(tail);
+        if !image.starts_with(b"DIRC")
+            || tail[tail.len() - hash.byte_len()..].iter().all(|&c| c == 0)
+        {
+            return Err(bad_journal());
+        }
+        crate::store::index::verify_checksum(image, hash)?;
+    }
+    plan.index = Some((Some(old), new));
+    Ok(plan)
+}
+
 pub(super) fn recover(local: &LocalRepository) -> Result<bool, Error> {
     let Some(saved) = read(&local.git, STATE, JOURNAL_LIMIT)? else {
         return Ok(false);
     };
     let plan = if let Some(data) = saved.strip_prefix(PRIVATE_HEADER) {
         PatchPlan::decode_images(data, local.hash())?
+    } else if let Some(data) = saved.strip_prefix(BLOCK_HEADER) {
+        recover_blocks(local, data)?
     } else {
         PatchPlan::decode(&saved, local.hash())?
     };

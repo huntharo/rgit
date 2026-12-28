@@ -116,8 +116,8 @@ impl<'a> From<&'a IndexEntry> for EntryRef<'a> {
 }
 
 /// The result of decoding file bytes.
-pub(crate) enum Decoded {
-    View(IndexView),
+pub(crate) enum Decoded<T = IndexView> {
+    View(T),
     /// An index the owned reader must finish, returned with its bytes: a
     /// sparse index whose tree rows must be expanded, or a split index whose
     /// `link` must be combined with its verified shared base.
@@ -133,6 +133,7 @@ pub(crate) struct IndexView {
     /// The index file, including its trailing checksum. A thread that still
     /// verifies the checksum shares it.
     data: Arc<Vec<u8>>,
+    prefixes: Vec<Checksum>,
     /// Expanded version 4 paths; empty otherwise.
     v4_paths: Vec<u8>,
     rows: Vec<Row>,
@@ -211,6 +212,38 @@ pub(crate) fn verify_checksum(data: &[u8], hash: HashKind) -> Result<(), Error> 
         )?;
     }
     Ok(())
+}
+
+fn checkpoint_step(len: usize) -> usize {
+    // At most 64 states, even for multi-gigabyte images.
+    len.div_ceil(64).max(256 * 1024)
+}
+
+fn fork_checksum(state: &Checksum) -> Checksum {
+    match state {
+        Checksum::Sha1(h) => Checksum::Sha1(h.clone()),
+        Checksum::Sha256(h) => Checksum::Sha256(h.clone()),
+    }
+}
+
+fn verified_prefixes(data: &[u8], hash: HashKind) -> Result<Vec<Checksum>, Error> {
+    if data.len() < PARALLEL_CHECKSUM {
+        verify_checksum(data, hash)?;
+        return Ok(Vec::new());
+    }
+    let (body, stored) = rgit_kernel::index::split_checksum(data, hash)?;
+    let mut prefixes = Vec::new();
+    if stored.as_bytes().iter().any(|&byte| byte != 0) {
+        let mut state = Checksum::new(hash);
+        let mut chunks = body.chunks_exact(checkpoint_step(data.len()));
+        for chunk in &mut chunks {
+            state.update(chunk);
+            prefixes.push(fork_checksum(&state));
+        }
+        state.update(chunks.remainder());
+        rgit_kernel::index::verify_checksum(stored, state.finish()?)?;
+    }
+    Ok(prefixes)
 }
 
 /// The checksum of an index that is already in use. Nothing derived from the
@@ -377,6 +410,7 @@ impl IndexView {
             version: 2,
             modified: SystemTime::UNIX_EPOCH,
             data: Arc::default(),
+            prefixes: Vec::new(),
             v4_paths: Vec::new(),
             rows: Vec::new(),
             fully_staged: true,
@@ -463,22 +497,84 @@ impl IndexView {
         }
     }
 
-    /// Verify the checksum, then decode.
+    /// Writers keep a bounded number of hash states from verification so a
+    /// subsequent edit need only hash from the first changed chunk onward.
     pub(crate) fn read(
         data: Vec<u8>,
         hash: HashKind,
         modified: SystemTime,
     ) -> Result<Decoded, Error> {
-        crate::store::count_work(|work| work.checked_index_decodes += 1);
-        let slot = OnceLock::new();
-        let loaded = Self::read_with(&slot, data, hash, modified, || (), |_| ()).0?;
-        Ok(match loaded {
-            Loaded::View(()) => Decoded::View(
-                slot.into_inner()
-                    .ok_or_else(|| store_corrupt("index view was not published"))?,
-            ),
-            Loaded::Sparse(bytes, _) => Decoded::Sparse(bytes),
+        Ok(match Self::read_for_update(data, hash, modified, |_| ())? {
+            Decoded::View((view, ())) => Decoded::View(view),
+            Decoded::Sparse(bytes) => Decoded::Sparse(bytes),
         })
+    }
+
+    /// Overlap pure row analysis with the checksum. No derived data or
+    /// structural errors escape until the entire original image is verified.
+    pub(crate) fn read_for_update<A>(
+        data: Vec<u8>,
+        hash: HashKind,
+        modified: SystemTime,
+        analyze: impl FnOnce(&IndexView) -> A,
+    ) -> Result<Decoded<(IndexView, A)>, Error> {
+        crate::store::count_work(|work| work.checked_index_decodes += 1);
+        let data = Arc::new(data);
+        let analyzed = std::thread::scope(|scope| -> Result<_, Error> {
+            let verify = || verified_prefixes(&data, hash);
+            let worker = if data.len() >= PARALLEL_CHECKSUM {
+                std::thread::Builder::new()
+                    .name("rgit-index-checksum".into())
+                    .spawn_scoped(scope, verify)
+                    .ok()
+            } else {
+                None
+            };
+            let result = Self::decode_parts(&data, hash, usize::MAX).map(|parts| {
+                if parts.sparse {
+                    return None;
+                }
+                let view = parts.into_view(Arc::clone(&data), hash, modified);
+                let analysis = analyze(&view);
+                Some((view, analysis))
+            });
+            let prefixes = match worker {
+                Some(handle) => handle
+                    .join()
+                    .map_err(|_| store_corrupt("index checksum thread failed"))??,
+                None => verify()?,
+            };
+            Ok(result?.map(|(mut view, analysis)| {
+                view.prefixes = prefixes;
+                (view, analysis)
+            }))
+        })?;
+        Ok(match analyzed {
+            Some(result) => Decoded::View(result),
+            None => Decoded::Sparse(Arc::unwrap_or_clone(data)),
+        })
+    }
+
+    /// Compare actual bytes, including stat smudges, before continuing a
+    /// collision-detecting checksum. A stored trailer alone cannot seed one.
+    fn updated_checksum(&self, body: &[u8]) -> Result<ObjectId, Error> {
+        if self.prefixes.is_empty() {
+            return crate::inspection::hash_bytes(self.hash, body);
+        }
+        let step = checkpoint_step(self.data.len());
+        let common = self
+            .data
+            .chunks_exact(step)
+            .zip(body.chunks_exact(step))
+            .take(self.prefixes.len())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let mut state = match common {
+            0 => Checksum::new(self.hash),
+            n => fork_checksum(&self.prefixes[n - 1]),
+        };
+        state.update(&body[common * step..]);
+        Ok(state.finish()?.into())
     }
 
     /// Decode without checking the trailing checksum.
@@ -908,11 +1004,15 @@ impl Parts {
         if self.sparse {
             return Decoded::Sparse(Arc::unwrap_or_clone(data));
         }
+        Decoded::View(self.into_view(data, hash, modified))
+    }
+
+    fn into_view(self, data: Arc<Vec<u8>>, hash: HashKind, modified: SystemTime) -> IndexView {
         let fsmonitor = crate::fsmonitor::index_token(
             data.get(self.extensions.0..self.extensions.1)
                 .unwrap_or_default(),
         );
-        Decoded::View(self.view(data, hash, modified, fsmonitor))
+        self.view(data, hash, modified, fsmonitor)
     }
 
     fn view(
@@ -927,6 +1027,7 @@ impl Parts {
             version: self.version,
             modified,
             data,
+            prefixes: Vec::new(),
             v4_paths: self.v4_paths,
             rows: self.rows,
             fully_staged: self.fully_staged,

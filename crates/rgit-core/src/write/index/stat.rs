@@ -19,6 +19,18 @@ fn view(bytes: &[u8], hash: HashKind) -> Option<IndexView> {
     }
 }
 
+/// A cache-only refresh or fixed-width patch advances the index timestamp.
+/// Clear sizes of suspect retained rows before checksumming the new image.
+pub(in crate::write) fn smudge_view(view: &IndexView, hash: HashKind, image: &mut [u8]) {
+    let racy = Racy::new(Some(view.modified()), hash, None);
+    for (i, row) in view.iter().enumerate() {
+        if row.mode != 0o160000 && racy.suspects(&row.stat) {
+            let size = view.record_offset(i) + 36;
+            image[size..size + 4].fill(0);
+        }
+    }
+}
+
 /// Replace the stat fields of selected rows in place. Every other byte,
 /// including all extensions, is preserved: none of them covers stat data.
 /// Returns `None` when nothing changes or the layout is not supported.

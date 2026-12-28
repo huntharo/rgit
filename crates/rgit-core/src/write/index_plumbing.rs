@@ -104,11 +104,11 @@ impl Repository {
         if self.config_bool("core.sparsecheckout")? != Some(true)
             && self.config_bool("index.sparse")? != Some(true)
         {
-            let view = self.read_index_view(&anchors.git)?;
-            if view.fully_staged() {
+            let index = self.read_tree_index(&anchors.git)?;
+            if index.view.fully_staged() {
                 let mut plan = self.plan_index_view(
                     &anchors,
-                    view,
+                    index,
                     super::commit::TreeInput::WriteTree { prefix, missing_ok },
                 )?;
                 self.write_planned_trees(&anchors.common, &plan)?;

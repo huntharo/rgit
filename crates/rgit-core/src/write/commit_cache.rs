@@ -1,7 +1,7 @@
 //! Incremental tree planning for an ordinary (non-split) index.
 use super::{RefAnchors, TreeBatch, TreePlan, check_index_entry};
 use crate::fsx::{Anchor, FsyncComponent};
-use crate::store::index::{IndexView, cache_tree::Cache};
+use crate::store::index::{Decoded, IndexView, cache_tree::Cache};
 use crate::write::{LockFile, branch::WorkflowError, index, object, switch};
 use crate::{Error, ObjectId, ObjectKind, Repository};
 use rgit_kernel::tree::{TreeEntry, TreeMode};
@@ -38,16 +38,73 @@ impl Refresh {
     }
 }
 
+/// The cache and its validated row ranges always travel with the view
+/// they describe. Binding is pure, so a large index can do it while the
+/// checksum thread is still running. Storage checks wait for verification.
+pub(in crate::write) struct TreeIndex {
+    pub(in crate::write) view: IndexView,
+    cache: Cache,
+    invalid: Option<Error>,
+}
+
+fn bind(view: &IndexView, hash: crate::HashKind) -> (Cache, Option<Error>) {
+    let mut invalid = None;
+    let mut cache = Cache::read(view, hash).unwrap_or_default();
+    cache.bind(view.iter().inspect(|&entry| {
+        if entry.stage != 0 {
+            invalid = Some(Error::UnmergedIndex);
+        } else if invalid.is_none() {
+            invalid = check_index_entry(entry, hash).err();
+        }
+    }));
+    (cache, invalid)
+}
+
+impl TreeIndex {
+    pub(super) fn new(view: IndexView, hash: crate::HashKind) -> Self {
+        let (cache, invalid) = bind(&view, hash);
+        Self {
+            view,
+            cache,
+            invalid,
+        }
+    }
+}
+
 impl Repository {
+    pub(in crate::write) fn read_tree_index(&self, git: &Anchor) -> Result<TreeIndex, Error> {
+        crate::write::failpoint("inspect.before-index-read")?;
+        let hash = self.object_hash();
+        let Some((bytes, modified)) = index::read_index_bytes(git)? else {
+            return Ok(TreeIndex::new(IndexView::empty(hash), hash));
+        };
+        match IndexView::read_for_update(bytes, hash, modified, |view| bind(view, hash))? {
+            Decoded::View((view, (cache, invalid))) => Ok(TreeIndex {
+                view,
+                cache,
+                invalid,
+            }),
+            Decoded::Sparse(bytes) => {
+                let view = IndexView::from_state(self.decode_index(&bytes, modified)?)?;
+                Ok(TreeIndex::new(view, hash))
+            }
+        }
+    }
+
     pub(in crate::write) fn plan_index_view(
         &self,
         anchors: &RefAnchors,
-        view: IndexView,
+        index: TreeIndex,
         input: Input<'_>,
     ) -> Result<TreePlan, Error> {
         let hash = self.object_hash();
-        if !view.fully_staged() && view.iter().any(|e| e.stage != 0) {
-            return Err(Error::UnmergedIndex);
+        let TreeIndex {
+            view,
+            mut cache,
+            invalid,
+        } = index;
+        if let Some(error) = invalid {
+            return Err(error);
         }
         let (parent, staged) = match input {
             Input::Commit { parent, staged } => (parent, staged),
@@ -61,11 +118,6 @@ impl Repository {
                 ..
             }
         );
-        for entry in view.iter() {
-            check_index_entry(entry, hash)?;
-        }
-        let mut cache = Cache::read(&view, hash).unwrap_or_default();
-        cache.bind(view.iter());
         let mut root = 0;
         if let Input::WriteTree {
             prefix: Some(path), ..
@@ -211,26 +263,14 @@ impl Repository {
             if !view.fully_staged() {
                 cache.bind(view.iter());
             }
-            let mut image = cache.replace(&view)?;
-            // A cache-only refresh advances the timestamp of old rows.
-            // For commit -a and --include, prepare_add already guarded the
-            // unchanged rows and captured fresh stats for staged content.
-            if staged.is_none() {
-                let racy = index::stat::Racy::new(Some(view.modified()), hash, None);
-                let mut smudged = false;
-                for (position, row) in view.iter().enumerate() {
-                    if row.mode != 0o160000 && racy.suspects(&row.stat) {
-                        let offset = view.record_offset(position) + 36;
-                        image[offset..offset + 4].fill(0);
-                        smudged = true;
-                    }
+            // Smudge before the one output checksum. For commit -a and
+            // --include prepare_add already guarded unchanged rows.
+            let image = cache.replace_with(&view, |image| {
+                if staged.is_none() {
+                    index::stat::smudge_view(&view, hash, image);
                 }
-                if smudged {
-                    let end = image.len() - hash.byte_len();
-                    let sum = crate::inspection::hash_bytes(hash, &image[..end])?;
-                    image[end..].copy_from_slice(sum.as_bytes());
-                }
-            }
+                Ok(())
+            })?;
             plan.refresh = Some(Refresh {
                 original: view.into_image(),
                 image,
@@ -279,6 +319,27 @@ fn check_cache(
         } else {
             Default::default()
         };
+        // Visit the name table in pack-index order. A small page cache can
+        // then serve adjacent IDs, and equal subtrees share a single probe.
+        // Never infer a child's availability from its parent's presence.
+        if !serial {
+            let mut pending: Vec<_> = cache
+                .dirs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| included[*i])
+                .filter_map(|(i, node)| node.cached.map(|(_, id)| (id.oid(), i)))
+                .filter(|(id, _)| !loose.contains(id))
+                .collect();
+            pending.sort_unstable_by_key(|&(id, _)| id);
+            for group in pending.chunk_by(|a, b| a.0 == b.0) {
+                if session.is_packed(group[0].0)? {
+                    for &(_, i) in group {
+                        covered[i] = true;
+                    }
+                }
+            }
+        }
         for i in (0..cache.dirs.len()).rev() {
             if !included[i] {
                 continue;
@@ -297,17 +358,16 @@ fn check_cache(
                 cache.dirs[i].cached = None;
                 continue;
             }
-            let local = if serial {
-                session.may_be_loose(id.oid()) && object::existing_loose(objects, &id)?
-            } else {
-                loose.contains(&id.oid())
-            };
-            if !local {
-                if session.is_packed(id.oid())? {
-                    covered[i] = true;
-                } else if !session.contains_local(id.oid())? {
-                    cache.dirs[i].cached = None;
+            if serial {
+                if session.may_be_loose(id.oid()) && object::existing_loose(objects, &id)? {
+                    continue;
                 }
+                covered[i] = session.is_packed(id.oid())?;
+            } else if loose.contains(&id.oid()) {
+                continue;
+            }
+            if !covered[i] && !session.contains_local(id.oid())? {
+                cache.dirs[i].cached = None;
             }
         }
     }
