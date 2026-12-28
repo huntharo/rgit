@@ -14,8 +14,9 @@ Gates:
               - `schedule`, `workflow_dispatch`, `ci:full` PR label, unknown
                 events, or unverifiable diffs run `full` on all three platforms
                 (Linux 1 lane, macOS 2 shards, Windows 4 balanced shards);
-              - docs-only pull requests (`docs/**` or top-level `*.md`) skip all
-                three platforms (`run=false`, all scopes `skip`);
+              - docs-and-skills-only pull requests (`docs/**`, `.agents/skills/**`,
+                or top-level `*.md`) skip all three platforms (`run=false`, all
+                scopes `skip`);
               - shared build/CI/fsx-core changes (`Cargo.toml`, `Cargo.lock`,
                 `rust-toolchain*`, `.cargo/**`, `.github/workflows/ci.yml`,
                 `scripts/ci-changed-paths.py`, `scripts/run-ci-shard.py`,
@@ -43,8 +44,9 @@ Gates:
                 files (not `cli_suite.rs` or shared support harnesses) narrow
                 Linux to `targeted` (lib/bins/doc + `core_suite` + edited CLI
                 modules) while keeping `native` macOS/Windows (+ edited modules).
-  style       Skip `Format and Clippy` on docs-only pull requests (`docs/**` or
-              top-level `*.md`). Any non-documentation path (including
+  style       Skip `Format and Clippy` on docs-and-skills-only pull requests
+              (`docs/**`, `.agents/skills/**`, or top-level `*.md`). Any
+              non-documentation path (including
               `Cargo.*`, `crates/**`, `scripts/**`, `.github/**`, `formal/**`,
               `rust-toolchain*`, `deny.toml`, `about.toml`, `licenses/**`,
               `THIRD_PARTY_LICENSES`, `.cargo/**`), `ci:full`, `push`,
@@ -157,7 +159,11 @@ ZERO_SHA = "0" * 40
 
 
 def is_docs_only(path):
-    return path.startswith("docs/") or ("/" not in path and path.endswith(".md"))
+    return (
+        path.startswith("docs/")
+        or path.startswith(".agents/skills/")
+        or ("/" not in path and path.endswith(".md"))
+    )
 
 
 def cli_test_module_for_path(path):
@@ -256,7 +262,7 @@ def decide_rust_tests(paths, event="pull_request", full_requested=False, existin
                 "macos_scope": "skip",
                 "windows_scope": "skip",
                 "extra_cli_modules": [],
-                "reason": f"all {len(paths)} changed paths are documentation (`docs/**` or top-level `*.md`)",
+                "reason": f"all {len(paths)} changed paths are documentation or agent skills (`docs/**`, `.agents/skills/**`, or top-level `*.md`)",
             }
         return {
             "run": True,
@@ -355,7 +361,7 @@ def decide(gate, paths, kernel=None):
     if gate == "style":
         code = [path for path in paths if not is_docs_only(path)]
         if not code:
-            return False, f"all {len(paths)} changed paths are documentation (`docs/**` or top-level `*.md`)", []
+            return False, f"all {len(paths)} changed paths are documentation or agent skills (`docs/**`, `.agents/skills/**`, or top-level `*.md`)", []
         return True, f"`{code[0]}` requires format, dependency audit, and Clippy checks", []
     if gate == "formal-spec":
         triggers = [
@@ -652,6 +658,10 @@ def self_test():
         # Deleting/renaming a non-existent CLI test module falls back to full Linux.
         ("pull_request", False, ["crates/rgit-cli/tests/deleted_module_does_not_exist.rs"],
          ("full", "native", "native", [])),
+        # Agent skills (including their offline audit scripts) skip Rust/Clippy/Formal/Anneal gates on PRs.
+        ("pull_request", False, [".agents/skills/rgit-corpus-audit/SKILL.md",
+                                 ".agents/skills/rgit-corpus-audit/scripts/corpus_audit_shard.py"],
+         ("skip", "skip", "skip", [])),
     ]
     for event, full_req, paths, expected in rust_scope_cases:
         plan = decide_rust_tests(paths, event=event, full_requested=full_req, existing_modules=existing_cli)

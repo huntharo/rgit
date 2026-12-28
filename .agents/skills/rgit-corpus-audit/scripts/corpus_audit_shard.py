@@ -810,7 +810,11 @@ def audit_repo(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run one shard of the rgit real-world corpus differential audit.")
-    parser.add_argument("--manifest", type=Path, default=Path("scripts/corpus-audit/corpus_manifest.json"))
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path(".agents/skills/rgit-corpus-audit/scripts/corpus_manifest.json"),
+    )
     parser.add_argument("--shard", type=int, default=0, help="0-indexed shard ID")
     parser.add_argument("--num-shards", type=int, default=1, help="Total number of shards (1..10)")
     parser.add_argument("--workers", type=int, default=2, help="Parallel repos per sandbox (default 2)")
