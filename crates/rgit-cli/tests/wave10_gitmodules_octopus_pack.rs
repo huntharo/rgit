@@ -124,3 +124,44 @@ fn inspection_keeps_path_and_file_checks() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn octopus_aligns_parents_before_adding_context() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root, hash)?;
+        // A common tail changes which repeated lines qualify as anchors
+        // in the first parent (DuckDB 858c748d). Cross the 1 KiB cut.
+        for length in [1018, 1021, 2045] {
+            let commit = |prefix: &str, parents: &[String]| -> Result<String> {
+                fs::write(
+                    root.join("file"),
+                    format!("{prefix}last\nz\n{}\n", "x".repeat(length)),
+                )?;
+                git(root, &["add", "file"])?;
+                let tree = String::from_utf8(git(root, &["write-tree"])?.stdout)?;
+                let mut args = vec!["commit-tree", tree.trim(), "-m", "snapshot"];
+                for id in parents {
+                    args.extend(["-p", id]);
+                }
+                Ok(String::from_utf8(git(root, &args)?.stdout)?
+                    .trim()
+                    .to_owned())
+            };
+            let parents = [
+                commit("a\na\na\nz\na\n", &[])?,
+                commit("second\n", &[])?,
+                commit("third\n", &[])?,
+            ];
+            let merge = commit("}\na\n}\nd\nd\nb\nb\nq\nb\nq\nq\nq\n\tc\n", &parents)?;
+            for mode in ["--cc", "-c"] {
+                same(
+                    root,
+                    &["show", mode, "--no-color", "--format=%H %P", &merge],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}

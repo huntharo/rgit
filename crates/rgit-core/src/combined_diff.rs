@@ -105,6 +105,24 @@ pub fn combined_hunks(
     combined_hunks_with_indent(parents, result, dense, context, algorithm, true)
 }
 
+// Each parent is aligned with zero context before the combined renderer
+// adds context. As in diff_options::alignment::common_tail_lines, remove
+// identical 1 KiB blocks except for the line crossing the cut. Including
+// these lines changes the frequency thresholds used for Myers matches.
+fn alignment_tail(old: &[u8], new: &[u8]) -> usize {
+    const BLOCK: usize = 1024;
+    let bytes = old
+        .rchunks_exact(BLOCK)
+        .zip(new.rchunks_exact(BLOCK))
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    old[old.len() - bytes..]
+        .split_inclusive(|&b| b == b'\n')
+        .skip(1)
+        .count()
+}
+
 fn combined_hunks_with_indent(
     parents: &[CombinedSide<'_>],
     result: &[u8],
@@ -123,12 +141,15 @@ fn combined_hunks_with_indent(
         .collect();
     for (index, old) in parent_lines.iter().enumerate() {
         let bit = 1u32 << index;
+        let tail = alignment_tail(parents[index].data, result);
+        let old = &old[..old.len() - tail];
+        let new = &result_lines[..n - tail];
         for op in crate::diff_options::alignment::align_text(
             old,
-            &result_lines,
+            new,
             algorithm,
             &[],
-            indent.then_some([old, &result_lines]),
+            indent.then_some([old, new]),
         ) {
             match op {
                 DiffOp::Equal { .. } => {}
