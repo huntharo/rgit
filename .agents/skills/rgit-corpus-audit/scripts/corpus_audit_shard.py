@@ -648,6 +648,7 @@ def audit_repo(
                 repro_cmd="printf 'HEAD\\n' | rgit pack-objects --revs -q /tmp/p",
             )
         elif r_rc == 0:
+            g_idxs = sorted(aux_dir.glob("git-revs-pack-*.idx"))
             r_idxs = sorted(aux_dir.glob("rgit-revs-pack-*.idx"))
             if not r_idxs:
                 checks["pack_objects_revs"] = {"status": "fail", "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3)}
@@ -674,6 +675,78 @@ def audit_repo(
                         gv_err,
                         repro_cmd=f"git verify-pack -s {r_idx.name} && rgit verify-pack -s {r_idx.name}",
                     )
+                elif g_idxs:
+                    # Compare the packed object sets between git's reference pack and rgit's pack
+                    gsi_rc, gsi_out, gsi_err, _, gsi_to = run_cmd(
+                        [git_bin, "show-index"],
+                        cwd=repo_dir,
+                        stdin_bytes=g_idxs[0].read_bytes(),
+                        timeout=cmd_timeout,
+                    )
+                    rsi_rc, rsi_out, rsi_err, _, rsi_to = run_cmd(
+                        [git_bin, "show-index"],
+                        cwd=repo_dir,
+                        stdin_bytes=r_idx.read_bytes(),
+                        timeout=cmd_timeout,
+                    )
+                    if gsi_to or rsi_to:
+                        checks["pack_objects_revs"] = {"status": "timeout", "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3)}
+                    elif gsi_rc != 0 or rsi_rc != 0:
+                        checks["pack_objects_revs"] = {"status": "fail", "git_sec": round(g_t, 3), "rgit_sec": round(r_t, 3), "git_rc": gsi_rc, "rgit_rc": rsi_rc}
+                        record_bug(
+                            "pack_objects_revs",
+                            "show_index_failed",
+                            rsi_rc,
+                            gsi_rc,
+                            rsi_out,
+                            gsi_out,
+                            rsi_err,
+                            gsi_err,
+                            repro_cmd="printf 'HEAD\\n' | rgit pack-objects --revs -q /tmp/p",
+                        )
+                    else:
+                        g_oids = {
+                            parts[1]
+                            for ln in gsi_out.decode("ascii", errors="ignore").splitlines()
+                            for parts in (ln.split(),)
+                            if len(parts) >= 2
+                        }
+                        r_oids = {
+                            parts[1]
+                            for ln in rsi_out.decode("ascii", errors="ignore").splitlines()
+                            for parts in (ln.split(),)
+                            if len(parts) >= 2
+                        }
+                        if g_oids != r_oids:
+                            only_g = sorted(g_oids - r_oids)[:5]
+                            only_r = sorted(r_oids - g_oids)[:5]
+                            summary_msg = (
+                                f"git_objects={len(g_oids)} rgit_objects={len(r_oids)} "
+                                f"missing_from_rgit={only_g} extra_in_rgit={only_r}"
+                            )
+                            checks["pack_objects_revs"] = {
+                                "status": "fail",
+                                "git_sec": round(g_t, 3),
+                                "rgit_sec": round(r_t, 3),
+                                "git_objects": len(g_oids),
+                                "rgit_objects": len(r_oids),
+                            }
+                            record_bug(
+                                "pack_objects_revs",
+                                "packed_object_set_mismatch",
+                                r_rc,
+                                g_rc,
+                                summary_msg.encode(),
+                                b"",
+                                repro_cmd="printf 'HEAD\\n' | rgit pack-objects --revs -q /tmp/p",
+                            )
+                        else:
+                            checks["pack_objects_revs"] = {
+                                "status": "pass",
+                                "git_sec": round(g_t, 3),
+                                "rgit_sec": round(r_t, 3),
+                                "objects": len(r_oids),
+                            }
                 else:
                     checks["pack_objects_revs"] = {
                         "status": "pass",
@@ -804,6 +877,7 @@ def audit_repo(
         cc_sampled = 0
         cc_pass = 0
         cc_fail = 0
+        cc_timeout = 0
         for m_oid in cc_candidates:
             if cc_sampled >= 5:
                 break
@@ -841,16 +915,27 @@ def audit_repo(
                 if r_to and not g_to:
                     cc_fail += 1
                     record_bug("crisscross_merge", "rgit_timeout", r_rc, g_rc, r_out, g_out, r_err, g_err, sub_id=m_oid, repro_cmd=f"rgit merge-tree --write-tree --no-messages {p1} {p2}")
+                else:
+                    cc_timeout += 1
             elif g_rc != r_rc or g_tree != r_tree:
                 cc_fail += 1
                 record_bug("crisscross_merge", "exit_code_mismatch" if g_rc != r_rc else "tree_oid_mismatch", r_rc, g_rc, r_out, g_out, r_err, g_err, sub_id=m_oid, repro_cmd=f"rgit merge-tree --write-tree --no-messages {p1} {p2}")
             else:
                 cc_pass += 1
+        if cc_sampled == 0:
+            cc_status = "skip"
+        elif cc_fail > 0:
+            cc_status = "fail"
+        elif cc_timeout > 0 and cc_pass == 0:
+            cc_status = "timeout"
+        else:
+            cc_status = "pass"
         checks["crisscross_merge"] = {
-            "status": "skip" if cc_sampled == 0 else ("pass" if cc_fail == 0 else "fail"),
+            "status": cc_status,
             "sampled": cc_sampled,
             "passed": cc_pass,
             "failed": cc_fail,
+            "timed_out": cc_timeout,
             "elapsed_sec": round(time.monotonic() - t_cc0, 3),
         }
 
@@ -864,8 +949,10 @@ def audit_repo(
         oct_oids = [ln.strip() for ln in out_oct.decode("ascii", errors="ignore").splitlines() if ln.strip()]
         oct_pass = 0
         oct_fail = 0
+        oct_timeout = 0
         for o_oid in oct_oids:
             ok_this = True
+            timed_out_this = False
             for sub_args in (
                 ["show", "--cc", "--no-color", "--format=%H %P", o_oid],
                 ["log", "-n", "1", "-m", "--stat", "--no-color", "--format=%H", o_oid],
@@ -876,24 +963,39 @@ def audit_repo(
                     if r_to and not g_to:
                         ok_this = False
                         record_bug("octopus_merge", "rgit_timeout", r_rc, g_rc, r_out, g_out, r_err, g_err, sub_id=o_oid, repro_cmd=f"rgit {' '.join(sub_args)}")
+                    else:
+                        timed_out_this = True
                 elif g_rc != r_rc or g_out != r_out:
                     ok_this = False
                     record_bug("octopus_merge", "exit_code_mismatch" if g_rc != r_rc else "stdout_mismatch", r_rc, g_rc, r_out, g_out, r_err, g_err, sub_id=o_oid, repro_cmd=f"rgit {' '.join(sub_args)}")
-            if ok_this:
-                oct_pass += 1
-            else:
+            if not ok_this:
                 oct_fail += 1
+            elif timed_out_this:
+                oct_timeout += 1
+            else:
+                oct_pass += 1
+        if not oct_oids:
+            oct_status = "skip"
+        elif oct_fail > 0:
+            oct_status = "fail"
+        elif oct_timeout > 0 and oct_pass == 0:
+            oct_status = "timeout"
+        else:
+            oct_status = "pass"
         checks["octopus_merge"] = {
-            "status": "skip" if not oct_oids else ("pass" if oct_fail == 0 else "fail"),
+            "status": oct_status,
             "sampled": len(oct_oids),
             "passed": oct_pass,
             "failed": oct_fail,
+            "timed_out": oct_timeout,
             "elapsed_sec": round(time.monotonic() - t_oct0, 3),
         }
 
         # 12) Stratified multi-starting-point forward commit replay (`rgit apply --index` + `rgit commit`)
         t_rep0 = time.monotonic()
-        rc_cnt, out_cnt, _, _, _ = run_cmd([git_bin, "rev-list", "--no-merges", "--count", "HEAD"], cwd=repo_dir, timeout=60)
+        rc_orig, out_orig, _, _, _ = run_cmd([git_bin, "rev-parse", "HEAD"], cwd=repo_dir, timeout=30)
+        orig_head = out_orig.decode("ascii", errors="ignore").strip() if rc_orig == 0 and out_orig.strip() else "HEAD"
+        rc_cnt, out_cnt, _, _, _ = run_cmd([git_bin, "rev-list", "--no-merges", "--count", orig_head], cwd=repo_dir, timeout=60)
         total_nonmerge = int(out_cnt.decode("ascii", errors="ignore").strip() or "0") if rc_cnt == 0 else 0
         if replay_windows <= 1 or total_nonmerge <= replay_commits * 2:
             skip_offsets = [0]
@@ -911,6 +1013,7 @@ def audit_repo(
         for skip_off in skip_offsets:
             # Fast topological slice without `--reverse` in rev-list (avoids full-history walk),
             # then reverse in Python for forward `(parent -> child)` chronological replay.
+            # Always query `orig_head` because previous windows mutate detached `HEAD`.
             rc_rlist, out_rlist, _, _, _ = run_cmd(
                 [
                     git_bin,
@@ -920,7 +1023,7 @@ def audit_repo(
                     f"--skip={skip_off}",
                     f"--max-count={replay_commits + 20}",
                     "--format=%H %P|%T",
-                    "HEAD",
+                    orig_head,
                 ],
                 cwd=repo_dir,
                 timeout=120,
