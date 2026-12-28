@@ -31,8 +31,49 @@ pub struct Person<'a> {
     pub zone: &'a str,
 }
 
+/// Object validation checks the spelling, not the range of hours or minutes.
+pub(crate) fn valid_timezone(zone: &[u8]) -> bool {
+    zone.len() == 5 && matches!(zone[0], b'+' | b'-') && zone[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn split_date(date: &[u8]) -> (&[u8], &[u8]) {
+    let date = date.trim_ascii();
+    let split = date
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(date.len());
+    date.split_at(split)
+}
+
+/// Git reads the initial signed decimal digits even in an old, malformed zone.
+fn numeric_zone(suffix: &[u8]) -> Option<&str> {
+    let zone = suffix.trim_ascii_start();
+    let [b'+' | b'-', b'0'..=b'9', rest @ ..] = zone else {
+        return None;
+    };
+    let len = 2 + rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    std::str::from_utf8(&zone[..len]).ok()
+}
+
 impl<'a> Person<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self, Error> {
+        Self::parse_identity(raw, false)
+    }
+
+    /// The displayed date can be absent even when the commit's Unix timestamp
+    /// is usable for ordering. Recover short zones from the unmodified header.
+    pub fn display_zone(&self) -> Option<&str> {
+        if self.zone == "+0000"
+            && !self.raw.ends_with(b"+0000")
+            && let Some(close) = self.raw.iter().position(|&b| b == b'>')
+        {
+            numeric_zone(split_date(&self.raw[close + 1..]).1)
+        } else {
+            Some(self.zone)
+        }
+    }
+
+    fn parse_identity(raw: &'a [u8], commit: bool) -> Result<Self, Error> {
         let malformed = || store_corrupt("Malformed object identity");
         let open = raw
             .iter()
@@ -43,19 +84,29 @@ impl<'a> Person<'a> {
             .position(|&byte| byte == b'>')
             .filter(|close| *close > open)
             .ok_or_else(malformed)?;
-        let date = std::str::from_utf8(raw[close + 1..].trim_ascii()).map_err(|_| malformed())?;
-        let (seconds, zone) = date.split_once(' ').ok_or_else(malformed)?;
-        if zone.len() != 5
-            || !matches!(zone.as_bytes()[0], b'+' | b'-')
-            || !zone.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+        let (seconds, suffix) = split_date(&raw[close + 1..]);
+        let zone = if let Some(zone) = suffix
+            .strip_prefix(b" ")
+            .filter(|zone| valid_timezone(zone))
         {
+            std::str::from_utf8(zone).map_err(|_| malformed())?
+        } else if commit {
+            // Existing signature consumers index four digits. Keep a safe
+            // fallback here and use the raw header for date presentation.
+            numeric_zone(suffix)
+                .filter(|zone| zone.len() >= 5 && zone.parse::<i32>().is_ok())
+                .unwrap_or("+0000")
+        } else {
             return Err(malformed());
-        }
+        };
         Ok(Self {
             raw,
             name: raw[..open].trim_ascii_end(),
             email: &raw[open + 1..close],
-            seconds: seconds.parse().map_err(|_| malformed())?,
+            seconds: std::str::from_utf8(seconds)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(malformed)?,
             zone,
         })
     }
@@ -67,11 +118,12 @@ impl<'a> Commit<'a> {
         let parents = commit_parents(data, hash)?;
         let mut lines = data.split(|&byte| byte == b'\n').skip(1 + parents.len());
         let mut person = |prefix: &[u8]| {
-            Person::parse(
+            Person::parse_identity(
                 lines
                     .next()
                     .and_then(|line| line.strip_prefix(prefix))
                     .ok_or_else(|| store_corrupt("Missing commit identity"))?,
+                true,
             )
         };
         let author = person(b"author ")?;

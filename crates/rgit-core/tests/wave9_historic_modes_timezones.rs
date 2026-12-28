@@ -73,3 +73,42 @@ fn historic_modes_are_bounded_by_type_and_path_validation() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn malformed_commit_zones_do_not_change_seconds_or_raw_identities() -> Result {
+    use rgit_core::{
+        log_show::{Commit, Person},
+        store::HashKind,
+    };
+    for hash in [HashKind::Sha1, HashKind::Sha256] {
+        let tree = "ab".repeat(hash.byte_len());
+        for zone in [
+            " +051800",
+            " +05300",
+            " -00000",
+            " +9999",
+            " -053",
+            " +01:30",
+            " +",
+            " UTC",
+            "",
+            " +1234567890123456789",
+        ] {
+            let author = format!("Old <a@b.c> 1312735823{zone}");
+            let committer = format!("New <c@d.e> 1312735824{zone}");
+            let raw = format!("tree {tree}\nauthor {author}\ncommitter {committer}\n\nbody\n");
+            let commit = Commit::parse(raw.as_bytes(), hash)?;
+            assert_eq!(commit.author.raw, author.as_bytes());
+            assert_eq!(commit.committer.raw, committer.as_bytes());
+            assert_eq!(commit.author.seconds, 1312735823);
+            assert_eq!(commit.committer.seconds, 1312735824);
+            assert_eq!(commit.message, b"body\n");
+            assert_eq!(Person::parse(author.as_bytes()).is_ok(), zone == " +9999");
+        }
+        for bad in ["missing email 42 +0000", "Bad <a@b.c> broken +0000"] {
+            let raw = format!("tree {tree}\nauthor {bad}\ncommitter B <b@b.c> 35 +0000\n\nbody\n");
+            assert!(Commit::parse(raw.as_bytes(), hash).is_err());
+        }
+    }
+    Ok(())
+}

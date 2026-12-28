@@ -136,3 +136,86 @@ fn historic_tree_walks_and_packs_keep_the_original_objects() -> Result {
     }
     Ok(())
 }
+
+fn timezone_fixture(hash: &str, author: &str, committer: &str) -> Result<tempfile::TempDir> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    git(root, &["init", "-q", "-b", "main", "--object-format", hash])?;
+    let tree = write_object(root, "tree", b"")?;
+    let raw = format!(
+        "tree {tree}\nauthor A <a@b.c> 1312735823{author}\ncommitter B <b@c.d> 1312735824{committer}\n\nhistoric\n"
+    );
+    let id = write_object(root, "commit", raw.as_bytes())?;
+    git(root, &["update-ref", "HEAD", &id])?;
+    Ok(temp)
+}
+
+#[test]
+fn rails_offset_survives_history_and_cross_implementation_commit_graphs() -> Result {
+    // Both identities in rails/rails 4cf94979 have +051800. Use different
+    // timestamps here so reading the author date into the graph would fail.
+    for hash in ["sha1", "sha256"] {
+        let fixture = timezone_fixture(hash, " +051800", " +051800")?;
+        let root = fixture.path();
+        for args in [
+            &["rev-list", "--all", "--count"][..],
+            &["log"],
+            &["log", "--format=%at %ct %an %cn %ad %cd %ai %ci %aI %cI %s"],
+            &["log", "--date=raw"],
+            &["show", "-s", "--pretty=fuller", "HEAD"],
+            &["show", "-s", "--pretty=raw", "HEAD"],
+        ] {
+            same(root, args)?;
+        }
+        compare_fsck(root, &["fsck"], 1)?;
+        compare_fsck(root, &["fsck", "--full"], 1)?;
+        compare_fsck(root, &["fsck", "--strict"], 1)?;
+        compare_fsck(root, &["fsck", "--connectivity-only"], 0)?;
+        compare_fsck(root, &["-c", "fsck.badTimezone=warn", "fsck"], 0)?;
+        compare_fsck(root, &["-c", "fsck.badTimezone=bad", "fsck"], 128)?;
+        git(root, &["commit-graph", "write", "--reachable"])?;
+        same(root, &["commit-graph", "verify"])?;
+        same(root, &["rev-list", "--all", "--count"])?;
+        fs::remove_file(root.join(".git/objects/info/commit-graph"))?;
+        let output = rgit(root, &["commit-graph", "write", "--reachable"])?;
+        assert!(output.status.success(), "{output:?}");
+        same(root, &["commit-graph", "verify"])?;
+        git(root, &["repack", "-adq"])?;
+        compare_fsck(root, &["fsck", "--full"], 1)?;
+        for (severity, status) in [("warn", 0), ("ignore", 0), ("error", 1)] {
+            git(root, &["config", "fsck.badTimezone", severity])?;
+            compare_fsck(root, &["fsck", "--full"], status)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn timezone_shape_is_checked_even_without_strict_or_a_graph() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for (author, committer, status) in [
+            (" +05300", " +0000", 1),
+            (" +0000", " -00000", 1),
+            (" +9999", " -0000", 0),
+            (" +01:30", " -053", 1),
+            (" +123456789", " +12345678901234", 1),
+            (" +0200junk", " +0000", 1),
+            (" +0000", " +", 1),
+            (" +0000", " UTC", 1),
+            ("", " +0000", 1),
+            (" +0000", "", 1),
+        ] {
+            let fixture = timezone_fixture(hash, author, committer)?;
+            let root = fixture.path();
+            same(root, &["rev-list", "--all", "--count"])?;
+            same(root, &["rev-list", "--timestamp", "--all"])?;
+            same(root, &["log", "--pretty=fuller"])?;
+            compare_fsck(root, &["fsck", "--full"], status)?;
+            same(
+                root,
+                &["log", "--format=%at|%ct|%ai|%aI|%ci|%cI|%ad|%cd|%as|%cs"],
+            )?;
+        }
+    }
+    Ok(())
+}

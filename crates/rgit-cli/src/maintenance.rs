@@ -398,6 +398,16 @@ fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
         };
         writeln!(crate::runner::Stderr, "{severity} in tree {id}: {message}")?;
     }
+    for problem in &report.commit_dates {
+        let severity = if problem.error { "error" } else { "warning" };
+        writeln!(
+            crate::runner::Stderr,
+            "{severity} in commit {}: {}: invalid author/committer line - {}",
+            problem.commit,
+            problem.message_id,
+            problem.detail
+        )?;
+    }
     for (kind, id, problem) in &report.gitmodules {
         let mut err = crate::runner::Stderr;
         let severity = if problem.error { "error" } else { "warning" };
