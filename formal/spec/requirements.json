@@ -10863,6 +10863,120 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/write/merge/lines.rs::dense_normalized_and_union_merges_preserve_whole_lines"
     },
+    "REQ-PARITY-1192": {
+      "statement": "Union joins refined conflicts without duplicating common lines in either parent order for all three conflict styles.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_merge_apply_followups.rs::union_emits_shared_context_once_after_refinement"
+    },
+    "REQ-PARITY-1193": {
+      "statement": "After an interrupted object publication, split rename destinations follow directory move policy before staging and match Git in both parent orders.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_merge_apply_followups.rs::split_rename_follows_directory_move_before_staging"
+    },
+    "REQ-PARITY-1194": {
+      "statement": "Unbalanced and high-frequency anchors retain the Git merge tree and conflict stages for the repeated-line fixtures.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_merge_apply_followups.rs::repeated_lines_do_not_swallow_remaining_histogram_matches"
+    },
+    "REQ-PARITY-1195": {
+      "statement": "Unified binary edits reject mismatched postimages before any object or file writes and replay to Git's index and worktree after all three journal cuts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_merge_apply_followups.rs::unified_binary_preflight_and_crash_replay"
+    },
+    "REQ-PARITY-1196": {
+      "statement": "Live and final-unmap APFS changes prevent a forced unified patch from replacing the mapped file or publishing its earlier edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_merge_apply_followups.rs::native_apfs_unified_binary_apply_preserves_mapped_edits"
+    },
+    "REQ-PARITY-1197": {
+      "statement": "Histogram retries visit at most nine times the original line count across all slices and the resulting script reconstructs the target.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/merge/lines.rs::repeated_line_retries_have_a_shared_linear_budget"
+    },
+    "REQ-PARITY-1198": {
+      "statement": "Forced unified UTF-16 creation and editing require both matching blob IDs and round-trip through reverse apply.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave10_merge_apply_followups.rs::forced_utf16_diff_requires_both_blob_ids_before_publication"
+    },
+    "REQ-PARITY-1199": {
+      "statement": "A NUL in the source suffix of a unified hunk header is data while NUL in a range or path is refused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave10_merge_apply_followups.rs::nul_in_function_context_is_source_data_but_not_in_ranges_or_paths"
+    },
+    "REQ-PARITY-1200": {
+      "statement": "Gitlink status and diff ignore historical URLs, submodule writes refuse them and only explicit ignore-all hides staged status changes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_gitmodules_octopus_pack.rs::historical_urls_are_inert_only_for_gitlink_inspection"
+    },
+    "REQ-PARITY-1201": {
+      "statement": "Gitlink inspection enforces module names, paths, options, size and file kind including symlink refusal on Unix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_gitmodules_octopus_pack.rs::inspection_keeps_path_and_file_checks"
+    },
+    "REQ-PARITY-1202": {
+      "statement": "Recursive checkout and fetch, submodule update and divergent gitlink merges refuse unsafe module URLs before changing refs, index or configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_gitmodules_octopus_pack.rs::recursive_transport_checkout_and_merge_validate_module_urls"
+    },
+    "REQ-PARITY-1203": {
+      "statement": "Dense and full combined patches match Git for three parents with repeated lines around common-tail boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_gitmodules_octopus_pack.rs::octopus_aligns_parents_before_adding_context"
+    },
+    "REQ-PARITY-1204": {
+      "statement": "Single-pack bitmap and walk selections with and without exclusions emit identical packs with Git-compatible depth summaries and verbose rows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_gitmodules_octopus_pack.rs::bitmap_and_walk_reuse_the_same_verified_records"
+    },
+    "REQ-PARITY-1205": {
+      "statement": "Depth-32 delta families with increasing sibling counts require one read per verified record and bounded record reads for both bitmap and graph-based packing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave10_gitmodules_octopus_pack.rs::shared_delta_bases_survive_growing_fanout"
+    },
+    "REQ-PARITY-1206": {
+      "statement": "Revision range detection distinguishes bare parent paths and dotted object names from open and symmetric ranges.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave10_cli_fuzzer_parity.rs::range_syntax_and_worktree_directories"
+    },
+    "REQ-PARITY-1207": {
+      "statement": "All 31 reduced CLI argument clusters match Git on SHA-1 and SHA-256 histories, including plain show on a merge.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::all_31_corpus_clusters"
+    },
+    "REQ-PARITY-1208": {
+      "statement": "Empty revisions fail before history output and parent paths respect the worktree boundary.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::empty_revisions_and_parent_paths"
+    },
+    "REQ-PARITY-1209": {
+      "statement": "Signed counts, skips, abbreviations, explicit show walks and single-tree diff count restrictions match Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::signed_values_and_explicit_show_walks"
+    },
+    "REQ-PARITY-1210": {
+      "statement": "Revision parsing preserves separator order and subsequent literal arguments under output masks and shell quoting.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::separator_order_and_masks"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",
