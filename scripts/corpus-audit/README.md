@@ -37,9 +37,9 @@ source "$HOME/.cargo/env"
 rustc --version
 
 # 3. Build release rgit (CARGO_BUILD_JOBS=1 fits comfortably in 4 GB RAM)
-cd /workspace/rgit
+cd /home/user/rgit
 CARGO_BUILD_JOBS=1 cargo build --release --locked -p rgit-cli --bin rgit
-/workspace/rgit/target/release/rgit --version
+/home/user/rgit/target/release/rgit --version
 
 # 4. Stage audit harness & clean cargo build scratch except release binary
 mkdir -p /home/user/corpus-audit
@@ -65,8 +65,9 @@ Once verified, **`stop_sandbox`** the golden base sandbox. It is now a warm snap
 Fork 1 `small` sandbox from the golden base and run:
 
 ```bash
-python3 /workspace/corpus-audit/corpus_audit_shard.py \
-  --manifest /workspace/corpus-audit/corpus_manifest.json \
+mkdir -p /tmp/corpus-audit-out /tmp/corpus-audit-work
+python3 /home/user/corpus-audit/corpus_audit_shard.py \
+  --manifest /home/user/corpus-audit/corpus_manifest.json \
   --smoke-only \
   --shard 0 --num-shards 1 --workers 2 \
   --rgit /usr/local/bin/rgit \
@@ -75,14 +76,14 @@ python3 /workspace/corpus-audit/corpus_audit_shard.py \
   > /tmp/corpus-audit-out/shard_00.log 2>&1 &
 ```
 
-### Option B: Full 10-Sandbox Fleet (80 repos, 8 repos/shard)
+### Option B: Full 10-Sandbox Fleet (82 repos, 8–9 repos/shard)
 
 Fork `10` `small` sandboxes (`corpus-shard-00` .. `corpus-shard-09`) from the stopped golden base. On shard `k` (`0..9`), run:
 
 ```bash
 mkdir -p /tmp/corpus-audit-out /tmp/corpus-audit-work
-python3 /workspace/corpus-audit/corpus_audit_shard.py \
-  --manifest /workspace/corpus-audit/corpus_manifest.json \
+python3 /home/user/corpus-audit/corpus_audit_shard.py \
+  --manifest /home/user/corpus-audit/corpus_manifest.json \
   --shard "$K" --num-shards 10 --workers 2 \
   --rgit /usr/local/bin/rgit \
   --replay-commits 50 \

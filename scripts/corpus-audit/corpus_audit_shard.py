@@ -31,6 +31,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -238,6 +239,7 @@ def audit_repo(
     aux_dir.mkdir(parents=True, exist_ok=True)
 
     t_repo_start = time.monotonic()
+    run_id = uuid.uuid4().hex[:12]
     checks: Dict[str, Dict[str, Any]] = {}
     bugs: List[Dict[str, Any]] = []
     clone_sec = 0.0
@@ -257,6 +259,7 @@ def audit_repo(
         sig = normalize_signature(check, reason, rgit_err or rgit_out or git_err)
         bugs.append(
             {
+                "run_id": run_id,
                 "repo": slug,
                 "category": category,
                 "check": check,
@@ -459,15 +462,20 @@ def audit_repo(
             )
         compare_exact("commit_graph_verify", ["commit-graph", "verify"], rc_only=True)
 
-        # 10) pack-objects + verify-pack
+        # 10) pack-objects + verify-pack (bounded to objects from 200 recent commits)
         t_pack0 = time.monotonic()
-        rc_revs, revs_out, _, _, _ = run_cmd([git_bin, "rev-list", "-n", "200", "HEAD"], cwd=repo_dir, timeout=60)
-        if rc_revs == 0 and revs_out.strip():
+        rc_objs, objs_out, _, _, _ = run_cmd(
+            [git_bin, "rev-list", "--objects", "-n", "200", "HEAD"], cwd=repo_dir, timeout=60
+        )
+        obj_oids = b"\n".join(
+            line.split(None, 1)[0] for line in objs_out.splitlines() if line.strip()
+        )
+        if rc_objs == 0 and obj_oids:
             pack_prefix = aux_dir / "rgit-test-pack"
             r_rc, r_out, r_err, r_t, r_to = run_cmd(
-                [rgit_bin, "pack-objects", "--revs", str(pack_prefix)],
+                [rgit_bin, "pack-objects", str(pack_prefix)],
                 cwd=repo_dir,
-                stdin_bytes=revs_out,
+                stdin_bytes=obj_oids + b"\n",
                 timeout=cmd_timeout,
             )
             if r_to or r_rc != 0:
@@ -481,7 +489,7 @@ def audit_repo(
                     b"",
                     r_err,
                     b"",
-                    repro_cmd="git rev-list -n 200 HEAD | rgit pack-objects --revs /tmp/p",
+                    repro_cmd="git rev-list --objects -n 200 HEAD | awk '{print $1}' | rgit pack-objects /tmp/p",
                 )
             else:
                 idx_files = sorted(aux_dir.glob("rgit-test-pack-*.idx"))
@@ -526,6 +534,7 @@ def audit_repo(
         merges = [ln.strip() for ln in out_m.decode("ascii", errors="ignore").splitlines() if ln.strip()]
         mt_pass = 0
         mt_fail = 0
+        mt_timeout = 0
         for m_oid in merges:
             rc_p, out_p, _, _, _ = run_cmd([git_bin, "rev-list", "--parents", "-n", "1", m_oid], cwd=repo_dir, timeout=30)
             parts = out_p.decode("ascii", errors="ignore").strip().split()
@@ -544,20 +553,23 @@ def audit_repo(
             )
             g_tree = g_out.splitlines()[0].strip() if g_out.splitlines() else b""
             r_tree = r_out.splitlines()[0].strip() if r_out.splitlines() else b""
-            if r_to and not g_to:
-                mt_fail += 1
-                record_bug(
-                    "merge_tree",
-                    "rgit_timeout",
-                    r_rc,
-                    g_rc,
-                    r_out,
-                    g_out,
-                    r_err,
-                    g_err,
-                    sub_id=m_oid,
-                    repro_cmd=f"rgit merge-tree --write-tree --no-messages {p1} {p2}",
-                )
+            if g_to or r_to:
+                if r_to and not g_to:
+                    mt_fail += 1
+                    record_bug(
+                        "merge_tree",
+                        "rgit_timeout",
+                        r_rc,
+                        g_rc,
+                        r_out,
+                        g_out,
+                        r_err,
+                        g_err,
+                        sub_id=m_oid,
+                        repro_cmd=f"rgit merge-tree --write-tree --no-messages {p1} {p2}",
+                    )
+                else:
+                    mt_timeout += 1
             elif g_rc != r_rc or g_tree != r_tree:
                 mt_fail += 1
                 reason = "exit_code_mismatch" if g_rc != r_rc else "tree_oid_mismatch"
@@ -575,11 +587,20 @@ def audit_repo(
                 )
             else:
                 mt_pass += 1
+        if not merges:
+            mt_status = "skip"
+        elif mt_fail > 0:
+            mt_status = "fail"
+        elif mt_timeout > 0 and mt_pass == 0:
+            mt_status = "timeout"
+        else:
+            mt_status = "pass"
         checks["merge_tree"] = {
-            "status": "skip" if not merges else ("pass" if mt_fail == 0 else "fail"),
+            "status": mt_status,
             "sampled": len(merges),
             "passed": mt_pass,
             "failed": mt_fail,
+            "timed_out": mt_timeout,
             "elapsed_sec": round(time.monotonic() - t_mt0, 3),
         }
 
@@ -706,39 +727,45 @@ def audit_repo(
                 current_head = c_oid
                 continue
 
-            _, act_out, _, _, _ = run_cmd([git_bin, "rev-parse", "HEAD^{tree}"], cwd=repo_dir, timeout=30)
-            actual_tree = act_out.decode("ascii", errors="ignore").strip()
-            if actual_tree == expected_tree:
+            act_rc, act_out, act_err, _, act_to = run_cmd([git_bin, "rev-parse", "HEAD^{tree}"], cwd=repo_dir, timeout=30)
+            actual_tree = act_out.decode("ascii", errors="ignore").strip() if act_rc == 0 and not act_to else ""
+            if actual_tree and actual_tree == expected_tree:
                 rep_pass += 1
                 current_head = c_oid
             else:
                 # Cross-check with git 2.56.1 apply + write-tree from clean P
-                _, diff_stat_out, _, _, _ = run_cmd(
-                    [git_bin, "diff", "--name-status", expected_tree, actual_tree], cwd=repo_dir, timeout=60
-                )
+                diff_stat_out = b""
+                if actual_tree:
+                    _, diff_stat_out, _, _, _ = run_cmd(
+                        [git_bin, "diff", "--name-status", expected_tree, actual_tree], cwd=repo_dir, timeout=60
+                    )
                 run_cmd([git_bin, "reset", "--hard", p_oid], cwd=repo_dir, timeout=cmd_timeout)
                 run_cmd([git_bin, "clean", "-fdx", "-q"], cwd=repo_dir, timeout=cmd_timeout)
-                ga_rc, _, _, _, _ = run_cmd(
-                    [git_bin, "apply", "--index"],
-                    cwd=repo_dir,
-                    stdin_bytes=patch_bytes,
-                    timeout=cmd_timeout,
-                )
+                if patch_bytes:
+                    ga_rc, _, _, _, _ = run_cmd(
+                        [git_bin, "apply", "--index"],
+                        cwd=repo_dir,
+                        stdin_bytes=patch_bytes,
+                        timeout=cmd_timeout,
+                    )
+                else:
+                    ga_rc = 0
                 gt_rc, gt_out, _, _, _ = run_cmd([git_bin, "write-tree"], cwd=repo_dir, timeout=60)
                 git_tree = gt_out.decode("ascii", errors="ignore").strip() if ga_rc == 0 and gt_rc == 0 else ""
 
-                if git_tree == actual_tree:
+                if actual_tree and git_tree and git_tree == actual_tree:
                     rep_git_parity_noncanon += 1
                     rep_pass += 1
                 else:
                     rep_fail += 1
                     record_bug(
                         "commit_replay_tree",
-                        "tree_mismatch_vs_git",
-                        0,
+                        "head_tree_rev_parse_failed" if not actual_tree else "tree_mismatch_vs_git",
+                        act_rc,
                         0,
                         f"rgit_tree={actual_tree}\ndiff:\n".encode() + diff_stat_out,
                         f"expected_tree={expected_tree} git_apply_tree={git_tree}".encode(),
+                        rgit_err=act_err,
                         repro_cmd=f"git checkout -f {p_oid} && git diff --binary --full-index {p_oid} {c_oid} | rgit apply --index && rgit commit",
                         sub_id=c_oid,
                     )
@@ -760,6 +787,7 @@ def audit_repo(
         overall_status = "fail" if bugs else "pass"
         return (
             {
+                "run_id": run_id,
                 "repo": slug,
                 "category": category,
                 "language": repo.get("language", ""),
@@ -786,7 +814,7 @@ def main() -> int:
     parser.add_argument("--shard", type=int, default=0, help="0-indexed shard ID")
     parser.add_argument("--num-shards", type=int, default=1, help="Total number of shards (1..10)")
     parser.add_argument("--workers", type=int, default=2, help="Parallel repos per sandbox (default 2)")
-    parser.add_argument("--rgit", default=os.environ.get("RGIT_BIN", "/workspace/rgit/target/release/rgit"))
+    parser.add_argument("--rgit", default=os.environ.get("RGIT_BIN", "/usr/local/bin/rgit"))
     parser.add_argument("--git", default=os.environ.get("GIT_BIN", "git"))
     parser.add_argument("--out-dir", type=Path, default=Path("/tmp/corpus-audit-out"))
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp/corpus-audit-work"))

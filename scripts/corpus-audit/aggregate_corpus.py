@@ -87,9 +87,30 @@ def aggregate(input_dir: Path, out_dir: Path) -> Dict[str, Any]:
                 total_merges_passed += int(cdata.get("passed", 0))
                 total_merges_failed += int(cdata.get("failed", 0))
 
+    # Filter bugs to only the winning run for each repo (avoiding stale/double-counted
+    # bugs when a shard is re-run or resumed and appends to shard_*_bugs.jsonl).
+    active_bugs: List[Dict[str, Any]] = []
+    seen_legacy: set = set()
+    for b in raw_bugs:
+        slug = b.get("repo", "")
+        win = by_repo.get(slug)
+        if win is not None:
+            if int(win.get("bug_count", 0)) == 0:
+                continue
+            win_run_id = win.get("run_id")
+            if win_run_id:
+                if b.get("run_id") != win_run_id:
+                    continue
+            else:
+                legacy_key = (slug, b.get("check", ""), b.get("sub_id", ""), b.get("signature", ""))
+                if legacy_key in seen_legacy:
+                    continue
+                seen_legacy.add(legacy_key)
+        active_bugs.append(b)
+
     # Cluster bugs by (check, signature)
     clusters_map: Dict[str, Dict[str, Any]] = {}
-    for b in raw_bugs:
+    for b in active_bugs:
         sig = b.get("signature") or f"{b.get('check', 'unknown')}::{b.get('reason', 'unknown')}"
         if sig not in clusters_map:
             clusters_map[sig] = {
@@ -149,7 +170,7 @@ def aggregate(input_dir: Path, out_dir: Path) -> Dict[str, Any]:
             "fail": status_counts["fail"],
             "clone_error": status_counts["clone_error"],
             "timeout": status_counts["timeout"],
-            "raw_bug_events": len(raw_bugs),
+            "raw_bug_events": len(active_bugs),
             "unique_bug_clusters": len(clusters),
             "cumulative_repo_sec": round(total_wall_sec, 1),
             "commit_replays_attempted": total_replays_attempted,
