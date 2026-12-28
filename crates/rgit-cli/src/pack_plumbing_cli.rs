@@ -9,7 +9,7 @@ use rgit_core::{
     Error, Repository,
     maintenance::pack_plumbing::{
         MidxCompactOptions, MidxWriteOptions, PackOptions, VerifiedRecord,
-        index_pack_file_with_options, verify_index_pack, verify_pack_file,
+        index_pack_file_with_options, verify_index_pack, verify_local_pack,
     },
     rev_list::MissingAction,
     store::{self, HashKind},
@@ -317,7 +317,7 @@ pub(crate) fn run(
                         .map_or(HashKind::Sha1, Repository::object_hash);
                     let records = verify_index_pack(&pack, hash, reverse)?;
                     if args.verify_stat_only {
-                        report_records(records, false, out)?;
+                        report_records(records.into_iter().map(Ok), false, out)?;
                     }
                     return Ok(Some(0));
                 }
@@ -365,7 +365,8 @@ pub(crate) fn run(
             };
             let write_rev_index =
                 resolve_write_rev_index(Some(repo), directory, overrides, false, false)?;
-            let pack = repo.pack_objects(
+            let base = args.core.base.as_ref().map(|path| directory.join(path));
+            if let Some(id) = repo.pack_objects_to(
                 crate::runner::stdin(),
                 PackOptions {
                     compression,
@@ -398,15 +399,11 @@ pub(crate) fn run(
                         || (!args.encoding.use_bitmap_index
                             && repo.config_bool("pack.usebitmaps")? == Some(false)),
                 },
-            )?;
-            if args.core.non_empty && pack.is_empty() {
-                return Ok(Some(0));
-            }
-            if let Some(base) = &args.core.base {
-                pack.publish(&directory.join(base))?;
-                writeln!(out, "{}", pack.id)?;
-            } else {
-                out.write_all(&pack.data)?;
+                args.core.non_empty,
+                base.as_deref(),
+                out,
+            )? {
+                writeln!(out, "{id}")?;
             }
         }
         PackPlumbing::MultiPackIndex { action } => match action {
@@ -590,7 +587,7 @@ fn verify_pack(
     let mut status = 0;
     for path in &args.packs {
         let shown = path.with_extension("pack");
-        let records = match verify_pack_file(&directory.join(path), hash) {
+        let records = match verify_local_pack(&directory.join(path), hash) {
             Ok(records) => records,
             Err(error) => {
                 let mut err = crate::runner::Stderr;
@@ -606,7 +603,7 @@ fn verify_pack(
         if !args.verbose && !args.stat_only {
             continue;
         }
-        report_records(records, args.verbose, out)?;
+        report_records(records.records(), args.verbose, out)?;
         if args.verbose {
             out.write_all(shown.as_os_str().as_encoded_bytes())?;
             writeln!(out, ": ok")?;
@@ -615,9 +612,15 @@ fn verify_pack(
     Ok(status)
 }
 
-fn report_records(records: Vec<VerifiedRecord>, verbose: bool, out: &mut impl Write) -> Result<()> {
+fn report_records(
+    records: impl Iterator<Item = std::result::Result<VerifiedRecord, Error>>,
+    verbose: bool,
+    out: &mut impl Write,
+) -> Result<()> {
     let mut histogram = BTreeMap::new();
+    let mut out = std::io::BufWriter::with_capacity(128 * 1024, out);
     for row in records {
+        let row = row?;
         let depth = row.delta.map_or(0, |(_, depth)| depth);
         *histogram.entry(depth).or_insert(0usize) += 1;
         if verbose {
@@ -646,6 +649,7 @@ fn report_records(records: Vec<VerifiedRecord>, verbose: bool, out: &mut impl Wr
             plural(count)
         )?;
     }
+    out.flush()?;
     Ok(())
 }
 
