@@ -245,6 +245,7 @@ mod wave7_worktree_apply;
 mod wave7b_audit;
 mod wave8_dag_merge_base_log_perf;
 mod wave8_merge_tree_apply_cache;
+mod wave8_show_m_rename_similarity;
 mod wave8b_audit;
 mod workflow_ergonomics;
 mod worktree_checkout_p0_matrix;
