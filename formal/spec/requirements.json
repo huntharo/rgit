@@ -10455,6 +10455,108 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave7_grep_diff_flags.rs::review_color_words_porcelain_runs_include_the_prefix"
     },
+    "REQ-PARITY-1124": {
+      "statement": "Single-base merges preserve rename destinations, conflict stages and the unchanged nested destination file when a directory relocation opens a shared subtree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_merge_tree_apply_cache.rs::rename_destinations_directory_moves_and_file_directory_conflicts"
+    },
+    "REQ-PARITY-1125": {
+      "statement": "A single-base merge with diverging files and growing resolved subtrees bounds tree reads and builds independently of the resolved directory count.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave8_merge_tree_apply_cache.rs::merge_opens_only_diverging_directories"
+    },
+    "REQ-PARITY-1126": {
+      "statement": "Staged edits retain unaffected cache-tree records, index offsets and gitlinks across both hash formats and respect another writer’s lock on cache refresh.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_merge_tree_apply_cache.rs::staged_patches_invalidate_only_edited_prefixes"
+    },
+    "REQ-PARITY-1127": {
+      "statement": "A staged rename invalidates the source and destination ancestors and produces the tree obtained by rebuilding the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_merge_tree_apply_cache.rs::index_rename_invalidates_both_parents"
+    },
+    "REQ-PARITY-1128": {
+      "statement": "Interrupted staged patches and cache refreshes leave complete index images and recover the staged tree without removing foreign locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_merge_tree_apply_cache.rs::interrupted_apply_and_tree_refresh_preserve_published_images"
+    },
+    "REQ-PARITY-1129": {
+      "statement": "Intent-to-add rows stay out of the tree and unmerged entries prevent write-tree even when other subtrees have cached IDs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_merge_tree_apply_cache.rs::v3_intent_rows_stay_out_of_the_tree_and_unmerged_rows_block_it"
+    },
+    "REQ-PARITY-1130": {
+      "statement": "A conflicting three-way patch retains the three stages and unrelated cached subtrees while invalidating the changed ancestors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_merge_tree_apply_cache.rs::three_way_conflict_invalidates_ancestors_and_keeps_siblings"
+    },
+    "REQ-PARITY-1131": {
+      "statement": "Staging a one-file change and writing the tree rehashes just its ancestors, and an immediate second write hashes no trees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave8_merge_tree_apply_cache.rs::apply_and_write_tree_rehash_only_touched_ancestors"
+    },
+    "REQ-PARITY-1132": {
+      "statement": "A short first-parent chain reaching its excluded tip avoids a large graph and bounds physical reads by the range width.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave8_dag_merge_base_log_perf.rs::nearby_first_parent_endpoint_needs_no_graph_walk"
+    },
+    "REQ-PARITY-1133": {
+      "statement": "Growing the history below a fixed page or range bounds work for merge bases, first-parent listing, annotated range counts, date-order pages and Bloom-filtered merge paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave8_dag_merge_base_log_perf.rs::constant_work_above_a_growing_prefix"
+    },
+    "REQ-PARITY-1134": {
+      "statement": "Best bases, exclusions, date order and path simplification agree with Git on skewed criss-cross and octopus history with and without commit graphs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_dag_merge_base_log_perf.rs::skewed_criss_cross_and_octopus"
+    },
+    "REQ-PARITY-1135": {
+      "statement": "Overlapping a walk with graph validation preserves the eager reader’s acceptance and row results under graph file faults.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph.rs::deferred_verification_agrees_with_eager_loading_under_faults"
+    },
+    "REQ-PARITY-1136": {
+      "statement": "Separate parent comparisons in show preserve Git headers, path restrictions, patch, raw, name and statistics output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_show_m_rename_similarity.rs::separate_merge_headers_paths_and_output_modes"
+    },
+    "REQ-PARITY-1137": {
+      "statement": "The last merge mode selects show output, and first-parent comparison retains all parents in pretty formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_show_m_rename_similarity.rs::last_merge_option_wins_and_first_parent_keeps_pretty_parents"
+    },
+    "REQ-PARITY-1138": {
+      "statement": "Rename output matches Git at span, CRLF, bucket collision, threshold and percentage boundaries in both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave8_show_m_rename_similarity.rs::similarity_percentages_match_git_at_span_and_rounding_boundaries"
+    },
+    "REQ-PARITY-1139": {
+      "statement": "Shared span buckets contribute copied bytes before the rename threshold is applied.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave8_show_m_rename_similarity.rs::colliding_spans_cross_the_rename_threshold"
+    },
+    "REQ-PARITY-1140": {
+      "statement": "Oversized sources with a shared header cannot exhaust the shortlist before an eligible rename source.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave8_show_m_rename_similarity.rs::oversized_sources_cannot_hide_a_short_file_with_a_common_header"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",
