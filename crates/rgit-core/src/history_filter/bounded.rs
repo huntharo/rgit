@@ -97,22 +97,27 @@ impl crate::Repository {
                     if self.has_history_overrides(&common, limits)? || objects.has_replacements() {
                         return Ok(None);
                     }
-                    let Some(rows) = WalkGraph::load(&store, self.object_hash())? else {
-                        return Ok(None);
-                    };
-                    return self.history_walk_graph(
-                        &rows,
-                        &AtomicBool::new(false),
-                        false,
-                        revisions,
-                        options,
-                        walk.order,
-                        &specs,
-                        &mut options.filters.compile()?,
-                        &mut None,
-                        mailmap,
-                        limits,
-                    );
+                    return WalkGraph::with_verified_walk(
+                        &store,
+                        self.object_hash(),
+                        &[],
+                        |rows, damaged| {
+                            self.history_walk_graph(
+                                rows,
+                                damaged,
+                                false,
+                                revisions,
+                                options,
+                                walk.order,
+                                &specs,
+                                &mut options.filters.compile()?,
+                                &mut None,
+                                mailmap,
+                                limits,
+                            )
+                        },
+                    )?
+                    .unwrap_or(Ok(None));
                 }
                 let (tips, exclusions) = self.log_starts(revisions, walk, &mut objects)?;
                 if tips.len() == 1 && exclusions.is_empty() {

@@ -472,6 +472,11 @@ impl<'a> Walker<'a> {
         } else {
             self.graph.time(pos)
         };
+        self.push(pos, time);
+        Ok(())
+    }
+
+    fn push(&mut self, pos: u32, time: i64) {
         match &mut self.ready {
             Ready::Stack(stack) => stack.push(pos),
             Ready::Newest(heap) => {
@@ -479,18 +484,52 @@ impl<'a> Walker<'a> {
                 heap.push((time, Reverse(self.serial), pos));
             }
         }
-        Ok(())
+    }
+
+    /// For a bounded date page, queue one potential release per child.
+    /// An old merge parent need never win the heap, so it need not pull
+    /// its entire generation interval into the child-count frontier.
+    pub(super) fn queue_dates(&mut self, parents: &[u32]) {
+        for &parent in parents {
+            if !self.admitted.contains(parent) && !self.too_old(parent) {
+                self.push(parent, self.graph.time(parent));
+            }
+        }
+    }
+
+    fn last_child(&mut self, parent: u32) -> Result<bool, Error> {
+        let waiting = self
+            .children
+            .get_mut(&parent)
+            .ok_or_else(|| store_corrupt("Missing commit parent edge"))?;
+        *waiting -= 1;
+        if *waiting != 0 {
+            return Ok(false);
+        }
+        self.children.remove(&parent);
+        Ok(true)
     }
 
     pub(super) fn next(&mut self) -> Result<Option<u32>, Error> {
-        let next = match &mut self.ready {
-            Ready::Stack(stack) => stack.pop(),
-            Ready::Newest(heap) => heap.pop().map(|(_, _, pos)| pos),
-        };
-        if let Some(pos) = next {
+        loop {
+            let next = match &mut self.ready {
+                Ready::Stack(stack) => stack.pop(),
+                Ready::Newest(heap) => heap.pop().map(|(_, _, pos)| pos),
+            };
+            let Some(pos) = next else { return Ok(None) };
+            if !self.admitted.contains(pos) {
+                // Deferred releases have identical times for the same
+                // parent. Only the last one admits it, with exactly the
+                // serial it would have received in eager child order.
+                self.settle(self.graph.rank(pos)?)?;
+                if !self.last_child(pos)? {
+                    continue;
+                }
+                self.admitted.insert(pos);
+            }
             self.visit(pos)?;
+            return Ok(Some(pos));
         }
-        Ok(next)
     }
 
     /// Which tip led to `pos`.
@@ -514,16 +553,8 @@ impl<'a> Walker<'a> {
             if let Some(sources) = &mut self.sources {
                 sources.entry(parent).or_insert(source);
             }
-            if self.waits() {
-                let waiting = self
-                    .children
-                    .get_mut(&parent)
-                    .ok_or_else(|| store_corrupt("Missing commit parent edge"))?;
-                *waiting -= 1;
-                if *waiting != 0 {
-                    continue;
-                }
-                self.children.remove(&parent);
+            if self.waits() && !self.last_child(parent)? {
+                continue;
             }
             self.admit(parent)?;
         }
@@ -534,7 +565,6 @@ impl<'a> Walker<'a> {
     pub(super) fn decide(&mut self, pos: u32) -> Result<(bool, Vec<u32>), Error> {
         let raw = self.graph.parents(pos);
         let mut parents = raw.to_vec();
-        let single = raw.len() == 1;
         if self.options.first_parent {
             parents.truncate(1);
         }
@@ -544,7 +574,11 @@ impl<'a> Walker<'a> {
         if let Some(cached) = self.decisions.get(&pos) {
             return Ok(cached.clone());
         }
-        let result = if single && self.options.use_bloom && self.graph.unchanged(pos) {
+        // The changed-path filter describes the first-parent comparison
+        // even for merges. A miss proves TREESAME to that parent, which
+        // is exactly the lane ordinary path simplification would follow.
+        let result = if !parents.is_empty() && self.options.use_bloom && self.graph.unchanged(pos) {
+            parents.truncate(1);
             (false, parents)
         } else {
             let tree = self.graph.tree(pos)?;
@@ -555,8 +589,22 @@ impl<'a> Walker<'a> {
                 let mut same = None;
                 for &parent in &parents {
                     let old = self.graph.tree(parent)?;
-                    let changes = self.changes.between_with(Some(old), tree, specs)?;
-                    if changes.is_empty() {
+                    // Equal directory entries prove the rest of a literal
+                    // path unchanged. Keep the full matcher for differences,
+                    // including directory/file transitions and exclusions.
+                    let identical = match specs.items() {
+                        [item] if item.is_plain() && !item.has_wildcards() => {
+                            let path = item.pattern.strip_suffix(b"/").unwrap_or(&item.pattern);
+                            self.changes.same_entry(old, tree, path)?
+                        }
+                        _ => false,
+                    };
+                    if identical
+                        || self
+                            .changes
+                            .between_with(Some(old), tree, specs)?
+                            .is_empty()
+                    {
                         same = Some(parent);
                         break;
                     }
