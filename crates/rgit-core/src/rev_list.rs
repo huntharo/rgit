@@ -324,6 +324,28 @@ pub enum MissingAction {
 }
 
 impl RevListOptions {
+    // A single first-parent lane can reuse log's generation frontier.
+    // Keep the general walk for options needing the full negative set.
+    fn first_parent_listing(&self) -> bool {
+        self.first_parent
+            && self.order == Order::Default
+            && !self.has_ref_selectors()
+            && !self.uses_graph_selection()
+            && !self.no_walk
+            && !self.maximal_only
+            && !self.unpacked
+            && !self.no_kept_objects
+            && !self.ignore_missing
+            && !self.objects
+            && !self.disk_usage
+            && self.object_type.is_none()
+            && !self.rewrite_merges()
+            && self.paths.is_empty()
+            && self.bisect.is_none()
+            && !self.bisect_refs
+            && self.missing == MissingAction::Error
+    }
+
     fn bounded_author_order(&self) -> bool {
         self.order == Order::AuthorDate
             && self.max_count.is_some()
@@ -423,6 +445,7 @@ pub struct BisectResult {
     pub decorations: HashMap<ObjectId, Vec<Vec<u8>>>,
 }
 
+#[derive(Default)]
 pub struct RevList {
     /// Storage bytes of the selected objects when requested.
     pub disk_usage: Option<u64>,
@@ -1965,6 +1988,32 @@ impl Repository {
         Ok(total)
     }
 
+    /// A short first-parent chain ending at the sole negative tip is
+    /// already a proof of the cut. No earlier row on the chain can also
+    /// be an ancestor of that tip. Avoid opening a large graph at all.
+    fn short_range(&self, revisions: &[&BStr]) -> Result<Option<[ObjectId; 2]>, Error> {
+        let [range] = revisions else { return Ok(None) };
+        // Expand reflogs and message searches before parsing their ranges.
+        if range.iter().any(|byte| matches!(byte, b':' | b'@' | b'{')) {
+            return Ok(None);
+        }
+        let Some(split) = range.windows(2).position(|p| p == b"..") else {
+            return Ok(None);
+        };
+        if range[split..].starts_with(b"...") {
+            return Ok(None);
+        }
+        fn endpoint(name: &[u8]) -> &BStr {
+            BStr::new(if name.is_empty() {
+                b"HEAD".as_slice()
+            } else {
+                name
+            })
+        }
+        let ids = self.commit_ids(&[endpoint(&range[..split]), endpoint(&range[split + 2..])])?;
+        Ok(Some([ids[0], ids[1]]))
+    }
+
     /// Count reachable commits directly on dense `u32` `WalkGraph` positions
     /// using 1-bit-per-commit bitsets and zero ODB commit object reads when
     /// every tip is covered by the commit-graph. Returns `Ok(None)` to fall
@@ -2017,54 +2066,38 @@ impl Repository {
         // an exclusion on a merged side branch) needs full subtraction.
         if options.first_parent
             && !options.has_ref_selectors()
-            && let [range] = revisions
-            // Reflogs and message searches require expansion before
-            // range parsing. A search expression may itself contain '..'.
-            && !range.iter().any(|byte| matches!(byte, b':' | b'@' | b'{'))
-            && let Some(split) = range.windows(2).position(|p| p == b"..")
-            && !range[split..].starts_with(b"...")
-            // A size hint must not make optional graph metadata mandatory.
-            // Let the normal loader below classify a damaged chain or I/O error.
             && let Ok(true) = WalkGraph::large_base(&common.sub(b"objects")?, self.object_hash())
+            && let Some([bottom, tip]) = self.short_range(revisions)?
+            && let Some(distance) =
+                self.first_parent_distance(&common, bottom, tip, limits, Some(options))?
         {
-            fn endpoint(name: &[u8]) -> &BStr {
-                if name.is_empty() {
-                    BStr::new(b"HEAD")
-                } else {
-                    BStr::new(name)
-                }
-            }
-            let ids =
-                self.commit_ids(&[endpoint(&range[..split]), endpoint(&range[split + 2..])])?;
-            if let Some(distance) =
-                self.first_parent_distance(&common, ids[0], ids[1], limits, Some(options))?
-            {
-                return Ok(Some(distance));
-            }
+            return Ok(Some(distance));
         }
-        // Positions, parents and IDs are safe to read after the structural
-        // decode. Checksums, layer overlap, Bloom layout and generations are
-        // checked beside the walk. Nothing is returned unless they pass.
-        let graph = match WalkGraph::load_deferred(&common.sub(b"objects")?, self.object_hash()) {
-            Ok(Some(graph)) => graph,
+        match WalkGraph::with_verified_walk(
+            &common.sub(b"objects")?,
+            self.object_hash(),
+            &[],
+            |graph, _| self.count_graph_rows(graph, revisions, options, limits),
+        ) {
+            Ok(Some(counted)) => counted,
+            // The ordinary listing reports the damaged optional graph.
             Ok(None)
             | Err(
                 crate::store::Error::Malformed(_)
                 | crate::store::Error::GenerationMismatch(_)
                 | crate::store::Error::Checksum(_),
-            ) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        // A damaged graph selects the object walk, which reports it.
-        let verified = |graph: &WalkGraph| match graph.verify_deferred() {
-            Ok(()) => Ok(true),
-            Err(
-                crate::store::Error::Malformed(_)
-                | crate::store::Error::GenerationMismatch(_)
-                | crate::store::Error::Checksum(_),
-            ) => Ok(false),
-            Err(error) => Err(Error::from(error)),
-        };
+            ) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn count_graph_rows(
+        &self,
+        graph: &WalkGraph,
+        revisions: &[&BStr],
+        options: &RevListOptions,
+        limits: GraphLimits,
+    ) -> Result<Option<usize>, Error> {
         let refs = if revisions.iter().all(|r| *r == b"HEAD".as_slice()) {
             self.inner.head_view()?
         } else {
@@ -2094,7 +2127,19 @@ impl Repository {
                 .map(ObjectId::from))
         };
         let resolve_pos = |name: &[u8]| -> Result<Option<u32>, Error> {
-            Ok(resolve_id(name)?.and_then(|id| graph.position(id.oid())))
+            let Some(id) = resolve_id(name)? else {
+                return Ok(None);
+            };
+            if let Some(pos) = graph.position(id.oid()) {
+                return Ok(Some(pos));
+            }
+            // An annotated release tag is not itself a graph row. Peel
+            // only on a miss and check the crossing like an uncovered tip.
+            let (oid, object) = self.inner.object_database()?.peel_tags(id.oid())?;
+            let Some(pos) = graph.position(oid) else {
+                return Ok(None);
+            };
+            Ok(row_matches(graph, self.object_hash(), pos, &object.data)?.then_some(pos))
         };
         let mut uncovered = None;
         let mut positive = Vec::new();
@@ -2141,126 +2186,125 @@ impl Repository {
             positive.push(pos);
         }
         let mut rows = 0;
-        let mut edges = 0;
+        let mut edges = 0usize;
         let mut count = 0;
         let parent_limit = if options.first_parent { 1 } else { usize::MAX };
-        let graph = &graph;
         let hash = self.object_hash();
-        let walk = move || -> Result<Option<usize>, Error> {
-            // After a fetch the newest commits may precede the next graph
-            // refresh. Walk that fringe once, checking each crossing against
-            // the real commit before handing its position to the dense walk.
-            if let Some(tip) = uncovered {
-                let mut fringe = QueryWalk::open(self, limits, options.read_grafts)?;
-                let mut checked = BitSet::with_bits(graph.len());
-                let mut pending = vec![tip];
-                while let Some(id) = pending.pop() {
-                    if fringe.nodes.contains_key(&id) {
-                        continue;
-                    }
-                    if let Some(pos) = graph.position(id.oid()) {
-                        if checked.insert(pos) {
-                            let (actual, data) = fringe.objects.read(id)?;
-                            if actual != ObjectKind::Commit {
-                                return Err(Error::UnexpectedKind {
-                                    expected: ObjectKind::Commit,
-                                    actual,
-                                });
-                            }
-                            if !row_matches(graph, hash, pos, &data)? {
-                                return Ok(None);
-                            }
+        // After a fetch the newest commits may precede the next graph
+        // refresh. Walk that fringe once, checking each crossing against
+        // the real commit before handing its position to the dense walk.
+        if let Some(tip) = uncovered {
+            let mut fringe = QueryWalk::open(self, limits, options.read_grafts)?;
+            let mut checked = BitSet::with_bits(graph.len());
+            let mut pending = vec![tip];
+            while let Some(id) = pending.pop() {
+                if fringe.nodes.contains_key(&id) {
+                    continue;
+                }
+                if let Some(pos) = graph.position(id.oid()) {
+                    if checked.insert(pos) {
+                        let (actual, data) = fringe.objects.read(id)?;
+                        if actual != ObjectKind::Commit {
+                            return Err(Error::UnexpectedKind {
+                                expected: ObjectKind::Commit,
+                                actual,
+                            });
                         }
-                        positive.push(pos);
-                        continue;
-                    }
-                    let node = match fringe.node(id) {
-                        Ok(node) => node,
-                        // Let the full resolver peel tags and diagnose
-                        // missing revision names and object IDs.
-                        Err(Error::UnexpectedKind { .. } | Error::MissingObject(_)) => {
+                        if !row_matches(graph, hash, pos, &data)? {
                             return Ok(None);
                         }
-                        Err(err) => return Err(err),
-                    };
-                    count += usize::from(options.selects_parent_count(node.parents.len()));
-                    pending.extend(node.parents.iter().take(parent_limit).copied());
+                    }
+                    positive.push(pos);
+                    continue;
                 }
-                rows = fringe.nodes.len();
-                edges = fringe.edges;
-            }
-            // Exclusions are visited first and stop the positive traversal.
-            // Both passes can therefore share one visited set and one budget.
-            let mut visited = BitSet::with_bits(graph.len());
-            let mut stack = negative;
-            for exclude in [true, false] {
-                if !exclude {
-                    stack.append(&mut positive);
-                }
-                let limit = if !exclude {
-                    parent_limit
-                } else if options.exclude_first_parent_only {
-                    1
-                } else {
-                    usize::MAX
+                let node = match fringe.node(id) {
+                    Ok(node) => node,
+                    // Let the full resolver peel tags and diagnose
+                    // missing revision names and object IDs.
+                    Err(Error::UnexpectedKind { .. } | Error::MissingObject(_)) => {
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(err),
                 };
-                while let Some(pos) = stack.pop() {
-                    if !visited.insert(pos) {
-                        continue;
-                    }
-                    rows += 1;
-                    if rows > limits.max_commits {
-                        return Err(Error::GraphLimit {
-                            resource: "commits",
-                            limit: limits.max_commits,
-                        });
-                    }
-                    let parents = graph.parents(pos);
-                    edges += parents.len();
-                    if edges > limits.max_parent_links {
-                        return Err(Error::GraphLimit {
-                            resource: "parent links",
-                            limit: limits.max_parent_links,
-                        });
-                    }
-                    if !exclude && options.selects_parent_count(parents.len()) {
-                        count += 1;
-                    }
-                    for &parent in parents.iter().take(limit) {
-                        if !visited.contains(parent) {
-                            stack.push(parent);
+                count += usize::from(options.selects_parent_count(node.parents.len()));
+                pending.extend(node.parents.iter().take(parent_limit).copied());
+            }
+            rows = fringe.nodes.len();
+            edges = fringe.edges;
+        }
+        // A negative can reach a candidate only from at least its
+        // generation. Expand just that part of the negative frontier,
+        // including ties (saturated v1). Mark negatives on discovery,
+        // so a shared cut stops the positive walk immediately. A
+        // positive row already counted cannot subsequently turn
+        // negative. Even on an unverified snapshot each row enters
+        // at most once and verification still decides the result.
+        let mut visited = BitSet::with_bits(graph.len());
+        let mut visit = |pos| -> Result<(), Error> {
+            crate::store::bump_graph_visited_nodes();
+            rows += 1;
+            if rows > limits.max_commits {
+                return Err(Error::GraphLimit {
+                    resource: "commits",
+                    limit: limits.max_commits,
+                });
+            }
+            edges = edges.saturating_add(graph.parents(pos).len());
+            if edges > limits.max_parent_links {
+                return Err(Error::GraphLimit {
+                    resource: "parent links",
+                    limit: limits.max_parent_links,
+                });
+            }
+            Ok(())
+        };
+        let negative_limit = if options.exclude_first_parent_only {
+            1
+        } else {
+            usize::MAX
+        };
+        let mut frontier = BinaryHeap::new();
+        for pos in negative {
+            if visited.insert(pos) {
+                visit(pos)?;
+                frontier.push((graph.rank(pos)?, pos));
+            }
+        }
+        while let Some(pos) = positive.pop() {
+            if visited.contains(pos) {
+                continue;
+            }
+            if !frontier.is_empty() {
+                let rank = graph.rank(pos)?;
+                while let Some(&(top, row)) = frontier.peek()
+                    && top >= rank
+                    && !visited.contains(pos)
+                {
+                    frontier.pop();
+                    for &parent in graph.parents(row).iter().take(negative_limit) {
+                        if visited.insert(parent) {
+                            visit(parent)?;
+                            frontier.push((graph.rank(parent)?, parent));
                         }
                     }
                 }
             }
-            if rows != 0 {
-                // The count path admitted this walk only after checking that
-                // replacements are empty. Coverage tests physical IDs only.
-                let db = self.inner.raw_object_database()?;
-                if !db.covers_graph_positions(graph, &visited.set_positions())? {
-                    return Ok(None);
-                }
+            if visited.insert(pos) {
+                visit(pos)?;
+                let parents = graph.parents(pos);
+                count += usize::from(options.selects_parent_count(parents.len()));
+                positive.extend(parents.iter().take(parent_limit).copied());
             }
-            Ok(Some(count))
-        };
-        // Walking unverified rows cannot loop or read out of bounds: the
-        // visited set bounds the walk and every edge was range-checked.
-        // A failed verdict discards whatever the walk found or reported.
-        const SMALL_GRAPH: usize = 4096;
-        if graph.len() < SMALL_GRAPH {
-            return if verified(graph)? { walk() } else { Ok(None) };
         }
-        std::thread::scope(|scope| {
-            let Ok(check) = std::thread::Builder::new().spawn_scoped(scope, || verified(graph))
-            else {
-                return if verified(graph)? { walk() } else { Ok(None) };
-            };
-            let counted = walk();
-            let accepted = check
-                .join()
-                .map_err(|_| Error::Other("commit-graph verification worker failed".into()))??;
-            if accepted { counted } else { Ok(None) }
-        })
+        if rows != 0 {
+            // The count path admitted this walk only after checking that
+            // replacements are empty. Coverage tests physical IDs only.
+            let db = self.inner.raw_object_database()?;
+            if !db.covers_graph_positions(graph, &visited.set_positions())? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(count))
     }
 
     pub fn rev_list(
@@ -2376,6 +2420,44 @@ impl Repository {
             && crate::replace::for_reads(&self.inner)?.is_empty()
         {
             let objects = self.common_anchor()?.sub(b"objects")?;
+            if filter.is_none()
+                && options.first_parent_listing()
+                && !options.include_parents
+                && let Ok(true) = WalkGraph::large_base(&objects, self.object_hash())
+                && let Ok(Some([bottom, tip])) = self.short_range(revisions)
+            {
+                // Bound speculative work on a miss. Only a positive proof
+                // may bypass ordinary resolution and graph diagnostics.
+                let mut pos = tip;
+                for _ in 0..limits.max_commits.min(256) {
+                    if pos == bottom {
+                        let excluded =
+                            CommitSet::from_hash_set(&HashSet::from([bottom]), &walk.graph);
+                        let commits = walk.select(
+                            &[Tip {
+                                id: tip,
+                                side: Side::Right,
+                            }],
+                            &excluded,
+                            options,
+                            None,
+                            &HashSet::new(),
+                        )?;
+                        return Ok(RevList {
+                            commits,
+                            ..Default::default()
+                        });
+                    }
+                    crate::store::bump_odb_frontier_visits();
+                    let Ok(node) = walk.node(pos) else { break };
+                    let Some(&first) = node.parents.first() else {
+                        break;
+                    };
+                    pos = first;
+                }
+                // Speculative nodes must not be charged again as graph rows.
+                walk = QueryWalk::open(self, limits, options.read_grafts)?;
+            }
             let specs = if !options.paths.is_empty()
                 && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
             {
@@ -2632,7 +2714,11 @@ impl Repository {
         // can start at both tips without computing per-commit side labels.
         let prefix = if filter.is_none()
             && (shortlog && (ranged || options.max_count.is_some())
-                || options.bounded_author_order() && tips.len() == 1)
+                || options.bounded_author_order() && tips.len() == 1
+                || ranged
+                    && options.first_parent_listing()
+                    && !options.exclude_first_parent_only
+                    && tips.len() == 1)
             && let Some(tip) = tips.first()
             && let Some(starts) = tips
                 .iter()
