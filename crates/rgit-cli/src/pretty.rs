@@ -45,7 +45,7 @@ pub(crate) struct PrettyArgs {
 struct PrettyFormat {
     #[arg(long, conflicts_with = "format")]
     oneline: bool,
-    #[arg(long, visible_alias = "pretty", num_args = 0..=1, require_equals = true, default_missing_value = "medium")]
+    #[arg(long, visible_alias = "pretty", num_args = 0..=1, require_equals = true, default_missing_value = "medium", overrides_with = "format")]
     format: Option<String>,
     #[arg(long)]
     date: Option<String>,
@@ -60,7 +60,8 @@ struct PrettyFormat {
 struct PrettyDisplay {
     #[arg(long, overrides_with = "expand_tabs")]
     no_expand_tabs: bool,
-    #[arg(long)]
+    #[arg(long, num_args = 0..=1, require_equals = true,
+          value_parser = crate::history_cli::abbreviation, overrides_with = "abbrev")]
     abbrev: Option<usize>,
     #[arg(long)]
     no_abbrev_commit: bool,
@@ -113,6 +114,39 @@ pub(crate) struct Format<'a> {
     notes: Option<NotesDisplay<'a>>,
 }
 
+pub(crate) fn validate_format(value: &str) -> Result<()> {
+    layout(Some(value), false).map(|_| ())
+}
+
+fn layout(value: Option<&str>, oneline: bool) -> Result<Layout<'_>> {
+    let layout = match value {
+        None if oneline => Layout::Oneline,
+        None | Some("medium") => Layout::Medium,
+        Some("oneline") => Layout::Oneline,
+        Some("short") => Layout::Short,
+        Some("full") => Layout::Full,
+        Some("fuller") => Layout::Fuller,
+        Some("raw") => Layout::Raw,
+        Some("reference") => Layout::Reference,
+        Some(value) => {
+            let (text, terminator) = if let Some(value) = value.strip_prefix("format:") {
+                (value, false)
+            } else if let Some(value) = value.strip_prefix("tformat:") {
+                (value, true)
+            } else if value.contains('%') || value.is_empty() {
+                (value, !value.is_empty())
+            } else {
+                return Err(format!("unrecognized log format '{value}'").into());
+            };
+            Layout::Template {
+                text: text.as_bytes(),
+                terminator,
+            }
+        }
+    };
+    Ok(layout)
+}
+
 impl PrettyArgs {
     pub(crate) fn abbrev(&self) -> Option<usize> {
         self.display.abbrev
@@ -157,31 +191,7 @@ impl PrettyArgs {
         filter_identity: bool,
         settings: &[rgit_core::store::config_stack::Setting],
     ) -> Result<Format<'a>> {
-        let layout = match self.format.format.as_deref() {
-            None if self.format.oneline => Layout::Oneline,
-            None | Some("medium") => Layout::Medium,
-            Some("oneline") => Layout::Oneline,
-            Some("short") => Layout::Short,
-            Some("full") => Layout::Full,
-            Some("fuller") => Layout::Fuller,
-            Some("raw") => Layout::Raw,
-            Some("reference") => Layout::Reference,
-            Some(value) => {
-                let (text, terminator) = if let Some(value) = value.strip_prefix("format:") {
-                    (value, false)
-                } else if let Some(value) = value.strip_prefix("tformat:") {
-                    (value, true)
-                } else if value.contains('%') || value.is_empty() {
-                    (value, !value.is_empty())
-                } else {
-                    return Err(format!("unrecognized log format '{value}'").into());
-                };
-                Layout::Template {
-                    text: text.as_bytes(),
-                    terminator,
-                }
-            }
-        };
+        let layout = layout(self.format.format.as_deref(), self.format.oneline)?;
         let enabled = if self.display.no_mailmap {
             Some(false)
         } else if self.display.mailmap {

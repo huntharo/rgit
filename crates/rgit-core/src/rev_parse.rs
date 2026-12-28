@@ -373,6 +373,12 @@ impl Repository {
         let Ok(prefix) = directory.strip_prefix(root.display_path()) else {
             return Ok(false);
         };
+        // These directories always exist. Recognize them lexically for
+        // revision disambiguation without looking outside the anchor. A
+        // subsequent pathspec parse still enforces worktree containment.
+        if matches!(raw, b"." | b"..") {
+            return Ok(true);
+        }
         let mut name = Vec::new();
         for component in prefix.components() {
             name.extend_from_slice(component.as_os_str().as_encoded_bytes());
@@ -532,11 +538,11 @@ impl Repository {
     /// Expand A..B and A...B into positive revisions and excluded bases.
     /// Paths and message search patterns can contain literal dots.
     pub fn range_set(&self, raw: &[u8]) -> Result<Option<Vec<RevisionTerm>>, Error> {
-        let range = raw.split(|&c| c == b':').next().unwrap_or_default();
+        let range = super::range_prefix(raw);
         let Some(at) = range.windows(2).position(|p| p == b"..") else {
             return Ok(None);
         };
-        if raw == b".." || raw.windows(3).any(|p| p == b"^{/") {
+        if raw == b".." {
             return Ok(None);
         }
         let symmetric = raw[at..].starts_with(b"...");

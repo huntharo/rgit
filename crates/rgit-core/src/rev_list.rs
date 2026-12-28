@@ -16,6 +16,20 @@ pub(crate) mod history_simplify;
 mod rev_parse;
 pub use rev_parse::{RefSelection, RevisionTerm};
 
+/// Range syntax applies only to the revision portion, never a tree path
+/// or the regular expression in a commit message search.
+pub fn is_range(raw: &[u8]) -> bool {
+    range_prefix(raw).windows(2).any(|pair| pair == b"..")
+}
+
+fn range_prefix(raw: &[u8]) -> &[u8] {
+    if raw.windows(3).any(|p| p == b"^{/") {
+        &[]
+    } else {
+        raw.split(|&byte| byte == b':').next().unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct RevListOptions {
     /// Return effective parents alongside each selected commit.
@@ -2603,11 +2617,7 @@ impl Repository {
 
         for &revision in revisions {
             let raw: &[u8] = revision.as_ref();
-            let range = if raw.windows(3).any(|p| p == b"^{/") {
-                &[][..]
-            } else {
-                raw.split(|&byte| byte == b':').next().unwrap_or_default()
-            };
+            let range = range_prefix(raw);
             if let Some(offset) = range.windows(2).position(|pair| pair == b"..") {
                 let (left, right) = raw.split_at(offset);
                 let left =
@@ -2690,11 +2700,7 @@ impl Repository {
         // A symmetric range excludes the shared ancestors of that pair only.
         for revision in revisions {
             let raw: &[u8] = revision.as_ref();
-            let range = if raw.windows(3).any(|p| p == b"^{/") {
-                &[][..]
-            } else {
-                raw.split(|&byte| byte == b':').next().unwrap_or_default()
-            };
+            let range = range_prefix(raw);
             if let Some(offset) = range.windows(3).position(|part| part == b"...") {
                 let (left, right) = (&raw[..offset], &raw[offset + 3..]);
                 let resolve = |name: &[u8]| {

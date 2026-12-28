@@ -1384,6 +1384,13 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         {
             global_value = true;
         } else if arg == "--" {
+            // Clap consumes a leading separator before a trailing vararg starts.
+            // rev-parse must see it even when it is the first operand.
+            if command.as_deref() == Some("rev-parse")
+                && subcommand_index(&args) == Some(position - 1)
+            {
+                args.push("--".into());
+            }
             if command.as_deref() == Some("checkout") {
                 args.push("--explicit-separator".into());
             }
@@ -1440,6 +1447,21 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                     format!("{long}={}", suffix.strip_prefix('=').unwrap_or(suffix)).into()
                 });
                 continue;
+            }
+            if matches!(
+                command.as_deref(),
+                Some("log" | "show" | "rev-list" | "diff" | "reflog")
+            ) {
+                // A signed option value is not a new shorthand limit.
+                if matches!(text, "-n" | "--max-count" | "--skip") {
+                    global_value = true;
+                } else if let Some(n) = text.strip_prefix('-')
+                    && !n.is_empty()
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                {
+                    args.push(format!("--max-count={n}").into());
+                    continue;
+                }
             }
             match command {
                 None if !text.starts_with('-') => command = Some(text.to_owned()),
@@ -1552,14 +1574,6 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                 Some(ref name) if name == "reflog" && text == "--end-of-options" => {
                     flags = false;
                     arg = "--".into();
-                }
-                Some(ref name) if matches!(name.as_str(), "log" | "reflog" | "rev-list") => {
-                    if let Some(n) = text.strip_prefix('-')
-                        && !n.is_empty()
-                        && n.bytes().all(|b| b.is_ascii_digit())
-                    {
-                        arg = format!("--max-count={n}").into();
-                    }
                 }
                 Some(ref name) if name == "show-ref" => {
                     if let Some(length) = text.strip_prefix("--hash=") {
@@ -1829,6 +1843,7 @@ fn dispatch_args(
                                         | "apply"
                                         | "ls-files"
                                         | "ls-tree"
+                                        | "describe"
                                         | "update-index"
                                         | "cat-file"
                                         | "grep"
@@ -1866,6 +1881,12 @@ fn dispatch_args(
                 return Ok(if fatal { 128 } else { error.exit_code() as u8 });
             }
         };
+        let separator = argv.iter().any(|arg| arg == "--");
+        if let Some((name, args)) = matches.subcommand()
+            && let Some(code) = query_cli::check_revision_operands(name, args, separator)?
+        {
+            return Ok(code);
+        }
         let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
         // --show-current, like a branch listing, is requested output.
         let show_current = matches
@@ -1968,10 +1989,10 @@ fn dispatch_args(
                 )?;
             }
         }
-        let separator = argv.iter().any(|arg| arg == "--");
         match &mut cli.command {
             Command::Core(CoreCommand::Branch(args)) if show_current => args.quiet = false,
             Command::Core(CoreCommand::Diff(args)) => args.path_separator = separator,
+            Command::Daily(daily::DailyCommand::Show(args)) => args.path_separator = separator,
             Command::Core(CoreCommand::RevList(args)) => args.path_separator = separator,
             Command::History(history_cli::HistoryCommand::Log(args)) => {
                 args.path_separator = separator

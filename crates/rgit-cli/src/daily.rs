@@ -237,7 +237,6 @@ pub(crate) struct ShowTargets {
     pub(crate) name_status: bool,
     #[arg(short = 's', long)]
     pub(crate) no_patch: bool,
-    #[arg(default_value = "HEAD")]
     revisions: Vec<OsString>,
     #[arg(last = true)]
     paths: Vec<OsString>,
@@ -248,6 +247,10 @@ pub(crate) struct ShowTargets {
 pub struct Show {
     #[arg(skip)]
     separated_template: bool,
+    #[arg(skip)]
+    pub(crate) path_separator: bool,
+    #[command(flatten)]
+    limits: crate::history_cli::WalkLimits,
     #[command(flatten)]
     presentation: ShowPresentation,
     #[command(flatten)]
@@ -328,6 +331,43 @@ impl ShowOrder {
 }
 
 impl Show {
+    /// Ordinary show preserves the operand order and can display non-commits.
+    /// A range or explicit count switches to the same history walk as log.
+    fn selected_revisions<'a>(
+        &self,
+        repo: &Repository,
+        revisions: &'a [OsString],
+        paths: &[Vec<u8>],
+    ) -> Result<std::borrow::Cow<'a, [OsString]>> {
+        use rgit_core::{GraphLimits, rev_list::RevListOptions};
+        let roots = revisions
+            .iter()
+            .map(|r| os_bytes(r))
+            .collect::<Result<Vec<_>>>()?;
+        if self.limits.max_count.is_none()
+            && !roots.iter().any(|r| rgit_core::rev_list::is_range(r))
+        {
+            return Ok(std::borrow::Cow::Borrowed(
+                &revisions[self.limits.skip().min(revisions.len())..],
+            ));
+        }
+        let options = RevListOptions {
+            first_parent: self.presentation.first_parent,
+            read_grafts: true,
+            skip: self.limits.skip(),
+            max_count: self.limits.max_count(),
+            paths: paths.to_vec(),
+            ..Default::default()
+        };
+        let walk = repo.rev_list(&roots, &options, GraphLimits::default())?;
+        Ok(std::borrow::Cow::Owned(
+            walk.commits
+                .into_iter()
+                .map(|c| c.id.to_string().into())
+                .collect(),
+        ))
+    }
+
     pub(crate) fn apply_order(&mut self, order: ShowOrder) {
         self.separated_template = order.separated_template;
         self.targets.no_patch = order.no_patch;
@@ -1240,10 +1280,36 @@ pub fn run(
                 .show_signature
                 .then(|| signing_cli::verifier(&repo, &launcher, gpg::Trust::Undefined))
                 .transpose()?;
-            let combined_mode = args.combined.full
-                || args.combined.cc
-                || (!args.targets.paths.is_empty() || filter.is_some()) && !args.mode.remerge_diff;
-            let paths = crate::investigation::pathspecs(&repo, directory, &args.targets.paths)?;
+            let (revisions, path_args) = if args.path_separator {
+                (
+                    args.targets.revisions.as_slice(),
+                    args.targets.paths.as_slice(),
+                )
+            } else {
+                args.targets
+                    .revisions
+                    .split_at(crate::query_cli::revision_count(
+                        &repo,
+                        directory,
+                        &args.targets.revisions,
+                    )?)
+            };
+            // Plain show defaults to a dense combined patch for merges.
+            // Even an empty intersection has a separator after the header.
+            let combined_mode = combined
+                || !args.mode.remerge_diff
+                    && (diff == HistoryDiff::Patch || !path_args.is_empty() || filter.is_some());
+            let paths = crate::investigation::pathspecs(&repo, directory, path_args)?;
+            let default = [OsString::from("HEAD")];
+            let revisions = args.selected_revisions(
+                &repo,
+                if revisions.is_empty() {
+                    &default
+                } else {
+                    revisions
+                },
+                &paths,
+            )?;
             let selection = rgit_core::log_show::ShowDiff {
                 style: diff,
                 similarity,
@@ -1252,7 +1318,7 @@ pub fn run(
             };
             let mut seen = std::collections::BTreeSet::new();
             let mut decorations = repo.history_decorations(format.decorations(Decorate::No))?;
-            'revisions: for revision in &args.targets.revisions {
+            'revisions: for revision in revisions.iter() {
                 let mut shown = repo.show_object_selected(
                     os_bytes(revision)?,
                     Decorate::No,

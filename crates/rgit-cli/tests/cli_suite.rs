@@ -214,6 +214,7 @@ mod w53_maintenance_push_parity;
 mod w54_http_backend_fetch_pack;
 mod w54_scalar_help_url_parse;
 mod w55_log_scale_mbt;
+mod wave10_cli_fuzzer_parity;
 mod wave10_gitmodules_octopus_pack;
 mod wave10_merge_apply_followups;
 mod wave20b_audit;
