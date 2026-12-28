@@ -34,8 +34,14 @@ pub struct FilterArgs {
     grep: Vec<OsString>,
     #[arg(short = 'i', long = "regexp-ignore-case")]
     ignore_case: bool,
-    #[arg(short = 'F', long)]
+    #[arg(short = 'F', long, overrides_with_all = ["basic_regexp", "extended_regexp", "perl_regexp", "fixed_strings"])]
     fixed_strings: bool,
+    #[arg(short = 'E', long, overrides_with_all = ["basic_regexp", "perl_regexp", "extended_regexp"])]
+    extended_regexp: bool,
+    #[arg(short = 'P', long, overrides_with_all = ["basic_regexp", "perl_regexp"])]
+    perl_regexp: bool,
+    #[arg(long, overrides_with = "basic_regexp")]
+    basic_regexp: bool,
     #[arg(long)]
     invert_grep: bool,
     #[arg(long)]
@@ -56,7 +62,7 @@ impl FilterArgs {
                 .map(|arg| Ok(os_bytes(arg)?.to_vec()))
                 .collect()
         };
-        Ok(FilterOptions {
+        let mut options = FilterOptions {
             author: patterns(&self.author)?,
             committer: patterns(&self.committer)?,
             grep: patterns(&self.grep)?,
@@ -71,7 +77,23 @@ impl FilterArgs {
                 .map(history_date)
                 .transpose()?,
             until: self.until.as_deref().map(history_date).transpose()?,
-        })
+        };
+        if self.extended_regexp {
+            options.extended_patterns()?;
+        }
+        if self.perl_regexp
+            && options
+                .author
+                .iter()
+                .chain(&options.committer)
+                .chain(&options.grep)
+                .any(|p| p.iter().any(|b| br".^$*+?()[{|\".contains(b)))
+        {
+            return Err(
+                "cannot use Perl-compatible regexes when not compiled with USE_LIBPCRE".into(),
+            );
+        }
+        Ok(options)
     }
 
     pub(crate) fn has_identity_pattern(&self) -> bool {

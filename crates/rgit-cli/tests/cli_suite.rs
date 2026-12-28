@@ -219,6 +219,7 @@ mod wave10_gitmodules_octopus_pack;
 mod wave10_merge_apply_followups;
 mod wave11_apply_write_tree_perf;
 mod wave11_lazy_graph_lca_topo_bloom;
+mod wave11_log_e_rename_limit;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

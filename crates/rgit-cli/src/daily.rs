@@ -154,7 +154,7 @@ pub struct Log {
     #[command(flatten)]
     parents: ParentArgs,
     #[command(flatten)]
-    filters: FilterArgs,
+    filters: Box<FilterArgs>,
     #[command(flatten)]
     pretty: pretty::PrettyArgs,
     #[command(flatten)]
@@ -251,6 +251,8 @@ pub struct Show {
     pub(crate) path_separator: bool,
     #[command(flatten)]
     limits: crate::history_cli::WalkLimits,
+    #[command(flatten)]
+    filters: Box<FilterArgs>,
     #[command(flatten)]
     presentation: ShowPresentation,
     #[command(flatten)]
@@ -359,7 +361,7 @@ impl Show {
                 max_count: self.limits.max_count(),
                 ..Default::default()
             },
-            filters: Default::default(),
+            filters: self.filters.options()?,
             paths: selection.paths,
             diff: if separate {
                 HistoryDiff::None
@@ -1336,6 +1338,11 @@ pub fn run(
                 filter: filter.as_ref(),
             };
             let walked = args.walked_commits(&repo, revisions, &selection, separate)?;
+            let filters = if walked.is_none() && args.filters.active() {
+                Some(args.filters.options()?)
+            } else {
+                None
+            };
             let mut skip = if walked.is_none() {
                 args.limits.skip()
             } else {
@@ -1372,6 +1379,11 @@ pub fn run(
             'revisions: for result in commits.chain(objects) {
                 let mut shown = result?;
                 if let Some(rgit_core::log_show::ShowObject::Commit(entry)) = shown.last_mut() {
+                    if let Some(filters) = &filters
+                        && !entry.matches_filters(filters)?
+                    {
+                        continue;
+                    }
                     let fresh = seen.insert(entry.id);
                     if fresh && skip == 0 {
                         entry.decorations = decorations.remove(&entry.id).unwrap_or_default();
