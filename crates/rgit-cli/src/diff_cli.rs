@@ -384,8 +384,8 @@ impl DiffSummaries {
 struct DiffHistory {
     #[command(flatten)]
     limits: crate::history_cli::WalkLimits,
-    #[arg(long, alias="pretty", num_args=0..=1, require_equals=true, default_missing_value="medium", overrides_with="format")]
-    format: Option<String>,
+    #[arg(long, alias="pretty", num_args=0..=1, require_equals=true, default_missing_value="medium", action=clap::ArgAction::Append)]
+    format: Vec<String>,
 }
 
 #[derive(Args)]
@@ -537,9 +537,7 @@ impl DiffArgs {
         overrides: &[OsString],
         out: &mut impl Write,
     ) -> Result<u8> {
-        if let Some(value) = &self.history.format {
-            crate::pretty::validate_format(value)?;
-        }
+        crate::pretty::validated_format(&self.history.format)?;
         let filter = self.selection.filter.parse()?.unwrap_or_default();
         let colors = &self.output.colors;
         let word_diff = colors.mode;
@@ -943,18 +941,18 @@ impl DiffArgs {
             let repo = repo.as_ref().ok_or("diff requires a repository")?;
             let mut revisions = self.selection.revisions.as_slice();
             let mut path_args = self.selection.paths.as_slice();
-            if let Some(pos) = revisions.iter().position(|r| r == "..") {
-                if !self.path_separator {
-                    (revisions, path_args) = revisions.split_at(pos);
-                } else if revisions.len() == 1
-                    && path_args.is_empty()
-                    && repo.work_dir() == Some(directory)
-                {
-                    diagnostic!(
-                        "warning: Not a git repository. Use --no-index to compare two paths outside a working tree"
-                    );
-                    return Ok(129);
-                }
+            if !self.path_separator {
+                let count = crate::query_cli::revision_count(repo, directory, revisions)?;
+                (revisions, path_args) = revisions.split_at(count);
+            } else if revisions.len() == 1
+                && revisions[0] == ".."
+                && path_args.is_empty()
+                && repo.work_dir() == Some(directory)
+            {
+                diagnostic!(
+                    "warning: Not a git repository. Use --no-index to compare two paths outside a working tree"
+                );
+                return Ok(129);
             }
             let paths = investigation::pathspecs(repo, directory, path_args)?;
             let range = revisions
@@ -963,15 +961,6 @@ impl DiffArgs {
                 .collect::<Result<Vec<_>>>()?
                 .into_iter()
                 .find_map(|operand| DiffRange::parse(operand).map(|range| (operand, range)));
-            // A single tree (including implicit HEAD for --cached) uses
-            // diff-index, which rejects a count other than its -1 sentinel.
-            if self.history.limits.max_count.is_some_and(|n| n != -1)
-                && range.is_none()
-                && (revisions.len() == 1 || revisions.is_empty() && self.selection.cached)
-            {
-                diagnostic!("usage: rgit diff [<options>] [<commit>] [--] [<path>...]");
-                return Ok(129);
-            }
             let base;
             let source = if self.extra.merge_base {
                 if range.is_some() {
@@ -1039,8 +1028,8 @@ impl DiffArgs {
                     }
                 }
             } else {
-                if revisions.len() == self.selection.revisions.len()
-                    && let Some(code) = self.combined_revisions(repo, directory, &request, out)?
+                if let Some(code) =
+                    self.combined_revisions(repo, directory, revisions, path_args, &request, out)?
                 {
                     return Ok(code);
                 }
@@ -1053,6 +1042,19 @@ impl DiffArgs {
                     _ => return Err("diff --cached accepts at most one revision".into()),
                 }
             };
+            // A single tree (including implicit HEAD for --cached) uses
+            // diff-index, which rejects a count other than its -1 sentinel.
+            if self.history.limits.max_count.is_some_and(|n| n != -1)
+                && matches!(
+                    source,
+                    DiffSource::HeadToIndex
+                        | DiffSource::TreeToIndex(_)
+                        | DiffSource::TreeToWorktree(_)
+                )
+            {
+                diagnostic!("usage: rgit diff [<options>] [<commit>] [--] [<path>...]");
+                return Ok(129);
+            }
             let source = if self.extra.reverse {
                 match source {
                     DiffSource::Trees(a, b) => DiffSource::Trees(b, a),
@@ -1341,12 +1343,12 @@ impl DiffArgs {
         &self,
         repo: &Repository,
         directory: &Path,
+        revisions: &[OsString],
+        path_args: &[OsString],
         request: &DiffRequest<'_>,
         out: &mut impl Write,
     ) -> Result<Option<u8>> {
-        let mut revisions: Vec<Vec<u8>> = self
-            .selection
-            .revisions
+        let mut revisions: Vec<Vec<u8>> = revisions
             .iter()
             .map(|revision| os_bytes(revision).map(|bytes| bytes.to_vec()))
             .collect::<Result<Vec<_>>>()?;
@@ -1373,7 +1375,7 @@ impl DiffArgs {
         {
             return Err("combined diffs support patch output only".into());
         }
-        let paths = investigation::paths(repo, directory, &self.selection.paths)?;
+        let paths = investigation::paths(repo, directory, path_args)?;
         let parents = revisions[1..]
             .iter()
             .map(|revision| BStr::new(revision.as_slice()))

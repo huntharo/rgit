@@ -379,16 +379,37 @@ impl Repository {
         if matches!(raw, b"." | b"..") {
             return Ok(true);
         }
-        let mut name = Vec::new();
-        for component in prefix.components() {
-            name.extend_from_slice(component.as_os_str().as_encoded_bytes());
-            name.push(b'/');
+        let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
+        if raw.is_empty() || separators.contains(&raw[0]) {
+            return Ok(false);
         }
-        name.extend_from_slice(raw.strip_prefix(b"./").unwrap_or(raw));
+        // Normalize only the lookup key. Never follow a parent outside
+        // the anchor or rewrite the bytes printed by rev-parse.
+        let mut parts: Vec<_> = prefix
+            .components()
+            .map(|component| component.as_os_str().as_encoded_bytes())
+            .collect();
+        for part in raw.split(|byte| separators.contains(byte)) {
+            match part {
+                b"" | b"." => {}
+                b".." => {
+                    if parts.pop().is_none() {
+                        return Ok(false);
+                    }
+                }
+                part => parts.push(part),
+            }
+        }
+        if parts.is_empty() {
+            return Ok(true);
+        }
+        let name = parts.join(&b'/');
         if crate::inspection::validate_path(&name).is_err() {
             return Ok(false);
         }
-        Ok(root.lstat(&name)?.is_some())
+        Ok(root.lstat(&name)?.is_some_and(|meta| {
+            !separators.contains(&raw[raw.len() - 1]) || meta.kind == crate::fsx::Kind::Dir
+        }))
     }
 }
 

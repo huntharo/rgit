@@ -2010,13 +2010,16 @@ refinement for one kernel merge. Sparse changes can span large files.
 High edit distance and repeated scans of ambiguous regions can still
 exhaust the budget. Equally valid alignments can differ from C Git.
 
-The union driver refines each conflict before joining its sides so shared
-context appears once (PWR-1103). If repeated lines obscure a match, the
+The union driver refines conflicts before joining their sides in merge
+and zdiff3 styles. Both share the trailing context. The diff3 style keeps
+both complete sides (PWR-1103). If repeated lines obscure a match, the
 repository merge can retry histogram alignment around an established
 anchor. Each split charges both input slices against a budget of eight
 times the initial combined line count per alignment. When a file rename
 on one side overlaps a directory move on the other, the merge resolves
-the split rename destinations before assigning conflict stages.
+the split rename destinations before assigning conflict stages. Occupied
+destinations keep both sides for add/add resolution. File/directory
+conflicts name the file sibling after its originating side.
 
 History replay is limited to 10,000 steps. Octopus merge replay, revision
 ranges for pick/revert, custom merge drivers and
@@ -4382,7 +4385,10 @@ The source of product requirements is the
 ## History display and diff output
 
 An empty revision exits 128 before any history output (PWR-1108–PWR-1112).
-Bare `..` can start an implicit path list subject to worktree bounds. Bare
+Bare `..` can start an implicit path list subject to worktree bounds.
+Each subsequent literal path must exist relative to the invocation
+directory. An explicit `--` permits unmatched pathspecs. A path alone
+does not provide a revision source for `rev-list`. Bare
 `...` is a symmetric range with both endpoints defaulting to HEAD.
 `rev-parse` preserves a leading `--` and treats all following arguments
 as literals, applying the selected output masks.
@@ -4391,8 +4397,14 @@ Negative history counts mean unlimited and negative `--skip` means zero.
 A negative `--abbrev=` selects full IDs in `log`, `show`, `diff` and
 `rev-list`. In `describe` and `rev-parse --short=` it selects the minimum
 length of four. Ranges and explicit counts make `show` walk history.
-Plain `show` uses dense combined patches for merges. `diff` parses revision
-limits and pretty formats. A single-tree comparison, including implicit
+These walks retain the source tip for `%S` and count matches after
+`--diff-filter`. Without a walk, `--skip` counts distinct peeled commits
+and preserves tag messages and non-commit objects. Plain `show` uses dense
+combined patches for merges. Merge statistics compare the first parent
+and name listings use the intersection of changes against all parents.
+`log`, `show`, `rev-list` and `diff` validate each pretty format and use
+the last valid selection. `diff` also parses revision limits.
+A single-tree comparison, including implicit
 HEAD with `--cached`, rejects explicit counts other than `-1`.
 
 `log`, `show` and `diff-tree` apply `--diff-filter` to classified pairs,

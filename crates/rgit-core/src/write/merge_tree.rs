@@ -901,11 +901,12 @@ impl Repository {
                 .tree
                 .remove(&path)
                 .ok_or(WorkflowError::Malformed("merge-tree file/directory plan"))?;
-            let source = if left.contains_key(&path) {
-                ours
-            } else {
-                theirs
-            };
+            let stages = plan.conflicts.remove(&path).unwrap_or(Stages {
+                base: base.get(&path).copied(),
+                ours: left.get(&path).copied(),
+                theirs: right.get(&path).copied(),
+            });
+            let source = if stages.ours.is_some() { ours } else { theirs };
             let tag = source
                 .iter()
                 .map(|&byte| if byte == b'/' { b'_' } else { byte })
@@ -929,11 +930,6 @@ impl Repository {
                             .is_some_and(|path| path.starts_with(&prefix))
                 })
                 .ok_or(WorkflowError::Limit("merge-tree conflict names"))?;
-            let stages = plan.conflicts.remove(&path).unwrap_or(Stages {
-                base: base.get(&path).copied(),
-                ours: left.get(&path).copied(),
-                theirs: right.get(&path).copied(),
-            });
             plan.tree.insert(sibling.clone(), leaf);
             let mut info = message(
                 &sibling,
@@ -1093,44 +1089,63 @@ pub(super) fn align(
         .chain(right_renames.keys())
         .collect::<BTreeSet<_>>();
 
-    let moves: BTreeMap<_, _> = renames
-        .moves
-        .iter()
-        .filter(|_| depth == 0)
-        .map(|m| (&m.from, m))
-        .collect();
+    // Resolve directory moves against the original split destinations.
+    // Consuming even one split first can hide an opposing stage at the
+    // same destination and turn an add/add into a one-sided conflict.
+    let mut relocated = BTreeMap::new();
+    let mut collisions = BTreeSet::new();
+    if depth == 0 && !renames.moves.is_empty() {
+        let mut splits = BTreeMap::new();
+        for &from in &sources {
+            if let (Some(a), Some(b)) = (left_renames.get(from), right_renames.get(from))
+                && a != b
+            {
+                splits.insert((true, a), from);
+                splits.insert((false, b), from);
+            }
+        }
+        for movement in &renames.moves {
+            let key = (movement.ours, &movement.from);
+            let Some(&from) = splits.get(&key) else {
+                continue;
+            };
+            let (side, other) = if movement.ours {
+                (&mut *left, &*right)
+            } else {
+                (&mut *right, &*left)
+            };
+            let to = &movement.to;
+            let occupied = other.contains_key(to);
+            if base.contains_key(to)
+                || side.contains_key(to)
+                || (occupied && !splits.contains_key(&(!movement.ours, to)))
+            {
+                continue;
+            }
+            if let Some(leaf) = side.remove(&movement.from) {
+                side.insert(to.clone(), leaf);
+                relocated.insert(key, to);
+                plan.messages
+                    .push(location_message(movement, [ours, theirs], Some(from)));
+                if occupied {
+                    collisions.insert(to);
+                    plan.marker_paths.0.insert(
+                        to.clone(),
+                        RenameSource {
+                            from: movement.from.clone(),
+                            left: !movement.ours,
+                        },
+                    );
+                }
+            }
+        }
+    }
     for from in sources {
         let old = base[from];
         match (left_renames.get(from), right_renames.get(from)) {
             (Some(a), Some(b)) if a != b => {
-                // One side moved the directory and the other renamed a
-                // file within it. Resolve each destination before creating
-                // the split stages: later relocation cannot move a conflict.
-                let mut destinations = [a, b];
-                for (i, path) in destinations.iter_mut().enumerate() {
-                    if let Some(movement) = moves.get(*path)
-                        && movement.ours == (i == 0)
-                        && !base.contains_key(&movement.to)
-                        && !left.contains_key(&movement.to)
-                        && !right.contains_key(&movement.to)
-                    {
-                        let side = if movement.ours {
-                            &mut *left
-                        } else {
-                            &mut *right
-                        };
-                        if let Some(leaf) = side.remove(*path) {
-                            side.insert(movement.to.clone(), leaf);
-                            *path = &movement.to;
-                            plan.messages.push(location_message(
-                                movement,
-                                [ours, theirs],
-                                Some(from),
-                            ));
-                        }
-                    }
-                }
-                let [a, b] = destinations;
+                let a = relocated.get(&(true, a)).copied().unwrap_or(a);
+                let b = relocated.get(&(false, b)).copied().unwrap_or(b);
                 base.remove(from);
                 plan.conflicts.insert(
                     from.clone(),
@@ -1165,7 +1180,7 @@ pub(super) fn align(
                             (a, right.get(a) == Some(&a_leaf), merged_a, a_leaf),
                             (b, left.get(b) == Some(&b_leaf), b_leaf, merged_b),
                         ] {
-                            if same {
+                            if same && !collisions.contains(path) {
                                 plan.tree.insert(path.clone(), ours);
                                 plan.conflicts.insert(
                                     path.clone(),

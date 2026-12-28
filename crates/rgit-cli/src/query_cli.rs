@@ -220,8 +220,8 @@ struct RevListDisplay {
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct ListOutput {
-    #[arg(long, visible_alias="pretty",num_args=0..=1,require_equals=true,default_missing_value="medium",overrides_with="format")]
-    format: Option<String>,
+    #[arg(long, visible_alias="pretty",num_args=0..=1,require_equals=true,default_missing_value="medium",action=clap::ArgAction::Append)]
+    format: Vec<String>,
     #[arg(long)]
     oneline: bool,
     #[arg(long)]
@@ -246,10 +246,11 @@ struct PrettyOnly {
 impl ListOutput {
     fn pretty(&self) -> Result<Option<crate::pretty::PrettyArgs>> {
         use clap::Parser;
+        let format = crate::pretty::validated_format(&self.format)?;
         let mut argv = vec![String::from("rev-list")];
         if self.oneline {
             argv.push("--oneline".into());
-        } else if let Some(format) = &self.format {
+        } else if let Some(format) = format {
             argv.push(format!("--format={format}"));
         } else {
             return Ok(None);
@@ -664,6 +665,18 @@ fn check_implicit_path(repo: &Repository, directory: &Path, path: &[u8]) -> Resu
     Ok(())
 }
 
+fn implicit_paths(
+    repo: &Repository,
+    directory: &Path,
+    args: &[OsString],
+    start: usize,
+) -> Result<usize> {
+    for path in &args[start + 1..] {
+        check_implicit_path(repo, directory, os_bytes(path)?)?;
+    }
+    Ok(start)
+}
+
 /// Without a separator the first existing non-revision starts the path list.
 /// Do not apply this to revisions read from stdin or expanded ref selectors.
 pub(crate) fn revision_count(
@@ -674,12 +687,8 @@ pub(crate) fn revision_count(
     for (i, arg) in args.iter().enumerate() {
         let name = os_bytes(arg)?;
         if name == ".." {
-            // Bare .. starts the implicit path list, so a following
-            // range is a filename and must exist too.
-            for path in &args[i + 1..] {
-                check_implicit_path(repo, directory, os_bytes(path)?)?;
-            }
-            return Ok(i);
+            // The pathspec parser checks worktree containment below.
+            return implicit_paths(repo, directory, args, i);
         }
         if !repo.revision_path_exists(directory, name)? {
             continue;
@@ -688,7 +697,7 @@ pub(crate) fn revision_count(
             Ok(_) => return Err(format!("ambiguous argument '{name}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'").into()),
             Err(rgit_core::Error::Store(cause))
                 if matches!(cause.as_ref(), rgit_core::store::Error::MissingRef(_) | rgit_core::store::Error::InvalidRef(_)) => {
-                    return Ok(i);
+                    return implicit_paths(repo, directory, args, i);
                 }
             Err(error) => return Err(error.into()),
         }
@@ -857,6 +866,17 @@ fn rev_list(
             crate::worktree_prefix(repo, directory)?
         };
         options.paths = crate::pathspec_arguments(repo, &prefix, paths)?;
+    }
+    // Disambiguation may have consumed every positional as a path.
+    // Selectors and stdin are valid even when they expand to no tips.
+    if count == 0
+        && !filter_args.bisect
+        && !args
+            .inputs
+            .iter()
+            .any(|arg| arg.starts_with(b"--") && arg != b"--not" && !arg.starts_with(b"--exclude"))
+    {
+        return Ok(129);
     }
     let revisions: Vec<_> = roots.iter().map(BStr::new).collect();
     let limits = GraphLimits::default();
@@ -1102,7 +1122,7 @@ fn rev_list(
                 if format.separates()
                     || presentation
                         .format
-                        .as_deref()
+                        .last()
                         .is_some_and(|f| f.starts_with("format:"))
                     || !content.ends_with(b"\n")
                 {

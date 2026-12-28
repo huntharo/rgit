@@ -320,7 +320,8 @@ impl ShowOrder {
             no_patch,
             skip_dirs,
             separated_template: args
-                .get_one::<String>("format")
+                .get_many::<String>("format")
+                .and_then(|mut values| values.next_back())
                 .is_some_and(|spec| spec.starts_with("format:")),
             split_last: args.get_flag("split_merges")
                 && ["full", "cc", "remerge_diff"].iter().all(|name| {
@@ -333,13 +334,14 @@ impl ShowOrder {
 impl Show {
     /// Ordinary show preserves the operand order and can display non-commits.
     /// A range or explicit count switches to the same history walk as log.
-    fn selected_revisions<'a>(
+    fn walked_commits(
         &self,
         repo: &Repository,
-        revisions: &'a [OsString],
-        paths: &[Vec<u8>],
-    ) -> Result<std::borrow::Cow<'a, [OsString]>> {
-        use rgit_core::{GraphLimits, rev_list::RevListOptions};
+        revisions: &[OsString],
+        selection: &rgit_core::log_show::ShowDiff<'_>,
+        separate: bool,
+    ) -> Result<Option<Vec<rgit_core::log_show::HistoryEntry>>> {
+        use rgit_core::{log_show::MergeDiff, rev_list::RevListOptions};
         let roots = revisions
             .iter()
             .map(|r| os_bytes(r))
@@ -347,25 +349,44 @@ impl Show {
         if self.limits.max_count.is_none()
             && !roots.iter().any(|r| rgit_core::rev_list::is_range(r))
         {
-            return Ok(std::borrow::Cow::Borrowed(
-                &revisions[self.limits.skip().min(revisions.len())..],
-            ));
+            return Ok(None);
         }
-        let options = RevListOptions {
-            first_parent: self.presentation.first_parent,
-            read_grafts: true,
-            skip: self.limits.skip(),
-            max_count: self.limits.max_count(),
-            paths: paths.to_vec(),
-            ..Default::default()
+        let options = HistoryOptions {
+            walk: RevListOptions {
+                first_parent: self.presentation.first_parent,
+                read_grafts: true,
+                skip: self.limits.skip(),
+                max_count: self.limits.max_count(),
+                ..Default::default()
+            },
+            filters: Default::default(),
+            paths: selection.paths,
+            diff: if separate {
+                HistoryDiff::None
+            } else {
+                selection.style
+            },
+            similarity: selection.similarity,
+            graph: false,
+            show_pulls: false,
+            find_object: None,
+            show_trees: false,
+            pickaxe: None,
+            pickaxe_regex: false,
+            pickaxe_lines: None,
+            line_trace: None,
+            pickaxe_all: false,
+            follow: false,
+            decorate: Decorate::No,
+            abbreviation: self.pretty.abbrev(),
         };
-        let walk = repo.rev_list(&roots, &options, GraphLimits::default())?;
-        Ok(std::borrow::Cow::Owned(
-            walk.commits
-                .into_iter()
-                .map(|c| c.id.to_string().into())
-                .collect(),
-        ))
+        Ok(Some(repo.history_with_diff_filter(
+            &roots,
+            options,
+            None,
+            selection.filter,
+            MergeDiff::Show,
+        )?))
     }
 
     pub(crate) fn apply_order(&mut self, order: ShowOrder) {
@@ -1298,28 +1319,36 @@ pub fn run(
             // Even an empty intersection has a separator after the header.
             let combined_mode = combined
                 || !args.mode.remerge_diff
-                    && (diff == HistoryDiff::Patch || !path_args.is_empty() || filter.is_some());
+                    && (diff != HistoryDiff::None || !path_args.is_empty() || filter.is_some());
             let paths = crate::investigation::pathspecs(&repo, directory, path_args)?;
             let default = [OsString::from("HEAD")];
-            let revisions = args.selected_revisions(
-                &repo,
-                if revisions.is_empty() {
-                    &default
-                } else {
-                    revisions
-                },
-                &paths,
-            )?;
+            let revisions = if revisions.is_empty() {
+                &default
+            } else {
+                revisions
+            };
             let selection = rgit_core::log_show::ShowDiff {
                 style: diff,
                 similarity,
                 paths: &paths,
                 filter: filter.as_ref(),
             };
-            let mut seen = std::collections::BTreeSet::new();
-            let mut decorations = repo.history_decorations(format.decorations(Decorate::No))?;
-            'revisions: for revision in revisions.iter() {
-                let mut shown = repo.show_object_selected(
+            let walked = args.walked_commits(&repo, revisions, &selection, separate)?;
+            let mut skip = if walked.is_none() {
+                args.limits.skip()
+            } else {
+                0
+            };
+            // Walked entries already carry the source tip, effective parents,
+            // abbreviations and filtered changes from a shared read session.
+            let operands = if walked.is_some() { &[] } else { revisions };
+            let commits = walked.into_iter().flatten().map(|entry| {
+                Ok(vec![rgit_core::log_show::ShowObject::Commit(Box::new(
+                    entry,
+                ))])
+            });
+            let objects = operands.iter().map(|revision| -> Result<_> {
+                Ok(repo.show_object_selected(
                     os_bytes(revision)?,
                     Decorate::No,
                     args.pretty.abbrev(),
@@ -1334,13 +1363,22 @@ pub fn run(
                     } else {
                         rgit_core::log_show::ShowDiff { ..selection }
                     },
-                )?;
+                )?)
+            });
+            let mut seen = std::collections::BTreeSet::new();
+            let mut decorations = repo.history_decorations(format.decorations(Decorate::No))?;
+            'revisions: for result in commits.chain(objects) {
+                let mut shown = result?;
                 if let Some(rgit_core::log_show::ShowObject::Commit(entry)) = shown.last_mut() {
-                    if seen.insert(entry.id) {
+                    let fresh = seen.insert(entry.id);
+                    if fresh && skip == 0 {
                         entry.decorations = decorations.remove(&entry.id).unwrap_or_default();
                     } else {
-                        // Explicitly requested tags each have their own message.
-                        // Only the peeled commit is subject to deduplication.
+                        // Only distinct peeled commits count towards --skip.
+                        // Tags keep their own message even if the commit is skipped.
+                        if fresh {
+                            skip -= 1;
+                        }
                         shown.pop();
                     }
                 }

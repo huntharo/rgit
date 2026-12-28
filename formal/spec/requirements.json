@@ -10864,10 +10864,10 @@
       "rust_symbol": "crates/rgit-core/src/write/merge/lines.rs::dense_normalized_and_union_merges_preserve_whole_lines"
     },
     "REQ-PARITY-1192": {
-      "statement": "Union joins refined conflicts without duplicating common lines in either parent order for all three conflict styles.",
+      "statement": "Union matches Git in both parent orders: merge and zdiff3 share the trailing blank line while diff3 retains both copies.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/wave10_merge_apply_followups.rs::union_emits_shared_context_once_after_refinement"
+      "rust_symbol": "crates/rgit-cli/tests/wave10_merge_apply_followups.rs::union_refinement_matches_each_conflict_style"
     },
     "REQ-PARITY-1193": {
       "statement": "After an interrupted object publication, split rename destinations follow directory move policy before staging and match Git in both parent orders.",
@@ -10976,6 +10976,42 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::separator_order_and_masks"
+    },
+    "REQ-PARITY-1211": {
+      "statement": "Split rename collisions retain add/add stages and markers and use the originating side for file/directory conflict siblings in merge-tree and merge.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_merge_apply_followups.rs::split_rename_collisions_preserve_stages_and_file_origin"
+    },
+    "REQ-PARITY-1212": {
+      "statement": "Show counts filtered commits, preserves source tips in walks and skips distinct peeled commits without dropping tag messages or blobs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::show_filters_before_count_and_skips_only_distinct_commits"
+    },
+    "REQ-PARITY-1213": {
+      "statement": "Plain and counted show on a resolved merge match first-parent statistics and combined names, and diff accepts counts with combined parent expansion.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::counted_merge_shows_first_parent_stats_and_combined_names"
+    },
+    "REQ-PARITY-1214": {
+      "statement": "Showing four, sixteen or thirty-two commits in a packed range uses a bounded number of pack catalog opens under default abbreviation settings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::show_ranges_share_pack_catalogs"
+    },
+    "REQ-PARITY-1215": {
+      "statement": "Implicit paths resolve within the invocation worktree and are validated before history or diff output. A path alone cannot supply a rev-list revision.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::implicit_paths_are_normalized_and_checked_before_output"
+    },
+    "REQ-PARITY-1216": {
+      "statement": "Log, show, rev-list and diff reject invalid earlier pretty formats and use the final format when all are valid.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::every_pretty_format_is_validated_before_overriding"
     },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",

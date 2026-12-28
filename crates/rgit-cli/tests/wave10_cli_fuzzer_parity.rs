@@ -237,3 +237,128 @@ fn separator_order_and_masks() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn show_filters_before_count_and_skips_only_distinct_commits() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = history(hash)?;
+        let root = dir.path();
+        for args in [
+            &["show", "-1", "--diff-filter=A", "HEAD"][..],
+            &["show", "-1", "--diff-filter=A", "-s", "--format=%s", "HEAD"],
+            &["show", "--skip=1", "HEAD:sub/file"],
+            &["show", "--skip=1", "nonexistent"],
+            &["show", "--skip=1", "-s", "--format=%s", "v1", "HEAD"],
+            &[
+                "show",
+                "--skip=1",
+                "-s",
+                "--format=%s",
+                "HEAD",
+                "HEAD",
+                "HEAD~1",
+            ],
+            &["show", "-2", "-s", "--format=%S", "main"],
+            &["show", "-s", "--format=%S", "HEAD~2..main"],
+        ] {
+            same(root, args)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn counted_merge_shows_first_parent_stats_and_combined_names() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = history(hash)?;
+        let root = dir.path();
+        git(root, &["switch", "-qc", "side", "HEAD~2"])?;
+        fs::write(root.join("side"), "only on side\n")?;
+        git(root, &["add", "side"])?;
+        git(root, &["commit", "-qm", "side"])?;
+        git(root, &["switch", "-q", "main"])?;
+        git(root, &["merge", "--no-commit", "side"])?;
+        fs::write(root.join("sub/file"), "manual resolution\n")?;
+        git(root, &["commit", "-qam", "merge"])?;
+        for flag in ["--stat", "--name-only", "--name-status"] {
+            same(root, &["show", "-1", flag])?;
+            same(root, &["show", flag])?;
+        }
+        same(root, &["diff", "-1", "HEAD^!"])?;
+        same(root, &["diff", "-1", "HEAD^!", "sub/file"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn show_ranges_share_pack_catalogs() -> Result {
+    use crate::w50_read_hotspot_audit::{import, init};
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+    use std::io::Write;
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        let mut stream = Vec::new();
+        for i in 1..=33 {
+            writeln!(
+                stream,
+                "commit refs/heads/main\nmark :{i}\ncommitter A <a@a> {} +0000\ndata 1\nx\n",
+                1700000000 + i
+            )?;
+        }
+        import(root, &stream)?;
+        git(root, &["repack", "-ad"])?;
+        for n in [4, 16, 32] {
+            reset_hotpath_counters();
+            same(
+                root,
+                &["show", "-s", "--format=%H", &format!("main~{n}..main")],
+            )?;
+            let work = hotpath_counters();
+            eprintln!("range={n} catalogs={}", work.pack_catalog_opens);
+            assert!((1..=10).contains(&work.pack_catalog_opens), "{n} {work:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn implicit_paths_are_normalized_and_checked_before_output() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = history(hash)?;
+        let root = dir.path();
+        fs::write(root.join("sub/file"), "dirty\n")?;
+        for args in [
+            &["rev-parse", "sub/file", "sub/"][..],
+            &["show", "sub/file", "nonexistent"],
+            &["show", "--", "sub/file", "nonexistent"],
+            &["diff", "-1", "sub/file"],
+            &["diff", "-1", "HEAD"],
+            &["rev-list", "--count", "."],
+            &["rev-list", "--count", "--all", "."],
+        ] {
+            same(root, args)?;
+        }
+        for args in [
+            &["rev-parse", "file", "../file.txt"][..],
+            &["diff", "..", "nonexistent"],
+            &["diff", "--", "..", "nonexistent"],
+            &["show", "file", "nonexistent"],
+        ] {
+            same(&root.join("sub"), args)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_pretty_format_is_validated_before_overriding() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = history(hash)?;
+        for cmd in ["log", "show", "rev-list", "diff"] {
+            same(dir.path(), &[cmd, "--format=bogus", "--format=%s", "HEAD"])?;
+            same(dir.path(), &[cmd, "--pretty=%H", "--format=%s", "HEAD"])?;
+        }
+    }
+    Ok(())
+}

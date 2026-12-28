@@ -564,6 +564,8 @@ pub struct HistoryEntry {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MergeDiff {
     Ordinary,
+    /// Keep the combined header, leaving parent rendering to show.
+    Show,
     Separate,
     Combined,
     FullCombined,
@@ -738,7 +740,7 @@ impl Repository {
                     continue;
                 }
                 match merge {
-                    MergeDiff::Ordinary | MergeDiff::Separate => break,
+                    MergeDiff::Ordinary | MergeDiff::Separate | MergeDiff::Show => break,
                     MergeDiff::Combined | MergeDiff::FullCombined => {
                         entry.files.clear();
                         entry.diff =
@@ -791,7 +793,7 @@ impl Repository {
                         !sections.is_empty()
                     }
                     // The combined header survives even an empty intersection.
-                    MergeDiff::Combined | MergeDiff::FullCombined
+                    MergeDiff::Combined | MergeDiff::FullCombined | MergeDiff::Show
                         if entry.display_parents.len() > 1 =>
                     {
                         true

@@ -35,7 +35,7 @@ fn compare(root: &Path, status: i32) -> Result {
 }
 
 #[test]
-fn union_emits_shared_context_once_after_refinement() -> Result {
+fn union_refinement_matches_each_conflict_style() -> Result {
     for hash in ["sha1", "sha256"] {
         let dir = branches(hash, |root, i| {
             fs::write(root.join(".gitattributes"), b"changes merge=union\n")?;
@@ -105,6 +105,58 @@ fn split_rename_follows_directory_move_before_staging() -> Result {
         for policy in ["conflict", "true", "false"] {
             git(dir.path(), &["config", "merge.directoryRenames", policy])?;
             compare(dir.path(), 1)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn split_rename_collisions_preserve_stages_and_file_origin() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for directory in [false, true] {
+            let dir = branches(hash, |root, i| {
+                match i {
+                    0 => {
+                        fs::create_dir(root.join("old"))?;
+                        fs::write(root.join("old/anchor"), b"anchor\n")?;
+                        for name in ["old/a", "old/z"]
+                            .iter()
+                            .take(if directory { 1 } else { 2 })
+                        {
+                            fs::write(root.join(name), b"one\ntwo\nthree\nfour\n")?;
+                        }
+                    }
+                    1 => {
+                        fs::rename(root.join("old"), root.join("new"))?;
+                        if directory {
+                            fs::create_dir(root.join("new/foo"))?;
+                            fs::write(root.join("new/foo/test"), b"child\n")?;
+                        } else {
+                            fs::rename(root.join("new/a"), root.join("new/b"))?;
+                            fs::write(root.join("new/z"), b"one\ntwo\nthree\nmodified\n")?;
+                        }
+                    }
+                    _ if directory => fs::rename(root.join("old/a"), root.join("old/foo"))?,
+                    _ => {
+                        fs::rename(root.join("old/a"), root.join("old/aa"))?;
+                        fs::rename(root.join("old/z"), root.join("old/b"))?;
+                    }
+                }
+                Ok(())
+            })?;
+            let root = dir.path();
+            compare(root, 1)?;
+            let path = root.join(if directory { "new/foo~HEAD" } else { "new/b" });
+            let args = ["merge", "left"];
+            let actual = rgit(root, &args)?;
+            assert_eq!(actual.status.code(), Some(1), "{:?}", actual.stderr);
+            let stages = git(root, &["ls-files", "-u"])?.stdout;
+            let bytes = fs::read(&path)?;
+            git(root, &["merge", "--abort"])?;
+            let expected = git_command(root).args(args).output()?;
+            assert_eq!(expected.status.code(), Some(1));
+            assert_eq!(stages, git(root, &["ls-files", "-u"])?.stdout);
+            assert_eq!(bytes, fs::read(&path)?);
         }
     }
     Ok(())
