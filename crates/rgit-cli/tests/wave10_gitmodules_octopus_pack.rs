@@ -110,6 +110,20 @@ fn inspection_keeps_path_and_file_checks() -> Result {
             )?;
             refused()?;
         }
+        for (name, option) in [
+            ("../bad", "ignore = none"),
+            ("m", "ignore = unknown"),
+            ("m", "update = !invalid"),
+            ("m", "path = duplicate"),
+        ] {
+            fs::write(
+                &file,
+                format!(
+                    "[submodule \"{name}\"]\nurl = git://example.invalid/repo\npath = sub\n{option}\n"
+                ),
+            )?;
+            refused()?;
+        }
         fs::File::create(&file)?.set_len(8 * 1024 * 1024 + 1)?;
         refused()?;
         fs::remove_file(&file)?;
@@ -120,6 +134,71 @@ fn inspection_keeps_path_and_file_checks() -> Result {
             fs::remove_dir(&file)?;
             std::os::unix::fs::symlink(".git/config", &file)?;
             refused()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_transport_checkout_and_merge_validate_module_urls() -> Result {
+    use crate::support::rgit_subprocess;
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        gitlink(root, hash)?;
+        fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"m\"]\npath = sub\nurl = git://example.invalid/legacy\n",
+        )?;
+        git(root, &["add", ".gitmodules"])?;
+        git(root, &["commit", "-qm", "initial pin"])?;
+        // Both sides moved the pin. Resolving the divergent gitlink
+        // requires looking up the child, even when it is not populated.
+        for branch in ["left", "right"] {
+            git(root, &["switch", "-qc", branch, "main"])?;
+            git(root, &["commit", "--allow-empty", "-qm", branch])?;
+            let pin = String::from_utf8(git(root, &["rev-parse", "HEAD"])?.stdout)?;
+            git(
+                root,
+                &[
+                    "update-index",
+                    "--cacheinfo",
+                    &format!("160000,{},sub", pin.trim()),
+                ],
+            )?;
+            git(root, &["commit", "-qm", "move pin"])?;
+        }
+        git(root, &["remote", "add", "origin", "."])?;
+        same(root, &["status", "--porcelain=v2"])?;
+        same(root, &["diff", "--submodule=log", "left", "right"])?;
+        let index = fs::read(root.join(".git/index"))?;
+        let config = fs::read(root.join(".git/config"))?;
+        let refs = git(root, &["show-ref", "--head"])?.stdout;
+        for args in [
+            &["checkout", "--recurse-submodules", "left"][..],
+            &["fetch", "--recurse-submodules", "origin"],
+            &["submodule", "update", "--init", "--remote"],
+            &["merge-tree", "--write-tree", "left", "right"],
+            &["merge", "left"],
+        ] {
+            let out = rgit_subprocess(root, args)?;
+            assert_eq!(out.status.code(), Some(128), "{args:?} {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("unsafe .gitmodules URL"),
+                "{args:?} {out:?}"
+            );
+            assert_eq!(git(root, &["show-ref", "--head"])?.stdout, refs);
+            assert_eq!(fs::read(root.join(".git/index"))?, index);
+            assert_eq!(fs::read(root.join(".git/config"))?, config);
+            for path in [
+                "FETCH_HEAD",
+                "MERGE_HEAD",
+                "index.lock",
+                "rgit-integration",
+                "modules",
+            ] {
+                assert!(!root.join(".git").join(path).exists(), "{args:?} {path}");
+            }
         }
     }
     Ok(())

@@ -70,6 +70,15 @@ struct Edit {
 }
 
 fn edits(old: Lines<'_>, new: Lines<'_>, algorithm: DiffAlgorithm) -> Vec<Edit> {
+    edits_with_work(old, new, algorithm, |_| {})
+}
+
+fn edits_with_work(
+    old: Lines<'_>,
+    new: Lines<'_>,
+    algorithm: DiffAlgorithm,
+    mut visit: impl FnMut(usize),
+) -> Vec<Edit> {
     let mut edits = Vec::new();
     let mut pending = vec![(0..old.len(), 0..new.len())];
     // A long chain of one-sided splits can exhaust histogram's depth or
@@ -79,8 +88,9 @@ fn edits(old: Lines<'_>, new: Lines<'_>, algorithm: DiffAlgorithm) -> Vec<Edit> 
     let mut remaining = (old.len() + new.len()) * 8;
     while let Some((a, b)) = pending.pop() {
         let (x, y) = (&old[a.clone()], &new[b.clone()]);
-        let ops = line_ops(x, y, algorithm);
         let size = x.len() + y.len();
+        visit(size);
+        let ops = line_ops(x, y, algorithm);
         if algorithm == DiffAlgorithm::Histogram
             && size <= remaining
             && let Some(anchor) = ops
@@ -348,6 +358,35 @@ mod tests {
         base: b"B",
         theirs: b"R",
     };
+
+    #[test]
+    fn repeated_line_retries_have_a_shared_linear_budget() {
+        let mut retried = false;
+        for n in [24, 48, 96] {
+            let a = "AXXX".repeat(n) + "XXAXX";
+            let b = "AYYY".repeat(n) + "YYAYY";
+            let left = a.as_bytes().windows(1).collect::<Vec<_>>();
+            let right = b.as_bytes().windows(1).collect::<Vec<_>>();
+            let input = left.len() + right.len();
+            let mut visits = 0;
+            let changes = edits_with_work(&left, &right, DiffAlgorithm::Histogram, |size| {
+                visits += size;
+            });
+            // The original alignment plus at most eight passes over both
+            // inputs, including every sibling and all terminal slices.
+            assert!((input..=9 * input).contains(&visits), "{input} -> {visits}");
+            // A sufficiently frequent anchor can be discarded altogether.
+            // Require a retry witness across the sweep, not at every size.
+            retried |= visits > input;
+            eprintln!("histogram lines={input} visits={visits}");
+            let mut replay = left;
+            for change in changes.into_iter().rev() {
+                replay.splice(change.base, right[change.side].iter().copied());
+            }
+            assert_eq!(replay, right);
+        }
+        assert!(retried, "no histogram retry exercised");
+    }
 
     #[test]
     fn neither_fallback_relaxes_line_admission() {

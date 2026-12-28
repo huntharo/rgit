@@ -142,6 +142,35 @@ fn shared_delta_bases_survive_growing_fanout() -> Result {
                 u32::from_be_bytes(result.data[8..12].try_into()?) as usize,
                 total
             );
+
+            // Preserve the deep chain, adding a Git-authored single-pack
+            // bitmap. Its membership replaces the walk, never verification.
+            git(root, &["repack", "-adb"])?;
+            let repo = Repository::discover_history(root)?;
+            let pack = |no_bitmap| {
+                repo.pack_objects(
+                    &b"HEAD\n"[..],
+                    PackOptions {
+                        revisions: true,
+                        no_bitmap,
+                        ..Default::default()
+                    },
+                )
+            };
+            let walked = pack(true)?;
+            store::reset_hotpath_counters();
+            let indexed = pack(false)?;
+            let bitmap = store::hotpath_counters();
+            assert_eq!(bitmap.rev_list_blob_reads, 0, "{bitmap:?}");
+            assert!(
+                (total..=total * 2 + 4).contains(&bitmap.pack_record_reads),
+                "{bitmap:?}"
+            );
+            assert_eq!(indexed.data, walked.data);
+            eprintln!(
+                "{hash:?} records={total} walk={} bitmap={}",
+                work.pack_record_reads, bitmap.pack_record_reads
+            );
         }
     }
     Ok(())

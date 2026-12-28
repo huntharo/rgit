@@ -76,9 +76,149 @@ fn split_rename_follows_directory_move_before_staging() -> Result {
             }
             Ok(())
         })?;
+        #[cfg(debug_assertions)]
+        {
+            // Before Git materializes the expected tree, interrupt the
+            // first new object. A retry must still produce the same stages.
+            let root = dir.path();
+            let index = fs::read(root.join(".git/index"))?;
+            let tip = git(root, &["rev-parse", "HEAD"])?.stdout;
+            crate::lifecycle_support::crash::crash(
+                root,
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "--no-messages",
+                    "left",
+                    "right",
+                ],
+                "object.before-publish",
+            )?;
+            assert_eq!(fs::read(root.join(".git/index"))?, index);
+            assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, tip);
+            assert_eq!(
+                fs::read(root.join("old/build"))?,
+                b"nested\nscript\nlines\n"
+            );
+            assert!(!root.join("new").exists());
+        }
         for policy in ["conflict", "true", "false"] {
             git(dir.path(), &["config", "merge.directoryRenames", policy])?;
             compare(dir.path(), 1)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(debug_assertions, target_os = "macos"))]
+fn forced_patch(root: &Path, hash: &str) -> Result<Vec<u8>> {
+    git(root, &["init", "-qb", "main", "--object-format", hash])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
+    fs::write(root.join(".gitattributes"), "mapped diff\n")?;
+    fs::write(root.join("a"), "before\n")?;
+    fs::write(root.join("mapped"), b"v\x001\x00\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    fs::write(root.join("a"), "after\n")?;
+    fs::write(root.join("mapped"), b"v\x002\x00\n")?;
+    let patch = git(root, &["diff", "--full-index", "--binary"])?.stdout;
+    assert!(patch.windows(4).any(|w| w == b"+v\x002"));
+    fs::write(root.join(".git/input"), &patch)?;
+    git(root, &["reset", "--hard", "-q"])?;
+    Ok(patch)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn unified_binary_preflight_and_crash_replay() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let patch = forced_patch(root, hash)?;
+        let args = ["apply", "--index", ".git/input"];
+        let index = fs::read(root.join(".git/index"))?;
+        let objects = git(root, &["count-objects", "-v"])?.stdout;
+        let mut invalid = patch.clone();
+        let at = invalid
+            .windows(4)
+            .position(|w| w == b"+v\x002")
+            .ok_or("postimage")?;
+        invalid[at + 3] = b'3';
+        fs::write(root.join(".git/input"), invalid)?;
+        assert!(!rgit(root, &args)?.status.success());
+        assert_eq!(git(root, &["count-objects", "-v"])?.stdout, objects);
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        assert_eq!(fs::read(root.join("a"))?, b"before\n");
+        assert_eq!(fs::read(root.join("mapped"))?, b"v\x001\x00\n");
+        assert!(!root.join(".git/rgit-apply").exists());
+        assert!(!root.join(".git/index.lock").exists());
+
+        fs::write(root.join(".git/input"), patch)?;
+        git(root, &args)?;
+        let expected = git(root, &["write-tree"])?.stdout;
+        for cut in [
+            "apply.journal-published",
+            "apply.worktree-published",
+            "apply.index-published",
+        ] {
+            git(root, &["reset", "--hard", "-q"])?;
+            crate::lifecycle_support::crash::crash(root, &args, cut)?;
+            let (before, after) = (b"v\x001\x00\n", b"v\x002\x00\n");
+            let work = cut != "apply.journal-published";
+            let staged = cut == "apply.index-published";
+            assert_eq!(
+                fs::read(root.join("mapped"))?,
+                if work { after } else { before }
+            );
+            assert_eq!(
+                git(root, &["show", ":mapped"])?.stdout,
+                if staged { after } else { before }
+            );
+            let out = rgit(root, &args)?;
+            assert!(out.status.success(), "{cut} {out:?}");
+            assert_eq!(git(root, &["write-tree"])?.stdout, expected);
+            assert_eq!(fs::read(root.join("a"))?, b"after\n");
+            assert_eq!(fs::read(root.join("mapped"))?, after);
+            assert!(!root.join(".git/rgit-apply").exists());
+            assert!(!root.join(".git/index.lock").exists());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_apfs_unified_binary_apply_preserves_mapped_edits() -> Result {
+    use crate::lifecycle_write_gates::apfs;
+    for hash in ["sha1", "sha256"] {
+        for phase in ["live", "final-unmap"] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            forced_patch(root, hash)?;
+            let index = fs::read(root.join(".git/index"))?;
+            let command = vec![
+                env!("CARGO_BIN_EXE_rgit").into(),
+                "-C".into(),
+                root.display().to_string(),
+                "apply".into(),
+                "--index".into(),
+                ".git/input".into(),
+            ];
+            let evidence = apfs::map_and_run(root, phase, 1_700_000_000, &[command])?;
+            if let Some(reason) = evidence.skipped {
+                assert!(std::env::var_os("CI").is_none(), "{reason}");
+                eprintln!("{reason}");
+                continue;
+            }
+            assert_ne!(evidence.results[0].0, 0, "{:?}", evidence.results);
+            assert_eq!(
+                fs::read(root.join("mapped"))?,
+                b"v\x001\x00\n".map(|b| b ^ 1)
+            );
+            assert_eq!(fs::read(root.join("a"))?, b"before\n");
+            assert_eq!(fs::read(root.join(".git/index"))?, index);
+            assert!(!root.join(".git/rgit-apply").exists());
+            eprintln!("PASS APFS {phase} {hash} {}", evidence.stat);
         }
     }
     Ok(())
