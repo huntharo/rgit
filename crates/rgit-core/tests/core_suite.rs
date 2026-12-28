@@ -53,6 +53,7 @@ mod w53_maintenance_push_parity;
 mod w54_scalar_url_parse;
 mod w54_transport_dst_mbt;
 mod w55_log_scaling;
+mod wave10_merge_apply_followups;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;
