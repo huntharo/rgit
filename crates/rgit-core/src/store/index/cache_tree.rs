@@ -176,7 +176,16 @@ impl Cache {
         else {
             return Ok(image);
         };
-        let Some(mut cache) = Self::read(&before, hash) else {
+        Self::carry_from_view(hash, &before, image)
+    }
+
+    pub(crate) fn carry_from_view(
+        hash: HashKind,
+        before: &IndexView,
+        image: Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
+        use super::Decoded;
+        let Some(mut cache) = Self::read(before, hash) else {
             return Ok(image);
         };
         let after = match IndexView::decode_unchecked(image, hash, std::time::UNIX_EPOCH)? {

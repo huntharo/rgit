@@ -26,7 +26,7 @@ use crate::{
     fsx::{Anchor, Kind},
     inspection::{store_corrupt, validate_path},
     patch_exchange::FilePatch,
-    store::index::{Decoded, IndexView, cache_tree::Cache},
+    store::index::{IndexView, cache_tree::Cache},
     store::odb::ObjectDatabase,
 };
 
@@ -167,7 +167,7 @@ impl Repository {
             return Err(changed(STATE));
         }
         let plan =
-            PatchPlan::prepare_expected(&local, &patches, target, Some(&expected), None, None)?;
+            PatchPlan::prepare_expected(&local, &patches, target, Some(&expected), None, false)?;
         guard.confirm_ownership()?;
         plan.publish(&local, None)
     }
@@ -213,14 +213,9 @@ impl Repository {
             target,
             None,
             reject.then_some(&mut rejected),
-            if !reject
+            !reject
                 && matches!(target, ApplyTarget::Both | ApplyTarget::Index)
-                && patches.iter().all(|p| p.old.is_some() && p.old == p.new)
-            {
-                patch_view(&local)?
-            } else {
-                None
-            },
+                && patches.iter().all(|p| p.old.is_some() && p.old == p.new),
         )?;
         guard.confirm_ownership()?;
         plan.publish(&local, None)?;
@@ -404,45 +399,18 @@ fn carry_trees(
 }
 
 /// An edit without path changes can keep all row offsets, even for v4.
-/// Leave sparse, split, version conversions and other extension policies to
-/// the complete index writer. Read and validate the entire preimage for CAS.
-fn patch_view(local: &LocalRepository) -> Result<Option<IndexView>, Error> {
-    for config in [Some(local.store.config()), local.store.worktree_config()]
-        .into_iter()
-        .flatten()
-    {
-        if config.boolean(b"core", b"sparsecheckout")? == Some(true)
-            || config.boolean(b"index", b"sparse")? == Some(true)
-        {
-            return Ok(None);
-        }
-    }
-    let snapshot = IndexSnapshot::read(&local.git)?;
-    let Some(bytes) = snapshot.bytes() else {
-        return Ok(None);
-    };
-    let version = local.index_version(Some(bytes))?;
-    if (version == 4) != bytes.starts_with(b"DIRC\0\0\0\x04") {
-        return Ok(None);
-    }
-    let Decoded::View(view) = IndexView::read(bytes.to_vec(), local.hash(), snapshot.modified())?
-    else {
-        return Ok(None);
-    };
-    if !view.can_refresh()
-        || view.extension(b"TREE").is_none()
-        || crate::index_ext::extensions(view.extension_bytes())?
-            .iter()
-            .any(|(tag, _)| !matches!(tag, b"TREE" | b"IEOT" | b"EOIE"))
-        || (0..view.len()).any(|i| !view.plain(i))
-    {
-        return Ok(None);
-    }
-    // IndexView already checked path components, order and D/F collisions.
-    if local.store.settings().ignore_case || cfg!(windows) {
-        validate_names(local, view.iter().map(|row| row.path))?;
-    }
-    Ok(Some(view))
+/// Version conversions and extension policies still need the complete writer.
+fn fixed_rows(local: &LocalRepository, view: &IndexView) -> Result<bool, Error> {
+    let version = local.index_version(Some(view.image()))?;
+    Ok(
+        (version == 4) == view.image().starts_with(b"DIRC\0\0\0\x04")
+            && view.can_refresh()
+            && view.extension(b"TREE").is_some()
+            && crate::index_ext::extensions(view.extension_bytes())?
+                .iter()
+                .all(|(tag, _)| matches!(tag, b"TREE" | b"IEOT" | b"EOIE"))
+            && (0..view.len()).all(|i| view.plain(i)),
+    )
 }
 
 fn patch_image(view: &IndexView, hash: HashKind, after: &Tree) -> Result<Vec<u8>, Error> {
@@ -482,7 +450,7 @@ impl PatchPlan {
         patches: &[FilePatch],
         target: ApplyTarget,
     ) -> Result<Self, Error> {
-        let plan = Self::prepare_expected(local, patches, target, None, None, None)?;
+        let plan = Self::prepare_expected(local, patches, target, None, None, false)?;
         plan.check(local)?;
         Ok(plan)
     }
@@ -495,7 +463,7 @@ impl PatchPlan {
         target: ApplyTarget,
         expected: Option<&BTreeMap<Vec<u8>, Option<Leaf>>>,
         mut rejected: Option<&mut BTreeMap<Vec<u8>, Vec<u8>>>,
-        view: Option<IndexView>,
+        same_paths: bool,
     ) -> Result<Self, Error> {
         let hash = local.hash();
         let worktree = if matches!(target, ApplyTarget::Index) {
@@ -517,67 +485,93 @@ impl PatchPlan {
             .cloned()
             .collect();
         let mut intents = BTreeSet::new();
-        let (index_bytes, mut staged) = if matches!(target, ApplyTarget::Worktree) {
-            // The index stays as it is, and like C Git a plain patch does not
-            // look at it: neither its size nor its state matters. These
-            // modes do need the rows of the paths they touch.
-            let gitlink = Some(0o160000);
-            let staged = if expected.is_some()
-                || rejected.is_some()
-                || patches
-                    .iter()
-                    .any(|p| p.old_mode == gitlink || p.new_mode == gitlink)
-            {
+        let mut snapshot = if matches!(target, ApplyTarget::Worktree) {
+            None
+        } else {
+            Some(IndexSnapshot::read(&local.git)?)
+        };
+        let view = match &mut snapshot {
+            Some(snapshot) if same_paths => snapshot.take_view(local)?,
+            _ => None,
+        };
+        let fixed = match &view {
+            Some(view) => fixed_rows(local, view)?,
+            None => false,
+        };
+        let (index_bytes, mut staged) = match (&view, snapshot) {
+            (Some(view), _) if fixed => {
+                if local.store.settings().ignore_case || cfg!(windows) {
+                    validate_names(local, view.iter().map(|row| row.path))?;
+                }
+                // Only standalone apply can project the index this way. The am
+                // caller needs the complete staged tree to construct a commit.
                 let mut names = paths.clone();
                 names.insert(b".gitattributes".to_vec());
                 for path in &paths {
-                    names.insert([path, b".rej".as_slice()].concat());
                     for parent in parents(path) {
                         names.insert(join(parent, b".gitattributes"));
                     }
                 }
-                touched_leaves(local, &names)?
-            } else {
-                Tree::new()
-            };
-            (None, staged)
-        } else if let Some(view) = &view {
-            // Only standalone apply can project the index this way. The am
-            // caller needs the complete staged tree to construct a commit.
-            let mut names = paths.clone();
-            names.insert(b".gitattributes".to_vec());
-            for path in &paths {
-                for parent in parents(path) {
-                    names.insert(join(parent, b".gitattributes"));
-                }
+                let staged = names
+                    .into_iter()
+                    .filter_map(|path| {
+                        let row = view.stage_zero(&path)?;
+                        Some((
+                            path,
+                            Leaf {
+                                mode: row.mode,
+                                oid: row.id.oid(),
+                            },
+                        ))
+                    })
+                    .collect();
+                (None, staged)
             }
-            let staged = names
-                .into_iter()
-                .filter_map(|path| {
-                    let row = view.stage_zero(&path)?;
-                    Some((
-                        path,
-                        Leaf {
-                            mode: row.mode,
-                            oid: row.id.oid(),
-                        },
-                    ))
-                })
-                .collect();
-            (None, staged)
-        } else {
-            let snapshot = IndexSnapshot::read(&local.git)?;
-            let mut decoded = snapshot.decode(local)?;
-            if matches!(target, ApplyTarget::Intent) || interactive_index {
-                for entry in &mut decoded.entries {
-                    if entry.intent_to_add {
-                        intents.insert(entry.path.clone());
-                        entry.intent_to_add = false;
+            (Some(view), _) => {
+                // The full writer needs all rows, but the preimage has already
+                // passed checksum, ordering, path and D/F checks.
+                let entries = view.iter().map(|row| row.to_stored()).collect::<Vec<_>>();
+                crate::inspection::ResolveUndo::decode(view.extension_bytes(), hash, &entries)?;
+                (None, super::switch::indexed_gitlinks(&entries, false)?)
+            }
+            (None, Some(snapshot)) => {
+                let mut decoded = snapshot.decode(local)?;
+                if matches!(target, ApplyTarget::Intent) || interactive_index {
+                    for entry in &mut decoded.entries {
+                        if entry.intent_to_add {
+                            intents.insert(entry.path.clone());
+                            entry.intent_to_add = false;
+                        }
                     }
                 }
+                let staged = super::switch::indexed_gitlinks(&decoded.entries, false)?;
+                (snapshot.into_bytes(), staged)
             }
-            let staged = super::switch::indexed_gitlinks(&decoded.entries, false)?;
-            (snapshot.bytes().map(<[u8]>::to_vec), staged)
+            (None, None) => {
+                // The index stays as it is, and like C Git a plain patch does not
+                // look at it: neither its size nor its state matters. These
+                // modes do need the rows of the paths they touch.
+                let gitlink = Some(0o160000);
+                let staged = if expected.is_some()
+                    || rejected.is_some()
+                    || patches
+                        .iter()
+                        .any(|p| p.old_mode == gitlink || p.new_mode == gitlink)
+                {
+                    let mut names = paths.clone();
+                    names.insert(b".gitattributes".to_vec());
+                    for path in &paths {
+                        names.insert([path, b".rej".as_slice()].concat());
+                        for parent in parents(path) {
+                            names.insert(join(parent, b".gitattributes"));
+                        }
+                    }
+                    touched_leaves(local, &names)?
+                } else {
+                    Tree::new()
+                };
+                (None, staged)
+            }
         };
         // The interactive diff treats intent-to-add as absent. Only replace
         // placeholders for selected paths, preserving all other intent bits.
@@ -851,7 +845,13 @@ impl PatchPlan {
         let index = if matches!(target, ApplyTarget::Worktree) {
             None
         } else if let Some(view) = view {
-            let image = patch_image(&view, hash, &after)?;
+            let image = if fixed {
+                patch_image(&view, hash, &after)?
+            } else {
+                validate_names(local, index_tree.keys().map(Vec::as_slice))?;
+                let image = tree_index(local, Some(view.image()), &index_tree)?;
+                Cache::carry_from_view(hash, &view, image)?
+            };
             Some((Some(view.into_image()), image))
         } else if partial {
             // Git discards the whole index transaction on any reject. Keep

@@ -215,9 +215,30 @@ fn index_rename_invalidates_both_parents() -> Result {
     for hash in ["sha1", "sha256"] {
         let dir = init(hash)?;
         let root = dir.path();
-        fs::write(root.join(".git/move.patch"), b"diff --git a/hot/deep/file b/dst/file\nsimilarity index 100%\nrename from hot/deep/file\nrename to dst/file\n")?;
+        // Exchange two leaves. Both directory counts remain valid, so a
+        // writer cannot repair stale records just by counting their rows.
+        fs::write(
+            root.join(".git/move.patch"),
+            concat!(
+                "diff --git a/hot/deep/file b/dst/file\nsimilarity index 100%\nrename from hot/deep/file\nrename to dst/file\n",
+                "diff --git a/dst/keep b/hot/deep/keep\nsimilarity index 100%\nrename from dst/keep\nrename to hot/deep/keep\n",
+            ),
+        )?;
         candidate(root, &["apply", "--index", ".git/move.patch"])?;
         check_partial(root)?;
+        for (path, exists) in [
+            ("dst/file", true),
+            ("dst/keep", false),
+            ("hot/deep/file", false),
+            ("hot/deep/keep", true),
+        ] {
+            assert_eq!(root.join(path).exists(), exists, "{path}");
+        }
+        let image = fs::read(root.join(".git/index"))?;
+        assert!(
+            image.windows(7).any(|w| w == b"dst\0-1 "),
+            "destination still cached"
+        );
         let actual = candidate(root, &["write-tree"])?;
         git(root, &["read-tree", "HEAD"])?;
         git(root, &["add", "-A"])?;
@@ -226,7 +247,7 @@ fn index_rename_invalidates_both_parents() -> Result {
     Ok(())
 }
 
-#[cfg(all(feature = "failpoints", debug_assertions))]
+#[cfg(debug_assertions)]
 #[test]
 fn interrupted_apply_and_tree_refresh_preserve_published_images() -> Result {
     use crate::lifecycle_support::crash::crash;
@@ -343,30 +364,70 @@ fn v3_intent_rows_stay_out_of_the_tree_and_unmerged_rows_block_it() -> Result {
 fn three_way_conflict_invalidates_ancestors_and_keeps_siblings() -> Result {
     for hash in ["sha1", "sha256"] {
         let dir = init(hash)?;
+        let oracle = init(hash)?;
         let root = dir.path();
-        // This case needs the normal text driver, not union.
-        fs::remove_file(root.join("hot/.gitattributes"))?;
-        commit(root)?;
-        let file = root.join("hot/deep/file");
-        fs::write(&file, b"theirs\n")?;
-        fs::write(
-            root.join(".git/theirs.patch"),
-            git(root, &["diff", "--full-index"])?.stdout,
-        )?;
-        fs::write(&file, b"ours\n")?;
-        commit(root)?;
-        let out = rgit(root, &["apply", "--3way", "--index", ".git/theirs.patch"])?;
+        for root in [root, oracle.path()] {
+            // This case needs the normal text driver, not union.
+            fs::remove_file(root.join("hot/.gitattributes"))?;
+            commit(root)?;
+            let file = root.join("hot/deep/file");
+            fs::write(&file, b"theirs\n")?;
+            fs::write(
+                root.join(".git/theirs.patch"),
+                git(root, &["diff", "--full-index"])?.stdout,
+            )?;
+            fs::write(&file, b"ours\n")?;
+            commit(root)?;
+        }
+        let args = ["apply", "--3way", "--index", ".git/theirs.patch"];
+        let expected = git_command(oracle.path()).args(args).output()?;
+        assert_eq!(expected.status.code(), Some(1), "{expected:?}");
+        let out = rgit(root, &args)?;
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         check_partial(root)?;
-        assert_eq!(
-            git(root, &["ls-files", "-u"])?
-                .stdout
-                .iter()
-                .filter(|&&c| c == b'\n')
-                .count(),
-            3
-        );
+        let stages = ["ls-files", "-u", "-z"];
+        let wanted = git(oracle.path(), &stages)?.stdout;
+        assert_eq!(wanted.iter().filter(|&&b| b == 0).count(), 3);
+        assert_eq!(git(root, &stages)?.stdout, wanted);
         assert!(!rgit(root, &["write-tree"])?.status.success());
+    }
+    Ok(())
+}
+
+#[test]
+fn most_specific_directory_move_wins_below_a_triggered_parent() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        git(root, &["config", "merge.directoryRenames", "true"])?;
+        fs::create_dir_all(root.join("src/sub"))?;
+        for path in ["src/a", "src/b", "src/sub/c"] {
+            fs::write(root.join(path), path)?;
+        }
+        commit(root)?;
+        git(root, &["switch", "-qc", "moved"])?;
+        fs::create_dir(root.join("dst"))?;
+        fs::create_dir(root.join("other"))?;
+        git(root, &["mv", "src/a", "src/b", "dst"])?;
+        git(root, &["mv", "src/sub/c", "other/c"])?;
+        commit(root)?;
+        git(root, &["switch", "-qc", "added", "main"])?;
+        fs::create_dir_all(root.join("src/sub/newdir"))?;
+        fs::write(root.join("src/direct"), "direct")?;
+        fs::write(root.join("src/sub/newdir/file"), "nested")?;
+        commit(root)?;
+        for (a, b) in [("moved", "added"), ("added", "moved")] {
+            let args = ["merge-tree", "--write-tree", a, b];
+            let tree = candidate(root, &args)?;
+            let tree = std::str::from_utf8(tree.trim_ascii())?;
+            let names = git(root, &["ls-tree", "-r", "--name-only", tree])?.stdout;
+            assert_eq!(
+                String::from_utf8(names)?,
+                "dst/a\ndst/b\ndst/direct\nother/c\nother/newdir/file\n"
+            );
+            assert_eq!(git(root, &args)?.stdout.trim_ascii(), tree.as_bytes());
+        }
     }
     Ok(())
 }

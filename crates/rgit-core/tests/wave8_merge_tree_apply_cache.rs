@@ -114,3 +114,50 @@ fn apply_and_write_tree_rehash_only_touched_ancestors() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn full_index_edits_reuse_the_checked_preimage() -> Result {
+    use rgit_core::{patch_exchange::parse, write::ApplyTarget};
+    let patches = parse(
+        b"diff --git a/hot/a b/hot/a\n--- a/hot/a\n+++ b/hot/a\n@@ -1 +1 @@\n-old\n+new\n",
+        1,
+        false,
+    )?;
+    for n in [8, 32, 128] {
+        for target in [ApplyTarget::Index, ApplyTarget::Both] {
+            let dir = history(n)?;
+            let root = dir.path();
+            git(root, &["reset", "--hard", "main"])?;
+            if matches!(target, ApplyTarget::Both) {
+                git(root, &["write-tree"])?;
+                git(root, &["update-index", "--force-untracked-cache"])?;
+            } else {
+                std::fs::remove_file(root.join(".git/index"))?;
+                git(root, &["add", "-A"])?;
+            }
+            let bytes = std::fs::read(root.join(".git/index"))?;
+            let extended = matches!(target, ApplyTarget::Both);
+            assert_eq!(bytes.windows(4).any(|w| w == b"TREE"), extended);
+            assert_eq!(bytes.windows(4).any(|w| w == b"UNTR"), extended);
+            let repo = Repository::discover(root)?;
+            reset_hotpath_counters();
+            repo.apply_patches(&patches, target, false)?;
+            let work = hotpath_counters();
+            eprintln!(
+                "siblings={n} extended={extended} bytes={} decoded={}",
+                work.index_snapshot_bytes, work.checked_index_decodes
+            );
+            assert_eq!(work.index_snapshot_bytes, bytes.len(), "{work:?}");
+            assert_eq!(work.checked_index_decodes, 1, "{work:?}");
+            let staged = repo.write_tree(false, None)?;
+            std::fs::write(root.join("hot/a"), b"new\n")?;
+            git(root, &["read-tree", "--empty"])?;
+            git(root, &["add", "-A"])?;
+            assert_eq!(
+                git(root, &["write-tree"])?.stdout,
+                format!("{staged}\n").as_bytes()
+            );
+        }
+    }
+    Ok(())
+}

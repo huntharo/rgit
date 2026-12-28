@@ -131,9 +131,13 @@ pub(in crate::write) fn renames(
             .map(|(path, _)| *path)
             .filter(|path| !renamed.contains_key(*path))
         {
+            // A direct addition triggers relocation below the emptied
+            // ancestor. Use the most specific mapping established there.
+            if !under(emptied, path) {
+                continue;
+            }
             let Some((old, new)) = parents(path)
                 .rev()
-                .filter(|part| emptied.contains(*part))
                 .find_map(|part| directories.get_key_value(part))
             else {
                 continue;
