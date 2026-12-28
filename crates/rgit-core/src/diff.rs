@@ -3540,7 +3540,13 @@ pub(crate) fn render_change(
     render_pair(
         output,
         &pair,
-        &ContentDiff::default(),
+        // History has a shared abbreviation view. Carry its length into
+        // the patch options too, so walked commits use the same hunk
+        // headings as a single show instead of the raw unified writer.
+        &ContentDiff {
+            abbreviation: abbreviations.as_ref().map(|ids| ids.length),
+            ..ContentDiff::default()
+        },
         PatchText::Default(None),
         abbreviations,
     )

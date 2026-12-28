@@ -268,6 +268,25 @@ fn show_filters_before_count_and_skips_only_distinct_commits() -> Result {
 }
 
 #[test]
+fn show_range_retains_hunk_headings_outside_context() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = fixture(hash)?;
+        let root = dir.path();
+        let mut text = String::from("heading\none\ntwo\nthree\n");
+        for i in 1..=3 {
+            text.push_str(&format!("content {i}\n"));
+            fs::write(root.join("file"), &text)?;
+            git(root, &["add", "file"])?;
+            git(root, &["commit", "-qm", &format!("append {i}")])?;
+        }
+        same(root, &["show", "HEAD~2..HEAD"])?;
+        same(root, &["show", "-2"])?;
+        same(root, &["log", "-p", "HEAD~2..HEAD"])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn counted_merge_shows_first_parent_stats_and_combined_names() -> Result {
     for hash in ["sha1", "sha256"] {
         let dir = history(hash)?;
