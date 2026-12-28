@@ -434,3 +434,14 @@ python3 scripts/bench_rgit_vs_git.py --synthetic-files 50000 \
   --baseline-rgit .local/pwr614/before --samples 5 --require-same-output \
   --json .local/pwr614/slab.json
 ```
+
+## Clean-room upstream performance matrix (`p0000`–`p9999`)
+
+For broad head-to-head coverage across all 68 C Git `t/perf/` benchmark
+families on standard C Git on-disk formats — including `linux.git` mega-repo
+workloads (Wave 11 `W11-P1`–`W11-P4`), cone `sparse-checkout`, 50k+ refs /
+reftable tombstones, multi-pack MIDX/bitmaps, and controlled `n / 2n / 4n`
+scaling ladders — see [upstream-perf-matrix.md](upstream-perf-matrix.md),
+[`scripts/bench_upstream_perf_matrix.py`](../scripts/bench_upstream_perf_matrix.py),
+and Option E of
+[`.agents/skills/rgit-corpus-audit/SKILL.md`](../.agents/skills/rgit-corpus-audit/SKILL.md).

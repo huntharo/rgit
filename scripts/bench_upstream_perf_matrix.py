@@ -1,0 +1,2628 @@
+#!/usr/bin/env python3
+"""
+Clean-Room Head-to-Head Upstream Performance Matrix Suite (`p0000`-`p9999`).
+
+Benchmarks `rgit` against `git 2.56.1` (ppa:git-core/ppa on Boat, or local Git)
+on 100% standard C Git on-disk repository structures across:
+  1. Mega-repo mode (`--linux-repo /home/user/linux.git`): real 1.51M-commit /
+     88k-file Linux kernel benchmarks covering Wave 11 (`W11-P1`..`W11-P4`) and
+     upstream `pXXXX` DAG, log, grep, diff, pack/ODB, fsck, refs, and worktree
+     operations.
+  2. Clean-room synthetic suite (`--synthetic-suite --scale smoke|medium|mega`):
+     isolated fixtures for large worktrees, cone sparse-checkout (`p2000`),
+     many-ref & tombstone reftables (`p1400`/`p1401`/`p6300`/`p5413`/`p5516`/
+     `p5550`/`p5552`), multi-pack MIDX & bitmaps (`p5302`..`p5332`/`p5601`/
+     `p9300`), and controlled `n / 2n / 4n` DAG scaling ladders.
+
+Self-contained Python 3.11+ stdlib script designed for single-file deployment
+onto Boat sandboxes with `--shard K --num-shards M`, `--resume`, and built-in
+`--aggregate-dir` scorecard generation (`perf-matrix-scorecard.{json,md}`).
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+SCALE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "smoke": {
+        "worktree_files": 400,
+        "sparse_cones": 16,
+        "sparse_files_per_cone": 16,
+        "sparse_ladder": (1, 2, 4),
+        "refs_count": 400,
+        "tombstone_refs": 400,
+        "pack_count": 6,
+        "pack_commits_per_pack": 20,
+        "dag_ladder": (120, 240, 480),
+        "batch_oids": 400,
+        "rebase_commits": 6,
+    },
+    "medium": {
+        "worktree_files": 5000,
+        "sparse_cones": 40,
+        "sparse_files_per_cone": 50,
+        "sparse_ladder": (1, 2, 4),
+        "refs_count": 5000,
+        "tombstone_refs": 5000,
+        "pack_count": 16,
+        "pack_commits_per_pack": 60,
+        "dag_ladder": (1000, 2000, 4000),
+        "batch_oids": 5000,
+        "rebase_commits": 20,
+    },
+    "mega": {
+        "worktree_files": 50000,
+        "sparse_cones": 100,
+        "sparse_files_per_cone": 100,
+        "sparse_ladder": (1, 2, 4),
+        "refs_count": 50000,
+        "tombstone_refs": 50000,
+        "pack_count": 40,
+        "pack_commits_per_pack": 200,
+        "dag_ladder": (4000, 8000, 16000),
+        "batch_oids": 50000,
+        "rebase_commits": 40,
+    },
+}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def isolated_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("GIT_", "RGIT_"))
+    }
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_TERMINAL_PROMPT="0",
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_PAGER="cat",
+        PAGER="cat",
+        NO_COLOR="1",
+        LC_ALL="C",
+        GIT_AUTHOR_NAME="Perf Bench",
+        GIT_AUTHOR_EMAIL="perf@example.invalid",
+        GIT_COMMITTER_NAME="Perf Bench",
+        GIT_COMMITTER_EMAIL="perf@example.invalid",
+        GIT_AUTHOR_DATE="2026-01-01T00:00:00Z",
+        GIT_COMMITTER_DATE="2026-01-01T00:00:00Z",
+    )
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _terminate_child(child: subprocess.Popen[bytes]) -> None:
+    if os.name != "posix":
+        child.kill()
+        return
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        time.sleep(0.2)
+        os.killpg(child.pid, signal.SIGKILL)
+    except (PermissionError, ProcessLookupError):
+        if child.poll() is None:
+            try:
+                child.kill()
+            except OSError:
+                pass
+
+
+def run_setup(
+    argv: Sequence[str],
+    *,
+    cwd: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    stdin_bytes: Optional[bytes] = None,
+    timeout: float = 300.0,
+    check: bool = True,
+) -> subprocess.CompletedProcess[bytes]:
+    run_env = isolated_env(env)
+    # Setup commands may need to update indexes/locks normally.
+    run_env.pop("GIT_OPTIONAL_LOCKS", None)
+    run_kwargs: Dict[str, Any] = {
+        "cwd": str(cwd) if cwd else None,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": run_env,
+        "timeout": timeout,
+        "check": False,
+    }
+    if stdin_bytes is not None:
+        run_kwargs["input"] = stdin_bytes
+    else:
+        run_kwargs["stdin"] = subprocess.DEVNULL
+    proc = subprocess.run(list(argv), **run_kwargs)
+    if check and proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(
+            f"Setup command failed (rc={proc.returncode}): {' '.join(argv)}\n{err}"
+        )
+    return proc
+
+
+def measure_command(
+    argv: Sequence[str],
+    *,
+    cwd: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    stdin_bytes: Optional[bytes] = None,
+    stdin_path: Optional[Path] = None,
+    timeout: float = 120.0,
+    hash_stdout: bool = True,
+) -> Dict[str, Any]:
+    """Run one fresh process and measure wall ms, CPU ms, peak RSS MiB, rc, stdout hash."""
+    run_env = isolated_env(env)
+    stdin_file = None
+    try:
+        if stdin_path is not None:
+            stdin_file = stdin_path.open("rb")
+            stdin_arg: Any = stdin_file
+        elif stdin_bytes is not None:
+            stdin_arg = subprocess.PIPE
+        else:
+            stdin_arg = subprocess.DEVNULL
+
+        stdout_arg = subprocess.PIPE if hash_stdout else subprocess.DEVNULL
+
+        started = time.perf_counter()
+        timed_out = False
+        child = subprocess.Popen(
+            list(argv),
+            cwd=str(cwd) if cwd else None,
+            env=run_env,
+            stdin=stdin_arg,
+            stdout=stdout_arg,
+            stderr=subprocess.PIPE,
+            start_new_session=(os.name == "posix"),
+        )
+
+        finished = threading.Event()
+
+        def watchdog() -> None:
+            nonlocal timed_out
+            if not finished.wait(timeout):
+                timed_out = True
+                _terminate_child(child)
+
+        timer = threading.Thread(target=watchdog, daemon=True)
+        timer.start()
+
+        stdout_hasher = hashlib.sha256()
+        stdout_bytes = 0
+        stderr_chunks: List[bytes] = []
+
+        def drain_stdout() -> None:
+            nonlocal stdout_bytes
+            if child.stdout is None:
+                return
+            while True:
+                chunk = child.stdout.read(65536)
+                if not chunk:
+                    break
+                stdout_bytes += len(chunk)
+                stdout_hasher.update(chunk)
+            child.stdout.close()
+
+        def drain_stderr() -> None:
+            if child.stderr is None:
+                return
+            captured = 0
+            while True:
+                chunk = child.stderr.read(16384)
+                if not chunk:
+                    break
+                if captured < 8192:
+                    stderr_chunks.append(chunk[: 8192 - captured])
+                    captured += len(chunk)
+            child.stderr.close()
+
+        t_out = threading.Thread(target=drain_stdout, daemon=True)
+        t_err = threading.Thread(target=drain_stderr, daemon=True)
+        t_out.start()
+        t_err.start()
+
+        if stdin_bytes is not None and child.stdin is not None:
+            try:
+                child.stdin.write(stdin_bytes)
+                child.stdin.close()
+            except BrokenPipeError:
+                pass
+
+        usage = None
+        try:
+            if hasattr(os, "wait4"):
+                _, status, usage = os.wait4(child.pid, 0)
+                child.returncode = os.waitstatus_to_exitcode(status)
+            else:
+                child.wait()
+        finally:
+            finished.set()
+            timer.join()
+            t_out.join()
+            t_err.join()
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        rss_scale = 1 if platform.system() == "Darwin" else 1024
+        cpu_ms = (
+            (usage.ru_utime + usage.ru_stime) * 1000.0
+            if usage is not None
+            else None
+        )
+        rss_mib = (
+            usage.ru_maxrss * rss_scale / (1024.0 * 1024.0)
+            if usage is not None
+            else None
+        )
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", "replace").strip()
+
+        return {
+            "rc": -9 if timed_out else child.returncode,
+            "timed_out": timed_out,
+            "wall_ms": round(elapsed_ms, 3),
+            "cpu_ms": round(cpu_ms, 3) if cpu_ms is not None else None,
+            "peak_rss_mib": round(rss_mib, 2) if rss_mib is not None else None,
+            "stdout_bytes": stdout_bytes if hash_stdout else None,
+            "stdout_sha256": stdout_hasher.hexdigest() if hash_stdout else None,
+            "stderr_excerpt": stderr_text[:400],
+        }
+    finally:
+        if stdin_file is not None:
+            stdin_file.close()
+
+
+def summarize_samples(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
+    wall = [s["wall_ms"] for s in samples if s.get("wall_ms") is not None]
+    cpu = [s["cpu_ms"] for s in samples if s.get("cpu_ms") is not None]
+    rss = [s["peak_rss_mib"] for s in samples if s.get("peak_rss_mib") is not None]
+    return {
+        "rc": samples[-1]["rc"],
+        "timed_out": any(s["timed_out"] for s in samples),
+        "wall_ms": round(statistics.median(wall), 3) if wall else None,
+        "cpu_ms": round(statistics.median(cpu), 3) if cpu else None,
+        "peak_rss_mib": round(statistics.median(rss), 2) if rss else None,
+        "stdout_bytes": samples[-1]["stdout_bytes"],
+        "stdout_sha256": samples[-1]["stdout_sha256"],
+        "stderr_excerpt": samples[-1]["stderr_excerpt"],
+        "samples_wall_ms": wall,
+    }
+
+
+@dataclass
+class BenchCase:
+    case_id: str
+    upstream: str
+    subsystem: str
+    description: str
+    build_args: Callable[[str, Path], Sequence[str]]
+    expected_rcs: Tuple[int, ...] = (0,)
+    check_stdout_parity: bool = True
+    hash_stdout: bool = True
+    mutating: bool = False
+    wave_tag: Optional[str] = None
+    scale_group: Optional[str] = None
+    scale_n: Optional[int] = None
+    env_extra: Optional[Dict[str, str]] = None
+    stdin_bytes: Optional[bytes] = None
+    stdin_path: Optional[Path] = None
+    prepare_trial: Optional[Callable[[Path], Path]] = None
+
+
+def run_bench_case(
+    case: BenchCase,
+    *,
+    fixture_name: str,
+    fixture_dir: Path,
+    git_bin: str,
+    rgit_bin: str,
+    samples: int,
+    warmup: int,
+    timeout: float,
+    scratch_root: Path,
+) -> Dict[str, Any]:
+    """Execute one head-to-head benchmark case for git and rgit."""
+    per_impl: Dict[str, Dict[str, Any]] = {}
+    for label, binary in (("git", git_bin), ("rgit", rgit_bin)):
+        trial_results: List[Dict[str, Any]] = []
+        total_iters = (0 if case.mutating else warmup) + samples
+        for idx in range(total_iters):
+            trial_dir = fixture_dir
+            ephemeral: Optional[Path] = None
+            if case.prepare_trial is not None:
+                ephemeral = Path(
+                    tempfile.mkdtemp(
+                        prefix=f"pm-{case.case_id}-{label}-{idx}-",
+                        dir=str(scratch_root),
+                    )
+                )
+                prepared = case.prepare_trial(ephemeral)
+                if isinstance(prepared, tuple):
+                    trial_dir, prep_env = prepared
+                else:
+                    trial_dir, prep_env = prepared, None
+            else:
+                prep_env = None
+            try:
+                argv = list(case.build_args(binary, trial_dir))
+                env_extra = dict(case.env_extra or {})
+                if prep_env:
+                    env_extra.update(prep_env)
+                if case.mutating:
+                    env_extra.pop("GIT_OPTIONAL_LOCKS", None)
+                obs = measure_command(
+                    argv,
+                    cwd=trial_dir,
+                    env=env_extra if env_extra else None,
+                    stdin_bytes=case.stdin_bytes,
+                    stdin_path=case.stdin_path,
+                    timeout=timeout,
+                    hash_stdout=case.hash_stdout,
+                )
+            finally:
+                if ephemeral is not None:
+                    shutil.rmtree(ephemeral, ignore_errors=True)
+
+            is_warmup = (not case.mutating) and (idx < warmup)
+            if not is_warmup:
+                trial_results.append(obs)
+                # Abort remaining trials on failure or timeout.
+                if obs["timed_out"] or obs["rc"] not in case.expected_rcs:
+                    break
+        per_impl[label] = summarize_samples(trial_results)
+
+    g = per_impl["git"]
+    r = per_impl["rgit"]
+    git_ok = (not g["timed_out"]) and (g["rc"] in case.expected_rcs)
+    rgit_ok = (not r["timed_out"]) and (r["rc"] in case.expected_rcs)
+
+    parity: str
+    if not git_ok:
+        status = "git_error"
+        parity = "skipped"
+    elif not rgit_ok:
+        status = "rgit_timeout" if r["timed_out"] else "rgit_error"
+        parity = "failed"
+    else:
+        status = "ok"
+        if not case.check_stdout_parity or not case.hash_stdout:
+            parity = "n/a"
+        elif g["rc"] != r["rc"]:
+            parity = "rc_mismatch"
+        elif g["stdout_sha256"] != r["stdout_sha256"]:
+            parity = "stdout_mismatch"
+        else:
+            parity = "exact"
+
+    wall_ratio = None
+    if (
+        status == "ok"
+        and g["wall_ms"]
+        and r["wall_ms"] is not None
+        and g["wall_ms"] > 0
+    ):
+        wall_ratio = round(r["wall_ms"] / g["wall_ms"], 3)
+
+    cpu_ratio = None
+    if (
+        status == "ok"
+        and g["cpu_ms"]
+        and r["cpu_ms"] is not None
+        and g["cpu_ms"] > 0
+    ):
+        cpu_ratio = round(r["cpu_ms"] / g["cpu_ms"], 3)
+
+    rss_ratio = None
+    if (
+        status == "ok"
+        and g["peak_rss_mib"]
+        and r["peak_rss_mib"] is not None
+        and g["peak_rss_mib"] > 0
+    ):
+        rss_ratio = round(r["peak_rss_mib"] / g["peak_rss_mib"], 3)
+
+    return {
+        "ts": utc_now(),
+        "fixture": fixture_name,
+        "case_id": case.case_id,
+        "upstream": case.upstream,
+        "subsystem": case.subsystem,
+        "wave_tag": case.wave_tag,
+        "description": case.description,
+        "scale_group": case.scale_group,
+        "scale_n": case.scale_n,
+        "status": status,
+        "parity": parity,
+        "git": g,
+        "rgit": r,
+        "wall_ratio": wall_ratio,
+        "cpu_ratio": cpu_ratio,
+        "rss_ratio": rss_ratio,
+    }
+
+
+def _fi_data(payload: bytes) -> bytes:
+    return f"data {len(payload)}\n".encode("ascii") + payload
+
+
+def _copy_repo(src: Path, dst: Path) -> Path:
+    target = dst / "repo"
+    shutil.copytree(src, target, symlinks=True)
+    return target
+
+
+def _fast_import_dag(
+    git_bin: str,
+    repo: Path,
+    *,
+    num_commits: int,
+    num_files: int = 32,
+    merge_every: int = 15,
+    tag_every: int = 50,
+    bare: bool = True,
+) -> Dict[str, Any]:
+    """Generate a clean-room multi-branch merge DAG via `git fast-import`."""
+    repo.mkdir(parents=True, exist_ok=True)
+    init_cmd = [git_bin, "init", "-q"]
+    if bare:
+        init_cmd.append("--bare")
+    init_cmd += ["-b", "main", str(repo)]
+    run_setup(init_cmd)
+
+    lines: List[bytes] = []
+    base_ts = 1700000000
+    mark = 0
+    main_mark = 0
+    side_mark = 0
+    tag_marks: List[Tuple[str, int]] = []
+
+    # Initial seed commit with `num_files` files across subdirectories.
+    mark += 1
+    main_mark = mark
+    lines.append(b"commit refs/heads/main\n")
+    lines.append(f"mark :{mark}\n".encode())
+    lines.append(
+        f"committer Perf Bench <perf@example.invalid> {base_ts} +0000\n".encode()
+    )
+    msg = b"seed commit\n"
+    lines.append(f"data {len(msg)}\n".encode() + msg)
+    for fi in range(num_files):
+        d = f"d{fi // 8:02d}"
+        body = f"file {fi} line 0\nEXPORT_SYMBOL_BENCH_{fi}\n".encode()
+        lines.append(f"M 100644 inline {d}/f{fi:04d}.c\n".encode())
+        lines.append(f"data {len(body)}\n".encode() + body)
+    # Add a hot source file (`init/main.c`) for path-filtered log / line-log / blame.
+    hot_body = "\n".join(f"int line_{i:03d} = {i};" for i in range(1, 61)).encode() + b"\n"
+    lines.append(b"M 100644 inline init/main.c\n")
+    lines.append(f"data {len(hot_body)}\n".encode() + hot_body)
+
+    for ci in range(1, num_commits):
+        ts = base_ts + ci * 60
+        is_side = (ci % 4 == 2)
+        is_merge = (ci % merge_every == 0) and (side_mark != 0)
+        mark += 1
+        target_ref = b"refs/heads/side" if is_side else b"refs/heads/main"
+        lines.append(b"commit " + target_ref + b"\n")
+        lines.append(f"mark :{mark}\n".encode())
+        lines.append(
+            f"committer Perf Bench <perf@example.invalid> {ts} +0000\n".encode()
+        )
+        prefix = "fix" if ci % 7 == 0 else ("revert" if ci % 29 == 0 else "feat")
+        cmsg = (
+            f"{prefix}: update component {ci}\n\n"
+            f"Signed-off-by: Perf Bench <perf@example.invalid>\n"
+        ).encode()
+        lines.append(f"data {len(cmsg)}\n".encode() + cmsg)
+        if is_side:
+            parent = side_mark if side_mark else main_mark
+            lines.append(f"from :{parent}\n".encode())
+            side_mark = mark
+        else:
+            lines.append(f"from :{main_mark}\n".encode())
+            if is_merge:
+                lines.append(f"merge :{side_mark}\n".encode())
+                side_mark = 0
+            main_mark = mark
+
+        fi = ci % num_files
+        d = f"d{fi // 8:02d}"
+        token = f"RARE_PICKAXE_TOKEN_{ci}" if ci % 97 == 0 else f"val_{ci}"
+        body = (
+            f"file {fi} rev {ci}\n"
+            f"EXPORT_SYMBOL_BENCH_{fi}\n"
+            f"{token}\n"
+        ).encode()
+        lines.append(f"M 100644 inline {d}/f{fi:04d}.c\n".encode())
+        lines.append(f"data {len(body)}\n".encode() + body)
+        if ci % 25 == 0 and not is_side:
+            # Touch init/main.c periodically so path-filtered log has real hits.
+            hbody = (
+                f"int line_001 = {ci};\n"
+                + "\n".join(f"int line_{i:03d} = {i};" for i in range(2, 61))
+                + "\n"
+            ).encode()
+            lines.append(b"M 100644 inline init/main.c\n")
+            lines.append(f"data {len(hbody)}\n".encode() + hbody)
+
+        if not is_side and ci % tag_every == 0:
+            tag_marks.append((f"v0.{ci}", mark))
+
+    for tname, tmark in tag_marks:
+        lines.append(f"tag {tname}\n".encode())
+        lines.append(f"from :{tmark}\n".encode())
+        lines.append(
+            f"tagger Perf Bench <perf@example.invalid> {base_ts + tmark * 60} +0000\n".encode()
+        )
+        tmsg = f"Release {tname}\n".encode()
+        lines.append(f"data {len(tmsg)}\n".encode() + tmsg)
+
+    lines.append(b"done\n")
+    run_setup([git_bin, "-C", str(repo), "fast-import", "--quiet"], stdin_bytes=b"".join(lines))
+    run_setup([git_bin, "-C", str(repo), "repack", "-adbq"])
+    run_setup(
+        [
+            git_bin,
+            "-C",
+            str(repo),
+            "commit-graph",
+            "write",
+            "--reachable",
+            "--changed-paths",
+        ]
+    )
+
+    # Locate a real recent 2-parent merge commit for merge-base / merge-tree.
+    merges = (
+        run_setup(
+            [git_bin, "-C", str(repo), "rev-list", "--merges", "-n", "1", "--parents", "main"]
+        )
+        .stdout.decode()
+        .strip()
+        .split()
+    )
+    mid_tag = tag_marks[len(tag_marks) // 2][0] if tag_marks else "main~10"
+    return {
+        "merge": merges[0] if len(merges) >= 3 else None,
+        "p1": merges[1] if len(merges) >= 3 else None,
+        "p2": merges[2] if len(merges) >= 3 else None,
+        "mid_tag": mid_tag,
+        "hot_path": "init/main.c",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Suite A: Mega-repo (`--linux-repo`, e.g. Boat linux.git snapshot bx_4pqtkghy)
+# ---------------------------------------------------------------------------
+
+def discover_mega_repo(
+    git_bin: str, repo: Path, scratch: Path
+) -> Dict[str, Any]:
+    """Probe a real mega-repo (like linux.git) for clean-room benchmark targets."""
+    head = (
+        run_setup([git_bin, "-C", str(repo), "rev-parse", "--verify", "HEAD"])
+        .stdout.decode()
+        .strip()
+    )
+    # Find a recent 2-parent merge commit with non-trivial parents.
+    merge_lines = (
+        run_setup(
+            [
+                git_bin,
+                "-C",
+                str(repo),
+                "rev-list",
+                "--merges",
+                "--first-parent",
+                "-n",
+                "20",
+                "--parents",
+                "HEAD",
+            ]
+        )
+        .stdout.decode()
+        .splitlines()
+    )
+    p1 = p2 = merge_oid = None
+    for line in merge_lines:
+        parts = line.split()
+        if len(parts) == 3:
+            merge_oid, p1, p2 = parts[0], parts[1], parts[2]
+            break
+
+    # Pick a tag ~500-5000 commits back (or HEAD~200 fallback).
+    tags = (
+        run_setup(
+            [
+                git_bin,
+                "-C",
+                str(repo),
+                "for-each-ref",
+                "--sort=-creatordate",
+                "--count=30",
+                "--format=%(refname:short)",
+                "refs/tags/",
+            ]
+        )
+        .stdout.decode()
+        .splitlines()
+    )
+    base_ref = tags[min(5, len(tags) - 1)] if tags else "HEAD~50"
+
+    # Pick a known active file (`init/main.c` on Linux, else first tracked text file).
+    hot_path = "init/main.c"
+    chk = run_setup(
+        [git_bin, "-C", str(repo), "cat-file", "-e", f"HEAD:{hot_path}"],
+        check=False,
+    )
+    if chk.returncode != 0:
+        tree_files = (
+            run_setup([git_bin, "-C", str(repo), "ls-tree", "-r", "--name-only", "HEAD"])
+            .stdout.decode("utf-8", "replace")
+            .splitlines()
+        )
+        hot_path = next(
+            (p for p in tree_files if p.endswith((".c", ".rs", ".py", ".md", ".txt"))),
+            tree_files[0] if tree_files else "README",
+        )
+    top_dir = hot_path.split("/", 1)[0] if "/" in hot_path else "."
+
+    # Sample up to 5000 OIDs for `cat-file --batch-check` (p0003).
+    oids_path = scratch / "mega_sample_oids.txt"
+    oids_raw = run_setup(
+        [git_bin, "-C", str(repo), "rev-list", "-n", "5000", "HEAD"]
+    ).stdout
+    oids_path.write_bytes(oids_raw)
+
+    # Locate largest pack `.idx` and check for `.bitmap`.
+    pack_dir = repo / "objects" / "pack"
+    if not pack_dir.is_dir():
+        pack_dir = repo / ".git" / "objects" / "pack"
+    idxs = sorted(
+        pack_dir.glob("*.idx"),
+        key=lambda p: p.stat().st_size,
+        reverse=True,
+    )
+    largest_idx = idxs[0] if idxs else None
+    has_bitmap = bool(list(pack_dir.glob("*.bitmap")))
+
+    # Collect up to 16 recent tips for `merge-base --independent`.
+    tips = (
+        run_setup(
+            [
+                git_bin,
+                "-C",
+                str(repo),
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--count=16",
+                "--format=%(objectname)",
+                "refs/heads/",
+                "refs/tags/",
+            ]
+        )
+        .stdout.decode()
+        .splitlines()
+    )
+    if len(tips) < 2 and p1 and p2:
+        tips = [p1, p2]
+
+    return {
+        "head": head,
+        "merge_oid": merge_oid,
+        "p1": p1,
+        "p2": p2,
+        "base_ref": base_ref,
+        "hot_path": hot_path,
+        "top_dir": top_dir,
+        "oids_path": oids_path,
+        "largest_idx": largest_idx,
+        "has_bitmap": has_bitmap,
+        "tips": tips,
+    }
+
+
+def build_mega_repo_cases(
+    info: Dict[str, Any],
+    *,
+    worktree_dir: Optional[Path] = None,
+    git_bin: str = "git",
+) -> List[BenchCase]:
+    cases: List[BenchCase] = []
+    p1 = info["p1"]
+    p2 = info["p2"]
+    base_ref = info["base_ref"]
+    hot_path = info["hot_path"]
+    top_dir = info["top_dir"]
+    oids_path = info["oids_path"]
+
+    # 1. DAG / rev-list / merge-base / commit-graph
+    cases.extend(
+        [
+            BenchCase(
+                case_id="mega_p0001_rev_list_count_head",
+                upstream="p0001",
+                subsystem="dag",
+                description="rev-list --count HEAD",
+                build_args=lambda b, d: [b, "-C", str(d), "rev-list", "--count", "HEAD"],
+            ),
+            BenchCase(
+                case_id="mega_p0001_rev_list_first_parent_50",
+                upstream="p0001",
+                subsystem="dag",
+                description="rev-list --first-parent HEAD~50..HEAD",
+                build_args=lambda b, d: [b, "-C", str(d), "rev-list", "--first-parent", "HEAD~50..HEAD"],
+            ),
+            BenchCase(
+                case_id="mega_p0001_rev_list_count_range",
+                upstream="p0001",
+                subsystem="dag",
+                description=f"rev-list --count {base_ref}..HEAD",
+                build_args=lambda b, d, r=base_ref: [b, "-C", str(d), "rev-list", "--count", f"{r}..HEAD"],
+            ),
+            BenchCase(
+                case_id="mega_p1500_log_date_order_20",
+                upstream="p1500",
+                subsystem="dag",
+                wave_tag="W11-P2",
+                description="log --date-order -n 20 --oneline (W11-P2)",
+                build_args=lambda b, d: [b, "-C", str(d), "log", "--date-order", "-n", "20", "--oneline"],
+            ),
+            BenchCase(
+                case_id="mega_p1500_rev_list_topo_100",
+                upstream="p1500",
+                subsystem="dag",
+                description="rev-list --topo-order -n 100 HEAD",
+                build_args=lambda b, d: [b, "-C", str(d), "rev-list", "--topo-order", "-n", "100", "HEAD"],
+            ),
+            BenchCase(
+                case_id="mega_p1501_rev_parse_verify",
+                upstream="p1501",
+                subsystem="dag",
+                description="rev-parse --verify HEAD",
+                build_args=lambda b, d: [b, "-C", str(d), "rev-parse", "--verify", "HEAD"],
+            ),
+            BenchCase(
+                case_id="mega_p6100_describe_tags",
+                upstream="p6100",
+                subsystem="dag",
+                description="describe --tags --always HEAD",
+                build_args=lambda b, d: [b, "-C", str(d), "describe", "--tags", "--always", "HEAD"],
+            ),
+        ]
+    )
+
+    if p1 and p2:
+        cases.extend(
+            [
+                BenchCase(
+                    case_id="mega_p6010_merge_base",
+                    upstream="p6010",
+                    subsystem="dag",
+                    wave_tag="W11-P1",
+                    description="merge-base P1 P2 on real HEAD merge (W11-P1)",
+                    build_args=lambda b, d, a=p1, c=p2: [b, "-C", str(d), "merge-base", a, c],
+                ),
+                BenchCase(
+                    case_id="mega_p6010_merge_base_all",
+                    upstream="p6010",
+                    subsystem="dag",
+                    wave_tag="W11-P1",
+                    description="merge-base --all P1 P2",
+                    build_args=lambda b, d, a=p1, c=p2: [b, "-C", str(d), "merge-base", "--all", a, c],
+                ),
+                BenchCase(
+                    case_id="mega_p6010_merge_tree_write_tree",
+                    upstream="p6010",
+                    subsystem="merge_diff",
+                    wave_tag="W11-P1",
+                    description="merge-tree --write-tree P1 P2 (W11-P1)",
+                    build_args=lambda b, d, a=p1, c=p2: [b, "-C", str(d), "merge-tree", "--write-tree", a, c],
+                    expected_rcs=(0, 1),
+                    mutating=True,
+                ),
+                BenchCase(
+                    case_id="mega_p6011_rev_list_left_right_count",
+                    upstream="p6011",
+                    subsystem="dag",
+                    description="rev-list --left-right --count P1...P2",
+                    build_args=lambda b, d, a=p1, c=p2: [b, "-C", str(d), "rev-list", "--left-right", "--count", f"{a}...{c}"],
+                ),
+            ]
+        )
+
+    if len(info["tips"]) >= 2:
+        tips = list(info["tips"])
+        cases.append(
+            BenchCase(
+                case_id="mega_p6011_merge_base_independent",
+                upstream="p6011",
+                subsystem="dag",
+                description=f"merge-base --independent ({len(tips)} tips)",
+                build_args=lambda b, d, t=tips: [b, "-C", str(d), "merge-base", "--independent", *t],
+            )
+        )
+
+    # 2. Log / Blame / Grep / Path-Filters
+    cases.extend(
+        [
+            BenchCase(
+                case_id="mega_p4205_log_pretty_1000",
+                upstream="p4205",
+                subsystem="log_grep",
+                description="log -n 1000 --format=%H %aN <%aE> %ad %s",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "log", "-n", "1000",
+                    "--format=%H %aN <%aE> %ad %s",
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p4209_pickaxe_path",
+                upstream="p4209",
+                subsystem="log_grep",
+                description=f"log -S init -n 5 --oneline -- {hot_path}",
+                build_args=lambda b, d, p=hot_path: [
+                    b, "-C", str(d), "log", "-S", "init", "-n", "5", "--oneline", "--", p,
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p4211_line_log",
+                upstream="p4211",
+                subsystem="log_grep",
+                description=f"log -L 1,25:{hot_path} -n 5 --no-patch",
+                build_args=lambda b, d, p=hot_path: [
+                    b, "-C", str(d), "log", f"-L1,25:{p}", "-n", "5", "--no-patch",
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p4220_log_grep_ere",
+                upstream="p4220",
+                subsystem="log_grep",
+                description="log -E --grep=(fix|revert) -n 100 --oneline",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "log", "-E", "--grep=(fix|revert)", "-n", "100", "--oneline",
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p4221_log_grep_fixed",
+                upstream="p4221",
+                subsystem="log_grep",
+                description="log -F --grep=Signed-off-by: -n 100 --oneline",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "log", "-F", "--grep=Signed-off-by:", "-n", "100", "--oneline",
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p8020_log_path_50",
+                upstream="p8020",
+                subsystem="log_grep",
+                wave_tag="W11-P3",
+                description=f"log -n 50 --oneline -- {hot_path} (W11-P3)",
+                build_args=lambda b, d, p=hot_path: [
+                    b, "-C", str(d), "log", "-n", "50", "--oneline", "--", p,
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p8020_blame_hot_path",
+                upstream="p8020",
+                subsystem="log_grep",
+                description=f"blame HEAD -- {hot_path}",
+                build_args=lambda b, d, p=hot_path: [
+                    b, "-C", str(d), "blame", "HEAD", "--", p,
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p7821_grep_fixed_head",
+                upstream="p7821",
+                subsystem="log_grep",
+                description=f"grep -F -c init HEAD -- {top_dir}",
+                build_args=lambda b, d, td=top_dir: [
+                    b, "-C", str(d), "grep", "-F", "-c", "init", "HEAD", "--", td,
+                ],
+                expected_rcs=(0, 1),
+            ),
+            BenchCase(
+                case_id="mega_p7820_grep_ere_head",
+                upstream="p7820",
+                subsystem="log_grep",
+                description=f"grep -E -c (init|exit)_ HEAD -- {top_dir}",
+                build_args=lambda b, d, td=top_dir: [
+                    b, "-C", str(d), "grep", "-E", "-c", "(init|exit)_", "HEAD", "--", td,
+                ],
+                expected_rcs=(0, 1),
+            ),
+            BenchCase(
+                case_id="mega_p7822_grep_perl_head",
+                upstream="p7822",
+                subsystem="log_grep",
+                description=f"grep -P -c \\b\\w+_init\\b HEAD -- {top_dir}",
+                build_args=lambda b, d, td=top_dir: [
+                    b, "-C", str(d), "grep", "-P", "-c", r"\b\w+_init\b", "HEAD", "--", td,
+                ],
+                expected_rcs=(0, 1),
+            ),
+        ]
+    )
+
+    # 3. Diff
+    if p1 and p2:
+        cases.extend(
+            [
+                BenchCase(
+                    case_id="mega_p0009_diff_pathspec",
+                    upstream="p0009",
+                    subsystem="merge_diff",
+                    description=f"diff-tree -r --name-only P1 P2 -- {top_dir}",
+                    build_args=lambda b, d, a=p1, c=p2, td=top_dir: [
+                        b, "-C", str(d), "diff-tree", "-r", "--name-only", a, c, "--", td,
+                    ],
+                ),
+                BenchCase(
+                    case_id="mega_p4000_diff_histogram",
+                    upstream="p4000",
+                    subsystem="merge_diff",
+                    description="diff --diff-algorithm=histogram P1 P2",
+                    build_args=lambda b, d, a=p1, c=p2: [
+                        b, "-C", str(d), "diff", "--diff-algorithm=histogram", a, c,
+                    ],
+                ),
+                BenchCase(
+                    case_id="mega_p4002_diff_color_moved",
+                    upstream="p4002",
+                    subsystem="merge_diff",
+                    description="diff --color=always --color-moved=zebra P1 P2",
+                    build_args=lambda b, d, a=p1, c=p2: [
+                        b, "-C", str(d), "diff", "--color=always", "--color-moved=zebra", a, c,
+                    ],
+                    check_stdout_parity=False,
+                ),
+            ]
+        )
+
+    # 4. Pack / ODB / Fsck
+    cases.extend(
+        [
+            BenchCase(
+                case_id="mega_p0003_cat_file_batch_check_5k",
+                upstream="p0003",
+                subsystem="pack_odb",
+                description="cat-file --batch-check over 5k sampled commits",
+                build_args=lambda b, d: [b, "-C", str(d), "cat-file", "--batch-check"],
+                stdin_path=oids_path,
+            ),
+            BenchCase(
+                case_id="mega_p1006_cat_file_batch_all_unordered",
+                upstream="p1006",
+                subsystem="pack_odb",
+                description="cat-file --batch-check --batch-all-objects --unordered",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "cat-file", "--batch-check", "--batch-all-objects", "--unordered",
+                ],
+                check_stdout_parity=False,
+                hash_stdout=False,
+            ),
+            BenchCase(
+                case_id="mega_p5313_pack_objects_range_50",
+                upstream="p5313",
+                subsystem="pack_odb",
+                description="pack-objects --stdout --revs -q (HEAD~50..HEAD)",
+                build_args=lambda b, d: [b, "-C", str(d), "pack-objects", "--stdout", "--revs", "-q"],
+                stdin_bytes=b"HEAD\n^HEAD~50\n",
+                check_stdout_parity=False,
+                hash_stdout=False,
+            ),
+            BenchCase(
+                case_id="mega_p5315_pack_objects_blob_none",
+                upstream="p5315",
+                subsystem="pack_odb",
+                description="pack-objects --stdout --revs --filter=blob:none -q (HEAD~50..HEAD)",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "pack-objects", "--stdout", "--revs", "--filter=blob:none", "-q",
+                ],
+                stdin_bytes=b"HEAD\n^HEAD~50\n",
+                check_stdout_parity=False,
+                hash_stdout=False,
+            ),
+        ]
+    )
+
+    if info["largest_idx"] is not None:
+        idx_path = info["largest_idx"]
+        cases.append(
+            BenchCase(
+                case_id="mega_p1450_verify_pack_stat",
+                upstream="p1450",
+                subsystem="pack_odb",
+                description=f"verify-pack -s {idx_path.name}",
+                build_args=lambda b, d, p=idx_path: [b, "-C", str(d), "verify-pack", "-s", str(p)],
+                check_stdout_parity=False,
+            )
+        )
+
+    if info["has_bitmap"]:
+        cases.append(
+            BenchCase(
+                case_id="mega_p5312_bitmap_rev_list_count",
+                upstream="p5312",
+                subsystem="pack_odb",
+                description="rev-list --use-bitmap-index --count --objects --all",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "rev-list", "--use-bitmap-index", "--count", "--objects", "--all",
+                ],
+            )
+        )
+
+    # 5. Refs
+    cases.extend(
+        [
+            BenchCase(
+                case_id="mega_p6300_for_each_ref_all",
+                upstream="p6300",
+                subsystem="refs",
+                description="for-each-ref (all refs)",
+                build_args=lambda b, d: [b, "-C", str(d), "for-each-ref"],
+            ),
+            BenchCase(
+                case_id="mega_p6300_for_each_ref_tags_top20",
+                upstream="p6300",
+                subsystem="refs",
+                description="for-each-ref --count=20 --sort=-committerdate refs/tags/",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "for-each-ref", "--count=20", "--sort=-committerdate", "refs/tags/",
+                ],
+            ),
+        ]
+    )
+
+    # 6. Optional materialized worktree cases (88k-file Linux index/status/W11-P4)
+    if worktree_dir is not None:
+        # Synthesize a deterministic 1-line patch against HEAD:<hot_path> with
+        # standard context lines so `apply --cached` works without --unidiff-zero.
+        hot_blob = run_setup(
+            [git_bin, "-C", str(worktree_dir), "show", f"HEAD:{hot_path}"]
+        ).stdout.decode("utf-8", errors="replace").splitlines()
+        first_line = hot_blob[0] if hot_blob else ""
+        ctx_lines = hot_blob[1:4]
+        ctx_count = 1 + len(ctx_lines)
+        ctx_body = "".join(f" {ln}\n" for ln in ctx_lines)
+        wt_patch = (
+            f"diff --git a/{hot_path} b/{hot_path}\n"
+            f"--- a/{hot_path}\n"
+            f"+++ b/{hot_path}\n"
+            f"@@ -1,{ctx_count} +1,{ctx_count} @@\n"
+            f"-{first_line}\n"
+            f"+{first_line} /* rgit-perf-bench */\n"
+            f"{ctx_body}"
+        ).encode("utf-8")
+
+        def prep_index_copy(ephemeral: Path) -> Tuple[Path, Dict[str, str]]:
+            idx_src = worktree_dir / ".git" / "index"
+            idx_dst = ephemeral / "index"
+            shutil.copy2(idx_src, idx_dst)
+            return worktree_dir, {"GIT_INDEX_FILE": str(idx_dst)}
+
+        def prep_patched_index_copy(ephemeral: Path) -> Tuple[Path, Dict[str, str]]:
+            wt, env_map = prep_index_copy(ephemeral)
+            run_setup(
+                [git_bin, "-C", str(wt), "apply", "--cached"],
+                env=env_map,
+                stdin_bytes=wt_patch,
+            )
+            return wt, env_map
+
+        cases.extend(
+            [
+                BenchCase(
+                    case_id="mega_p0002_ls_files_stage",
+                    upstream="p0002",
+                    subsystem="index_worktree",
+                    description="ls-files --stage (full mega-repo worktree index)",
+                    build_args=lambda b, _d, wt=worktree_dir: [b, "-C", str(wt), "ls-files", "--stage"],
+                ),
+                BenchCase(
+                    case_id="mega_p0005_status_porcelain",
+                    upstream="p0005",
+                    subsystem="index_worktree",
+                    description="status --porcelain=v1 (mega-repo worktree)",
+                    build_args=lambda b, _d, wt=worktree_dir: [b, "-C", str(wt), "status", "--porcelain=v1"],
+                ),
+                BenchCase(
+                    case_id="mega_p0005_status_uno",
+                    upstream="p0005",
+                    subsystem="index_worktree",
+                    description="status --porcelain=v1 -uno (mega-repo worktree)",
+                    build_args=lambda b, _d, wt=worktree_dir: [b, "-C", str(wt), "status", "--porcelain=v1", "-uno"],
+                ),
+                BenchCase(
+                    case_id="mega_p3010_ls_files_others",
+                    upstream="p3010",
+                    subsystem="index_worktree",
+                    description="ls-files -o --exclude-standard (mega-repo worktree)",
+                    build_args=lambda b, _d, wt=worktree_dir: [
+                        b, "-C", str(wt), "ls-files", "-o", "--exclude-standard",
+                    ],
+                ),
+                BenchCase(
+                    case_id="mega_p0007_apply_cached_index",
+                    upstream="p0007",
+                    subsystem="index_worktree",
+                    wave_tag="W11-P4",
+                    description=f"apply --cached 1-file patch on mega-repo index ({hot_path}) (W11-P4)",
+                    build_args=lambda b, _d, wt=worktree_dir: [b, "-C", str(wt), "apply", "--cached"],
+                    stdin_bytes=wt_patch,
+                    mutating=True,
+                    prepare_trial=prep_index_copy,
+                ),
+                BenchCase(
+                    case_id="mega_p0090_write_tree_after_apply",
+                    upstream="p0090",
+                    subsystem="index_worktree",
+                    wave_tag="W11-P4",
+                    description="write-tree after apply --cached on mega-repo index (W11-P4)",
+                    build_args=lambda b, _d, wt=worktree_dir: [b, "-C", str(wt), "write-tree"],
+                    mutating=True,
+                    prepare_trial=prep_patched_index_copy,
+                ),
+            ]
+        )
+
+    return cases
+
+
+# ---------------------------------------------------------------------------
+# Suite B: Synthetic Clean-Room Mega-Fixtures & `n / 2n / 4n` Scaling Ladders
+# ---------------------------------------------------------------------------
+
+def run_synthetic_worktree_group(
+    git_bin: str,
+    rgit_bin: str,
+    prof: Dict[str, Any],
+    scratch: Path,
+    *,
+    samples: int,
+    warmup: int,
+    timeout: float,
+    only_filter: Optional[set[str]],
+    completed: set[Tuple[str, str]],
+    emit: Callable[[Dict[str, Any]], None],
+) -> None:
+    """syn-worktree: p0002, p0004, p0005, p0006, p0007, p0008, p0090, p0100, p3010, p3400, p4001, p7102, p7300, p7810..p7822."""
+    n_files = int(prof["worktree_files"])
+    root = scratch / "syn_worktree"
+    repo = root / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    run_setup([git_bin, "init", "-q", "-b", "main", str(repo)])
+
+    # Fast-import commit 1 with n_files across 3-level fanout, plus commit 2 touching 5 files.
+    stream: List[bytes] = []
+    stream.append(b"commit refs/heads/main\nmark :1\n")
+    stream.append(b"committer Perf Bench <perf@example.invalid> 1700000000 +0000\n")
+    stream.append(_fi_data(b"base\n"))
+    stream.append(b"M 100644 inline .gitignore\n" + _fi_data(b"*.ignored\nbuild/\n"))
+    for i in range(n_files):
+        leaf = i // 8
+        rel = f"p{leaf // 64:02d}/q{leaf % 64:02d}/f{i % 8}.txt"
+        body = f"row {i}\nEXPORT_SYMBOL_SYN_{i % 17}\nfn_helper_init_{i}\n".encode()
+        stream.append(f"M 100644 inline {rel}\n".encode() + _fi_data(body))
+
+    stream.append(b"commit refs/heads/branch_b\nmark :2\n")
+    stream.append(b"committer Perf Bench <perf@example.invalid> 1700000060 +0000\n")
+    stream.append(_fi_data(b"branch_b\n") + b"from :1\n")
+    for i in range(min(10, n_files)):
+        leaf = i // 8
+        rel = f"p{leaf // 64:02d}/q{leaf % 64:02d}/f{i % 8}.txt"
+        body = f"row {i} branch_b\nEXPORT_SYMBOL_SYN_{i % 17}\n".encode()
+        stream.append(f"M 100644 inline {rel}\ndata {len(body)}\n".encode() + body)
+
+    # Create a topic branch for rebase (p3400) with rebase_commits linear commits.
+    rebase_n = int(prof["rebase_commits"])
+    prev = 1
+    for ri in range(rebase_n):
+        mk = 3 + ri
+        stream.append(f"commit refs/heads/topic\nmark :{mk}\n".encode())
+        stream.append(
+            f"committer Perf Bench <perf@example.invalid> {1700000120 + ri * 60} +0000\n".encode()
+        )
+        msg = f"topic commit {ri}\n".encode()
+        stream.append(f"data {len(msg)}\n".encode() + msg)
+        stream.append(f"from :{prev}\n".encode())
+        trel = f"topic/t{ri:03d}.txt"
+        tbody = f"topic line {ri}\n".encode()
+        stream.append(f"M 100644 inline {trel}\ndata {len(tbody)}\n".encode() + tbody)
+        prev = mk
+
+    stream.append(b"done\n")
+    run_setup([git_bin, "-C", str(repo), "fast-import", "--quiet"], stdin_bytes=b"".join(stream))
+    run_setup([git_bin, "-C", str(repo), "checkout", "-q", "-f", "main"])
+    run_setup([git_bin, "-C", str(repo), "gc", "-q"])
+
+    # Add 1 modified, 1 untracked, 1 ignored file for realistic status/clean/ls-files.
+    (repo / "p00" / "q00" / "f0.txt").write_text("modified line\n", encoding="utf-8")
+    (repo / "untracked_bench.txt").write_text("untracked\n", encoding="utf-8")
+    (repo / "temp_bench.ignored").write_text("ignored\n", encoding="utf-8")
+    # Refresh stat cache once outside measurement.
+    run_setup([git_bin, "-C", str(repo), "status", "--porcelain=v1"])
+
+    # Prepare 1-file patch for apply --index (p0007 / W11-P4) and glob stdin (p0100).
+    patch_bytes = (
+        b"diff --git a/p00/q00/f1.txt b/p00/q00/f1.txt\n"
+        b"--- a/p00/q00/f1.txt\n"
+        b"+++ b/p00/q00/f1.txt\n"
+        b"@@ -1,3 +1,3 @@\n"
+        b"-row 1\n"
+        b"+row 1 patched\n"
+        b" EXPORT_SYMBOL_SYN_1\n"
+        b" fn_helper_init_1\n"
+    )
+    glob_stdin = "\n".join(
+        f"p{(i // 8) // 64:02d}/q{(i // 8) % 64:02d}/f{i % 8}.ignored"
+        for i in range(n_files)
+    ).encode("utf-8") + b"\n"
+
+    # Unversioned pair of dirs for diff --no-index (p4001).
+    no_idx_a = root / "no_index_a"
+    no_idx_b = root / "no_index_b"
+    no_idx_a.mkdir()
+    no_idx_b.mkdir()
+    for i in range(min(n_files, 500)):
+        (no_idx_a / f"f{i:04d}.txt").write_text(f"a line {i}\n", encoding="utf-8")
+        (no_idx_b / f"f{i:04d}.txt").write_text(
+            f"{'b' if i % 20 == 0 else 'a'} line {i}\n", encoding="utf-8"
+        )
+
+    cases = [
+        BenchCase(
+            case_id="syn_p0002_ls_files_stage",
+            upstream="p0002",
+            subsystem="index_worktree",
+            description=f"ls-files --stage ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "ls-files", "--stage"],
+        ),
+        BenchCase(
+            case_id="syn_p0005_status",
+            upstream="p0005",
+            subsystem="index_worktree",
+            description=f"status --porcelain=v1 ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "status", "--porcelain=v1"],
+        ),
+        BenchCase(
+            case_id="syn_p0005_status_uno",
+            upstream="p0005",
+            subsystem="index_worktree",
+            description=f"status --porcelain=v1 -uno ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "status", "--porcelain=v1", "-uno"],
+        ),
+        BenchCase(
+            case_id="syn_p0004_status_ignorecase",
+            upstream="p0004",
+            subsystem="index_worktree",
+            description=f"status with core.ignorecase=true ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "-c", "core.ignorecase=true", "status", "--porcelain=v1"],
+        ),
+        BenchCase(
+            case_id="syn_p0100_check_ignore_glob",
+            upstream="p0100",
+            subsystem="misc",
+            description=f"check-ignore --stdin ({n_files} paths)",
+            build_args=lambda b, d: [b, "-C", str(d), "check-ignore", "--stdin"],
+            stdin_bytes=glob_stdin,
+        ),
+        BenchCase(
+            case_id="syn_p3010_ls_files_others",
+            upstream="p3010",
+            subsystem="index_worktree",
+            description=f"ls-files -o --exclude-standard ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "ls-files", "-o", "--exclude-standard"],
+        ),
+        BenchCase(
+            case_id="syn_p7300_clean_dry_run",
+            upstream="p7300",
+            subsystem="index_worktree",
+            description=f"clean -nd ({n_files} tracked files)",
+            build_args=lambda b, d: [b, "-C", str(d), "clean", "-nd"],
+        ),
+        BenchCase(
+            case_id="syn_p7810_grep_worktree",
+            upstream="p7810",
+            subsystem="log_grep",
+            description=f"grep -c EXPORT_SYMBOL_SYN_0 ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "grep", "-c", "EXPORT_SYMBOL_SYN_0"],
+        ),
+        BenchCase(
+            case_id="syn_p7821_grep_fixed",
+            upstream="p7821",
+            subsystem="log_grep",
+            description=f"grep -F -c EXPORT_SYMBOL_SYN_0 ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "grep", "-F", "-c", "EXPORT_SYMBOL_SYN_0"],
+        ),
+        BenchCase(
+            case_id="syn_p7820_grep_ere",
+            upstream="p7820",
+            subsystem="log_grep",
+            description=f"grep -E -c (EXPORT_SYMBOL|fn_helper)_ ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "grep", "-E", "-c", "(EXPORT_SYMBOL|fn_helper)_"],
+        ),
+        BenchCase(
+            case_id="syn_p7822_grep_perl",
+            upstream="p7822",
+            subsystem="log_grep",
+            description=f"grep -P -c \\b\\w+_init_\\d+\\b ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "grep", "-P", "-c", r"\b\w+_init_\d+\b"],
+        ),
+        BenchCase(
+            case_id="syn_p4001_diff_no_index",
+            upstream="p4001",
+            subsystem="merge_diff",
+            description="diff --no-index --stat across unversioned dirs",
+            build_args=lambda b, _d, a=no_idx_a, c=no_idx_b: [
+                b, "diff", "--no-index", "--stat", str(a), str(c),
+            ],
+            expected_rcs=(0, 1),
+        ),
+        BenchCase(
+            case_id="syn_p0007_add_narrow",
+            upstream="p0007",
+            subsystem="index_worktree",
+            wave_tag="W11-P4",
+            description=f"add 1 modified file ({n_files}-entry index)",
+            build_args=lambda b, d: [b, "-C", str(d), "add", "p00/q00/f0.txt"],
+            mutating=True,
+            prepare_trial=lambda tmp, s=repo: _copy_repo(s, tmp),
+        ),
+        BenchCase(
+            case_id="syn_p0007_apply_index",
+            upstream="p0007",
+            subsystem="index_worktree",
+            wave_tag="W11-P4",
+            description=f"apply --index 1-file patch ({n_files}-entry index)",
+            build_args=lambda b, d: [b, "-C", str(d), "apply", "--index"],
+            stdin_bytes=patch_bytes,
+            mutating=True,
+            prepare_trial=lambda tmp, s=repo, g=git_bin: (
+                lambda r: (run_setup([g, "-C", str(r), "update-index", "-q", "--refresh"], check=False), r)[1]
+            )(_copy_repo(s, tmp)),
+        ),
+        BenchCase(
+            case_id="syn_p0090_write_tree",
+            upstream="p0090",
+            subsystem="index_worktree",
+            wave_tag="W11-P4",
+            description=f"write-tree after narrow index edit ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "write-tree"],
+            mutating=True,
+            prepare_trial=lambda tmp, s=repo, g=git_bin: (
+                lambda r: (run_setup([g, "-C", str(r), "add", "p00/q00/f0.txt"]), r)[1]
+            )(_copy_repo(s, tmp)),
+        ),
+        BenchCase(
+            case_id="syn_p0006_checkout_switch",
+            upstream="p0006",
+            subsystem="index_worktree",
+            description=f"checkout -f branch_b ({n_files} files, 10 changed)",
+            build_args=lambda b, d: [b, "-C", str(d), "checkout", "-q", "-f", "branch_b"],
+            mutating=True,
+            prepare_trial=lambda tmp, s=repo: _copy_repo(s, tmp),
+        ),
+        BenchCase(
+            case_id="syn_p7102_reset_hard",
+            upstream="p7102",
+            subsystem="index_worktree",
+            description=f"reset --hard branch_b ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "reset", "-q", "--hard", "branch_b"],
+            mutating=True,
+            prepare_trial=lambda tmp, s=repo: _copy_repo(s, tmp),
+        ),
+        BenchCase(
+            case_id="syn_p3400_rebase_linear",
+            upstream="p3400",
+            subsystem="merge_diff",
+            description=f"rebase branch_b on {rebase_n}-commit topic ({n_files} files)",
+            build_args=lambda b, d: [b, "-C", str(d), "rebase", "-q", "branch_b", "topic"],
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=lambda tmp, s=repo, g=git_bin: (
+                lambda r: (run_setup([g, "-C", str(r), "checkout", "-q", "-f", "topic"]), r)[1]
+            )(_copy_repo(s, tmp)),
+        ),
+        BenchCase(
+            case_id="syn_p0008_odb_fsync_add",
+            upstream="p0008",
+            subsystem="pack_odb",
+            description="add -A 200 new loose blobs (default core.fsync)",
+            build_args=lambda b, d: [b, "-C", str(d), "add", "bulk_new"],
+            mutating=True,
+            prepare_trial=lambda tmp, s=repo: _prep_bulk_new(_copy_repo(s, tmp), 200),
+        ),
+    ]
+    _run_filtered_cases(
+        cases,
+        fixture_name="syn-worktree",
+        fixture_dir=repo,
+        git_bin=git_bin,
+        rgit_bin=rgit_bin,
+        samples=samples,
+        warmup=warmup,
+        timeout=timeout,
+        scratch=scratch,
+        only_filter=only_filter,
+        completed=completed,
+        emit=emit,
+    )
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def _prep_bulk_new(repo: Path, count: int) -> Path:
+    d = repo / "bulk_new"
+    d.mkdir(exist_ok=True)
+    for i in range(count):
+        (d / f"new_{i:04d}.txt").write_bytes(f"bulk payload {i}\n".encode())
+    return repo
+
+
+def run_synthetic_sparse_group(
+    git_bin: str,
+    rgit_bin: str,
+    prof: Dict[str, Any],
+    scratch: Path,
+    *,
+    samples: int,
+    warmup: int,
+    timeout: float,
+    only_filter: Optional[set[str]],
+    completed: set[Tuple[str, str]],
+    emit: Callable[[Dict[str, Any]], None],
+) -> None:
+    """syn-sparse: p2000 (n/2n/4n out-of-cone sparse-checkout scaling) + p9210 (scalar)."""
+    base_cones = int(prof["sparse_cones"])
+    fpc = int(prof["sparse_files_per_cone"])
+    root = scratch / "syn_sparse"
+    root.mkdir(parents=True, exist_ok=True)
+
+    for mult in prof["sparse_ladder"]:
+        cones = base_cones * int(mult)
+        total_files = cones * fpc
+        repo = root / f"sparse_{total_files}"
+        run_setup([git_bin, "init", "-q", "-b", "main", str(repo)])
+
+        stream: List[bytes] = [
+            b"commit refs/heads/main\nmark :1\n",
+            b"committer Perf Bench <perf@example.invalid> 1700000000 +0000\n",
+            _fi_data(b"sparsebase\n"),
+        ]
+        for c in range(cones):
+            for fi in range(fpc):
+                rel = f"cone_{c:04d}/f{fi:04d}.txt"
+                body = f"cone {c} file {fi}\n".encode()
+                stream.append(f"M 100644 inline {rel}\ndata {len(body)}\n".encode() + body)
+        stream.append(b"done\n")
+        run_setup([git_bin, "-C", str(repo), "fast-import", "--quiet"], stdin_bytes=b"".join(stream))
+        run_setup([git_bin, "-C", str(repo), "sparse-checkout", "init", "--cone", "--sparse-index"])
+        run_setup([git_bin, "-C", str(repo), "sparse-checkout", "set", "cone_0000"])
+        run_setup([git_bin, "-C", str(repo), "checkout", "-q", "-f", "main"])
+        run_setup([git_bin, "-C", str(repo), "status", "--porcelain=v1"])
+
+        cases = [
+            BenchCase(
+                case_id=f"syn_p2000_sparse_status_n{total_files}",
+                upstream="p2000",
+                subsystem="index_worktree",
+                description=f"sparse cone status --porcelain=v1 ({total_files} total, {fpc} in-cone)",
+                scale_group="p2000_sparse_status",
+                scale_n=total_files,
+                build_args=lambda b, d: [b, "-C", str(d), "status", "--porcelain=v1"],
+            ),
+            BenchCase(
+                case_id=f"syn_p2000_sparse_diff_n{total_files}",
+                upstream="p2000",
+                subsystem="index_worktree",
+                description=f"sparse cone diff --name-only ({total_files} total, {fpc} in-cone)",
+                scale_group="p2000_sparse_diff",
+                scale_n=total_files,
+                build_args=lambda b, d: [b, "-C", str(d), "diff", "--name-only"],
+            ),
+        ]
+        _run_filtered_cases(
+            cases,
+            fixture_name=f"syn-sparse-{total_files}",
+            fixture_dir=repo,
+            git_bin=git_bin,
+            rgit_bin=rgit_bin,
+            samples=samples,
+            warmup=warmup,
+            timeout=timeout,
+            scratch=scratch,
+            only_filter=only_filter,
+            completed=completed,
+            emit=emit,
+        )
+        shutil.rmtree(repo, ignore_errors=True)
+
+    # p9210: scalar reconfigure (C Git ships standalone `scalar`; rgit uses `rgit scalar`).
+    scalar_bin = shutil.which("scalar") or str(Path(git_bin).resolve().parent / "scalar")
+    if Path(scalar_bin).is_file():
+        scalar_repo = root / "scalar_src"
+        run_setup([git_bin, "init", "-q", "-b", "main", str(scalar_repo)])
+        (scalar_repo / "README.md").write_text("scalar\n", encoding="utf-8")
+        run_setup([git_bin, "-C", str(scalar_repo), "add", "README.md"])
+        run_setup([git_bin, "-C", str(scalar_repo), "commit", "-q", "-m", "init"])
+
+        def build_scalar_args(b: str, d: Path, sb: str = scalar_bin, gb: str = git_bin) -> Sequence[str]:
+            if b == gb and "rgit" not in Path(b).name:
+                return [sb, "reconfigure", str(d)]
+            return [b, "scalar", "reconfigure", str(d)]
+
+        scalar_case = [
+            BenchCase(
+                case_id="syn_p9210_scalar_reconfigure",
+                upstream="p9210",
+                subsystem="index_worktree",
+                description="scalar reconfigure on enlistment",
+                build_args=build_scalar_args,
+                mutating=True,
+                check_stdout_parity=False,
+                prepare_trial=lambda tmp, s=scalar_repo: _copy_repo(s, tmp),
+            )
+        ]
+        _run_filtered_cases(
+            scalar_case,
+            fixture_name="syn-scalar",
+            fixture_dir=scalar_repo,
+            git_bin=git_bin,
+            rgit_bin=rgit_bin,
+            samples=samples,
+            warmup=warmup,
+            timeout=timeout,
+            scratch=scratch,
+            only_filter=only_filter,
+            completed=completed,
+            emit=emit,
+        )
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def run_synthetic_refs_group(
+    git_bin: str,
+    rgit_bin: str,
+    prof: Dict[str, Any],
+    scratch: Path,
+    *,
+    samples: int,
+    warmup: int,
+    timeout: float,
+    only_filter: Optional[set[str]],
+    completed: set[Tuple[str, str]],
+    emit: Callable[[Dict[str, Any]], None],
+) -> None:
+    """syn-refs: p1400, p1401, p1501, p5413, p5516, p5550, p5552, p6300."""
+    n_refs = int(prof["refs_count"])
+    root = scratch / "syn_refs"
+    root.mkdir(parents=True, exist_ok=True)
+    repo = root / "files_refs.git"
+    _fast_import_dag(git_bin, repo, num_commits=60, num_files=8, merge_every=15, tag_every=20, bare=True)
+    head_oid = run_setup([git_bin, "-C", str(repo), "rev-parse", "main"]).stdout.decode().strip()
+
+    # Populate n_refs refs via single update-ref --stdin transaction.
+    create_lines = []
+    for i in range(n_refs):
+        ns = "refs/tags/t" if i % 4 == 0 else ("refs/pull/p" if i % 4 == 1 else "refs/heads/b")
+        create_lines.append(f"create {ns}{i:06d} {head_oid}\n")
+    run_setup(
+        [git_bin, "-C", str(repo), "update-ref", "--stdin"],
+        stdin_bytes="".join(create_lines).encode(),
+    )
+    run_setup([git_bin, "-C", str(repo), "pack-refs", "--all"])
+
+    # Build a batch update payload (update 200 refs).
+    batch_n = min(200, n_refs // 4)
+    parent_oid = run_setup([git_bin, "-C", str(repo), "rev-parse", "main~1"]).stdout.decode().strip()
+    upd_payload = "".join(
+        f"update refs/heads/b{i:06d} {parent_oid}\n"
+        for i in range(n_refs)
+        if i % 4 not in (0, 1)
+    ).splitlines()[:batch_n]
+    upd_bytes = ("\n".join(upd_payload) + "\n").encode()
+
+    # Build a reftable tombstone repo (p1401): create N refs, then delete 90%.
+    tomb_repo = root / "reftable_tomb.git"
+    shutil.copytree(repo, tomb_repo)
+    run_setup([git_bin, "-C", str(tomb_repo), "refs", "migrate", "--ref-format=reftable"])
+    del_lines = [
+        f"delete refs/heads/b{i:06d}\n"
+        for i in range(n_refs)
+        if i % 4 not in (0, 1) and (i % 10 != 0)
+    ]
+    run_setup(
+        [git_bin, "-C", str(tomb_repo), "update-ref", "--stdin"],
+        stdin_bytes="".join(del_lines).encode(),
+    )
+
+    # Local client repo for fetch-tags (p5550), push-delete (p5516), hideRefs/connectivity (p5413/p5552).
+    client = root / "client"
+    run_setup([git_bin, "clone", "-q", "--no-hardlinks", str(repo), str(client)])
+    (client / "push_delta.txt").write_text("delta\n", encoding="utf-8")
+    run_setup([git_bin, "-C", str(client), "add", "push_delta.txt"])
+    run_setup([git_bin, "-C", str(client), "commit", "-q", "-m", "push delta"])
+
+    del_refspecs = [
+        f":refs/heads/b{i:06d}"
+        for i in range(n_refs)
+        if i % 4 not in (0, 1)
+    ][: min(50, batch_n)]
+
+    def prep_push_pair(tmp: Path, hide_refs: bool = False) -> Path:
+        rem = tmp / "remote.git"
+        cli = tmp / "client"
+        shutil.copytree(repo, rem)
+        if hide_refs:
+            run_setup([git_bin, "-C", str(rem), "config", "transfer.hideRefs", "refs/pull/"])
+        shutil.copytree(client, cli)
+        run_setup([git_bin, "-C", str(cli), "remote", "set-url", "origin", str(rem)])
+        return cli
+
+    cases = [
+        BenchCase(
+            case_id="syn_p6300_for_each_ref_all",
+            upstream="p6300",
+            subsystem="refs",
+            description=f"for-each-ref ({n_refs} packed refs)",
+            build_args=lambda b, d: [b, "-C", str(d), "for-each-ref"],
+        ),
+        BenchCase(
+            case_id="syn_p6300_for_each_ref_prefix",
+            upstream="p6300",
+            subsystem="refs",
+            description=f"for-each-ref refs/tags/ ({n_refs} total refs)",
+            build_args=lambda b, d: [b, "-C", str(d), "for-each-ref", "refs/tags/"],
+        ),
+        BenchCase(
+            case_id="syn_p1501_rev_parse_ref",
+            upstream="p1501",
+            subsystem="dag",
+            description=f"rev-parse --verify refs/tags/t000000 ({n_refs} refs)",
+            build_args=lambda b, d: [b, "-C", str(d), "rev-parse", "--verify", "refs/tags/t000000"],
+        ),
+        BenchCase(
+            case_id="syn_p1400_update_ref_stdin_files",
+            upstream="p1400",
+            subsystem="refs",
+            description=f"update-ref --stdin ({batch_n} updates on {n_refs}-ref files store)",
+            build_args=lambda b, d: [b, "-C", str(d), "update-ref", "--stdin"],
+            stdin_bytes=upd_bytes,
+            mutating=True,
+            prepare_trial=lambda tmp, s=repo: _copy_repo(s, tmp),
+        ),
+        BenchCase(
+            case_id="syn_p5413_connectivity_push",
+            upstream="p5413",
+            subsystem="transport",
+            description=f"push 1 commit to {n_refs}-ref receiver (connectivity check)",
+            build_args=lambda b, d: [b, "-C", str(d), "push", "-q", "origin", "HEAD:refs/heads/new_inc"],
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=lambda tmp: prep_push_pair(tmp, hide_refs=False),
+        ),
+        BenchCase(
+            case_id="syn_p5552_push_hidden_refs",
+            upstream="p5552",
+            subsystem="transport",
+            description=f"push to {n_refs}-ref receiver with transfer.hideRefs=refs/pull/",
+            build_args=lambda b, d: [b, "-C", str(d), "push", "-q", "origin", "HEAD:refs/heads/new_vis"],
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=lambda tmp: prep_push_pair(tmp, hide_refs=True),
+        ),
+        BenchCase(
+            case_id="syn_p5516_push_delete_refspecs",
+            upstream="p5516",
+            subsystem="transport",
+            description=f"push --atomic delete {len(del_refspecs)} refs",
+            build_args=lambda b, d, rs=del_refspecs: [b, "-C", str(d), "push", "-q", "--atomic", "origin", *rs],
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=lambda tmp: prep_push_pair(tmp, hide_refs=False),
+        ),
+        BenchCase(
+            case_id="syn_p5550_fetch_tags",
+            upstream="p5550",
+            subsystem="transport",
+            description=f"fetch origin ({n_refs // 4} tags already present)",
+            build_args=lambda b, d: [b, "-C", str(d), "fetch", "-q", "origin"],
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=lambda tmp: prep_push_pair(tmp, hide_refs=False),
+        ),
+    ]
+    _run_filtered_cases(
+        cases,
+        fixture_name=f"syn-refs-{n_refs}",
+        fixture_dir=repo,
+        git_bin=git_bin,
+        rgit_bin=rgit_bin,
+        samples=samples,
+        warmup=warmup,
+        timeout=timeout,
+        scratch=scratch,
+        only_filter=only_filter,
+        completed=completed,
+        emit=emit,
+    )
+
+    tomb_cases = [
+        BenchCase(
+            case_id="syn_p1401_reftable_tombstone_scan",
+            upstream="p1401",
+            subsystem="refs",
+            description=f"for-each-ref refs/heads/ over 90%-tombstone reftable ({n_refs} base)",
+            build_args=lambda b, d: [b, "-C", str(d), "for-each-ref", "refs/heads/"],
+        ),
+        BenchCase(
+            case_id="syn_p1400_update_ref_stdin_reftable",
+            upstream="p1400",
+            subsystem="refs",
+            description=f"update-ref --stdin ({batch_n} updates on reftable store)",
+            build_args=lambda b, d: [b, "-C", str(d), "update-ref", "--stdin"],
+            stdin_bytes=upd_bytes,
+            mutating=True,
+            prepare_trial=lambda tmp, s=tomb_repo: _copy_repo(s, tmp),
+        ),
+    ]
+    _run_filtered_cases(
+        tomb_cases,
+        fixture_name=f"syn-reftable-tomb-{n_refs}",
+        fixture_dir=tomb_repo,
+        git_bin=git_bin,
+        rgit_bin=rgit_bin,
+        samples=samples,
+        warmup=warmup,
+        timeout=timeout,
+        scratch=scratch,
+        only_filter=only_filter,
+        completed=completed,
+        emit=emit,
+    )
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def run_synthetic_packs_group(
+    git_bin: str,
+    rgit_bin: str,
+    prof: Dict[str, Any],
+    scratch: Path,
+    *,
+    samples: int,
+    warmup: int,
+    timeout: float,
+    only_filter: Optional[set[str]],
+    completed: set[Tuple[str, str]],
+    emit: Callable[[Dict[str, Any]], None],
+) -> None:
+    """syn-packs: p5302, p5303, p5304, p5310, p5312, p5313, p5314, p5315, p5326, p5332, p5601, p9300."""
+    n_packs = int(prof["pack_count"])
+    cpp = int(prof["pack_commits_per_pack"])
+    root = scratch / "syn_packs"
+    root.mkdir(parents=True, exist_ok=True)
+
+    # Single-pack repo for bitmap, index-pack, repack, fast-export/import, clone --reference.
+    single = root / "single.git"
+    _fast_import_dag(git_bin, single, num_commits=n_packs * cpp, num_files=32, merge_every=12, tag_every=40, bare=True)
+
+    # Raw packfile for index-pack --stdin (p5302) and fast-export dump (p9300).
+    raw_pack = root / "sample.pack"
+    raw_pack.write_bytes(
+        run_setup([git_bin, "-C", str(single), "pack-objects", "--stdout", "--revs", "--all", "-q"]).stdout
+    )
+    fi_dump = root / "export.fi"
+    fi_dump.write_bytes(
+        run_setup([git_bin, "-C", str(single), "fast-export", "--all"]).stdout
+    )
+
+    # Multi-pack repo (p5303, p5326, p5332): create n_packs incremental packs + MIDX + MIDX bitmap.
+    multi = root / "multi.git"
+    run_setup([git_bin, "init", "-q", "--bare", "-b", "main", str(multi)])
+    base_ts = 1700000000
+    prev_oid: Optional[str] = None
+    for pi in range(n_packs):
+        lines: List[bytes] = []
+        for ci in range(cpp):
+            seq = pi * cpp + ci
+            lines.append(b"commit refs/heads/main\n")
+            lines.append(f"committer Perf Bench <perf@example.invalid> {base_ts + seq * 60} +0000\n".encode())
+            msg = f"pack {pi} commit {ci}\n".encode()
+            lines.append(f"data {len(msg)}\n".encode() + msg)
+            if prev_oid and ci == 0:
+                lines.append(f"from {prev_oid}\n".encode())
+            rel = f"dir{seq % 8}/file{seq % 32}.txt"
+            body = f"pack {pi} seq {seq}\n".encode() * 8
+            lines.append(f"M 100644 inline {rel}\ndata {len(body)}\n".encode() + body)
+        lines.append(b"done\n")
+        run_setup([git_bin, "-C", str(multi), "fast-import", "--quiet"], stdin_bytes=b"".join(lines))
+        # Incremental repack (-d without -a) turns each batch's loose objects into its own packfile.
+        run_setup([git_bin, "-C", str(multi), "repack", "-dq"])
+        prev_oid = run_setup([git_bin, "-C", str(multi), "rev-parse", "main"]).stdout.decode().strip()
+    run_setup([git_bin, "-C", str(multi), "multi-pack-index", "write", "--bitmap"])
+
+    oids_path = root / "multi_oids.txt"
+    oids_path.write_bytes(
+        run_setup([git_bin, "-C", str(multi), "rev-list", "--all"]).stdout
+    )
+
+    def prep_empty_bare(tmp: Path) -> Path:
+        r = tmp / "empty.git"
+        run_setup([git_bin, "init", "-q", "--bare", str(r)])
+        return r
+
+    cases_single = [
+        BenchCase(
+            case_id="syn_p5310_bitmap_count_objects",
+            upstream="p5310",
+            subsystem="pack_odb",
+            description="rev-list --use-bitmap-index --count --objects --all",
+            build_args=lambda b, d: [
+                b, "-C", str(d), "rev-list", "--use-bitmap-index", "--count", "--objects", "--all",
+            ],
+        ),
+        BenchCase(
+            case_id="syn_p5313_pack_objects_bitmap",
+            upstream="p5313",
+            subsystem="pack_odb",
+            description="pack-objects --stdout --revs --all --use-bitmap-index -q",
+            build_args=lambda b, d: [
+                b, "-C", str(d), "pack-objects", "--stdout", "--revs", "--all", "--use-bitmap-index", "-q",
+            ],
+            check_stdout_parity=False,
+            hash_stdout=False,
+        ),
+        BenchCase(
+            case_id="syn_p5315_pack_objects_filter_blob_none",
+            upstream="p5315",
+            subsystem="pack_odb",
+            description="pack-objects --stdout --revs --all --filter=blob:none -q",
+            build_args=lambda b, d: [
+                b, "-C", str(d), "pack-objects", "--stdout", "--revs", "--all", "--filter=blob:none", "-q",
+            ],
+            check_stdout_parity=False,
+            hash_stdout=False,
+        ),
+        BenchCase(
+            case_id="syn_p5314_repack_adf",
+            upstream="p5314",
+            subsystem="pack_odb",
+            description="repack -adfq (full delta recompute / name-hash)",
+            build_args=lambda b, d: [b, "-C", str(d), "repack", "-adfq"],
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=lambda tmp, s=single: _copy_repo(s, tmp),
+        ),
+        BenchCase(
+            case_id="syn_p5302_index_pack_stdin",
+            upstream="p5302",
+            subsystem="pack_odb",
+            description="index-pack --stdin from raw packfile",
+            build_args=lambda b, d: [b, "-C", str(d), "index-pack", "--stdin"],
+            stdin_path=raw_pack,
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=prep_empty_bare,
+        ),
+        BenchCase(
+            case_id="syn_p5601_clone_reference",
+            upstream="p5601",
+            subsystem="transport",
+            description="clone --no-checkout --reference <alt>",
+            build_args=lambda b, d, s=single: [
+                b, "clone", "-q", "--no-checkout", "--reference", str(s), str(s), str(d / "dst"),
+            ],
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=lambda tmp: tmp,
+        ),
+        BenchCase(
+            case_id="syn_p9300_fast_export",
+            upstream="p9300",
+            subsystem="transport",
+            description="fast-export --all",
+            build_args=lambda b, d: [b, "-C", str(d), "fast-export", "--all"],
+            check_stdout_parity=False,
+        ),
+        BenchCase(
+            case_id="syn_p9300_fast_import",
+            upstream="p9300",
+            subsystem="transport",
+            description="fast-import --quiet",
+            build_args=lambda b, d: [b, "-C", str(d), "fast-import", "--quiet"],
+            stdin_path=fi_dump,
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=prep_empty_bare,
+        ),
+    ]
+    _run_filtered_cases(
+        cases_single,
+        fixture_name="syn-packs-single",
+        fixture_dir=single,
+        git_bin=git_bin,
+        rgit_bin=rgit_bin,
+        samples=samples,
+        warmup=warmup,
+        timeout=timeout,
+        scratch=scratch,
+        only_filter=only_filter,
+        completed=completed,
+        emit=emit,
+    )
+
+    cases_multi = [
+        BenchCase(
+            case_id="syn_p5303_many_packs_cat_file",
+            upstream="p5303",
+            subsystem="pack_odb",
+            description=f"cat-file --batch-check across {n_packs} packs + MIDX",
+            build_args=lambda b, d: [b, "-C", str(d), "cat-file", "--batch-check"],
+            stdin_path=oids_path,
+        ),
+        BenchCase(
+            case_id="syn_p5326_midx_bitmap_count",
+            upstream="p5326",
+            subsystem="pack_odb",
+            description=f"rev-list --use-bitmap-index --count --objects --all ({n_packs} packs MIDX)",
+            build_args=lambda b, d: [
+                b, "-C", str(d), "rev-list", "--use-bitmap-index", "--count", "--objects", "--all",
+            ],
+        ),
+        BenchCase(
+            case_id="syn_p5326_midx_write_bitmap",
+            upstream="p5326",
+            subsystem="pack_odb",
+            description=f"multi-pack-index write --bitmap ({n_packs} packs)",
+            build_args=lambda b, d: [b, "-C", str(d), "multi-pack-index", "write", "--bitmap"],
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=lambda tmp, s=multi: _copy_repo(s, tmp),
+        ),
+        BenchCase(
+            case_id="syn_p5332_multi_pack_reuse",
+            upstream="p5332",
+            subsystem="pack_odb",
+            description=f"pack-objects --stdout --revs --all --use-bitmap-index ({n_packs} packs MIDX)",
+            build_args=lambda b, d: [
+                b, "-C", str(d), "-c", "pack.allowPackReuse=multi",
+                "pack-objects", "--stdout", "--revs", "--all", "--use-bitmap-index", "-q",
+            ],
+            check_stdout_parity=False,
+            hash_stdout=False,
+        ),
+    ]
+    _run_filtered_cases(
+        cases_multi,
+        fixture_name=f"syn-packs-multi-{n_packs}",
+        fixture_dir=multi,
+        git_bin=git_bin,
+        rgit_bin=rgit_bin,
+        samples=samples,
+        warmup=warmup,
+        timeout=timeout,
+        scratch=scratch,
+        only_filter=only_filter,
+        completed=completed,
+        emit=emit,
+    )
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def run_synthetic_dag_ladder(
+    git_bin: str,
+    rgit_bin: str,
+    prof: Dict[str, Any],
+    scratch: Path,
+    *,
+    samples: int,
+    warmup: int,
+    timeout: float,
+    only_filter: Optional[set[str]],
+    completed: set[Tuple[str, str]],
+    emit: Callable[[Dict[str, Any]], None],
+) -> None:
+    """syn-dag-scaling: controlled n / 2n / 4n commit-graph scaling ladder."""
+    root = scratch / "syn_dag_ladder"
+    root.mkdir(parents=True, exist_ok=True)
+
+    for n_commits in prof["dag_ladder"]:
+        repo = root / f"dag_{n_commits}.git"
+        meta = _fast_import_dag(
+            git_bin,
+            repo,
+            num_commits=int(n_commits),
+            num_files=24,
+            merge_every=15,
+            tag_every=max(20, int(n_commits) // 10),
+            bare=True,
+        )
+        p1, p2 = meta["p1"], meta["p2"]
+        hot_path = meta["hot_path"]
+        cases: List[BenchCase] = [
+            BenchCase(
+                case_id=f"syn_p0001_first_parent_n{n_commits}",
+                upstream="p0001",
+                subsystem="dag",
+                description=f"rev-list --first-parent HEAD~20..HEAD (N={n_commits})",
+                scale_group="p0001_first_parent_20",
+                scale_n=int(n_commits),
+                build_args=lambda b, d: [b, "-C", str(d), "rev-list", "--first-parent", "HEAD~20..HEAD"],
+            ),
+            BenchCase(
+                case_id=f"syn_p1500_date_order_20_n{n_commits}",
+                upstream="p1500",
+                subsystem="dag",
+                wave_tag="W11-P2",
+                description=f"log --date-order -n 20 --oneline (N={n_commits})",
+                scale_group="p1500_date_order_20",
+                scale_n=int(n_commits),
+                build_args=lambda b, d: [b, "-C", str(d), "log", "--date-order", "-n", "20", "--oneline"],
+            ),
+            BenchCase(
+                case_id=f"syn_p6100_describe_n{n_commits}",
+                upstream="p6100",
+                subsystem="dag",
+                description=f"describe --tags HEAD (N={n_commits})",
+                scale_group="p6100_describe",
+                scale_n=int(n_commits),
+                build_args=lambda b, d: [b, "-C", str(d), "describe", "--tags", "HEAD"],
+            ),
+            BenchCase(
+                case_id=f"syn_p8020_log_path_10_n{n_commits}",
+                upstream="p8020",
+                subsystem="log_grep",
+                wave_tag="W11-P3",
+                description=f"log -n 10 --oneline -- {hot_path} (N={n_commits})",
+                scale_group="p8020_log_path_10",
+                scale_n=int(n_commits),
+                build_args=lambda b, d, p=hot_path: [b, "-C", str(d), "log", "-n", "10", "--oneline", "--", p],
+            ),
+            BenchCase(
+                case_id=f"syn_p8020_last_modified_n{n_commits}",
+                upstream="p8020",
+                subsystem="log_grep",
+                description=f"last-modified HEAD (N={n_commits})",
+                scale_group="p8020_last_modified",
+                scale_n=int(n_commits),
+                build_args=lambda b, d: [b, "-C", str(d), "last-modified", "HEAD"],
+            ),
+        ]
+        if p1 and p2:
+            cases.append(
+                BenchCase(
+                    case_id=f"syn_p6010_merge_base_n{n_commits}",
+                    upstream="p6010",
+                    subsystem="dag",
+                    wave_tag="W11-P1",
+                    description=f"merge-base P1 P2 (N={n_commits})",
+                    scale_group="p6010_merge_base",
+                    scale_n=int(n_commits),
+                    build_args=lambda b, d, a=p1, c=p2: [b, "-C", str(d), "merge-base", a, c],
+                )
+            )
+        _run_filtered_cases(
+            cases,
+            fixture_name=f"syn-dag-n{n_commits}",
+            fixture_dir=repo,
+            git_bin=git_bin,
+            rgit_bin=rgit_bin,
+            samples=samples,
+            warmup=warmup,
+            timeout=timeout,
+            scratch=scratch,
+            only_filter=only_filter,
+            completed=completed,
+            emit=emit,
+        )
+        shutil.rmtree(repo, ignore_errors=True)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def _matches_filter(case: BenchCase, only_filter: Optional[set[str]]) -> bool:
+    if not only_filter:
+        return True
+    tokens = {case.upstream.lower(), case.case_id.lower(), case.subsystem.lower()}
+    if case.wave_tag:
+        tokens.add(case.wave_tag.lower())
+    for want in only_filter:
+        if want in tokens or want in case.case_id.lower():
+            return True
+    return False
+
+
+def _run_filtered_cases(
+    cases: Sequence[BenchCase],
+    *,
+    fixture_name: str,
+    fixture_dir: Path,
+    git_bin: str,
+    rgit_bin: str,
+    samples: int,
+    warmup: int,
+    timeout: float,
+    scratch: Path,
+    only_filter: Optional[set[str]],
+    completed: set[Tuple[str, str]],
+    emit: Callable[[Dict[str, Any]], None],
+) -> None:
+    for case in cases:
+        if not _matches_filter(case, only_filter):
+            continue
+        if (fixture_name, case.case_id) in completed:
+            continue
+        row = run_bench_case(
+            case,
+            fixture_name=fixture_name,
+            fixture_dir=fixture_dir,
+            git_bin=git_bin,
+            rgit_bin=rgit_bin,
+            samples=samples,
+            warmup=warmup,
+            timeout=timeout,
+            scratch_root=scratch,
+        )
+        emit(row)
+
+
+# ---------------------------------------------------------------------------
+# Aggregation & Scorecard Generation (`perf-matrix-scorecard.{json,md}`)
+# ---------------------------------------------------------------------------
+
+def compute_scaling_ladders(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    by_group: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        if row.get("scale_group") and row.get("scale_n") is not None and row.get("status") == "ok":
+            by_group[row["scale_group"]].append(row)
+
+    ladders: List[Dict[str, Any]] = []
+    for group, items in sorted(by_group.items()):
+        items.sort(key=lambda r: int(r["scale_n"]))
+        if len(items) < 2:
+            continue
+        pts = [
+            {
+                "n": int(it["scale_n"]),
+                "rgit_ms": it["rgit"]["wall_ms"],
+                "git_ms": it["git"]["wall_ms"],
+                "wall_ratio": it["wall_ratio"],
+            }
+            for it in items
+        ]
+        # Compute 2n/n and 4n/2n growth factors for rgit and git.
+        rgit_g1 = (
+            round(pts[1]["rgit_ms"] / pts[0]["rgit_ms"], 2)
+            if pts[0]["rgit_ms"] and pts[0]["rgit_ms"] > 0
+            else None
+        )
+        rgit_g2 = (
+            round(pts[2]["rgit_ms"] / pts[1]["rgit_ms"], 2)
+            if len(pts) >= 3 and pts[1]["rgit_ms"] and pts[1]["rgit_ms"] > 0
+            else None
+        )
+        git_g1 = (
+            round(pts[1]["git_ms"] / pts[0]["git_ms"], 2)
+            if pts[0]["git_ms"] and pts[0]["git_ms"] > 0
+            else None
+        )
+        git_g2 = (
+            round(pts[2]["git_ms"] / pts[1]["git_ms"], 2)
+            if len(pts) >= 3 and pts[1]["git_ms"] and pts[1]["git_ms"] > 0
+            else None
+        )
+        cliff = bool(
+            (rgit_g2 is not None and rgit_g2 >= 2.5)
+            or (rgit_g1 is not None and rgit_g1 >= 3.0)
+        )
+        ladders.append(
+            {
+                "scale_group": group,
+                "upstream": items[0]["upstream"],
+                "points": pts,
+                "rgit_2n_over_n": rgit_g1,
+                "rgit_4n_over_2n": rgit_g2,
+                "git_2n_over_n": git_g1,
+                "git_4n_over_2n": git_g2,
+                "cliff_flagged": cliff,
+            }
+        )
+    return ladders
+
+
+def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[str, Any]:
+    out_dir = out_dir or input_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_files = sorted(input_dir.glob("perf_shard_*.jsonl"))
+    meta_files = sorted(input_dir.glob("perf_shard_*_meta.json"))
+    metas = [json.loads(p.read_text(encoding="utf-8")) for p in meta_files]
+
+    dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for p in jsonl_files:
+        for line in p.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            row = json.loads(s)
+            key = (row["fixture"], row["case_id"])
+            if key not in dedup or row.get("ts", "") >= dedup[key].get("ts", ""):
+                dedup[key] = row
+
+    rows = sorted(dedup.values(), key=lambda r: (r["upstream"], r["fixture"], r["case_id"]))
+    ok_rows = [r for r in rows if r["status"] == "ok" and r["wall_ratio"] is not None]
+    rgit_wins = [r for r in ok_rows if r["wall_ratio"] <= 1.0]
+    slowdowns = sorted(ok_rows, key=lambda r: r["wall_ratio"], reverse=True)
+    wins_sorted = sorted(rgit_wins, key=lambda r: r["wall_ratio"])
+    wave11_rows = [r for r in rows if r.get("wave_tag")]
+    errors = [r for r in rows if r["status"] != "ok" or r["parity"] in ("rc_mismatch", "stdout_mismatch")]
+    ladders = compute_scaling_ladders(rows)
+
+    ratios = [r["wall_ratio"] for r in ok_rows if r["wall_ratio"] and r["wall_ratio"] > 0]
+    geom_mean = (
+        round(
+            pow(
+                float(
+                    __import__("math").exp(
+                        sum(__import__("math").log(x) for x in ratios) / len(ratios)
+                    )
+                ),
+                1.0,
+            ),
+            3,
+        )
+        if ratios
+        else None
+    )
+
+    summary = {
+        "generated_at": utc_now(),
+        "shards": len(metas),
+        "total_cases": len(rows),
+        "ok_cases": len(ok_rows),
+        "rgit_faster_or_equal": len(rgit_wins),
+        "errors_or_mismatches": len(errors),
+        "geomean_wall_ratio_rgit_over_git": geom_mean,
+        "metas": metas,
+        "wave11": wave11_rows,
+        "scaling_ladders": ladders,
+        "rows": rows,
+    }
+
+    (out_dir / "perf-matrix-scorecard.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+
+    md: List[str] = [
+        "# Upstream Performance Matrix Scorecard (`rgit` vs `git`)",
+        "",
+        f"- **Generated:** `{summary['generated_at']}`",
+        f"- **Total cases:** `{len(rows)}` (`{len(ok_rows)}` OK, `{len(rgit_wins)}` where `rgit <= git`, `{len(errors)}` errors/parity mismatches)",
+        f"- **Geometric mean wall ratio (`rgit / git`):** `{geom_mean}×`" if geom_mean is not None else "- **Geometric mean wall ratio:** `n/a`",
+        "",
+    ]
+
+    if wave11_rows:
+        md += [
+            "## Wave 11 Tracker (`W11-P1`–`W11-P4`)",
+            "",
+            "| Wave | `pXXXX` | Case | `rgit` ms (RSS) | `git` ms (RSS) | `rgit/git` | Parity |",
+            "| --- | --- | --- | ---: | ---: | ---: | --- |",
+        ]
+        for r in wave11_rows:
+            md.append(_format_md_row(r, include_wave=True))
+        md.append("")
+
+    if slowdowns:
+        md += [
+            "## Top Slowdowns (`rgit / git` Wall Ratio Descending)",
+            "",
+            "| `pXXXX` | Fixture | Case | `rgit` ms (RSS) | `git` ms (RSS) | `rgit/git` | Parity |",
+            "| --- | --- | --- | ---: | ---: | ---: | --- |",
+        ]
+        for r in slowdowns[:20]:
+            md.append(_format_md_row(r, include_wave=False))
+        md.append("")
+
+    if wins_sorted:
+        md += [
+            "## `rgit` Wins (`rgit <= git`)",
+            "",
+            "| `pXXXX` | Fixture | Case | `rgit` ms (RSS) | `git` ms (RSS) | `rgit/git` | Parity |",
+            "| --- | --- | --- | ---: | ---: | ---: | --- |",
+        ]
+        for r in wins_sorted[:20]:
+            md.append(_format_md_row(r, include_wave=False))
+        md.append("")
+
+    if ladders:
+        md += [
+            "## `n / 2n / 4n` Scaling Ladders",
+            "",
+            "| Group | `pXXXX` | Sizes | `rgit` `2n/n` | `rgit` `4n/2n` | `git` `2n/n` | `git` `4n/2n` | Cliff? |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+        ]
+        for lad in ladders:
+            sizes = " / ".join(str(p["n"]) for p in lad["points"])
+            flag = "CLIFF" if lad["cliff_flagged"] else "ok"
+            md.append(
+                f"| `{lad['scale_group']}` | `{lad['upstream']}` | {sizes} | "
+                f"{lad['rgit_2n_over_n']}× | {lad['rgit_4n_over_2n']}× | "
+                f"{lad['git_2n_over_n']}× | {lad['git_4n_over_2n']}× | {flag} |"
+            )
+        md.append("")
+
+    if errors:
+        md += [
+            "## Errors & Output Parity Mismatches",
+            "",
+            "| `pXXXX` | Fixture | Case | Status | Parity | `rgit` rc | `git` rc | Detail |",
+            "| --- | --- | --- | --- | --- | ---: | ---: | --- |",
+        ]
+        for r in errors:
+            detail = (r["rgit"].get("stderr_excerpt") or r["git"].get("stderr_excerpt") or "").replace("\n", " ")[:120]
+            md.append(
+                f"| `{r['upstream']}` | `{r['fixture']}` | `{r['case_id']}` | `{r['status']}` | "
+                f"`{r['parity']}` | {r['rgit']['rc']} | {r['git']['rc']} | `{detail}` |"
+            )
+        md.append("")
+
+    (out_dir / "perf-matrix-scorecard.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    return summary
+
+
+def _format_md_row(r: Dict[str, Any], *, include_wave: bool) -> str:
+    rm = r["rgit"]["wall_ms"]
+    gm = r["git"]["wall_ms"]
+    rr = r["rgit"]["peak_rss_mib"]
+    gr = r["git"]["peak_rss_mib"]
+    ratio = f"{r['wall_ratio']:.2f}×" if r["wall_ratio"] is not None else "n/a"
+    r_txt = f"{rm:.1f} ms ({rr:.1f} MiB)" if (rm is not None and rr is not None) else f"{rm}"
+    g_txt = f"{gm:.1f} ms ({gr:.1f} MiB)" if (gm is not None and gr is not None) else f"{gm}"
+    if include_wave:
+        return (
+            f"| `{r.get('wave_tag') or ''}` | `{r['upstream']}` | `{r['case_id']}` | "
+            f"{r_txt} | {g_txt} | **{ratio}** | `{r['parity']}` |"
+        )
+    return (
+        f"| `{r['upstream']}` | `{r['fixture']}` | `{r['case_id']}` | "
+        f"{r_txt} | {g_txt} | **{ratio}** | `{r['parity']}` |"
+    )
+
+
+def verify_git_version(git_bin: str, allow_any_git: bool) -> str:
+    ver = run_setup([git_bin, "--version"]).stdout.decode("utf-8", "replace").strip()
+    if not allow_any_git and not re.search(r"git version 2\.56\.1\b", ver):
+        raise SystemExit(
+            f"Refusing non-2.56.1 oracle ({ver!r}); install ppa:git-core/ppa git 2.56.1 "
+            "or pass --allow-any-git for local non-Boat testing."
+        )
+    return ver
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--aggregate-dir", type=Path, help="Aggregate perf_shard_*.jsonl in this directory and exit")
+    parser.add_argument("--linux-repo", type=Path, help="Path to bare or worktree mega-repo (e.g. /home/user/linux.git)")
+    parser.add_argument("--worktree-dir", type=Path, help="Optional existing checkout worktree for --linux-repo")
+    parser.add_argument("--materialize-worktree", action="store_true", help="Clone --shared checkout of --linux-repo for worktree/index benchmarks")
+    parser.add_argument("--synthetic-suite", action="store_true", help="Run clean-room synthetic mega-fixtures & n/2n/4n scaling ladders")
+    parser.add_argument("--scale", choices=tuple(SCALE_PROFILES), default="medium", help="Synthetic fixture scale profile")
+    parser.add_argument("--rgit", default="target/release/rgit", help="Path to rgit binary")
+    parser.add_argument("--git", default="git", help="Path to C Git binary")
+    parser.add_argument("--allow-any-git", action="store_true", help="Allow Git versions other than 2.56.1")
+    parser.add_argument("--samples", type=int, default=3, help="Measured trials per case")
+    parser.add_argument("--warmup", type=int, default=1, help="Warmup primers for read-only cases")
+    parser.add_argument("--quick", action="store_true", help="Shorthand for --samples 1 --warmup 0")
+    parser.add_argument("--cmd-timeout", type=float, default=120.0, help="Per-command timeout in seconds")
+    parser.add_argument("--only", help="Comma-separated filter of pXXXX IDs, Wave tags (W11-P1), subsystems, or case substrings")
+    parser.add_argument("--shard", type=int, default=0, help="0-indexed shard number")
+    parser.add_argument("--num-shards", type=int, default=1, help="Total Boat shards")
+    parser.add_argument("--resume", action="store_true", help="Skip cases already recorded in perf_shard_<K>.jsonl")
+    parser.add_argument("--out-dir", type=Path, default=Path(".local/perf-matrix/run"), help="Output directory for JSONL & scorecard")
+    parser.add_argument("--work-dir", type=Path, help="Scratch directory for ephemeral fixtures")
+    args = parser.parse_args(argv)
+
+    if args.aggregate_dir is not None:
+        summary = aggregate_results(args.aggregate_dir)
+        print(
+            f"Aggregated {summary['total_cases']} cases "
+            f"({summary['rgit_faster_or_equal']}/{summary['ok_cases']} rgit<=git, "
+            f"geomean={summary['geomean_wall_ratio_rgit_over_git']}x) -> "
+            f"{args.aggregate_dir / 'perf-matrix-scorecard.md'}"
+        )
+        return 0
+
+    if not args.linux_repo and not args.synthetic_suite:
+        parser.error("Specify at least one of --linux-repo or --synthetic-suite (or --aggregate-dir)")
+    if not (0 <= args.shard < args.num_shards):
+        parser.error("--shard must satisfy 0 <= shard < num-shards")
+
+    git_bin = shutil.which(args.git) or args.git
+    rgit_bin = shutil.which(args.rgit) or str(Path(args.rgit).resolve())
+    if not Path(rgit_bin).is_file():
+        raise SystemExit(f"rgit binary not found: {rgit_bin}")
+
+    git_ver = verify_git_version(git_bin, args.allow_any_git)
+    rgit_ver = run_setup([rgit_bin, "--version"]).stdout.decode("utf-8", "replace").strip()
+
+    samples = 1 if args.quick else max(1, args.samples)
+    warmup = 0 if args.quick else max(0, args.warmup)
+    only_filter = (
+        {tok.strip().lower() for tok in args.only.split(",") if tok.strip()}
+        if args.only
+        else None
+    )
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = args.out_dir / f"perf_shard_{args.shard}.jsonl"
+    meta_path = args.out_dir / f"perf_shard_{args.shard}_meta.json"
+
+    completed: set[Tuple[str, str]] = set()
+    if args.resume and jsonl_path.exists():
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s:
+                row = json.loads(s)
+                completed.add((row["fixture"], row["case_id"]))
+    elif not args.resume and jsonl_path.exists():
+        jsonl_path.unlink()
+
+    def emit(row: Dict[str, Any]) -> None:
+        with jsonl_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
+        ratio = f"{row['wall_ratio']:.2f}x" if row["wall_ratio"] is not None else row["status"]
+        rm = row["rgit"]["wall_ms"]
+        gm = row["git"]["wall_ms"]
+        print(
+            f"[{row['upstream']}] {row['case_id']:42} rgit={rm}ms  git={gm}ms  ratio={ratio}  parity={row['parity']}",
+            flush=True,
+        )
+
+    scratch_ctx = (
+        tempfile.TemporaryDirectory(prefix="rgit-perf-matrix-", dir=str(args.work_dir))
+        if args.work_dir
+        else tempfile.TemporaryDirectory(prefix="rgit-perf-matrix-")
+    )
+    if args.work_dir:
+        args.work_dir.mkdir(parents=True, exist_ok=True)
+
+    started = utc_now()
+    t0 = time.monotonic()
+    with scratch_ctx as scratch_str:
+        scratch = Path(scratch_str)
+
+        # Build ordered work units so `--shard K --num-shards M` cleanly distributes load.
+        work_units: List[Tuple[str, Callable[[], None]]] = []
+
+        if args.linux_repo is not None:
+            linux_repo = args.linux_repo.resolve()
+            info = discover_mega_repo(git_bin, linux_repo, scratch)
+            wt_dir = args.worktree_dir.resolve() if args.worktree_dir else None
+            if wt_dir is None and args.materialize_worktree:
+                wt_dir = scratch / "mega_worktree"
+                run_setup([git_bin, "clone", "-q", "--shared", str(linux_repo), str(wt_dir)])
+                run_setup([git_bin, "-C", str(wt_dir), "status", "--porcelain=v1"])
+            mega_cases = build_mega_repo_cases(info, worktree_dir=wt_dir, git_bin=git_bin)
+            for idx, mc in enumerate(mega_cases):
+                if idx % args.num_shards == args.shard:
+                    work_units.append(
+                        (
+                            mc.case_id,
+                            lambda c=mc, d=linux_repo: _run_filtered_cases(
+                                [c],
+                                fixture_name=f"mega:{d.name}",
+                                fixture_dir=d,
+                                git_bin=git_bin,
+                                rgit_bin=rgit_bin,
+                                samples=samples,
+                                warmup=warmup,
+                                timeout=args.cmd_timeout,
+                                scratch=scratch,
+                                only_filter=only_filter,
+                                completed=completed,
+                                emit=emit,
+                            ),
+                        )
+                    )
+
+        if args.synthetic_suite:
+            prof = SCALE_PROFILES[args.scale]
+            syn_groups: List[Tuple[str, Callable[[], None]]] = [
+                (
+                    "syn-dag-ladder",
+                    lambda: run_synthetic_dag_ladder(
+                        git_bin, rgit_bin, prof, scratch,
+                        samples=samples, warmup=warmup, timeout=args.cmd_timeout,
+                        only_filter=only_filter, completed=completed, emit=emit,
+                    ),
+                ),
+                (
+                    "syn-worktree",
+                    lambda: run_synthetic_worktree_group(
+                        git_bin, rgit_bin, prof, scratch,
+                        samples=samples, warmup=warmup, timeout=args.cmd_timeout,
+                        only_filter=only_filter, completed=completed, emit=emit,
+                    ),
+                ),
+                (
+                    "syn-sparse",
+                    lambda: run_synthetic_sparse_group(
+                        git_bin, rgit_bin, prof, scratch,
+                        samples=samples, warmup=warmup, timeout=args.cmd_timeout,
+                        only_filter=only_filter, completed=completed, emit=emit,
+                    ),
+                ),
+                (
+                    "syn-refs",
+                    lambda: run_synthetic_refs_group(
+                        git_bin, rgit_bin, prof, scratch,
+                        samples=samples, warmup=warmup, timeout=args.cmd_timeout,
+                        only_filter=only_filter, completed=completed, emit=emit,
+                    ),
+                ),
+                (
+                    "syn-packs",
+                    lambda: run_synthetic_packs_group(
+                        git_bin, rgit_bin, prof, scratch,
+                        samples=samples, warmup=warmup, timeout=args.cmd_timeout,
+                        only_filter=only_filter, completed=completed, emit=emit,
+                    ),
+                ),
+            ]
+            for idx, (gname, fn) in enumerate(syn_groups):
+                if idx % args.num_shards == args.shard:
+                    work_units.append((gname, fn))
+
+        for _, unit_fn in work_units:
+            unit_fn()
+
+    meta = {
+        "shard": args.shard,
+        "num_shards": args.num_shards,
+        "started_at": started,
+        "finished_at": utc_now(),
+        "elapsed_sec": round(time.monotonic() - t0, 2),
+        "platform": platform.platform(),
+        "git_version": git_ver,
+        "rgit_version": rgit_ver,
+        "scale": args.scale if args.synthetic_suite else None,
+        "linux_repo": str(args.linux_repo) if args.linux_repo else None,
+        "samples": samples,
+        "warmup": warmup,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    # Auto-aggregate when running single-shard for instant scorecard output.
+    if args.num_shards == 1:
+        summary = aggregate_results(args.out_dir)
+        print(
+            f"\nScorecard written -> {args.out_dir / 'perf-matrix-scorecard.md'} "
+            f"({summary['rgit_faster_or_equal']}/{summary['ok_cases']} rgit<=git, "
+            f"geomean={summary['geomean_wall_ratio_rgit_over_git']}x)"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
