@@ -172,7 +172,8 @@ fn diff_range_endpoints_output_and_errors_match_c_git() -> Result {
                 diff(repo, &args)?;
             }
         }
-        assert!(run(repo, &["diff", ".."])?.stdout.is_empty());
+        // Without --, a bare parent is a path outside this worktree.
+        crate::support::same(repo, &["diff", ".."])?;
         for args in [
             &["..", "--", "f"][..],
             &["--cached", "left..right"],

@@ -4390,6 +4390,9 @@ Each subsequent literal path must exist relative to the invocation
 directory. An explicit `--` permits unmatched pathspecs. A path alone
 does not provide a revision source for `rev-list`. Bare
 `...` is a symmetric range with both endpoints defaulting to HEAD.
+If a path of that name exists, including the Win32 current-directory
+alias, `show`, `diff` and `rev-list` require `... --` to select the range.
+`log` and `rev-parse` still accept the range without the separator.
 `rev-parse` preserves a leading `--` and treats all following arguments
 as literals, applying the selected output masks.
 

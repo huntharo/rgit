@@ -677,12 +677,20 @@ fn implicit_paths(
     Ok(start)
 }
 
+/// Git log accepts a bare symmetric range even when a path shares its
+/// spelling. Show, diff and rev-list require an explicit separator then.
+pub(crate) enum BareRange {
+    PreferRevision,
+    CheckAmbiguity,
+}
+
 /// Without a separator the first existing non-revision starts the path list.
 /// Do not apply this to revisions read from stdin or expanded ref selectors.
 pub(crate) fn revision_count(
     repo: &Repository,
     directory: &Path,
     args: &[OsString],
+    bare_range: BareRange,
 ) -> Result<usize> {
     for (i, arg) in args.iter().enumerate() {
         let name = os_bytes(arg)?;
@@ -693,14 +701,26 @@ pub(crate) fn revision_count(
         if !repo.revision_path_exists(directory, name)? {
             continue;
         }
-        match repo.resolve(name) {
-            Ok(_) => return Err(format!("ambiguous argument '{name}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'").into()),
-            Err(rgit_core::Error::Store(cause))
-                if matches!(cause.as_ref(), rgit_core::store::Error::MissingRef(_) | rgit_core::store::Error::InvalidRef(_)) => {
+        if name == "..." {
+            if matches!(bare_range, BareRange::PreferRevision) {
+                continue;
+            }
+        } else {
+            match repo.resolve(name) {
+                Ok(_) => {}
+                Err(rgit_core::Error::Store(cause))
+                    if matches!(
+                        cause.as_ref(),
+                        rgit_core::store::Error::MissingRef(_)
+                            | rgit_core::store::Error::InvalidRef(_)
+                    ) =>
+                {
                     return implicit_paths(repo, directory, args, i);
                 }
-            Err(error) => return Err(error.into()),
+                Err(error) => return Err(error.into()),
+            }
         }
+        return Err(format!("ambiguous argument '{name}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'").into());
     }
     Ok(args.len())
 }
@@ -728,7 +748,12 @@ fn rev_list(
     let count = if args.path_separator {
         display.revisions.len()
     } else {
-        revision_count(repo, directory, &display.revisions)?
+        revision_count(
+            repo,
+            directory,
+            &display.revisions,
+            BareRange::CheckAmbiguity,
+        )?
     };
     let paths = if args.path_separator {
         display.paths.as_slice()

@@ -1089,6 +1089,7 @@ pub fn run(
                         &repo,
                         directory,
                         &args.targets.revisions,
+                        crate::query_cli::BareRange::PreferRevision,
                     )?)
             };
             let paths = if path_args.is_empty() {
@@ -1313,6 +1314,7 @@ pub fn run(
                         &repo,
                         directory,
                         &args.targets.revisions,
+                        crate::query_cli::BareRange::CheckAmbiguity,
                     )?)
             };
             // Plain show defaults to a dense combined patch for merges.

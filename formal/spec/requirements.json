@@ -11019,6 +11019,12 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::show_range_retains_hunk_headings_outside_context"
     },
+    "REQ-PARITY-1218": {
+      "statement": "Bare symmetric ranges that also name a path match Git with and without a separator, including the Win32 current-directory alias.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave10_cli_fuzzer_parity.rs::bare_symmetric_range_with_a_matching_path"
+    },
     "REQ-PERF-853": {
       "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
       "tier": "os_oracle",

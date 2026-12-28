@@ -942,7 +942,12 @@ impl DiffArgs {
             let mut revisions = self.selection.revisions.as_slice();
             let mut path_args = self.selection.paths.as_slice();
             if !self.path_separator {
-                let count = crate::query_cli::revision_count(repo, directory, revisions)?;
+                let count = crate::query_cli::revision_count(
+                    repo,
+                    directory,
+                    revisions,
+                    crate::query_cli::BareRange::CheckAmbiguity,
+                )?;
                 (revisions, path_args) = revisions.split_at(count);
             } else if revisions.len() == 1
                 && revisions[0] == ".."

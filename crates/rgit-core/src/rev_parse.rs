@@ -376,7 +376,10 @@ impl Repository {
         // These directories always exist. Recognize them lexically for
         // revision disambiguation without looking outside the anchor. A
         // subsequent pathspec parse still enforces worktree containment.
-        if matches!(raw, b"." | b"..") {
+        // Win32 also treats a bare "..." as the current directory.
+        // Recognize that alias only for disambiguation. Never pass it to
+        // anchored filesystem operations or relax path validation.
+        if matches!(raw, b"." | b"..") || cfg!(windows) && raw == b"..." {
             return Ok(true);
         }
         let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };

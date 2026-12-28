@@ -145,6 +145,28 @@ fn empty_revisions_and_parent_paths() -> Result {
 }
 
 #[test]
+fn bare_symmetric_range_with_a_matching_path() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = history(hash)?;
+        let root = dir.path();
+        // Win32 resolves "..." to the current directory. Reproduce the
+        // collision on other systems with a real, tracked path.
+        #[cfg(not(windows))]
+        {
+            fs::write(root.join("..."), "literal\n")?;
+            git(root, &["add", "--", "..."])?;
+            git(root, &["commit", "-qm", "dotted path"])?;
+        }
+        for cmd in ["log", "show", "rev-list", "diff", "rev-parse"] {
+            same(root, &[cmd, "..."])?;
+            same(root, &[cmd, "...", "--"])?;
+        }
+        same(root, &["rev-parse", "..", "..."])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn signed_values_and_explicit_show_walks() -> Result {
     for hash in ["sha1", "sha256"] {
         let dir = history(hash)?;
