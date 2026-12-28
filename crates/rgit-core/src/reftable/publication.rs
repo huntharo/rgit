@@ -2,8 +2,8 @@
 use std::borrow::Cow;
 
 use super::{
-    Anchor, Entry, Error, Header, Layer, LockFile, Record, Table, check_lock, file, load_layers,
-    write_table,
+    Anchor, Entry, Error, Header, LIST, Layer, LockFile, Record, Table, check_lock, file,
+    load_layers, read, reload_after, write_table,
 };
 use crate::write::ObservedTarget;
 
@@ -41,8 +41,10 @@ impl StagedList<'_> {
         Ok(lock.publish_synced_with_successor(&|observed| self.acknowledged(observed))?)
     }
 
-    // Use only the list captured by the lock's single-handle observation.
-    // A later reopen could hide a stale, truncated or unrelated replacement.
+    // Start from the list captured by the lock's single-handle observation.
+    // Only reload tables.list when a table named in the observed list was
+    // concurrently pruned after a newer compaction replaced tables.list.
+    // Malformed, truncated, stale or corrupted lists never reload.
     fn acknowledged(&self, observed: &ObservedTarget) -> bool {
         let ObservedTarget::File { content, len, .. } = observed else {
             return false;
@@ -53,16 +55,33 @@ impl StagedList<'_> {
         let Ok(ours) = file::decode(&self.bytes) else {
             return false;
         };
-        // Filenames are opaque to readers. Validate the actual tables,
-        // including hash, ordering and ranges, through the held directory.
-        let Ok(layers) = load_layers(self.dir, content, ours.header.hash) else {
-            return false;
-        };
-        if let Some(layer) = layers.iter().find(|layer| layer.name == self.name) {
-            return layer.table == ours;
+        let mut list = Cow::Borrowed(content.as_slice());
+        for _ in 0..64 {
+            // Filenames are opaque to readers. Validate the actual tables,
+            // including hash, ordering and ranges, through the held directory.
+            match load_layers(self.dir, &list, ours.header.hash) {
+                Ok(layers) => return contains_or_supersedes(&layers, &self.name, &ours),
+                Err(error) if reload_after(&error) => {
+                    let Ok(next) = read(self.dir, LIST) else {
+                        return false;
+                    };
+                    if next == *list {
+                        return false;
+                    }
+                    list = Cow::Owned(next);
+                }
+                Err(_) => return false,
+            }
         }
-        layers.iter().any(|layer| supersedes(&layer.table, &ours))
+        false
     }
+}
+
+fn contains_or_supersedes(layers: &[Layer], name: &[u8], ours: &Table) -> bool {
+    if let Some(layer) = layers.iter().find(|layer| layer.name == name) {
+        return layer.table == *ours;
+    }
+    layers.iter().any(|layer| supersedes(&layer.table, ours))
 }
 
 // A compaction can absorb older layers without advancing the maximum.
@@ -243,6 +262,78 @@ mod tests {
             assert!(
                 !supersedes(&next, &ours),
                 "empty publication has no record evidence"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pruned_successor_list_reloads_current_tables_list() -> Result<(), Error> {
+        for hash in [Hash::Sha1, Hash::Sha256] {
+            let root = tempfile::tempdir()?;
+            let dir = Anchor::open(root.path(), Root::GitDir)?;
+            let ours = table(hash, 2, 2, 2);
+            let staged = StagedList {
+                dir: &dir,
+                name: b"000000000002-000000000002-ours.ref".to_vec(),
+                bytes: file::encode(&ours)?.into(),
+            };
+            let compacted = table(hash, 1, 3, 3);
+            fs::write(
+                root.path().join("000000000001-000000000003-compacted.ref"),
+                file::encode(&compacted)?,
+            )?;
+            let stale = table(hash, 1, 1, 1);
+            fs::write(
+                root.path().join("000000000001-000000000001-stale.ref"),
+                file::encode(&stale)?,
+            )?;
+
+            // Transient observed list whose tables were already compacted and pruned.
+            let pruned = observed(
+                b"000000000001-000000000001-pruned.ref\n000000000002-000000000002-pruned.ref\n",
+            );
+            fs::write(
+                root.path().join("tables.list"),
+                b"000000000001-000000000003-compacted.ref\n",
+            )?;
+            assert!(
+                staged.acknowledged(&pruned),
+                "{hash:?}: should reload current tables.list after concurrent prune"
+            );
+
+            // Malformed or truncated observations never reload even when tables.list is valid.
+            assert!(
+                !staged.acknowledged(&observed(b"000000000001-000000000001-pruned.ref")),
+                "{hash:?}: malformed list must not reload"
+            );
+            assert!(
+                !staged.acknowledged(&ObservedTarget::File {
+                    id: (1, 2),
+                    content: b"000000000001-000000000001-pruned.ref\n".to_vec(),
+                    len: 65_537,
+                }),
+                "{hash:?}: truncated list must not reload"
+            );
+
+            // If tables.list still names the missing table, reject as uncertain.
+            fs::write(
+                root.path().join("tables.list"),
+                b"000000000001-000000000001-pruned.ref\n000000000002-000000000002-pruned.ref\n",
+            )?;
+            assert!(
+                !staged.acknowledged(&pruned),
+                "{hash:?}: genuine missing table must not be acknowledged"
+            );
+
+            // If tables.list was replaced by a stale list, reject as uncertain.
+            fs::write(
+                root.path().join("tables.list"),
+                b"000000000001-000000000001-stale.ref\n",
+            )?;
+            assert!(
+                !staged.acknowledged(&pruned),
+                "{hash:?}: stale reloaded list must not be acknowledged"
             );
         }
         Ok(())
