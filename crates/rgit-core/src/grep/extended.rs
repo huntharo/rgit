@@ -90,11 +90,28 @@ impl Parser<'_> {
                 }
                 b'\\' => {
                     let (&escaped, rest) = self.input.split_first().ok_or_else(invalid)?;
-                    if platform_escape(escaped) {
-                        return Err(invalid());
-                    }
                     self.input = rest;
-                    Expr::Atom(Atom::Byte(self.normalize(escaped)))
+                    let atom = match escaped {
+                        b's' | b'S' | b'w' | b'W' => {
+                            let negate = escaped.is_ascii_uppercase();
+                            let space = escaped.eq_ignore_ascii_case(&b's');
+                            Atom::Class(Box::new(std::array::from_fn(|i| {
+                                let byte = i as u8;
+                                let member = if space {
+                                    byte.is_ascii_whitespace() || byte == 0x0b
+                                } else {
+                                    super::word(byte)
+                                };
+                                member != negate
+                            })))
+                        }
+                        // POSIX ERE as used by Git on Linux treats these
+                        // as escaped literals. Digit classes use [[:digit:]].
+                        b'd' | b'D' => Atom::Byte(self.normalize(escaped)),
+                        _ if platform_escape(escaped) => return Err(invalid()),
+                        _ => Atom::Byte(self.normalize(escaped)),
+                    };
+                    Expr::Atom(atom)
                 }
                 b'*' | b'+' | b'?' | b'{' => return Err(invalid()),
                 _ => Expr::Atom(Atom::Byte(self.normalize(byte))),
