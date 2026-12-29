@@ -416,8 +416,8 @@
     "reason": "ADR-0002 (PWR-1114): Cover the distinct header and trailer results for independent tips."
   },
   "REQ-PARITY-646": {
-    "revision_sha256": "53a6714b6cdb86200d8923f93925682976034bf4c76dbf35e518668862b8ad6f",
-    "reason": "ADR-0002 (PWR-1114): The oracle checks the answer and expanded parent comparisons. Unvisited bytes no longer force fallback."
+    "revision_sha256": "d961687dcf9f04846a3784fe257f01dfeefe7b45906c9e317a9877ba48be5cb4",
+    "reason": "ADR-0002 (PWR-1123): Rows a walk only passes are used as stored. The oracle now expects Git's answer there, a failing commit-graph verify and the object answer for an untrue tip row."
   },
   "REQ-PARITY-1068": {
     "revision_sha256": "96c6570a4752ed4a54bf66c51bceb896b81b8d663619f6e97e14fa0360f4199d",
@@ -430,5 +430,17 @@
   "REQ-PARITY-1105": {
     "revision_sha256": "80b5b35d689bc504cd5d0a97e555fe1b8df422ef4579846459621bfd67dd7338",
     "reason": "ADR-0002 (PWR-1114): Bounded date order uses checked ranks without reading the full graph."
+  },
+  "REQ-PERF-965": {
+    "revision_sha256": "4c0ec8ccfcee253a7c9476a49b18fab690bd5f649d23494b9d35b0a2c526726e",
+    "reason": "PWR-1122: A selection of at most one eighth of the objects stored in packs is checked per copied record (REQ-PERF-1004). Whole-pack damage detection is claimed only above that share."
+  },
+  "REQ-PARITY-663": {
+    "revision_sha256": "c6b2c79423bac8cee27f33d74990574d4604f82284a1a25b33170d1d42df5c01",
+    "reason": "ADR-0002 (PWR-1123): Only the tips and the reported base are read. Damage between them is left to commit-graph verify, which the oracle now requires to fail."
+  },
+  "REQ-PARITY-1197": {
+    "revision_sha256": "e874ee7d3daee23522aba135d537ecfdb13b44f565d5ad73b2636bf8f4eca1dc",
+    "reason": "PWR-1128: Histogram finishes the scan that used to force a retry on this shape, so the oracle bounds the work and no longer requires a retry witness."
   }
 }

@@ -60,7 +60,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit commit-graph write --reachable [--changed-paths] [--split[=no-merge\|replace]] [--size-multiple=<n>] [--max-commits=<n>]` | Publish a single commit-graph or a split chain from HEAD and refs, including annotated tags. `--changed-paths` writes version 2 first-parent Bloom filters in new layers. Graphs carry generation data v2 (GDA2/GDO2) unless `commitGraph.generationVersion=1`. |
 | `rgit commit-graph verify [--shallow]` | Check every graph file's checksum, layout, generation numbers, corrected commit dates and commit metadata. `--shallow` checks only the tip layer of a chain. |
 | `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. As in C Git, an absent object is missing only when reachable and not promised by an object in a `.promisor` pack; a ref naming an absent object reports `<ref>: invalid sha1 pointer`; an unreadable loose ref (`badRefContent`, status 10) or invalid loose name (`badRefName`, status 8) is reported without dropping the roots of the other refs. Blobs that a tree names `.gitmodules` (in any ASCII case) are checked as described in [upstream matrix batch 2](#upstream-matrix-batch-2-pwr-598). |
-| `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X] [-e <pattern>...]` | Preview or remove untracked entries with explicit intent. Command-line exclusions take precedence and remain active with `-x`. Scope starts at the `-C` directory. |
+| `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X] [-e <pattern>...] [-q\|--quiet]` | Preview or remove untracked entries with explicit intent. Command-line exclusions take precedence and remain active with `-x`. Scope starts at the `-C` directory. `-q` omits the list of selected or removed paths and still reports errors. |
 | `rgit push [-u\|--set-upstream] [--all\|--mirror] [--force] [--force-with-lease[=<ref>[:<expect>]]] [--[no-]force-if-includes] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. A leading `+` on a refspec forces that destination alone. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
 | `rgit help [-a\|--all] [--[no-]verbose] [--[no-]aliases] [-g\|--guides] [-c\|--config] [--user-interfaces\|--developer-interfaces] [<command>\|<guide>]` | Built-in top-level usage, categorized command listings aligned with `list-cmds`, built-in concept guides, sorted config keys, and per-command help. External viewers (`-m`/`--man`, `-w`/`--web`, `-i`/`--info`) are explicitly refused per ADR-0007. |
 | `rgit scalar [-C <dir>] [-c <k>=<v>] clone\|list\|register\|unregister\|reconfigure\|diagnose\|delete\|run\|version\|help` | Native monorepo enlistment manager with cone sparse-checkout, single-lock atomic config publication, `scalar.repo` registration, fail-closed non-symlink-following deletion, and native maintenance tasks without OS background schedulers (ADR-0003, ADR-0007). |
@@ -655,9 +655,11 @@ command.
   ranges retain full exclusion semantics. A graph-backed `--count` can
   peel an annotated endpoint and advance the negative frontier only as
   far as the current candidate's generation. `merge-base` stops painting
-  when either side has no uncovered candidates left. The last painted
-  base still needs a parent check. A mixed annotated and direct range
-  checks both endpoints against the commit objects.
+  when either side has no uncovered candidates left. It compares the
+  tips, each crossing from uncovered history and each base it reports
+  with their commit objects, and uses the rows between them as stored
+  (PWR-1123). A mixed annotated and direct range checks both endpoints
+  against the commit objects.
 - Bounded `log --date-order` delays checking a parent's remaining children
   until its date reaches the front of the queue. A changed-path Bloom
   miss on a merge proves the selected path unchanged against the first
@@ -727,6 +729,39 @@ command.
   unchanged entries. Tree-to-tree `--dirstat=files` alone counts changed
   pairs without reading blob contents for the statistic. Inexact similarity,
   pickaxe and additional patch output can still require blob reads.
+
+## Linux object listing, ranges and alternate indexes (PWR-1121–PWR-1130)
+
+- With a commit-graph, `rev-list` and `log` ranges paint rows in rank
+  order from the wanted and excluded tips and stop when no waiting row is
+  wanted only (PWR-1124, PWR-1126). They load the selected rows and the
+  excluded parents beside them, not the excluded history. A rank that
+  does not exceed its parents' discards the paint. The commit and link
+  budgets count rows as they count objects.
+- `rev-list --left-right --count A...B` counts from graph positions
+  without listing a commit. `--cherry-mark`, `--cherry-pick` and
+  `--cherry` use the positional listing when one side is empty. The
+  object store must hold both ends and every listed commit. Rows that are
+  only passed or counted are not looked up, so a pruned ancestor below
+  the listing goes unnoticed, as in C Git.
+- The general `log` walk takes parents, tree and date from graph rows and
+  reads a commit when it shows or matches it. It compares the row of each
+  covered tip and each shown commit with the commit object and keeps at
+  most 64 MiB of commit text read outside the graph. Line history and
+  merge rewriting still load the whole history.
+- The `cat-file --batch-all-objects` listing, sparse `pack-objects`
+  reuse and path deltas are described under
+  [storage and object plumbing](#storage-and-object-plumbing-experimental).
+  `cat-file --batch --batch-all-objects` prints a replacement's contents
+  where C Git prints the stored object.
+- `clean` takes no pathspec and no repeated `-f`. Without `-n`, `-f` or
+  `-i` it is a usage error and `clean.requireForce` is not read. C Git
+  exits 128 with its own message.
+- `show`, `log` and `diff-tree` refuse `--histogram`, `--patience`,
+  `--minimal` and `--diff-algorithm`. `show` reads `diff.algorithm`.
+  `log -p` can ignore it.
+- Without `--left-right`, `%m` can print a side marker other than C Git's
+  `>`.
 
 ## Log, tag verification and status boundaries (PWR-664)
 
@@ -994,7 +1029,7 @@ from C Git. Each marking invocation accepts one revision.
 | `reflog exists <ref>`, `reflog write <ref> <old-oid> <new-oid> <message>` | Look up an exact log or append a historical entry with full object IDs without moving the ref. |
 | `update-ref [--create-reflog] [--no-deref] [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])`, `refs update [--no-deref] (<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands include direct and symbolic create, update, delete and verify. `start`, `prepare`, `commit`, and `abort` delimit transactions. Use `option no-deref` before an individual edit to act on the literal ref. The `refs update --stdin` spelling accepts the same stream as `update-ref --stdin`. Every name in a batch is refused when an existing ref is its leading directory or lies below it, or when two names in the batch nest. A refused single `-d` exits 1. The reference-transaction hook is unsupported. |
 | `for-each-ref [--count=<n>] [--sort=<key>...] [--format=<format>] [--merged[=<commit>]] [--no-merged[=<commit>]] [--contains[=<commit>]] [--no-contains[=<commit>]] [--points-at=<object>] [--ignore-case] [<patterns>...]` | List refs with prefix or glob filtering. See [reference formats](#reference-formats). |
-| `cat-file (-e\|-p) <object>` and `cat-file (--batch\|--batch-check\|--batch-command)[=<format>] [--buffer] [-Z]` | Check existence silently with -e. Pretty-print a tree in `ls-tree` form and stream raw blob, commit and tag bytes. Batch mode streams one response for each newline-delimited (or, with `-Z`, NUL-delimited) request, including a `missing` response for an unresolved name. `--batch-command` reads `contents <object>`, `info <object>` and, with `--buffer`, `flush`. Formats accept `%(objectname)`, `%(objecttype)`, `%(objectsize)`, `%(objectsize:disk)` and `%(rest)`. Without `--buffer`, each response is flushed. |
+| `cat-file (-e\|-p) <object>` and `cat-file (--batch\|--batch-check\|--batch-command)[=<format>] [--buffer] [-Z]` | Check existence silently with -e. Pretty-print a tree in `ls-tree` form and stream raw blob, commit and tag bytes. Batch mode streams one response for each newline-delimited (or, with `-Z`, NUL-delimited) request, including a `missing` response for an unresolved name. `--batch-command` reads `contents <object>`, `info <object>` and, with `--buffer`, `flush`. Formats accept `%(objectname)`, `%(objecttype)`, `%(objectsize)`, `%(objectsize:disk)` and `%(rest)`. Other atoms, including `%(deltabase)`, are refused. Without `--buffer`, each response is flushed. |
 
 Apply checks all patches before publishing the first worktree or index change.
 Read-only checks and reports leave repository files untouched. Mutating apply
@@ -1190,7 +1225,19 @@ preimage before replacing it and clears the flag on the new entry.
 For replacement and empty reads, `read-tree` accepts a missing or empty
 `GIT_INDEX_FILE` under the worktree or directly in its Git directory. It
 locks and compares that file independently. Alternate-index merges and
-worktree updates are refused. This support is specific to read-tree.
+worktree updates are refused.
+`apply --cached` patches the index that `GIT_INDEX_FILE` names, wherever
+it lies, and takes a relative name from the top of the worktree
+(PWR-1130). It leaves the repository's own index, the worktree and the
+apply journal alone. New blobs are stored first. The file is then locked
+as `<name>.lock`, compared with the image the patch was planned on and
+replaced by one rename. A lock name, a directory and a missing or damaged
+file are refused before any object is written. With an alternate index,
+`apply --index`, `--3way`, `--intent-to-add` and `--reject` exit 128 as
+unsupported before any write. A worktree-only `apply` reads no index.
+Naming the repository's own index selects the ordinary apply. Other
+commands that read or write the index, such as `write-tree`, use the
+repository's own index whatever the variable names.
 Repositories using `extensions.compatObjectFormat` remain unsupported.
 Index writers require valid object IDs even when Git's test-only null-ID
 override is set.
@@ -1496,6 +1543,14 @@ which run histogram selects. When a histogram change slides next to a
 change on the other side, rgit waits for merges on the moving side to
 finish. It then searches each resulting replacement once with Myers,
 starting with the side that moved (PWR-1007).
+Histogram recurses without a depth limit. A run whose rarest line occurs
+more than 64 times on the old side of a range is not an anchor, and a
+range without a usable run is searched with Myers, as in Git (PWR-1128).
+The scan is exact for 2^32 steps per file pair and then leaves the
+remaining ranges to the default search. Git has no such bound.
+`--patience` and `--anchored` stop recursing at 24 levels, or once the
+ranges they visit exceed 32 times the combined line count, and search
+the rest with Myers.
 With `--function-context` or `--ignore-blank-lines`, hunk ranges can differ
 from Git for the same changed lines. Combined diffs, word diffs and patience merges
 use the same search and sliding without the indent heuristic, and can differ
@@ -2043,7 +2098,9 @@ and zdiff3 styles. Both share the trailing context. The diff3 style keeps
 both complete sides (PWR-1103). If repeated lines obscure a match, the
 repository merge can retry histogram alignment around an established
 anchor. Each split charges both input slices against a budget of eight
-times the initial combined line count per alignment. When a file rename
+times the initial combined line count per alignment. Histogram no longer
+stops at a depth or scan limit (PWR-1128), so a retry is expected only
+for a range that it leaves to Myers. When a file rename
 on one side overlaps a directory move on the other, the merge resolves
 the split rename destinations before assigning conflict stages. Occupied
 destinations keep both sides for add/add resolution. File/directory
@@ -2136,6 +2193,15 @@ conflict patch exclusion.
   binary files, symlinks and combinations with `-u` or `-a`. Entry selectors use `stash@{n}` or an
   integer, where zero is newest. The saved commit has the original HEAD,
   a commit of the index, and an optional untracked commit as parents.
+  The messages of these commits name the base by its automatic
+  abbreviation, which follows the object count and `core.abbrev` as in
+  Git (PWR-1125). `push`
+  takes a tracked regular file from the index without reading it when the
+  index stat data proves it unchanged. Racily clean entries are compared
+  by content, and on APFS the stat match needs the same write-generation
+  evidence as status. The 512 MiB content limit counts changed files only.
+  If a file settled by stat data changes before the entry is published,
+  the push exits 128 and saves nothing.
   Apply keeps pre-existing staged paths and stages files added by the
   stash. It combines compatible changes by path and refuses overlapping
   incompatible content or index changes before applying. `apply --index`
@@ -2722,7 +2788,7 @@ publishing the ref (PWR-829).
 | `unpack-objects [-n] [-q] [-r] [--strict]` | Check stdin and resolve both delta forms before writing loose objects. REF_DELTA bases can come from the existing object database. Dry-run validates without writing. `-r` writes every object that decodes, skipping damaged records and unresolvable deltas, then still exits 128 for a damaged pack. |
 | `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--stdin-packs] [--cruft [--cruft-expiration=<time>]] [--incremental] [--include-tag] [--delta-islands] [--filter=<spec>] [--missing=<action>] [--index-version=2[,<offset>]] [--thin] [--delta-base-offset] [--no-reuse-delta] [--no-reuse-object] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair (plus `.mtimes` v1 for `--cruft` and `.rev` v1 when `pack.writeReverseIndex` is enabled). `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
 | `multi-pack-index write [--[no-]incremental] [--[no-]bitmap] [--preferred-pack=<pack>]\|compact [--incremental] [--[no-]bitmap] [--preferred-pack=<pack>] (--incremental-from=<hash> --incremental-to=<hash> \| <from> <to>)\|verify` | Write a standalone or incremental MIDX chain from physical pack indexes, compact contiguous incremental layers under `multi-pack-index-chain.lock` with CAS checks, or verify mappings against packs and indexes. Without a bitmap or preferred pack, a standalone MIDX is v2, which Git 2.54 or later can verify. `--bitmap` writes an embedded reverse index (RIDX/BTMP) and `multi-pack-index-<checksum>.bitmap` readable by C Git. |
-| `cat-file (--batch \| --batch-check)[=<format>] --batch-all-objects [--unordered] [--buffer] [-Z]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
+| `cat-file (--batch \| --batch-check)[=<format>] --batch-all-objects [--unordered] [--buffer] [-Z]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. With it, loose objects come first, then each pack from newest to oldest in offset order. `--batch-check` reads stored headers without inflating payloads and, like Git, describes each object as stored without substituting a replacement. When a pack is known only to a multi-pack index, it looks each object up instead. |
 
 `pack-objects --compression=<n>` accepts -1 (zlib default) and 0 through 9.
 The command line overrides `pack.compression`, then `core.compression`.
@@ -2744,6 +2810,21 @@ records. A single-pack bitmap can supply the selection. The same object
 and pack integrity checks still apply. Revision ranges exclude the trees
 of boundary parents. Shared trees are visited once per walk. Stdout is
 spooled until source verification completes.
+A selection of at most one eighth of the objects stored in packs is
+copied without hashing those packs (PWR-1122). This applies when a pack
+index is large enough to be read by position and no replace ref exists.
+Each copied record is checked against its index CRC and rebuilt and
+hashed to the selected name, and a delta is reused only after its base
+record was copied the same way. Damage outside the copied records then
+goes unnoticed. `verify-pack` and `fsck` still check whole packs.
+When the revision walk lists the objects, which is the case for
+`--filter`, for `--missing` and for an excluded revision that neither a
+bitmap nor single-pack reuse answers, newly encoded trees and blobs of
+one path are stored as deltas against each other within the window
+(PWR-1122). Without `--delta-base-offset` these deltas name their base
+by object ID. Paths are kept for the first 4,194,304 listed objects, and
+later ones are stored in full. `--delta-islands` and `--thin` keep their
+own delta selection.
 Pack byte limits include the checksum. The buffered `pack_objects` API
 retains its 512 MiB limit. Untrusted ingress and quarantine retain their
 existing limits. Strict pack receivers validate stored author and
@@ -3202,8 +3283,10 @@ These reads do not audit unrelated pack records.
 Graph queries peel annotated tags to commits and treat declared shallow
 commits as roots. Missing or malformed history encountered during traversal
 is an error. Iterative validation rejects cycles without recursion. With
-a usable graph, merge-base checks expanded parent lists against the objects
-and stops when the remaining work is covered by known common ancestors.
+a usable graph, merge-base compares the rows it enters through and each
+base it reports with their commit objects. It uses the rows between them
+as stored and stops when the remaining work is covered by known common
+ancestors.
 A covered symmetric range shares one generation frontier across both tips.
 It excludes shared ancestors even under clock skew. In a reduced case
 with a low-dated common merge, Git 2.56.1 reported `3 1` for
@@ -3228,7 +3311,10 @@ immediate parents before using them as priorities or cutoffs.
 
 A single-file trailer mismatch alone does not invalidate an ordinary
 query. Plausible interior changes, incorrect Bloom bits and unvisited
-damage can go undetected. `commit-graph verify` and `fsck` still check the
+damage can go undetected. A well-formed file with an untrue row between
+the tips and a merge base gives the answer the file implies, as in C Git.
+A commit that is missing or damaged there goes unnoticed while the file
+covers it (PWR-1123). `commit-graph verify` and `fsck` still check the
 entire graph and checksum. `blame` and `name-rev` retain exhaustive
 verification when they use a graph. A malformed selected graph, including
 an empty file, can stop `log` before output. `merge-base` can fall back to
@@ -4420,6 +4506,17 @@ alias, `show`, `diff` and `rev-list` require `... --` to select the range.
 `log` and `rev-parse` still accept the range without the separator.
 `rev-parse` preserves a leading `--` and treats all following arguments
 as literals, applying the selected output masks.
+For `rev-parse`, an operand that names no revision is a path when it
+exists (PWR-1129). An operand made only of `.`, `..` and separators that
+does not start with a separator always exists, so `rev-parse ..` prints
+`..` and exits 0. A range whose ends do not resolve, such as
+`nosuch..HEAD`, is tried as a path as well. With `--verify` or before a
+`--` it remains a bad revision, and `-q` silences that error only with
+`--verify`. Outside a worktree, in a bare repository or a Git directory,
+existence is one `lstat` from the invocation directory. `--default <rev>`
+is printed before the first path it stands in for. A later implicit path
+without wildcard characters that does not exist fails with Git's
+`no such path in the working tree` message.
 
 Negative history counts mean unlimited and negative `--skip` means zero.
 A negative `--abbrev=` selects full IDs in `log`, `show`, `diff` and
@@ -4675,13 +4772,16 @@ Outside a repository the default is SHA-1 with seven hex digits.
 Seeded comparisons with Git 2.56.0 and 2.56.1 leave these differences:
 
 - `--histogram`, `--patience` and `--anchored` can still select different
-  matches on ambiguous inputs. In particular, rgit falls back to Myers
-  when it reaches the anchor recursion or scan limit.
-- `rev-list A..B -- <path>`, also with `--full-history`, `--boundary` or
-  `--ancestry-path`, can list or omit a merge, or keep a parent, that C Git
-  treats otherwise. This needs a merge in the range with an excluded parent
-  other than `A`, or commits dated before their parents. It affected up to
-  3 of 100 random ranges over small, merge-heavy histories.
+  matches on ambiguous inputs. In particular, `--patience` and
+  `--anchored` fall back to Myers when they reach the anchor recursion or
+  scan limit. `--histogram` keeps only its bound of 2^32 scan steps
+  (PWR-1128).
+- `rev-list A..B -- <path>` and `log A..B -- <path>`, also with
+  `--full-history`, `--boundary` or `--ancestry-path`, can list or omit a
+  merge, or keep a parent, that C Git treats otherwise. This needs a
+  merge in the range with an excluded parent other than `A`, or commits
+  dated before their parents. It affected up to 3 of 100 random ranges
+  over small, merge-heavy histories.
 - `log --graph` can draw other lanes for octopus merges beside ranges and for
   `--first-parent` with several tips, where C Git leaves some lanes
   unconnected.
