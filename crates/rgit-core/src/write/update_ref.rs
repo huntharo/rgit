@@ -1,15 +1,19 @@
 //! Batch reference updates. All targets are checked before publication starts.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use bstr::ByteSlice;
 use rgit_kernel::oid::{HashKind, Oid};
 use rgit_kernel::refname::validate_refname;
 
 use super::{
     LockFile, RefExpectation, RefLog,
-    branch::{Packed, WorkflowError, boxed, join, parse_oid, preflight_path, read},
+    branch::{Packed, WorkflowError, boxed, join, parse_oid, preflight_path},
     failpoint,
     refs::{
         Loose, RefAnchors, append_reflog, create_ref_dirs, read_loose, read_loose_with_meta,
@@ -812,9 +816,7 @@ impl Repository {
         // Names are checked against the refs that exist before the batch,
         // before any path below a conflicting name is touched. The
         // compare-and-swap under the locks below still guards publication.
-        let unlocked_packed_bytes = read(&anchors.common, PACKED, 64 * 1024 * 1024)?;
-        let unlocked_packed_present = unlocked_packed_bytes.is_some();
-        let unlocked_packed = PackedStore::parse(unlocked_packed_bytes.unwrap_or_default(), hash)?;
+        let unlocked_packed = PackedStore::open(&anchors.common, hash)?;
         let mut avail_ctx = (&mut dirs, &mut loose_meta_cache);
         check_name_availability(
             &names.iter().map(Vec::as_slice).collect::<Vec<_>>(),
@@ -822,7 +824,7 @@ impl Repository {
             |(dirs, _), name| {
                 Ok(match dirs.loose_kind(name)? {
                     Some(kind) if kind != Kind::Dir => Some(true),
-                    _ if is_shared(name) && unlocked_packed.value(name).is_some() => Some(false),
+                    _ if is_shared(name) && unlocked_packed.value(name)?.is_some() => Some(false),
                     _ => None,
                 })
             },
@@ -833,10 +835,13 @@ impl Repository {
                 {
                     return Ok(Some((child, true)));
                 }
-                Ok(is_shared(name)
-                    .then(|| unlocked_packed.first_under(dir))
-                    .flatten()
-                    .map(|child| (child.to_vec(), false)))
+                Ok(if is_shared(name) {
+                    unlocked_packed
+                        .first_under(dir)?
+                        .map(|child| (child, false))
+                } else {
+                    None
+                })
             },
         )?;
         for (name, edit) in &edits {
@@ -879,13 +884,10 @@ impl Repository {
             }
         }
         let mut packed_lock = self.inner.lock_ref(&anchors.common, PACKED)?;
-        let packed_before = read(&anchors.common, PACKED, 64 * 1024 * 1024)?;
-        let packed = if packed_before.is_some() == unlocked_packed_present
-            && packed_before.as_deref().unwrap_or_default() == unlocked_packed.raw_bytes()
-        {
+        let packed = if unlocked_packed.matches_meta(&anchors.common)? {
             unlocked_packed
         } else {
-            PackedStore::parse(packed_before.clone().unwrap_or_default(), hash)?
+            PackedStore::open(&anchors.common, hash)?
         };
         // Materialize every ref parent directory once per unique directory and
         // cache existing log parent directories before freezing `dirs` so every
@@ -926,7 +928,7 @@ impl Repository {
             let (loose, meta) = read_loose_with_meta(parent_anchor, leaf, hash)?;
             let actual = match &loose {
                 Some(Loose::Direct(id)) => Some(*id),
-                None if shared => packed.value(name).map(ObjectId::from),
+                None if shared => packed.value(name)?.map(ObjectId::from),
                 None | Some(Loose::Symbolic(_)) => None,
             };
             let target = match &loose {
@@ -988,9 +990,8 @@ impl Repository {
                 log_leaf,
             ));
         }
-        let packed_bytes = packed.without_refs(&deletes);
-        if let Some(bytes) = &packed_bytes {
-            packed_lock.write_all(bytes)?;
+        let packed_rewrite = packed.write_without_refs(&deletes, &mut packed_lock)?;
+        if packed_rewrite.is_some() {
             packed_lock.sync_content()?;
         }
         if head_target
@@ -1019,7 +1020,7 @@ impl Repository {
                 return Err(symbolic_conflict(name));
             }
         }
-        if read(&anchors.common, PACKED, 64 * 1024 * 1024)? != packed_before {
+        if !packed.is_unchanged(&anchors.common, packed_rewrite.as_ref())? {
             return Err(WorkflowError::Conflict(PACKED.to_vec()).into());
         }
         // Descriptor-root identity check once per unique held parent directory
@@ -1077,7 +1078,7 @@ impl Repository {
                 }
             }
         }
-        if packed_bytes.is_some() {
+        if packed_rewrite.is_some() {
             packed_lock.publish_synced()?;
         }
         let fsync_refs = crate::fsx::current_fsync_policy().should_sync(FsyncComponent::Reference);
@@ -1183,59 +1184,618 @@ fn lock_leaf_with_timeout<'a>(
     }
 }
 
-/// Uses [`Packed`] for tiny `packed-refs` files and zero-copy [`PackedIndex`]
-/// for larger files so bulk `update-ref --stdin` batches avoid per-entry heap
-/// allocations and eager hex decoding.
-enum PackedStore {
-    Small(Packed, Vec<u8>),
-    Large(PackedIndex),
+const PACKED_FILE_LIMIT: usize = 64 * 1024 * 1024;
+const PACKED_STREAM_BUF: usize = 64 * 1024;
+const PACKED_PROBE: usize = 2 * 1024;
+const PACKED_RECORD_CACHE_LIMIT: usize = 256;
+
+#[derive(Clone, Copy)]
+pub(super) struct PackedRewriteFingerprint {
+    meta: Meta,
+    len: usize,
+    crc32: u32,
+}
+
+/// Zero-copy / streaming view over `packed-refs`:
+/// - `Empty`: absent file
+/// - `Small` (`<= 4 KiB`): full `Packed` parse
+/// - `Sorted` (`> 4 KiB` with `# pack-refs with: ... sorted`): positional
+///   binary search (`O(log N)`) and 64 KiB streaming rewrite without allocating
+///   full-file buffers or per-entry heap structures
+/// - `Large` (`> 4 KiB` without `sorted` header): zero-copy `PackedIndex` with
+///   direct slice streaming rewrite
+pub(super) enum PackedStore {
+    Empty,
+    Small {
+        packed: Packed,
+        raw: Vec<u8>,
+        meta: Meta,
+    },
+    Sorted(SortedPackedFile),
+    Large {
+        index: PackedIndex,
+        meta: Meta,
+    },
 }
 
 impl PackedStore {
     const LARGE_THRESHOLD: usize = 4096;
 
-    fn parse(bytes: Vec<u8>, hash: HashKind) -> Result<Self, Error> {
-        if bytes.len() <= Self::LARGE_THRESHOLD {
-            let raw = bytes.clone();
-            Ok(Self::Small(Packed::parse(bytes, hash)?, raw))
+    pub(super) fn open(common: &Anchor, hash: HashKind) -> Result<Self, Error> {
+        let Some(meta) = common.lstat(PACKED)? else {
+            return Ok(Self::Empty);
+        };
+        if !matches!(meta.kind, Kind::File { .. }) {
+            return Err(Error::UnsupportedCapability(
+                "symlink or special packed-refs file",
+            ));
+        }
+        if meta.len > PACKED_FILE_LIMIT as u64 {
+            return Err(WorkflowError::Malformed("packed-refs size limit").into());
+        }
+        let (mut file, open_meta) = common.open_read(PACKED)?;
+        if !matches!(open_meta.kind, Kind::File { .. }) {
+            return Err(Error::UnsupportedCapability(
+                "symlink or special packed-refs file",
+            ));
+        }
+        if open_meta.len > PACKED_FILE_LIMIT as u64 {
+            return Err(WorkflowError::Malformed("packed-refs size limit").into());
+        }
+        let len = open_meta.len as usize;
+        if len <= Self::LARGE_THRESHOLD {
+            let mut raw = Vec::with_capacity(len);
+            file.read_to_end(&mut raw)?;
+            crate::store::bump_packed_refs_read(raw.len());
+            let packed = Packed::parse(raw.clone(), hash)?;
+            return Ok(Self::Small {
+                packed,
+                raw,
+                meta: open_meta,
+            });
+        }
+        if let Some(first) = detect_sorted_header(&mut file, len)? {
+            return Ok(Self::Sorted(SortedPackedFile {
+                file: RefCell::new(file),
+                first,
+                len,
+                meta: open_meta,
+                hex_len: hash.byte_len() * 2,
+                hash,
+                record_cache: RefCell::new(HashMap::new()),
+                fallback: RefCell::new(None),
+            }));
+        }
+        let bytes = read_file_range(&mut file, 0..len)?;
+        Ok(Self::Large {
+            index: PackedIndex::parse(bytes, hash)?,
+            meta: open_meta,
+        })
+    }
+
+    pub(super) fn matches_meta(&self, common: &Anchor) -> Result<bool, Error> {
+        let current = common.lstat(PACKED)?;
+        Ok(match (self, current) {
+            (Self::Empty, None) => true,
+            (Self::Small { meta, .. }, Some(cur)) => cur == *meta,
+            (Self::Sorted(sorted), Some(cur)) => cur == sorted.meta,
+            (Self::Large { meta, .. }, Some(cur)) => cur == *meta,
+            _ => false,
+        })
+    }
+
+    pub(super) fn value(&self, name: &[u8]) -> Result<Option<Oid>, Error> {
+        match self {
+            Self::Empty => Ok(None),
+            Self::Small { packed, .. } => Ok(packed.value(name)),
+            Self::Sorted(sorted) => sorted.value(name),
+            Self::Large { index, .. } => Ok(index.value(name)),
+        }
+    }
+
+    pub(super) fn first_under(&self, dir: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        match self {
+            Self::Empty => Ok(None),
+            Self::Small { packed, .. } => Ok(packed.first_under(dir).map(<[u8]>::to_vec)),
+            Self::Sorted(sorted) => sorted.first_under(dir),
+            Self::Large { index, .. } => Ok(index.first_under(dir).map(<[u8]>::to_vec)),
+        }
+    }
+
+    /// Stream the `packed-refs` file without any ref in `names` (and without
+    /// any peeled `^` line belonging to a deleted ref) directly into `out`.
+    /// Returns `Ok(None)` when none of `names` exists in `packed-refs`.
+    pub(super) fn write_without_refs(
+        &self,
+        names: &BTreeSet<&[u8]>,
+        out: &mut LockFile<'_>,
+    ) -> Result<Option<PackedRewriteFingerprint>, Error> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        match self {
+            Self::Empty => Ok(None),
+            Self::Small { packed, raw, meta } => {
+                let Some(bytes) = packed.without_refs(names) else {
+                    return Ok(None);
+                };
+                out.write_all(&bytes)?;
+                Ok(Some(PackedRewriteFingerprint {
+                    meta: *meta,
+                    len: raw.len(),
+                    crc32: crc32fast::hash(raw),
+                }))
+            }
+            Self::Sorted(sorted) => sorted.write_without_refs(names, out),
+            Self::Large { index, meta } => index.write_without_refs(names, *meta, out),
+        }
+    }
+
+    /// Verify under `packed-refs.lock` that `packed-refs` has not changed since
+    /// it was inspected/staged, using bounded streaming memory.
+    pub(super) fn is_unchanged(
+        &self,
+        common: &Anchor,
+        rewritten: Option<&PackedRewriteFingerprint>,
+    ) -> Result<bool, Error> {
+        if let Some(fp) = rewritten {
+            if common.lstat(PACKED)? != Some(fp.meta) {
+                return Ok(false);
+            }
+            let (mut file, meta) = common.open_read(PACKED)?;
+            if meta != fp.meta || meta.len as usize != fp.len {
+                return Ok(false);
+            }
+            return Ok(stream_crc32(&mut file, fp.len)? == Some(fp.crc32));
+        }
+        match self {
+            Self::Empty => Ok(common.lstat(PACKED)?.is_none()),
+            Self::Small { raw, meta, .. } => {
+                if common.lstat(PACKED)? != Some(*meta) {
+                    return Ok(false);
+                }
+                let (mut file, cur_meta) = common.open_read(PACKED)?;
+                if cur_meta != *meta || cur_meta.len as usize != raw.len() {
+                    return Ok(false);
+                }
+                Ok(stream_matches_bytes(&mut file, raw)?)
+            }
+            Self::Sorted(sorted) => Ok(common.lstat(PACKED)? == Some(sorted.meta)),
+            Self::Large { index, meta } => {
+                if common.lstat(PACKED)? != Some(*meta) {
+                    return Ok(false);
+                }
+                let (mut file, cur_meta) = common.open_read(PACKED)?;
+                if cur_meta != *meta || cur_meta.len as usize != index.bytes.len() {
+                    return Ok(false);
+                }
+                Ok(stream_matches_bytes(&mut file, &index.bytes)?)
+            }
+        }
+    }
+}
+
+fn read_exact_at_file(file: &mut File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                loop {
+                    match file.read_at(buf, offset) {
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        res => break res,
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileExt;
+                loop {
+                    match file.seek_read(buf, offset) {
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        res => break res,
+                    }
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                use std::io::{Seek, SeekFrom};
+                file.seek(SeekFrom::Start(offset))?;
+                loop {
+                    match file.read(buf) {
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        res => break res,
+                    }
+                }
+            }
+        }?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading packed-refs",
+            ));
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+fn read_file_range(file: &mut File, range: Range<usize>) -> Result<Vec<u8>, Error> {
+    let mut buf = vec![0u8; range.len()];
+    if !buf.is_empty() {
+        read_exact_at_file(file, &mut buf, range.start as u64)?;
+        crate::store::bump_packed_refs_read(buf.len());
+    }
+    Ok(buf)
+}
+
+fn detect_sorted_header(file: &mut File, len: usize) -> Result<Option<usize>, Error> {
+    let probe = read_file_range(file, 0..len.min(512))?;
+    let Some(end) = probe.find_byte(b'\n') else {
+        return Ok(None);
+    };
+    let line = &probe[..end];
+    let sorted = line
+        .strip_prefix(b"# pack-refs with:")
+        .is_some_and(|traits| {
+            traits
+                .split(|b| b.is_ascii_whitespace())
+                .any(|w| w == b"sorted")
+        });
+    Ok(sorted.then_some(end + 1))
+}
+
+fn stream_crc32(file: &mut File, expected_len: usize) -> Result<Option<u32>, Error> {
+    let mut buf = vec![0u8; PACKED_STREAM_BUF];
+    let mut hasher = crc32fast::Hasher::new();
+    let mut total = 0usize;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > expected_len {
+            return Ok(None);
+        }
+        crate::store::bump_packed_refs_read(n);
+        hasher.update(&buf[..n]);
+    }
+    Ok((total == expected_len).then_some(hasher.finalize()))
+}
+
+fn stream_matches_bytes(file: &mut File, expected: &[u8]) -> Result<bool, Error> {
+    let mut buf = vec![0u8; PACKED_STREAM_BUF];
+    let mut offset = 0usize;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(offset == expected.len());
+        }
+        if offset + n > expected.len() || buf[..n] != expected[offset..offset + n] {
+            return Ok(false);
+        }
+        crate::store::bump_packed_refs_read(n);
+        offset += n;
+    }
+}
+
+fn copy_file_range_to_lock(
+    file: &mut File,
+    range: Range<usize>,
+    buf: &mut [u8],
+    out: &mut LockFile<'_>,
+    hasher: &mut crc32fast::Hasher,
+) -> Result<(), Error> {
+    let mut pos = range.start;
+    while pos < range.end {
+        let n = (range.end - pos).min(buf.len());
+        let chunk = &mut buf[..n];
+        read_exact_at_file(file, chunk, pos as u64)?;
+        crate::store::bump_packed_refs_read(n);
+        hasher.update(chunk);
+        out.write_all(chunk)?;
+        pos += n;
+    }
+    Ok(())
+}
+
+fn hash_file_range(
+    file: &mut File,
+    range: Range<usize>,
+    buf: &mut [u8],
+    hasher: &mut crc32fast::Hasher,
+) -> Result<(), Error> {
+    let mut pos = range.start;
+    while pos < range.end {
+        let n = (range.end - pos).min(buf.len());
+        let chunk = &mut buf[..n];
+        read_exact_at_file(file, chunk, pos as u64)?;
+        crate::store::bump_packed_refs_read(n);
+        hasher.update(chunk);
+        pos += n;
+    }
+    Ok(())
+}
+
+type PackedRecordCache = HashMap<Vec<u8>, Option<(Oid, Range<usize>)>>;
+
+/// Positional binary-search reader and streaming rewriter for sorted
+/// `packed-refs` files (`# pack-refs with: ... sorted`).
+pub(super) struct SortedPackedFile {
+    file: RefCell<File>,
+    first: usize,
+    len: usize,
+    meta: Meta,
+    hex_len: usize,
+    hash: HashKind,
+    /// Bounded cache of recently located ref records so validation and
+    /// `write_without_refs` do not binary-search the same ref twice.
+    record_cache: RefCell<PackedRecordCache>,
+    /// Lazily populated only if a probed line violates the declared sorted format.
+    fallback: RefCell<Option<PackedIndex>>,
+}
+
+impl SortedPackedFile {
+    fn ensure_fallback(&self) -> Result<(), Error> {
+        if self.fallback.borrow().is_none() {
+            let bytes = read_file_range(&mut self.file.borrow_mut(), 0..self.len)?;
+            let parsed = PackedIndex::parse(bytes, self.hash)?;
+            *self.fallback.borrow_mut() = Some(parsed);
+        }
+        Ok(())
+    }
+
+    fn line_name_at<'a>(&self, buf: &'a [u8], at: usize) -> Option<(&'a [u8], usize)> {
+        let end = at + buf.get(at..)?.find_byte(b'\n')?;
+        let line = &buf[at..end];
+        if line.starts_with(b"#") || line.starts_with(b"^") {
+            return None;
+        }
+        if line.get(self.hex_len) != Some(&b' ') {
+            return None;
+        }
+        Some((&line[self.hex_len + 1..], end))
+    }
+
+    /// Find the byte offset of the first ref line whose name is `>= target`,
+    /// or `self.len` when all refs are `< target`. Returns `Ok(None)` if any
+    /// probed line is malformed or unexpected (triggering full parse fallback).
+    fn seek_line(&self, target: &[u8]) -> Result<Option<(usize, Vec<u8>, usize)>, Error> {
+        let mut file = self.file.borrow_mut();
+        let (mut low, mut high) = (self.first, self.len);
+        while high - low > 4 * PACKED_PROBE {
+            let mid = low + (high - low) / 2;
+            let probe_end = (mid + 2 * PACKED_PROBE).min(self.len);
+            let buf = read_file_range(&mut file, mid..probe_end)?;
+            let Some(nl) = buf.find_byte(b'\n') else {
+                return Ok(None);
+            };
+            let mut at = nl + 1;
+            if buf.get(at) == Some(&b'^') {
+                let Some(peel_nl) = buf[at..].find_byte(b'\n') else {
+                    return Ok(None);
+                };
+                at += peel_nl + 1;
+            }
+            let Some((found, _)) = self.line_name_at(&buf, at) else {
+                return Ok(None);
+            };
+            if found < target {
+                low = mid + at;
+            } else {
+                high = mid + at;
+            }
+        }
+        let buf = read_file_range(&mut file, low..high)?;
+        if buf.starts_with(b"^") {
+            return Ok(None);
+        }
+        let mut at = 0usize;
+        while at < buf.len() {
+            if buf[at] == b'^' {
+                let Some(nl) = buf[at..].find_byte(b'\n') else {
+                    return Ok(None);
+                };
+                at += nl + 1;
+                continue;
+            }
+            if buf[at] == b'#' {
+                let Some(nl) = buf[at..].find_byte(b'\n') else {
+                    return Ok(None);
+                };
+                at += nl + 1;
+                continue;
+            }
+            let Some((found, end)) = self.line_name_at(&buf, at) else {
+                return Ok(None);
+            };
+            if found >= target {
+                return Ok(Some((low + at, buf, at)));
+            }
+            at = end + 1;
+        }
+        let pos = at.min(buf.len());
+        Ok(Some((high, buf, pos)))
+    }
+
+    fn find_record(&self, name: &[u8]) -> Result<Option<(Oid, Range<usize>)>, Error> {
+        if let Some(cached) = self.record_cache.borrow().get(name) {
+            return Ok(cached.clone());
+        }
+        let result = self.find_record_uncached(name)?;
+        let mut cache = self.record_cache.borrow_mut();
+        if cache.len() < PACKED_RECORD_CACHE_LIMIT {
+            cache.insert(name.to_vec(), result.clone());
+        }
+        Ok(result)
+    }
+
+    fn find_record_uncached(&self, name: &[u8]) -> Result<Option<(Oid, Range<usize>)>, Error> {
+        if let Some(index) = self.fallback.borrow().as_ref() {
+            return Ok(index
+                .value(name)
+                .and_then(|oid| index.record_range(name).map(|r| (oid, r))));
+        }
+        let Some((pos, buf, at)) = self.seek_line(name)? else {
+            self.ensure_fallback()?;
+            let guard = self.fallback.borrow();
+            let index = guard.as_ref().ok_or(Error::Injected("missing fallback"))?;
+            return Ok(index
+                .value(name)
+                .and_then(|oid| index.record_range(name).map(|r| (oid, r))));
+        };
+        if pos == self.len {
+            return Ok(None);
+        }
+        let tail = &buf[at..];
+        let extra;
+        let slice = if pos + tail.len() < self.len && tail.len() < PACKED_PROBE {
+            extra = read_file_range(
+                &mut self.file.borrow_mut(),
+                pos..(pos + PACKED_PROBE).min(self.len),
+            )?;
+            extra.as_slice()
         } else {
-            Ok(Self::Large(PackedIndex::parse(bytes, hash)?))
+            tail
+        };
+        let Some((found, end)) = self.line_name_at(slice, 0) else {
+            self.ensure_fallback()?;
+            let guard = self.fallback.borrow();
+            let index = guard.as_ref().ok_or(Error::Injected("missing fallback"))?;
+            return Ok(index
+                .value(name)
+                .and_then(|oid| index.record_range(name).map(|r| (oid, r))));
+        };
+        if found != name {
+            return Ok(None);
         }
+        let oid = if valid_hex_oid(&slice[..self.hex_len], self.hex_len) {
+            Oid::from_hex(&slice[..self.hex_len])?
+        } else {
+            parse_oid(self.hash, &slice[..self.hex_len])?
+        };
+        validate_refname(found)?;
+        let mut record_end = end + 1;
+        // Check for an immediately following peeled `^<oid>\n` line (and reject
+        // a second consecutive `^` or duplicate ref line).
+        let after_ref;
+        let rest = if pos + record_end < self.len && slice.len() - record_end < PACKED_PROBE / 2 {
+            let start = pos + record_end;
+            after_ref = read_file_range(
+                &mut self.file.borrow_mut(),
+                start..(start + PACKED_PROBE).min(self.len),
+            )?;
+            after_ref.as_slice()
+        } else {
+            &slice[record_end..]
+        };
+        if let Some(after_caret) = rest.strip_prefix(b"^") {
+            let Some(peel_nl) = after_caret.find_byte(b'\n') else {
+                return Err(WorkflowError::Malformed("packed-refs peeled line").into());
+            };
+            let peeled = &after_caret[..peel_nl];
+            if !valid_hex_oid(peeled, self.hex_len) {
+                parse_oid(self.hash, peeled)?;
+            }
+            let peel_len = 1 + peel_nl + 1;
+            record_end += peel_len;
+            let next_after = &rest[peel_len..];
+            if next_after.starts_with(b"^") {
+                return Err(WorkflowError::Malformed("packed-refs peeled line").into());
+            }
+            if let Some((next_name, _)) = self.line_name_at(next_after, 0)
+                && next_name == name
+            {
+                return Err(WorkflowError::Malformed("duplicate packed ref").into());
+            }
+        } else if let Some((next_name, _)) = self.line_name_at(rest, 0)
+            && next_name == name
+        {
+            return Err(WorkflowError::Malformed("duplicate packed ref").into());
+        }
+        Ok(Some((oid, pos..(pos + record_end))))
     }
 
-    fn raw_bytes(&self) -> &[u8] {
-        match self {
-            Self::Small(_, raw) => raw,
-            Self::Large(index) => &index.bytes,
-        }
+    fn value(&self, name: &[u8]) -> Result<Option<Oid>, Error> {
+        Ok(self.find_record(name)?.map(|(oid, _)| oid))
     }
 
-    fn value(&self, name: &[u8]) -> Option<Oid> {
-        match self {
-            Self::Small(packed, _) => packed.value(name),
-            Self::Large(index) => index.value(name),
+    fn first_under(&self, dir: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        if let Some(index) = self.fallback.borrow().as_ref() {
+            return Ok(index.first_under(dir).map(<[u8]>::to_vec));
         }
+        let Some((pos, buf, at)) = self.seek_line(dir)? else {
+            self.ensure_fallback()?;
+            let guard = self.fallback.borrow();
+            let index = guard.as_ref().ok_or(Error::Injected("missing fallback"))?;
+            return Ok(index.first_under(dir).map(<[u8]>::to_vec));
+        };
+        if pos == self.len {
+            return Ok(None);
+        }
+        let tail = &buf[at..];
+        let extra;
+        let slice = if pos + tail.len() < self.len && tail.len() < PACKED_PROBE {
+            extra = read_file_range(
+                &mut self.file.borrow_mut(),
+                pos..(pos + PACKED_PROBE).min(self.len),
+            )?;
+            extra.as_slice()
+        } else {
+            tail
+        };
+        let Some((found, _)) = self.line_name_at(slice, 0) else {
+            self.ensure_fallback()?;
+            let guard = self.fallback.borrow();
+            let index = guard.as_ref().ok_or(Error::Injected("missing fallback"))?;
+            return Ok(index.first_under(dir).map(<[u8]>::to_vec));
+        };
+        Ok(found.starts_with(dir).then(|| found.to_vec()))
     }
 
-    fn first_under(&self, dir: &[u8]) -> Option<&[u8]> {
-        match self {
-            Self::Small(packed, _) => packed.first_under(dir),
-            Self::Large(index) => index.first_under(dir),
+    fn write_without_refs(
+        &self,
+        names: &BTreeSet<&[u8]>,
+        out: &mut LockFile<'_>,
+    ) -> Result<Option<PackedRewriteFingerprint>, Error> {
+        let mut omits = Vec::new();
+        for &name in names {
+            if let Some((_, range)) = self.find_record(name)? {
+                omits.push(range);
+            }
         }
-    }
-
-    fn without_refs(&self, names: &BTreeSet<&[u8]>) -> Option<Vec<u8>> {
-        match self {
-            Self::Small(packed, _) => packed.without_refs(names),
-            Self::Large(index) => index.without_refs(names),
+        if omits.is_empty() {
+            return Ok(None);
         }
+        if let Some(index) = self.fallback.borrow().as_ref() {
+            return index.write_without_refs(names, self.meta, out);
+        }
+        omits.sort_unstable_by_key(|r| r.start);
+        let mut file = self.file.borrow_mut();
+        let mut buf = vec![0u8; PACKED_STREAM_BUF];
+        let mut hasher = crc32fast::Hasher::new();
+        let mut cursor = 0usize;
+        for omit in &omits {
+            copy_file_range_to_lock(&mut file, cursor..omit.start, &mut buf, out, &mut hasher)?;
+            hash_file_range(&mut file, omit.start..omit.end, &mut buf, &mut hasher)?;
+            cursor = omit.end;
+        }
+        copy_file_range_to_lock(&mut file, cursor..self.len, &mut buf, out, &mut hasher)?;
+        Ok(Some(PackedRewriteFingerprint {
+            meta: self.meta,
+            len: self.len,
+            crc32: hasher.finalize(),
+        }))
     }
 }
 
 /// Zero-copy sorted index over `packed-refs` bytes with the same validation
 /// rules as [`super::branch::Packed::parse`]. Stores only name byte ranges
 /// and decodes OIDs lazily on lookup after validating lowercase hex syntax.
-struct PackedIndex {
+pub(super) struct PackedIndex {
     bytes: Vec<u8>,
     hex_len: usize,
     entries: Vec<Range<usize>>,
@@ -1335,26 +1895,55 @@ impl PackedIndex {
             .filter(|name| name.starts_with(dir))
     }
 
-    fn without_refs(&self, names: &BTreeSet<&[u8]>) -> Option<Vec<u8>> {
-        if !names.iter().any(|name| self.value(name).is_some()) {
-            return None;
+    /// Exact byte range of `name`'s line plus any immediately following `^`
+    /// peeled line inside `self.bytes`.
+    fn record_range(&self, name: &[u8]) -> Option<Range<usize>> {
+        let idx = self
+            .entries
+            .binary_search_by(|range| self.bytes[range.clone()].cmp(name))
+            .ok()?;
+        let name_range = &self.entries[idx];
+        let line_start = name_range.start - self.hex_len - 1;
+        let mut record_end = name_range.end + 1;
+        if self.bytes.get(record_end) == Some(&b'^')
+            && let Some(nl) = self.bytes[record_end..].find_byte(b'\n')
+        {
+            record_end += nl + 1;
         }
-        let mut out = Vec::with_capacity(self.bytes.len());
-        let mut omit = false;
-        for line in self.bytes.split_inclusive(|&b| b == b'\n') {
-            if !line.starts_with(b"^") {
-                omit = !line.starts_with(b"#")
-                    && line
-                        .splitn(2, |&b| b == b' ')
-                        .nth(1)
-                        .and_then(|name| name.strip_suffix(b"\n"))
-                        .is_some_and(|name| names.contains(name));
-            }
-            if !omit {
-                out.extend_from_slice(line);
+        Some(line_start..record_end)
+    }
+
+    fn write_without_refs(
+        &self,
+        names: &BTreeSet<&[u8]>,
+        meta: Meta,
+        out: &mut LockFile<'_>,
+    ) -> Result<Option<PackedRewriteFingerprint>, Error> {
+        let mut omits = Vec::new();
+        for &name in names {
+            if let Some(range) = self.record_range(name) {
+                omits.push(range);
             }
         }
-        Some(out)
+        if omits.is_empty() {
+            return Ok(None);
+        }
+        omits.sort_unstable_by_key(|r| r.start);
+        let mut cursor = 0usize;
+        for omit in &omits {
+            if omit.start > cursor {
+                out.write_all(&self.bytes[cursor..omit.start])?;
+            }
+            cursor = omit.end;
+        }
+        if cursor < self.bytes.len() {
+            out.write_all(&self.bytes[cursor..])?;
+        }
+        Ok(Some(PackedRewriteFingerprint {
+            meta,
+            len: self.bytes.len(),
+            crc32: crc32fast::hash(&self.bytes),
+        }))
     }
 }
 

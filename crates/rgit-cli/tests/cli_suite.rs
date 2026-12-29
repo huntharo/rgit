@@ -233,6 +233,7 @@ mod wave13_worktree_diff_sparse;
 mod wave14_dag_describe_ere;
 mod wave14_history_bloom_log;
 mod wave14_mega_renames;
+mod wave14_odb_packed_refs;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;
