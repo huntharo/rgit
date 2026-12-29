@@ -591,31 +591,55 @@ impl Repository {
                         };
                         start
                     };
-                    let mut visited = BitSet::with_bits(rows.len());
+                    // For selective matches, translate names once. A name
+                    // outside this closed ancestry cannot be reached. Avoid
+                    // random graph probes for the unrestricted tag set.
+                    let selective = tags.len() <= 32;
+                    let mut positions = HashSet::new();
+                    let mut floor = u64::MAX;
+                    if selective {
+                        for &tag in tags.keys() {
+                            if let Some(pos) = graph.position(tag) {
+                                floor = floor.min(graph.rank(pos)?);
+                                positions.insert(pos);
+                            }
+                        }
+                        if positions.is_empty() || graph.rank(tip)? < floor {
+                            crate::store::bump_graph_pruned_edges(1);
+                            return Ok(Some(None));
+                        }
+                    }
+                    // Entry objects were checked above, and the selected
+                    // tag is peeled during collection or on return (ADR 0002).
+                    if tags.len() == 1
+                        && (tip as usize) < rows.len()
+                        && let Some(&target) = positions.iter().next()
+                    {
+                        return Ok(Some(
+                            single_tag_distance(rows, tip, target, floor)
+                                .map(|distance| (graph.id(target), distance)),
+                        ));
+                    }
                     let found = nearest_in(
                         tip,
-                        |pos| tags.contains_key(&graph.id(pos)),
+                        |pos| {
+                            if selective {
+                                positions.contains(&pos)
+                            } else {
+                                tags.contains_key(&graph.id(pos))
+                            }
+                        },
                         tags.len(),
                         limit,
                         |pos, parents| {
-                            if (pos as usize) < rows.len() {
-                                visited.insert(pos);
-                            }
                             if let Some(out) = parents {
                                 crate::store::bump_graph_visited_nodes();
                                 out.extend_from_slice(&graph.parents(pos));
                             }
-                            Ok(graph.time(pos))
+                            Ok((graph.time(pos), !selective || graph.rank(pos)? >= floor))
                         },
                         usize::MAX,
                     )?;
-                    if !self
-                        .inner
-                        .object_database()?
-                        .covers_graph_positions(rows, &visited.set_positions())?
-                    {
-                        return Ok(None);
-                    }
                     Ok(Some(found.map(|(pos, distance)| (graph.id(pos), distance))))
                 },
             )? && let Some(result) = result?
@@ -654,6 +678,63 @@ impl Repository {
     }
 }
 
+/// With a single name, there is no candidate ordering or mask to
+/// maintain. A queued position is either still counted or reached from
+/// the tag. Do not repaint a popped row retroactively under clock skew.
+fn single_tag_distance(rows: &WalkGraph, tip: u32, target: u32, floor: u64) -> Option<usize> {
+    let mut seen = BitSet::with_bits(rows.len());
+    let mut done = BitSet::with_bits(rows.len());
+    let mut covered = BitSet::with_bits(rows.len());
+    seen.insert(tip);
+    let mut pending = BinaryHeap::from([(rows.time(tip), Reverse(0usize), tip, true)]);
+    let mut sequence = 0;
+    let mut possible = 1;
+    let mut outstanding = 1;
+    let mut found = false;
+    let mut distance = 0;
+    while let Some((_, _, pos, eligible)) = pending.pop() {
+        crate::store::bump_graph_visited_nodes();
+        done.insert(pos);
+        let is_tag = pos == target;
+        let painted = covered.contains(pos);
+        if !painted {
+            outstanding -= 1;
+            distance += usize::from(!is_tag);
+        }
+        found |= is_tag;
+        if is_tag && outstanding == 0 {
+            return Some(distance);
+        }
+        possible -= usize::from(eligible);
+        for &parent in rows.parents(pos).iter() {
+            if seen.insert(parent) {
+                let eligible = !found && rows.generation(parent) >= floor;
+                possible += usize::from(eligible);
+                sequence += 1;
+                pending.push((rows.time(parent), Reverse(sequence), parent, eligible));
+                outstanding += 1;
+            }
+            if (is_tag || painted) && !done.contains(parent) && covered.insert(parent) {
+                outstanding -= 1;
+            }
+        }
+        if found && outstanding == 0 {
+            return Some(distance);
+        }
+        if !found && possible == 0 {
+            crate::store::bump_graph_pruned_edges(pending.len());
+            return None;
+        }
+        // Like the general walk, start the distance-only phase behind
+        // the other queued rows of the same timestamp.
+        if is_tag && let Some((time, _, pos, eligible)) = pending.pop() {
+            sequence += 1;
+            pending.push((time, Reverse(sequence), pos, eligible));
+        }
+    }
+    None
+}
+
 fn nearest_tag(
     walk: &mut QueryWalk,
     id: ObjectId,
@@ -680,7 +761,7 @@ fn nearest_objects(
             if let Some(out) = parents {
                 out.extend_from_slice(&node.parents);
             }
-            Ok(node.time)
+            Ok((node.time, true))
         },
         budget,
     )
@@ -691,10 +772,12 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
     named: impl Fn(K) -> bool,
     tag_count: usize,
     limit: usize,
-    mut read: impl FnMut(K, Option<&mut Vec<K>>) -> Result<i64, Error>,
+    mut read: impl FnMut(K, Option<&mut Vec<K>>) -> Result<(i64, bool), Error>,
     budget: usize,
 ) -> Result<Option<(K, usize)>, Error> {
-    let mut pending = BinaryHeap::from([(read(id, None)?, Reverse(0usize), id)]);
+    let (time, eligible) = read(id, None)?;
+    let mut pending = BinaryHeap::from([(time, Reverse(0usize), id, eligible)]);
+    let mut possible = usize::from(eligible);
     let mut sequence = 0usize;
     let mut seen = HashSet::from([id]);
     let mut processed = 0usize;
@@ -709,7 +792,14 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
     // Carry the candidate bits to parents as commits are visited in date
     // order. With clock skew, a shared parent may have been visited before
     // its candidate was discovered. That visit contributes to the distance.
-    while let Some((time, _, id)) = pending.pop() {
+    while let Some((time, _, id, eligible)) = pending.pop() {
+        // Keep date ordering even on skewed merges. Older side branches
+        // still contribute to the winning distance. Only a wholly ineligible
+        // frontier with no candidate yet permits a negative answer.
+        if possible == 0 && candidates.is_empty() {
+            crate::store::bump_graph_pruned_edges(pending.len() + 1);
+            return Ok(None);
+        }
         // Git 2.56 ends the candidate search once all names have been
         // found. The next row starts the distance-only walk, behind other
         // queued rows of the same date. A tagged branch can then reach a
@@ -721,9 +811,10 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
                 .min_by_key(|(_, (_, covered))| Reverse(*covered))
                 .map(|(index, _)| index);
             sequence += 1;
-            pending.push((time, Reverse(sequence), id));
+            pending.push((time, Reverse(sequence), id, eligible));
             continue;
         }
+        possible -= usize::from(eligible);
         if processed == budget {
             return Ok(None);
         }
@@ -734,7 +825,7 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
         for (index, count) in frontier[..candidates.len()].iter_mut().enumerate() {
             *count -= usize::from(mask & (1 << index) != 0);
         }
-        if winner.is_none() && named(id) {
+        if winner.is_none() && eligible && named(id) {
             if candidates.len() == limit {
                 // Rank candidates at the cutoff. Further visits finish the
                 // winner's distance without giving it a different rank.
@@ -759,7 +850,9 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
             tests::record_work(1);
             if seen.insert(parent) {
                 sequence += 1;
-                pending.push((read(parent, None)?, Reverse(sequence), parent));
+                let (time, eligible) = read(parent, None)?;
+                possible += usize::from(eligible);
+                pending.push((time, Reverse(sequence), parent, eligible));
                 ancestors.insert(parent, 0);
             }
             if let Some(bits) = ancestors.get_mut(&parent) {

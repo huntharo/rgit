@@ -1393,21 +1393,32 @@ impl Repository {
         revisions: &[&BStr],
         limits: GraphLimits,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
-        let refs = self.inner.lookup_view()?;
+        // A lookup view probes sorted packed refs separately per name.
+        // A large release set benefits from parsing the snapshot once.
+        let refs = if revisions.len() >= 32 && revisions.iter().any(|r| r.starts_with(b"refs/")) {
+            self.inner.open_ref_view()?
+        } else {
+            self.inner.lookup_view()?
+        };
         let mut reader_slot: Option<
             crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
         > = None;
         let mut resolved = Vec::with_capacity(revisions.len());
         let mut graph_positions = Vec::with_capacity(revisions.len());
+        // Peeling reads and checks the commit itself. Only direct
+        // positions still need physical coverage checks (ADR 0002).
+        let mut unchecked = Vec::new();
         let mut all_graphed = true;
         for &revision in revisions {
             let raw: &[u8] = revision.as_ref();
-            if let Some(oid) = self.inner.resolve_name_only(raw, &refs)?
+            let direct = self.inner.resolve_name_only(raw, &refs)?;
+            if let Some(oid) = direct
                 && let Some(pos) = graph.position(oid)
             {
                 resolved.push(ResolvedTip::Graph(pos));
                 if all_graphed {
                     graph_positions.push(pos);
+                    unchecked.push(pos);
                 }
                 continue;
             }
@@ -1417,7 +1428,10 @@ impl Repository {
                     self.inner.object_database()?,
                 )),
             };
-            let commit_oid = self.resolve_commit_with_refs(revision, &refs, reader)?;
+            let commit_oid = match direct {
+                Some(oid) => reader.peel(oid, Some(ObjectKind::Commit.kernel()))?.0,
+                None => self.resolve_commit_with_refs(revision, &refs, reader)?,
+            };
             if let Some(pos) = graph.position(commit_oid) {
                 resolved.push(ResolvedTip::Graph(pos));
                 if all_graphed {
@@ -1429,14 +1443,15 @@ impl Repository {
             }
         }
         if all_graphed {
-            let (independent, checked) =
-                independent_in_walk_graph(graph, &graph_positions, limits)?;
+            let independent = independent_in_walk_graph(graph, &graph_positions, limits)?;
             let covered = match &reader_slot {
-                Some(reader) => reader.database().covers_graph_positions(graph, &checked)?,
+                Some(reader) => reader
+                    .database()
+                    .covers_graph_positions(graph, &unchecked)?,
                 None => self
                     .inner
                     .object_database()?
-                    .covers_graph_positions(graph, &checked)?,
+                    .covers_graph_positions(graph, &unchecked)?,
             };
             if !covered {
                 return Ok(None);
@@ -1831,10 +1846,9 @@ fn independent_in_walk_graph(
     graph: &crate::store::commit_graph::WalkGraph,
     roots: &[u32],
     limits: GraphLimits,
-) -> Result<(Vec<ObjectId>, Vec<u32>), Error> {
+) -> Result<Vec<ObjectId>, Error> {
     let mut unique = Vec::with_capacity(roots.len());
     let mut seen_root = HashSet::with_capacity(roots.len());
-    let mut min_gen = u64::MAX;
     for &pos in roots {
         if seen_root.insert(pos) {
             if unique.len() >= limits.max_commits {
@@ -1844,68 +1858,82 @@ fn independent_in_walk_graph(
                 });
             }
             unique.push(pos);
-            min_gen = min_gen.min(graph.generation(pos));
         }
     }
+    let mut ranked: Vec<_> = unique.iter().map(|&p| (graph.generation(p), p)).collect();
     if unique.len() <= 1 {
-        let checked = unique.clone();
-        let out = unique.into_iter().map(|p| graph.id(p).into()).collect();
-        return Ok((out, checked));
+        return Ok(unique.into_iter().map(|p| graph.id(p).into()).collect());
     }
-    let mut remaining_tips: HashSet<u32> = unique.iter().copied().collect();
+    // Seed every tip once. Follow first-parent chains before the side
+    // branches: release tags often form one chain, so those branches may
+    // all become irrelevant before we ever need to expand them.
+    ranked.sort_unstable();
     let mut below = VisitedPositions::new(graph.len());
-    let mut checked = unique.clone();
-    let mut pending = BinaryHeap::new();
-    let mut visited_count = unique.len();
-    let mut edge_count = 0usize;
-    for &u in &unique {
-        let parents = graph.parents(u);
-        edge_count = edge_count.saturating_add(parents.len());
-        if edge_count > limits.max_parent_links {
-            return Err(Error::GraphLimit {
-                resource: "parent links",
-                limit: limits.max_parent_links,
-            });
+    let mut remaining = unique.len();
+    let mut commits = unique.len();
+    let mut links = 0;
+    // Settle the oldest outstanding tags first. Discovering an old tip
+    // raises the generation floor and can discard whole side histories.
+    let mut deferred = BinaryHeap::new();
+    let mut seeds = ranked.iter().copied();
+    let mut oldest = 0;
+    let mut next = None;
+    'paint: while let Some((rank, pos)) = next
+        .take()
+        .or_else(|| seeds.next())
+        .or_else(|| deferred.pop().map(|Reverse(item)| item))
+    {
+        while below.contains(ranked[oldest].1) {
+            oldest += 1;
         }
-        for &parent in parents.iter() {
-            let g = graph.generation(parent);
-            if g < min_gen {
+        let min_gen = ranked[oldest].0;
+        if rank < min_gen
+            || (rank == min_gen
+                && (graph.uses_v2() || rank < crate::store::commit_graph::MAX_LEVEL))
+        {
+            crate::store::bump_graph_pruned_edges(1);
+            continue;
+        }
+        crate::store::bump_graph_visited_nodes();
+        let parents = graph.parents(pos);
+        charge(
+            &mut links,
+            parents.len(),
+            "parent links",
+            limits.max_parent_links,
+        )?;
+        for (index, &parent) in parents.iter().enumerate() {
+            if !below.insert(parent) {
+                continue;
+            }
+            if seen_root.contains(&parent) {
+                // Its own seed covers its parents. Once a single tip
+                // remains it cannot be below any other tip in a DAG.
+                remaining -= 1;
+                if remaining == 1 {
+                    crate::store::bump_graph_pruned_edges(deferred.len() + seeds.len());
+                    break 'paint;
+                }
+                continue;
+            }
+            let generation = graph.generation(parent);
+            if generation < min_gen {
                 crate::store::bump_graph_pruned_edges(1);
                 continue;
             }
-            if below.insert(parent) {
-                if !seen_root.contains(&parent) {
-                    visited_count += 1;
-                    if visited_count > limits.max_commits {
-                        return Err(Error::GraphLimit {
-                            resource: "commits",
-                            limit: limits.max_commits,
-                        });
-                    }
-                    checked.push(parent);
-                }
-                pending.push((g, parent));
+            charge(&mut commits, 1, "commits", limits.max_commits)?;
+            if index == 0 {
+                next = Some((generation, parent));
+            } else {
+                deferred.push(Reverse((generation, parent)));
             }
         }
     }
-    expand_walk_graph_below(
-        graph,
-        &mut pending,
-        &mut below,
-        &seen_root,
-        &mut remaining_tips,
-        &mut min_gen,
-        &mut visited_count,
-        &mut edge_count,
-        &mut checked,
-        limits,
-    )?;
-    let out = unique
+    Ok(unique
         .into_iter()
         .filter(|&pos| !below.contains(pos))
         .map(|pos| graph.id(pos).into())
-        .collect();
-    Ok((out, checked))
+        .collect())
 }
 
 fn independent_mixed_walk_graph<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
