@@ -382,7 +382,7 @@ impl RevListOptions {
     }
 
     fn bounded_order(&self) -> bool {
-        self.order != Order::Default
+        (self.order != Order::Default || !self.paths.is_empty())
             && self.max_count.is_some()
             // Pack exclusions are applied by QueryWalk::select.
             && !self.unpacked
@@ -393,7 +393,7 @@ impl RevListOptions {
             && !self.exclude_first_parent_only
             && !self.uses_graph_selection()
             && !self.rewrite_merges()
-            && self.paths.is_empty()
+            && (self.paths.is_empty() || !self.include_parents && !self.full_history)
             && self.bisect.is_none()
     }
 
@@ -3172,7 +3172,9 @@ impl Repository {
         // can start at both tips without computing per-commit side labels.
         let prefix = if filter.is_none()
             && (shortlog && (ranged || options.max_count.is_some())
-                || options.bounded_order() && tips.len() == 1
+                || options.bounded_order()
+                    && tips.len() == 1
+                    && (options.paths.is_empty() || exclusions.is_empty() && walk.bloom_active)
                 || ranged
                     && options.first_parent_listing()
                     && !options.exclude_first_parent_only

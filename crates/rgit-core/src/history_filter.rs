@@ -293,8 +293,35 @@ struct OriginMemo {
     destination: Option<(ObjectId, rename::Destination)>,
     /// Similarity of each source to `destination`.
     scores: IdMap<u32>,
+    /// A recent large search against another version of this file.
+    reference: Option<ReferenceScores>,
+    /// A failed copy search rules out every subtree for this same
+    /// destination and threshold, even below a different directory name.
+    rejected_for: Option<(ObjectId, u32, u8)>,
+    rejected: IdSet,
     /// The directories of the last tree listed.
     trees: IdMap<Rc<[TreeRow]>>,
+}
+
+struct ReferenceScores {
+    id: ObjectId,
+    data: Vec<u8>,
+    scores: IdMap<u32>,
+}
+
+impl ReferenceScores {
+    /// A source can share at most its old overlap plus the new span
+    /// bytes. changed_bytes counts both additions and removals, hence
+    /// bounds the additions even for CRLF. Round the prior score up.
+    /// Only use this to prove absence, never to rank competing sources.
+    fn ruled_out(&self, id: ObjectId, size: u64, target: u64, delta: usize, threshold: u8) -> bool {
+        let Some(&score) = self.scores.get(&id) else {
+            return false;
+        };
+        let previous =
+            u128::from(score + 1) * u128::from(size.max(self.data.len() as u64)) / 60_000;
+        (previous + delta as u128) * 100 < u128::from(threshold) * u128::from(size.max(target))
+    }
 }
 
 struct TreeRow {
@@ -539,17 +566,45 @@ impl TreeChanges {
         added: &IndexEntry,
         threshold: u8,
     ) -> Result<Option<Origin>, Error> {
+        let key = (added.id, added.mode, threshold);
+        if self.origins.rejected_for != Some(key) || self.origins.rejected.len() > OriginMemo::FILES
+        {
+            self.origins.rejected.clear();
+            self.origins.rejected_for = Some(key);
+        }
+        // The removed set only breaks ties between viable candidates. Most
+        // secondary parents of a new file have none. Avoid diffing all the
+        // unrelated changes of the merge, and reuse proven negative trees.
+        // A repeated rejection pass needs only modes and object IDs.
+        // Leave full path allocation until a source can qualify.
+        let named = self.origins.rejected.is_empty();
+        let mut entries = self.files(parent, named)?;
+        if !entries.iter().any(|entry| entry.id == added.id)
+            && self
+                .most_similar(&entries, None, added, threshold)?
+                .is_none()
+        {
+            self.origins
+                .rejected
+                .extend(self.origins.trees.keys().copied());
+            return Ok(None);
+        }
+        if !named {
+            // Restore the exact order of offers, including low scores,
+            // before resolving equal candidates in Git's slot order.
+            self.origins.rejected.clear();
+            entries = self.files(parent, true)?;
+        }
         let changes = self.between(Some(parent), tree, &[])?;
         let removed: Vec<_> = changes
             .values()
             .filter(|row| row.after.is_none())
             .filter_map(|row| row.before.as_ref())
             .collect();
-        let entries = self.files(parent)?;
         let same: Vec<_> = entries.iter().filter(|row| row.id == added.id).collect();
         let origin = match rename::exact_source(&removed, &same, added) {
             Some(origin) => Some(origin),
-            None => self.most_similar(&entries, &removed, added, threshold)?,
+            None => self.most_similar(&entries, Some(&removed), added, threshold)?,
         };
         let Some(origin) = origin else {
             return Ok(None);
@@ -566,7 +621,7 @@ impl TreeChanges {
 
     /// Every file in a tree, in path order. Directories that the last listing
     /// also held are not read again.
-    fn files(&mut self, root: ObjectId) -> Result<Vec<IndexEntry>, Error> {
+    fn files(&mut self, root: ObjectId, named: bool) -> Result<Vec<IndexEntry>, Error> {
         const LIMIT: usize = 16_000_000;
         let mut last = std::mem::take(&mut self.origins.trees);
         let mut files = Vec::new();
@@ -583,6 +638,9 @@ impl TreeChanges {
                     skip_worktree: false,
                     intent_to_add: false,
                 });
+                continue;
+            }
+            if self.origins.rejected.contains(&id) {
                 continue;
             }
             let known = self.origins.trees.get(&id).cloned();
@@ -612,12 +670,71 @@ impl TreeChanges {
                 });
             }
             for row in rows.iter().rev() {
-                let slash: &[u8] = if path.is_empty() { b"" } else { b"/" };
-                pending.push(([&path, slash, &row.name].concat(), row.mode, row.id));
+                let name = if named {
+                    let slash: &[u8] = if path.is_empty() { b"" } else { b"/" };
+                    [&path, slash, &row.name].concat()
+                } else {
+                    Vec::new()
+                };
+                pending.push((name, row.mode, row.id));
             }
             self.origins.trees.insert(id, rows);
         }
         Ok(files)
+    }
+
+    /// Precompute independent scores once per candidate blob. Workers
+    /// retain one payload apiece. Missing readers or incomplete runs leave
+    /// uncached candidates for the serial loop in original path order.
+    #[cfg(unix)]
+    fn score_sources(
+        &mut self,
+        pending: &[&IndexEntry],
+        added: &IndexEntry,
+        threshold: u8,
+        scores: &mut IdMap<u32>,
+    ) -> Result<(), Error> {
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        if workers < 2 {
+            return Ok(());
+        }
+        let data = diff_blob(&mut self.objects, added)?.data;
+        let io = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            // Stripe the work so that a directory full of deep pack
+            // deltas cannot hold up one worker after the others finish.
+            for index in 0..workers {
+                let Some(mut reader) = self.objects.history_reader() else {
+                    break;
+                };
+                let io = io.clone();
+                let data = &data;
+                let job = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    let mut dest = rename::Destination::new(data);
+                    let mut results = Vec::with_capacity(pending.len().div_ceil(workers));
+                    for entry in pending.chunks(64).skip(index).step_by(workers).flatten() {
+                        let Ok(source) = diff_blob(&mut reader, entry) else {
+                            break;
+                        };
+                        results.push((entry.id, dest.score(&source.data, threshold)));
+                    }
+                    (results, crate::store::hotpath_counters())
+                });
+                if let Ok(job) = job {
+                    jobs.push(job);
+                }
+            }
+            for job in jobs {
+                let (values, work) = job
+                    .join()
+                    .map_err(|_| store_corrupt("history similarity worker failed"))?;
+                crate::store::add_scan_work(&work);
+                scores.extend(values);
+            }
+            Ok(())
+        })
     }
 
     /// The source most like `added`, reading one source at a time and only
@@ -625,7 +742,7 @@ impl TreeChanges {
     fn most_similar(
         &mut self,
         sources: &[IndexEntry],
-        removed: &[&IndexEntry],
+        removed: Option<&[&IndexEntry]>,
         added: &IndexEntry,
         threshold: u8,
     ) -> Result<Option<Rename>, Error> {
@@ -636,9 +753,28 @@ impl TreeChanges {
         let mut memo = std::mem::take(&mut self.origins);
         let destination = match memo.destination.take() {
             Some((id, destination)) if id == added.id => destination,
-            _ => {
-                memo.scores.clear();
-                rename::Destination::new(&diff_blob(&mut self.objects, added)?.data)
+            other => {
+                let data = diff_blob(&mut self.objects, added)?.data;
+                let reuse = memo.reference.as_ref().is_some_and(|r| r.id == added.id);
+                let previous = if reuse { memo.reference.take() } else { None };
+                if let Some((id, _)) = other
+                    && memo.scores.len() >= 1024
+                    && memo.scores.len() <= OriginMemo::FILES
+                    && memo.reference.is_none()
+                    && self.objects.header(id)?.1 <= 256 * 1024
+                {
+                    let entry = IndexEntry {
+                        id,
+                        ..added.clone()
+                    };
+                    memo.reference = Some(ReferenceScores {
+                        id,
+                        data: diff_blob(&mut self.objects, &entry)?.data,
+                        scores: std::mem::take(&mut memo.scores),
+                    });
+                }
+                memo.scores = previous.map(|r| r.scores).unwrap_or_default();
+                rename::Destination::new(&data)
             }
         };
         if memo.sizes.len() > OriginMemo::FILES {
@@ -653,17 +789,47 @@ impl TreeChanges {
             .map(|entry| entry.id)
             .collect();
         self.objects.batch_headers(&unknown, &mut memo.sizes)?;
-        let mut scored = Vec::with_capacity(sources.len());
-        let mut removed = removed.iter().peekable();
+        let bound = if removed.is_none()
+            && size <= 256 * 1024
+            && let Some(reference) = &memo.reference
+        {
+            let data = diff_blob(&mut self.objects, added)?.data;
+            Some((reference, rename::changed_bytes(&reference.data, &data)))
+        } else {
+            None
+        };
+        let possible = |entry: &IndexEntry| {
+            regular(entry)
+                && memo.sizes.get(&entry.id).is_some_and(|&(_, other)| {
+                    rename::sizes_allow(size, other, threshold)
+                        && !bound.is_some_and(|(r, delta)| {
+                            r.ruled_out(entry.id, other, size, delta, threshold)
+                        })
+                })
+        };
+        // Large copy searches can spend most of their time inflating the
+        // size-compatible blobs. Fork the already-open local catalog only.
+        // The ordered pass below still owns tie breaking and all failures.
+        #[cfg(unix)]
+        if sources.len() >= 2048 && size <= 256 * 1024 {
+            let mut seen = IdSet::default();
+            let pending: Vec<_> = sources
+                .iter()
+                .filter(|entry| {
+                    possible(entry) && !memo.scores.contains_key(&entry.id) && seen.insert(entry.id)
+                })
+                .collect();
+            if pending.len() >= 1024 {
+                self.score_sources(&pending, added, threshold, &mut memo.scores)?;
+            }
+        }
+        let preflight = removed.is_none();
+        let mut scored = Vec::new();
+        let mut removed = removed.unwrap_or_default().iter().peekable();
         for entry in sources {
             let gone = removed.next_if(|gone| gone.path == entry.path).is_some();
-            let possible = regular(entry)
-                && memo
-                    .sizes
-                    .get(&entry.id)
-                    .is_some_and(|&(_, other)| rename::sizes_allow(size, other, threshold));
             let score = match memo.scores.get(&entry.id) {
-                _ if !possible => 0,
+                _ if !possible(entry) => 0,
                 Some(&score) => score,
                 None => {
                     let source = diff_blob(&mut self.objects, entry)?.data;
@@ -672,7 +838,14 @@ impl TreeChanges {
                     score
                 }
             };
-            scored.push((entry, score, gone));
+            // During the rejection pass only the existence of a
+            // qualifying source matters. Replay all slots if one exists.
+            if !preflight || score >= (u32::from(threshold) * 600).max(1) {
+                scored.push((entry, score, gone));
+                if preflight {
+                    break;
+                }
+            }
         }
         self.origins = memo;
         Ok(rename::best_source(&added.path, &scored, threshold))
@@ -1558,7 +1731,7 @@ impl Repository {
         pending.extend(tips.iter().rev().map(|(id, _)| *id));
         let mut follow = options
             .follow
-            .then(|| paths.first().map(|path| Follow::new(path)))
+            .then(|| paths.first().map(|path| Follow::new(path, false)))
             .flatten();
         // Following one parent or excluding a range affects the lanes, not the
         // parent IDs in a commit header. Path simplification rewrites those
@@ -2035,6 +2208,36 @@ impl Repository {
         Ok(entries)
     }
 
+    /// The graph reader binds Bloom keys at open. Retain just one extra
+    /// view for a renamed path and guard against concurrent republication
+    /// changing the position space. A miss can never cross commit IDs.
+    fn renamed_unchanged(
+        &self,
+        cache: &mut Option<(Rc<[u8]>, WalkGraph)>,
+        path: &Rc<[u8]>,
+        rows: &WalkGraph,
+        pos: u32,
+    ) -> Result<bool, Error> {
+        if pos as usize >= rows.len()
+            || path.iter().any(|b| b"*?[\\".contains(b))
+            || path.starts_with(b":")
+        {
+            return Ok(false);
+        }
+        if cache.as_ref().is_none_or(|(key, _)| key != path) {
+            let objects = self.common_anchor()?.sub(b"objects")?;
+            let view = WalkGraph::open_query(&objects, self.object_hash(), &[path])?;
+            *cache = Some((path.clone(), view.unwrap_or_default()));
+        }
+        let Some((_, view)) = cache else {
+            return Ok(false);
+        };
+        let unchanged =
+            (pos as usize) < view.len() && view.id(pos) == rows.id(pos) && view.unchanged(pos);
+        view.check_query()?;
+        Ok(unchanged)
+    }
+
     /// The starting commits of a log and the commits its ranges exclude.
     fn log_starts(
         &self,
@@ -2317,6 +2520,8 @@ impl Repository {
             changes.objects.expect_long_walk();
         }
         let positions: Vec<_> = tips.iter().map(|tip| tip.0).collect();
+        let mut renamed = None;
+        let mut presence = walker::Presence::default();
         let Some(mut walker) = Walker::new(
             graph,
             changes,
@@ -2339,9 +2544,19 @@ impl Repository {
 
         let mut abbreviations = self.abbreviations(options.abbreviation)?;
         let mut decorations = self.history_decorations(options.decorate)?;
+        let simple_follow = options.follow
+            && use_bloom
+            && !walk.reverse
+            && !options.filters.selective(walk)
+            && walk.skip == 0;
         let mut follow = options
             .follow
-            .then(|| options.paths.first().map(|path| Follow::new(path)))
+            .then(|| {
+                options
+                    .paths
+                    .first()
+                    .map(|path| Follow::new(path, simple_follow))
+            })
             .flatten();
         let classified = options.similarity.rewrites.is_some()
             || options.similarity.copies.is_some()
@@ -2375,6 +2590,16 @@ impl Repository {
             // decision here. A negative first-parent comparison needs
             // neither a heap-allocated parent list nor a decision entry.
             let raw_parents = walker.graph.parents(pos);
+            if simple_follow
+                && let [parent] = *raw_parents
+                && let Some(track) = &mut follow
+                && track.path(pos).as_ref() == options.paths[0]
+                && (presence.unchanged(pos) || walker.graph.unchanged(pos))
+            {
+                track.carry(pos, &[parent]);
+                walker.advance(pos, &[parent])?;
+                continue;
+            }
             if limited
                 && use_bloom
                 && !waits
@@ -2409,7 +2634,42 @@ impl Repository {
                 }
             }
             if selected {
+                let untouched = if let Some(track) = &follow
+                    && use_bloom
+                    && !raw_parents.is_empty()
+                {
+                    let path = track.path(pos);
+                    if path.as_ref() == options.paths[0] {
+                        presence.unchanged(pos) || walker.graph.unchanged(pos)
+                    } else {
+                        self.renamed_unchanged(&mut renamed, path, rows, pos)?
+                    }
+                } else {
+                    false
+                };
                 let merge = raw_parents.len() > 1;
+                if let Some(track) = &mut follow
+                    && (untouched && !merge
+                        || merge
+                            && use_bloom
+                            && !walk.first_parent
+                            && excludes.is_empty()
+                            && walk.max_count.is_none()
+                            && options.filters.since.is_none()
+                            && track.path(pos).as_ref() == options.paths[0]
+                            && !presence.may_rename(
+                                &mut walker,
+                                pos,
+                                &raw_parents[usize::from(untouched)..],
+                                &options.paths[0],
+                            )?)
+                {
+                    track.carry(pos, &raw_parents);
+                    if !replayed {
+                        walker.advance(pos, &following)?;
+                    }
+                    continue;
+                }
                 let tree = walker.graph.tree(pos)?;
                 let first_parent_tree = raw_parents
                     .first()
@@ -2430,7 +2690,7 @@ impl Repository {
                             &mut walker.changes,
                             (pos, tree),
                             &parents,
-                            !merge && use_bloom && walker.graph.unchanged(pos),
+                            untouched,
                             options,
                         )?)
                     }
@@ -2598,7 +2858,9 @@ impl Repository {
             .copied()
             .filter(|&pos| (pos as usize) < rows.len())
             .collect();
-        if limited && let [start] = starts.as_slice() {
+        if (limited || options.follow)
+            && let [start] = starts.as_slice()
+        {
             // Reuse the path walk's pack catalog. A listed tip has already
             // passed the row check. For a skipped tip, checking one commit
             // is cheaper than scanning the index again for its presence.

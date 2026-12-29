@@ -615,11 +615,7 @@ impl<'a> Walker<'a> {
                 let mut same = None;
                 for &parent in &parents {
                     let old = self.graph.tree(parent)?;
-                    if self
-                        .changes
-                        .between_with(Some(old), tree, specs)?
-                        .is_empty()
-                    {
+                    if self.changes.treesame(old, tree, specs)? {
                         same = Some(parent);
                         break;
                     }
@@ -724,6 +720,12 @@ impl crate::Repository {
         else {
             return Ok(None);
         };
+        // A path-limited prefix arrives only for a single covered tip and
+        // literal keys. Use the same simplified edges for counting children
+        // and releasing parents, including merges that match a later parent.
+        let specs = (!options.paths.is_empty())
+            .then(|| Pathspecs::with_attributes(&self.inner, &options.paths))
+            .transpose()?;
         let damaged = AtomicBool::new(false);
         let Some(mut walker) = Walker::new(
             LogGraph::new(rows),
@@ -733,8 +735,8 @@ impl crate::Repository {
                 order: options.order,
                 first_parent: options.first_parent,
                 since: None,
-                use_bloom: false,
-                specs: None,
+                use_bloom: specs.is_some(),
+                specs: specs.as_ref(),
                 hash: self.object_hash(),
                 limits,
             },
@@ -753,7 +755,19 @@ impl crate::Repository {
         while result.len() < limit
             && let Some(pos) = walker.next()?
         {
-            if options.selects_parent_count(walker.graph.parents(pos).len())
+            // A negative probe never needs a cached decision in date
+            // traversal. The frontier for topo orders will call decide too.
+            if specs.is_some()
+                && options.order == Order::Default
+                && let Some(&parent) = walker.graph.parents(pos).first()
+                && walker.graph.unchanged(pos)
+            {
+                walker.advance(pos, &[parent])?;
+                continue;
+            }
+            let (show, parents) = walker.decide(pos)?;
+            if show
+                && options.selects_parent_count(walker.graph.parents(pos).len())
                 && super::past_skip(&mut skip)
             {
                 named.push(pos);
@@ -765,7 +779,6 @@ impl crate::Repository {
                 });
             }
             if result.len() < limit {
-                let (_, parents) = walker.decide(pos)?;
                 if options.order == Order::Date
                     && options.max_count.is_some()
                     && starts.len() == 1
@@ -795,13 +808,88 @@ impl crate::Repository {
 /// and whether the source was copied.
 pub(super) type Origin = (Rename, IndexEntry, bool);
 
+/// A merge is never printed by ordinary follow. It can only change the
+/// tracked name on a lane if the child has the file and that parent does
+/// not. Resolve presence through negative first-parent probes, remembering
+/// each answer and whether its Bloom probe missed. The cache is for the original key only.
+#[derive(Default)]
+pub(super) struct Presence {
+    known: BitSet,
+    unchanged: BitSet,
+    present: BitSet,
+    pending: Vec<u32>,
+}
+
+impl Presence {
+    pub(super) fn unchanged(&self, pos: u32) -> bool {
+        self.unchanged.contains(pos)
+    }
+
+    fn has_file(
+        &mut self,
+        walker: &mut Walker<'_>,
+        mut pos: u32,
+        path: &[u8],
+    ) -> Result<bool, Error> {
+        self.pending.clear();
+        self.unchanged.resize_bits(walker.graph.len());
+        let present = loop {
+            if self.known.contains(pos) {
+                break self.present.contains(pos);
+            }
+            walker.visit(pos)?;
+            self.pending.push(pos);
+            if self.pending.len() > walker.graph.len() {
+                return Err(Error::GraphCycle);
+            }
+            if walker.graph.unchanged(pos)
+                && let Some(&parent) = walker.graph.parents(pos).first()
+            {
+                self.unchanged.insert(pos);
+                pos = parent;
+                continue;
+            }
+            let tree = walker.graph.tree(pos)?;
+            break walker.changes.has_file(tree, path)?;
+        };
+        self.known.resize_bits(walker.graph.len());
+        self.present.resize_bits(walker.graph.len());
+        for &row in &self.pending {
+            self.known.insert(row);
+            if present {
+                self.present.insert(row);
+            }
+        }
+        Ok(present)
+    }
+
+    pub(super) fn may_rename(
+        &mut self,
+        walker: &mut Walker<'_>,
+        pos: u32,
+        parents: &[u32],
+        path: &[u8],
+    ) -> Result<bool, Error> {
+        if self.has_file(walker, pos, path)? {
+            for &parent in parents {
+                if !self.has_file(walker, parent, path)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// The path that `--follow` shows at each commit still to come. A rename
 /// changes it for one parent only, and it never prunes the walk. A commit
 /// whose children were all filtered out takes `current`, the path that the
 /// last commit left behind.
 pub(super) struct Follow<K> {
-    first: Rc<[u8]>,
     current: Rc<[u8]>,
+    /// Without commit filters, every visited parent gets a path. Keep
+    /// the original as the default and store only renamed exceptions.
+    sparse: bool,
     pending: HashMap<K, Rc<[u8]>>,
 }
 
@@ -827,17 +915,47 @@ impl FollowStep {
 }
 
 impl<K: Copy + Eq + Hash> Follow<K> {
-    pub(super) fn new(path: &[u8]) -> Self {
+    pub(super) fn new(path: &[u8], sparse: bool) -> Self {
         let first: Rc<[u8]> = path.into();
         Self {
-            current: first.clone(),
-            first,
+            current: first,
+            sparse,
             pending: HashMap::new(),
         }
     }
 
-    /// Pass the path of `id` on to `parents`. `untouched` promises that the
-    /// first path is the same in the only parent.
+    pub(super) fn path(&self, id: K) -> &Rc<[u8]> {
+        self.pending.get(&id).unwrap_or(&self.current)
+    }
+
+    fn remember(&mut self, parent: K, path: Rc<[u8]>) {
+        if self.sparse && self.current == path {
+            self.pending.remove(&parent);
+        } else {
+            self.pending.insert(parent, path);
+        }
+    }
+
+    /// Carry a proven unchanged name across a single edge without opening
+    /// either tree. Other lanes can still have pending names of their own.
+    pub(super) fn carry(&mut self, id: K, parents: &[K]) {
+        if self.pending.is_empty() && self.sparse {
+            return;
+        }
+        let path = self
+            .pending
+            .remove(&id)
+            .unwrap_or_else(|| self.current.clone());
+        if !self.sparse {
+            self.current = path.clone();
+        }
+        for &parent in parents {
+            self.remember(parent, path.clone());
+        }
+    }
+
+    /// A negative probe covers only the first parent. Other parents can
+    /// still contribute different rename sources to their own lanes.
     pub(super) fn step(
         &mut self,
         changes: &mut TreeChanges,
@@ -850,16 +968,17 @@ impl<K: Copy + Eq + Hash> Follow<K> {
             .pending
             .remove(&id)
             .unwrap_or_else(|| self.current.clone());
-        self.current = track.clone();
+        if !self.sparse {
+            self.current = track.clone();
+        }
         let mut step = FollowStep {
             path: track.clone(),
             origin: None,
             unchanged: false,
         };
-        let untouched = untouched && track == self.first;
         for (index, &(parent, old)) in parents.iter().enumerate() {
             let mut path = track.clone();
-            if untouched || changes.same_entry(old, tree, &track)? {
+            if index == 0 && untouched || changes.same_entry(old, tree, &track)? {
                 step.unchanged |= index == 0;
             } else if let Some(Change {
                 before: None,
@@ -880,10 +999,10 @@ impl<K: Copy + Eq + Hash> Follow<K> {
                     step.origin = Some(origin);
                 }
             }
-            if parents.len() == 1 {
+            if !self.sparse && parents.len() == 1 {
                 self.current = path.clone();
             }
-            self.pending.insert(parent, path);
+            self.remember(parent, path);
         }
         Ok(step)
     }
@@ -979,6 +1098,60 @@ impl PathMemo {
 }
 
 impl TreeChanges {
+    /// Simplification only needs equality. A directory ID captures the
+    /// whole subtree, so even a positive probe does not need a recursive
+    /// listing. Check every literal before declaring the pair unchanged.
+    fn treesame(
+        &mut self,
+        old: ObjectId,
+        new: ObjectId,
+        specs: &Pathspecs<'_>,
+    ) -> Result<bool, Error> {
+        if specs.items().iter().all(|s| {
+            s.is_plain()
+                && !s.has_wildcards()
+                && !s.pattern.is_empty()
+                && !s.pattern.ends_with(b"/")
+                && !s.pattern.contains(&b'\\')
+        }) {
+            for item in specs.items() {
+                // A missing intermediate directory and a non-tree at that
+                // component both mean the nested path is absent. Only the
+                // terminal directory comparison can return None here.
+                if !self
+                    .literal_change(Some(old), new, &item.pattern)?
+                    .is_some_and(|changes| changes.is_empty())
+                {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        Ok(self.between_with(Some(old), new, specs)?.is_empty())
+    }
+
+    // Presence probes often reach many versions of the same directory.
+    // Reuse its validated layout, just as for same_entry.
+    fn has_file(&mut self, mut tree: ObjectId, path: &[u8]) -> Result<bool, Error> {
+        use rgit_kernel::tree::TreeMode;
+        let mut start = 0;
+        for component in path.split(|&b| b == b'/') {
+            let end = start + component.len();
+            let Some((mode, id)) = self.tree_slot(tree, path, start..end, false)? else {
+                return Ok(false);
+            };
+            if end == path.len() {
+                return Ok(mode != TreeMode::Tree);
+            }
+            if mode != TreeMode::Tree {
+                return Ok(false);
+            }
+            tree = id;
+            start = end + 1;
+        }
+        Ok(false)
+    }
+
     /// Whether both trees hold the same thing at `path`. False is only a
     /// hint: compare the trees to learn what changed.
     pub(super) fn same_entry(
