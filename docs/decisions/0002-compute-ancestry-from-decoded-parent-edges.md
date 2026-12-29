@@ -30,9 +30,10 @@ A faulty callback invalidates the speculative answer, including any partial
 output. Rev-list can report a typed graph warning and repeat the query on
 objects. Merge-base can fall back to object parents and the ancestor CLI can
 warn on inconsistent generation data. Propagate physical read errors.
-Keep the existing entry checks, pack and loose presence checks and expanded
-merge-base parent comparisons. Single symmetric ranges and independent tips
-can use graph positions directly without inflating covered commits.
+Keep the existing entry checks. The presence checks and merge-base parent
+comparisons of rows that a walk only passes are replaced below. Single
+symmetric ranges and independent tips can use graph positions directly
+without inflating covered commits.
 
 For the general rev-list walk (PWR-638), compare each covered tip and each
 crossing from uncovered history with the object's ordered parents, tree
@@ -75,6 +76,57 @@ bounds to timestamps, never to corrected generation ranks.
 - wave11_lazy_graph_lca_topo_bloom checks work bounds, skewed and octopus
   histories, both hash widths, corrupted visited rows, and exhaustive
   detection of unrelated damage.
+
+## Entry and answer checks (PWR-1123, PWR-1124, PWR-1126)
+
+A walk passes far more rows than it reports. Probing each passed row for
+its object, or comparing it with that object, costs one object lookup per
+row. On a history of 1.5 million commits this left merge-base 8 to 13
+times slower than Git, which reads none of these objects.
+
+Compare a row with its commit object where a walk enters the file: at each
+covered tip and at each crossing from uncovered history. Validate the
+generation recurrence of every row used, as above. Read each commit that
+the answer names: a merge base, a listed or shown commit and both ends of
+a range. Require it to be a commit, and compare the row of a merge base or
+of a shown log commit with it. Pass every other row as stored, without
+reading or probing its object.
+
+On disagreement discard the speculative answer. Merge-base and log repeat
+the query on objects. Rev-list reports the typed warning and does the same.
+
+This matches Git on a file that is well formed but untrue in a row between
+the tips and the answer: both give the answer the file implies, where rgit
+gave the object answer before. A commit that is missing or damaged between
+the tips and the answer is no longer noticed while the file covers it.
+commit-graph verify and fsck compare every row with its commit and report
+both. Explicit core.commitGraph=false still answers from objects alone.
+
+Ranges paint rows in rank order from the wanted and excluded tips. Settle
+the highest rank first and stop when no waiting row is wanted only. A
+rank that does not exceed its parents' invalidates the paint. Rev-list
+ranges and the general log walk load the selected rows and the excluded
+parents next to them, never the excluded history. A left-right count of a
+symmetric range comes from positions without listing a commit. The general
+log walk takes parents, tree and date from rows, keeps at most 64 MiB of
+commit text read outside the file, and reads a commit when it shows or
+matches it. Line history and merge rewriting load the whole history as
+before, because they look past excluded commits. The commit and link
+budgets apply to rows as they do to objects.
+
+### Regression coverage
+
+- patch_merge_scaling expects Git's answer for an untrue interior row, a
+  failing commit-graph verify on that file, and the object answer for the
+  same untruth in a tip row.
+- perf_rev_list_commit_graph expects the object answer when the untrue row
+  is a reported merge base.
+- wave12_dag_history compares merge bases of seeded tangled histories with
+  Git for both hash widths, both generation formats and full, partial and
+  absent files. It holds commit reads constant as branches and excluded
+  history grow.
+- wave12_dag_revparse compares ranged, cherry, boundary and decoration
+  queries with Git on each of those files.
 
 ## Explicit rev-list queries (PWR-660)
 

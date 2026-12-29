@@ -905,6 +905,7 @@ fn rev_list(
         filter,
         filter_print_omitted: filter_args.filter_print_omitted,
         missing,
+        count_only: display.count && filter_args.disk_usage.is_none() && !filter_args.bisect_vars,
         bisect_refs: filter_args.bisect,
         bisect: if filter_args.bisect_all {
             Some(BisectMode::All)
@@ -1002,6 +1003,22 @@ fn rev_list(
         } else {
             writeln!(out, "{total}")?;
         }
+        return Ok(0);
+    }
+    if display.count
+        && !filter_args.bisect_vars
+        && let Some([left, right]) = result.side_counts
+    {
+        if traversal.left_right {
+            write!(out, "{left}\t{right}")?;
+        } else {
+            write!(out, "{}", left + right)?;
+        }
+        // Sides are counted alone only when no commit has an equivalent.
+        if cherry_mark {
+            write!(out, "\t0")?;
+        }
+        writeln!(out)?;
         return Ok(0);
     }
     if display.count && !filter_args.bisect_vars {

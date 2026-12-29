@@ -92,6 +92,10 @@ pub struct RevListOptions {
     pub ancestry_path_commits: Vec<Vec<u8>>,
     /// Mark the left or right side of a symmetric range in log output.
     pub left_right: bool,
+    /// The caller prints only how many commits each side selects. A range
+    /// answered from the commit-graph then fills [`RevList::side_counts`]
+    /// and lists no commit.
+    pub count_only: bool,
 }
 
 /// Commit output order.
@@ -481,6 +485,9 @@ pub struct RevList {
     pub omitted: Vec<ObjectId>,
     /// Objects found absent under `MissingAction::Print`.
     pub missing: Vec<ObjectId>,
+    /// Selected commits on the left and the right side of a symmetric
+    /// range, when [`RevListOptions::count_only`] let the walk skip `commits`.
+    pub side_counts: Option<[usize; 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -498,7 +505,7 @@ enum Visit {
 type Pending = BinaryHeap<(i64, Reverse<usize>, Visit, Side)>;
 
 #[derive(Debug)]
-struct StaleGraph;
+pub(crate) struct StaleGraph;
 
 impl std::fmt::Display for StaleGraph {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -587,6 +594,82 @@ impl CommitSet {
             set.insert(graph.id(pos).into());
         }
         set
+    }
+}
+
+/// Which graph rows the tips and the exclusions of a range reach. Rows
+/// settle in rank order, each after all of its children, so a settled row
+/// has its final colors. The walk ends once no waiting row could still
+/// belong to the range, which leaves the history below it unread.
+#[derive(Default)]
+pub(crate) struct RangePaint {
+    colors: HashMap<u32, u8>,
+    ready: BinaryHeap<(u64, u32)>,
+    /// Waiting rows that only the tips have reached so far.
+    wanted: usize,
+}
+
+impl RangePaint {
+    pub(crate) const WANTED: u8 = 1;
+    pub(crate) const EXCLUDED: u8 = 2;
+    const SETTLED: u8 = 4;
+
+    /// `false` when the row has settled without this color: a parent
+    /// outranks its child, and no walk in rank order can use that graph.
+    pub(crate) fn paint(&mut self, graph: &WalkGraph, pos: u32, color: u8) -> Result<bool, Error> {
+        let bits = self.colors.entry(pos).or_insert(0);
+        if *bits & color == color {
+            return Ok(true);
+        }
+        if *bits & Self::SETTLED != 0 {
+            return Ok(false);
+        }
+        if *bits == 0 {
+            self.ready.push((graph.rank(pos)?, pos));
+        }
+        let before = *bits;
+        *bits |= color;
+        self.wanted =
+            self.wanted + usize::from(*bits == Self::WANTED) - usize::from(before == Self::WANTED);
+        Ok(true)
+    }
+
+    /// Settle rows until the range is complete, reporting each with
+    /// whether it belongs to the range. `false` as for [`Self::paint`].
+    pub(crate) fn settle(
+        &mut self,
+        graph: &WalkGraph,
+        mut visit: impl FnMut(u32, bool) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        while self.wanted > 0 {
+            let Some((_, pos)) = self.ready.pop() else {
+                return Ok(false);
+            };
+            let Some(bits) = self.colors.get_mut(&pos) else {
+                return Ok(false);
+            };
+            let color = *bits & (Self::WANTED | Self::EXCLUDED);
+            *bits |= Self::SETTLED;
+            self.wanted -= usize::from(color == Self::WANTED);
+            visit(pos, color == Self::WANTED)?;
+            for &parent in graph.parents(pos).iter() {
+                if !self.paint(graph, parent, color)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the row settled as part of the range.
+    pub(crate) fn selected(&self, pos: u32) -> bool {
+        self.colors.get(&pos) == Some(&(Self::WANTED | Self::SETTLED))
+    }
+
+    /// The rows that an exclusion reaches, among those painted.
+    pub(crate) fn excluded(&self) -> impl Iterator<Item = u32> + '_ {
+        let reached = |(&pos, &bits): (&u32, &u8)| (bits & Self::EXCLUDED != 0).then_some(pos);
+        self.colors.iter().filter_map(reached)
     }
 }
 
@@ -945,6 +1028,59 @@ impl QueryWalk {
             oids,
             empty: false,
         })
+    }
+
+    /// The excluded commits that a walk from `tips` can meet, without the
+    /// history below them. `None` leaves the question to
+    /// [`Self::reachable_set`].
+    fn excluded_near(
+        &mut self,
+        exclusions: &[ObjectId],
+        tips: &[Tip],
+    ) -> Result<Option<CommitSet>, Error> {
+        if exclusions.is_empty() || self.graph.len() == 0 {
+            return Ok(None);
+        }
+        let graph = self.graph.clone();
+        let mut paint = RangePaint::default();
+        // Commits outside the graph are few and are all visited.
+        let mut oids = HashSet::new();
+        let starts = [
+            (exclusions.to_vec(), RangePaint::EXCLUDED),
+            (tips.iter().map(|tip| tip.id).collect(), RangePaint::WANTED),
+        ];
+        for (mut pending, color) in starts {
+            let mut seen = HashSet::new();
+            while let Some(id) = pending.pop() {
+                match self.enter(id)? {
+                    Visit::Row(pos) => {
+                        if !paint.paint(&graph, pos, color)? {
+                            return Ok(None);
+                        }
+                    }
+                    Visit::Object(id) => {
+                        if seen.insert(id) {
+                            if color == RangePaint::EXCLUDED {
+                                oids.insert(id);
+                            }
+                            pending.extend(self.node(id)?.parents.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+        if !paint.settle(&graph, |pos, _| self.visit_row(pos))? {
+            return Ok(None);
+        }
+        let mut bits = BitSet::with_bits(graph.len());
+        for pos in paint.excluded() {
+            bits.insert(pos);
+        }
+        Ok(Some(CommitSet {
+            bits,
+            oids,
+            empty: false,
+        }))
     }
 
     fn reachable_parents(
@@ -2593,7 +2729,10 @@ impl Repository {
                 .windows(3)
                 .position(|part| part == b"...")
             && !options.has_ref_selectors()
-            && !options.uses_graph_selection()
+            && !options.ancestry_path
+            && !options.boundary
+            && !options.left_only
+            && !options.right_only
             && !options.include_parents
             && !options.first_parent
             && !options.exclude_first_parent_only
@@ -2613,21 +2752,64 @@ impl Repository {
             let refs = self.inner.lookup_view()?;
             let position = |name: &[u8]| -> Result<Option<u32>, Error> {
                 let name = if name.is_empty() { b"HEAD" } else { name };
-                Ok(self
+                if let Some(pos) = self
                     .inner
                     .resolve_name_only(name, &refs)?
-                    .and_then(|id| walk.graph.position(id)))
+                    .and_then(|id| walk.graph.position(id))
+                {
+                    return Ok(Some(pos));
+                }
+                // An annotated tag or a suffix names its commit through
+                // objects. Whatever fails here fails again, with its own
+                // diagnostic, on the general path below.
+                Ok(self
+                    .expand_revision(name)
+                    .and_then(|name| self.commit_id(BStr::new(&name)))
+                    .ok()
+                    .and_then(|id| walk.graph.position(id.oid())))
             };
+            // Patch equivalence compares the two sides with each other. No
+            // commit has an equivalent while one of them is empty, and the
+            // listing is then the plain one.
+            let one_sided = |ends: [u32; 2]| -> Result<bool, Error> {
+                let count = RevListOptions {
+                    count_only: true,
+                    ..RevListOptions::default()
+                };
+                Ok(
+                    crate::graph::symmetric_listing(&walk.graph, ends, limits, &count)?
+                        .is_some_and(|listing| listing.counts.contains(&0)),
+                )
+            };
+            // A listing that leaves nothing out counts both sides itself.
+            let complete = options.max_count.is_none()
+                && options.skip == 0
+                && options.selects_parent_count(0)
+                && options.selects_parent_count(usize::MAX);
             if let (Some(left), Some(right)) =
                 (position(&revision[..at])?, position(&revision[at + 3..])?)
-                && let Some((commits, checked)) =
+                && (options.cherry == PatchEquivalence::Ignore
+                    || complete
+                    || one_sided([left, right])?)
+                && let Some(listing) =
                     crate::graph::symmetric_listing(&walk.graph, [left, right], limits, options)?
-                && db.covers_graph_positions(&walk.graph, &checked)?
+                && (options.cherry == PatchEquivalence::Ignore
+                    || !complete
+                    || listing.counts.contains(&0))
             {
-                return Ok(RevList {
-                    commits,
-                    ..Default::default()
-                });
+                // The object store must hold both ends and every commit this
+                // names. Rows the walk only passed over or counted are not
+                // looked up: a pruned ancestor changes no answer, and C Git
+                // does not look either.
+                let mut named = listing.listed;
+                named.extend([left, right]);
+                if db.covers_graph_positions(&walk.graph, &named)? {
+                    return Ok(RevList {
+                        commits: listing.commits,
+                        side_counts: options.count_only.then_some(listing.counts),
+                        ..Default::default()
+                    });
+                }
             }
         }
         use crate::store::odb::{ObjectDatabase, ReadSession};
@@ -2858,6 +3040,11 @@ impl Repository {
             && walk.shortlog_cut(&tips, *bottom)?
         {
             CommitSet::from_hash_set(&bottoms, &walk.graph)
+        } else if !options.exclude_first_parent_only
+            && !options.objects
+            && let Some(near) = walk.excluded_near(&exclusions, &tips)?
+        {
+            near
         } else {
             walk.reachable_set(exclusions, options.exclude_first_parent_only)?
         };
@@ -3275,6 +3462,7 @@ impl Repository {
             edges,
             omitted,
             missing,
+            side_counts: None,
         })
     }
 }

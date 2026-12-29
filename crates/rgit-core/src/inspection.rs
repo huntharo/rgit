@@ -1078,10 +1078,6 @@ impl InspectionObjects {
         Ok(result)
     }
 
-    pub(crate) fn local_only(&self) -> bool {
-        self.packed.database().local_only()
-    }
-
     /// Visit each of `ids` once, all of which must name commits, until
     /// `visit` answers `false`. Those packed together are read together.
     pub(crate) fn visit_commits(

@@ -9,12 +9,12 @@ use std::{
 use rgit_kernel::tree::TreeMode;
 use similar::{DiffOp, DiffTag};
 
-use super::{Node, TreeChanges};
+use super::{IdSet, Node, TreeChanges};
 use crate::{
     Error, ObjectId,
     diff::{Version, render_line_trace},
     diff_options::{DiffAlgorithm, alignment::align_text, is_binary, write_line},
-    inspection::{InspectionObjects, find_tree_entry, store_corrupt, validate_path},
+    inspection::{IdMap, InspectionObjects, find_tree_entry, store_corrupt, validate_path},
     log_show::{CommitDiff, FileChange, HistoryDiff},
 };
 
@@ -77,9 +77,9 @@ pub(super) struct TraceOptions {
 
 pub(super) fn walk(
     changes: &mut TreeChanges,
-    nodes: &HashMap<ObjectId, Node>,
+    nodes: &IdMap<Node>,
     tip: ObjectId,
-    excluded: &HashSet<ObjectId>,
+    excluded: &IdSet,
     spec: &LineTrace,
     options: TraceOptions,
 ) -> Result<HashMap<ObjectId, Trace>, Error> {

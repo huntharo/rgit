@@ -59,6 +59,7 @@ mod wave10_merge_apply_followups;
 mod wave11_apply_write_tree_perf;
 mod wave11_lazy_graph_lca_topo_bloom;
 mod wave11_log_e_rename_limit;
+mod wave12_dag_history;
 mod wave12_odb_pack;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;

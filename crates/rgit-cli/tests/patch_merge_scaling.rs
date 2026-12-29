@@ -1099,6 +1099,9 @@ fn packed_branches(positional: bool) -> Result<tempfile::TempDir> {
     Ok(temp)
 }
 
+/// A broken loose commit hides its packed copy. A walk reads the tips and
+/// the base it names, and notices it there. Between them the graph row
+/// stands for the commit, as in C Git, and only verification reads it.
 #[test]
 fn packed_walk_checks_loose_interior_commits() -> Result {
     let temp = packed_branches(true)?;
@@ -1106,18 +1109,35 @@ fn packed_walk_checks_loose_interior_commits() -> Result {
     let args = ["merge-base", "main", "side"];
     let clean = rgit_subprocess(root, &args)?;
     assert!(clean.status.success(), "{clean:?}");
-    assert_eq!(clean.stdout, git(root, &args)?.stdout);
-    let id = text(root, &["rev-parse", "main~80"])?;
-    let dir = root.join(".git/objects").join(&id[..2]);
-    fs::create_dir_all(&dir)?;
-    fs::write(dir.join(&id[2..]), b"broken loose commit")?;
+    let expected = git(root, &args)?.stdout;
+    assert_eq!(clean.stdout, expected);
+    let hide = |revision: &str| -> Result<std::path::PathBuf> {
+        let id = text(root, &["rev-parse", revision])?;
+        let dir = root.join(".git/objects").join(&id[..2]);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(&id[2..]), b"broken loose commit")?;
+        Ok(dir.join(&id[2..]))
+    };
+    let between = hide("main~80")?;
+    assert_eq!(git(root, &args)?.stdout, expected);
     let out = rgit_subprocess(root, &args)?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, expected);
+    let out = rgit_subprocess(root, &["commit-graph", "verify"])?;
     assert!(!out.status.success(), "{out:?}");
+    fs::remove_file(between)?;
+    for revision in ["main", "side", "main~160"] {
+        let hidden = hide(revision)?;
+        let out = rgit_subprocess(root, &args)?;
+        assert!(!out.status.success(), "{revision}: {out:?}");
+        fs::remove_file(hidden)?;
+    }
     Ok(())
 }
 
 /// The commit graph is checked while it is already in use. An answer from a
-/// damaged or untrue file must not get out.
+/// damaged file, or from an untrue row where the walk enters the file, must
+/// not get out.
 #[test]
 fn merge_base_checks_expanded_edges_against_objects() -> Result {
     let temp = packed_branches(false)?;
@@ -1155,10 +1175,29 @@ fn merge_base_checks_expanded_edges_against_objects() -> Result {
     }
     seal(&mut untrue);
     fs::write(&path, &untrue)?;
-    let seen = git(
-        root,
-        &["-c", "core.commitGraph=true", "merge-base", "main", "side"],
-    )?;
+    let believed = ["-c", "core.commitGraph=true", "merge-base", "main", "side"];
+    let seen = git(root, &believed)?;
+    assert_ne!(seen.stdout, expected, "C Git should believe this graph");
+    // The untrue row lies between the tips and the answer. A walk passes
+    // over such rows as C Git does (ADR-0002), and names the same commit.
+    let out = rgit_subprocess(root, &["merge-base", "main", "side"])?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, seen.stdout, "{out:?}");
+    // The exhaustive check still compares every row with its commit.
+    let out = rgit_subprocess(root, &["commit-graph", "verify"])?;
+    assert!(!out.status.success(), "{out:?}");
+
+    // The same untruth in the row of a tip, where the walk enters the file.
+    let mut untrue = intact.clone();
+    let (_, tip) = graph_row(root, &intact, "side")?;
+    let (parent, below) = graph_row(root, &intact, "main~170")?;
+    untrue[tip + 20..tip + 24].copy_from_slice(&u32::try_from(parent)?.to_be_bytes());
+    let level = (word(&intact, below + 28)? >> 2) + 1;
+    let word = u32::try_from(level << 2 | word(&intact, tip + 28)? & 3)?;
+    untrue[tip + 28..tip + 32].copy_from_slice(&word.to_be_bytes());
+    seal(&mut untrue);
+    fs::write(&path, &untrue)?;
+    let seen = git(root, &believed)?;
     assert_ne!(seen.stdout, expected, "C Git should believe this graph");
     let out = rgit_subprocess(root, &["merge-base", "main", "side"])?;
     assert_eq!(out.stdout, expected, "{out:?}");
