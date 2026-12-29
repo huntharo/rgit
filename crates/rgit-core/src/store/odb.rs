@@ -87,6 +87,9 @@ const SHARED_BASE_MIN: usize = 256 * 1024;
 // Leave room for neighboring roots even after one oversized object.
 const SHARED_BASE_MAX: usize = DELTA_CACHE_MAX_BYTES * 3 / 4;
 const HEADER_CACHE_MAX_ENTRIES: usize = 32_768;
+/// Record reuse checks a selection record by record, instead of verifying
+/// whole packs, when the packs hold at least this many times more objects.
+const SPARSE_REUSE_RATIO: usize = 8;
 const PACK_BLOOM_MAX_BYTES: usize = 256 * 1024;
 const PACK_BLOOM_MAX_ITEMS: usize = 524_288;
 const LOOSE_SHARD_BLOOM_MAX_BYTES: usize = 16 * 1024;
@@ -3574,7 +3577,145 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         deltas: bool,
         mut account: impl FnMut(Oid, &Object) -> Result<(), E>,
     ) -> Result<BTreeSet<Oid>, E> {
+        if let Some(reused) = self.reuse_sparse(selected, writer, deltas, &mut account)? {
+            return Ok(reused);
+        }
         self.copy_selected(selected, writer, deltas, CopyChecks::Outgoing(&mut account))
+    }
+
+    /// Reuse records for a selection that is small beside the packs holding
+    /// it, such as a few new commits of a long history. Checksumming those
+    /// whole packs and parsing their full indexes would cost far more than
+    /// the transfer. Each record is instead checked on its own: its CRC from
+    /// the positional index, then its object rebuilt and hashed to the
+    /// selected name. A delta is reused only after its base record was
+    /// emitted the same way, so no unchecked byte reaches the output.
+    ///
+    /// Returns `None`, having written nothing, when the ordinary planner
+    /// should run: replacement objects, no positional index, or a selection
+    /// that covers a substantial share of the stored objects.
+    fn reuse_sparse<W: std::io::Write, E: From<Error> + From<crate::Error>>(
+        &mut self,
+        selected: &BTreeSet<Oid>,
+        writer: &mut pack::write::PackWriter<W>,
+        deltas: bool,
+        account: &mut dyn FnMut(Oid, &Object) -> Result<(), E>,
+    ) -> Result<Option<BTreeSet<Oid>>, E> {
+        if selected.is_empty() || !self.db.borrow().replacements.is_empty() {
+            return Ok(None);
+        }
+        let shards = self.shards();
+        let mut loose = LooseShardBloomCache::new();
+        let plan = self.with_points(|db, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(None);
+            };
+            if !catalog.slots.iter().any(|slot| slot.point.is_some()) {
+                return Ok(None);
+            }
+            let mut stored = 0usize;
+            for slot in 0..catalog.slots.len() {
+                let count = match &catalog.slots[slot].point {
+                    Some(point) => point.count(),
+                    None => catalog.index(slot)?.map_or(0, Index::object_count),
+                };
+                stored = stored.saturating_add(count);
+            }
+            if selected.len().saturating_mul(SPARSE_REUSE_RATIO) > stored {
+                return Ok(None);
+            }
+            let mut plan = Vec::new();
+            for (row, &id) in selected.iter().enumerate() {
+                // A read prefers a loose copy. Leave it to the writer.
+                if shards.contains(id) {
+                    loose.populate_on_miss(&db.objects, id);
+                    if loose.may_contain(id)
+                        && db
+                            .objects
+                            .lstat(&loose_path(id)?)
+                            .map_err(Error::from)?
+                            .is_some()
+                    {
+                        continue;
+                    }
+                }
+                if let Some((slot, entry)) = catalog.lookup(id)? {
+                    plan.push((slot, entry, row));
+                }
+            }
+            // Physical order emits a base before the deltas made from it.
+            plan.sort_unstable_by_key(|&(slot, entry, _)| (slot, entry.offset));
+            Ok(Some(plan))
+        })?;
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+        let Some(Some(catalog)) = self.catalog.as_mut() else {
+            return Ok(None);
+        };
+        let ids: Vec<Oid> = selected.iter().copied().collect();
+        let mut output = vec![None; ids.len()];
+        // Source record to the name, output offset and depth of its copy.
+        let mut copied: HashMap<(usize, u64), (Oid, u64, u8)> = HashMap::new();
+        let mut compressed = Vec::new();
+        for (slot, entry, row) in plan {
+            let id = ids[row];
+            let mut decode = catalog.decode.take().unwrap_or_default();
+            let record = catalog
+                .open_pack(slot)
+                .map_err(Error::from)
+                .and_then(|pack| pack.read_located(entry, &mut decode, &mut compressed));
+            catalog.decode = Some(decode);
+            let record = record?;
+            let base = match record.kind {
+                pack::Kind::Object(_) => None,
+                _ if !deltas => continue,
+                pack::Kind::Offset(offset) => Some(offset),
+                pack::Kind::Reference(base) => catalog
+                    .local_base(slot, base)
+                    .map_err(Error::from)?
+                    .map(|base| base.offset),
+            };
+            let dependency = if matches!(record.kind, pack::Kind::Object(_)) {
+                None
+            } else {
+                // A base outside the selection, or after this record,
+                // leaves the object to be written in full.
+                let Some(&copy) = base.and_then(|base| copied.get(&(slot, base))) else {
+                    continue;
+                };
+                Some(copy)
+            };
+            let checked = Self::resolve_entry(
+                Some(self.db.borrow()),
+                catalog,
+                slot,
+                entry,
+                BaseCache::Session,
+                Some(&record),
+                self.object_limit,
+            )
+            .map_err(Error::from)?;
+            if checked.verified_oid != Some(id) {
+                loose::verify(id, &checked.object)?;
+            }
+            if let Some((offset, crc, depth)) = writer.emit_reused(&record, dependency)? {
+                account(id, &checked.object)?;
+                output[row] = Some((offset, crc));
+                copied.insert((slot, entry.offset), (id, offset, depth));
+            }
+            if compressed.capacity() > 1024 * 1024 {
+                compressed = Vec::new();
+            }
+        }
+        let entries = ids
+            .into_iter()
+            .zip(output)
+            .filter_map(|(id, row)| row.map(|row| (id, row)))
+            .collect::<BTreeMap<_, _>>();
+        let reused = entries.keys().copied().collect();
+        writer.install_reused(entries);
+        Ok(Some(reused))
     }
 
     /// Only for private staging. The receiver must resolve every indexed

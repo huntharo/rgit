@@ -2462,6 +2462,32 @@ impl Pack {
         Ok(())
     }
 
+    /// [`Self::read_compressed`] for an entry from either kind of index. A
+    /// positional index knows a record's CRC but not where it ends, so
+    /// decode its zlib stream once to find the end before checking the CRC.
+    pub(super) fn read_located<'a>(
+        &mut self,
+        entry: Entry,
+        decode: &mut DecodeBuffers,
+        bytes: &'a mut Vec<u8>,
+    ) -> Result<CompressedRecord<'a>, Error> {
+        if entry.crc.is_some() {
+            return self.read_compressed(entry, bytes);
+        }
+        let crc = entry
+            .stream_crc
+            .ok_or(Error::Malformed("missing pack entry CRC"))?;
+        let (_, _, end) = self.read_stream(entry, decode, None)?;
+        self.read_compressed(
+            Entry {
+                end: Some(end),
+                crc: Some(crc),
+                ..entry
+            },
+            bytes,
+        )
+    }
+
     pub(super) fn read_compressed<'a>(
         &mut self,
         entry: Entry,
