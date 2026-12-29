@@ -765,8 +765,9 @@ command.
   can omit transfer when the alternate supplies the entire required closure.
 - Local push and receive-pack apply `transfer.hideRefs` and
   `receive.hideRefs` in configuration order. A later `!` can expose a ref
-  and `^` matches the full name. A mixed batch targeting hidden and visible
-  refs is rejected as a unit, even where Git could accept individual edits.
+  and `^` matches the full name. In a mixed batch, visible updates can
+  proceed independently. With `--atomic`, a hidden target rejects the
+  entire batch.
   `fast-export` strips commit signatures and other extension headers,
   including continuation lines. Encoding limits and the separate
   `--signed-tags` policy still apply.
