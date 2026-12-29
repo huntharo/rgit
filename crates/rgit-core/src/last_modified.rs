@@ -11,10 +11,9 @@ use rgit_kernel::tree::TreeMode;
 
 use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
-    inspection::decode_tree,
+    inspection::{InspectionObjects, decode_tree},
     log_show::Commit,
     pathspec::Pathspecs,
-    plumbing::ObjectReader,
     rev_list::{Order, RevListOptions},
     store::HashKind,
 };
@@ -173,6 +172,9 @@ impl Repository {
             options.revisions.clone()
         };
 
+        // HEAD and the history walk share one pack catalog, including when
+        // the repository has no worktree.
+        let mut reader = InspectionObjects::new(self, &self.common_anchor()?)?;
         // Parse positive tip and any excluded boundary commits.
         let mut positive_tips = Vec::new();
         let mut has_exclusions = false;
@@ -198,6 +200,8 @@ impl Repository {
                 };
                 self.commit_id(BStr::new(left))?;
                 positive_tips.push(self.commit_id(BStr::new(right))?);
+            } else if rev == b"HEAD" {
+                positive_tips.push(reader.head_commit(self)?);
             } else {
                 positive_tips.push(self.commit_id(BStr::new(rev))?);
             }
@@ -237,7 +241,6 @@ impl Repository {
         };
 
         let hash = self.object_hash();
-        let mut reader = ObjectReader::new(self)?;
         let mut tree_cache: HashMap<ObjectId, DecodedTree> = HashMap::new();
         let mut commit_cache: HashMap<ObjectId, CommitMeta> = HashMap::new();
 
@@ -431,7 +434,7 @@ impl Repository {
 }
 
 fn load_commit<'a>(
-    reader: &mut ObjectReader<'_>,
+    reader: &mut InspectionObjects,
     cache: &'a mut HashMap<ObjectId, CommitMeta>,
     id: ObjectId,
     hash: HashKind,
@@ -440,14 +443,14 @@ fn load_commit<'a>(
     match cache.entry(id) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(slot) => {
-            let obj = reader.by_id(id)?;
-            if obj.kind != ObjectKind::Commit {
+            let (kind, data) = reader.read(id)?;
+            if kind != ObjectKind::Commit {
                 return Err(Error::UnexpectedKind {
                     expected: ObjectKind::Commit,
-                    actual: obj.kind,
+                    actual: kind,
                 });
             }
-            let parsed = Commit::parse(&obj.data, hash)?;
+            let parsed = Commit::parse(&data, hash)?;
             Ok(slot.insert(CommitMeta {
                 time: parsed.committer.seconds,
                 tree: parsed.tree,
@@ -458,7 +461,7 @@ fn load_commit<'a>(
 }
 
 fn load_tree<'a>(
-    reader: &mut ObjectReader<'_>,
+    reader: &mut InspectionObjects,
     cache: &'a mut HashMap<ObjectId, DecodedTree>,
     id: ObjectId,
     hash: HashKind,
@@ -467,14 +470,14 @@ fn load_tree<'a>(
     match cache.entry(id) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(slot) => {
-            let obj = reader.by_id(id)?;
-            if obj.kind != ObjectKind::Tree {
+            let (kind, data) = reader.read(id)?;
+            if kind != ObjectKind::Tree {
                 return Err(Error::UnexpectedKind {
                     expected: ObjectKind::Tree,
-                    actual: obj.kind,
+                    actual: kind,
                 });
             }
-            let entries = decode_tree(&obj.data, hash)?;
+            let entries = decode_tree(&data, hash)?;
             let mut map = HashMap::with_capacity(entries.len());
             for entry in entries {
                 map.insert(entry.name.to_vec(), (entry.mode, ObjectId::from(entry.oid)));
@@ -486,7 +489,7 @@ fn load_tree<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_target_paths(
-    reader: &mut ObjectReader<'_>,
+    reader: &mut InspectionObjects,
     tree_cache: &mut HashMap<ObjectId, DecodedTree>,
     hash: HashKind,
     tree_id: ObjectId,
@@ -498,14 +501,14 @@ fn collect_target_paths(
     subtree_matched: bool,
     out: &mut Vec<Vec<u8>>,
 ) -> Result<(), Error> {
-    let obj = reader.by_id(tree_id)?;
-    if obj.kind != ObjectKind::Tree {
+    let (kind, data) = reader.read(tree_id)?;
+    if kind != ObjectKind::Tree {
         return Err(Error::UnexpectedKind {
             expected: ObjectKind::Tree,
-            actual: obj.kind,
+            actual: kind,
         });
     }
-    let decoded = decode_tree(&obj.data, hash)?;
+    let decoded = decode_tree(&data, hash)?;
     let mut entries: Vec<(Vec<u8>, TreeMode, ObjectId)> = Vec::with_capacity(decoded.len());
     let mut map = HashMap::with_capacity(decoded.len());
     for entry in decoded {
@@ -593,7 +596,7 @@ fn collect_target_paths(
 /// subtrees in O(1) without reading their child tree objects.
 #[allow(clippy::too_many_arguments)]
 fn partition_treesame(
-    reader: &mut ObjectReader<'_>,
+    reader: &mut InspectionObjects,
     tree_cache: &mut HashMap<ObjectId, DecodedTree>,
     hash: HashKind,
     c_tree: ObjectId,

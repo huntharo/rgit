@@ -2677,7 +2677,7 @@ fn update_stream(
 
 fn last_modified(directory: &Path, args: &LastModifiedArgs, out: &mut impl Write) -> Result<u8> {
     let repo = Repository::discover_scripting(directory)?;
-    let prefix = worktree_prefix(&repo, directory)?;
+    let prefix = crate::ergonomics_cli::prefix(&repo, directory)?;
 
     let (raw_revs, raw_paths): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
         if args.path_separator || !args.paths.is_empty() {
@@ -2687,7 +2687,8 @@ fn last_modified(directory: &Path, args: &LastModifiedArgs, out: &mut impl Write
         } else {
             let ops = bytes(&args.operands)?;
             let first = &ops[0];
-            let first_is_rev = first.starts_with(b"^")
+            let first_is_rev = first == b"HEAD"
+                || first.starts_with(b"^")
                 || first.windows(2).any(|w| w == b"..")
                 || repo
                     .object_data(BStr::new(first), ObjectKind::Commit)
