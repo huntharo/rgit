@@ -2696,8 +2696,33 @@ fn field(out: &mut impl Write, raw: &[u8], ending: u8) -> Result<()> {
 
 #[derive(Args)]
 pub struct RepoArgs {
-    #[arg(value_parser=["info"])]
-    action: String,
+    #[command(subcommand)]
+    action: RepoAction,
+}
+
+#[derive(Subcommand)]
+#[command(defer = true)]
+enum RepoAction {
+    /// Print repository metadata keys and values.
+    Info(RepoInfo),
+    /// Summarize references, reachable objects and their sizes.
+    Structure {
+        /// Output format (table, lines, or nul).
+        #[arg(long, overrides_with_all = ["nul", "format"])]
+        format: Option<String>,
+        /// Use NUL-terminated records.
+        #[arg(short = 'z', overrides_with = "format")]
+        nul: bool,
+        /// Report progress on long walks.
+        #[arg(long, overrides_with = "no_progress")]
+        progress: bool,
+        #[arg(long)]
+        no_progress: bool,
+    },
+}
+
+#[derive(Args)]
+struct RepoInfo {
     #[arg(long)]
     all: bool,
     #[arg(long)]
@@ -2716,6 +2741,23 @@ fn repo_info(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<u8> {
+    let args = match &args.action {
+        RepoAction::Info(args) => args,
+        RepoAction::Structure {
+            format,
+            nul,
+            progress,
+            no_progress,
+        } => {
+            use std::io::IsTerminal;
+            let format = format
+                .as_deref()
+                .unwrap_or(if *nul { "nul" } else { "table" });
+            let progress = *progress
+                || (!*no_progress && !crate::runner::captured() && io::stderr().is_terminal());
+            return repo_structure(repo, format, progress, out, err);
+        }
+    };
     const KEYS: [&str; 8] = [
         "layout.bare",
         "layout.shallow",
@@ -2780,4 +2822,158 @@ fn repo_info(
         out.write_all(if nul { b"\0" } else { b"\n" })?;
     }
     Ok(code)
+}
+
+fn repo_structure(
+    repo: &Repository,
+    format: &str,
+    progress: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8> {
+    const TYPES: [&str; 4] = ["Commits", "Trees", "Blobs", "Tags"];
+    const REFS: [&str; 4] = ["Branches", "Tags", "Remotes", "Others"];
+    let separators = match format {
+        "table" => None,
+        "lines" => Some(('=', '\n')),
+        "nul" => Some(('\n', '\0')),
+        _ => return Err(format!("invalid format '{format}'").into()),
+    };
+    let mut reported = false;
+    let start = std::time::Instant::now();
+    let mut next = 2;
+    let stats = repo.repository_structure_with_progress(|count| {
+        if progress && start.elapsed().as_secs() >= next {
+            write!(err, "Counting objects: {count}\r")?;
+            err.flush()?;
+            reported = true;
+            next = start.elapsed().as_secs() + 1;
+        }
+        Ok(())
+    })?;
+    if reported {
+        writeln!(
+            err,
+            "Counting objects: {}, done.",
+            stats.counts.iter().sum::<u64>()
+        )?;
+    }
+    let groups = [
+        ("Count", "count", stats.counts),
+        ("Inflated size", "inflated_size", stats.inflated),
+        ("Disk size", "disk_size", stats.disk),
+    ];
+    if let Some((sep, end)) = separators {
+        for (name, value) in REFS.iter().zip(stats.references) {
+            let key = name.to_ascii_lowercase();
+            write!(out, "references.{key}.count{sep}{value}{end}")?;
+        }
+        for (_, field, values) in groups {
+            for (name, value) in TYPES.iter().zip(values) {
+                let key = name.to_ascii_lowercase();
+                write!(out, "objects.{key}.{field}{sep}{value}{end}")?;
+            }
+        }
+        let mut maximum =
+            |name: &str, field, (value, id): (u64, rgit_core::ObjectId)| -> io::Result<()> {
+                let key = name.to_ascii_lowercase();
+                write!(
+                    out,
+                    "objects.{key}.{field}{sep}{value}{end}objects.{key}.{field}_oid{sep}{id}{end}"
+                )
+            };
+        for (name, largest) in TYPES.iter().zip(stats.largest) {
+            maximum(name, "max_size", largest)?;
+        }
+        maximum("commits", "max_parents", stats.parents)?;
+        maximum("trees", "max_entries", stats.entries)?;
+        return Ok(0);
+    }
+
+    let mut table = StructureTable::default();
+    table.heading("* References");
+    table.value("  * Count", stats.references.iter().sum(), false);
+    for (name, count) in REFS.iter().zip(stats.references) {
+        table.value(&format!("    * {name}"), count, false);
+    }
+    table.heading("");
+    table.heading("* Reachable objects");
+    for (label, field, values) in groups {
+        let bytes = field != "count";
+        let total = values
+            .iter()
+            .try_fold(0u64, |a, &b| a.checked_add(b))
+            .ok_or("object size total overflow")?;
+        table.value(&format!("  * {label}"), total, bytes);
+        for (name, value) in TYPES.iter().zip(values) {
+            table.value(&format!("    * {name}"), value, bytes);
+        }
+    }
+    table.heading("");
+    table.heading("* Largest objects");
+    for (index, name) in TYPES.iter().enumerate() {
+        table.heading(&format!("  * {name}"));
+        table.maximum("Maximum size", stats.largest[index], true);
+        if index == 0 {
+            table.maximum("Maximum parents", stats.parents, false);
+        } else if index == 1 {
+            table.maximum("Maximum entries", stats.entries, false);
+        }
+    }
+    table.render(out)?;
+    Ok(0)
+}
+
+#[derive(Default)]
+struct StructureTable {
+    rows: Vec<(String, String, String)>,
+    notes: Vec<rgit_core::ObjectId>,
+}
+
+impl StructureTable {
+    fn heading(&mut self, label: &str) {
+        self.rows
+            .push((label.to_owned(), String::new(), String::new()));
+    }
+
+    fn value(&mut self, label: &str, number: u64, bytes: bool) {
+        let (value, unit) = if bytes && number > 1024 {
+            let size = humanize_bytes(number);
+            let (value, unit) = size.split_once(' ').unwrap_or((&size, ""));
+            (value.to_string(), unit.to_string())
+        } else {
+            (number.to_string(), if bytes { "B" } else { "" }.to_owned())
+        };
+        self.rows.push((label.to_owned(), value, unit));
+    }
+
+    fn maximum(&mut self, label: &str, (value, id): (u64, rgit_core::ObjectId), bytes: bool) {
+        let mut label = format!("    * {label:<15}");
+        if !id.is_null() {
+            self.notes.push(id);
+            label.push_str(&format!(" [{}]", self.notes.len()));
+        }
+        self.value(&label, value, bytes);
+    }
+
+    fn render(self, out: &mut impl Write) -> io::Result<()> {
+        let mut digits = self.rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
+        let units = self.rows.iter().map(|r| r.2.len()).max().unwrap_or(0);
+        if digits + 1 + units < "Value".len() {
+            digits = "Value".len() - units;
+        }
+        let width = digits + 1 + units;
+        writeln!(out, "| Repository structure      | {:<width$} |", "Value")?;
+        writeln!(out, "| ------------------------- | {} |", "-".repeat(width))?;
+        for (label, value, unit) in self.rows {
+            writeln!(out, "| {label:<25} | {value:>digits$} {unit:<units$} |")?;
+        }
+        if !self.notes.is_empty() {
+            writeln!(out)?;
+            for (i, id) in self.notes.iter().enumerate() {
+                writeln!(out, "[{}] {id}", i + 1)?;
+            }
+        }
+        Ok(())
+    }
 }

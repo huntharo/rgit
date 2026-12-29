@@ -2382,6 +2382,147 @@ impl Graph {
     }
 }
 
+/// Reachable object statistics. The arrays use commit, tree, blob, tag order.
+pub struct RepositoryStructure {
+    /// Local branches, tags, remote-tracking refs, and other refs.
+    pub references: [u64; 4],
+    pub counts: [u64; 4],
+    pub inflated: [u64; 4],
+    pub disk: [u64; 4],
+    pub largest: [(u64, ObjectId); 4],
+    pub parents: (u64, ObjectId),
+    pub entries: (u64, ObjectId),
+}
+
+fn record_maximum(slot: &mut (u64, ObjectId), value: u64, id: ObjectId) {
+    if slot.1.is_null() || value > slot.0 {
+        *slot = (value, id);
+    }
+}
+
+impl Repository {
+    /// Walk the closure of refs (not reflogs or a detached HEAD). Share
+    /// one pack catalog and never reconstruct blob bodies for statistics.
+    pub fn repository_structure(&self) -> Result<RepositoryStructure, Error> {
+        self.repository_structure_with_progress(|_| Ok(()))
+    }
+
+    /// Report the number of distinct reachable objects as the walk advances.
+    pub fn repository_structure_with_progress(
+        &self,
+        mut progress: impl FnMut(usize) -> std::io::Result<()>,
+    ) -> Result<RepositoryStructure, Error> {
+        use crate::inspection::{decode_tree, object_link};
+        use crate::store::odb::ReadSession;
+        use rgit_kernel::tree::TreeMode;
+
+        let hash = self.object_hash();
+        let empty = (0, ObjectId::null(hash));
+        let mut stats = RepositoryStructure {
+            references: [0; 4],
+            counts: [0; 4],
+            inflated: [0; 4],
+            disk: [0; 4],
+            largest: [empty; 4],
+            parents: empty,
+            entries: empty,
+        };
+        let mut overrides =
+            self.parent_overrides(&self.common_anchor()?, GraphLimits::default())?;
+        let mut reader = ReadSession::new(self.inner.object_database()?);
+        let mut pending = Vec::new();
+        for reference in self.inner.query_refs(|_| true, true)?.into_iter().rev() {
+            let category = if reference.name.starts_with(b"refs/heads/") {
+                0
+            } else if reference.name.starts_with(b"refs/tags/") {
+                1
+            } else if reference.name.starts_with(b"refs/remotes/") {
+                2
+            } else {
+                3
+            };
+            stats.references[category] += 1;
+            pending.push(ObjectId::from(reference.oid));
+        }
+        // Retain the first maximum in traversal order: newest commits
+        // first, stable for equal dates, and children in tree order.
+        let mut commits = BinaryHeap::new();
+        let mut seen = HashSet::new();
+        loop {
+            while let Some(id) = pending.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                progress(seen.len())?;
+                if seen.len() == 1024 {
+                    reader.expect_long_walk();
+                }
+                let (kind, size, disk) = if id.is_empty_tree() {
+                    (ObjectKind::Tree, 0, 0)
+                } else {
+                    let (kind, size) = reader.read_header(id.oid())?;
+                    let physical = reader.replacement_oid(id.oid())?;
+                    let disk = reader
+                        .disk_size(physical)?
+                        .ok_or(crate::store::Error::MissingObject(physical))?;
+                    (ObjectKind::from(kind), size, disk)
+                };
+                let index = match kind {
+                    ObjectKind::Commit => {
+                        let data = reader.read(id.oid())?.data;
+                        let (parents, time) = commit_parents_and_time(&data, hash)?;
+                        let parents = overrides.take_parents(id, parents);
+                        let tree = object_link(&data, b"tree ", hash)?;
+                        commits.push((time, Reverse(seen.len()), id, size, tree, parents));
+                        0
+                    }
+                    ObjectKind::Tree => {
+                        let data = if id.is_empty_tree() {
+                            Vec::new()
+                        } else {
+                            reader.read(id.oid())?.data
+                        };
+                        let entries = decode_tree(&data, hash)?;
+                        record_maximum(&mut stats.entries, entries.len() as u64, id);
+                        pending.extend(
+                            entries
+                                .into_iter()
+                                .rev()
+                                .filter(|entry| entry.mode != TreeMode::Gitlink)
+                                .map(|entry| ObjectId::from(entry.oid)),
+                        );
+                        1
+                    }
+                    ObjectKind::Blob => 2,
+                    ObjectKind::Tag => {
+                        let tag = reader.read(id.oid())?;
+                        pending.push(object_link(&tag.data, b"object ", hash)?);
+                        3
+                    }
+                };
+                stats.counts[index] += 1;
+                stats.inflated[index] = stats.inflated[index]
+                    .checked_add(size)
+                    .ok_or(crate::store::Error::Limit("inflated object size total"))?;
+                stats.disk[index] = stats.disk[index]
+                    .checked_add(disk)
+                    .ok_or(crate::store::Error::Limit("disk object size total"))?;
+                if kind != ObjectKind::Commit {
+                    record_maximum(&mut stats.largest[index], size, id);
+                }
+            }
+            let Some((_, _, id, size, tree, parents)) = commits.pop() else {
+                break;
+            };
+            record_maximum(&mut stats.largest[0], size, id);
+            record_maximum(&mut stats.parents, parents.len() as u64, id);
+            pending.extend(parents.into_iter().rev());
+            pending.push(tree);
+        }
+        Ok(stats)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
