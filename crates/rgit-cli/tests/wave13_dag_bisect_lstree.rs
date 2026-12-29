@@ -101,3 +101,38 @@ fn bisect_merge_weights_and_shared_subtrees_match_git() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn bare_last_modified_keeps_git_order_for_paths_changed_together() -> Result {
+    use std::fmt::Write;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "--bare", "-qb", "main"])?;
+    let mut stream =
+        String::from("commit refs/heads/main\ncommitter A <a@a> 1700000000 +0000\ndata 1\nx\n");
+    for i in 0..225 {
+        writeln!(stream, "M 100644 inline x{i:03}\ndata 1\nx")?;
+    }
+    let import = crate::wave6_support::pipe(
+        git_command(root).args(["fast-import", "--quiet"]),
+        stream.as_bytes(),
+    )?;
+    assert!(import.status.success(), "{import:?}");
+    if !git_command(root)
+        .args(["last-modified", "HEAD"])
+        .output()?
+        .status
+        .success()
+    {
+        return Ok(());
+    }
+    let paths: Vec<_> = (0..225).map(|i| format!("x{i:03}")).collect();
+    for count in [49, 51, 52, 90, 204, 205, 225] {
+        let mut args = vec!["last-modified", "-z", "HEAD", "--"];
+        args.extend(paths[..count].iter().map(String::as_str));
+        let actual = rgit(root, &args)?;
+        assert!(actual.status.success(), "{actual:?}");
+        assert_eq!(actual.stdout, git(root, &args)?.stdout, "{count}");
+    }
+    Ok(())
+}
