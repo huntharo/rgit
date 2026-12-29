@@ -75,7 +75,17 @@ impl Coverage<'_> {
         for &slot in &self.required[index] {
             let survivor = &self.packs[slot];
             check_file(pack, survivor.name, survivor.index)?;
-            check_file(pack, &sibling(survivor.name, b".pack"), Some(survivor.data))?;
+            let path = sibling(survivor.name, b".pack");
+            // APFS can release excess allocated blocks after publication.
+            // Allocation is accounting only. Compare the verified pack's
+            // identity, length, timestamps and every other generation field.
+            let mut observed = pack.lstat(&path)?;
+            if let Some(meta) = observed.as_mut() {
+                meta.disk_bytes = survivor.data.disk_bytes;
+            }
+            if observed != Some(survivor.data) {
+                return Err(changed(&String::from_utf8_lossy(&path)));
+            }
         }
         Ok(())
     }
@@ -270,6 +280,39 @@ impl Inputs<'_> {
 mod tests {
     use super::*;
     use crate::{Repository, maintenance::test_git as git};
+
+    #[test]
+    fn verified_survivor_distinguishes_allocation_drift_from_replacement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "--bare", "-q"], "")?;
+        let oid = git(root, &["hash-object", "-w", "--stdin"], "kept")?;
+        let hash = git(root, &["pack-objects", "-q", "objects/pack/pack"], &oid)?;
+        let name = format!("pack-{}.idx", hash.trim()).into_bytes();
+        let repo = Repository::discover(root)?;
+        let storage = Storage::open(&repo)?;
+        let pack = storage.objects.sub(b"pack")?;
+        let mut input = Inputs::read(&storage)?;
+        input.stale.insert(name.clone(), vec![]);
+        let mut coverage = input.coverage(&storage, &pack, &input.packs)?;
+        coverage.confirm(&pack, &name)?;
+        // Replay a deferred block release between verification and retirement.
+        // Only the earlier physical allocation count is different.
+        let snapshot = coverage.packs[0].data;
+        coverage.packs[0].data.disk_bytes += 4096;
+        coverage.confirm(&pack, &name)?;
+        coverage.packs[0].data.mtime.0 -= 1;
+        assert!(coverage.confirm(&pack, &name).is_err());
+        coverage.packs[0].data = snapshot;
+        let data = root.join(format!("objects/pack/pack-{}.pack", hash.trim()));
+        let moved = root.join("old.pack");
+        std::fs::rename(&data, &moved)?;
+        assert!(coverage.confirm(&pack, &name).is_err());
+        std::fs::copy(&moved, &data)?;
+        assert!(coverage.confirm(&pack, &name).is_err());
+        Ok(())
+    }
 
     #[test]
     fn published_coverage_excludes_loose_and_retiring_copies()

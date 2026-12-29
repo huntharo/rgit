@@ -3033,6 +3033,12 @@ standard error with C Git's wording.
 Reflog expiry accepts `never`, `all`, `now`, Unix and ISO dates, and
 relative time with `ago`. `gc.reflogExpire` and `gc.reflogExpireUnreachable`
 control the 90-day and 30-day defaults and support ref-pattern subsections.
+GC uses the first matching pattern in configuration order. Later settings
+for the same pattern replace the corresponding values in place. A matching
+pattern disables any expiry cutoff it leaves unspecified. When a creation
+entry still points to the ref's current direct commit, expiry validates
+each distinct tip once per run without walking its entire ancestry. Moves to a different
+commit still require reachability checks.
 `--rewrite` links retained entries oldest first. `--updateref` sets a
 direct ref to the newest retained entry. Expiry does not move another
 worktree's detached HEAD. Files recovery after a log rename
@@ -3149,7 +3155,16 @@ another worktree's private refs; rgit retains them.
   and invalid pack data remain hard errors.
 - GC traverses HEAD, refs, reflogs and the index, including sparse trees
   and linked worktrees on both ref backends when run from the main worktree.
-  It removes reachable loose copies after
+  Maintenance walks can process up to 268,435,456 roots and child links
+  combined across 16,777,216 objects. The pending stack and the retained
+  child lists each remain bounded at 67,108,864 entries. Wide histories
+  can exceed the cache budget because the walk still checks every child
+  and the bitmap writer rereads any discarded list from the object store.
+  Commit-graph writing has a separate limit of 67,108,864 tips and parent
+  links combined. If the estimate using all GC roots exceeds this limit,
+  GC checks the exact set reachable from refs before repacking or expiring
+  logs. This excludes index and reflog roots from the graph writer's count.
+  GC removes reachable loose copies after
   verifying their packed replacements. Unreachable loose copies observe a
   14-day default grace period. `gc.pruneExpire` and `--prune` accept Git
   timestamps, ISO dates, relative dates with `ago`, `now`, `all`, and
@@ -3192,7 +3207,12 @@ another worktree's private refs; rgit retains them.
   and skips cleanup with `--no-prune` or `never`. It leaves sidecars, locks,
   symlinks and directories alone. Stop active writers before destructive
   maintenance, especially with `--prune=now`.
-- GC expires reflogs, packs direct files refs with peeled tag entries or
+- GC honors command-line overrides of `gc.reflogExpire` and
+  `gc.reflogExpireUnreachable` after repository and worktree configuration.
+  When both global values are `never`, GC skips reflog expiry entirely,
+  even with matching ref patterns. Explicit `reflog expire` still applies
+  those patterns.
+  GC expires reflogs, packs direct files refs with peeled tag entries or
   compacts the main reftable stack, and writes the reachable commit-graph unless
   disabled by configuration. `--auto` runs in the foreground using
   `gc.auto` and `gc.autoPackLimit`. Linked reftable worktree logs contribute

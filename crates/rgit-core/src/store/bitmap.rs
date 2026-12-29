@@ -279,8 +279,8 @@ pub(crate) fn encode(
         let id = layout.ids[row];
         let loaded;
         let (kind, children) = match reachable.and_then(|links| links.get(&id)) {
-            Some((kind, children)) => (*kind, children.as_slice()),
-            None => {
+            Some((kind, Some(children))) => (*kind, children.as_slice()),
+            _ => {
                 #[cfg(test)]
                 BITMAP_ROW_LOADS.with(|work| work.set(work.get() + 1));
                 let object = read.read(id)?;
@@ -417,7 +417,8 @@ pub(super) fn finish(mut out: Vec<u8>, hash: HashKind, names: usize) -> Result<V
     Ok(out)
 }
 
-pub(crate) type ObjectLinks = BTreeMap<Oid, (ObjectKind, Vec<(Oid, ObjectKind)>)>;
+/// A missing child list requires a checked read. An empty one is a known leaf.
+pub(crate) type ObjectLinks = BTreeMap<Oid, (ObjectKind, Option<Vec<(Oid, ObjectKind)>>)>;
 
 // Pseudo merges are optional accelerators. Validate the two EWAHs per group
 // and their lookup tables, then let ordinary commit bitmaps (or the graph
@@ -1133,7 +1134,7 @@ mod tests {
                 let object = read.read(id)?;
                 let _ = bounded.record(id, &object);
                 let links = crate::transport::object_links(HashKind::Sha1, &object)?;
-                reachable.insert(id, (object.kind, links));
+                reachable.insert(id, (object.kind, Some(links)));
             }
             let widths = |cache: &Inventory| -> Vec<_> {
                 let rows = cache.rows.iter().filter_map(|row| row.get());
@@ -1155,6 +1156,16 @@ mod tests {
             assert_eq!(run(None)?, (expected.clone(), objects, links));
             let known = run(Some(Known::Reachable(&reachable)))?;
             assert_eq!(known, (expected.clone(), 0, links));
+            let mut partial = reachable.clone();
+            for (_, children) in partial.values_mut() {
+                if children.as_ref().is_some_and(|row| !row.is_empty()) {
+                    *children = None;
+                }
+            }
+            assert_eq!(
+                run(Some(Known::Reachable(&partial)))?,
+                (expected.clone(), linked, links)
+            );
             // Over budget, the bitmap is the same and each pass has to
             // reload the rows with links.
             let work = (expected, 2 * linked, objects + 2 * links);

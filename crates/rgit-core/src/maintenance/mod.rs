@@ -51,6 +51,9 @@ pub fn discover(directory: impl AsRef<std::path::Path>) -> Result<Repository, Er
 const MAX_METADATA: usize = 64 * 1024 * 1024;
 const MAX_OBJECTS: usize = crate::store::pack::MAX_PACK_OBJECTS;
 const MAX_EDGES: usize = MAX_OBJECTS * 4;
+// A wide history can visit many more links than it needs to hold at once.
+// Bound total work separately from the pending stack and bitmap row cache.
+const MAX_WALK_EDGES: usize = MAX_EDGES * 4;
 
 #[cfg(test)]
 std::thread_local! {
@@ -96,7 +99,7 @@ impl Reachable {
             self.commits
                 .insert(oid, commit_graph::decode_commit(oid, object));
         }
-        self.links.insert(oid, (object.kind, links));
+        self.links.insert(oid, (object.kind, Some(links)));
     }
 }
 
@@ -431,50 +434,99 @@ impl<'a> Storage<'a> {
 
     fn closure(
         &self,
+        roots: Roots,
+        shallow: &BTreeSet<Oid>,
+        capture_commits: bool,
+        known: Reachable,
+    ) -> Result<Reachable, Error> {
+        self.walk_closure(
+            roots,
+            shallow,
+            capture_commits,
+            known,
+            MAX_EDGES,
+            MAX_WALK_EDGES,
+        )
+    }
+
+    fn walk_closure(
+        &self,
         mut roots: Roots,
         shallow: &BTreeSet<Oid>,
         capture_commits: bool,
         mut known: Reachable,
+        resident_limit: usize,
+        work_limit: usize,
     ) -> Result<Reachable, Error> {
         let mut read = ReadSession::new(&self.db);
         let mut reached = Reachable::default();
         let mut edges = roots.len();
+        // The graph writer charges roots and commit parents, independently
+        // of bitmap rows. All GC roots are a cheap upper bound on graph tips.
+        let mut parent_room = commit_graph::edge_limit().checked_sub(roots.len());
+        if edges > resident_limit || edges > work_limit {
+            return Err(crate::store::Error::Limit("reachable object graph").into());
+        }
         while let Some((oid, expected)) = roots.pop() {
             let actual = match reached.links.get(&oid) {
                 Some(&(kind, _)) => kind,
                 None => {
-                    let (kind, mut links) = if let Some(entry) = known.links.remove(&oid) {
-                        if capture_commits && let Some(commit) = known.commits.remove(&oid) {
+                    let mut decoded = None;
+                    let (kind, mut links) =
+                        if let Some((kind, Some(links))) = known.links.remove(&oid) {
+                            if capture_commits && kind == ObjectKind::Commit {
+                                decoded = known.commits.remove(&oid);
+                            }
+                            (kind, links)
+                        } else if known.verified_blobs.remove(&oid.into()) {
+                            (ObjectKind::Blob, Vec::new())
+                        } else {
+                            let object = read.read(oid)?;
+                            let mut links = crate::transport::object_links(self.hash, &object)
+                                .map_err(boxed)?;
+                            links.shrink_to_fit();
+                            if capture_commits
+                                && parent_room.is_some()
+                                && object.kind == ObjectKind::Commit
+                            {
+                                decoded = Some(commit_graph::decode_commit(oid, &object));
+                            }
+                            (object.kind, links)
+                        };
+                    if let (Some(room), Some(commit)) = (parent_room, decoded) {
+                        let parents = commit.as_ref().map_or(0, |c| c.parents.len());
+                        parent_room = room.checked_sub(parents);
+                        if parent_room.is_some() {
                             reached.commits.insert(oid, commit);
                         }
-                        entry
-                    } else if known.verified_blobs.remove(&oid.into()) {
-                        (ObjectKind::Blob, Vec::new())
-                    } else {
-                        let object = read.read(oid)?;
-                        let mut links =
-                            crate::transport::object_links(self.hash, &object).map_err(boxed)?;
-                        links.shrink_to_fit();
-                        if capture_commits && object.kind == ObjectKind::Commit {
-                            reached
-                                .commits
-                                .insert(oid, commit_graph::decode_commit(oid, &object));
-                        }
-                        (object.kind, links)
-                    };
+                    }
                     if shallow.contains(&oid) {
                         links.retain(|&(_, kind)| kind != ObjectKind::Commit);
                     }
-                    edges += links.len();
-                    if reached.links.len() >= MAX_OBJECTS || edges > MAX_EDGES {
+                    if reached.links.len() >= MAX_OBJECTS
+                        || links.len() > resident_limit - roots.len()
+                        || links.len() > work_limit - edges
+                    {
                         return Err(crate::store::Error::Limit("reachable object graph").into());
                     }
+                    edges += links.len();
                     roots.extend(links.iter().map(|&(id, kind)| (id, Some(kind))));
-                    reached.links.insert(oid, (kind, links));
+                    // Keep every visited kind for type checks. A discarded row
+                    // must be reloaded for bitmaps, never mistaken for a leaf.
+                    let cached = (edges <= resident_limit || links.is_empty()).then_some(links);
+                    reached.links.insert(oid, (kind, cached));
                     kind
                 }
             };
             expect_kind(expected, actual)?;
+        }
+        if capture_commits && parent_room.is_none() {
+            // A large index or reflog can exhaust the estimate without
+            // contributing a single graph edge. Check the exact ref closure
+            // before publishing packs or expiring logs.
+            drop(known);
+            reached.commits.clear();
+            reached.commits = commit_graph::preflight(self)?;
         }
         #[cfg(test)]
         REACHABILITY_EDGES.set(edges);
@@ -595,6 +647,51 @@ mod scaling_tests {
         store::pack::write::DELTA_BYTES,
         write::{CommitRequest, InitOptions, RefExpectation, RefUpdate, Signature},
     };
+
+    #[test]
+    fn closure_checks_shared_children_past_the_cache_budget() -> Result<(), Error> {
+        let root = tempfile::tempdir()?;
+        let repo = crate::write::init(root.path(), &InitOptions::default())?;
+        let blob = repo.write_blob(b"shared")?;
+        let tree = |name: &str| {
+            let rows = format!("100644 blob {blob}\ta\n100644 blob {blob}\t{name}\n");
+            repo.mktree(rows.as_bytes(), false, false)
+        };
+        let left = tree("b")?;
+        let right = tree("c")?;
+        let rows = format!("040000 tree {left}\tl\n040000 tree {right}\tr\n");
+        let top = repo.mktree(rows.as_bytes(), false, false)?;
+        let storage = Storage::open(&repo)?;
+        let walk = |roots, resident, work| {
+            storage.walk_closure(
+                roots,
+                &BTreeSet::new(),
+                false,
+                Reachable::default(),
+                resident,
+                work,
+            )
+        };
+        // Seven visits including the root, but only three pending at once.
+        let roots = vec![(top.oid(), Some(ObjectKind::Tree))];
+        let reached = walk(roots.clone(), 3, 7)?;
+        assert_eq!(reached.links.len(), 4);
+        assert_eq!(reached.links[&blob.oid()], (ObjectKind::Blob, Some(vec![])));
+        assert_eq!(reached.links[&right.oid()], (ObjectKind::Tree, None));
+        for (resident, work) in [(2, 7), (3, 6)] {
+            let Err(err) = walk(roots.clone(), resident, work) else {
+                panic!("accepted graph past its limit");
+            };
+            assert!(err.to_string().contains("reachable object graph"));
+        }
+        let mut wrong = vec![(right.oid(), Some(ObjectKind::Blob))];
+        wrong.extend(roots);
+        assert!(matches!(
+            walk(wrong, 4, 8),
+            Err(Error::UnexpectedKind { .. })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn gc_and_maintenance_work_scale_with_shared_dense_history() -> Result<(), Error> {

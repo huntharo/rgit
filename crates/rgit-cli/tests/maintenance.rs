@@ -701,6 +701,157 @@ fn maintenance_lock_and_prefetch_preserve_reference_and_object_boundaries() -> R
 }
 
 #[test]
+fn gc_matches_git_for_partial_rules_and_disabled_global_expiry() -> Result {
+    let current = "refs/remotes/origin/current";
+    let moved = "refs/remotes/origin/moved";
+    for backend in ["files", "reftable"] {
+        for (config, expected) in [
+            (
+                vec![
+                    "gc.reflogExpire=never",
+                    "gc.refs/remotes/*.reflogExpireUnreachable=never",
+                ],
+                [1, 2],
+            ),
+            (
+                vec![
+                    "gc.reflogExpireUnreachable=never",
+                    "gc.refs/remotes/*.reflogExpire=never",
+                ],
+                [1, 2],
+            ),
+            (
+                vec![
+                    "gc.reflogExpire=never",
+                    "gc.reflogExpireUnreachable=never",
+                    "gc.refs/remotes/*.reflogExpire=all",
+                ],
+                [1, 2],
+            ),
+            (
+                vec![
+                    "gc.reflogExpire=never",
+                    "gc.refs/remotes/*.reflogExpire=all",
+                ],
+                [0, 0],
+            ),
+        ] {
+            let mut outcomes = Vec::new();
+            for native in [false, true] {
+                let Some(temp) = fixture("sha1", backend)? else {
+                    break;
+                };
+                let root = temp.path();
+                let lost = text(git(root, &["commit-tree", "HEAD^{tree}", "-m", "lost"])?)?;
+                for (name, id) in [(current, "HEAD"), (moved, &lost), (moved, "HEAD")] {
+                    let out = git_command(root)
+                        .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+                        .args(["update-ref", "--create-reflog", name, id])
+                        .output()?;
+                    assert!(out.status.success(), "{out:?}");
+                }
+                let mut args = Vec::new();
+                for setting in &config {
+                    args.extend(["-c", *setting]);
+                }
+                args.extend(["gc", "--no-detach"]);
+                if native {
+                    ok(root, &args)?;
+                } else {
+                    git(root, &args)?;
+                }
+                let entries = |name| text(git(root, &["reflog", "show", "--format=%H", name])?);
+                outcomes.push([entries(current)?, entries(moved)?]);
+            }
+            if let [oracle, actual] = outcomes.as_slice() {
+                assert_eq!(oracle.each_ref().map(|s| s.lines().count()), expected);
+                assert_eq!(actual, oracle, "{backend} {config:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gc_matches_git_for_overlapping_reflog_rules() -> Result {
+    for backend in ["files", "reftable"] {
+        for specific_first in [true, false] {
+            let Some(temp) = fixture("sha1", backend)? else {
+                continue;
+            };
+            let root = temp.path();
+            let name = "refs/remotes/origin/topic";
+            git(root, &["update-ref", "--create-reflog", name, "HEAD"])?;
+            let narrow = "gc.refs/remotes/origin/*.reflogExpire=never";
+            let broad = "gc.refs/*.reflogExpire=all";
+            let (a, b) = if specific_first {
+                (narrow, broad)
+            } else {
+                (broad, narrow)
+            };
+            let decision = text(git(
+                root,
+                &[
+                    "-c",
+                    a,
+                    "-c",
+                    b,
+                    "reflog",
+                    "expire",
+                    "--dry-run",
+                    "--verbose",
+                    name,
+                ],
+            )?)?;
+            assert_eq!(decision.starts_with("keep"), specific_first, "{decision}");
+            ok(root, &["-c", a, "-c", b, "gc", "--no-detach"])?;
+            let entries = text(git(root, &["reflog", "show", "--format=%H", name])?)?;
+            assert_eq!(
+                entries.lines().count(),
+                usize::from(specific_first),
+                "{backend}: {a}, {b}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gc_honors_reflog_expiry_overrides_for_remote_tracking_refs() -> Result {
+    for backend in ["files", "reftable"] {
+        let Some(temp) = fixture("sha1", backend)? else {
+            continue;
+        };
+        let root = temp.path();
+        let name = "refs/remotes/origin/topic";
+        let lost = text(git(root, &["commit-tree", "HEAD^{tree}", "-m", "old tip"])?)?;
+        git(root, &["update-ref", "--create-reflog", name, &lost])?;
+        git(root, &["update-ref", name, "HEAD"])?;
+        git(root, &["config", "gc.reflogExpire", "all"])?;
+        git(root, &["config", "gc.reflogExpireUnreachable", "all"])?;
+        let logs = || text(git(root, &["reflog", "show", "--format=%H", name])?);
+        let before = logs()?;
+        assert_eq!(before.lines().count(), 2);
+        assert!(before.lines().any(|id| id == lost));
+        ok(
+            root,
+            &[
+                "-c",
+                "gc.reflogExpire=never",
+                "-c",
+                "gc.reflogExpireUnreachable=never",
+                "gc",
+                "--no-detach",
+            ],
+        )?;
+        assert_eq!(logs()?, before, "{backend}");
+        ok(root, &["gc", "--no-detach"])?;
+        assert!(logs()?.is_empty(), "{backend}");
+    }
+    Ok(())
+}
+
+#[test]
 fn gc_prune_cutoff_and_maintenance_tasks_keep_objects_addressable() -> Result {
     let Some(fixture) = fixture("sha1", "files")? else {
         return Ok(());

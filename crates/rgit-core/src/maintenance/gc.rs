@@ -410,9 +410,13 @@ fn reflog_options(repo: &Repository, now: i64) -> Result<ExpireOptions, Error> {
         all: true,
         ..ExpireOptions::default()
     };
-    let mut scoped = std::collections::BTreeMap::<Vec<u8>, Retention>::new();
+    // The first matching pattern wins. Repeated settings update that
+    // pattern's values without changing its position in the config stream.
+    let mut positions = std::collections::BTreeMap::new();
+    let overrides = crate::config_overrides();
     for entry in std::iter::once(repo.inner.config())
         .chain(repo.inner.worktree_config())
+        .chain(overrides.as_deref())
         .flat_map(config::Config::entries)
     {
         if entry.section.as_ref() != b"gc" {
@@ -429,7 +433,13 @@ fn reflog_options(repo: &Repository, now: i64) -> Result<ExpireOptions, Error> {
             .ok_or(Error::UnsupportedCapability("missing reflog expiry value"))?;
         let expiry = Expiry::parse(std::str::from_utf8(value).map_err(boxed)?, now)?;
         let retention = match &entry.subsection {
-            Some(name) => scoped.entry(name.to_vec()).or_default(),
+            Some(name) => {
+                let position = positions.entry(name).or_insert_with(|| {
+                    options.scoped.push((name.to_vec(), Retention::default()));
+                    options.scoped.len() - 1
+                });
+                &mut options.scoped[*position].1
+            }
             None => &mut options.configured,
         };
         if unreachable {
@@ -438,7 +448,6 @@ fn reflog_options(repo: &Repository, now: i64) -> Result<ExpireOptions, Error> {
             retention.expire = Some(expiry);
         }
     }
-    options.scoped = scoped.into_iter().collect();
     Ok(options)
 }
 

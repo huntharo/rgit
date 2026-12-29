@@ -1021,6 +1021,18 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/operational_parity.rs::index_v4_cross_reads_long_paths_flags_and_conflict_stages"
     },
+    "REQ-OBJ-1013": {
+      "statement": "Maintenance checks shared children and their expected kinds after the link cache fills and refuses walks beyond the pending or total work limit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/mod.rs::closure_checks_shared_children_past_the_cache_budget"
+    },
+    "REQ-OBJ-1014": {
+      "statement": "Discarding child lists from the reachability cache preserves bitmap bytes and reloads the discarded rows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/bitmap.rs::encoding_never_reloads_rows_the_inventory_already_decoded"
+    },
     "REQ-OBJ-407": {
       "statement": "Pack and MIDX v1 reachability bitmaps interoperate with C Git and produce the same object counts as the full walk.",
       "tier": "os_oracle",
@@ -13345,6 +13357,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_cached_applies_patch_the_named_index_like_git"
+    },
+    "REQ-WRITE-1017": {
+      "statement": "GC honors per-command reflog expiration overrides for remote-tracking refs without changing the configured policy for later runs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::gc_honors_reflog_expiry_overrides_for_remote_tracking_refs"
+    },
+    "REQ-WRITE-1018": {
+      "statement": "GC applies the first matching reflog policy in configuration order on files and reftable repositories, matching Git's expiry decisions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::gc_matches_git_for_overlapping_reflog_rules"
+    },
+    "REQ-WRITE-1019": {
+      "statement": "GC preserves the order of overlapping ref patterns when repeated settings update the retention of abandoned and current tips.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::gc_reflog_rules_match_ordered_retention_model"
+    },
+    "REQ-WRITE-1020": {
+      "statement": "A verified survivor tolerates changes to the allocated block count alone and refuses timestamp drift, disappearance and replacement before pin removal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/repack/recovery.rs::verified_survivor_distinguishes_allocation_drift_from_replacement"
+    },
+    "REQ-WRITE-1021": {
+      "statement": "GC matches Git for partially specified reflog rules and skips scoped expiry when both global cutoffs are disabled.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::gc_matches_git_for_partial_rules_and_disabled_global_expiry"
+    },
+    "REQ-WRITE-1022": {
+      "statement": "GC rejects over-budget commit graphs before repack or reflog expiry and accepts the exact limit for loose and packed merge parents.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::gc_preflights_commit_graph_parent_limit_before_repack"
+    },
+    "REQ-PERF-1026": {
+      "statement": "Creation entries with repeated direct tips incur commit reads bounded by distinct tips within one reflog expiry operation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::repeated_creation_tips_read_each_loose_commit_once_per_planner"
+    },
+    "REQ-PERF-1025": {
+      "statement": "GC bounds ancestry visits for creation logs of unchanged remote tips on shared history and checks ancestry after a tip moves.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::gc_remote_creation_logs_do_not_rewalk_shared_history"
     },
     "REQ-WRITE-1016": {
       "statement": "Seeded apply modes other than --cached refuse an alternate index before writing.",
