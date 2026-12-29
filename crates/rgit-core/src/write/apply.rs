@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
+    path::Path,
     sync::Arc,
 };
 
@@ -23,7 +24,7 @@ use super::{
 use crate::{
     Error, ObjectId, ObjectKind, Repository,
     filter::{self, Direction},
-    fsx::{Anchor, Kind},
+    fsx::{Anchor, Kind, Root},
     inspection::{store_corrupt, validate_path},
     patch_exchange::FilePatch,
     store::index::{IndexView, cache_tree::Cache},
@@ -226,6 +227,66 @@ impl Repository {
         guard.confirm_ownership()?;
         plan.publish(&local, None)?;
         Ok(rejected.into_keys().collect())
+    }
+
+    /// `apply --cached` on the index file that `GIT_INDEX_FILE` names, which
+    /// may lie anywhere. The repository's own index, worktree and apply
+    /// journal are not touched: new blobs are written first, then the file is
+    /// locked, compared with the image the patch was planned on and replaced
+    /// by one rename. A crash leaves the old or the new file. With `check`
+    /// nothing is written.
+    ///
+    /// A path that names the repository's own index takes the usual route.
+    pub fn apply_to_index_file(
+        &self,
+        patches: &[FilePatch],
+        index: &Path,
+        check: bool,
+    ) -> Result<(), Error> {
+        let leaf = index
+            .file_name()
+            .ok_or_else(|| Error::InvalidPath(index.as_os_str().as_encoded_bytes().to_vec()))?;
+        let name = leaf.as_encoded_bytes();
+        // `<name>.lock` is the lock of another index beside this one.
+        if name.ends_with(b".lock") {
+            return Err(Error::InvalidPath(name.to_vec()));
+        }
+        let parent = index
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        // The directory is resolved once, like a policy root. The file and
+        // its lock are then reached through the handle.
+        let root = Anchor::open(parent, Root::ExplicitDiff)?;
+        let own = self.git_dir_anchor()?;
+        let named = root.lstat(name)?;
+        if (root.id()? == own.id()? && name == b"index")
+            || named.is_some_and(|meta| {
+                own.lstat(b"index")
+                    .is_ok_and(|index| index.is_some_and(|index| index.id == meta.id))
+            })
+        {
+            return self.apply_patches(patches, ApplyTarget::Index, check);
+        }
+        if named.is_some_and(|meta| !matches!(meta.kind, Kind::File { .. })) {
+            return Err(Error::InvalidPath(name.to_vec()));
+        }
+        let _fsync = self.enter_fsync_policy()?;
+        let local = self.patch_repository()?;
+        local.preflight()?;
+        let plan = PatchPlan::prepare_at(
+            &local,
+            patches,
+            ApplyTarget::Index,
+            None,
+            None,
+            patches.iter().all(|p| p.old.is_some() && p.old == p.new),
+            Some((&root, name)),
+        )?;
+        if check {
+            return Ok(());
+        }
+        plan.publish_index_file(&local, &root, name)
     }
 
     /// Encode an independent stage-zero index, without evaluating the hunks
@@ -461,8 +522,22 @@ impl PatchPlan {
         patches: &[FilePatch],
         target: ApplyTarget,
         expected: Option<&BTreeMap<Vec<u8>, Option<Leaf>>>,
+        rejected: Option<&mut BTreeMap<Vec<u8>, Vec<u8>>>,
+        same_paths: bool,
+    ) -> Result<Self, Error> {
+        Self::prepare_at(local, patches, target, expected, rejected, same_paths, None)
+    }
+
+    /// [`Self::prepare_expected`] on the index file `index_at` names instead
+    /// of the repository's own, as its directory and name.
+    fn prepare_at(
+        local: &LocalRepository,
+        patches: &[FilePatch],
+        target: ApplyTarget,
+        expected: Option<&BTreeMap<Vec<u8>, Option<Leaf>>>,
         mut rejected: Option<&mut BTreeMap<Vec<u8>, Vec<u8>>>,
         same_paths: bool,
+        index_at: Option<(&Anchor, &[u8])>,
     ) -> Result<Self, Error> {
         let hash = local.hash();
         let worktree = if matches!(target, ApplyTarget::Index) {
@@ -487,7 +562,8 @@ impl PatchPlan {
         let mut snapshot = if matches!(target, ApplyTarget::Worktree) {
             None
         } else {
-            Some(IndexSnapshot::read(&local.git)?)
+            let (root, name) = index_at.unwrap_or((&local.git, b"index"));
+            Some(IndexSnapshot::read_at(root, name)?)
         };
         let view = match &mut snapshot {
             Some(snapshot) if same_paths => snapshot.take_view(local)?,
@@ -1147,6 +1223,48 @@ impl PatchPlan {
         clear(local, guard.as_deref(), |current| {
             Ok(published == Some(current))
         })
+    }
+
+    /// Publish an index-only plan to the index file `name` in `root`. One
+    /// rename is the whole publication, so there is no journal to complete.
+    fn publish_index_file(
+        self,
+        local: &LocalRepository,
+        root: &Anchor,
+        name: &[u8],
+    ) -> Result<(), Error> {
+        if !self.before.is_empty() || !self.after.is_empty() {
+            return Err(Error::UnsupportedCapability(
+                "worktree changes with an alternate index",
+            ));
+        }
+        let Some((before, after)) = &self.index else {
+            return Ok(());
+        };
+        // Objects before names: the new index must not name a missing blob.
+        let mut installs = crate::write::object::WriteReader::default();
+        for leaf in self.staged.values() {
+            if let Some(data) = self.blobs.get(&leaf.oid)
+                && installs
+                    .install(&local.common, local.hash(), ObjectKind::Blob, data)?
+                    .oid()
+                    != leaf.oid
+            {
+                return Err(store_corrupt("Patch blob hash mismatch"));
+            }
+        }
+        super::failpoint("apply.index-file-before-lock")?;
+        let mut lock = LockFile::acquire_at(root, name, crate::fsx::FsyncComponent::Index)?;
+        // Compare under the lock with the image the plan was built on.
+        if read(root, name, INDEX_LIMIT)? != *before {
+            return Err(changed(name));
+        }
+        lock.write_all(after)?;
+        lock.sync_content()?;
+        super::failpoint("apply.index-file-locked")?;
+        lock.confirm_ownership()?;
+        lock.publish_synced()?;
+        super::failpoint("apply.index-file-published")
     }
 
     /// Stream the journal, borrowing each image instead of copying them all.
