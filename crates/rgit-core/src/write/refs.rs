@@ -36,6 +36,7 @@ pub(super) struct RefAnchors {
     pub(super) git: Anchor,
     pub(super) common: Anchor,
     objects: std::cell::OnceCell<Anchor>,
+    store_checked: std::cell::Cell<bool>,
     pub(super) reader: std::cell::RefCell<super::object::WriteReader>,
 }
 
@@ -46,7 +47,16 @@ impl RefAnchors {
             common: repo.common_anchor()?,
             reader: Default::default(),
             objects: Default::default(),
+            store_checked: std::cell::Cell::new(false),
         })
+    }
+
+    pub(super) fn check_object_store(&self) -> Result<(), Error> {
+        if !self.store_checked.get() {
+            super::object::check_object_store(&self.common)?;
+            self.store_checked.set(true);
+        }
+        Ok(())
     }
 
     pub(super) fn objects(&self) -> Result<&Anchor, Error> {
@@ -440,7 +450,7 @@ impl Repository {
         anchors: &RefAnchors,
         id: ObjectId,
     ) -> Result<(), Error> {
-        super::object::existing_loose(&anchors.common.sub(b"objects")?, &id).map(drop)
+        super::object::existing_loose(anchors.objects()?, &id).map(drop)
     }
 
     pub(super) fn ref_location(&self, name: &[u8]) -> Result<RefLocation, Error> {
@@ -555,14 +565,14 @@ impl Repository {
     /// path lookup); otherwise the packed store is asked, after the anchored
     /// pack check.
     pub(super) fn require_present(&self, anchors: &RefAnchors, id: ObjectId) -> Result<(), Error> {
-        let objects = anchors.common.sub(b"objects")?;
+        let objects = anchors.objects()?;
         let hex = id.to_hex().to_string();
         let loose = format!("{}/{}", &hex[..2], &hex[2..]);
         if matches!(objects.lstat(loose.as_bytes())?, Some(meta) if matches!(meta.kind, Kind::File { .. }))
         {
             return Ok(());
         }
-        super::object::check_object_store(&anchors.common)?;
+        anchors.check_object_store()?;
         if anchors.reader.borrow_mut().present(&anchors.common, id)? {
             Ok(())
         } else {
@@ -802,8 +812,19 @@ pub(super) fn read_loose(
     rel: &[u8],
     hash: HashKind,
 ) -> Result<Option<Loose>, Error> {
-    match anchor.lstat(rel)? {
-        None => return Ok(None),
+    read_loose_with_meta(anchor, rel, hash).map(|(loose, _)| loose)
+}
+
+/// Read the loose ref `rel` below `anchor` along with its `lstat` metadata.
+/// Absence is `(None, None)`; a directory is a D/F conflict; symlinks and
+/// special files are refused.
+pub(super) fn read_loose_with_meta(
+    anchor: &Anchor,
+    rel: &[u8],
+    hash: HashKind,
+) -> Result<(Option<Loose>, Option<crate::fsx::Meta>), Error> {
+    let meta = match anchor.lstat(rel)? {
+        None => return Ok((None, None)),
         Some(meta) if meta.kind == Kind::Dir => {
             return Err(Error::AlreadyExists(shown(anchor, rel)));
         }
@@ -812,14 +833,13 @@ pub(super) fn read_loose(
                 "symlink or special reference file",
             ));
         }
-        Some(_) => {}
-    }
+        Some(meta) => meta,
+    };
     let (mut file, _) = anchor.open_read(rel)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    parse_loose(&bytes, hash)
-        .map(Some)
-        .ok_or_else(|| corrupt("Malformed loose reference"))
+    let loose = parse_loose(&bytes, hash).ok_or_else(|| corrupt("Malformed loose reference"))?;
+    Ok((Some(loose), Some(meta)))
 }
 
 /// `packed-refs` of the common directory, read through its anchor.
