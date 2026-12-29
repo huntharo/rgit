@@ -34,6 +34,38 @@ enum Expr {
 }
 
 impl Expr {
+    /// A case-sensitive ASCII run in the outer concatenation must occur
+    /// on every matching line. Leave alternation, repetitions, assertions,
+    /// groups and case folding to the VM.
+    fn required_literal(&self) -> Option<Box<bstr::Finder<'static>>> {
+        let Self::Alternatives(branches) = self else {
+            return None;
+        };
+        let [Self::Sequence(terms)] = branches.as_slice() else {
+            return None;
+        };
+        let mut run = Vec::new();
+        let mut best = Vec::new();
+        for term in terms {
+            if let Self::Consume(class) = term
+                && !class.negated
+                && !class.fold
+                && let [Item::Char(c)] = class.items.as_slice()
+                && c.is_ascii()
+                && *c != '\n'
+            {
+                run.push(*c as u8);
+            } else {
+                if run.len() > best.len() {
+                    std::mem::swap(&mut best, &mut run);
+                }
+                run.clear();
+            }
+        }
+        let needle = if run.len() > best.len() { run } else { best };
+        (needle.len() >= 2).then(|| Box::new(bstr::Finder::new(&needle).into_owned()))
+    }
+
     fn width(&self) -> Option<usize> {
         match self {
             Self::Sequence(parts) => parts
@@ -223,6 +255,7 @@ pub(super) struct Regex {
     code: Vec<Inst>,
     start: usize,
     unicode: bool,
+    pub(super) required: Option<Box<bstr::Finder<'static>>>,
     pub(super) restart_window: usize,
 }
 
@@ -249,6 +282,7 @@ impl Regex {
             }
         }
         Ok(Self {
+            required: expr.required_literal(),
             restart_window: behind
                 .saturating_add(usize::from(boundary))
                 .saturating_mul(if unicode { 4 } else { 1 }),

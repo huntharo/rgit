@@ -335,7 +335,15 @@ impl Cursor<'_> {
             let line = match self.search {
                 Search::Never => return Ok(()),
                 Search::Perl(regex) => {
-                    let line = line_at(text, from, from);
+                    let at = if let Some(finder) = &regex.required {
+                        let Some(hit) = finder.find(&text[from..]) else {
+                            return Ok(());
+                        };
+                        from + hit
+                    } else {
+                        from
+                    };
+                    let line = line_at(text, from, at);
                     if regex
                         .find(&text[line.clone()], true, word, budget)?
                         .is_none()
@@ -849,6 +857,29 @@ mod tests {
                     "{pattern} {unit:?}: {small} {double} {large}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn perl_required_run_skips_unrelated_lines_but_still_checks_boundaries() -> Result<(), Error> {
+        let query = query(false, false, false);
+        let options = Options {
+            perl: true,
+            ..Options::default()
+        };
+        let patterns = [Search::compile_grep(br"\b\w+_init\b", &query, &options)?];
+        let mut matcher = Matcher::new(&query, &patterns, None);
+        for count in [10, 100, 1000] {
+            let mut text = b"unrelated code\n".repeat(count);
+            text.extend_from_slice(b"bad_init_more\n_init\nfoo_init()\nlast_init");
+            let mut budget = 4096;
+            let mut lines = matcher.lines(&text, &mut budget)?;
+            let mut found = Vec::new();
+            while let Some(line) = lines.next(&mut budget)? {
+                found.push(&text[line]);
+            }
+            assert_eq!(found, [b"foo_init()".as_slice(), b"last_init"]);
         }
         Ok(())
     }
