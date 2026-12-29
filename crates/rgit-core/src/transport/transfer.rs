@@ -2841,6 +2841,18 @@ fn receive(
                 None => quarantine.validate_with_fsck(hash, validation, cancel, plan.fsck),
             };
             match cancel.finish(validated) {
+                // A reference clone can have the advertised commit but
+                // lack a descendant. Retry from the complete local source
+                // without promising any alternate closure to the sender.
+                Err(error)
+                    if reference_clone
+                        && !plan.haves.is_empty()
+                        && super::quarantine::missing_dependency(&error) =>
+                {
+                    plan.haves.clear();
+                    prune = false;
+                    *ancestry.borrow_mut() = super::quarantine::Ancestry::new();
+                }
                 Err(error) if pruned && super::quarantine::missing_dependency(&error) => {
                     prune = false;
                     *ancestry.borrow_mut() = super::quarantine::Ancestry::new();

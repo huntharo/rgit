@@ -277,6 +277,19 @@ fn files_batch_update_ref_preserves_cas_df_fsync_and_abort() -> TestResult {
         let repo = Repository::discover(&repo_dir)?;
 
         // 1. D/F conflict against packed ref must be refused before any mutation.
+        let deep = format!("refs/heads/{}tip", "a/".repeat(8000));
+        assert!(
+            repo.transact_refs(
+                &[RefCommand::from(RefEdit {
+                    name: deep.into_bytes(),
+                    action: RefAction::Verify,
+                    expected: RefExpectation::MustNotExist
+                })],
+                &test_log(b"deep"),
+                || panic!("over-budget name reached prepare")
+            )
+            .is_err()
+        );
         let df_err = repo.transact_refs(
             &[RefCommand::from(RefEdit {
                 name: b"refs/heads/b00001/sub".to_vec(),
@@ -446,7 +459,7 @@ fn update_ref_prepared_failpoint_leaves_files_and_reftable_unchanged() -> TestRe
         let c1 = ObjectId::from_hex(std::env::var("RGIT_W13_FAILPOINT_C1")?.as_bytes())?;
         let c2 = ObjectId::from_hex(std::env::var("RGIT_W13_FAILPOINT_C2")?.as_bytes())?;
         let repo = Repository::discover_scripting(&repo_path)?;
-        let _ = repo.transact_refs(
+        let result = repo.transact_refs(
             &[
                 RefCommand::from(RefEdit {
                     name: b"refs/heads/b0000".to_vec(),
@@ -462,7 +475,22 @@ fn update_ref_prepared_failpoint_leaves_files_and_reftable_unchanged() -> TestRe
             &test_log(b"failpoint"),
             || Ok(true),
         );
-        return Err("failpoint did not trigger".into());
+        let Err(error) = result else {
+            return Err("prepare unexpectedly succeeded".into());
+        };
+        let mut cause: &(dyn std::error::Error + 'static) = &error;
+        loop {
+            if matches!(
+                cause.downcast_ref::<rgit_core::Error>(),
+                Some(rgit_core::Error::Injected("update-ref.prepared"))
+            ) {
+                return Ok(());
+            }
+            let Some(next) = cause.source() else {
+                return Err(error.into());
+            };
+            cause = next;
+        }
     }
 
     let backends: Vec<&str> = if supports_reftable(tmp.path()) {
@@ -499,7 +527,21 @@ fn update_ref_prepared_failpoint_leaves_files_and_reftable_unchanged() -> TestRe
             .env("RGIT_W13_FAILPOINT_C2", c2.to_string())
             .env("RGIT_FAILPOINT", "update-ref.prepared:error")
             .output()?;
-        assert!(!child.status.success(), "{backend}: {child:?}");
+        assert!(child.status.success(), "{backend}: {child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        let mut dirs = vec![repo_dir.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                assert!(
+                    !entry.file_name().to_string_lossy().ends_with(".lock"),
+                    "{entry:?}"
+                );
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
         assert_eq!(
             run_git(&repo_dir, &["rev-parse", "refs/heads/b0000"])?.trim(),
             c2.to_string()

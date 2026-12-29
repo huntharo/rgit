@@ -1285,6 +1285,9 @@ fn diff_tree(
     };
     let tree =
         |input: TreeDiffInput<'_>| -> Result<TreeDiff> { Ok(repo.diff_tree(input, &options)?) };
+    if args.mode.remerge_diff && (args.mode.shortstat || args.mode.summary) {
+        return Err("diff-tree --shortstat and --summary are unsupported for remerge diffs".into());
+    }
     if args.input.combined || args.input.cc || args.input.format.is_some() {
         let [commit] = args.input.revisions.as_slice() else {
             return Err("combined or formatted diff-tree requires one commit".into());
@@ -1292,6 +1295,11 @@ fn diff_tree(
         let rev = os_bytes(commit)?;
         let parents = repo.commit_parents(rev)?;
         let combined = (args.input.combined || args.input.cc) && parents.len() > 1;
+        if combined && (args.mode.shortstat || args.mode.summary) {
+            return Err(
+                "diff-tree --shortstat and --summary are unsupported for combined merges".into(),
+            );
+        }
         let mut listing = Vec::new();
         let changed = if combined && args.status.quiet {
             // The combined plumbing header survives --quiet, the records do not.

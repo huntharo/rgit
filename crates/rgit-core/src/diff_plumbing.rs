@@ -310,7 +310,7 @@ impl Repository {
         let prune = !similarity.copies_harder;
         let mut positions = None;
         if let Some((mut objects, root)) = baseline? {
-            if cached && prune && paths.is_empty() {
+            if cached && prune && paths.is_empty() && !objects.has_replacements() {
                 use crate::status::cache_tree::{CacheTree, head_view};
                 let cache = CacheTree::for_index(&index, hash)?;
                 let head = head_view(&mut objects, root, hash, &index, Some(&cache))?;

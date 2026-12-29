@@ -342,6 +342,45 @@ impl<'a> LockFile<'a> {
         Self::acquire_with_mode(anchor, rel, 0o666, component)
     }
 
+    /// Borrow an already opened parent but retain the same root-relative
+    /// publication checks and error reporting as a nested acquire_at.
+    pub(super) fn acquire_pooled(
+        root: &'a Anchor,
+        rel: &[u8],
+        held: &'a Anchor,
+    ) -> Result<Self, Error> {
+        let Some(slash) = rel.iter().rposition(|&b| b == b'/') else {
+            return Self::acquire_at(root, rel, FsyncComponent::Reference);
+        };
+        let mut lock = Self::acquire_at(held, &rel[slash + 1..], FsyncComponent::Reference)?;
+        if let Location::Anchored {
+            root: origin,
+            target_rel,
+            parent,
+            ..
+        } = &mut lock.location
+        {
+            *origin = root;
+            *target_rel = rel.to_vec();
+            *parent = Some((rel[..slash].to_vec(), held.id()?));
+        }
+        Ok(lock)
+    }
+
+    pub(super) fn confirm_deletion_parent(&self) -> Result<(), Error> {
+        if let Location::Anchored {
+            root, target_rel, ..
+        } = &self.location
+            && !self.parent_reachable_from_root()
+        {
+            return Err(Error::Other(Box::new(LockPublishedUnreachableError {
+                target: display(root, target_rel),
+                observed: None,
+            })));
+        }
+        Ok(())
+    }
+
     pub(super) fn acquire_shared(
         anchor: &'a Anchor,
         rel: &[u8],
@@ -2005,6 +2044,19 @@ mod tests {
             std::fs::rename(&original, &heads)?;
             Ok(())
         };
+
+        // A pooled lock must not publish into the moved directory either.
+        if anchored {
+            let held = anchor.sub(b"refs/heads")?;
+            let mut lock = LockFile::acquire_pooled(&anchor, b"refs/heads/main", &held)?;
+            lock.write_all(b"new")?;
+            let decoy = swap()?;
+            assert!(matches!(lock.commit(), Err(Error::Locked(_))));
+            assert_eq!(tree(&heads)?, decoy);
+            assert_eq!(std::fs::read(original.join("main"))?, b"old");
+            assert!(!original.join("main.lock").exists());
+            restore()?;
+        }
 
         // Commit after the swap.
         let mut lock =

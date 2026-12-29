@@ -638,20 +638,12 @@ fn merged(tables: &[RefTable], prefixes: &[&[u8]], drop_deletions: bool) -> Resu
         }
         return Ok(rows);
     }
-    let mut acc = RefRows::default();
-    for prefix in prefixes {
-        tables[0].collect(prefix, false, &mut acc)?;
-    }
-    let last = tables.len() - 1;
-    for (idx, table) in tables[1..].iter().enumerate() {
-        let mut next = RefRows::default();
-        for prefix in prefixes {
-            table.collect(prefix, false, &mut next)?;
-        }
-        let drop_now = drop_deletions && idx + 1 == last;
-        acc = RefRows::merge_sorted(&acc, &next, drop_now);
-    }
-    Ok(acc)
+    // Balanced merges copy each row at most once per level. Tombstones
+    // must survive until the final merge, including in the newer half.
+    let (older, newer) = tables.split_at(tables.len() / 2);
+    let older = merged(older, prefixes, false)?;
+    let newer = merged(newer, prefixes, false)?;
+    Ok(RefRows::merge_sorted(&older, &newer, drop_deletions))
 }
 
 impl RefTables {
@@ -703,6 +695,15 @@ impl RefTables {
         }
         let rows = self.rows(&[dir])?;
         Ok(rows.iter().next().map(|(name, _)| name.to_vec()))
+    }
+
+    // A restart search can only prove absence in a sorted block. Validate
+    // the immutable bytes once before using point reads for write preconditions.
+    pub(crate) fn validate_for_update(&self) -> Result<(), Error> {
+        for layer in &self.common {
+            super::file::decode(&layer.bytes)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn has_logs(&self) -> bool {
@@ -809,7 +810,7 @@ mod tests {
         }
     }
 
-    /// Random stacks of one to four tables with small and large blocks. The
+    /// Random stacks of up to 64 tables with small and large blocks. The
     /// complete decoder and merge are the oracle for listings and lookups.
     #[test]
     fn scans_agree_with_the_complete_decoder() -> Result<(), Error> {
@@ -830,7 +831,12 @@ mod tests {
                 .map(String::into_bytes)
                 .collect();
             let mut list = String::new();
-            for update in 1..=1 + next(&mut state) as u64 % 4 {
+            let layers = if seed == 0 {
+                64
+            } else {
+                1 + next(&mut state) as u64 % 4
+            };
+            for update in 1..=layers {
                 let keep = 1 + next(&mut state) % 4;
                 let mut refs: Vec<Entry> = Vec::new();
                 for key in &universe {
@@ -917,6 +923,58 @@ mod tests {
 
     /// Any flipped byte in a reference block gives an error or rows, never a
     /// panic, and truncation is always an error.
+    #[test]
+    fn write_preimage_rejects_unordered_keys_and_replans_a_stale_list() -> Result<(), Error> {
+        let tmp = tempfile::tempdir().map_err(crate::Error::from)?;
+        let dir = tmp.path().join("reftable");
+        std::fs::create_dir(&dir).map_err(crate::Error::from)?;
+        std::fs::write(dir.join("tables.list"), b"").map_err(crate::Error::from)?;
+        let stack = Stack::open(tmp.path(), Hash::Sha1)?;
+        let change = |name: &[u8]| crate::reftable::Change {
+            name: name.to_vec(),
+            expected: None,
+            value: RefValue::Direct(vec![1; 20]),
+        };
+        let (list, tables) = stack.ref_tables_with_list()?;
+        stack.update(
+            &[
+                change(b"refs/heads/a"),
+                change(b"refs/heads/y"),
+                change(b"refs/heads/z"),
+            ],
+            &[],
+        )?;
+        let mut called = false;
+        stack.update_scripting_observed(
+            &list,
+            &tables,
+            &[change(b"refs/heads/b")],
+            &[],
+            &[],
+            || {
+                called = true;
+                Ok(())
+            },
+        )?;
+        assert!(called);
+        let mut current = stack.ref_tables()?;
+        assert_eq!(current.rows(&[b"refs/heads/"])?.iter().count(), 4);
+        current.validate_for_update()?;
+        // Only the variable suffix bytes of these two non-restart keys differ.
+        let bytes = &mut current.common[0].bytes;
+        let y = bytes
+            .iter()
+            .position(|&b| b == b'y')
+            .ok_or(FormatError::Key)?;
+        let z = bytes
+            .iter()
+            .position(|&b| b == b'z')
+            .ok_or(FormatError::Key)?;
+        bytes.swap(y, z);
+        assert!(current.validate_for_update().is_err());
+        Ok(())
+    }
+
     #[test]
     fn damaged_tables_never_panic() -> Result<(), Error> {
         let refs = (0..40)

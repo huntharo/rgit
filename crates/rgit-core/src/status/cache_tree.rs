@@ -384,8 +384,12 @@ pub(crate) fn head_view(
 ) -> Result<HeadView, Error> {
     let mut view = HeadView::empty();
     let root_node = cache.filter(|cache| !cache.nodes.is_empty()).map(|_| 0);
-    let mut pending = vec![(Vec::new(), root, root_node)];
-    while let Some((directory, id, node)) = pending.pop() {
+    let mut pending = vec![(Vec::new(), root, root_node, 0)];
+    let mut visited = 0u32;
+    while let Some((directory, id, node, depth)) = pending.pop() {
+        if depth >= 128 {
+            return Err(Error::UnsupportedCapability("tree plumbing depth limit"));
+        }
         if let (Some(cache), Some(node)) = (cache, node)
             && let Some(range) = shared_range(cache, node, &directory, id, index)
             && !objects.is_replaced(id)?
@@ -405,6 +409,9 @@ pub(crate) fn head_view(
             _ => Vec::new(),
         };
         for row in decode_tree(&data, hash)? {
+            visited = visited
+                .checked_add(1)
+                .ok_or(Error::UnsupportedCapability("tree plumbing entry limit"))?;
             let path = crate::status::join(&directory, row.name);
             validate_path(&path)?;
             if row.mode == tree::TreeMode::Tree {
@@ -413,7 +420,7 @@ pub(crate) fn head_view(
                     .ok()
                     .and_then(|found| children.get(found))
                     .map(|&(_, child)| child);
-                pending.push((path, row.oid.into(), child));
+                pending.push((path, row.oid.into(), child, depth + 1));
             } else {
                 view.entries.push(IndexEntry {
                     path,

@@ -231,7 +231,41 @@ fn clone_borrows_only_a_complete_alternate() -> Result {
         git(root, &["commit", "-am", "changed"])?;
         let oid = String::from_utf8(git(root, &["rev-parse", "HEAD:file.txt"])?.stdout)?;
         let oid = oid.trim();
-        fs::remove_file(root.join(".git/objects").join(&oid[..2]).join(&oid[2..]))?;
+        let loose = Path::new(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--no-hardlinks",
+                "--no-checkout",
+                ".",
+                "partial",
+            ],
+        )?;
+        fs::remove_file(root.join("partial").join(&loose))?;
+        let transferred = rgit(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--no-checkout",
+                "--reference",
+                "partial",
+                ".",
+                "filled",
+            ],
+        )?;
+        assert!(transferred.status.success(), "{transferred:?}");
+        let filled = root.join("filled");
+        git(&filled, &["fsck", "--strict"])?;
+        // Without any alternate, the missing blob must still be readable.
+        fs::remove_file(filled.join(".git/objects/info/alternates"))?;
+        assert_eq!(
+            git(&filled, &["cat-file", "blob", oid])?.stdout,
+            b"another revision"
+        );
+        fs::remove_file(root.join(loose))?;
         let failed = rgit(
             root,
             &[
@@ -261,6 +295,66 @@ fn export_assigns_blob_marks_before_ordering_prefix_paths() -> Result {
         git(root, &["add", "-A"])?;
         git(root, &["commit", "-qm", "prefixes"])?;
         same(root, &["fast-export", "main"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn exported_ranges_roundtrip_surviving_parents_and_independent_roots() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = fixture(hash)?;
+        let root = dir.path();
+        git(root, &["branch", "base"])?;
+        fs::write(root.join("left"), "left")?;
+        git(root, &["add", "left"])?;
+        git(root, &["commit", "-qm", "left"])?;
+        git(root, &["checkout", "-qb", "side", "base"])?;
+        fs::write(root.join("side"), "side")?;
+        git(root, &["add", "side"])?;
+        git(root, &["commit", "-qm", "right"])?;
+        git(root, &["checkout", "-q", "main"])?;
+        git(root, &["merge", "-s", "ours", "-m", "merge", "side"])?;
+        for (range, count) in [("main^1..main", 1), ("base..main", 2)] {
+            let stream = rgit(root, &["fast-export", range])?;
+            assert!(stream.status.success(), "{stream:?}");
+            let dest = tempfile::tempdir()?;
+            let copy = dest.path();
+            git(copy, &["init", "-qb", "main", "--object-format", hash])?;
+            fs::write(copy.join("stream"), stream.stdout)?;
+            let imported = git_command(copy)
+                .args(["fast-import", "--quiet"])
+                .stdin(fs::File::open(copy.join("stream"))?)
+                .output()?;
+            assert!(imported.status.success(), "{imported:?}");
+            assert_eq!(
+                git(copy, &["rev-parse", "main^{tree}"])?.stdout,
+                git(root, &["rev-parse", "main^{tree}"])?.stdout
+            );
+            let parents =
+                String::from_utf8(git(copy, &["show", "-s", "--format=%P", "main"])?.stdout)?;
+            assert_eq!(parents.split_whitespace().count(), count);
+            for (i, parent) in parents.split_whitespace().enumerate() {
+                assert_eq!(
+                    git(copy, &["show", "-s", "--format=%P", parent])?.stdout,
+                    b"\n"
+                );
+                let source = if count == 2 && i == 0 {
+                    "main^1^{tree}"
+                } else {
+                    "side^{tree}"
+                };
+                assert_eq!(
+                    git(copy, &["rev-parse", &format!("{parent}^{{tree}}")])?.stdout,
+                    git(root, &["rev-parse", source])?.stdout
+                );
+            }
+        }
+        for mode in ["--cc", "-c", "--remerge-diff"] {
+            for flag in ["--shortstat", "--summary"] {
+                let out = rgit(root, &["diff-tree", mode, flag, "HEAD"])?;
+                assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+            }
+        }
     }
     Ok(())
 }

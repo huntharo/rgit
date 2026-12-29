@@ -1,8 +1,8 @@
 //! Verify independent incremental packs in parallel. Each worker keeps a
 //! pack's delta chains together and consumes exactly the bytes it checked.
 use super::{
-    BaseCache, Catalog, CatalogError, Error, ObjectDatabase, Oid, ReadSession, ResolvedBases,
-    add_scan_perf, odb_perf_counters, pack,
+    BaseCache, Catalog, CatalogError, Error, ObjectDatabase, Oid, ReadSession, add_scan_perf,
+    odb_perf_counters, pack,
 };
 use crate::store::bitmap;
 use std::collections::{BTreeSet, HashSet};
@@ -81,29 +81,34 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 return Ok(None);
             }
         }
-        let mut packs = Vec::with_capacity(count);
         for slot in 0..count {
-            let index = catalog.scan_index(slot)?;
-            let pack = catalog.open_pack(slot)?;
-            pack.verify()?;
-            let reader = pack.scan_reader()?;
-            packs.push(Catalog::single_pack(
-                &catalog.pack_dir,
-                catalog.hash,
-                index,
-                reader,
-            ));
+            catalog.open_pack(slot)?.verify()?;
         }
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4).min(count));
+        let dir = &catalog.pack_dir;
+        let hash = catalog.hash;
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            for group in packs.chunks_mut(count.div_ceil(workers)) {
+            for group in catalog.slots.chunks_mut(count.div_ceil(workers)) {
                 handles.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || {
                             let result = group
                                 .iter_mut()
-                                .map(|pack| Self::scan_batch(pack, batch))
+                                .map(|slot| {
+                                    // Only one cloned reader per worker at a time.
+                                    let index = slot
+                                        .index
+                                        .clone()
+                                        .ok_or(Error::Malformed("missing scan index"))?;
+                                    let reader = slot
+                                        .pack
+                                        .as_ref()
+                                        .ok_or(Error::Malformed("missing scan pack"))?
+                                        .scan_reader()?;
+                                    let mut local = Catalog::single_pack(dir, hash, index, reader);
+                                    Self::scan_batch(&mut local, batch)
+                                })
                                 .collect::<Result<Option<Vec<_>>, _>>();
                             (
                                 result,
@@ -114,29 +119,40 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         .map_err(Error::from)?,
                 );
             }
+            // Drain every worker before interpreting fallback or errors.
+            let results: Vec<_> = handles
+                .into_iter()
+                .map(|handle| {
+                    let (result, work, perf) = handle
+                        .join()
+                        .map_err(|_| Error::Malformed("pack scan worker failed"))?;
+                    crate::store::add_scan_work(&work);
+                    add_scan_perf(&perf);
+                    result
+                })
+                .collect();
             let mut chunks = Vec::with_capacity(count);
-            for handle in handles {
-                let (result, work, perf) = handle
-                    .join()
-                    .map_err(|_| Error::Malformed("pack scan worker failed"))?;
-                crate::store::add_scan_work(&work);
-                add_scan_perf(&perf);
-                let Some(group) = result? else {
-                    return Ok(None);
-                };
-                chunks.extend(group);
+            let mut complete = true;
+            for result in results {
+                match result? {
+                    Some(group) => chunks.extend(group),
+                    None => complete = false,
+                }
             }
-            Ok(Some(chunks))
+            Ok(complete.then_some(chunks))
         })
     }
 
     fn scan_batch(local: &mut Catalog, batch: Batch<'_>) -> Result<Option<Vec<u8>>, CatalogError> {
         let index = local.scan_index(0)?;
-        let mut bases = ResolvedBases::default();
+        let entries = index
+            .entries_in_pack_order()
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut bases = local.delta_cache(0, &entries)?;
         let mut bytes = Vec::new();
         let mut output = Vec::new();
-        for entry in index.entries_in_pack_order() {
-            let entry = entry?;
+        for entry in entries {
+            bases.current_offset = entry.offset;
             let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
             let record = local.open_pack(0)?.read_compressed(entry, &mut bytes)?;
             // Forward or external references need the general planner.

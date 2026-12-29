@@ -2388,7 +2388,7 @@ impl Checkout {
         };
         let mut verified = if plan.clean.len() + plan.write.len() >= threshold
             && db.local_only()
-            && !super::object::failpoint_active()
+            && (!super::object::failpoint_active() || batch_cut())
         {
             let mut ids: Vec<_> = [(&plan.clean, &input_rules), (&plan.write, &output_rules)]
                 .into_iter()
@@ -3334,9 +3334,10 @@ impl Checkout {
         // would dominate, so stage bounded batches in one lane.
         #[cfg(unix)]
         let one_lane = !pending.is_empty()
-            && !super::object::failpoint_active()
             && self.case_moves.is_empty()
-            && (pending.len() < 64 || donors.is_some_and(Donors::has_donor));
+            && (batch_cut()
+                || (!super::object::failpoint_active()
+                    && (pending.len() < 64 || donors.is_some_and(Donors::has_donor))));
         #[cfg(not(unix))]
         let one_lane = false;
         if one_lane {
@@ -3726,6 +3727,7 @@ impl Checkout {
                     parent.rename_noreplace(&temp.name, leaf)?;
                 }
                 temp.published = true;
+                failpoint("checkout.batch-published")?;
                 if self.stamps {
                     self.record_installed(path, installed_meta(before, parent.lstat(leaf)?));
                 }
@@ -4677,6 +4679,20 @@ fn checkout_workers<T: Sync>(
         }
         Ok(())
     })
+}
+
+// Other fault injection uses serial leaf publication. This cut specifically
+// exercises verified image retention and a partially installed batch.
+fn batch_cut() -> bool {
+    #[cfg(all(unix, feature = "failpoints", debug_assertions))]
+    {
+        std::env::var("RGIT_FAILPOINT")
+            .is_ok_and(|spec| spec.split(':').next() == Some("checkout.batch-published"))
+    }
+    #[cfg(not(all(unix, feature = "failpoints", debug_assertions)))]
+    {
+        false
+    }
 }
 
 // A staged file can pin a distinct parent too. Keep at least half

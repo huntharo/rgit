@@ -1872,7 +1872,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             return Err(Error::Malformed("object ID for this repository"));
         }
         if self.shards().contains(oid)
-            && self.db.borrow().objects.lstat(&loose_path(oid)?)?.is_some()
+            && self
+                .db
+                .borrow()
+                .objects
+                .lstat(&loose_path(oid)?)?
+                .is_some_and(|meta| matches!(meta.kind, Kind::File { .. }) && meta.len > 0)
         {
             return Ok(true);
         }
@@ -5930,6 +5935,93 @@ mod tests {
 
     /// A reference delta can name a base in another pack, and a chain can
     /// reach it from any batch. Both scans must visit every object.
+    // Also run with RLIMIT_NOFILE=128. Keeping a cloned reader per pack
+    // would exhaust the limit before the workers even started.
+    #[cfg(unix)]
+    #[test]
+    fn wave13_batch_many_small_packs() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let hash = HashKind::Sha1;
+        let mut ids = BTreeSet::new();
+        for i in 0..80 {
+            let rows = blob_rows(i * 16..(i + 1) * 16)?;
+            ids.extend(rows.iter().map(|row| row.0));
+            header_fixture(root.path(), hash, &rows)?;
+        }
+        let anchor = Anchor::open(root.path(), crate::fsx::Root::CommonDir)?;
+        let db = ObjectDatabase::open(&anchor, hash)?;
+        let mut catalog = Catalog::open(&db.objects, hash)?.ok_or("no catalog")?;
+        let chunks = ReadSession::<&ObjectDatabase>::pack_batches(
+            &mut catalog,
+            pack_batches::Batch::Reuse {
+                ids: &ids,
+                offsets: true,
+            },
+        )
+        .map_err(Error::from)?
+        .ok_or("unexpected fallback")?;
+        assert_eq!(chunks.len(), 80);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave13_batch_shared_large_base_and_forward_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hash = HashKind::Sha1;
+        for forward in [false, true] {
+            let root = tempfile::tempdir()?;
+            let mut rows = blob_rows(0..512)?;
+            let other = blob_rows(512..1024)?;
+            let base = vec![b'x'; 5 * 1024 * 1024];
+            let base_id = loose::object_id(hash, ObjectKind::Blob, &base)?;
+            let mut header = Vec::new();
+            pack::transfer::object_header(&mut header, 3, base.len());
+            rows[0] = (base_id, record(header, &base)?);
+            // REF_DELTA from 5 MiB to a four-byte literal.
+            for (n, row) in rows.iter_mut().enumerate().take(17).skip(1) {
+                let mut delta = vec![0x80, 0x80, 0xc0, 2, 4, 4];
+                delta.extend_from_slice(&(n as u32).to_be_bytes());
+                let mut header = vec![0x7a];
+                header.extend_from_slice(base_id.as_bytes());
+                row.1 = record(header, &delta)?;
+            }
+            if forward {
+                rows.swap(0, 1);
+            }
+            header_fixture(root.path(), hash, &rows)?;
+            let db = header_fixture(root.path(), hash, &other)?;
+            let mut catalog = Catalog::open(&db.objects, hash)?.ok_or("no catalog")?;
+            if catalog
+                .index(0)
+                .map_err(Error::from)?
+                .ok_or("no index")?
+                .find(base_id)?
+                .is_none()
+            {
+                catalog.slots.swap(0, 1);
+            }
+            let ids = rows.iter().chain(&other).map(|r| r.0).collect();
+            crate::store::reset_hotpath_counters();
+            let result = ReadSession::<&ObjectDatabase>::pack_batches(
+                &mut catalog,
+                pack_batches::Batch::Reuse {
+                    ids: &ids,
+                    offsets: true,
+                },
+            )
+            .map_err(Error::from)?;
+            assert_eq!(result.is_none(), forward);
+            let reads = crate::store::hotpath_counters().pack_record_reads;
+            if !forward {
+                assert_eq!(reads, 1024);
+            } else if std::thread::available_parallelism()?.get() > 1 {
+                assert_eq!(reads, 513, "first record plus the other worker's pack");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn fsck_scan_resolves_delta_bases_in_other_packs() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;

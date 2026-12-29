@@ -415,6 +415,7 @@ impl Repository {
         if !self.inner.settings().ignore_case && !stack.is_linked() {
             let (observed_list, tables) = stack.ref_tables_with_list().map_err(boxed)?;
             if !tables.has_logs() {
+                tables.validate_for_update().map_err(boxed)?;
                 let mut ref_cache: HashMap<Vec<u8>, Option<RefValue>> = HashMap::new();
                 let mut lookup_ref = |name: &[u8]| -> Result<Option<RefValue>, Error> {
                     if let Some(cached) = ref_cache.get(name) {
@@ -916,8 +917,9 @@ impl Repository {
                 head_lock.take()
             } else {
                 Some(lock_leaf_with_timeout(
+                    root(name),
+                    name,
                     parent_anchor,
-                    leaf,
                     ref_lock_timeout,
                 )?)
             };
@@ -963,10 +965,10 @@ impl Repository {
             };
             let log_lock = if edit.delete() && previous_log.is_some() {
                 let log_anchor = log_parent.ok_or(Error::Injected("missing log parent anchor"))?;
-                Some(LockFile::acquire_at(
+                Some(LockFile::acquire_pooled(
+                    root(name),
+                    &join(b"logs", name),
                     log_anchor,
-                    log_leaf,
-                    FsyncComponent::Reference,
                 )?)
             } else {
                 None
@@ -1100,6 +1102,7 @@ impl Repository {
                 lock.confirm_ownership()?;
                 if meta.is_some() {
                     parent_anchor.unlink(leaf)?;
+                    lock.confirm_deletion_parent()?;
                     if fsync_refs {
                         parent_anchor.sync_component(FsyncComponent::Reference)?;
                     }
@@ -1111,6 +1114,7 @@ impl Repository {
                     let log_anchor =
                         log_parent.ok_or(Error::Injected("missing log parent anchor"))?;
                     log_anchor.unlink(log_leaf)?;
+                    log_lock.confirm_deletion_parent()?;
                     if fsync_refs {
                         log_anchor.sync_component(FsyncComponent::Reference)?;
                     }
@@ -1119,7 +1123,6 @@ impl Repository {
                 let _ = name;
             }
         }
-        dirs.verify_published_dirs()?;
         Ok(true)
     }
 
@@ -1158,14 +1161,15 @@ fn is_per_worktree_ref(name: &[u8]) -> bool {
 }
 
 fn lock_leaf_with_timeout<'a>(
+    root: &'a Anchor,
+    name: &[u8],
     parent: &'a Anchor,
-    leaf: &[u8],
     limit: Duration,
 ) -> Result<LockFile<'a>, Error> {
     let start = Instant::now();
     let mut delay = Duration::from_millis(1);
     loop {
-        match LockFile::acquire_at(parent, leaf, FsyncComponent::Reference) {
+        match LockFile::acquire_pooled(root, name, parent) {
             Err(error @ Error::Locked(_)) => {
                 let remaining = limit.saturating_sub(start.elapsed());
                 if remaining.is_zero() {
@@ -1365,7 +1369,6 @@ enum DirSlot {
 struct DirPool<'a> {
     root: &'a Anchor,
     slots: HashMap<Vec<u8>, DirSlot>,
-    published_dirs: BTreeSet<Vec<u8>>,
 }
 
 impl<'a> DirPool<'a> {
@@ -1373,7 +1376,6 @@ impl<'a> DirPool<'a> {
         Self {
             root,
             slots: HashMap::new(),
-            published_dirs: BTreeSet::new(),
         }
     }
 
@@ -1381,43 +1383,56 @@ impl<'a> DirPool<'a> {
         if dir.is_empty() || self.slots.contains_key(dir) {
             return Ok(());
         }
-        let (parent, leaf) = split_parent(dir);
-        if !parent.is_empty() {
-            self.resolve_dir(parent)?;
-            match self.slots.get(parent) {
-                Some(DirSlot::Absent(shallowest)) => {
-                    let s = shallowest.clone();
-                    self.slots.insert(dir.to_vec(), DirSlot::Absent(s));
-                    return Ok(());
+        // Keep both stack use and storage for cached prefixes bounded.
+        if dir.len() > 4096 || dir.iter().filter(|&&b| b == b'/').count() >= 128 {
+            return Err(Error::UnsupportedCapability("reference directory limit"));
+        }
+        let mut parent = &dir[..0];
+        let prefixes = dir
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'/')
+            .map(|(i, _)| &dir[..i]);
+        for prefix in prefixes.chain(std::iter::once(dir)) {
+            if !self.slots.contains_key(prefix) {
+                let anchor = if parent.is_empty() {
+                    self.root
+                } else {
+                    match self.slots.get(parent) {
+                        Some(DirSlot::Dir(anchor, _)) => anchor,
+                        _ => unreachable!("previous prefix was a directory"),
+                    }
+                };
+                let leaf = split_parent(prefix).1;
+                let slot = match anchor.lstat(leaf)? {
+                    None => DirSlot::Absent(prefix.to_vec()),
+                    Some(meta) if meta.kind == Kind::Dir => {
+                        let child = anchor.sub(leaf)?;
+                        let id = child.id()?;
+                        DirSlot::Dir(child, id)
+                    }
+                    Some(meta) => DirSlot::NotDir(prefix.to_vec(), meta.kind),
+                };
+                self.slots.insert(prefix.to_vec(), slot);
+            }
+            if prefix == dir {
+                break;
+            }
+            match self.slots.get(prefix) {
+                Some(DirSlot::Dir(..)) => parent = prefix,
+                Some(DirSlot::Absent(path)) => {
+                    self.slots
+                        .insert(dir.to_vec(), DirSlot::Absent(path.clone()));
+                    break;
                 }
-                Some(DirSlot::NotDir(obstructor, kind)) => {
-                    let o = obstructor.clone();
-                    let k = *kind;
-                    self.slots.insert(dir.to_vec(), DirSlot::NotDir(o, k));
-                    return Ok(());
+                Some(DirSlot::NotDir(path, kind)) => {
+                    self.slots
+                        .insert(dir.to_vec(), DirSlot::NotDir(path.clone(), *kind));
+                    break;
                 }
-                Some(DirSlot::Dir(..)) => {}
-                None => unreachable!("parent just resolved"),
+                None => unreachable!("prefix just resolved"),
             }
         }
-        let parent_anchor: &Anchor = if parent.is_empty() {
-            self.root
-        } else {
-            match self.slots.get(parent) {
-                Some(DirSlot::Dir(anchor, _)) => anchor,
-                _ => unreachable!("parent verified as Dir"),
-            }
-        };
-        let slot = match parent_anchor.lstat(leaf)? {
-            None => DirSlot::Absent(dir.to_vec()),
-            Some(meta) if meta.kind == Kind::Dir => {
-                let child = parent_anchor.sub(leaf)?;
-                let id = child.id()?;
-                DirSlot::Dir(child, id)
-            }
-            Some(meta) => DirSlot::NotDir(dir.to_vec(), meta.kind),
-        };
-        self.slots.insert(dir.to_vec(), slot);
         Ok(())
     }
 
@@ -1437,7 +1452,6 @@ impl<'a> DirPool<'a> {
             self.slots.remove(dir);
             self.resolve_dir(dir)?;
         }
-        self.published_dirs.insert(dir.to_vec());
         Ok(())
     }
 
@@ -1536,25 +1550,6 @@ impl<'a> DirPool<'a> {
                     }
                 }
                 DirSlot::Absent(_) | DirSlot::NotDir(..) => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn verify_published_dirs(&self) -> Result<(), Error> {
-        for path in &self.published_dirs {
-            if let Some(DirSlot::Dir(_, expected_id)) = self.slots.get(path) {
-                let ok = self
-                    .root
-                    .lstat(path)?
-                    .is_some_and(|m| m.kind == Kind::Dir && m.id == *expected_id);
-                if !ok {
-                    return Err(Error::Locked(
-                        self.root
-                            .display_path()
-                            .join(String::from_utf8_lossy(path).as_ref()),
-                    ));
-                }
             }
         }
         Ok(())
@@ -1665,11 +1660,6 @@ impl<'a> RefDirPools<'a> {
     fn verify_before_publish(&self) -> Result<(), Error> {
         self.common.verify_before_publish()?;
         self.git.verify_before_publish()
-    }
-
-    fn verify_published_dirs(&self) -> Result<(), Error> {
-        self.common.verify_published_dirs()?;
-        self.git.verify_published_dirs()
     }
 }
 

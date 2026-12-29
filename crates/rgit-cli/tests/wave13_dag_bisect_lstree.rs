@@ -178,3 +178,24 @@ fn equal_time_merge_keeps_parent_order_and_finishes_tag_distance() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn id_only_listing_rejects_directory_in_place_of_loose_blob() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = crate::support::fixture(hash)?;
+        let root = dir.path();
+        let oid = String::from_utf8(git(root, &["rev-parse", "HEAD:file.txt"])?.stdout)?;
+        let path = root
+            .join(".git/objects")
+            .join(&oid[..2])
+            .join(oid[2..].trim());
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(path)?;
+        let out = rgit(
+            root,
+            &["rev-list", "--objects", "--no-object-names", "HEAD"],
+        )?;
+        assert!(!out.status.success(), "{out:?}");
+    }
+    Ok(())
+}

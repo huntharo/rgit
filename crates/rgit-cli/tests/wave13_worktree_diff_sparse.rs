@@ -123,8 +123,29 @@ fn forced_updates_restore_dirty_files_across_batches() -> Result {
     ] {
         fs::write(root.join("f0"), b"x\n")?;
         fs::remove_file(root.join("f1"))?;
+        #[cfg(target_os = "linux")]
+        let (kept, linked, alias) = {
+            let alias = root.join("linked-copy");
+            fs::hard_link(root.join("f4"), &alias)?;
+            (
+                fs::File::open(root.join("f3"))?,
+                fs::File::open(root.join("f4"))?,
+                alias,
+            )
+        };
         let result = rgit(root, &args)?;
         assert!(result.status.success(), "{result:?}");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(kept.metadata()?.ino(), fs::metadata(root.join("f3"))?.ino());
+            assert_ne!(
+                linked.metadata()?.ino(),
+                fs::metadata(root.join("f4"))?.ino()
+            );
+            assert_eq!(linked.metadata()?.ino(), fs::metadata(&alias)?.ino());
+            fs::remove_file(alias)?;
+        }
         assert_eq!(fs::read(root.join("f0"))?, b"0\n");
         assert_eq!(fs::read(root.join("f1"))?, b"1\n");
         assert_eq!(
@@ -132,6 +153,46 @@ fn forced_updates_restore_dirty_files_across_batches() -> Result {
             git(root, &["show", "HEAD:f2"])?.stdout
         );
         assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+    }
+    #[cfg(all(target_os = "linux", feature = "failpoints", debug_assertions))]
+    {
+        // A retry of checkout recovers its journal instead of running a
+        // second forced projection. Exercise it separately from replacement.
+        git(root, &["branch", "base", "main^"])?;
+        for args in [
+            ["checkout", "-q", "-f", "base"],
+            ["reset", "-q", "--hard", "main"],
+        ] {
+            fs::write(root.join("f0"), b"x\n")?;
+            fs::remove_file(root.join("f1"))?;
+            let kept = fs::File::open(root.join("f3"))?;
+            use std::os::unix::fs::MetadataExt;
+            let cut = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("RGIT_FAILPOINT", "checkout.batch-published:error")
+                .output()?;
+            assert!(
+                !cut.status.success()
+                    && String::from_utf8_lossy(&cut.stderr).contains("checkout.batch-published"),
+                "{cut:?}"
+            );
+            assert_eq!(fs::read(root.join("f0"))?, b"0\n");
+            assert!(!root.join("f1").exists());
+            assert_eq!(kept.metadata()?.ino(), fs::metadata(root.join("f3"))?.ino());
+            let retry = rgit(root, &args)?;
+            assert!(retry.status.success(), "{retry:?}");
+            assert_eq!(fs::read(root.join("f1"))?, b"1\n");
+            assert_eq!(
+                fs::read(root.join("f2"))?,
+                git(root, &["show", "HEAD:f2"])?.stdout
+            );
+            assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+            assert!(!root.join(".git/checkout-projection.rgit").exists());
+        }
     }
     Ok(())
 }
@@ -159,5 +220,45 @@ fn clean_dry_run_keeps_tracked_aliases_and_switches_parents() -> Result {
         b"Would remove a/sub2/untracked\nWould remove aa/sub/untracked\n"
     );
     assert!(root.join("aa/sub/alias").exists());
+    Ok(())
+}
+
+#[test]
+fn cached_diff_checks_nested_replacements_and_tree_depth() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::create_dir(root.join("dir"))?;
+    fs::write(root.join("dir/file"), "original")?;
+    commit(root, "original")?;
+    fs::write(root.join("dir/file"), "modified")?;
+    commit(root, "modified")?;
+    git(root, &["replace", "HEAD:dir", "HEAD^:dir"])?;
+    let full = rgit(root, &["diff-index", "--cached", "HEAD"])?;
+    let scoped = rgit(root, &["diff-index", "--cached", "HEAD", "--", "dir/file"])?;
+    assert!(full.status.success() && scoped.status.success() && !scoped.stdout.is_empty());
+    assert_eq!(full.stdout, scoped.stdout);
+    git(root, &["replace", "-d", "HEAD:dir"])?;
+    // Keep the deep tree entirely in the object store, including on Windows.
+    let blob = String::from_utf8(git(root, &["rev-parse", "HEAD:dir/file"])?.stdout)?;
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            blob.trim(),
+            &format!("{}file", "d/".repeat(129)),
+        ],
+    )?;
+    let deep = String::from_utf8(git(root, &["write-tree"])?.stdout)?;
+    git(root, &["read-tree", "--empty"])?;
+    let out = rgit(root, &["diff-index", "--cached", deep.trim()])?;
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("tree plumbing depth limit"),
+        "{out:?}"
+    );
     Ok(())
 }

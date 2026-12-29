@@ -141,6 +141,7 @@ impl Repository {
             emitted: BTreeMap::new(),
             omitted: BTreeSet::new(),
             tags: BTreeMap::new(),
+            stream_started: false,
             single_tip: if tips.len() == 1 {
                 tips.values().next().copied()
             } else {
@@ -218,6 +219,7 @@ struct Exporter<'a> {
     omitted: BTreeSet<Oid>,
     tags: BTreeMap<Oid, Vec<u8>>,
     single_tip: Option<Oid>,
+    stream_started: bool,
     anonymous: Option<super::anonymize::Anonymizer>,
     work: usize,
 }
@@ -389,6 +391,7 @@ impl Exporter<'_> {
         base: Option<Oid>,
         current: Oid,
         base_emitted: bool,
+        full_snapshot: bool,
     ) -> Result<TreeDelta, Error> {
         let mut delta = TreeDelta::default();
         let mut pending = vec![(Vec::new(), [base, Some(current)])];
@@ -398,7 +401,7 @@ impl Exporter<'_> {
             // An emitted parent has already checked the paths and tree kinds
             // inherited unchanged by the child. Imported marks alone do not
             // establish that those trees were checked by this exporter.
-            if base_emitted && trees[0] == trees[1] {
+            if !full_snapshot && base_emitted && trees[0] == trees[1] {
                 continue;
             }
             let mut entries = BTreeMap::new();
@@ -437,7 +440,7 @@ impl Exporter<'_> {
                 validate_path(&path)?;
                 let [before, after] =
                     entries.map(|entry| entry.filter(|&(mode, _)| mode != 0o040000));
-                if before != after {
+                if before != after || full_snapshot && after.is_some() {
                     if let Some(after) = after {
                         delta.changed.insert(path.clone(), after);
                     } else {
@@ -485,9 +488,9 @@ impl Exporter<'_> {
             }
         }
         let first = parents
-            .first()
+            .iter()
             .copied()
-            .filter(|parent| !self.omitted.contains(&parent.oid()));
+            .find(|parent| !self.omitted.contains(&parent.oid()));
         let base = first
             .map(|parent| {
                 let parent = self.read.read(parent.oid())?;
@@ -495,7 +498,10 @@ impl Exporter<'_> {
             })
             .transpose()?;
         let base_emitted = first.is_some_and(|id| self.emitted.contains_key(&id.oid()));
-        let delta = self.tree_delta(base, object_tree, base_emitted)?;
+        // Git emits every current path when the original first parent
+        // was excluded. Still compute deletions relative to the actual from.
+        let full_snapshot = first.as_ref() != parents.first();
+        let delta = self.tree_delta(base, object_tree, base_emitted, full_snapshot)?;
         for &(mode, object) in delta.changed.values() {
             if mode == 0o160000 || self.options.no_data || self.known(object) {
                 continue;
@@ -535,11 +541,15 @@ impl Exporter<'_> {
         };
         let message = reencoded.as_deref().unwrap_or(message);
 
-        if parents.is_empty() || (first.is_none() && self.single_tip.is_none()) {
+        // Without a from directive fast-import inherits the current branch tip.
+        if first.is_none()
+            && (parents.is_empty() || self.single_tip.is_none() || self.stream_started)
+        {
             output.write_all(b"reset ")?;
             output.write_all(reference)?;
             output.write_all(b"\n")?;
         }
+        self.stream_started = true;
         let mark = self.new_mark(id, true)?;
         output.write_all(b"commit ")?;
         output.write_all(reference)?;
@@ -750,6 +760,7 @@ mod tests {
                 omitted: BTreeSet::new(),
                 tags: BTreeMap::new(),
                 single_tip: None,
+                stream_started: false,
                 work: 0,
             };
             let mut stream = Vec::new();

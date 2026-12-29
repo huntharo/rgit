@@ -328,7 +328,8 @@ impl Stack {
         let mut delta_bytes = table.as_ref().map(file::encode).transpose()?;
         let lock = self.lock(&dir)?;
         if read(&dir, LIST)? != observed_list {
-            return Err(Error::Conflict(LIST.to_vec()));
+            drop(lock);
+            return self.update_scripting(changes, logs, checks, false, before_publish);
         }
         check_lock(&dir, &lock)?;
         let Some(table) = table else {
