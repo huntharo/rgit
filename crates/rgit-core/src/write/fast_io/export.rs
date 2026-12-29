@@ -141,6 +141,11 @@ impl Repository {
             emitted: BTreeMap::new(),
             omitted: BTreeSet::new(),
             tags: BTreeMap::new(),
+            single_tip: if tips.len() == 1 {
+                tips.values().next().copied()
+            } else {
+                None
+            },
             options,
             anonymous: options.anonymize.then(Default::default),
             work: 0,
@@ -180,6 +185,14 @@ impl Repository {
             {
                 continue;
             }
+            // A commit command already sets the stream ref. Multi-tip
+            // exports share it and still need their final resets.
+            if exporter.single_tip == Some(*id)
+                && exporter.emitted.contains_key(id)
+                && exporter.read.read(*id)?.kind == ObjectKind::Commit
+            {
+                continue;
+            }
             let reference = exporter.spelling(*id)?;
             output.write_all(b"reset ")?;
             if let Some(anonymous) = &mut exporter.anonymous {
@@ -204,6 +217,7 @@ struct Exporter<'a> {
     last_mark: u32,
     omitted: BTreeSet<Oid>,
     tags: BTreeMap<Oid, Vec<u8>>,
+    single_tip: Option<Oid>,
     anonymous: Option<super::anonymize::Anonymizer>,
     work: usize,
 }
@@ -336,6 +350,7 @@ impl Exporter<'_> {
             } else {
                 write_data(output, data)?;
             }
+            output.write_all(b"\n")?;
         }
         Ok(())
     }
@@ -363,9 +378,9 @@ impl Exporter<'_> {
 
     fn path(&mut self, output: &mut impl Write, name: &[u8]) -> Result<(), Error> {
         if let Some(anonymous) = &mut self.anonymous {
-            write_path(output, &anonymous.path(name)?)
+            write_path(output, &anonymous.path(name)?, true)
         } else {
-            write_path(output, name)
+            write_path(output, name, false)
         }
     }
 
@@ -460,44 +475,15 @@ impl Exporter<'_> {
             let (key, value) = split_once(header, b' ')
                 .ok_or_else(|| invalid("invalid fast-export commit header"))?;
             match key {
-                b"tree" | b"parent" => {}
                 b"author" => author = Some(value),
                 b"committer" => committer = Some(value),
                 b"encoding" => encoding = Some(value),
-                b"gpgsig" | b"gpgsig-sha256" | b"" => {}
-                _ => {
-                    return Err(Error::UnsupportedCapability(
-                        "fast-export extra commit headers",
-                    ));
-                }
+                // Fast-export strips commit signatures, mergetags and
+                // other extension headers, including their space-prefixed
+                // continuations. Signed-tag policy applies to tag objects.
+                _ => {}
             }
         }
-        // No original encoding header or payload survives anonymization.
-        let encoding = encoding.filter(|_| self.anonymous.is_none());
-        let (encoding, reencoded) = match (encoding, self.options.reencode) {
-            (None, _) => (None, None),
-            (Some(encoding), Reencode::No) => (Some(encoding), None),
-            (Some(_), Reencode::Abort) => {
-                return Err(invalid("fast-export commit has an encoding header"));
-            }
-            (Some(encoding), Reencode::Yes) if encoding.eq_ignore_ascii_case(b"UTF-8") => {
-                std::str::from_utf8(message)
-                    .map_err(|_| invalid("invalid UTF-8 commit message"))?;
-                (None, None)
-            }
-            (Some(encoding), Reencode::Yes)
-                if encoding.eq_ignore_ascii_case(b"ISO-8859-1")
-                    || encoding.eq_ignore_ascii_case(b"latin1") =>
-            {
-                let utf8: String = message.iter().map(|&byte| char::from(byte)).collect();
-                (None, Some(utf8.into_bytes()))
-            }
-            (Some(_), Reencode::Yes) => {
-                return Err(Error::UnsupportedCapability("fast-export commit encoding"));
-            }
-        };
-        let message = reencoded.as_deref().unwrap_or(message);
-
         let first = parents
             .first()
             .copied()
@@ -520,7 +506,36 @@ impl Exporter<'_> {
             }
             self.blob(object, &data.data, output)?;
         }
-        if first.is_none() {
+        // No original encoding header or payload survives anonymization.
+        let encoding = encoding.filter(|_| self.anonymous.is_none());
+        let (encoding, reencoded) = match (encoding, self.options.reencode) {
+            (None, _) => (None, None),
+            (Some(encoding), Reencode::No) => (Some(encoding), None),
+            (Some(encoding), Reencode::Abort) => {
+                return Err(Error::Other(format!(
+                    "encountered commit-specific encoding {} in commit {}; use --reencode=[yes|no] to handle it",
+                    String::from_utf8_lossy(encoding), ObjectId::from(id)
+                ).into()));
+            }
+            (Some(encoding), Reencode::Yes) if encoding.eq_ignore_ascii_case(b"UTF-8") => {
+                std::str::from_utf8(message)
+                    .map_err(|_| invalid("invalid UTF-8 commit message"))?;
+                (None, None)
+            }
+            (Some(encoding), Reencode::Yes)
+                if encoding.eq_ignore_ascii_case(b"ISO-8859-1")
+                    || encoding.eq_ignore_ascii_case(b"latin1") =>
+            {
+                let utf8: String = message.iter().map(|&byte| char::from(byte)).collect();
+                (None, Some(utf8.into_bytes()))
+            }
+            (Some(_), Reencode::Yes) => {
+                return Err(Error::UnsupportedCapability("fast-export commit encoding"));
+            }
+        };
+        let message = reencoded.as_deref().unwrap_or(message);
+
+        if parents.is_empty() || (first.is_none() && self.single_tip.is_none()) {
             output.write_all(b"reset ")?;
             output.write_all(reference)?;
             output.write_all(b"\n")?;
@@ -541,12 +556,13 @@ impl Exporter<'_> {
             write_field(output, b"encoding ", encoding)?;
         }
         self.message(output, message)?;
-        if let Some(first) = first {
-            writeln!(output, "from {}", self.spelling(first.oid())?)?;
-        }
-        for &parent in parents.iter().skip(1) {
+        // A range can omit the first parent of a merge. The first
+        // remaining parent starts the commit, even in that case.
+        let mut directive = "from";
+        for parent in parents {
             if !self.omitted.contains(&parent.oid()) {
-                writeln!(output, "merge {}", self.spelling(parent.oid())?)?;
+                writeln!(output, "{directive} {}", self.spelling(parent.oid())?)?;
+                directive = "merge";
             }
         }
         for name in delta.removed {
@@ -605,7 +621,15 @@ impl Exporter<'_> {
         self.tags.insert(id, full_ref);
         if let Some(offset) = super::signature_start(message) {
             match self.options.signed_tags {
-                SignedTags::Abort => return Err(invalid("fast-export encountered a signed tag")),
+                SignedTags::Abort => {
+                    return Err(Error::Other(
+                        format!(
+                            "encountered signed tag {}; use --signed-tags=<mode> to handle it",
+                            ObjectId::from(id)
+                        )
+                        .into(),
+                    ));
+                }
                 SignedTags::Strip | SignedTags::WarnStrip => {
                     if matches!(self.options.signed_tags, SignedTags::WarnStrip) {
                         writeln!(
@@ -626,13 +650,20 @@ impl Exporter<'_> {
                 SignedTags::Verbatim => {}
             }
         }
-        let mark = self.new_mark(id, true)?;
         write_field(output, b"tag ", name)?;
-        writeln!(output, "mark :{mark}\nfrom {}", self.spelling(target)?)?;
+        // A sole outer tag needs no mark. Retain marks for nested tags,
+        // shared tips and incremental streams that can refer back to them.
+        if self.single_tip != Some(id) || self.options.export_marks.is_some() {
+            let mark = self.new_mark(id, true)?;
+            writeln!(output, "mark :{mark}")?;
+        }
+        writeln!(output, "from {}", self.spelling(target)?)?;
         if let Some(tagger) = tagger {
             self.identity(output, b"tagger ", tagger)?;
         }
-        self.message(output, message)
+        self.message(output, message)?;
+        output.write_all(b"\n")?;
+        Ok(())
     }
 }
 
@@ -708,6 +739,7 @@ mod tests {
                 last_mark: 0,
                 omitted: BTreeSet::new(),
                 tags: BTreeMap::new(),
+                single_tip: None,
                 work: 0,
             };
             let mut stream = Vec::new();
