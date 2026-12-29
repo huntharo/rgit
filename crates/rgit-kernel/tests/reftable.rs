@@ -266,8 +266,6 @@ fn footer_objects_zero_allows_valid_object_id_len_and_rejects_invalid() -> Resul
             object_index: header.version.header_size() as u64,
             ..Sections::default()
         };
-        let mut bytes = header.encode()?;
-        bytes.extend_from_slice(&bad_index.encode(header).unwrap_or_default());
         assert_eq!(bad_index.encode(header), Err(Error::Position));
         // Non-zero `objects` still strictly requires `object_id_len` in `2..=max_id_len`.
         for invalid in [0u8, 1, max_id_len + 1, 32] {

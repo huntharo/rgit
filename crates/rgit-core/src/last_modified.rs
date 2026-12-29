@@ -304,13 +304,16 @@ impl Repository {
             .collect();
 
         let mut results = Vec::with_capacity(target_paths.len());
-        let mut heap = BinaryHeap::from([(tip_time, Reverse(tip))]);
+        // Equal timestamps retain discovery order, including the order of
+        // merge parents. Object IDs would give different ties for each hash.
+        let mut next = 0usize;
+        let mut heap = BinaryHeap::from([(tip_time, Reverse(next), tip)]);
         let mut pending = HashMap::<ObjectId, Vec<usize>>::new();
         pending.insert(tip, (0..target_paths.len()).collect());
 
         // Each path belongs to exactly one pending commit. Transfer it to
         // the first TREESAME parent, or emit it here if no parent matches.
-        while let Some((_, Reverse(cid))) = heap.pop() {
+        while let Some((_, _, cid)) = heap.pop() {
             let Some(mut active) = pending.remove(&cid) else {
                 continue;
             };
@@ -339,7 +342,8 @@ impl Repository {
                     )?;
                     if !same.is_empty() {
                         let entry = pending.entry(parent).or_insert_with(|| {
-                            heap.push((previous.time, Reverse(parent)));
+                            next += 1;
+                            heap.push((previous.time, Reverse(next), parent));
                             Vec::new()
                         });
                         entry.extend(same);

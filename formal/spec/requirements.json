@@ -3335,6 +3335,12 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/wave13_dag_bisect_lstree.rs::octopus_bisection_decodes_each_edge_a_bounded_number_of_times"
     },
+    "REQ-DAG-979": {
+      "statement": "An equal-time merge preserves parent discovery order in last-modified and Git 2.56.1 tag distance with and without a commit graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_dag_bisect_lstree.rs::equal_time_merge_keeps_parent_order_and_finishes_tag_distance"
+    },
     "REQ-DAG-928": {
       "statement": "Rev-list allow-promisor permits links from configured promisor packs and rejects unrelated absent blobs.",
       "tier": "os_oracle",
@@ -3612,6 +3618,12 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave13_pack_midx_transport.rs::export_extra_headers_and_signed_tags"
+    },
+    "REQ-DAG-980": {
+      "statement": "Fast-export assigns blob marks in byte order and emits longer modified names before their exact prefixes as in Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_pack_midx_transport.rs::export_assigns_blob_marks_before_ordering_prefix_paths"
     },
     "REQ-TRANSPORT-1000": {
       "statement": "Ordered receive visibility rules reject hidden updates before publication.",
@@ -13462,6 +13474,12 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/wave13_refs_reftable.rs::cgit_multiblock_tombstone_and_symbolic_reftables_interop"
+    },
+    "REQ-OBJ-1014": {
+      "statement": "Objectless reftable footers accept zero or a valid hash prefix width but reject an object index and out-of-range widths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/reftable.rs::footer_objects_zero_allows_valid_object_id_len_and_rejects_invalid"
     },
     "REQ-WRITE-1019": {
       "statement": "Batched files updates retain lock-time comparisons, directory conflicts, abort and fsync semantics.",

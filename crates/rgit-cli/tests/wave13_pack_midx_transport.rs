@@ -248,3 +248,19 @@ fn clone_borrows_only_a_complete_alternate() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn export_assigns_blob_marks_before_ordering_prefix_paths() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        for name in ["a", "a-", "ab", "abc", "abd", "b"] {
+            fs::write(root.join(name), name)?;
+        }
+        git(root, &["add", "-A"])?;
+        git(root, &["commit", "-qm", "prefixes"])?;
+        same(root, &["fast-export", "main"])?;
+    }
+    Ok(())
+}

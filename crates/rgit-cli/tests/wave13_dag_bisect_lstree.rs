@@ -136,3 +136,45 @@ fn bare_last_modified_keeps_git_order_for_paths_changed_together() -> Result {
     }
     Ok(())
 }
+
+/// Seed 130000. Both parents change a path in the same second. One side
+/// reaches the root while the other is still walking the tagged history.
+#[test]
+fn equal_time_merge_keeps_parent_order_and_finishes_tag_distance() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        for (path, value) in [
+            ("base", "start"),
+            ("a", "one"),
+            ("a", "two"),
+            ("a", "three"),
+        ] {
+            std::fs::write(root.join(path), value)?;
+            git(root, &["add", path])?;
+            git(root, &["commit", "-qm", value])?;
+        }
+        git(root, &["tag", "-a", "-m", "tag", "v1", "HEAD~1"])?;
+        git(root, &["checkout", "-qb", "side", "HEAD~3"])?;
+        std::fs::write(root.join("side"), b"branch")?;
+        git(root, &["add", "side"])?;
+        git(root, &["commit", "-qm", "branch"])?;
+        git(root, &["checkout", "-q", "main"])?;
+        git(root, &["merge", "-q", "--no-ff", "side", "-m", "merged"])?;
+        for graph in [false, true] {
+            if graph {
+                git(root, &["commit-graph", "write", "--reachable"])?;
+            }
+            let tip = git(root, &["rev-parse", "--short=12", "HEAD"])?;
+            let actual = rgit(root, &["describe", "--abbrev=12", "HEAD"])?;
+            assert_eq!(actual.stdout, [b"v1-3-g", tip.stdout.as_slice()].concat());
+            let args = ["last-modified", "-r", "HEAD"];
+            let oracle = git_command(root).args(args).output()?;
+            if oracle.status.success() {
+                assert_eq!(rgit(root, &args)?.stdout, oracle.stdout);
+            }
+        }
+    }
+    Ok(())
+}

@@ -595,6 +595,7 @@ impl Repository {
                     let found = nearest_in(
                         tip,
                         |pos| tags.contains_key(&graph.id(pos)),
+                        tags.len(),
                         limit,
                         |pos, parents| {
                             if (pos as usize) < rows.len() {
@@ -672,6 +673,7 @@ fn nearest_objects(
     nearest_in(
         id,
         |key| tags.contains_key(&key),
+        tags.len(),
         limit,
         |key, parents| {
             let node = walk.node(key)?;
@@ -687,11 +689,13 @@ fn nearest_objects(
 fn nearest_in<K: Copy + Ord + std::hash::Hash>(
     id: K,
     named: impl Fn(K) -> bool,
+    tag_count: usize,
     limit: usize,
     mut read: impl FnMut(K, Option<&mut Vec<K>>) -> Result<i64, Error>,
     budget: usize,
 ) -> Result<Option<(K, usize)>, Error> {
     let mut pending = BinaryHeap::from([(read(id, None)?, Reverse(0usize), id)]);
+    let mut sequence = 0usize;
     let mut seen = HashSet::from([id]);
     let mut processed = 0usize;
     // Number of pending commits reached from each candidate. Once the
@@ -705,7 +709,21 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
     // Carry the candidate bits to parents as commits are visited in date
     // order. With clock skew, a shared parent may have been visited before
     // its candidate was discovered. That visit contributes to the distance.
-    while let Some((_, _, id)) = pending.pop() {
+    while let Some((time, _, id)) = pending.pop() {
+        // Git 2.56 ends the candidate search once all names have been
+        // found. The next row starts the distance-only walk, behind other
+        // queued rows of the same date. A tagged branch can then reach a
+        // shared ancestor before that ancestor contributes to its distance.
+        if winner.is_none() && tag_count != 0 && candidates.len() == tag_count {
+            winner = candidates
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, covered))| Reverse(*covered))
+                .map(|(index, _)| index);
+            sequence += 1;
+            pending.push((time, Reverse(sequence), id));
+            continue;
+        }
         if processed == budget {
             return Ok(None);
         }
@@ -740,7 +758,8 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
             #[cfg(test)]
             tests::record_work(1);
             if seen.insert(parent) {
-                pending.push((read(parent, None)?, Reverse(seen.len()), parent));
+                sequence += 1;
+                pending.push((read(parent, None)?, Reverse(sequence), parent));
                 ancestors.insert(parent, 0);
             }
             if let Some(bits) = ancestors.get_mut(&parent) {

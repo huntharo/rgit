@@ -569,7 +569,17 @@ impl Exporter<'_> {
             output.write_all(b"D ")?;
             self.path(output, &name)?;
         }
-        for (name, (mode, object)) in delta.changed {
+        // Blob marks follow ordinary byte order. Git emits file commands
+        // with a longer path before its exact prefix (abc, ab, a). Keep
+        // deletions first so replacing a file with a directory round-trips.
+        let mut changes: Vec<_> = delta.changed.into_iter().collect();
+        changes.sort_unstable_by(|(a, _), (b, _)| {
+            let common = a.len().min(b.len());
+            a[..common]
+                .cmp(&b[..common])
+                .then_with(|| b.len().cmp(&a.len()))
+        });
+        for (name, (mode, object)) in changes {
             let reference = if mode == 0o160000 {
                 self.object_name(object)?
             } else {

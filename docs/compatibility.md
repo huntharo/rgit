@@ -748,7 +748,10 @@ command.
   output precedes the patch. Histogram diff reuses line IDs and match chains.
 - In bare repositories `last-modified` interprets paths from the repository
   root. Entries resolved at the same commit follow Git 2.56.1 path-table
-  order. `ls-tree -l` asks for object headers to obtain sizes. Plain
+  order. Equal-date merge parents keep discovery order. When `describe`
+  finds the last candidate, the next queued commit follows its same-date
+  peers for the remaining distance calculation.
+  `ls-tree -l` asks for object headers to obtain sizes. Plain
   `rev-list --objects --no-object-names` checks blob presence without
   inflating each payload. Neither listing verifies all object contents.
 - Bisect weights reuse topological runs between merges. Short first-parent
@@ -3936,6 +3939,9 @@ outside this surface.
 
 The exporter visits changed directories and skips identical subtrees already
 validated through an emitted parent. Changed paths share a bounded work budget.
+Blob marks follow byte order. For modifications, a path precedes its exact
+prefix. Deletions still come before modifications to preserve file-to-directory
+changes on import, so mixed command streams can differ in order from Git.
 
 Fast import stages payloads in a private directory feeding the native
 pack writer. Command lines have a 64 KiB ceiling, individual payloads a
