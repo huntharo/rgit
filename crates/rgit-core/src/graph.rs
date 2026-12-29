@@ -50,10 +50,16 @@ const PAINT_BATCH: usize = 32 * 1024;
 const PAINT_LANE: usize = 1024;
 const PAINT_LANES: usize = 6;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseOrder {
+    ByDate,
+    FirstPainted,
+}
+
 #[derive(Default)]
 struct Paint {
     slabs: Vec<Option<Box<[u8; 1024]>>>,
-    pending: BinaryHeap<(u64, i64, u32)>,
+    pending: BinaryHeap<(u64, i64, Reverse<usize>, u32)>,
     live: [usize; 2],
     rows: usize,
     links: usize,
@@ -107,8 +113,12 @@ impl Paint {
         }
         if *flags == 0 {
             charge(&mut self.rows, 1, "commits", limits.max_commits)?;
-            self.pending
-                .push((graph.unproven_generation(pos)?, graph.time(pos), pos));
+            self.pending.push((
+                graph.unproven_generation(pos)?,
+                graph.time(pos),
+                Reverse(self.rows),
+                pos,
+            ));
         }
         let next = *flags | bits;
         for (count, side) in self.live.iter_mut().zip([1, 2]) {
@@ -121,8 +131,8 @@ impl Paint {
     }
 
     // Strictly descending generations ensure all child colors arrive before
-    // a row is popped. The graph is still being verified, so give up on one
-    // that breaks this instead of counting a row twice. Covered rows must
+    // a row is popped. If a visited edge violates this order, give up
+    // instead of counting a row twice. Covered rows must
     // still propagate while both sides have live rows, or a redundant
     // older common ancestor might escape. Once either side runs out, all
     // further intersections are ancestors of an already collected base.
@@ -140,7 +150,7 @@ impl Paint {
         }
         let mut bases = Vec::new();
         while !self.live.contains(&0) {
-            let Some((_, _, pos)) = self.pending.pop() else {
+            let Some((_, _, _, pos)) = self.pending.pop() else {
                 return Ok(None);
             };
             let Some(slab) = &mut self.slabs[pos as usize / 1024] else {
@@ -230,7 +240,7 @@ pub(crate) fn symmetric_listing(
         let floor = graph.rank(candidate)?;
         while paint.live != [0, 0]
             && live(&paint)
-            && let Some(&(rank, _, pos)) = paint.pending.peek()
+            && let Some(&(rank, _, _, pos)) = paint.pending.peek()
             && rank >= floor
         {
             paint.pending.pop();
@@ -360,6 +370,7 @@ impl Repository {
         &self,
         roots: &[ObjectId],
         limits: GraphLimits,
+        order: BaseOrder,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         let common = self.common_anchor()?;
         if roots.len() < 2
@@ -383,7 +394,7 @@ impl Repository {
             &common.sub(b"objects")?,
             self.object_hash(),
             &[],
-            |graph, _| self.paint_graph(graph, roots, limits, &common),
+            |graph, _| self.paint_graph(graph, roots, limits, &common, order),
         ) {
             Ok(Some(walked)) => walked,
             Ok(None) => self.painted_bases_odb(&common, roots, limits),
@@ -400,6 +411,7 @@ impl Repository {
         roots: &[ObjectId],
         limits: GraphLimits,
         common: &crate::fsx::Anchor,
+        order: BaseOrder,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         // An internally consistent cache can still disagree with the ODB.
         // Verify only edges contributing to the answer, including for merge.
@@ -422,6 +434,7 @@ impl Repository {
         // Collect the rows the walk relies on and verify them in batches: their
         // commits are usually adjacent in a pack. No answer leaves this
         // function before every row behind it has been verified.
+        let fully_indexed = paint.rows == 0;
         let mut rows = Vec::new();
         let walked = paint.bases(graph, &seeds, limits, |pos, parents| {
             rows.push((pos, parents.to_vec()));
@@ -440,6 +453,18 @@ impl Repository {
         let Some(bases) = walked? else {
             return Ok(None);
         };
+        // For a single answer Git 2.56 prefers the first intersection
+        // in generation order. Reordering by committer date is specific
+        // to listing all bases. Only use this order for covered tips.
+        if order == BaseOrder::FirstPainted && fully_indexed {
+            return Ok(Some(
+                bases
+                    .first()
+                    .map(|&pos| ObjectId::from(graph.id(pos)))
+                    .into_iter()
+                    .collect(),
+            ));
+        }
         found.extend(bases.into_iter().map(|pos| ObjectId::from(graph.id(pos))));
         let mut dated = Vec::new();
         for id in found {
@@ -914,7 +939,7 @@ impl Repository {
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
         let roots = self.commit_ids(&[left, right])?;
-        if let Some(bases) = self.painted_bases(&roots, limits)? {
+        if let Some(bases) = self.painted_bases(&roots, limits, BaseOrder::ByDate)? {
             return Ok(bases);
         }
         let graph = self.commit_graph(&roots, limits)?;
@@ -1150,11 +1175,32 @@ impl Repository {
         left: ObjectId,
         right: ObjectId,
     ) -> Result<Vec<ObjectId>, Error> {
-        if let Some(bases) = self.painted_bases(&[left, right], GraphLimits::default())? {
+        if let Some(bases) =
+            self.painted_bases(&[left, right], GraphLimits::default(), BaseOrder::ByDate)?
+        {
             return Ok(bases);
         }
         let graph = self.commit_graph(&[left, right], GraphLimits::default())?;
         self.order_bases(&graph, graph.merge_bases()?)
+    }
+
+    /// Select one best common ancestor for plain two-tip merge-base.
+    /// This can differ from the first date-sorted result of `--all`.
+    pub fn merge_base(
+        &self,
+        left: &BStr,
+        right: &BStr,
+        limits: GraphLimits,
+    ) -> Result<Option<ObjectId>, Error> {
+        let roots = self.commit_ids(&[left, right])?;
+        let bases =
+            if let Some(bases) = self.painted_bases(&roots, limits, BaseOrder::FirstPainted)? {
+                bases
+            } else {
+                let graph = self.commit_graph(&roots, limits)?;
+                self.order_bases(&graph, graph.merge_bases()?)?
+            };
+        Ok(bases.into_iter().next())
     }
 
     /// Best common ancestors of `first` and a hypothetical merge of
@@ -1178,7 +1224,7 @@ impl Repository {
         roots: &[ObjectId],
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
-        if let Some(bases) = self.painted_bases(roots, limits)? {
+        if let Some(bases) = self.painted_bases(roots, limits, BaseOrder::ByDate)? {
             return Ok(bases);
         }
         let graph = self.commit_graph(roots, limits)?;
@@ -2448,7 +2494,7 @@ mod tests {
             Some(2)
         );
         assert_eq!(
-            repo.painted_bases(&repo.commit_ids(&tips)?, limits)?,
+            repo.painted_bases(&repo.commit_ids(&tips)?, limits, BaseOrder::ByDate)?,
             Some(vec![repo.commit_id(tips[1])?])
         );
         Ok(())

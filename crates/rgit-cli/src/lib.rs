@@ -3744,7 +3744,13 @@ fn run_command(
                 if others.is_empty() {
                     return Err("merge-base needs at least two commits".into());
                 }
-                repo.merge_bases_many(first, others, limits)?
+                if !args.all && others.len() == 1 {
+                    repo.merge_base(first, others[0], limits)?
+                        .into_iter()
+                        .collect()
+                } else {
+                    repo.merge_bases_many(first, others, limits)?
+                }
             };
             if bases.is_empty() {
                 return Ok(1);

@@ -11,7 +11,7 @@ use std::{io::Write, process::Stdio};
 
 #[test]
 fn bounded_windows_ignore_repository_depth() -> Result {
-    for n in [64, 128, 256] {
+    for n in [128, 256, 512] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         git(root, &["init", "-qb", "main"])?;
@@ -52,6 +52,25 @@ fn bounded_windows_ignore_repository_depth() -> Result {
         };
         let tips = [BStr::new(b"main"), BStr::new(b"side")];
         reset_hotpath_counters();
+        let base = repo
+            .merge_base(tips[0], tips[1], limits)?
+            .ok_or("missing base")?;
+        let work = hotpath_counters();
+        assert_eq!(
+            base.to_string().as_bytes(),
+            git(root, &["merge-base", "main", "side"])?
+                .stdout
+                .trim_ascii()
+        );
+        assert!(
+            work.odb_commit_reads <= 10 && work.pack_record_reads <= 12,
+            "{work:?}"
+        );
+        eprintln!(
+            "depth={n} merge-base reads={} records={}",
+            work.odb_commit_reads, work.pack_record_reads
+        );
+        reset_hotpath_counters();
         assert_eq!(repo.independent_commits(&tips, limits)?.len(), 2);
         let work = hotpath_counters();
         assert_eq!(work.odb_commit_reads, 0, "{work:?}");
@@ -69,21 +88,32 @@ fn bounded_windows_ignore_repository_depth() -> Result {
         let work = hotpath_counters();
         assert_eq!(work.odb_commit_reads, 0, "{work:?}");
         assert!((7..=8).contains(&work.graph_visited_nodes), "{work:?}");
-        for order in [Order::Topo, Order::Date, Order::AuthorDate] {
+        for (order, window) in [
+            (Order::Topo, 100),
+            (Order::Date, 20),
+            (Order::AuthorDate, 8),
+        ] {
             reset_hotpath_counters();
             let list = repo.rev_list(
                 &tips[..1],
                 &RevListOptions {
                     order,
-                    max_count: Some(8),
+                    max_count: Some(window),
                     ..Default::default()
                 },
-                limits,
+                GraphLimits {
+                    max_commits: window + 8,
+                    max_parent_links: window + 8,
+                },
             )?;
-            assert_eq!(list.commits.len(), 8);
+            assert_eq!(list.commits.len(), window);
             let work = hotpath_counters();
-            assert_eq!(work.graph_visited_nodes, 8, "{work:?}");
-            assert!(work.odb_commit_reads <= 10, "{work:?}");
+            assert_eq!(work.graph_visited_nodes, window, "{work:?}");
+            assert!(work.odb_commit_reads <= window + 2, "{work:?}");
+            eprintln!(
+                "depth={n} order={order:?} visited={} reads={}",
+                work.graph_visited_nodes, work.odb_commit_reads
+            );
         }
         reset_hotpath_counters();
         let (page, io) = rgit_core::measure_status_perf(|| {
@@ -119,6 +149,10 @@ fn bounded_windows_ignore_repository_depth() -> Result {
         assert_eq!(page?.len(), 1);
         assert!((2..=6).contains(&io.tree_reads), "{io:?}");
         let work = hotpath_counters();
+        eprintln!(
+            "depth={n} path visited={} trees={}",
+            work.graph_visited_nodes, io.tree_reads
+        );
         assert_eq!(work.graph_visited_nodes, 4, "{work:?}");
         assert!(work.odb_commit_reads <= 2, "{work:?}");
     }

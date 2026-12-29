@@ -3426,7 +3426,6 @@ mod tests {
     #[test]
     fn graph_walk_decodes_only_uncovered_commits() -> Result<(), Box<dyn std::error::Error>> {
         use crate::maintenance::{CommitGraphOptions, SplitStrategy};
-        // The largest size counts beside its graph's verification.
         for size in [16, 64, 256, 4608] {
             let dir = tempfile::tempdir()?;
             let (repo, ids) = merge_chain(dir.path(), size)?;

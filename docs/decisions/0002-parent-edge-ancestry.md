@@ -91,6 +91,12 @@ supersedes the whole-file loading and checksum rules above for these queries.
 The object walk remains the fallback for unavailable coverage and history
 overrides. Preserve caller limits and the merge-base parent comparisons.
 
+For two covered tips, plain `merge-base` returns the first best base in
+descending generation order, breaking ties by committer date and then
+insertion order. With skewed clocks this can differ from the first line
+of `--all`, which retains date order for presentation and virtual-base
+folding. Both modes check the expanded edges before returning.
+
 A covered symmetric range uses two queues over the same position flags.
 The generation queue settles contributions before the date queue displays
 a candidate. A common row and its ancestors are stale. Once no live row

@@ -118,6 +118,7 @@ fn unused_damage_is_for_verification_and_visited_damage_is_rejected() -> Result 
                 .ok_or("missing row")?)
         };
         let head = row("HEAD")?;
+        let interior = row("HEAD~1")?;
         let island = row("island")?;
         let query = ["rev-list", "--topo-order", "-n", "2", "HEAD"];
         let expected = git(root, &query)?.stdout;
@@ -136,12 +137,22 @@ fn unused_damage_is_for_verification_and_visited_damage_is_rejected() -> Result 
             );
             assert_eq!(rgit(root, &["fsck"])?.status.code(), Some(16));
         }
-        let mut bad = bytes.clone();
-        bad[parent(head)..parent(head) + 4].fill(0xff);
-        fs::write(&file, bad)?;
-        let page = rgit(root, &query)?;
-        assert!(page.status.success() && !page.stderr.is_empty(), "{page:?}");
-        assert_eq!(page.stdout, expected);
+        for at in [0, chunk(&bytes, b"OIDF")?, parent(head), parent(interior)] {
+            let mut bad = bytes.clone();
+            bad[at..at + 4].fill(0xff);
+            fs::write(&file, bad)?;
+            let page = rgit(root, &query)?;
+            assert!(
+                page.status.success() && !page.stderr.is_empty(),
+                "{hash} byte {at} {page:?}"
+            );
+            assert_eq!(page.stdout, expected);
+            let log = rgit(root, &["log", "--date-order", "-n", "3", "--format=%H"])?;
+            assert!(
+                !log.status.success() && log.stdout.is_empty(),
+                "{hash} byte {at} {log:?}"
+            );
+        }
         let mut bad = bytes.clone();
         let offset = chunk(&bytes, b"BIDX")? + 4 * head;
         bad[offset..offset + 4].fill(0xff);
@@ -212,6 +223,93 @@ fn seeded_order_and_symmetric_ranges() -> Result {
                 same(root, &["rev-list", "--left-right", &range])?;
             }
         }
+    }
+    Ok(())
+}
+
+fn skewed_graph(root: &Path, rows: &[(u32, &[usize])]) -> Result {
+    let mut input = Vec::new();
+    for (index, (date, parents)) in rows.iter().enumerate() {
+        let i = index + 1;
+        writeln!(
+            input,
+            "commit refs/heads/n{i}\nmark :{i}\ncommitter A <a@a> {} +0000\ndata 2\n{i:02}",
+            1700000000 + date
+        )?;
+        for (nth, parent) in parents.iter().enumerate() {
+            let edge = if nth == 0 { "from" } else { "merge" };
+            writeln!(input, "{edge} :{parent}")?;
+        }
+        writeln!(input)?;
+    }
+    import(root, &input)?;
+    Ok(())
+}
+
+#[test]
+fn single_base_prefers_generation_while_all_sorts_by_date() -> Result {
+    // Reduced from the criss-cross sweep (0x1114_0020). The root's
+    // clock runs ahead of both bases, so n4 has the higher rank in
+    // both generation formats despite its earlier committer date.
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        skewed_graph(
+            root,
+            &[
+                (90, &[]),
+                (65, &[1]),
+                (40, &[1]),
+                (30, &[3]),
+                (55, &[2, 4]),
+                (55, &[4, 2]),
+            ],
+        )?;
+        for version in ["1", "2"] {
+            git(root, &["config", "commitGraph.generationVersion", version])?;
+            git(root, &["commit-graph", "write", "--reachable"])?;
+            // Pin the single answer observed with Git 2.56. Older Git
+            // releases can select the first entry of --all instead.
+            assert_eq!(
+                rgit(root, &["merge-base", "n5", "n6"])?.stdout,
+                git(root, &["rev-parse", "n4"])?.stdout
+            );
+            same(root, &["merge-base", "--all", "n5", "n6"])?;
+            fs::remove_file(root.join(".git/objects/info/commit-graph"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn symmetric_count_excludes_common_tail_despite_clock_skew() -> Result {
+    // Seed 0x1114_0065. Both tips contain n10 and thus both roots.
+    // Only n12 and n2 are unique to the left and only n11 to the right.
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        skewed_graph(
+            root,
+            &[
+                (64, &[]),
+                (18, &[1]),
+                (42, &[]),
+                (55, &[3, 1]),
+                (27, &[4, 3]),
+                (8, &[5, 3]),
+                (50, &[6]),
+                (49, &[7]),
+                (61, &[8]),
+                (2, &[9]),
+                (37, &[10, 3]),
+                (59, &[10, 3, 2]),
+            ],
+        )?;
+        git(root, &["config", "commitGraph.generationVersion", "1"])?;
+        git(root, &["commit-graph", "write", "--reachable"])?;
+        let result = rgit(root, &["rev-list", "--left-right", "--count", "n12...n11"])?;
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"2\t1\n");
     }
     Ok(())
 }
