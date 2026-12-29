@@ -411,8 +411,10 @@ fn reflog_options(repo: &Repository, now: i64) -> Result<ExpireOptions, Error> {
         ..ExpireOptions::default()
     };
     let mut scoped = std::collections::BTreeMap::<Vec<u8>, Retention>::new();
+    let overrides = crate::config_overrides();
     for entry in std::iter::once(repo.inner.config())
         .chain(repo.inner.worktree_config())
+        .chain(overrides.as_deref())
         .flat_map(config::Config::entries)
     {
         if entry.section.as_ref() != b"gc" {

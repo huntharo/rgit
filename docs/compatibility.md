@@ -3149,6 +3149,11 @@ another worktree's private refs; rgit retains them.
   and invalid pack data remain hard errors.
 - GC traverses HEAD, refs, reflogs and the index, including sparse trees
   and linked worktrees on both ref backends when run from the main worktree.
+  Maintenance walks can process up to 268,435,456 roots and child links
+  combined across 16,777,216 objects. The pending stack and the retained
+  child lists each remain bounded at 67,108,864 entries. Wide histories
+  can exceed the cache budget because the walk still checks every child
+  and the bitmap writer rereads any discarded list from the object store.
   It removes reachable loose copies after
   verifying their packed replacements. Unreachable loose copies observe a
   14-day default grace period. `gc.pruneExpire` and `--prune` accept Git
@@ -3192,7 +3197,10 @@ another worktree's private refs; rgit retains them.
   and skips cleanup with `--no-prune` or `never`. It leaves sidecars, locks,
   symlinks and directories alone. Stop active writers before destructive
   maintenance, especially with `--prune=now`.
-- GC expires reflogs, packs direct files refs with peeled tag entries or
+- GC honors command-line overrides of `gc.reflogExpire` and
+  `gc.reflogExpireUnreachable` after repository and worktree configuration.
+  Set both to `never` to retain all entries under the global policy.
+  GC expires reflogs, packs direct files refs with peeled tag entries or
   compacts the main reftable stack, and writes the reachable commit-graph unless
   disabled by configuration. `--auto` runs in the foreground using
   `gc.auto` and `gc.autoPackLimit`. Linked reftable worktree logs contribute

@@ -1021,6 +1021,18 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/operational_parity.rs::index_v4_cross_reads_long_paths_flags_and_conflict_stages"
     },
+    "REQ-OBJ-1013": {
+      "statement": "Maintenance checks shared children and their expected kinds after the link cache fills and refuses walks beyond the pending or total work limit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/mod.rs::closure_checks_shared_children_past_the_cache_budget"
+    },
+    "REQ-OBJ-1014": {
+      "statement": "Discarding child lists from the reachability cache preserves bitmap bytes and reloads the discarded rows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/bitmap.rs::encoding_never_reloads_rows_the_inventory_already_decoded"
+    },
     "REQ-OBJ-407": {
       "statement": "Pack and MIDX v1 reachability bitmaps interoperate with C Git and produce the same object counts as the full walk.",
       "tier": "os_oracle",
@@ -13345,6 +13357,12 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_cached_applies_patch_the_named_index_like_git"
+    },
+    "REQ-WRITE-1017": {
+      "statement": "GC honors per-command reflog expiration overrides for remote-tracking refs without changing the configured policy for later runs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::gc_honors_reflog_expiry_overrides_for_remote_tracking_refs"
     },
     "REQ-WRITE-1016": {
       "statement": "Seeded apply modes other than --cached refuse an alternate index before writing.",

@@ -701,6 +701,41 @@ fn maintenance_lock_and_prefetch_preserve_reference_and_object_boundaries() -> R
 }
 
 #[test]
+fn gc_honors_reflog_expiry_overrides_for_remote_tracking_refs() -> Result {
+    for backend in ["files", "reftable"] {
+        let Some(temp) = fixture("sha1", backend)? else {
+            continue;
+        };
+        let root = temp.path();
+        let name = "refs/remotes/origin/topic";
+        let lost = text(git(root, &["commit-tree", "HEAD^{tree}", "-m", "old tip"])?)?;
+        git(root, &["update-ref", "--create-reflog", name, &lost])?;
+        git(root, &["update-ref", name, "HEAD"])?;
+        git(root, &["config", "gc.reflogExpire", "all"])?;
+        git(root, &["config", "gc.reflogExpireUnreachable", "all"])?;
+        let logs = || text(git(root, &["reflog", "show", "--format=%H", name])?);
+        let before = logs()?;
+        assert_eq!(before.lines().count(), 2);
+        assert!(before.lines().any(|id| id == lost));
+        ok(
+            root,
+            &[
+                "-c",
+                "gc.reflogExpire=never",
+                "-c",
+                "gc.reflogExpireUnreachable=never",
+                "gc",
+                "--no-detach",
+            ],
+        )?;
+        assert_eq!(logs()?, before, "{backend}");
+        ok(root, &["gc", "--no-detach"])?;
+        assert!(logs()?.is_empty(), "{backend}");
+    }
+    Ok(())
+}
+
+#[test]
 fn gc_prune_cutoff_and_maintenance_tasks_keep_objects_addressable() -> Result {
     let Some(fixture) = fixture("sha1", "files")? else {
         return Ok(());

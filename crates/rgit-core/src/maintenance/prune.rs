@@ -313,7 +313,7 @@ impl Storage<'_> {
                             return Err(crate::store::Error::Limit("promisor links").into());
                         }
                         if !read.contains_local(target)? {
-                            known.links.insert(target, (kind, Vec::new()));
+                            known.links.insert(target, (kind, Some(Vec::new())));
                         }
                     }
                 }
