@@ -833,6 +833,124 @@ fn stale_pin_retirement_has_no_cross_product() -> Result {
     Ok(())
 }
 
+#[test]
+fn gc_reflog_rules_match_ordered_retention_model() -> Result {
+    // One abandoned tip, then a move to an unrelated commit. Both log
+    // entries touch the abandoned tip. A third entry creates a fresh ref.
+    for seed in seeds(4)?.chain([6]) {
+        let mut rng = Rng(seed);
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let model = Model::new(root, rng.flip())?;
+        let stream = ["lost", "live"].map(|name| {
+            format!("commit refs/heads/{name}\ncommitter T <t@example.org> 1700000000 +0000\ndata 4\n{name}\n\n")
+        }).concat();
+        git(root, &["fast-import", "--quiet"], &stream)?;
+        let topic = "refs/remotes/origin/topic";
+        let fresh = "refs/remotes/origin/fresh";
+        for (name, tip) in [(topic, "lost"), (topic, "live"), (fresh, "live")] {
+            model.git(&["update-ref", "--create-reflog", name, tip])?;
+        }
+        model.git(&["update-ref", "-d", "refs/heads/lost"])?;
+        let logs = |name| -> Result<usize> {
+            Ok(model
+                .git(&["reflog", "show", "--format=%H", name])?
+                .lines()
+                .count())
+        };
+        assert_eq!((logs(topic)?, logs(fresh)?), (2, 1));
+        let mut rules = ["refs/*", "refs/remotes/*", "refs/remotes/origin/*"];
+        for i in (1..rules.len()).rev() {
+            rules.swap(i, rng.below(i + 1));
+        }
+        let mut args = Vec::new();
+        let mut expected = (false, false);
+        let repeats = std::array::from_fn::<_, 5, _>(|_| rng.pick(&rules));
+        for pattern in rules.into_iter().chain(repeats) {
+            let expire = rng.flip();
+            let unreachable = rng.flip();
+            if pattern == rules[0] {
+                expected = (expire, unreachable);
+            }
+            let time = |drop| if drop { "all" } else { "never" };
+            args.push(format!("gc.{pattern}.reflogExpire={}", time(expire)).into());
+            args.push(format!("gc.{pattern}.reflogExpireUnreachable={}", time(unreachable)).into());
+        }
+        let repo = Repository::discover(root)?;
+        Repository::with_config_overrides(&args, || repo.gc())??;
+        let (expire, unreachable) = expected;
+        assert_eq!(
+            (logs(topic)?, logs(fresh)?),
+            (
+                if expire || unreachable { 0 } else { 2 },
+                usize::from(!expire)
+            ),
+            "seed {seed}, rules {args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gc_remote_creation_logs_do_not_rewalk_shared_history() -> Result {
+    use crate::rev_list::REACHABILITY_WORK;
+    let mut samples = Vec::new();
+    for (depth, refs) in [(16, 8), (32, 8), (64, 8), (64, 16), (32, 16), (64, 32)] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let model = Model::new(root, false)?;
+        let mut stream = String::new();
+        for n in 0..depth {
+            stream += &format!(
+                "commit refs/heads/main\ncommitter T <t@example.org> {} +0000\ndata 1\nx\n\n",
+                1_700_000_000 + n
+            );
+        }
+        git(root, &["fast-import", "--quiet"], &stream)?;
+        let history = model.git(&["rev-list", "main"])?;
+        assert_eq!(history.lines().count(), depth);
+        let mut updates = String::new();
+        for (i, id) in history.lines().take(refs).enumerate() {
+            updates += &format!("create refs/remotes/origin/topic{i} {id}\n");
+        }
+        git(
+            root,
+            &["update-ref", "--create-reflog", "--stdin"],
+            &updates,
+        )?;
+        model.git(&["config", "gc.reflogExpire", "never"])?;
+        model.git(&["config", "gc.reflogExpireUnreachable", "all"])?;
+        let logs = || model.git(&["reflog", "show", "--all", "--format=%H %gD"]);
+        let before = logs()?;
+        assert_eq!(before.lines().count(), refs);
+        let repo = Repository::discover(root)?;
+        for pass in 0..2 {
+            REACHABILITY_WORK.set(0);
+            repo.gc()?;
+            let visits = REACHABILITY_WORK.get();
+            assert_eq!(logs()?, before);
+            samples.push((depth, refs, pass, visits));
+        }
+        // Moving a tip back one commit makes the original entry unreachable.
+        // This also witnesses that the counter sees a required walk.
+        let name = "refs/remotes/origin/topic0";
+        model.git(&["update-ref", name, "main~1"])?;
+        REACHABILITY_WORK.set(0);
+        repo.gc()?;
+        assert!(REACHABILITY_WORK.get() >= depth - 1);
+        assert!(model.git(&["reflog", "show", name])?.is_empty());
+        assert_eq!(logs()?.lines().count(), refs - 1);
+    }
+    eprintln!("(history, refs, pass, ancestry visits) {samples:?}");
+    for (depth, refs, pass, visits) in samples {
+        assert!(
+            visits <= depth + 2 * refs,
+            "{depth}/{refs} pass {pass}: {visits}"
+        );
+    }
+    Ok(())
+}
+
 /// Model a tree chain outside all refs. A surviving tree protects every
 /// descendant, even when an intermediate node occurs in a different pin.
 #[cfg(unix)]

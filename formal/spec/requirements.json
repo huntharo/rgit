@@ -13364,6 +13364,30 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::gc_honors_reflog_expiry_overrides_for_remote_tracking_refs"
     },
+    "REQ-WRITE-1018": {
+      "statement": "GC applies the first matching reflog policy in configuration order on files and reftable repositories, matching Git's expiry decisions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::gc_matches_git_for_overlapping_reflog_rules"
+    },
+    "REQ-WRITE-1019": {
+      "statement": "GC preserves the order of overlapping ref patterns when repeated settings update the retention of abandoned and current tips.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::gc_reflog_rules_match_ordered_retention_model"
+    },
+    "REQ-WRITE-1020": {
+      "statement": "A verified survivor tolerates changes to the allocated block count alone and refuses timestamp drift, disappearance and replacement before pin removal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/repack/recovery.rs::verified_survivor_distinguishes_allocation_drift_from_replacement"
+    },
+    "REQ-PERF-1025": {
+      "statement": "GC bounds ancestry visits for creation logs of unchanged remote tips on shared history and checks ancestry after a tip moves.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::gc_remote_creation_logs_do_not_rewalk_shared_history"
+    },
     "REQ-WRITE-1016": {
       "statement": "Seeded apply modes other than --cached refuse an alternate index before writing.",
       "tier": "os_oracle",

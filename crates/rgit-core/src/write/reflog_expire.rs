@@ -530,6 +530,20 @@ impl Planner<'_> {
             self.head_roots.as_ref()
         } else if let Some(root) = roots.first().copied() {
             if self.reach.as_ref().is_none_or(|(tip, _)| *tip != root) {
+                // Creation of a still-current branch names only its own tip.
+                // Validate the direct commit, without walking the same shared
+                // ancestry once per remote ref. Tags and missing tips still
+                // need the ordinary peeling and reachability rules.
+                if ends[0].is_null() && ends[1] == root {
+                    match self.reader.read(root.oid()) {
+                        Ok(object) if object.kind == ObjectKind::Commit => {
+                            self.walk.node(root)?;
+                            return Ok(false);
+                        }
+                        Ok(_) | Err(store::Error::MissingObject(_)) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
                 self.reach = Some((root, self.reached(roots)?));
             }
             self.reach.as_ref().map(|(_, reached)| reached)

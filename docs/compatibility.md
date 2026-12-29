@@ -3033,6 +3033,11 @@ standard error with C Git's wording.
 Reflog expiry accepts `never`, `all`, `now`, Unix and ISO dates, and
 relative time with `ago`. `gc.reflogExpire` and `gc.reflogExpireUnreachable`
 control the 90-day and 30-day defaults and support ref-pattern subsections.
+GC uses the first matching pattern in configuration order. Later settings
+for the same pattern replace the corresponding values in place. When a
+creation entry still points to the ref's current direct commit, expiry
+validates the tip without walking its entire ancestry. Moves to a different
+commit still require reachability checks.
 `--rewrite` links retained entries oldest first. `--updateref` sets a
 direct ref to the newest retained entry. Expiry does not move another
 worktree's detached HEAD. Files recovery after a log rename

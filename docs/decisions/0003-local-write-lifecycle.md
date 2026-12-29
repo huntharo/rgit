@@ -451,6 +451,10 @@ compare-and-unlink against writers ignoring those locks.
    the common-directory anchor as well as the pack directory below it.
    Coverage records one surviving pack per object and deduplicates those
    witnesses per source, avoiding repeated scans of unrelated permanent pins.
+   A verified replacement pack can release allocated blocks after publication.
+   Its physical block count is accounting data. Retirement still compares its
+   file identity, kind, logical length, modification and change times and
+   ownership. The source and marker checks retain the full original metadata.
    Unlink the marker and sync its directory before retiring the old index,
    pack and sidecars.
    If a new pin appears, leave the pack. A crash can leave redundant copies

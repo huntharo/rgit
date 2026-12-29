@@ -701,6 +701,50 @@ fn maintenance_lock_and_prefetch_preserve_reference_and_object_boundaries() -> R
 }
 
 #[test]
+fn gc_matches_git_for_overlapping_reflog_rules() -> Result {
+    for backend in ["files", "reftable"] {
+        for specific_first in [true, false] {
+            let Some(temp) = fixture("sha1", backend)? else {
+                continue;
+            };
+            let root = temp.path();
+            let name = "refs/remotes/origin/topic";
+            git(root, &["update-ref", "--create-reflog", name, "HEAD"])?;
+            let narrow = "gc.refs/remotes/origin/*.reflogExpire=never";
+            let broad = "gc.refs/*.reflogExpire=all";
+            let (a, b) = if specific_first {
+                (narrow, broad)
+            } else {
+                (broad, narrow)
+            };
+            let decision = text(git(
+                root,
+                &[
+                    "-c",
+                    a,
+                    "-c",
+                    b,
+                    "reflog",
+                    "expire",
+                    "--dry-run",
+                    "--verbose",
+                    name,
+                ],
+            )?)?;
+            assert_eq!(decision.starts_with("keep"), specific_first, "{decision}");
+            ok(root, &["-c", a, "-c", b, "gc", "--no-detach"])?;
+            let entries = text(git(root, &["reflog", "show", "--format=%H", name])?)?;
+            assert_eq!(
+                entries.lines().count(),
+                usize::from(specific_first),
+                "{backend}: {a}, {b}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn gc_honors_reflog_expiry_overrides_for_remote_tracking_refs() -> Result {
     for backend in ["files", "reftable"] {
         let Some(temp) = fixture("sha1", backend)? else {
