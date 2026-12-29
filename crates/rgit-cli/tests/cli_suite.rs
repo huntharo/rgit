@@ -227,6 +227,7 @@ mod wave12_hardening_mbt;
 mod wave12_hardening_scaling;
 mod wave12_stash_histogram_apply;
 mod wave13_dag_bisect_lstree;
+mod wave13_pack_midx_transport;
 mod wave13_worktree_diff_sparse;
 mod wave20b_audit;
 mod wave21_audit;
