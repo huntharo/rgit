@@ -852,6 +852,13 @@ impl InspectionObjects {
         })
     }
 
+    pub(crate) fn peel_tags(
+        &mut self,
+        id: ObjectId,
+    ) -> Result<(crate::store::Oid, crate::store::odb::Object), Error> {
+        Ok(self.packed.peel(id.oid(), None)?)
+    }
+
     pub(crate) fn head_commit(&mut self, repo: &Repository) -> Result<ObjectId, Error> {
         let refs = repo.inner.head_view()?;
         Ok(repo

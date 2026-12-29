@@ -2413,7 +2413,9 @@ impl Repository {
                 .resolve_name_only(name, &refs)?
                 .map(ObjectId::from))
         };
-        let mut reader = crate::store::odb::ReadSession::new(self.inner.object_database()?);
+        // Share a catalog for tag peeling and tip validation, keeping
+        // covered commits on the inspection path used by the fringe walk.
+        let mut reader = InspectionObjects::new(self, &self.common_anchor()?)?;
         let mut peeled = HashSet::new();
         let mut resolve_pos = |name: &[u8]| -> Result<Option<u32>, Error> {
             let Some(id) = resolve_id(name)? else {
@@ -2424,7 +2426,7 @@ impl Repository {
             }
             // An annotated release tag is not itself a graph row. Peel
             // only on a miss and check the crossing like an uncovered tip.
-            let (oid, object) = reader.peel(id.oid(), None)?;
+            let (oid, object) = reader.peel_tags(id)?;
             let Some(pos) = graph.position(oid) else {
                 return Ok(None);
             };
@@ -2483,9 +2485,9 @@ impl Repository {
         if !positive.is_empty() || !negative.is_empty() {
             for &pos in positive.iter().chain(&negative) {
                 if peeled.insert(pos) {
-                    let object = reader.read(graph.id(pos))?;
-                    if object.kind != ObjectKind::Commit.kernel()
-                        || !row_matches(graph, self.object_hash(), pos, &object.data)?
+                    let (kind, data) = reader.read(graph.id(pos).into())?;
+                    if kind != ObjectKind::Commit
+                        || !row_matches(graph, self.object_hash(), pos, &data)?
                     {
                         return Ok(None);
                     }
