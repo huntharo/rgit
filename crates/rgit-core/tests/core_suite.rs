@@ -70,6 +70,7 @@ mod wave13_refs_reftable;
 mod wave13_worktree_diff_sparse;
 mod wave14_dag_describe_ere;
 mod wave14_history_bloom_log;
+mod wave14_mega_renames;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;
