@@ -327,6 +327,11 @@ pub(crate) struct Clean {
     only_ignored: bool,
     #[arg(short = 'e', long)]
     exclude: Vec<OsString>,
+    /// Report errors only, not the paths removed or selected.
+    #[arg(short, long, overrides_with = "_no_quiet")]
+    quiet: bool,
+    #[arg(long = "no-quiet")]
+    _no_quiet: bool,
 }
 
 fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
@@ -694,14 +699,15 @@ fn run_action(
                     }
                 },
             )?;
-            for path in paths {
+            // `-q` still removes (or selects) every path and surfaces errors.
+            for path in paths.iter().filter(|_| !args.quiet) {
                 out.write_all(if args.dry_run {
                     b"Would remove "
                 } else {
                     b"Removing "
                 })?;
                 let relative = if prefix.is_empty() {
-                    &path
+                    &path[..]
                 } else {
                     &path[prefix.len() + 1..]
                 };
