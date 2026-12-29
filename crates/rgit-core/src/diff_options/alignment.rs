@@ -29,9 +29,15 @@ fn count_work(steps: usize) {
     WORK.set(WORK.get().saturating_add(steps));
 }
 
+/// Patience stops recursing between anchors at this depth.
 const MAX_DEPTH: usize = 24;
 const QUICK_DISTANCE: usize = 32;
+/// A line occurring more often than this in a range is never an anchor.
 const HISTOGRAM_OCCURRENCES: usize = 64;
+/// Histogram stays exact for this many scan steps on one pair of files.
+/// Git has no such bound. Past it the remaining ranges use the default
+/// search, so that a pathological input cannot stall.
+const HISTOGRAM_STEPS: usize = u32::MAX as usize;
 
 /// `--minimal` stays exact for this many search steps. Git has no such
 /// bound. Past it the default cost limits apply, so that a pathological
@@ -126,7 +132,11 @@ pub(crate) fn align_ids(
         }
         DiffAlgorithm::Patience | DiffAlgorithm::Histogram => {
             let mut ops = Vec::new();
-            let budget = (old.len() + new.len()).saturating_mul(32);
+            let budget = if kind == DiffAlgorithm::Histogram {
+                HISTOGRAM_STEPS
+            } else {
+                (old.len() + new.len()).saturating_mul(32)
+            };
             let mut scan_budget = budget;
             align_range(
                 Lines {
@@ -1044,6 +1054,64 @@ impl Lines<'_> {
 fn align_range(
     lines: Lines<'_>,
     kind: DiffAlgorithm,
+    beside: [bool; 2],
+    depth: usize,
+    budget: &mut usize,
+    ops: &mut Vec<DiffOp>,
+) {
+    if kind == DiffAlgorithm::Histogram {
+        histogram_ranges(lines, budget, ops);
+    } else {
+        patience_range(lines, beside, depth, budget, ops);
+    }
+}
+
+/// Split at the longest run of the rarest lines, then do the same on each
+/// side of it. Like Git, the recursion has no depth limit and never trims
+/// common ends: a file that repeats one line between its edits takes one
+/// level for each of them. Pending ranges are kept on the heap and are
+/// finished from left to right.
+fn histogram_ranges(lines: Lines<'_>, budget: &mut usize, ops: &mut Vec<DiffOp>) {
+    enum Step<'a> {
+        Range(Lines<'a>),
+        Equal(DiffOp),
+    }
+    let Some(mut index) = HistogramIndex::new(lines) else {
+        myers(lines, ops);
+        return;
+    };
+    let mut pending = vec![Step::Range(lines)];
+    while let Some(step) = pending.pop() {
+        let lines = match step {
+            Step::Range(lines) => lines,
+            Step::Equal(op) => {
+                ops.push(op);
+                continue;
+            }
+        };
+        if lines.old.is_empty() || lines.new.is_empty() {
+            ops.extend(lines.replacement());
+            continue;
+        }
+        let work = lines.old.len() + lines.new.len();
+        if work > *budget {
+            myers(lines, ops);
+            continue;
+        }
+        *budget -= work;
+        match index.longest(lines, budget) {
+            Some((x, y, length)) => {
+                pending.push(Step::Range(lines.tail(x + length, y + length)));
+                pending.push(Step::Equal(lines.tail(x, y).equal(length)));
+                pending.push(Step::Range(lines.sub(0, 0, x, y)));
+            }
+            None => myers(lines, ops),
+        }
+    }
+}
+
+fn patience_range(
+    lines: Lines<'_>,
     [trim_head, trim_tail]: [bool; 2],
     depth: usize,
     budget: &mut usize,
@@ -1060,8 +1128,8 @@ fn align_range(
     }
     *budget -= work;
     // Beside patience anchors, common lines join the anchor. Elsewhere they
-    // count towards what is unique or rare. A line that could join either
-    // anchor joins the later one.
+    // count towards what is unique. A line that could join either anchor
+    // joins the later one.
     let suffix = lines
         .old
         .iter()
@@ -1085,24 +1153,17 @@ fn align_range(
     if center.old.is_empty() || center.new.is_empty() {
         ops.extend(center.replacement());
     } else {
-        let anchors = if kind == DiffAlgorithm::Histogram {
-            histogram(center, budget).into_iter().collect()
-        } else {
-            patience(center)
-        };
+        let anchors = patience(center);
         if anchors.is_empty() {
             myers(center, ops);
         } else {
-            let patience = kind == DiffAlgorithm::Patience;
             let (mut a, mut b) = (0, 0);
             for (x, y, length) in anchors {
-                let beside = [patience, patience];
-                align_range(center.sub(a, b, x, y), kind, beside, depth + 1, budget, ops);
+                patience_range(center.sub(a, b, x, y), [true; 2], depth + 1, budget, ops);
                 ops.push(center.tail(x, y).equal(length));
                 (a, b) = (x + length, y + length);
             }
-            let beside = [patience, false];
-            align_range(center.tail(a, b), kind, beside, depth + 1, budget, ops);
+            patience_range(center.tail(a, b), [true, false], depth + 1, budget, ops);
         }
     }
     if suffix != 0 {
@@ -1239,56 +1300,109 @@ fn patience(lines: Lines<'_>) -> Vec<(usize, usize, usize)> {
     anchors
 }
 
-fn histogram(lines: Lines<'_>, budget: &mut usize) -> Option<(usize, usize, usize)> {
-    let mut positions: HashMap<_, (usize, Vec<usize>)> = HashMap::new();
-    for (a, &id) in lines.old.iter().enumerate() {
-        let (count, indices) = positions.entry(id).or_default();
-        *count += 1;
-        if *count <= HISTOGRAM_OCCURRENCES {
-            indices.push(a);
+/// The old lines of one range, listed by key. The tables cover the whole
+/// pair of files and are cleared range by range, so that building a range
+/// costs its own length and allocates nothing.
+struct HistogramIndex {
+    /// How often each key occurs among the old lines of the range.
+    count: Vec<u32>,
+    /// The first old line of each key, counted from one.
+    first: Vec<u32>,
+    /// For each old line, the next one with its key, counted from one.
+    next: Vec<u32>,
+    /// The position of the tables' first old line.
+    base: usize,
+}
+
+impl HistogramIndex {
+    /// `None` when a line number does not fit the tables.
+    fn new(lines: Lines<'_>) -> Option<Self> {
+        if lines.old.len() >= u32::MAX as usize {
+            return None;
         }
+        let keys = lines.old.iter().chain(lines.new).max()?;
+        Some(Self {
+            count: vec![0; *keys as usize + 1],
+            first: vec![0; *keys as usize + 1],
+            next: vec![0; lines.old.len()],
+            base: lines.a,
+        })
     }
-    let (mut best, mut rarity, mut length) = (None, HISTOGRAM_OCCURRENCES, 0);
-    // Neither side is searched again inside a region that already matched.
-    let mut next = 0;
-    while next < lines.new.len() {
-        let b = next;
-        next += 1;
-        let found = positions.get(&lines.new[b]);
-        let Some((count, indices)) = found.filter(|(count, _)| *count <= rarity) else {
-            continue;
-        };
-        let mut matched = 0;
-        for &a in indices {
-            if a < matched {
+
+    /// The longest common run among those whose rarest line is rarest, as
+    /// `(old, new, length)` within the range. Ties keep the first run in
+    /// new-file order, then in old-file order. `None` without a usable
+    /// run, or when the scan runs out of `budget`.
+    fn longest(&mut self, lines: Lines<'_>, budget: &mut usize) -> Option<(usize, usize, usize)> {
+        let origin = lines.a - self.base;
+        // Chain from the end, so that each key lists its lines in order.
+        for (a, &id) in lines.old.iter().enumerate().rev() {
+            let key = id as usize;
+            self.next[origin + a] = self.first[key];
+            self.first[key] = (a + 1) as u32;
+            self.count[key] = self.count[key].saturating_add(1);
+        }
+        let found = self.scan(lines, origin, budget);
+        for &id in lines.old {
+            self.first[id as usize] = 0;
+            self.count[id as usize] = 0;
+        }
+        found
+    }
+
+    fn scan(
+        &self,
+        lines: Lines<'_>,
+        origin: usize,
+        budget: &mut usize,
+    ) -> Option<(usize, usize, usize)> {
+        let count = |id: u32| self.count[id as usize] as usize;
+        // A line one past the limit is still tried: a rarer neighbour can
+        // make its run usable. A run that stays there is not an anchor.
+        let (mut best, mut rarity, mut length) = (None, HISTOGRAM_OCCURRENCES + 1, 0);
+        // Neither side is searched again inside a region that already matched.
+        let mut next = 0;
+        while next < lines.new.len() {
+            let b = next;
+            next += 1;
+            let occurrences = count(lines.new[b]);
+            if occurrences == 0 || occurrences > rarity {
                 continue;
             }
-            *budget = budget.checked_sub(1)?;
-            let mut start = 0;
-            let mut end = 1;
-            let mut rare = *count;
-            while start < a.min(b) && lines.old[a - start - 1] == lines.new[b - start - 1] {
+            let mut slot = self.first[lines.new[b] as usize] as usize;
+            while slot != 0 {
+                let a = slot - 1;
                 *budget = budget.checked_sub(1)?;
-                start += 1;
-                rare = rare.min(positions[&lines.old[a - start]].0);
-            }
-            while end < (lines.old.len() - a).min(lines.new.len() - b)
-                && lines.old[a + end] == lines.new[b + end]
-            {
-                *budget = budget.checked_sub(1)?;
-                rare = rare.min(positions[&lines.old[a + end]].0);
-                end += 1;
-            }
-            matched = a + end;
-            next = next.max(b + end);
-            if rare < rarity || start + end > length {
-                length = start + end;
-                rarity = rare;
-                best = Some((a - start, b - start, length));
+                let mut start = 0;
+                let mut end = 1;
+                let mut rare = occurrences;
+                while start < a.min(b) && lines.old[a - start - 1] == lines.new[b - start - 1] {
+                    *budget = budget.checked_sub(1)?;
+                    start += 1;
+                    rare = rare.min(count(lines.old[a - start]));
+                }
+                while end < (lines.old.len() - a).min(lines.new.len() - b)
+                    && lines.old[a + end] == lines.new[b + end]
+                {
+                    *budget = budget.checked_sub(1)?;
+                    rare = rare.min(count(lines.old[a + end]));
+                    end += 1;
+                }
+                next = next.max(b + end);
+                if rare < rarity || start + end > length {
+                    length = start + end;
+                    rarity = rare;
+                    best = Some((a - start, b - start, length));
+                }
+                // The run already covers its own repeats of this line.
+                slot = self.next[origin + a] as usize;
+                while slot != 0 && slot - 1 < a + end {
+                    slot = self.next[origin + slot - 1] as usize;
+                }
             }
         }
+        best.filter(|_| rarity <= HISTOGRAM_OCCURRENCES)
     }
-    best
 }
 
 /// Every expectation below was captured from C Git 2.56.0 running

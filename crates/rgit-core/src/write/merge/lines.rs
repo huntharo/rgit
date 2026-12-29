@@ -361,7 +361,6 @@ mod tests {
 
     #[test]
     fn repeated_line_retries_have_a_shared_linear_budget() {
-        let mut retried = false;
         for n in [24, 48, 96] {
             let a = "AXXX".repeat(n) + "XXAXX";
             let b = "AYYY".repeat(n) + "YYAYY";
@@ -375,9 +374,10 @@ mod tests {
             // The original alignment plus at most eight passes over both
             // inputs, including every sibling and all terminal slices.
             assert!((input..=9 * input).contains(&visits), "{input} -> {visits}");
-            // A sufficiently frequent anchor can be discarded altogether.
-            // Require a retry witness across the sweep, not at every size.
-            retried |= visits > input;
+            // This shape used to exhaust histogram's scan limit and need a
+            // retry. Histogram now finishes the scan (PWR-1128), so the
+            // first alignment may already pair every shared line. The
+            // budget holds with or without a retry.
             eprintln!("histogram lines={input} visits={visits}");
             let mut replay = left;
             for change in changes.into_iter().rev() {
@@ -385,7 +385,6 @@ mod tests {
             }
             assert_eq!(replay, right);
         }
-        assert!(retried, "no histogram retry exercised");
     }
 
     #[test]
