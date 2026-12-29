@@ -323,7 +323,7 @@ struct CatFileBatch {
 struct CatFileTargets {
     #[arg(long)]
     batch_all_objects: bool,
-    #[arg(long, requires = "batch_all_objects")]
+    #[arg(long)]
     unordered: bool,
     /// Flush output only when the batch ends or a `flush` command arrives.
     #[arg(long)]
@@ -1300,6 +1300,77 @@ impl Batch<'_> {
         self.write(object.id, info, Some(object.data), rest, out)
     }
 
+    fn needs_only_ids(&self) -> bool {
+        matches!(self.selection, BatchSelection::All)
+            && self.pieces.iter().all(|piece| {
+                matches!(
+                    piece,
+                    BatchPiece::Text(_) | BatchPiece::Name | BatchPiece::Rest
+                )
+            })
+    }
+
+    /// Print every stored object's formatted ID directly from `.idx`/MIDX OID
+    /// tables and loose directories without opening or scanning `.pack` files.
+    fn scan_all_ids(&mut self, ordered: bool, out: &mut impl Write) -> Result<()> {
+        const HEX_PAIR: [[u8; 2]; 256] = {
+            const H: &[u8; 16] = b"0123456789abcdef";
+            let mut table = [[0u8; 2]; 256];
+            let mut i = 0;
+            while i < 256 {
+                table[i] = [H[i >> 4], H[i & 15]];
+                i += 1;
+            }
+            table
+        };
+        const BLOCK: usize = 256 * 1024;
+        let pieces = &self.pieces;
+        let delimiter = self.delimiter;
+        let plain_name_only = pieces
+            .iter()
+            .filter(|p| matches!(p, BatchPiece::Name))
+            .count()
+            == 1
+            && pieces.iter().all(|p| match p {
+                BatchPiece::Name | BatchPiece::Rest => true,
+                BatchPiece::Text(t) => t.is_empty(),
+                _ => false,
+            });
+        let mut block = Vec::with_capacity(BLOCK + 256);
+        let push_hex = |block: &mut Vec<u8>, id: ObjectId| {
+            let mut hex = [0u8; 64];
+            let bytes = id.as_bytes();
+            for (pair, &byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+                *pair = HEX_PAIR[usize::from(byte)];
+            }
+            block.extend_from_slice(&hex[..bytes.len() * 2]);
+        };
+        let scanned = self.repo.scan_object_ids(ordered, &mut |id| {
+            if plain_name_only {
+                push_hex(&mut block, id);
+            } else {
+                for piece in pieces {
+                    match piece {
+                        BatchPiece::Text(text) => block.extend_from_slice(text),
+                        BatchPiece::Name => push_hex(&mut block, id),
+                        BatchPiece::Rest => {}
+                        BatchPiece::Kind | BatchPiece::Size | BatchPiece::DiskSize => {}
+                    }
+                }
+            }
+            block.push(delimiter);
+            if block.len() >= BLOCK {
+                out.write_all(&block)?;
+                block.clear();
+            }
+            Ok(())
+        });
+        let written = out.write_all(&block);
+        scanned?;
+        written?;
+        Ok(())
+    }
+
     /// Print the header of every stored object from one pass over the
     /// object directory, without reading a payload. Returns `false`, having
     /// printed nothing, when the storage layout needs per-object lookups.
@@ -1466,6 +1537,11 @@ fn cat_file(
             buffer: args.targets.buffer,
         };
         if args.targets.batch_all_objects {
+            if !contents && batch.needs_only_ids() {
+                batch.scan_all_ids(!args.targets.unordered, out)?;
+                out.flush()?;
+                return Ok(());
+            }
             if !contents && batch.scan_all(!args.targets.unordered, out)? {
                 out.flush()?;
                 return Ok(());
