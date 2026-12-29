@@ -9,7 +9,7 @@ use rgit_kernel::{
     transport::server_option_byte,
 };
 
-use super::{Error, finish, line, packet_line_limit, sideband, wire};
+use super::{Error, HiddenRefs, effective_config, finish, line, packet_line_limit, sideband, wire};
 use crate::{
     ObjectId, Repository,
     store::{self, odb::ReadSession},
@@ -54,23 +54,6 @@ pub enum ServiceMode {
     Advertise,
 }
 
-/// Effective repository configuration including active CLI `-c` overrides.
-fn effective_config<'a>(
-    repo: &'a Repository,
-    overrides: &'a Option<std::sync::Arc<crate::store::config::Config>>,
-) -> impl Iterator<Item = &'a crate::store::config::Entry> {
-    super::super::configuration(repo).chain(
-        overrides
-            .as_deref()
-            .into_iter()
-            .flat_map(crate::store::config::Config::entries),
-    )
-}
-
-/// Ordered `transfer.hideRefs` / `uploadpack.hideRefs` visibility rules.
-#[derive(Default)]
-struct HiddenRefs(Vec<Vec<u8>>);
-
 impl HiddenRefs {
     fn load<'a>(entries: impl Iterator<Item = &'a crate::store::config::Entry>) -> Self {
         let rules = entries
@@ -82,27 +65,6 @@ impl HiddenRefs {
             .filter_map(|entry| entry.value.clone())
             .collect();
         Self(rules)
-    }
-
-    fn is_hidden(&self, name: &[u8]) -> bool {
-        for rule in self.0.iter().rev() {
-            let allow = rule.starts_with(b"!");
-            let rule = rule.strip_prefix(b"!").unwrap_or(rule);
-            let mut prefix = rule.strip_prefix(b"^").unwrap_or(rule);
-            while let Some(rest) = prefix.strip_suffix(b"/") {
-                prefix = rest;
-            }
-            if prefix.is_empty() {
-                continue;
-            }
-            if name
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
-            {
-                return !allow;
-            }
-        }
-        false
     }
 
     fn filter(&self, mut refs: RemoteRefs) -> (RemoteRefs, BTreeSet<Oid>) {

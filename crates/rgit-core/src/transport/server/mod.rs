@@ -38,6 +38,71 @@ pub fn may_try_git_suffix(error: &Error) -> bool {
     )
 }
 
+/// Effective repository configuration including active CLI `-c` overrides.
+fn effective_config<'a>(
+    repo: &'a Repository,
+    overrides: &'a Option<std::sync::Arc<crate::store::config::Config>>,
+) -> impl Iterator<Item = &'a crate::store::config::Entry> {
+    super::configuration(repo).chain(
+        overrides
+            .as_deref()
+            .into_iter()
+            .flat_map(crate::store::config::Config::entries),
+    )
+}
+
+/// Ordered service and transfer.hideRefs rules. With no namespace
+/// rewriting the stripped name and the full (^) name are identical.
+#[derive(Default)]
+pub(super) struct HiddenRefs(Vec<Vec<u8>>);
+
+impl HiddenRefs {
+    pub(super) fn receive_rule(&mut self, entry: &store::config::Entry) -> Result<bool, Error> {
+        if !matches!(entry.section.as_ref(), b"transfer" | b"receive")
+            || entry.subsection.is_some()
+            || entry.name != b"hiderefs"
+        {
+            return Ok(false);
+        }
+        self.0.push(
+            entry
+                .value
+                .clone()
+                .ok_or(Error::Protocol("missing hideRefs value"))?,
+        );
+        Ok(true)
+    }
+
+    pub(super) fn rejection(&self, name: &[u8], delete: bool) -> Option<&'static str> {
+        self.is_hidden(name).then_some(if delete {
+            "deny deleting a hidden ref"
+        } else {
+            "deny updating a hidden ref"
+        })
+    }
+
+    pub(super) fn is_hidden(&self, name: &[u8]) -> bool {
+        for rule in self.0.iter().rev() {
+            let allow = rule.starts_with(b"!");
+            let rule = rule.strip_prefix(b"!").unwrap_or(rule);
+            let mut prefix = rule.strip_prefix(b"^").unwrap_or(rule);
+            while let Some(rest) = prefix.strip_suffix(b"/") {
+                prefix = rest;
+            }
+            if prefix.is_empty() {
+                continue;
+            }
+            if name
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+            {
+                return !allow;
+            }
+        }
+        false
+    }
+}
+
 fn session_id(repo: &Repository) -> Result<Option<String>, Error> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
