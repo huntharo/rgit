@@ -273,18 +273,30 @@ fn scan_object_ids_skips_packs_and_matches_git_across_layouts() -> TestResult {
         check_layout("file-alternates", None)?;
         fs::remove_file(repo_dir.join("objects/info/alternates"))?;
 
-        // Corrupt an `.idx` file checksum -> ordered scan must fail closed.
+        // Fault each reader in isolation. Reopen after repair to exercise
+        // recovery without reusing a catalog from a previous scan.
         let pack_dir = repo_dir.join("objects/pack");
+        let midx_path = pack_dir.join("multi-pack-index");
+        let original = fs::read(&midx_path)?;
+        let mut damaged = original.clone();
+        *damaged.last_mut().ok_or("empty MIDX")? ^= 1;
+        fs::remove_file(&midx_path)?;
+        for bytes in [&damaged[..], &original[..8]] {
+            fs::write(&midx_path, bytes)?;
+            let repo = Repository::discover_scripting(&repo_dir)?;
+            assert!(repo.scan_object_ids(true, &mut |_| Ok(())).is_err());
+        }
+        fs::write(&midx_path, &original)?;
+        check_layout("repaired-midx", None)?;
+
+        // Corrupt an `.idx` file checksum -> ordered scan must fail closed.
         let idx_path = fs::read_dir(&pack_dir)?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .find(|p| p.extension().is_some_and(|e| e == "idx"))
             .ok_or("missing idx")?;
         // Remove MIDX so the `.idx` is read directly.
-        let midx_path = pack_dir.join("multi-pack-index");
-        if midx_path.exists() {
-            fs::remove_file(&midx_path)?;
-        }
+        fs::remove_file(&midx_path)?;
         let mut idx_bytes = fs::read(&idx_path)?;
         let last = idx_bytes.len() - 1;
         idx_bytes[last] ^= 0xff;
@@ -298,6 +310,9 @@ fn scan_object_ids_skips_packs_and_matches_git_across_layouts() -> TestResult {
         let repo = Repository::discover_scripting(&repo_dir)?;
         let err = repo.scan_object_ids(true, &mut |_| Ok(()));
         assert!(err.is_err(), "{hash}: corrupt .idx must be rejected");
+        idx_bytes[last] ^= 0xff;
+        fs::write(&idx_path, &idx_bytes)?;
+        check_layout("repaired-idx", None)?;
     }
     Ok(())
 }
@@ -540,7 +555,7 @@ fn packed_refs_delete_failpoint_recovery_leaves_file_intact() -> TestResult {
         let repo_path = Path::new(&std::env::var("RGIT_W14_FP_REPO")?).to_path_buf();
         let c2 = ObjectId::from_hex(std::env::var("RGIT_W14_FP_C2")?.as_bytes())?;
         let repo = Repository::discover_scripting(&repo_path)?;
-        let _ = repo.edit_single_ref(
+        let result = repo.edit_single_ref(
             RefCommand::from(RefEdit {
                 name: b"refs/heads/r00250".to_vec(),
                 action: RefAction::Delete,
@@ -548,7 +563,20 @@ fn packed_refs_delete_failpoint_recovery_leaves_file_intact() -> TestResult {
             }),
             &test_log(b"fp delete"),
         );
-        return Err("failpoint did not trigger".into());
+        let error = result.err().ok_or("prepare unexpectedly succeeded")?;
+        let mut cause: &(dyn std::error::Error + 'static) = &error;
+        loop {
+            if matches!(
+                cause.downcast_ref::<rgit_core::Error>(),
+                Some(rgit_core::Error::Injected("update-ref.prepared"))
+            ) {
+                return Ok(());
+            }
+            let Some(next) = cause.source() else {
+                return Err(error.into());
+            };
+            cause = next;
+        }
     }
 
     let repo_dir = tmp.path().join("fp-packed-del.git");
@@ -582,7 +610,7 @@ fn packed_refs_delete_failpoint_recovery_leaves_file_intact() -> TestResult {
         .env("RGIT_W14_FP_C2", c2.to_string())
         .env("RGIT_FAILPOINT", "update-ref.prepared:error")
         .output()?;
-    assert!(!child.status.success(), "{child:?}");
+    assert!(child.status.success(), "{child:?}");
     assert_eq!(fs::read(repo_dir.join("packed-refs"))?, before);
     assert!(!repo_dir.join("packed-refs.lock").exists());
     assert_eq!(

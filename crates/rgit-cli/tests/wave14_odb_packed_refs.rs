@@ -158,6 +158,22 @@ fn cat_file_unordered_stdin_batch_matches_git_with_alternates() -> Result {
             local.join("objects/info/alternates"),
             format!("{alt_objs_str}\n"),
         )?;
+        let args = ["cat-file", "--batch-check", "--unordered"];
+        for n in [8, 16, 32] {
+            let batch = stdin.repeat(n);
+            let expected = run_git_with_stdin(&local, &args, batch.as_bytes(), &[])?;
+            reset_hotpath_counters();
+            let actual = run_rgit(&local, &args, batch.as_bytes(), &[]);
+            let work = hotpath_counters();
+            assert!(expected.status.success());
+            assert_eq!(actual.status_code, 0);
+            assert_eq!(actual.stdout, expected.stdout);
+            assert!(
+                (1..=4 * n).contains(&work.pack_headers),
+                "{hash} n={n} {work:?}"
+            );
+            assert!(work.pack_catalog_opens <= 4, "{hash} n={n} {work:?}");
+        }
         let cmd_stdin = format!("info {}\ncontents {}\n", alt_commit.trim(), alt_blob.trim());
         let expected_cmd = run_git_with_stdin(
             &local,
@@ -195,12 +211,27 @@ fn cat_file_batch_all_objectname_fast_path_parity_and_zero_pack_reads() -> Resul
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         git(root, &["init", "-qb", "main", "--object-format", hash])?;
-        for n in 0..25 {
+        for n in 0..32 {
             fs::write(root.join(format!("f{}.txt", n % 5)), format!("rev {n}\n"))?;
             git(root, &["add", "."])?;
             git(root, &["commit", "-qm", &format!("c{n}")])?;
+            if [7, 15, 31].contains(&n) {
+                git(root, &["repack", "-adbq"])?;
+                let args = [
+                    "cat-file",
+                    "--batch-all-objects",
+                    "--batch-check=%(objectname)",
+                ];
+                let expected = git(root, &args)?;
+                reset_odb_perf_counters();
+                reset_hotpath_counters();
+                let out = run_rgit(root, &args, b"", &[]);
+                assert_eq!(out.status_code, 0);
+                assert_eq!(out.stdout, expected.stdout);
+                assert_eq!(odb_perf_counters().pack_file_reads, 0);
+                assert_eq!(hotpath_counters().pack_record_reads, 0);
+            }
         }
-        git(root, &["repack", "-adbq"])?;
         fs::write(root.join("loose.txt"), "loose\n")?;
         git(root, &["add", "loose.txt"])?;
 
@@ -299,6 +330,42 @@ fn update_ref_delete_on_large_packed_refs_cli_parity() -> Result {
         String::from_utf8(git(&repo, &["rev-parse", "refs/heads/r00600"])?.stdout)?.trim(),
         head
     );
+
+    #[cfg(debug_assertions)]
+    {
+        let original = fs::read_to_string(repo.join("packed-refs"))?;
+        let staged = original.replace(&format!("{head} refs/heads/r00600\n"), "");
+        assert_ne!(original, staged);
+        let args = ["update-ref", "-d", "refs/heads/r00600", &head];
+        let crash = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .current_dir(&repo)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.join("empty-config"))
+            .env("RGIT_FAILPOINT", "update-ref.prepared")
+            .output()?;
+        assert!(!crash.status.success());
+        let lock = repo.join("packed-refs.lock");
+        // The complete staged rewrite witnesses the cut before publication.
+        assert_eq!(fs::read_to_string(&lock)?, staged);
+        assert_eq!(fs::read_to_string(repo.join("packed-refs"))?, original);
+        git(&repo, &["fsck", "--strict"])?;
+        let retry = run_rgit(&repo, &args, b"", &[]);
+        assert_ne!(retry.status_code, 0);
+        assert_eq!(fs::read_to_string(&lock)?, staged);
+        // Only the aborted child could have created locks in this fixture.
+        fs::remove_file(lock)?;
+        for name in [
+            "HEAD.lock",
+            "refs/heads/r00600.lock",
+            "logs/refs/heads/r00600.lock",
+        ] {
+            let path = repo.join(name);
+            if path.is_file() {
+                fs::remove_file(path)?;
+            }
+        }
+    }
 
     // Valid delete removes only refs/heads/r00600.
     let ok = run_rgit(&repo, &["update-ref", "-d", "refs/heads/r00600"], b"", &[]);

@@ -852,6 +852,37 @@ command.
   --revs` on a store with one pack and no loose object hashes that pack
   whole for any range.
 
+## History, object enumeration and reference updates (Wave 14)
+
+- A single-tip `rev-list` walk can use changed-path Bloom filters for
+  literal paths, including a bounded `--topo-order` page. It skips a
+  comparison only when every requested path tests negative. A possible
+  match or unavailable filter still requires tree comparison. `log --follow`
+  recomputes the key after a rename and checks merge parents separately
+  (PWR-1145, PWR-1146, PWR-1156).
+- For selective `describe --match` searches, the oldest candidate generation
+  bounds the search. Date order still determines candidate discovery and
+  distance accounts for unshared history on merged branches. `merge-base
+  --independent` shares an oldest-first ancestry walk across tips and emits
+  surviving tips in input order (PWR-1148, PWR-1149).
+- `repo structure` reports counts, sizes and maxima for reachable objects.
+  It accepts `--format=table` (default), `--format=lines`, `--format=nul`,
+  `-z` and `--[no-]progress` (PWR-1159).
+- `cat-file --unordered` accepts batch requests on stdin and preserves
+  request order, including lookups through alternates. For `--batch-all-objects
+  --batch-check=%(objectname)`, the packed portion needs only the pack
+  indexes or multi-pack index. This enumeration does not verify pack
+  payloads (PWR-1150, PWR-1158).
+- Files-backend deletions stream large sorted `packed-refs` through the
+  lockfile, omitting deleted names and their peeled rows. Under the lock,
+  the writer compares file metadata, length and a streaming CRC32 before
+  publication. The checksum is a bounded-memory change detector. Small
+  and unsorted files retain separate readers (PWR-1151).
+
+Extended `grep -E` expressions support ASCII whitespace (`\s`, `\S`) and
+word characters (`\w`, `\W`) with bounded repeats `{m}` and `{m,n}`.
+As in Linux Git, `\d` and `\D` match literal letters (PWR-1160).
+
 ## Log, tag verification and status boundaries (PWR-664)
 
 Without `--`, `log` and `rev-list` treat an existing worktree path that
@@ -1999,6 +2030,15 @@ are permitted. An untracked or ignored path that would be
 overwritten is refused. Changed files keep their native path bytes within
 the checkout path policy. Rebase detaches HEAD for replay, then publishes the
 new branch tip and reattaches HEAD after the last step.
+
+For inexact rename detection, `merge.renameLimit` takes precedence over
+`diff.renameLimit`. Zero removes the matrix limit. During eligible linear
+rebases, exact tree IDs pair moved subtrees. Sequential picks reuse the
+base-to-ours rename cache and build intermediate commits in memory. A clean
+sequence checks out once. Conflicts still expose the stopped pick for
+`--continue`, `--skip` or `--abort`. Objects precede names and locked
+publication follows [ADR-0003](decisions/0003-local-write-lifecycle.md)
+(PWR-1147).
 
 A merge records its remaining target names and the fast-forward or
 strategy action in the HEAD and branch reflogs when logging is enabled
@@ -4685,6 +4725,15 @@ counts and uniqueness also affect width. Bare diffs follow the Git 2.56
 attribute rules below. Use `--attr-source=HEAD` to select HEAD explicitly
 (PWR-1041).
 
+`log --numstat` prints added and deleted line counts. The separate
+`--raw` mode emits modes, object IDs, status and paths. It supports
+`-c` and `--cc` for combined merge records, `--no-abbrev` for full IDs
+and `--no-renames` to disable pairing. Combining `--raw` with `--numstat`,
+`--stat` or `--follow` is refused. With `--ignore-missing`, `log` and
+`rev-list` discard unresolved revisions, including an entire range with
+a missing endpoint. If no supplied revisions survive and no ref selector
+is active, output is empty (PWR-1152, PWR-1153, PWR-1154).
+
 `log --follow` traces one literal path across renames and copies.
 `log -S <string>` selects changes in occurrence count. `--pickaxe-regex`
 counts matches of a byte-oriented extended expression. `log -G <regex>`
@@ -4699,7 +4748,10 @@ renames, in topological order. The log shows the changed part of the history
 with range-relative patch hunks. A merge that changes the range against every
 followed parent is listed without a patch. `-s`
 suppresses the hunks. Line history accepts one range on a regular text file.
-Regex and function-name endpoints, pickaxe combinations, and diffstats
+The form `-L:<funcname>:<path>` uses the path's diff driver from
+attributes to find the matching header and the next header, with the
+default header rule when no driver applies (PWR-1155).
+Regex line endpoints, pickaxe combinations and diffstats
 are outside this contract. Line alignment can differ on ambiguous edits.
 
 With a commit-graph, `--graph`, `--topo-order`, `--date-order` and
@@ -5628,7 +5680,9 @@ These behaviors were found or confirmed by the clean-room audit in
   pruning unchanged subtrees and stopping as soon as every active path is
   resolved. Supports merges (TREESAME simplification), bounded revision ranges
   (prefixing boundary-resolved entries with `^`), trailing-slash directory
-  pathspecs, and NUL-delimited `-z` output.
+  pathspecs, and NUL-delimited `-z` output. With `-t`, forced ancestor
+  directories appear even at `--max-depth=0`. Changed-path filters can
+  skip history unchanged under the active paths' common prefix (PWR-1157).
 - **`rgit annotate`**
   Delegates to native `blame` in Git's compatibility tabular format
   (`<abbrev>\t(<author>\t<date>\t<lineno>)<line>`) with option parity (`-L`,

@@ -1255,6 +1255,17 @@ def build_mega_repo_cases(
                 ],
             ),
             BenchCase(
+                case_id="mega_p4205_ignore_missing",
+                upstream="p4205",
+                subsystem="log_grep",
+                wave_tag="W14-C",
+                description="log --ignore-missing with an unresolved range and a valid tip",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "log", "--ignore-missing", "--format=%H",
+                    "-n", "100", "refs/heads/absent-wave14..HEAD", "HEAD",
+                ],
+            ),
+            BenchCase(
                 case_id="mega_p4205_combined",
                 upstream="p4205",
                 subsystem="log_grep",

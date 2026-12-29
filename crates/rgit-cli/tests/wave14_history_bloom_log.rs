@@ -174,3 +174,81 @@ fn line_function_uses_attributes_and_header_boundaries() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn log_modes_bound_packed_reads_per_change() -> Result {
+    use crate::support::rgit;
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+
+    let dir = init("sha1")?;
+    let root = dir.path();
+    for i in 1..=32 {
+        fs::write(
+            root.join("file.c"),
+            format!("int chosen(void)\n{{\n    return {i};\n}}\n"),
+        )?;
+        commit(root, "edit")?;
+        if ![8, 16, 32].contains(&i) {
+            continue;
+        }
+        git(root, &["repack", "-adq", "--window=0"])?;
+        git(root, &["prune-packed"])?;
+        for args in [
+            &["log", "--numstat"][..],
+            &["log", "--raw", "--no-abbrev", "--no-renames", "-c"],
+            &["log", "--ignore-missing", "absent..HEAD", "HEAD"],
+            &["log", "-L:chosen:file.c", "--no-patch"],
+        ] {
+            let expected = git(root, args)?;
+            reset_hotpath_counters();
+            let actual = rgit(root, args)?;
+            let work = hotpath_counters();
+            assert_eq!(actual.stdout, expected.stdout, "{args:?} n={i}");
+            assert!(
+                (i..=12 * i).contains(&work.pack_record_reads),
+                "{args:?} n={i} {work:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// A fresh process must not inherit a negative Bloom answer after graph damage.
+#[test]
+fn bloom_history_reopens_after_graph_damage() -> Result {
+    use crate::support::rgit_subprocess;
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        fs::write(root.join("first"), "one\n")?;
+        commit(root, "seed")?;
+        git(root, &["mv", "first", "final"])?;
+        commit(root, "move")?;
+        fs::write(root.join("unrelated"), "other\n")?;
+        commit(root, "noise")?;
+        git(
+            root,
+            &["commit-graph", "write", "--reachable", "--changed-paths"],
+        )?;
+        let path = root.join(".git/objects/info/commit-graph");
+        let bytes = fs::read(&path)?;
+        let topo = ["rev-list", "--topo-order", "-2", "HEAD", "--", "final"];
+        let follow = ["log", "--stat", "--follow", "--", "final"];
+        let expected = git(root, &topo)?.stdout;
+        let expected_follow = git(root, &follow)?.stdout;
+        same(root, &follow)?;
+        fs::remove_file(&path)?;
+        fs::write(&path, &bytes[..4])?;
+        let list = rgit_subprocess(root, &topo)?;
+        assert!(list.status.success(), "{list:?}");
+        assert_eq!(list.stdout, expected);
+        assert!(String::from_utf8_lossy(&list.stderr).contains("commit-graph"));
+        let log = rgit_subprocess(root, &follow)?;
+        assert!(log.status.success(), "{log:?}");
+        assert_eq!(log.stdout, expected_follow);
+        fs::write(&path, bytes)?;
+        same(root, &topo)?;
+        same(root, &follow)?;
+    }
+    Ok(())
+}

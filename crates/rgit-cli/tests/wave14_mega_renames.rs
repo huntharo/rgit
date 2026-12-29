@@ -270,7 +270,7 @@ fn cli_mega_renames_conflict_continue_skip_abort_parity() -> Result {
     Ok(())
 }
 
-#[cfg(all(feature = "failpoints", debug_assertions))]
+#[cfg(debug_assertions)]
 fn collect_locks(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -288,7 +288,7 @@ fn collect_locks(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result {
     Ok(())
 }
 
-#[cfg(all(feature = "failpoints", debug_assertions))]
+#[cfg(debug_assertions)]
 #[test]
 fn cli_mega_renames_adr0003_failpoints_recovery() -> Result {
     use crate::support::rgit_subprocess;

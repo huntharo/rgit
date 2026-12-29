@@ -441,6 +441,7 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                 "mega_p1006_cat_sorted",
                 "mega_p4205_linux_numstat",
                 "mega_p4205_combined",
+                "mega_p4205_ignore_missing",
                 "mega_p4211_line_full",
                 "mega_p8020_zig_last",
                 "mega_p1450_repo_structure",
@@ -470,7 +471,7 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                     "--materialize-worktree",
                     "--quick",
                     "--only",
-                    "W13,cat-sorted,topo-tools,follow-linux,linux-describe,all-tags,linux-numstat,combined,line-full,mac-ere",
+                    "W13,cat-sorted,topo-tools,follow-linux,linux-describe,all-tags,linux-numstat,combined,ignore-missing,line-full,mac-ere",
                     "--git",
                     git_bin,
                     "--rgit",
@@ -485,7 +486,7 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                 (mega_out / "perf-matrix-scorecard.json").read_text(encoding="utf-8")
             )
             self.assertGreaterEqual(len(mega_card["wave13"]), 5)
-            self.assertGreaterEqual(len(mega_card["wave14"]), 9)
+            self.assertGreaterEqual(len(mega_card["wave14"]), 10)
             self.assertEqual(0, mega_card["errors_or_mismatches"], msg=mega_card["rows"])
             md = (mega_out / "perf-matrix-scorecard.md").read_text(encoding="utf-8")
             self.assertIn("Wave 13 Tracker", md)
