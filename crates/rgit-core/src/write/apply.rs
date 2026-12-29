@@ -1177,6 +1177,7 @@ impl PatchPlan {
                 put(BLOCK_HEADER)?;
                 put(&(header.len() as u32).to_be_bytes())?;
                 put(&header)?;
+                super::failpoint("apply.journal-header-written")?;
                 return put(&blocks);
             }
             header.extend_from_slice(&(old.len() as u32).to_be_bytes());

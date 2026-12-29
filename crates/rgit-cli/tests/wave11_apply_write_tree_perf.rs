@@ -72,6 +72,7 @@ fn compact_journal_replays_and_refresh_respects_foreign_lock() -> Result {
     use crate::lifecycle_support::crash::crash;
     for hash in ["sha1", "sha256"] {
         for cut in [
+            "apply.journal-header-written",
             "apply.journal-published",
             "apply.worktree-published",
             "apply.index-published",
@@ -82,7 +83,7 @@ fn compact_journal_replays_and_refresh_respects_foreign_lock() -> Result {
             git(root, &["config", "core.fsync", "all"])?;
             let blob = String::from_utf8(git(root, &["rev-parse", ":mapped"])?.stdout)?;
             let rows: String = (0..5000)
-                .map(|i| format!("100644 {}\tbulk/{i:05}\n", blob.trim()))
+                .map(|i| format!("100644 {}\tzbulk/{i:05}\n", blob.trim()))
                 .collect();
             let installed = crate::wave6_support::pipe(
                 crate::support::git_command(root).args(["update-index", "--index-info"]),
@@ -101,9 +102,45 @@ fn compact_journal_replays_and_refresh_respects_foreign_lock() -> Result {
                 cut != "apply.index-published"
             );
             let journal = root.join(".git/rgit-apply");
+            if cut == "apply.journal-header-written" {
+                // Crash before the lock is renamed. No incomplete journal
+                // or changes to the worktree may become visible.
+                assert!(!journal.exists());
+                assert_eq!(fs::read(root.join("mapped"))?, b"before\n");
+                candidate(root, APPLY)?;
+                assert_eq!(candidate(root, &["write-tree"])?, expected);
+                continue;
+            }
             let saved = fs::read(&journal)?;
             assert!(saved.starts_with(b"rgit apply 3\n"));
             assert!(saved.len() < before.len() / 4);
+            // zbulk sorts after the edit, so block zero must be present.
+            // Check both images even when the new index is already live.
+            let mut offset = b"rgit apply 3\n".len();
+            let word = |pos| -> Result<usize> {
+                Ok(u32::from_be_bytes(saved[pos..pos + 4].try_into()?) as usize)
+            };
+            offset += 4 + word(offset)? + 4; // embedded plan and common length
+            let mut corrupt = Vec::new();
+            for _ in 0..2 {
+                offset += 4 + word(offset)?;
+                corrupt.push(offset - 1); // trailing digest
+            }
+            assert_eq!(word(offset)?, 0);
+            corrupt.extend([offset + 3, offset + 4 + 99, offset + 4 + 4096 + 99]);
+            let current = fs::read(&index)?;
+            let worktree = fs::read(root.join("mapped"))?;
+            for at in corrupt {
+                let mut damaged = saved.clone();
+                damaged[at] ^= 1;
+                fs::write(&journal, &damaged)?;
+                assert!(!rgit(root, APPLY)?.status.success(), "{hash} {cut} {at}");
+                assert_eq!(fs::read(&journal)?, damaged);
+                assert_eq!(fs::read(&index)?, current);
+                assert_eq!(fs::read(root.join("mapped"))?, worktree);
+                assert!(!root.join(".git/index.lock").exists());
+            }
+            fs::write(&journal, &saved)?;
             if cut == "apply.journal-published" {
                 // Change a shared block, complete with a new valid Git
                 // checksum. The journal must not bless the other writer.
@@ -116,7 +153,7 @@ fn compact_journal_replays_and_refresh_respects_foreign_lock() -> Result {
                         "--cacheinfo",
                         "100644",
                         other.trim(),
-                        "bulk/02500",
+                        "zbulk/02500",
                     ],
                 )?;
                 let competing = fs::read(&index)?;
@@ -176,6 +213,35 @@ fn native_apfs_mapped_preimage_blocks_indexed_apply() -> Result {
             assert!(!root.join(".git/rgit-apply").exists());
             assert!(!root.join(".git/index.lock").exists());
             eprintln!("PASS APFS {phase} {hash} {}", evidence.stat);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn full_index_and_private_image_journals_remain_replayable() -> Result {
+    use crate::lifecycle_support::crash::crash;
+    for hash in ["sha1", "sha256"] {
+        for (args, version) in [(APPLY, 1), (&["apply", ".git/edit.patch"][..], 2)] {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            let expected = fixture(root, hash, "2")?;
+            let index = root.join(".git/index");
+            let before = fs::read(&index)?;
+            crash(root, args, "apply.journal-published")?;
+            let journal = root.join(".git/rgit-apply");
+            assert!(fs::read(&journal)?.starts_with(format!("rgit apply {version}\n").as_bytes()));
+            assert_eq!(fs::read(&index)?, before);
+            candidate(root, args)?;
+            assert!(!journal.exists());
+            assert_eq!(fs::read(root.join("mapped"))?, b"after\n");
+            if version == 1 {
+                assert_eq!(git(root, &["write-tree"])?.stdout, expected);
+            } else {
+                assert_eq!(fs::read(&index)?, before);
+            }
+            git(root, &["fsck", "--strict", "--no-dangling"])?;
         }
     }
     Ok(())

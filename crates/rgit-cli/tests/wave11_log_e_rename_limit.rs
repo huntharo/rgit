@@ -62,6 +62,26 @@ fn history_patterns_choose_the_last_engine_before_pagination() -> Result {
                 compare(root, &perl)?;
             }
         }
+        // Distribution of seven binary choices fits the bound exactly.
+        let at_limit = format!("--grep={}", "(a|b)".repeat(7));
+        compare(root, &["log", "-E", &at_limit, "--format=%s"])?;
+        let oversized = format!("{at_limit}(a|b)");
+        for unsupported in [
+            &["log", "-E", &oversized][..],
+            &["log", "-E", "--grep=(fix|revert)+"],
+            &[
+                "log",
+                "-E",
+                "--all-match",
+                "--grep=(fix|revert)",
+                "--grep=123",
+            ],
+        ] {
+            let out = rgit(root, unsupported)?;
+            assert_eq!(out.status.code(), Some(128), "{unsupported:?}");
+            assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{out:?}");
+        }
+        compare(root, &["log", "-E", "--grep=^fix( 123)?$", "--format=%s"])?;
         for args in [
             &[
                 "show",
