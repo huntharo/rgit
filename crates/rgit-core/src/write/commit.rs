@@ -300,7 +300,7 @@ impl Repository {
         anchors: &RefAnchors,
         parent: Option<ObjectId>,
     ) -> Result<TreePlan, Error> {
-        let index = self.read_index_view(&anchors.git)?;
+        let index = self.read_tree_index(&anchors.git)?;
         self.plan_index_view(
             anchors,
             index,
@@ -334,8 +334,12 @@ impl Repository {
         {
             return Ok(None);
         }
-        self.plan_index_view(&RefAnchors::open(self)?, index, TreeInput::CachedImage)
-            .map(Some)
+        self.plan_index_view(
+            &RefAnchors::open(self)?,
+            cache::TreeIndex::new(index, hash),
+            TreeInput::CachedImage,
+        )
+        .map(Some)
     }
 
     fn verify_staged(
@@ -922,7 +926,7 @@ impl Repository {
             let objects = staged.blobs.iter().map(|blob| blob.id).collect();
             let mut plan = self.plan_index_view(
                 &anchors,
-                view,
+                cache::TreeIndex::new(view, hash),
                 TreeInput::Commit {
                     parent: parent_tree,
                     staged: Some(&objects),

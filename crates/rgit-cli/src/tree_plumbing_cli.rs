@@ -582,7 +582,15 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             }
             0
         }
-        TreePlumbingCommand::DiffTree(args) => diff_tree(&repo()?, directory, args, out)?,
+        TreePlumbingCommand::DiffTree(args) => {
+            let similarity = args.similarity.options()?;
+            let (status, warning) = similarity
+                .with_rename_warnings(|| diff_tree(&repo()?, directory, args, similarity, out))?;
+            if !args.status.quiet {
+                crate::diff_cli::warn_rename_limit(warning);
+            }
+            status
+        }
         TreePlumbingCommand::DiffIndex(args) => {
             let repo = repo()?;
             if args.output.format.max_depth.is_some_and(|d| d >= 0) {
@@ -1060,7 +1068,7 @@ fn combined_output(
     (dense, filter): (bool, Option<&rgit_core::diff_options::DiffFilter>),
     show: Option<&crate::daily::ShowTargets>,
 ) -> Result<Option<Vec<u8>>> {
-    use rgit_core::{BStr, DiffSource, diff_options::ContentDiff, log_show::HistoryDiff};
+    use rgit_core::{BStr, diff_options::ContentDiff};
     let ids: Vec<_> = parents.iter().map(ToString::to_string).collect();
     let names: Vec<_> = ids.iter().map(|id| BStr::new(id.as_bytes())).collect();
     let summary = &output.summary;
@@ -1129,30 +1137,7 @@ fn combined_output(
         }
     }
     if output.stats() {
-        let stats = if filter.is_some()
-            || options.show_trees
-            || options.max_depth.is_some()
-            || options.find_object.is_some()
-        {
-            let diff = repo.diff_tree(
-                TreeDiffInput::Trees(names[0], rev),
-                &TreeDiffOptions {
-                    stats: false,
-                    ..*options
-                },
-            )?;
-            repo.pair_diff(&diff.rows, HistoryDiff::Stat, ContentDiff::default())?
-                .stats
-        } else {
-            repo.diff_with_options(
-                DiffSource::Trees(names[0], rev),
-                options.paths,
-                HistoryDiff::Stat,
-                options.renames,
-            )?
-            .1
-            .stats
-        };
+        let stats = repo.combined_first_parent_stats(names[0], rev, options)?;
         let raw = std::mem::take(out);
         if summary.numstat {
             for stat in &stats {
@@ -1229,6 +1214,7 @@ pub(crate) fn show_combined(
             filter,
             recursive: true,
             renames: similarity.history_threshold(),
+            similarity,
             ..Default::default()
         },
         &output,
@@ -1241,11 +1227,11 @@ fn diff_tree(
     repo: &Repository,
     directory: &Path,
     args: &DiffTreeArgs,
+    similarity: rgit_core::SimilarityOptions,
     out: &mut impl Write,
 ) -> Result<u8> {
     let filter = args.mode.filter.parse()?;
     let paths = investigation::pathspecs(repo, directory, &args.input.paths)?;
-    let similarity = args.similarity.options()?;
     let options = TreeDiffOptions {
         filter: filter.as_ref(),
         max_depth: args
@@ -1574,7 +1560,22 @@ pub(crate) fn show_pairs(
         out.push(b'\n');
     }
     if output.summary.raw || output.stats() {
-        print_diff_output(repo, rows, &output, out)?;
+        let mut stats = output;
+        if stats.summary.raw {
+            crate::diff_cli::write_raw(
+                out,
+                &rows,
+                (repo.object_hash(), args.pretty.abbrev()),
+                Some(repo),
+                true,
+                false,
+                false,
+            )?;
+            stats.summary.raw = false;
+        }
+        if stats.stats() {
+            print_diff_output(repo, rows, &stats, out)?;
+        }
         if !patch.is_empty() {
             out.push(b'\n');
         }

@@ -689,6 +689,34 @@ impl Repository {
     pub fn history_with_diff_filter(
         &self,
         revisions: &[&BStr],
+        options: HistoryOptions<'_>,
+        mailmap: Option<&crate::mailmap::Mailmap>,
+        filter: Option<&DiffFilter>,
+        merge: MergeDiff,
+    ) -> Result<Vec<HistoryEntry>, Error> {
+        self.history_diff_report(revisions, options, mailmap, filter, merge)
+            .map(|(entries, _)| entries)
+    }
+
+    /// Return the largest skipped rename matrix side even when the final
+    /// status filter removes every commit from the output.
+    pub fn history_diff_report(
+        &self,
+        revisions: &[&BStr],
+        mut options: HistoryOptions<'_>,
+        mailmap: Option<&crate::mailmap::Mailmap>,
+        filter: Option<&DiffFilter>,
+        merge: MergeDiff,
+    ) -> Result<(Vec<HistoryEntry>, crate::RenameWarning), Error> {
+        options.similarity.configure_limit(self)?;
+        options.similarity.with_rename_warnings(|| {
+            self.walk_with_diff_filter(revisions, options, mailmap, filter, merge)
+        })
+    }
+
+    fn walk_with_diff_filter(
+        &self,
+        revisions: &[&BStr],
         mut options: HistoryOptions<'_>,
         mailmap: Option<&crate::mailmap::Mailmap>,
         filter: Option<&DiffFilter>,
@@ -1035,6 +1063,7 @@ impl Repository {
                 recursive: true,
                 paths: selection.paths,
                 renames: selection.similarity.history_threshold(),
+                similarity: selection.similarity,
                 filter: selection.filter,
                 ..Default::default()
             },
@@ -1310,6 +1339,44 @@ impl Repository {
         abbreviation: Option<usize>,
         selection: ShowDiff<'_>,
     ) -> Result<Vec<ShowObject>, Error> {
+        self.show_object_report(revision, decorate, abbreviation, selection)
+            .map(|(objects, _)| objects)
+    }
+
+    /// Include the rename warning for a filtered or empty object display.
+    pub fn show_object_report(
+        &self,
+        revision: &BStr,
+        decorate: Decorate,
+        abbreviation: Option<usize>,
+        selection: ShowDiff<'_>,
+    ) -> Result<(Vec<ShowObject>, crate::RenameWarning), Error> {
+        self.show_object_filtered_report(revision, decorate, abbreviation, selection, None)
+    }
+
+    /// Apply commit predicates after peeling and before reading any diff inputs.
+    pub fn show_object_filtered_report(
+        &self,
+        revision: &BStr,
+        decorate: Decorate,
+        abbreviation: Option<usize>,
+        mut selection: ShowDiff<'_>,
+        predicate: Option<(&mut crate::history_filter::Filter, &crate::mailmap::Mailmap)>,
+    ) -> Result<(Vec<ShowObject>, crate::RenameWarning), Error> {
+        selection.similarity.configure_limit(self)?;
+        selection.similarity.with_rename_warnings(|| {
+            self.show_selected(revision, decorate, abbreviation, selection, predicate)
+        })
+    }
+
+    fn show_selected(
+        &self,
+        revision: &BStr,
+        decorate: Decorate,
+        abbreviation: Option<usize>,
+        selection: ShowDiff<'_>,
+        predicate: Option<(&mut crate::history_filter::Filter, &crate::mailmap::Mailmap)>,
+    ) -> Result<Vec<ShowObject>, Error> {
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut shown = Vec::new();
@@ -1332,6 +1399,16 @@ impl Repository {
             let (kind, data) = objects.read(id)?;
             match kind {
                 ObjectKind::Commit => {
+                    if let Some((filter, map)) = predicate {
+                        let commit = Commit::parse(&data, id.kind())?;
+                        let time = commit.committer.seconds;
+                        if filter.too_old(time)
+                            || !filter.within_date_filter(time)
+                            || !filter.matches_with_mailmap(&commit, Some(map))?
+                        {
+                            return Ok(Vec::new());
+                        }
+                    }
                     let mut overrides = self.parent_overrides(&common, GraphLimits::default())?;
                     let parents =
                         overrides.take_parents(id, commit_parents(&data, self.object_hash())?);

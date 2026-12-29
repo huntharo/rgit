@@ -247,8 +247,53 @@ pub(crate) struct Regex {
     reverse: Vec<Vec<(usize, Condition)>>,
 }
 
+impl Expr {
+    // Bound the history dialect without distributing groups into basic
+    // patterns. Assertions must stay at their original NFA positions.
+    fn history_choices(&self) -> Result<usize, Error> {
+        let choices = match self {
+            Self::Atom(_) | Self::Start | Self::End => 1,
+            Self::Sequence(terms) => terms.iter().try_fold(1usize, |n, term| {
+                term.history_choices().map(|m| n.saturating_mul(m))
+            })?,
+            Self::Alternatives(branches) => branches.iter().try_fold(0usize, |n, branch| {
+                branch.history_choices().map(|m| n.saturating_add(m))
+            })?,
+            Self::Repeat(inner, min, max) => match inner.as_ref() {
+                Self::Atom(_) => max.map_or(1, |hi| (hi - min).saturating_add(1)),
+                group if *min == 0 && *max == Some(1) => group.history_choices()? + 1,
+                _ => return Err(Error::UnsupportedCapability("repeated history group")),
+            },
+        };
+        if choices > 128 {
+            return Err(Error::UnsupportedCapability(
+                "too many extended history alternatives",
+            ));
+        }
+        Ok(choices)
+    }
+}
+
 impl Regex {
     pub(crate) fn compile(raw: &[u8], fold: bool) -> Result<Self, Error> {
+        Self::new(&Self::parse(raw, fold)?)
+    }
+
+    pub(crate) fn compile_history(
+        raw: &[u8],
+        fold: bool,
+        allow_choices: bool,
+    ) -> Result<Self, Error> {
+        let expr = Self::parse(raw, fold)?;
+        if expr.history_choices()? > 1 && !allow_choices {
+            return Err(Error::UnsupportedCapability(
+                "multiple --all-match patterns with extended alternatives",
+            ));
+        }
+        Self::new(&expr)
+    }
+
+    fn parse(raw: &[u8], fold: bool) -> Result<Expr, Error> {
         if raw.len() > MAX_PATTERN {
             return Err(invalid());
         }
@@ -257,7 +302,7 @@ impl Regex {
         if !parser.input.is_empty() {
             return Err(invalid());
         }
-        Self::new(&expr)
+        Ok(expr)
     }
 
     pub(super) fn from_basic(

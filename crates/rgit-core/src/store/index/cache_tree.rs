@@ -244,7 +244,8 @@ impl Cache {
     ) -> Result<Vec<u8>, Error> {
         use crate::inspection::{append_eoie, hash_bytes};
         let mut headers = view.extension(b"EOIE").map(|_| Vec::new());
-        let mut out = view.data[..view.extensions.0].to_vec();
+        let mut out = Vec::with_capacity(view.data.len().saturating_add(1024));
+        out.extend_from_slice(&view.data[..view.extensions.0]);
         edit(&mut out)?;
         for (tag, data) in crate::index_ext::extensions(view.extension_bytes())? {
             if !matches!(&tag, b"TREE" | b"EOIE") {
@@ -264,7 +265,7 @@ impl Cache {
             let end = u32::try_from(view.extensions.0).map_err(|_| super::KernelError::Overflow)?;
             append_eoie(&mut out, end, hash_bytes(view.hash, &headers)?);
         }
-        out.extend_from_slice(hash_bytes(view.hash, &out)?.as_bytes());
+        out.extend_from_slice(view.updated_checksum(&out)?.as_bytes());
         Ok(out)
     }
 

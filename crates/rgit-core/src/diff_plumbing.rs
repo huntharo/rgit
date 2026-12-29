@@ -220,12 +220,14 @@ impl Repository {
             compare(&before, &after, &BTreeSet::new())
         };
         if !duplicates {
+            let mut similarity = options.similarity;
+            similarity.configure_limit(self)?;
             pair_rows(
                 &mut rows,
                 &before,
                 &after,
                 options.renames,
-                options.similarity,
+                similarity,
                 |entry, _| Ok(diff_blob(&mut objects, entry)?.data),
             )?;
         }

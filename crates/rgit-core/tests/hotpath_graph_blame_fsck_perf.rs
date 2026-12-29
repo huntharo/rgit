@@ -222,7 +222,7 @@ fn merge_base_independent_uses_commit_graph_and_prunes_generations() -> Result {
         "expected shared pack catalog across 32 tips, got {c_nograph:?}"
     );
 
-    // 4. Corrupt commit-graph MUST propagate error per PWR-723 (not silently swallow).
+    // 4. A single-file trailer is checked by verify, not by the independent walk.
     git(root, &["config", "--unset", "core.commitGraph"])?;
     let cg_path = root.join(".git/objects/info/commit-graph");
     let mut cg_bytes = fs::read(&cg_path)?;
@@ -231,13 +231,17 @@ fn merge_base_independent_uses_commit_graph_and_prunes_generations() -> Result {
     fs::remove_file(&cg_path)?;
     fs::write(&cg_path, &cg_bytes)?;
     let repo_corrupt = Repository::discover(root)?;
+    assert_eq!(
+        repo_corrupt.independent_commits(&refs, GraphLimits::default())?,
+        expected_mixed
+    );
+    cg_bytes[0] ^= 1;
+    fs::write(&cg_path, &cg_bytes)?;
     assert!(
         repo_corrupt
             .independent_commits(&refs, GraphLimits::default())
-            .is_err(),
-        "corrupt commit-graph must propagate error in independent_commits"
+            .is_err()
     );
-
     Ok(())
 }
 

@@ -44,6 +44,7 @@ pub struct FilterOptions {
     pub committer: Vec<Vec<u8>>,
     pub grep: Vec<Vec<u8>>,
     pub fixed: bool,
+    pub extended: bool,
     pub ignore_case: bool,
     pub invert_grep: bool,
     pub all_match: bool,
@@ -56,7 +57,8 @@ pub struct FilterOptions {
 /// Matching steps allowed for one commit.
 const FILTER_WORK_LIMIT: usize = 512 * 1024 * 1024;
 
-pub(crate) struct Filter {
+/// Compiled predicates with reusable per-commit matching buffers.
+pub struct Filter {
     author: Vec<Pattern>,
     committer: Vec<Pattern>,
     grep: Vec<Pattern>,
@@ -72,16 +74,23 @@ pub(crate) struct Filter {
 }
 
 impl FilterOptions {
-    pub(crate) fn compile(&self) -> Result<Filter, Error> {
-        let compile = |pats: &[Vec<u8>]| {
+    pub fn compile(&self) -> Result<Filter, Error> {
+        let compile = |pats: &[Vec<u8>], allow_choices| {
             pats.iter()
-                .map(|pat| Pattern::compile(pat, self.fixed, self.ignore_case))
+                .map(|pat| {
+                    if self.extended {
+                        Regex::compile_history(pat, self.ignore_case, allow_choices)
+                            .map(Pattern::Extended)
+                    } else {
+                        Pattern::compile(pat, self.fixed, self.ignore_case)
+                    }
+                })
                 .collect::<Result<Vec<_>, _>>()
         };
         Ok(Filter {
-            author: compile(&self.author)?,
-            committer: compile(&self.committer)?,
-            grep: compile(&self.grep)?,
+            author: compile(&self.author, true)?,
+            committer: compile(&self.committer, true)?,
+            grep: compile(&self.grep, !self.all_match || self.grep.len() < 2)?,
             fold: self.ignore_case,
             invert: self.invert_grep,
             all_match: self.all_match,
@@ -126,7 +135,7 @@ impl Filter {
         self.matches_with_mailmap(commit, None)
     }
 
-    fn matches_with_mailmap(
+    pub(crate) fn matches_with_mailmap(
         &mut self,
         commit: &Commit<'_>,
         mailmap: Option<&Mailmap>,
@@ -354,6 +363,18 @@ impl TreeChanges {
         specs: &crate::pathspec::Pathspecs<'_>,
         trees: bool,
     ) -> Result<Changes, Error> {
+        if !trees
+            && let [item] = specs.items()
+            && item.is_plain()
+            && !item.has_wildcards()
+            && !item.pattern.is_empty()
+            && !item.pattern.ends_with(b"/")
+            && !item.pattern.contains(&b'\\')
+            && specs.matches_in_tree(&item.pattern)?
+            && let Some(changes) = self.literal_change(before, after, &item.pattern)?
+        {
+            return Ok(changes);
+        }
         self.walk(before, after, trees, |path| {
             let leaf = specs.matches_in_tree(path)?;
             Ok((leaf, leaf || specs.may_match_below(path)))
@@ -1139,7 +1160,13 @@ impl Repository {
         options: &HistoryOptions<'_>,
         mailmap: Option<&Mailmap>,
     ) -> Result<Vec<HistoryEntry>, Error> {
-        self.history_filtered_for_log(revisions, options, mailmap, false)
+        let mut similarity = options.similarity;
+        similarity.configure_limit(self)?;
+        similarity
+            .with_rename_warnings(|| {
+                self.history_filtered_for_log(revisions, options, mailmap, false)
+            })
+            .map(|(entries, _)| entries)
     }
 
     pub(crate) fn history_filtered_for_log(
@@ -1393,7 +1420,7 @@ impl Repository {
             && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
             && !replaced
         {
-            match WalkGraph::load_for_paths(&common.sub(b"objects")?, self.object_hash(), &keys) {
+            match WalkGraph::open_query(&common.sub(b"objects")?, self.object_hash(), &keys) {
                 Ok(graph) => graph,
                 Err(crate::store::Error::Malformed("missing commit-graph chain layer")) => None,
                 Err(error) => return Err(error.into()),
@@ -1443,15 +1470,17 @@ impl Repository {
                 },
                 |id| {
                     let node = &nodes[&id];
-                    let bloom_unchanged = bloom.as_ref().is_some_and(|graph| {
-                        graph.position(id.oid()).is_some_and(|pos| {
-                            node.parents.len() == 1
-                                && graph.parents(pos).len() == 1
-                                && graph.unchanged(pos)
-                                && graph.tree(pos).ok() == Some(node.tree.oid())
-                                && graph.id(graph.parents(pos)[0]) == node.parents[0].oid()
-                        })
-                    });
+                    let bloom_unchanged = if let Some(graph) = &bloom
+                        && let Some(pos) = graph.position(id.oid())
+                    {
+                        node.parents.len() == 1
+                            && graph.parents(pos).len() == 1
+                            && graph.unchanged(pos)
+                            && graph.tree(pos)? == node.tree.oid()
+                            && graph.id(graph.parents(pos)[0]) == node.parents[0].oid()
+                    } else {
+                        false
+                    };
                     Ok((node.tree, node.parents.clone(), bloom_unchanged))
                 },
                 Mode {
@@ -1513,7 +1542,7 @@ impl Repository {
                 && let Some(pos) = graph.position(id.oid())
                 && graph.parents(pos).len() == 1
                 && graph.unchanged(pos)
-                && graph.tree(pos).ok() == Some(tree.oid())
+                && graph.tree(pos)? == tree.oid()
                 && graph.id(graph.parents(pos)[0]) == parents[0].oid()
             {
                 show = false;
@@ -1562,6 +1591,9 @@ impl Repository {
                 Ok(node.time)
             }
         };
+        if let Some(graph) = &bloom {
+            graph.check_query()?;
+        }
         let mut fixed = if ordered {
             let within = |id: &ObjectId| !excluded.contains(id) && !off_path(id);
             let graph = bloom.is_some()
@@ -1569,7 +1601,8 @@ impl Repository {
                     && stored_edges
                     && !replaced
                     && self.config_bool("core.commitgraph")? != Some(false)
-                    && WalkGraph::load(&common.sub(b"objects")?, self.object_hash())?.is_some();
+                    && WalkGraph::open_query(&common.sub(b"objects")?, self.object_hash(), &[])?
+                        .is_some();
             let counted = |id: &ObjectId, first: bool| {
                 let parents = nodes[id].parents.iter().copied();
                 parents.take(if first { 1 } else { usize::MAX })
@@ -1765,6 +1798,7 @@ impl Repository {
                             HistoryDiff::NameOnly
                                 | HistoryDiff::NameStatus
                                 | HistoryDiff::Patch
+                                | HistoryDiff::Stat
                                 | HistoryDiff::StatPatch
                                 | HistoryDiff::Dirstat { .. }
                         )) {
@@ -2022,7 +2056,7 @@ impl Repository {
                         Store::Malformed(_) | Store::GenerationMismatch(_) | Store::Checksum(_)
                     )
         };
-        match WalkGraph::with_verified_walk(
+        match WalkGraph::with_query(
             &objects,
             self.object_hash(),
             bloom_keys.as_deref().unwrap_or_default(),
@@ -2150,7 +2184,7 @@ impl Repository {
     }
 
     /// The walk of [`Self::history_walk_graph_fast`]. Its result is valid
-    /// only once the graph is verified.
+    /// only after checking for failed graph reads.
     #[allow(clippy::too_many_arguments)]
     fn history_walk_graph(
         &self,
@@ -2263,7 +2297,22 @@ impl Repository {
                     None => break,
                 }
             };
-            let raw_parents = walker.graph.parents(pos).to_vec();
+            // No child counting or display-parent rewrite can revisit a
+            // decision here. A negative first-parent comparison needs
+            // neither a heap-allocated parent list nor a decision entry.
+            let raw_parents = walker.graph.parents(pos);
+            if limited
+                && use_bloom
+                && !waits
+                && !rewrite
+                && !replayed
+                && let Some(&first) = raw_parents.first()
+                && walker.graph.unchanged(pos)
+            {
+                walker.advance(pos, &[first])?;
+                continue;
+            }
+            let raw_parents = raw_parents.to_vec();
             let (show, following) = walker.decide(pos)?;
             let mut data = None;
             let mut selected = replayed
@@ -2341,6 +2390,7 @@ impl Repository {
                             HistoryDiff::NameOnly
                                 | HistoryDiff::NameStatus
                                 | HistoryDiff::Patch
+                                | HistoryDiff::Stat
                                 | HistoryDiff::StatPatch
                                 | HistoryDiff::Dirstat { .. }
                         )) {
@@ -2612,6 +2662,7 @@ impl Repository {
                             HistoryDiff::NameOnly
                                 | HistoryDiff::NameStatus
                                 | HistoryDiff::Patch
+                                | HistoryDiff::Stat
                                 | HistoryDiff::StatPatch
                                 | HistoryDiff::Dirstat { .. }
                         )) {
@@ -2906,8 +2957,9 @@ pub(crate) fn render_classified_history(
     changes: Changes,
     old_tree: Option<ObjectId>,
     style: HistoryDiff,
-    options: crate::SimilarityOptions,
+    mut options: crate::SimilarityOptions,
 ) -> Result<(CommitDiff, Vec<FileChange>), Error> {
+    options.configure_limit(repo)?;
     use crate::{
         DiffChange, DiffReport,
         diff::{classify_similarity, render_classified},
@@ -3074,9 +3126,28 @@ pub(crate) fn render_history_diff(
                     continue;
                 }
                 if matches!(style, HistoryDiff::Stat | HistoryDiff::StatPatch) {
-                    let mut stat = file_stat(path.clone(), old.as_ref(), new.as_ref());
-                    stat.from = rename.map(|r| r.from.clone());
-                    diff.stats.push(stat);
+                    if let Some(pair) = rename {
+                        // Use the same line tokenizer and bounded Myers counts
+                        // as diff --stat, including for edits with bare CRs.
+                        let mut report = crate::DiffReport::default();
+                        crate::diff::render_classified(
+                            &mut report,
+                            &crate::DiffChange {
+                                path: path.clone(),
+                                code: if row.copied { b'C' } else { b'R' },
+                                rename: Some(pair.clone()),
+                                dissimilarity: None,
+                            },
+                            old.as_ref(),
+                            new.as_ref(),
+                            HistoryDiff::Stat,
+                            ContentDiff::default(),
+                        )?;
+                        diff.stats.extend(report.diff.stats);
+                    } else {
+                        diff.stats
+                            .push(file_stat(path.clone(), old.as_ref(), new.as_ref()));
+                    }
                     if style == HistoryDiff::Stat {
                         continue;
                     }

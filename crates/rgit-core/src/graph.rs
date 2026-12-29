@@ -50,10 +50,16 @@ const PAINT_BATCH: usize = 32 * 1024;
 const PAINT_LANE: usize = 1024;
 const PAINT_LANES: usize = 6;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseOrder {
+    ByDate,
+    FirstPainted,
+}
+
 #[derive(Default)]
 struct Paint {
     slabs: Vec<Option<Box<[u8; 1024]>>>,
-    pending: BinaryHeap<(u64, i64, u32)>,
+    pending: BinaryHeap<(u64, i64, Reverse<usize>, u32)>,
     live: [usize; 2],
     rows: usize,
     links: usize,
@@ -107,8 +113,12 @@ impl Paint {
         }
         if *flags == 0 {
             charge(&mut self.rows, 1, "commits", limits.max_commits)?;
-            self.pending
-                .push((graph.unproven_generation(pos)?, graph.time(pos), pos));
+            self.pending.push((
+                graph.unproven_generation(pos)?,
+                graph.time(pos),
+                Reverse(self.rows),
+                pos,
+            ));
         }
         let next = *flags | bits;
         for (count, side) in self.live.iter_mut().zip([1, 2]) {
@@ -121,8 +131,8 @@ impl Paint {
     }
 
     // Strictly descending generations ensure all child colors arrive before
-    // a row is popped. The graph is still being verified, so give up on one
-    // that breaks this instead of counting a row twice. Covered rows must
+    // a row is popped. If a visited edge violates this order, give up
+    // instead of counting a row twice. Covered rows must
     // still propagate while both sides have live rows, or a redundant
     // older common ancestor might escape. Once either side runs out, all
     // further intersections are ancestors of an already collected base.
@@ -140,7 +150,7 @@ impl Paint {
         }
         let mut bases = Vec::new();
         while !self.live.contains(&0) {
-            let Some((_, _, pos)) = self.pending.pop() else {
+            let Some((_, _, _, pos)) = self.pending.pop() else {
                 return Ok(None);
             };
             let Some(slab) = &mut self.slabs[pos as usize / 1024] else {
@@ -175,6 +185,138 @@ impl Paint {
         }
         Ok(Some(bases))
     }
+}
+
+type SymmetricListing = (Vec<crate::rev_list::ListedCommit>, Vec<u32>);
+
+/// Settle colors only down to the next candidate's rank. One heap enforces
+/// the children-before-parents invariant, the other preserves presentation
+/// order even when committer dates run backwards. No merge-base or negative
+/// closure walk is needed. Both heaps share the same position flags.
+pub(crate) fn symmetric_listing(
+    graph: &WalkGraph,
+    tips: [u32; 2],
+    limits: GraphLimits,
+    options: &crate::rev_list::RevListOptions,
+) -> Result<Option<SymmetricListing>, Error> {
+    use crate::rev_list::{ListedCommit, Side};
+    if !graph.uses_v2()
+        && tips
+            .iter()
+            .any(|&pos| graph.level(pos) == crate::store::commit_graph::MAX_LEVEL)
+    {
+        return Ok(None);
+    }
+    const QUEUED: u8 = 16;
+    let mut paint = Paint::default();
+    let mut ready = BinaryHeap::new();
+    let mut serial = 0;
+    // Coverage includes both endpoints even when the page is empty,
+    // and every marked row whose color or rank can suppress output.
+    let mut checked = tips.to_vec();
+    let mut commits = Vec::new();
+    let mut skip = options.skip;
+    let limit = options.max_count.unwrap_or(usize::MAX);
+    let flags = |paint: &Paint, pos: u32| {
+        paint.slabs[pos as usize / 1024]
+            .as_ref()
+            .map_or(0, |s| s[pos as usize % 1024])
+    };
+    let mut enqueue = |paint: &mut Paint, ready: &mut BinaryHeap<_>, pos: u32| {
+        if let Some(slab) = &mut paint.slabs[pos as usize / 1024] {
+            let bits = &mut slab[pos as usize % 1024];
+            if *bits & (QUEUED | COVERED) == 0 && *bits & BOTH != BOTH {
+                *bits |= QUEUED;
+                ready.push((graph.time(pos), Reverse(serial), pos));
+                serial += 1usize;
+            }
+        }
+    };
+    for (pos, color) in tips.into_iter().zip([1, 2]) {
+        paint.mark(graph, pos, color, limits)?;
+        enqueue(&mut paint, &mut ready, pos);
+    }
+    while commits.len() < limit
+        && let Some((time, _, candidate)) = ready.pop()
+    {
+        let live = |paint: &Paint| {
+            let bits = flags(paint, candidate);
+            bits & COVERED == 0 && bits & BOTH != BOTH
+        };
+        if !live(&paint) {
+            continue;
+        }
+        let floor = graph.rank(candidate)?;
+        while paint.live != [0, 0]
+            && live(&paint)
+            && let Some(&(rank, _, _, pos)) = paint.pending.peek()
+            && rank >= floor
+        {
+            paint.pending.pop();
+            let bits = flags(&paint, pos);
+            let stale = bits & COVERED != 0 || bits & BOTH == BOTH;
+            let Some(slab) = &mut paint.slabs[pos as usize / 1024] else {
+                return Ok(None);
+            };
+            slab[pos as usize % 1024] |= POPPED;
+            if bits & COVERED == 0 {
+                for (live, side) in paint.live.iter_mut().zip([1, 2]) {
+                    *live -= usize::from(bits & side != 0);
+                }
+            }
+            crate::store::bump_graph_visited_nodes();
+            let parents = graph.parents(pos);
+            paint.charge_links(parents.len(), limits)?;
+            if stale && paint.live == [0, 0] {
+                break;
+            }
+            for &parent in parents.iter() {
+                let prior_rows = paint.rows;
+                if !paint.mark(
+                    graph,
+                    parent,
+                    if stale { COVERED } else { bits & BOTH },
+                    limits,
+                )? {
+                    return Ok(None);
+                }
+                if paint.rows != prior_rows {
+                    checked.push(parent);
+                }
+            }
+        }
+        let bits = flags(&paint, candidate);
+        if bits & COVERED != 0 || bits & BOTH == BOTH {
+            continue;
+        }
+        if bits & POPPED == 0 {
+            return Ok(None);
+        }
+        let parents = graph.parents(candidate);
+        if options.selects_parent_count(parents.len()) {
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                commits.push(ListedCommit {
+                    id: graph.id(candidate).into(),
+                    time,
+                    side: if bits & BOTH == 1 {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    },
+                    equivalent: false,
+                });
+            }
+        }
+        for &parent in parents.iter() {
+            enqueue(&mut paint, &mut ready, parent);
+        }
+    }
+    if options.reverse {
+        commits.reverse();
+    }
+    Ok(Some((commits, checked)))
 }
 
 impl Repository {
@@ -240,6 +382,7 @@ impl Repository {
         &self,
         roots: &[ObjectId],
         limits: GraphLimits,
+        order: BaseOrder,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         let common = self.common_anchor()?;
         if roots.len() < 2
@@ -259,11 +402,11 @@ impl Repository {
         if self.config_bool("core.commitgraph")? == Some(false) {
             return self.painted_bases_odb(&common, roots, limits);
         }
-        match WalkGraph::with_verified_walk(
+        match WalkGraph::with_query(
             &common.sub(b"objects")?,
             self.object_hash(),
             &[],
-            |graph, _| self.paint_graph(graph, roots, limits, &common),
+            |graph, _| self.paint_graph(graph, roots, limits, &common, order),
         ) {
             Ok(Some(walked)) => walked,
             Ok(None) => self.painted_bases_odb(&common, roots, limits),
@@ -272,14 +415,15 @@ impl Repository {
         }
     }
 
-    /// The merge bases according to `graph`, whose rows are compared with the
-    /// object store. The caller must still prove the generation numbers.
+    /// Compare expanded graph edges to the object store. The caller also
+    /// discards the result on any row or generation error.
     fn paint_graph(
         &self,
         graph: &WalkGraph,
         roots: &[ObjectId],
         limits: GraphLimits,
         common: &crate::fsx::Anchor,
+        order: BaseOrder,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         // An internally consistent cache can still disagree with the ODB.
         // Verify only edges contributing to the answer, including for merge.
@@ -302,6 +446,7 @@ impl Repository {
         // Collect the rows the walk relies on and verify them in batches: their
         // commits are usually adjacent in a pack. No answer leaves this
         // function before every row behind it has been verified.
+        let fully_indexed = paint.rows == 0;
         let mut rows = Vec::new();
         let walked = paint.bases(graph, &seeds, limits, |pos, parents| {
             rows.push((pos, parents.to_vec()));
@@ -320,6 +465,18 @@ impl Repository {
         let Some(bases) = walked? else {
             return Ok(None);
         };
+        // For a single answer Git 2.56 prefers the first intersection
+        // in generation order. Reordering by committer date is specific
+        // to listing all bases. Only use this order for covered tips.
+        if order == BaseOrder::FirstPainted && fully_indexed {
+            return Ok(Some(
+                bases
+                    .first()
+                    .map(|&pos| ObjectId::from(graph.id(pos)))
+                    .into_iter()
+                    .collect(),
+            ));
+        }
         found.extend(bases.into_iter().map(|pos| ObjectId::from(graph.id(pos))));
         let mut dated = Vec::new();
         for id in found {
@@ -794,7 +951,7 @@ impl Repository {
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
         let roots = self.commit_ids(&[left, right])?;
-        if let Some(bases) = self.painted_bases(&roots, limits)? {
+        if let Some(bases) = self.painted_bases(&roots, limits, BaseOrder::ByDate)? {
             return Ok(bases);
         }
         let graph = self.commit_graph(&roots, limits)?;
@@ -917,66 +1074,66 @@ impl Repository {
         {
             return Ok(Some(true));
         }
-        let generations =
-            match crate::store::commit_graph::WalkGraph::load(&objects_dir, self.object_hash()) {
-                Ok(Some(graph)) => graph,
-                Ok(None) => return Ok(None),
-                Err(err @ crate::store::Error::GenerationMismatch(_)) => {
-                    on_mismatch(err)?;
+        match WalkGraph::with_query(&objects_dir, self.object_hash(), &[], |generations, _| {
+            let Some(target) = generations.position(ancestor.oid()) else {
+                return Ok(None);
+            };
+            let cutoff = generations.generation(target);
+            let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+            objects.expect_long_walk();
+            let mut seen = VisitedPositions::new(generations.len());
+            let mut unindexed = HashSet::new();
+            let mut visits = 0;
+            let mut pending = vec![descendant];
+            while let Some(id) = pending.pop() {
+                if id == ancestor {
+                    return Ok(Some(true));
+                }
+                let row = generations.position(id.oid());
+                if !row.map_or_else(|| unindexed.insert(id), |p| seen.insert(p)) {
+                    continue;
+                }
+                visits += 1;
+                if visits > limits.max_commits {
+                    return Err(Error::GraphLimit {
+                        resource: "commits",
+                        limit: limits.max_commits,
+                    });
+                }
+                if row.is_some_and(|row| generations.generation(row) < cutoff) {
+                    continue;
+                }
+                #[cfg(test)]
+                GENERATION_VISITS.set(GENERATION_VISITS.get() + 1);
+                let (actual, data) = objects.read(id)?;
+                if actual != ObjectKind::Commit {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Commit,
+                        actual,
+                    });
+                }
+                let parents = commit_parents(&data, self.object_hash())?;
+                if let Some(row) = row
+                    && !generations
+                        .parents(row)
+                        .iter()
+                        .map(|&p| generations.id(p))
+                        .eq(parents.iter().map(|parent| parent.oid()))
+                {
                     return Ok(None);
                 }
-                Err(err) => return Err(err.into()),
-            };
-        let Some(target) = generations.position(ancestor.oid()) else {
-            return Ok(None);
-        };
-        let cutoff = generations.generation(target);
-        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
-        objects.expect_long_walk();
-        let mut seen = VisitedPositions::new(generations.len());
-        let mut unindexed = HashSet::new();
-        let mut visits = 0;
-        let mut pending = vec![descendant];
-        while let Some(id) = pending.pop() {
-            if id == ancestor {
-                return Ok(Some(true));
+                pending.extend(parents);
             }
-            let row = generations.position(id.oid());
-            if !row.map_or_else(|| unindexed.insert(id), |p| seen.insert(p)) {
-                continue;
+            Ok(Some(false))
+        }) {
+            Ok(Some(result)) => result,
+            Ok(None) => Ok(None),
+            Err(err @ crate::store::Error::GenerationMismatch(_)) => {
+                on_mismatch(err)?;
+                Ok(None)
             }
-            visits += 1;
-            if visits > limits.max_commits {
-                return Err(Error::GraphLimit {
-                    resource: "commits",
-                    limit: limits.max_commits,
-                });
-            }
-            if row.is_some_and(|row| generations.generation(row) < cutoff) {
-                continue;
-            }
-            #[cfg(test)]
-            GENERATION_VISITS.set(GENERATION_VISITS.get() + 1);
-            let (actual, data) = objects.read(id)?;
-            if actual != ObjectKind::Commit {
-                return Err(Error::UnexpectedKind {
-                    expected: ObjectKind::Commit,
-                    actual,
-                });
-            }
-            let parents = commit_parents(&data, self.object_hash())?;
-            if let Some(row) = row
-                && !generations
-                    .parents(row)
-                    .iter()
-                    .map(|&p| generations.id(p))
-                    .eq(parents.iter().map(|parent| parent.oid()))
-            {
-                return Ok(None);
-            }
-            pending.extend(parents);
+            Err(err) => Err(err.into()),
         }
-        Ok(Some(false))
     }
 
     /// Count unique reachable commits, treating shallow commits as roots.
@@ -1030,11 +1187,32 @@ impl Repository {
         left: ObjectId,
         right: ObjectId,
     ) -> Result<Vec<ObjectId>, Error> {
-        if let Some(bases) = self.painted_bases(&[left, right], GraphLimits::default())? {
+        if let Some(bases) =
+            self.painted_bases(&[left, right], GraphLimits::default(), BaseOrder::ByDate)?
+        {
             return Ok(bases);
         }
         let graph = self.commit_graph(&[left, right], GraphLimits::default())?;
         self.order_bases(&graph, graph.merge_bases()?)
+    }
+
+    /// Select one best common ancestor for plain two-tip merge-base.
+    /// This can differ from the first date-sorted result of `--all`.
+    pub fn merge_base(
+        &self,
+        left: &BStr,
+        right: &BStr,
+        limits: GraphLimits,
+    ) -> Result<Option<ObjectId>, Error> {
+        let roots = self.commit_ids(&[left, right])?;
+        let bases =
+            if let Some(bases) = self.painted_bases(&roots, limits, BaseOrder::FirstPainted)? {
+                bases
+            } else {
+                let graph = self.commit_graph(&roots, limits)?;
+                self.order_bases(&graph, graph.merge_bases()?)?
+            };
+        Ok(bases.into_iter().next())
     }
 
     /// Best common ancestors of `first` and a hypothetical merge of
@@ -1058,7 +1236,7 @@ impl Repository {
         roots: &[ObjectId],
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
-        if let Some(bases) = self.painted_bases(roots, limits)? {
+        if let Some(bases) = self.painted_bases(roots, limits, BaseOrder::ByDate)? {
             return Ok(bases);
         }
         let graph = self.commit_graph(roots, limits)?;
@@ -1169,19 +1347,16 @@ impl Repository {
             return Ok(Vec::new());
         }
         let common = self.common_anchor()?;
-        let walk_graph = if !self.has_history_overrides(&common, limits)?
+        if !self.has_history_overrides(&common, limits)?
             && self.config_bool("core.commitgraph")? != Some(false)
             && crate::replace::for_reads(&self.inner)?.is_empty()
-        {
-            crate::store::commit_graph::WalkGraph::load(
+            && let Some(result) = WalkGraph::with_query(
                 &common.sub(b"objects")?,
                 self.object_hash(),
+                &[],
+                |graph, _| self.independent_with_walk_graph(graph, revisions, limits),
             )?
-        } else {
-            None
-        };
-        if let Some(graph) = walk_graph
-            && let Some(result) = self.independent_with_walk_graph(&graph, revisions, limits)?
+            && let Some(result) = result?
         {
             return Ok(result);
         }
@@ -2331,7 +2506,7 @@ mod tests {
             Some(2)
         );
         assert_eq!(
-            repo.painted_bases(&repo.commit_ids(&tips)?, limits)?,
+            repo.painted_bases(&repo.commit_ids(&tips)?, limits, BaseOrder::ByDate)?,
             Some(vec![repo.commit_id(tips[1])?])
         );
         Ok(())

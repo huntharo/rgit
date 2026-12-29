@@ -402,5 +402,33 @@
   "REQ-PERF-999": {
     "revision_sha256": "bce72108e4249427f91284b9877eb6b02c3fe25deea48480bc9db2bc994abb8d",
     "reason": "PWR-919: Transfers trust an unchanged published snapshot as C Git does. Corruption still blocks every object the update names outside it."
+  },
+  "REQ-DAG-933": {
+    "revision_sha256": "7baf1b57c0caefffcf85d50cd898ce998d5ef29f4e20c7def296cd6ca0baad72",
+    "reason": "ADR-0002 (PWR-1114): Only split trailers must match the chain on open. Exhaustive checksums belong to verification."
+  },
+  "REQ-DAG-940": {
+    "revision_sha256": "87f9fc3b4303d1f25e338cf8f35511e39ce5c5f7e702b766e0eeeb476e78af3b",
+    "reason": "ADR-0002 (PWR-1114): Check visited edges during counting instead of verifying the entire file in parallel."
+  },
+  "REQ-PERF-795": {
+    "revision_sha256": "8581dffac773af5bd614cb11b887775a4c4781ef1ef3c9e3aa8b82d1ddab506a",
+    "reason": "ADR-0002 (PWR-1114): Cover the distinct header and trailer results for independent tips."
+  },
+  "REQ-PARITY-646": {
+    "revision_sha256": "53a6714b6cdb86200d8923f93925682976034bf4c76dbf35e518668862b8ad6f",
+    "reason": "ADR-0002 (PWR-1114): The oracle checks the answer and expanded parent comparisons. Unvisited bytes no longer force fallback."
+  },
+  "REQ-PARITY-1068": {
+    "revision_sha256": "96c6570a4752ed4a54bf66c51bceb896b81b8d663619f6e97e14fa0360f4199d",
+    "reason": "ADR-0002 (PWR-1114): Verification still catches trailer damage. The query checks the visited generation."
+  },
+  "REQ-PARITY-1104": {
+    "revision_sha256": "681899b1244397537cb96c3781dddd30e23104443fd80fbe2cba7df4983b32af",
+    "reason": "ADR-0002 (PWR-1114): Separate exhaustive snapshot consumers from paged queries and preserve pack checks."
+  },
+  "REQ-PARITY-1105": {
+    "revision_sha256": "80b5b35d689bc504cd5d0a97e555fe1b8df422ef4579846459621bfd67dd7338",
+    "reason": "ADR-0002 (PWR-1114): Bounded date order uses checked ranks without reading the full graph."
   }
 }

@@ -251,7 +251,7 @@ fn config_cas_and_crash_cuts_preserve_complete_snapshots() -> Result {
 }
 
 #[test]
-fn parallel_graph_checks_reject_checksum_and_generation_damage() -> Result {
+fn bounded_history_checks_visited_generations_and_verify_checks_checksum() -> Result {
     let dir = init("sha256")?;
     let root = dir.path();
     let mut stream = Vec::new();
@@ -286,7 +286,7 @@ fn parallel_graph_checks_reject_checksum_and_generation_damage() -> Result {
     }
     let file = root.join(".git/objects/info/commit-graph");
     let bytes = fs::read(&file)?;
-    assert!(bytes.len() >= 1024 * 1024, "must reach checksum worker");
+    assert!(bytes.len() >= 1024 * 1024, "must exercise a large layer");
     let entry = bytes[8..]
         .as_chunks::<12>()
         .0
@@ -299,8 +299,23 @@ fn parallel_graph_checks_reject_checksum_and_generation_damage() -> Result {
     let mut checksum = bytes.clone();
     checksum[end] ^= 1;
     let mut generation = bytes.clone();
-    // A valid checksum must not mask an invalid level in the final worker.
-    let level = data + (ROWS - 1) * (32 + 16) + 32 + 8;
+    // A valid checksum must not mask an invalid level on the visited tip.
+    let id = rgit_core::ObjectId::from_hex(tip.trim_ascii())?;
+    let names = bytes[8..]
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .take(bytes[6] as usize)
+        .find(|e| &e[..4] == b"OIDL")
+        .ok_or("OIDL")?;
+    let start = u64::from_be_bytes(names[4..].try_into()?) as usize;
+    let pos = bytes[start..data]
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .position(|row| row == id.as_slice())
+        .ok_or("tip")?;
+    let level = data + pos * (32 + 16) + 32 + 8;
     generation[level..level + 4].fill(0);
     let digest = crate::lifecycle_support::sha::sha256(&generation[..end]);
     generation[end..].copy_from_slice(&digest);
@@ -325,18 +340,19 @@ fn parallel_graph_checks_reject_checksum_and_generation_damage() -> Result {
     ] {
         fs::write(&file, &bytes)?;
         same(root, args)?;
-        for (fault, bad) in [("checksum", &checksum), ("generation", &generation)] {
-            fs::write(&file, bad)?;
-            let out = rgit(root, args)?;
-            assert!(
-                !out.status.success() && out.stdout.is_empty(),
-                "{args:?} {fault}: {out:?}"
-            );
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains(fault),
-                "{out:?}"
-            );
-        }
+        fs::write(&file, &checksum)?;
+        same(root, args)?;
+        assert!(!rgit(root, &["commit-graph", "verify"])?.status.success());
+        fs::write(&file, &generation)?;
+        let out = rgit(root, args)?;
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{args:?}: {out:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("generation"),
+            "{out:?}"
+        );
     }
     Ok(())
 }

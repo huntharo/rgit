@@ -248,13 +248,125 @@ fn file_type(entry: &IndexEntry) -> u32 {
     entry.mode & 0o170000
 }
 
+pub(crate) const DEFAULT_DIFF_LIMIT: usize = 1000;
+
+/// The limit applies only to the exhaustive pass, after exact matches and
+/// unambiguous basename matches. Zero requests an unlimited search.
+#[derive(Clone, Copy)]
+pub(crate) struct Limit {
+    maximum: usize,
+    pub warning: RenameWarning,
+    // Only --find-copies-harder can retry with changed paths alone.
+    modified_sources: Option<usize>,
+}
+
+/// The largest candidate set seen across parent comparisons. A fully
+/// skipped search takes precedence over a search restricted to changes.
+#[derive(Clone, Copy, Default)]
+pub struct RenameWarning {
+    pub needed: usize,
+    pub modified_only: bool,
+    /// Combined parent comparisons enforce the limit but Git does not
+    /// print a diagnostic for those matrices.
+    pub combined_needed: usize,
+}
+
+impl RenameWarning {
+    pub fn include(&mut self, other: Self) {
+        self.combined_needed = self.combined_needed.max(other.combined_needed);
+        if other.needed != 0 {
+            self.modified_only = (self.needed == 0 || self.modified_only) && other.modified_only;
+            self.needed = self.needed.max(other.needed);
+        }
+    }
+}
+
+impl Limit {
+    pub fn new(maximum: usize) -> Self {
+        Self {
+            maximum,
+            warning: RenameWarning::default(),
+            modified_sources: None,
+        }
+    }
+
+    fn exceeded(&mut self, sources: usize, destinations: usize) -> bool {
+        let fits = |n: usize| {
+            self.maximum == 0 || n as u128 * destinations as u128 <= (self.maximum as u128).pow(2)
+        };
+        if fits(sources) {
+            return false;
+        }
+        self.warning = RenameWarning {
+            needed: sources.max(destinations),
+            modified_only: self.modified_sources.is_some_and(fits),
+            combined_needed: 0,
+        };
+        if let Some(mut current) = HISTORY_LIMIT.get() {
+            current.warning.include(self.warning);
+            HISTORY_LIMIT.set(Some(current));
+        }
+        !self.warning.modified_only
+    }
+}
+
+// A synchronous history walk may classify many parent pairs through both
+// lightweight and full diffs. Restore the enclosing policy even on unwind.
+thread_local! {
+    static HISTORY_LIMIT: std::cell::Cell<Option<Limit>> = const { std::cell::Cell::new(None) };
+}
+
+impl crate::SimilarityOptions {
+    pub(crate) fn combined_comparisons<T>(
+        self,
+        walk: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let (result, warning) = self.with_rename_warnings(walk)?;
+        if let Some(mut current) = HISTORY_LIMIT.get() {
+            current.warning.combined_needed = current.warning.combined_needed.max(warning.needed);
+            HISTORY_LIMIT.set(Some(current));
+        }
+        Ok(result)
+    }
+
+    /// Collect the largest recommendation across synchronous diffs.
+    /// Nested reports return their own warnings to their caller.
+    pub fn with_rename_warnings<T, E>(
+        self,
+        walk: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, RenameWarning), E> {
+        struct Restore(Option<Limit>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HISTORY_LIMIT.set(self.0);
+            }
+        }
+        let limit = Limit::new(self.rename_limit.unwrap_or(DEFAULT_DIFF_LIMIT));
+        let _restore = Restore(HISTORY_LIMIT.replace(Some(limit)));
+        let result = walk()?;
+        Ok((
+            result,
+            HISTORY_LIMIT.get().map(|l| l.warning).unwrap_or_default(),
+        ))
+    }
+}
+
 pub(crate) fn detect(
     removed: &[&IndexEntry],
     added: &[&IndexEntry],
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, Mode::Plain, read_blob)?.0)
+    let mut limit = Limit::new(HISTORY_LIMIT.get().map_or(0, |l| l.maximum));
+    Ok(detect_with_work(
+        removed,
+        added,
+        threshold,
+        Mode::Plain,
+        &mut limit,
+        read_blob,
+    )?
+    .0)
 }
 
 /// Pairs renames for a merge, to which only `relevant` sources matter.
@@ -266,7 +378,15 @@ pub(crate) fn detect_merge(
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
     let mode = Mode::Merge(&relevant);
-    Ok(detect_with_work(removed, added, threshold, mode, read_blob)?.0)
+    Ok(detect_with_work(
+        removed,
+        added,
+        threshold,
+        mode,
+        &mut Limit::new(0),
+        read_blob,
+    )?
+    .0)
 }
 
 /// Pairs renames for `diff`, `status` and blame.
@@ -277,7 +397,25 @@ pub(crate) fn detect_diff(
     mode: Mode<'_>,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, mode, read_blob)?.0)
+    detect_limited(
+        removed,
+        added,
+        threshold,
+        mode,
+        &mut Limit::new(DEFAULT_DIFF_LIMIT),
+        read_blob,
+    )
+}
+
+pub(crate) fn detect_limited(
+    removed: &[&IndexEntry],
+    added: &[&IndexEntry],
+    threshold: u8,
+    mode: Mode<'_>,
+    limit: &mut Limit,
+    read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
+) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
+    Ok(detect_with_work(removed, added, threshold, mode, limit, read_blob)?.0)
 }
 
 pub(crate) fn copies(
@@ -286,7 +424,15 @@ pub(crate) fn copies(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(sources, added, threshold, Mode::Copies, read_blob)?.0)
+    Ok(detect_with_work(
+        sources,
+        added,
+        threshold,
+        Mode::Copies,
+        &mut Limit::new(0),
+        read_blob,
+    )?
+    .0)
 }
 
 /// Whether files of these sizes can still reach the similarity `threshold`.
@@ -333,6 +479,8 @@ pub(crate) enum Mode<'a> {
     Rewrites(&'a [&'a IndexEntry]),
     /// `diff` renames when copies are also wanted, with every source.
     WithCopies(&'a [&'a IndexEntry]),
+    /// The complete set for exact copies and the reduced offer for retries.
+    Harder(&'a [&'a IndexEntry], &'a [&'a IndexEntry]),
     /// `diff` copies: sources are reusable, with Git's candidate slots.
     Copies,
 }
@@ -419,15 +567,15 @@ fn detect_with_work(
     added: &[&IndexEntry],
     threshold: u8,
     mode: Mode<'_>,
+    limit: &mut Limit,
     mut read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<(BTreeMap<Vec<u8>, Rename>, usize), Error> {
     let reusable = matches!(mode, Mode::Copies);
     let plain = matches!(mode, Mode::Plain | Mode::Merge(_));
-    let diff_limit = !(plain || reusable);
     let slotted = !plain;
     let reused = match mode {
         Mode::Copies => Some(removed),
-        Mode::WithCopies(all) => Some(all),
+        Mode::WithCopies(all) | Mode::Harder(all, _) => Some(all),
         _ => None,
     };
     let (mut used, mut paired) = pair_exact(removed, added, reused);
@@ -435,7 +583,10 @@ fn detect_with_work(
         used.extend((0..removed.len()).filter(|&source| !relevant(removed[source])));
     }
     let mut work = 0;
-    if threshold == 100 || used.len() == removed.len() || paired.len() == added.len() {
+    if threshold == 100
+        || paired.len() == added.len()
+        || (used.len() == removed.len() && !matches!(mode, Mode::WithCopies(_) | Mode::Harder(..)))
+    {
         return Ok((paired, work));
     }
     // A name that is unique on both sides needs only half of the remaining
@@ -481,10 +632,19 @@ fn detect_with_work(
             }
         }
     }
-    // Beyond the default diff.renameLimit, stop there rather than build a
-    // repository-wide signature index.
-    if diff_limit
-        && (removed.len() - used.len()).saturating_mul(added.len() - paired.len()) > 1_000_000
+    // Copy sources remain available even when already paired. Check the
+    // entire offer here so the copy pass cannot restart a skipped search.
+    let sources_left = match mode {
+        Mode::WithCopies(all) => all.len(),
+        Mode::Harder(all, modified) => {
+            limit.modified_sources = Some(modified.len());
+            all.len()
+        }
+        _ => removed.len() - used.len(),
+    };
+    if limit.exceeded(sources_left, added.len() - paired.len())
+        || used.len() == removed.len()
+        || paired.len() == added.len()
     {
         return Ok((paired, work));
     }
@@ -519,6 +679,14 @@ fn detect_with_work(
     // Git offers a destination every source still in play, whatever its
     // type or size. An exact rename takes its source out of play only when
     // no copies are wanted. Each offer names its pairable source, if any.
+    let mode = match mode {
+        Mode::Harder(all, modified) => Mode::WithCopies(if limit.warning.modified_only {
+            modified
+        } else {
+            all
+        }),
+        other => other,
+    };
     let offered: Vec<(Option<usize>, &IndexEntry)> = match mode {
         Mode::Rewrites(all) | Mode::WithCopies(all) => {
             let pairable: BTreeMap<_, _> = (0..removed.len())
@@ -791,6 +959,7 @@ mod tests {
                 &added.iter().collect::<Vec<_>>(),
                 50,
                 Mode::Plain,
+                &mut Limit::new(0),
                 |entry| {
                     Ok([
                         b"content shared by every candidate\n".as_slice(),
@@ -943,6 +1112,7 @@ mod tests {
             &added.iter().collect::<Vec<_>>(),
             50,
             mode,
+            &mut Limit::new(0),
             |entry| Ok(tie_blob(entry)),
         )?;
         Ok(pairs

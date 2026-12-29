@@ -1119,7 +1119,7 @@ fn packed_walk_checks_loose_interior_commits() -> Result {
 /// The commit graph is checked while it is already in use. An answer from a
 /// damaged or untrue file must not get out.
 #[test]
-fn merge_base_never_trusts_a_damaged_commit_graph() -> Result {
+fn merge_base_checks_expanded_edges_against_objects() -> Result {
     let temp = packed_branches(false)?;
     let root = temp.path();
     let expected = git(root, &["rev-parse", "main~160"])?.stdout;

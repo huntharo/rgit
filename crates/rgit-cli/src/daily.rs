@@ -154,7 +154,7 @@ pub struct Log {
     #[command(flatten)]
     parents: ParentArgs,
     #[command(flatten)]
-    filters: FilterArgs,
+    filters: Box<FilterArgs>,
     #[command(flatten)]
     pretty: pretty::PrettyArgs,
     #[command(flatten)]
@@ -252,6 +252,8 @@ pub struct Show {
     #[command(flatten)]
     limits: crate::history_cli::WalkLimits,
     #[command(flatten)]
+    filters: Box<FilterArgs>,
+    #[command(flatten)]
     presentation: ShowPresentation,
     #[command(flatten)]
     mode: ShowDiffMode,
@@ -340,7 +342,13 @@ impl Show {
         revisions: &[OsString],
         selection: &rgit_core::log_show::ShowDiff<'_>,
         separate: bool,
-    ) -> Result<Option<Vec<rgit_core::log_show::HistoryEntry>>> {
+        mailmap: &rgit_core::mailmap::Mailmap,
+    ) -> Result<
+        Option<(
+            Vec<rgit_core::log_show::HistoryEntry>,
+            rgit_core::RenameWarning,
+        )>,
+    > {
         use rgit_core::{log_show::MergeDiff, rev_list::RevListOptions};
         let roots = revisions
             .iter()
@@ -359,7 +367,7 @@ impl Show {
                 max_count: self.limits.max_count(),
                 ..Default::default()
             },
-            filters: Default::default(),
+            filters: self.filters.options()?,
             paths: selection.paths,
             diff: if separate {
                 HistoryDiff::None
@@ -380,10 +388,10 @@ impl Show {
             decorate: Decorate::No,
             abbreviation: self.pretty.abbrev(),
         };
-        Ok(Some(repo.history_with_diff_filter(
+        Ok(Some(repo.history_diff_report(
             &roots,
             options,
-            None,
+            Some(mailmap),
             selection.filter,
             MergeDiff::Show,
         )?))
@@ -1170,7 +1178,7 @@ pub fn run(
                 }));
             }
             use rgit_core::log_show::MergeDiff;
-            let mut history = repo.history_with_diff_filter(
+            let (mut history, needed) = repo.history_diff_report(
                 &revisions,
                 HistoryOptions {
                     walk,
@@ -1225,6 +1233,7 @@ pub fn run(
                     MergeDiff::Ordinary
                 },
             )?;
+            crate::diff_cli::warn_rename_limit(needed);
             if !decoration_filter.is_empty() {
                 repo.decorate_filtered(&mut history, decorate, &decoration_filter)?;
             }
@@ -1263,9 +1272,13 @@ pub fn run(
             let similarity = args
                 .similarity
                 .history_options(&settings, args.combined.find_renames)?;
-            let mut format = args
-                .pretty
-                .format_with_settings(&repo, directory, overrides, false, &settings)?;
+            let mut format = args.pretty.format_with_settings(
+                &repo,
+                directory,
+                overrides,
+                args.filters.has_identity_pattern(),
+                &settings,
+            )?;
             format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
             let combined = args.combined.full || args.combined.cc;
             let split = args.presentation.split_merges;
@@ -1335,7 +1348,14 @@ pub fn run(
                 paths: &paths,
                 filter: filter.as_ref(),
             };
-            let walked = args.walked_commits(&repo, revisions, &selection, separate)?;
+            let walked =
+                args.walked_commits(&repo, revisions, &selection, separate, format.mailmap())?;
+            let mut filters = if walked.is_none() && args.filters.active() {
+                Some(args.filters.options()?.compile()?)
+            } else {
+                None
+            };
+            let mut needed = walked.as_ref().map(|(_, limit)| *limit).unwrap_or_default();
             let mut skip = if walked.is_none() {
                 args.limits.skip()
             } else {
@@ -1344,13 +1364,17 @@ pub fn run(
             // Walked entries already carry the source tip, effective parents,
             // abbreviations and filtered changes from a shared read session.
             let operands = if walked.is_some() { &[] } else { revisions };
-            let commits = walked.into_iter().flatten().map(|entry| {
-                Ok(vec![rgit_core::log_show::ShowObject::Commit(Box::new(
-                    entry,
-                ))])
-            });
+            let commits = walked
+                .into_iter()
+                .flat_map(|(entries, _)| entries)
+                .map(|entry| {
+                    Ok((
+                        vec![rgit_core::log_show::ShowObject::Commit(Box::new(entry))],
+                        rgit_core::RenameWarning::default(),
+                    ))
+                });
             let objects = operands.iter().map(|revision| -> Result<_> {
-                Ok(repo.show_object_selected(
+                Ok(repo.show_object_filtered_report(
                     os_bytes(revision)?,
                     Decorate::No,
                     args.pretty.abbrev(),
@@ -1365,170 +1389,177 @@ pub fn run(
                     } else {
                         rgit_core::log_show::ShowDiff { ..selection }
                     },
+                    filters.as_mut().map(|f| (f, format.mailmap())),
                 )?)
             });
             let mut seen = std::collections::BTreeSet::new();
             let mut decorations = repo.history_decorations(format.decorations(Decorate::No))?;
-            'revisions: for result in commits.chain(objects) {
-                let mut shown = result?;
-                if let Some(rgit_core::log_show::ShowObject::Commit(entry)) = shown.last_mut() {
-                    let fresh = seen.insert(entry.id);
-                    if fresh && skip == 0 {
-                        entry.decorations = decorations.remove(&entry.id).unwrap_or_default();
-                    } else {
-                        // Only distinct peeled commits count towards --skip.
-                        // Tags keep their own message even if the commit is skipped.
-                        if fresh {
-                            skip -= 1;
-                        }
-                        shown.pop();
-                    }
-                }
-                let starts_with_tag = matches!(
-                    shown.first(),
-                    Some(rgit_core::log_show::ShowObject::Tag { .. })
-                );
-                let select_by_parent =
-                    split && (combined || args.mode.remerge_diff) && !paths.is_empty();
-                if select_by_parent
-                    && let Some(rgit_core::log_show::ShowObject::Commit(entry)) = shown.last()
-                    && entry.display_parents.len() > 1
-                    && !repo.show_merge_matches_paths(
-                        entry,
-                        &paths,
-                        args.presentation.first_parent,
-                    )?
-                {
-                    continue;
-                }
-                if separate {
-                    if starts_with_tag && !output.is_empty() {
-                        output.push(b'\n');
-                    }
-                    for object in &mut shown {
-                        if let rgit_core::log_show::ShowObject::Commit(entry) = object {
-                            args.write_sections(
-                                &repo,
-                                entry,
-                                &selection,
-                                &format,
-                                &mut verifier,
-                                &mut output,
-                            )?;
+            let ((), deferred) = similarity.with_rename_warnings(|| -> Result<()> {
+                'revisions: for result in commits.chain(objects) {
+                    let (mut shown, limit) = result?;
+                    needed.include(limit);
+                    if let Some(rgit_core::log_show::ShowObject::Commit(entry)) = shown.last_mut() {
+                        let fresh = seen.insert(entry.id);
+                        if fresh && skip == 0 {
+                            entry.decorations = decorations.remove(&entry.id).unwrap_or_default();
                         } else {
-                            pretty::objects(
-                                &mut output,
-                                std::slice::from_ref(object),
-                                &format,
-                                args.stats(),
-                                &mut verifier,
-                            )?;
+                            // Only distinct peeled commits count towards --skip.
+                            // Tags keep their own message even if the commit is skipped.
+                            if fresh {
+                                skip -= 1;
+                            }
+                            shown.pop();
                         }
                     }
-                    continue;
-                }
-                let mut combined = None;
-                if combined_mode && (!args.targets.no_patch || !paths.is_empty()) {
-                    for object in &shown {
-                        if let rgit_core::log_show::ShowObject::Commit(entry) = object
-                            && entry.display_parents.len() > 1
-                        {
-                            combined = crate::tree_plumbing_cli::show_combined(
-                                &repo,
-                                entry,
-                                &paths,
-                                args,
-                                similarity,
-                                filter.as_ref(),
-                            )?;
-                            if combined.is_none() {
-                                if !select_by_parent {
-                                    continue 'revisions;
-                                }
-                                // The merge was selected, but no path changed
-                                // relative to every parent. Stats are still
-                                // computed against the first parent.
-                                let mut listing = Vec::new();
-                                if args.stat() || args.numstat() || args.targets.shortstat {
-                                    for report in repo.show_diff_sections(
-                                        entry,
-                                        &rgit_core::log_show::ShowDiff {
-                                            style: HistoryDiff::Stat,
-                                            ..selection
-                                        },
-                                        true,
-                                        Default::default(),
-                                        false,
-                                    )? {
-                                        args.write_report(
-                                            &mut listing,
-                                            &repo,
-                                            report,
-                                            &format,
-                                            None,
-                                        )?;
-                                    }
-                                }
-                                combined = Some(listing);
-                            }
-                            if args.targets.no_patch {
-                                combined = None;
-                            }
-                        }
+                    let starts_with_tag = matches!(
+                        shown.first(),
+                        Some(rgit_core::log_show::ShowObject::Tag { .. })
+                    );
+                    let select_by_parent =
+                        split && (combined || args.mode.remerge_diff) && !paths.is_empty();
+                    if select_by_parent
+                        && let Some(rgit_core::log_show::ShowObject::Commit(entry)) = shown.last()
+                        && entry.display_parents.len() > 1
+                        && !repo.show_merge_matches_paths(
+                            entry,
+                            &paths,
+                            args.presentation.first_parent,
+                        )?
+                    {
+                        continue;
                     }
-                }
-                if args.mode.remerge_diff {
-                    for object in &mut shown {
-                        if let rgit_core::log_show::ShowObject::Commit(entry) = object
-                            && let Some(report) =
-                                repo.remerge_diff(entry.id, &paths, filter.as_ref(), diff)?
-                        {
-                            if report.raw.is_empty()
-                                && (!paths.is_empty() && !select_by_parent || filter.is_some())
-                            {
-                                continue 'revisions;
-                            }
-                            entry.set_remerge(report, diff);
-                        }
-                    }
-                }
-                if !output.is_empty()
-                    && (starts_with_tag
-                        || matches!(
-                            shown.first(),
-                            Some(rgit_core::log_show::ShowObject::Commit(_))
-                        ) && (format.separates() || args.separated_template))
-                {
-                    output.push(b'\n');
-                }
-                pretty::objects(&mut output, &shown, &format, args.stats(), &mut verifier)?;
-                if let Some(listing) = combined {
-                    // show emits a separator even when dense filtering hid the
-                    // entire patch. With --no-commit-id Git defers the metadata.
-                    if args.combined.no_commit_id {
-                        out.write_all(&listing)?;
-                    } else {
-                        if !output.is_empty() {
+                    if separate {
+                        if starts_with_tag && !output.is_empty() {
                             output.push(b'\n');
                         }
-                        output.extend_from_slice(&listing);
+                        for object in &mut shown {
+                            if let rgit_core::log_show::ShowObject::Commit(entry) = object {
+                                args.write_sections(
+                                    &repo,
+                                    entry,
+                                    &selection,
+                                    &format,
+                                    &mut verifier,
+                                    &mut output,
+                                )?;
+                            } else {
+                                pretty::objects(
+                                    &mut output,
+                                    std::slice::from_ref(object),
+                                    &format,
+                                    args.stats(),
+                                    &mut verifier,
+                                )?;
+                            }
+                        }
+                        continue;
                     }
-                } else if args.mode.binary || args.mode.raw {
-                    for object in &shown {
-                        if let rgit_core::log_show::ShowObject::Commit(entry) = object {
-                            crate::tree_plumbing_cli::show_pairs(
-                                &repo,
-                                entry,
-                                args,
-                                &paths,
-                                similarity,
-                                filter.as_ref(),
-                                &mut output,
-                            )?;
+                    let mut combined = None;
+                    if combined_mode && (!args.targets.no_patch || !paths.is_empty()) {
+                        for object in &shown {
+                            if let rgit_core::log_show::ShowObject::Commit(entry) = object
+                                && entry.display_parents.len() > 1
+                            {
+                                combined = crate::tree_plumbing_cli::show_combined(
+                                    &repo,
+                                    entry,
+                                    &paths,
+                                    args,
+                                    similarity,
+                                    filter.as_ref(),
+                                )?;
+                                if combined.is_none() {
+                                    if !select_by_parent {
+                                        continue 'revisions;
+                                    }
+                                    // The merge was selected, but no path changed
+                                    // relative to every parent. Stats are still
+                                    // computed against the first parent.
+                                    let mut listing = Vec::new();
+                                    if args.stat() || args.numstat() || args.targets.shortstat {
+                                        for report in repo.show_diff_sections(
+                                            entry,
+                                            &rgit_core::log_show::ShowDiff {
+                                                style: HistoryDiff::Stat,
+                                                ..selection
+                                            },
+                                            true,
+                                            Default::default(),
+                                            false,
+                                        )? {
+                                            args.write_report(
+                                                &mut listing,
+                                                &repo,
+                                                report,
+                                                &format,
+                                                None,
+                                            )?;
+                                        }
+                                    }
+                                    combined = Some(listing);
+                                }
+                                if args.targets.no_patch {
+                                    combined = None;
+                                }
+                            }
+                        }
+                    }
+                    if args.mode.remerge_diff {
+                        for object in &mut shown {
+                            if let rgit_core::log_show::ShowObject::Commit(entry) = object
+                                && let Some(report) =
+                                    repo.remerge_diff(entry.id, &paths, filter.as_ref(), diff)?
+                            {
+                                if report.raw.is_empty()
+                                    && (!paths.is_empty() && !select_by_parent || filter.is_some())
+                                {
+                                    continue 'revisions;
+                                }
+                                entry.set_remerge(report, diff);
+                            }
+                        }
+                    }
+                    if !output.is_empty()
+                        && (starts_with_tag
+                            || matches!(
+                                shown.first(),
+                                Some(rgit_core::log_show::ShowObject::Commit(_))
+                            ) && (format.separates() || args.separated_template))
+                    {
+                        output.push(b'\n');
+                    }
+                    pretty::objects(&mut output, &shown, &format, args.stats(), &mut verifier)?;
+                    if let Some(listing) = combined {
+                        // show emits a separator even when dense filtering hid the
+                        // entire patch. With --no-commit-id Git defers the metadata.
+                        if args.combined.no_commit_id {
+                            out.write_all(&listing)?;
+                        } else {
+                            if !output.is_empty() {
+                                output.push(b'\n');
+                            }
+                            output.extend_from_slice(&listing);
+                        }
+                    } else if args.mode.binary || args.mode.raw {
+                        for object in &shown {
+                            if let rgit_core::log_show::ShowObject::Commit(entry) = object {
+                                crate::tree_plumbing_cli::show_pairs(
+                                    &repo,
+                                    entry,
+                                    args,
+                                    &paths,
+                                    similarity,
+                                    filter.as_ref(),
+                                    &mut output,
+                                )?;
+                            }
                         }
                     }
                 }
-            }
+                Ok(())
+            })?;
+            needed.include(deferred);
+            crate::diff_cli::warn_rename_limit(needed);
             out.write_all(&output)?;
         }
         Command::Daily(DailyCommand::Tag(args)) => {

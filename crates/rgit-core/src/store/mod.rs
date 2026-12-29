@@ -67,6 +67,8 @@ pub struct HotpathCounters {
     pub rev_list_tree_reads: usize,
     pub graph_pruned_edges: usize,
     pub graph_visited_nodes: usize,
+    pub graph_extra_edges: usize,
+    pub patch_worker_pairs: usize,
     pub odb_frontier_visits: usize,
     pub divergence_coverage_positions: usize,
     pub pack_ordered_objects: usize,
@@ -116,6 +118,8 @@ std::thread_local! {
             rev_list_tree_reads: 0,
             graph_pruned_edges: 0,
             graph_visited_nodes: 0,
+            graph_extra_edges: 0,
+            patch_worker_pairs: 0,
             odb_frontier_visits: 0,
             divergence_coverage_positions: 0,
             pack_ordered_objects: 0,
@@ -201,6 +205,21 @@ pub(crate) fn bump_graph_pruned_edges(n: usize) {
     });
 }
 
+pub(crate) fn bump_patch_worker_pair() {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.patch_worker_pairs = v.patch_worker_pairs.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_graph_extra_edges(n: usize) {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.graph_extra_edges = v.graph_extra_edges.saturating_add(n);
+        c.set(v);
+    });
+}
 pub(crate) fn bump_graph_visited_nodes() {
     HOTPATH_COUNTERS.with(|c| {
         let mut v = c.get();

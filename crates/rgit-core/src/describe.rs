@@ -32,6 +32,7 @@ struct Tag {
     date: Option<i64>,
     priority: u8,
     renamed: bool,
+    packed: Option<crate::store::refs::Reference>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -165,7 +166,7 @@ impl DescribeCache {
                 let patterns: Vec<_> = options.patterns.iter().map(BStr::new).collect();
                 let exclude: Vec<_> = options.exclude.iter().map(BStr::new).collect();
                 slot.insert(TagSet {
-                    tags: collect_tags(repo, false, options.tags, &patterns, &exclude)?,
+                    tags: collect_tags(repo, false, options.tags, &patterns, &exclude, false)?,
                     distances: HashMap::new(),
                 })
             }
@@ -207,15 +208,81 @@ fn collect_tags(
     include_lightweight: bool,
     patterns: &[&BStr],
     exclude: &[&BStr],
+    defer: bool,
+) -> Result<HashMap<ObjectId, Tag>, Error> {
+    let references = repo
+        .inner
+        .query_refs(|name| all || name.starts_with(b"refs/tags/"), true)?;
+    // With a complete set of packed peeled IDs, distance depends only on
+    // commit identities. Only ties and the winner need tagger/name data.
+    // Any loose or lightweight entry could tie after peeling.
+    if defer
+        && !all
+        && patterns.is_empty()
+        && exclude.is_empty()
+        && references.iter().all(|r| r.peeled.is_some())
+        && !repo.inner.object_database()?.has_replacements()
+    {
+        let mut candidates = HashMap::<ObjectId, Tag>::new();
+        let mut ties = Vec::new();
+        for reference in references {
+            let Some(target) = reference.peeled else {
+                continue;
+            };
+            match candidates.entry(target.into()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(Tag {
+                        name: Vec::new(),
+                        date: None,
+                        priority: 2,
+                        renamed: false,
+                        packed: Some(reference),
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if let Some(first) = slot.get_mut().packed.take() {
+                        ties.push(first);
+                    }
+                    ties.push(reference);
+                }
+            }
+        }
+        candidates.retain(|_, tag| tag.packed.is_some());
+        if !ties.is_empty() {
+            candidates.extend(read_tags(
+                repo,
+                all,
+                include_lightweight,
+                patterns,
+                exclude,
+                ties,
+            )?);
+        }
+        return Ok(candidates);
+    }
+    read_tags(
+        repo,
+        all,
+        include_lightweight,
+        patterns,
+        exclude,
+        references,
+    )
+}
+
+fn read_tags(
+    repo: &Repository,
+    all: bool,
+    include_lightweight: bool,
+    patterns: &[&BStr],
+    exclude: &[&BStr],
+    references: Vec<crate::store::refs::Reference>,
 ) -> Result<HashMap<ObjectId, Tag>, Error> {
     let db = repo.inner.object_database()?;
     let mut reader = ReadSession::new(&db);
     let mut tags = HashMap::<ObjectId, Tag>::new();
     let mut pattern_budget = glob::budget();
-    for reference in repo
-        .inner
-        .query_refs(|name| all || name.starts_with(b"refs/tags/"), true)?
-    {
+    for reference in references {
         let tag = reference.name.strip_prefix(b"refs/tags/");
         let name = if all {
             reference
@@ -284,6 +351,7 @@ fn collect_tags(
             date,
             priority,
             renamed,
+            packed: None,
         };
         let entry = tags.entry(target.into());
         match entry {
@@ -332,7 +400,15 @@ impl Repository {
         // Git checks for names (including lightweight tags) before it
         // rejects a dirty/broken mark on an explicit commit.
         let message = if !options.always
-            && collect_tags(self, options.all, true, options.patterns, options.exclude)?.is_empty()
+            && collect_tags(
+                self,
+                options.all,
+                true,
+                options.patterns,
+                options.exclude,
+                false,
+            )?
+            .is_empty()
         {
             "No names found, cannot describe anything."
         } else {
@@ -370,11 +446,12 @@ impl Repository {
             options.tags,
             options.patterns,
             options.exclude,
+            true,
         )?;
         let limit = options.candidates.unwrap_or(10).min(26);
         let exact = options.exact_match || limit == 0;
-        let candidate = if let Some(tag) = tags.get(&id) {
-            Some((tag, 0))
+        let candidate = if tags.contains_key(&id) {
+            Some((id, 0))
         } else if exact || tags.is_empty() {
             None
         } else if options.first_parent {
@@ -385,8 +462,8 @@ impl Repository {
                 let Some(current) = next else {
                     break;
                 };
-                if let Some(tag) = tags.get(&current) {
-                    found = Some((tag, distance));
+                if tags.contains_key(&current) {
+                    found = Some((current, distance));
                     break;
                 }
                 next = walk.node(current)?.parents.first().copied();
@@ -395,11 +472,21 @@ impl Repository {
         } else {
             let mut walk = QueryWalk::new(self, GraphLimits::default())?;
             self.describe_distance(&mut walk, id, &tags, limit)?
-                .map(|(target, distance)| (&tags[&target], distance))
         };
 
         let mut result = match candidate {
-            Some((tag, distance)) => {
+            Some((target, distance)) => {
+                let tag = &tags[&target];
+                let loaded;
+                let tag = if let Some(reference) = &tag.packed {
+                    loaded =
+                        read_tags(self, false, options.tags, &[], &[], vec![reference.clone()])?;
+                    loaded
+                        .get(&target)
+                        .ok_or(crate::store::Error::Malformed("packed reference peeled ID"))?
+                } else {
+                    tag
+                };
                 let mut name = tag.name.clone();
                 if tag.renamed || (options.long || distance != 0) && options.abbrev != Some(0) {
                     let short = if options.abbrev == Some(0) {
@@ -432,9 +519,8 @@ impl Repository {
         }
         Ok(Some(result))
     }
-    /// Short descriptions are cheaper than opening a repository-wide
-    /// graph. Only switch to positions after the ordinary walk has failed
-    /// to close a small frontier. Both walks use the same date tie-breaks.
+    /// Use positions immediately for a covered tip. A short object search
+    /// can still avoid admitting a long suffix above a stale graph.
     fn describe_distance(
         &self,
         walk: &mut QueryWalk,
@@ -445,32 +531,26 @@ impl Repository {
         if walk.uses_stored_edges() && self.config_bool("core.commitgraph")? != Some(false) {
             let common = self.common_anchor()?;
             let objects = common.sub(b"objects")?;
-            let large = WalkGraph::large_base(&objects, self.object_hash())?;
-            if large && let Some(found) = nearest_objects(walk, id, tags, limit, 256)? {
-                return Ok(Some(found));
-            }
-            if let Some(rows) = WalkGraph::load_deferred(&objects, self.object_hash())? {
-                let result = rows.verified_beside(|_| -> Result<_, Error> {
+            if let Some(result) = WalkGraph::with_query(
+                &objects,
+                self.object_hash(),
+                &[],
+                |rows, _| -> Result<_, Error> {
                     // Even a tiny graph can have a long unindexed suffix.
                     // Try the same bounded search before admitting that suffix.
-                    if !large
-                        && rows.position(id.oid()).is_none()
+                    if rows.position(id.oid()).is_none()
                         && let Some(found) = nearest_objects(walk, id, tags, limit, 256)?
                     {
                         return Ok(Some(Some(found)));
                     }
                     let mut reader = InspectionObjects::new(self, &common)?;
-                    let Some((graph, tip)) = LogGraph::checked_tip(&rows, id, &mut reader)? else {
+                    let Some((graph, tip)) = LogGraph::checked_tip(rows, id, &mut reader)? else {
                         return Ok(None);
                     };
-                    let named = tags
-                        .iter()
-                        .filter_map(|(id, tag)| graph.position(*id).map(|pos| (pos, tag)))
-                        .collect();
                     let mut visited = BitSet::with_bits(rows.len());
                     let found = nearest_in(
                         tip,
-                        &named,
+                        |pos| tags.contains_key(&graph.id(pos)),
                         limit,
                         |pos, parents| {
                             if (pos as usize) < rows.len() {
@@ -487,15 +567,15 @@ impl Repository {
                     if !self
                         .inner
                         .object_database()?
-                        .covers_graph_positions(&rows, &visited.set_positions())?
+                        .covers_graph_positions(rows, &visited.set_positions())?
                     {
                         return Ok(None);
                     }
                     Ok(Some(found.map(|(pos, distance)| (graph.id(pos), distance))))
-                })??;
-                if let Some(result) = result {
-                    return Ok(result);
-                }
+                },
+            )? && let Some(result) = result?
+            {
+                return Ok(result);
             }
         }
         nearest_tag(walk, id, tags, limit)
@@ -547,7 +627,7 @@ fn nearest_objects(
 ) -> Result<Option<(ObjectId, usize)>, Error> {
     nearest_in(
         id,
-        tags,
+        |key| tags.contains_key(&key),
         limit,
         |key, parents| {
             let node = walk.node(key)?;
@@ -560,9 +640,9 @@ fn nearest_objects(
     )
 }
 
-fn nearest_in<K: Copy + Ord + std::hash::Hash, V>(
+fn nearest_in<K: Copy + Ord + std::hash::Hash>(
     id: K,
-    tags: &HashMap<K, V>,
+    named: impl Fn(K) -> bool,
     limit: usize,
     mut read: impl FnMut(K, Option<&mut Vec<K>>) -> Result<i64, Error>,
     budget: usize,
@@ -592,7 +672,7 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash, V>(
         for (index, count) in frontier[..candidates.len()].iter_mut().enumerate() {
             *count -= usize::from(mask & (1 << index) != 0);
         }
-        if winner.is_none() && tags.contains_key(&id) {
+        if winner.is_none() && named(id) {
             if candidates.len() == limit {
                 // Rank candidates at the cutoff. Further visits finish the
                 // winner's distance without giving it a different rank.
@@ -730,6 +810,7 @@ mod tests {
                     date: None,
                     priority: 1,
                     renamed: false,
+                    packed: None,
                 },
             );
         }

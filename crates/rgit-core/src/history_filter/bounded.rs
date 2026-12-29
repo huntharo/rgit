@@ -97,7 +97,7 @@ impl crate::Repository {
                     if self.has_history_overrides(&common, limits)? || objects.has_replacements() {
                         return Ok(None);
                     }
-                    return WalkGraph::with_verified_walk(
+                    return WalkGraph::with_query(
                         &store,
                         self.object_hash(),
                         &[],
@@ -188,167 +188,165 @@ impl crate::Repository {
             Vec::new()
         };
         let hash = self.object_hash();
-        let rows = match WalkGraph::load_deferred_for_paths(&common.sub(b"objects")?, hash, &keys) {
+        let rows = match WalkGraph::open_query(&common.sub(b"objects")?, hash, &keys) {
             Ok(Some(rows)) => rows,
             Ok(None) | Err(crate::store::Error::Malformed("missing commit-graph chain layer")) => {
                 return Ok(None);
             }
             Err(error) => return Err(error.into()),
         };
-        // Verify the checksum alongside the generation and edge checks.
-        // Do not use a generation cutoff until both have succeeded.
-        rows.verify_deferred()?;
-        let mut graph = LogGraph::new(&rows);
-        let mut roots: Vec<_> = tips.iter().map(|t| t.0).collect();
-        roots.extend(&negatives);
-        let mut starts = graph.load(&roots, &mut changes.objects, hash, limits)?;
-        let check: HashSet<_> = graph.indexed_entries(&starts).collect();
-        let bottoms = starts.split_off(tips.len());
-        let damaged = AtomicBool::new(false);
-        let Some(mut walker) = Walker::new(
-            graph,
-            changes,
-            &damaged,
-            WalkOptions {
-                order: Order::Default,
-                first_parent: walk.first_parent,
-                since: options.filters.since,
-                use_bloom: !keys.is_empty(),
-                specs: None,
-                hash,
-                limits,
-            },
-            &starts,
-            &bottoms,
-        )?
-        else {
-            return Ok(None);
-        };
-        for pos in check {
-            if walker.commit(pos)?.is_none() {
+        rows.run_query(|damaged| {
+            let mut graph = LogGraph::new(&rows);
+            let mut roots: Vec<_> = tips.iter().map(|t| t.0).collect();
+            roots.extend(&negatives);
+            let mut starts = graph.load(&roots, &mut changes.objects, hash, limits)?;
+            let check: HashSet<_> = graph.indexed_entries(&starts).collect();
+            let bottoms = starts.split_off(tips.len());
+            let Some(mut walker) = Walker::new(
+                graph,
+                changes,
+                damaged,
+                WalkOptions {
+                    order: Order::Default,
+                    first_parent: walk.first_parent,
+                    since: options.filters.since,
+                    use_bloom: !keys.is_empty(),
+                    specs: None,
+                    hash,
+                    limits,
+                },
+                &starts,
+                &bottoms,
+            )?
+            else {
+                return Ok(None);
+            };
+            for pos in check {
+                if walker.commit(pos)?.is_none() {
+                    return Ok(None);
+                }
+            }
+            let keep = walk
+                .ancestry_path
+                .then(|| walker.descendants(&starts, &bottoms))
+                .transpose()?;
+            let mut abbreviations = self.abbreviations(options.abbreviation)?;
+            let mut trace = if let Some(spec) = line {
+                walker.changes.objects.expect_long_walk();
+                let algorithm = self
+                    .config_value("diff.algorithm")
+                    .map(crate::diff_options::DiffAlgorithm::parse)
+                    .transpose()?
+                    .unwrap_or_default();
+                Some(TraceState::new(
+                    &mut walker.changes,
+                    tips[0].0,
+                    walker.graph.tree(starts[0])?,
+                    spec,
+                    TraceOptions {
+                        first_parent: walk.first_parent,
+                        style: options.diff,
+                        algorithm,
+                        abbreviation: abbreviations.length,
+                    },
+                )?)
+            } else {
+                None
+            };
+            let mut skip = walk.skip;
+            let limit = walk.max_count.unwrap_or(usize::MAX);
+            let mut entries = Vec::new();
+            let mut decorations = self.history_decorations(options.decorate)?;
+            let mut bytes = 0usize;
+            while entries.len() < limit
+                && let Some(pos) = walker.next()?
+            {
+                if keep.as_ref().is_some_and(|keep| !keep.contains(pos)) {
+                    continue;
+                }
+                let graph = &walker.graph;
+                let id = graph.id(pos);
+                let mut following = graph.parents(pos).to_vec();
+                let parents: Vec<_> = following.iter().map(|&p| graph.id(p)).collect();
+                let output = if let (Some(trace), Some(spec)) = (&mut trace, line) {
+                    let unchanged = !keys.is_empty()
+                        && trace.path(id) == Some(spec.path.as_slice())
+                        && graph.unchanged(pos);
+                    let step = trace.step(
+                        &mut walker.changes,
+                        id,
+                        graph.tree(pos)?,
+                        &parents,
+                        |parent| {
+                            // The common path follows the first parent. Its
+                            // position is already available from this row.
+                            let pos = if parents.first() == Some(&parent) {
+                                following[0]
+                            } else {
+                                graph.position(parent).ok_or(Error::GraphCycle)?
+                            };
+                            graph.tree(pos)
+                        },
+                        |_| false,
+                        unchanged,
+                    )?;
+                    // Multiple claims at a merge need child counts before they
+                    // can be coalesced. Never project each independently.
+                    if step.parents.len() > 1 {
+                        return Ok(None);
+                    }
+                    following.retain(|&p| step.parents.contains(&graph.id(p)));
+                    step.output
+                } else {
+                    following.retain(|&p| keep.as_ref().is_some_and(|bits| bits.contains(p)));
+                    Some((CommitDiff::default(), Vec::new()))
+                };
+                if let Some((diff, files)) = output
+                    && walk.selects_parent_count(parents.len())
+                    && filter.within_date_filter(graph.time(pos))
+                {
+                    let Some(data) = walker.commit(pos)? else {
+                        return Ok(None);
+                    };
+                    if filter.matches_with_mailmap(&Commit::parse(&data, hash)?, mailmap)?
+                        && past_skip(&mut skip)
+                    {
+                        bytes = bytes.saturating_add(data.len());
+                        if bytes > 512 * 1024 * 1024 {
+                            return Err(limit_exceeded());
+                        }
+                        entries.push(HistoryEntry {
+                            id,
+                            shallow: false,
+                            abbreviation: abbreviations.abbreviate(id)?,
+                            source: tips[walker.source(pos)].1.clone(),
+                            data,
+                            display_parents: parents,
+                            graph_parents: None,
+                            skipped_graph_rows: Vec::new(),
+                            decorations: decorations.remove(&id).unwrap_or_default(),
+                            files,
+                            name_status: options.diff == HistoryDiff::NameStatus,
+                            diff,
+                            mark: None,
+                        });
+                    }
+                }
+                if entries.len() < limit {
+                    walker.advance(pos, &following)?;
+                }
+            }
+            if !self
+                .inner
+                .object_database()?
+                .covers_graph_positions(&rows, &walker.visited_rows())?
+            {
                 return Ok(None);
             }
-        }
-        let keep = walk
-            .ancestry_path
-            .then(|| walker.descendants(&starts, &bottoms))
-            .transpose()?;
-        let mut abbreviations = self.abbreviations(options.abbreviation)?;
-        let mut trace = if let Some(spec) = line {
-            walker.changes.objects.expect_long_walk();
-            let algorithm = self
-                .config_value("diff.algorithm")
-                .map(crate::diff_options::DiffAlgorithm::parse)
-                .transpose()?
-                .unwrap_or_default();
-            Some(TraceState::new(
-                &mut walker.changes,
-                tips[0].0,
-                walker.graph.tree(starts[0])?,
-                spec,
-                TraceOptions {
-                    first_parent: walk.first_parent,
-                    style: options.diff,
-                    algorithm,
-                    abbreviation: abbreviations.length,
-                },
-            )?)
-        } else {
-            None
-        };
-        let mut skip = walk.skip;
-        let limit = walk.max_count.unwrap_or(usize::MAX);
-        let mut entries = Vec::new();
-        let mut decorations = self.history_decorations(options.decorate)?;
-        let mut bytes = 0usize;
-        while entries.len() < limit
-            && let Some(pos) = walker.next()?
-        {
-            if keep.as_ref().is_some_and(|keep| !keep.contains(pos)) {
-                continue;
+            if walk.reverse {
+                entries.reverse();
             }
-            let graph = &walker.graph;
-            let id = graph.id(pos);
-            let mut following = graph.parents(pos).to_vec();
-            let parents: Vec<_> = following.iter().map(|&p| graph.id(p)).collect();
-            let output = if let (Some(trace), Some(spec)) = (&mut trace, line) {
-                let unchanged = !keys.is_empty()
-                    && trace.path(id) == Some(spec.path.as_slice())
-                    && graph.unchanged(pos);
-                let step = trace.step(
-                    &mut walker.changes,
-                    id,
-                    graph.tree(pos)?,
-                    &parents,
-                    |parent| {
-                        // The common path follows the first parent. Its
-                        // position is already available from this row.
-                        let pos = if parents.first() == Some(&parent) {
-                            following[0]
-                        } else {
-                            graph.position(parent).ok_or(Error::GraphCycle)?
-                        };
-                        graph.tree(pos)
-                    },
-                    |_| false,
-                    unchanged,
-                )?;
-                // Multiple claims at a merge need child counts before they
-                // can be coalesced. Never project each independently.
-                if step.parents.len() > 1 {
-                    return Ok(None);
-                }
-                following.retain(|&p| step.parents.contains(&graph.id(p)));
-                step.output
-            } else {
-                following.retain(|&p| keep.as_ref().is_some_and(|bits| bits.contains(p)));
-                Some((CommitDiff::default(), Vec::new()))
-            };
-            if let Some((diff, files)) = output
-                && walk.selects_parent_count(parents.len())
-                && filter.within_date_filter(graph.time(pos))
-            {
-                let Some(data) = walker.commit(pos)? else {
-                    return Ok(None);
-                };
-                if filter.matches_with_mailmap(&Commit::parse(&data, hash)?, mailmap)?
-                    && past_skip(&mut skip)
-                {
-                    bytes = bytes.saturating_add(data.len());
-                    if bytes > 512 * 1024 * 1024 {
-                        return Err(limit_exceeded());
-                    }
-                    entries.push(HistoryEntry {
-                        id,
-                        shallow: false,
-                        abbreviation: abbreviations.abbreviate(id)?,
-                        source: tips[walker.source(pos)].1.clone(),
-                        data,
-                        display_parents: parents,
-                        graph_parents: None,
-                        skipped_graph_rows: Vec::new(),
-                        decorations: decorations.remove(&id).unwrap_or_default(),
-                        files,
-                        name_status: options.diff == HistoryDiff::NameStatus,
-                        diff,
-                        mark: None,
-                    });
-                }
-            }
-            if entries.len() < limit {
-                walker.advance(pos, &following)?;
-            }
-        }
-        if !self
-            .inner
-            .object_database()?
-            .covers_graph_positions(&rows, &walker.visited_rows())?
-        {
-            return Ok(None);
-        }
-        if walk.reverse {
-            entries.reverse();
-        }
-        Ok(Some(entries))
+            Ok(Some(entries))
+        })?
     }
 }

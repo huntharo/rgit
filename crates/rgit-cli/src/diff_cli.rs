@@ -26,6 +26,14 @@ use rgit_core::diff_options::{WordDriver, WordSegment, word_segments_for};
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct SimilarityArgs {
+    /// Limit exhaustive rename detection (0 for unlimited).
+    #[arg(
+        short = 'l',
+        value_name = "NUM",
+        allow_negative_numbers = true,
+        overrides_with = "rename_limit"
+    )]
+    rename_limit: Option<i32>,
     #[arg(long, num_args = 0..=1, default_missing_value = "50%", require_equals = true)]
     find_copies: Vec<String>,
     #[arg(long)]
@@ -34,13 +42,49 @@ pub(crate) struct SimilarityArgs {
     break_rewrites: Option<String>,
 }
 
+pub(crate) fn warn_rename_limit(warning: rgit_core::RenameWarning) {
+    let needed = warning.needed;
+    if needed != 0 {
+        if warning.modified_only {
+            diagnostic!("warning: only found copies from modified paths due to too many files.");
+        } else {
+            diagnostic!("warning: exhaustive rename detection was skipped due to too many files.");
+        }
+        diagnostic!(
+            "warning: you may want to set your diff.renameLimit variable to at least {needed} and retry the command."
+        );
+    }
+}
+
 impl SimilarityArgs {
+    fn configured_limit(
+        &self,
+        settings: &[rgit_core::store::config_stack::Setting],
+    ) -> Result<Option<usize>> {
+        let configured = crate::external_git::setting(settings, b"diff", None, b"renamelimit")
+            .map(|setting| {
+                let value = setting.entry.value.as_deref().unwrap_or_default();
+                SimilarityOptions::parse_rename_limit(value).map_err(|reason| {
+                    format!(
+                        "bad numeric config value '{}' for 'diff.renamelimit': {reason}",
+                        String::from_utf8_lossy(value)
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(self
+            .rename_limit
+            .and_then(|n| usize::try_from(n).ok())
+            .or(configured))
+    }
+
     pub(crate) fn history_options(
         &self,
         settings: &[rgit_core::store::config_stack::Setting],
         explicit: bool,
     ) -> Result<SimilarityOptions> {
         let mut options = self.options()?;
+        options.rename_limit = self.configured_limit(settings)?;
         let configured = crate::external_git::setting(settings, b"diff", None, b"renames");
         options.history_renames = Some(match configured {
             _ if explicit || options.copies.is_some() => true,
@@ -77,6 +121,7 @@ impl SimilarityArgs {
             })
             .transpose()?;
         Ok(SimilarityOptions {
+            rename_limit: self.rename_limit.and_then(|n| usize::try_from(n).ok()),
             history_renames: None,
             copies: self
                 .find_copies
@@ -743,6 +788,7 @@ impl DiffArgs {
         let setting = |key: &[u8]| {
             crate::external_git::setting(&settings, b"diff", None, key).map(|s| &s.entry)
         };
+        request.similarity.rename_limit = self.similarity.configured_limit(&settings)?;
         let no_prefix = setting(b"noprefix")
             .map(|e| e.boolean())
             .transpose()?
@@ -1209,6 +1255,11 @@ impl DiffArgs {
             crate::line_ending_warning(path, reason);
         }
         if !self.output.quiet {
+            warn_rename_limit(rgit_core::RenameWarning {
+                needed: report.needed_rename_limit,
+                modified_only: report.copies_from_modified_only,
+                ..Default::default()
+            });
             // Statistics are colored whether or not a patch follows.
             let enabled = (!self.output.nul || word_diff.is_some())
                 && (colors.force

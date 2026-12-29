@@ -300,8 +300,10 @@ fn verify_seeded_dag(seed: u64, object_format: &str, repack: bool) -> Result {
         }
     }
 
-    // Phase B: write commit-graph and verify EXACT parity (including exact
-    // `--all` ordering!) between rgit WITHOUT commit-graph and rgit WITH commit-graph.
+    // The full list and the virtual merge must remain unchanged. For
+    // multiple bases Git 2.56 can select a different single answer in
+    // generation order, so compare against Git with the same graph.
+    let generation_order = git_version_at_least(2, 56);
     git(root, &["commit-graph", "write", "--reachable"])?;
     for (idx, &(l, r)) in pairs.iter().enumerate() {
         let (ls, rs) = (format!("c{l}"), format!("c{r}"));
@@ -312,11 +314,23 @@ fn verify_seeded_dag(seed: u64, object_format: &str, repack: bool) -> Result {
             "seed={seed} {object_format} no-graph vs with-graph --all order mismatch ({ls},{rs})"
         );
         let rg_plain = run_rgit_raw(root, &["merge-base", &ls, &rs])?;
-        assert_eq!(
-            first_line(&rg_plain.1),
-            no_graph_plain[idx],
-            "seed={seed} {object_format} no-graph vs with-graph plain mismatch ({ls},{rs})"
-        );
+        if no_graph_all[idx].len() > 1 {
+            assert_eq!(rg_plain.0, Some(0));
+            assert!(no_graph_all[idx].contains(&first_line(&rg_plain.1)));
+            if generation_order {
+                let expected = run_git_raw(root, &["merge-base", &ls, &rs])?;
+                assert_eq!(
+                    rg_plain, expected,
+                    "seed={seed} {object_format} graphed plain mismatch ({ls},{rs})"
+                );
+            }
+        } else {
+            assert_eq!(
+                first_line(&rg_plain.1),
+                no_graph_plain[idx],
+                "seed={seed} {object_format} no-graph vs with-graph plain mismatch ({ls},{rs})"
+            );
+        }
         let rg_anc = run_rgit_raw(root, &["merge-base", "--is-ancestor", &ls, &rs])?;
         assert_eq!(rg_anc.0, no_graph_anc[idx]);
     }

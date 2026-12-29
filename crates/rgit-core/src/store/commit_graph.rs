@@ -109,6 +109,7 @@ impl DecodedLayer<'_> {
     }
 }
 
+mod pages;
 mod walk;
 pub(crate) use walk::{Parents, WalkGraph};
 
@@ -835,6 +836,10 @@ impl Graph {
 type Chunks = Vec<([u8; 4], Range<usize>)>;
 
 fn read_chunks(body: &[u8], count: usize) -> Result<Chunks, Error> {
+    parse_table(body, count, body.len())
+}
+
+fn parse_table(body: &[u8], count: usize, end_of_body: usize) -> Result<Chunks, Error> {
     let mut chunks: Chunks = Vec::with_capacity(count);
     let mut start = 8 + (count + 1) * 12;
     for row in 0..count {
@@ -844,7 +849,7 @@ fn read_chunks(body: &[u8], count: usize) -> Result<Chunks, Error> {
             .map_err(|_| Error::Malformed("commit-graph chunk offset"))?;
         let end = usize::try_from(wide(body, at + 16)?)
             .map_err(|_| Error::Malformed("commit-graph chunk offset"))?;
-        let range = chunk_range(start, offset, end, body.len())
+        let range = chunk_range(start, offset, end, end_of_body)
             .map_err(|_| Error::Malformed("commit-graph chunk table"))?;
         if id == [0; 4] || chunks.iter().any(|(name, _)| *name == id) {
             return Err(Error::Malformed("commit-graph chunk table"));
@@ -852,7 +857,7 @@ fn read_chunks(body: &[u8], count: usize) -> Result<Chunks, Error> {
         chunks.push((id, range));
         start = end;
     }
-    if word(body, 8 + count * 12)? != 0 || start != body.len() {
+    if word(body, 8 + count * 12)? != 0 || start != end_of_body {
         return Err(Error::Malformed("commit-graph chunk terminator"));
     }
     Ok(chunks)
@@ -1096,6 +1101,48 @@ mod tests {
             assert!(!mixed.uses_v2());
             assert_eq!(mixed.levels[3], 4);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unread_tree_id_preserves_truncated_page_error() -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let raw = Graph::default().encode_layer(hash, &chain(hash, &[1; 220])?, true, None)?;
+            let dir = tempfile::tempdir()?;
+            std::fs::create_dir(dir.path().join("info"))?;
+            let file = dir.path().join("info/commit-graph");
+            std::fs::write(&file, raw)?;
+            let objects = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+            let graph = WalkGraph::open_query(&objects, hash, &[])?.ok_or("missing graph")?;
+            std::fs::File::create(&file)?.set_len(0)?;
+            assert!(
+                matches!(graph.tree(100), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paged_saturated_levels_keep_strict_corrected_dates() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let hash = HashKind::Sha1;
+        let mut raw = Graph::default().encode_layer(hash, &chain(hash, &[10, 20])?, true, None)?;
+        let (_, rows) = read_chunks(&raw[..raw.len() - hash.byte_len()], raw[6] as usize)?
+            .into_iter()
+            .find(|(key, _)| key == b"CDAT")
+            .ok_or("missing data")?;
+        // Model the last two rows of a chain longer than MAX_LEVEL.
+        for row in raw[rows].chunks_exact_mut(hash.byte_len() + 16) {
+            let start = hash.byte_len() + 8;
+            row[start..start + 4].copy_from_slice(&((MAX_LEVEL as u32) << 2).to_be_bytes());
+        }
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("info"))?;
+        std::fs::write(dir.path().join("info/commit-graph"), raw)?;
+        let objects = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+        let graph = WalkGraph::open_query(&objects, hash, &[])?.ok_or("missing graph")?;
+        assert_eq!(graph.rank(1)?, 20);
+        graph.check_query()?;
         Ok(())
     }
 
