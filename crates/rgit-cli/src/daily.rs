@@ -54,7 +54,17 @@ pub struct DecorationArgs {
 
 #[derive(Args)]
 #[group(skip)]
-struct LogOrder {
+struct LogOptions {
+    #[arg(long)]
+    ignore_missing: bool,
+    #[arg(long, overrides_with = "abbrev")]
+    no_abbrev: bool,
+    #[arg(long, overrides_with = "find_renames")]
+    no_renames: bool,
+    #[arg(long, conflicts_with_all=["name_only","name_status","no_patch","stat"])]
+    numstat: bool,
+    #[arg(long, conflicts_with_all=["name_only","name_status","no_patch","remerge_diff","follow","line_trace","pickaxe","pickaxe_lines","find_object","stat","numstat","dirstat"])]
+    raw: bool,
     #[arg(long, overrides_with_all = ["date_order", "author_date_order"])]
     topo_order: bool,
     #[arg(long, overrides_with_all = ["topo_order", "author_date_order"])]
@@ -76,7 +86,7 @@ struct LogSearch {
     find_object: Option<OsString>,
     #[arg(long, requires = "pickaxe")]
     pickaxe_regex: bool,
-    #[arg(short = 'L', value_name = "START,END:FILE")]
+    #[arg(short = 'L', value_name = "START,END:FILE|:FUNCTION:FILE")]
     line_trace: Option<OsString>,
     #[arg(long)]
     pickaxe_all: bool,
@@ -144,6 +154,7 @@ struct LogTargets {
 }
 
 #[derive(Args)]
+#[command(mut_arg("abbrev", |arg| arg.default_value_if("no_abbrev", "true", "64")))]
 pub struct Log {
     #[command(flatten)]
     mode: LogDiffMode,
@@ -160,7 +171,7 @@ pub struct Log {
     #[command(flatten)]
     notes: pretty::NotesArgs,
     #[command(flatten)]
-    order: LogOrder,
+    order: LogOptions,
     #[command(flatten)]
     similarity: crate::diff_cli::SimilarityArgs,
     #[command(flatten)]
@@ -173,6 +184,89 @@ pub struct Log {
     pub(crate) path_separator: bool,
     #[command(flatten)]
     targets: LogTargets,
+}
+
+impl Log {
+    /// Keep raw records with their commit so the normal log printer owns
+    /// graph lanes, templates and separators, including empty merge diffs.
+    fn raw_history(
+        &self,
+        repo: &Repository,
+        history: &mut [rgit_core::log_show::HistoryEntry],
+        selection: &rgit_core::log_show::ShowDiff<'_>,
+        first_parent: bool,
+    ) -> Result<()> {
+        use rgit_core::{BStr, ObjectId, diff_plumbing::TreeDiffOptions};
+        let mut ids = repo.abbreviations(self.pretty.abbrev())?;
+        let null = ObjectId::null(repo.object_hash());
+        for entry in history {
+            let merge = entry.display_parents.len() > 1;
+            let mut raw = Vec::new();
+            if merge && (self.search_display.cc || self.search_display.full_combined) {
+                let names: Vec<_> = entry
+                    .display_parents
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                let parents: Vec<_> = names.iter().map(|s| BStr::new(s.as_bytes())).collect();
+                let rows = repo.combined_rows_with_options(
+                    BStr::new(entry.id.to_string().as_bytes()),
+                    &parents,
+                    &TreeDiffOptions {
+                        recursive: true,
+                        paths: selection.paths,
+                        filter: selection.filter,
+                        renames: selection.similarity.history_threshold(),
+                        similarity: selection.similarity,
+                        ..Default::default()
+                    },
+                )?;
+                entry.diff.combined = Some(Vec::new());
+                for row in rows {
+                    raw.extend(std::iter::repeat_n(b':', parents.len()));
+                    let versions = row.parents.iter().chain([&row.result]);
+                    for version in versions.clone() {
+                        write!(raw, "{:06o} ", version.as_ref().map_or(0, |v| v.mode))?;
+                    }
+                    for version in versions {
+                        let id = version.as_ref().map_or(null, |v| v.id);
+                        write!(raw, "{} ", ids.diff_id(id)?)?;
+                    }
+                    raw.extend(row.statuses());
+                    raw.push(b'\t');
+                    crate::write_entry_path(&mut raw, row.path(), false, false)?;
+                }
+            } else if !merge || first_parent || self.search_display.split_merges {
+                let reports = repo.show_diff_sections(
+                    entry,
+                    selection,
+                    first_parent || !merge,
+                    Default::default(),
+                    true,
+                )?;
+                for report in reports {
+                    if report.diff.from_parent == entry.diff.from_parent {
+                        crate::diff_cli::write_raw(
+                            &mut raw,
+                            &report.raw,
+                            (repo.object_hash(), self.pretty.abbrev()),
+                            Some(repo),
+                            true,
+                            false,
+                            false,
+                        )?;
+                    }
+                }
+            }
+            entry.files.clear();
+            if !entry.diff.patch.is_empty() && !raw.is_empty() {
+                raw.push(b'\n');
+            }
+            raw.append(&mut entry.diff.patch);
+            entry.diff.patch = raw;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Args)]
@@ -1047,6 +1141,8 @@ pub fn run(
                     || args.targets.graph
                     || display.follow
                     || args.mode.stat
+                    || args.order.raw
+                    || args.order.numstat
                     || args.mode.dirstat.is_some()
                     || args.mode.patch
                     || args.mode.name_only
@@ -1114,10 +1210,16 @@ pub fn run(
                 .as_deref()
                 .map(|input| -> Result<LineTrace> {
                     let input: &[u8] = os_bytes(input)?;
+                    let mut escaped = false;
                     let colon = input
                         .iter()
-                        .position(|&byte| byte == b':')
-                        .ok_or("-L requires start,end:path")?;
+                        .enumerate()
+                        .find_map(|(index, &byte)| {
+                            let separator = index != 0 && byte == b':' && !escaped;
+                            escaped = byte == b'\\' && !escaped;
+                            separator.then_some(index)
+                        })
+                        .ok_or("-L requires start,end:path or :function:path")?;
                     let path = if repo.work_dir().is_some() {
                         let prefix = worktree_prefix(&repo, directory)?;
                         repo_relative(&prefix, rgit_core::BStr::new(&input[colon + 1..]))?
@@ -1127,13 +1229,16 @@ pub fn run(
                     Ok(LineTrace::new(path, &input[..colon])?)
                 })
                 .transpose()?;
-            let mut diff = if args.mode.stat && args.mode.patch {
+            let stats = args.mode.stat || args.order.numstat;
+            let mut diff = if stats && args.mode.patch {
                 HistoryDiff::StatPatch
-            } else if args.mode.stat {
+            } else if stats {
                 HistoryDiff::Stat
             } else if args.mode.name_only {
                 HistoryDiff::NameOnly
-            } else if args.mode.name_status {
+            } else if args.mode.name_status
+                || args.order.raw && display.split_merges && !args.mode.patch
+            {
                 HistoryDiff::NameStatus
             } else if args.mode.patch
                 || (display.cc
@@ -1141,6 +1246,7 @@ pub fn run(
                     || args.mode.remerge_diff
                     || line_trace.is_some())
                     && !args.mode.no_patch
+                    && !args.order.raw
             {
                 HistoryDiff::Patch
             } else {
@@ -1151,6 +1257,16 @@ pub fn run(
                 .map(|name| os_bytes(name))
                 .collect::<Result<Vec<_>>>()?;
             let mut walk = args.walk.options(&args.selection, &args.parents)?;
+            let revisions = if args.order.ignore_missing && !revisions.is_empty() {
+                let kept = repo.existing_revisions(&revisions)?;
+                if kept.is_empty() && !walk.has_ref_selectors() {
+                    return Ok(Some(0));
+                }
+                kept
+            } else {
+                revisions
+            };
+            let first_parent = walk.first_parent;
             walk.include_parents = display.show_parents || display.children;
             use rgit_core::rev_list::Order;
             walk.order = if args.order.date_order {
@@ -1178,6 +1294,14 @@ pub fn run(
                 }));
             }
             use rgit_core::log_show::MergeDiff;
+            let mut similarity = args
+                .similarity
+                .history_options(&settings, args.targets.find_renames)?;
+            if args.order.no_renames {
+                similarity.history_renames = Some(false);
+                similarity.copies = None;
+                similarity.copies_harder = false;
+            }
             let (mut history, needed) = repo.history_diff_report(
                 &revisions,
                 HistoryOptions {
@@ -1185,9 +1309,7 @@ pub fn run(
                     filters: args.filters.options()?,
                     paths: &paths,
                     diff,
-                    similarity: args
-                        .similarity
-                        .history_options(&settings, args.targets.find_renames)?,
+                    similarity,
                     graph: args.targets.graph,
                     show_pulls: args.selection.show_pulls,
                     find_object: search
@@ -1234,6 +1356,15 @@ pub fn run(
                 },
             )?;
             crate::diff_cli::warn_rename_limit(needed);
+            if args.order.raw {
+                let selection = rgit_core::log_show::ShowDiff {
+                    style: HistoryDiff::None,
+                    paths: &paths,
+                    similarity,
+                    filter: filter.as_ref(),
+                };
+                args.raw_history(&repo, &mut history, &selection, first_parent)?;
+            }
             if !decoration_filter.is_empty() {
                 repo.decorate_filtered(&mut history, decorate, &decoration_filter)?;
             }
@@ -1260,7 +1391,11 @@ pub fn run(
                 &history,
                 &format,
                 args.targets.graph,
-                pretty::StatFormat::Full,
+                if args.order.numstat {
+                    pretty::StatFormat::Numstat
+                } else {
+                    pretty::StatFormat::Full
+                },
                 &mut verifier,
             )?;
             out.write_all(&output)?;

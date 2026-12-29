@@ -1630,6 +1630,7 @@ impl Repository {
                     .transpose()?
                     .unwrap_or_default();
                 line_trace::walk(
+                    self,
                     &mut changes,
                     &nodes,
                     tips[0].0,
