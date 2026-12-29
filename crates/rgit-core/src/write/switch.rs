@@ -1460,6 +1460,8 @@ impl Write for VerifiedBlob {
 }
 
 struct Change {
+    #[cfg(target_os = "linux")]
+    reuse_identical: bool,
     // A deferred regular file is resolved from the pinned object database
     // or the private image spool. Never interpret an empty blob as missing.
     deferred: bool,
@@ -1528,6 +1530,8 @@ impl Change {
 
     fn new(leaf: Leaf, data: Vec<u8>) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            reuse_identical: false,
             deferred: false,
             data,
             leaf,
@@ -1931,7 +1935,36 @@ impl Checkout {
         if !overwrite_ignored {
             plan.refuse_untracked_overwrites(source)?;
         }
+        #[cfg(target_os = "linux")]
+        if force {
+            let mut plan = plan;
+            plan.reuse_identical_files(source);
+            return Ok(plan);
+        }
         Ok(plan)
+    }
+
+    /// Only forced projections of unchanged tracked regular files can
+    /// retain an existing inode. Require the exact authenticated output
+    /// bytes and leave conversions, replacements and durability alone.
+    #[cfg(target_os = "linux")]
+    pub(super) fn reuse_identical_files(&mut self, source: &Tree) {
+        if self.images.is_empty()
+            || self.db.has_replacements()
+            || crate::fsx::current_fsync_policy().should_sync(crate::fsx::FsyncComponent::Worktree)
+        {
+            return;
+        }
+        for (path, change) in &mut self.write {
+            change.reuse_identical = !change.smudged
+                && !change.diverged
+                && matches!(change.leaf.mode, 0o100644 | 0o100755)
+                && source.get(path) == Some(&change.leaf)
+                && change
+                    .clean_worktree
+                    .is_some_and(|(id, _)| id == change.leaf.oid)
+                && self.images.cached(change.leaf.oid).is_some();
+        }
     }
 
     /// Reconcile local (staged and unstaged) edits with the incoming branch.
@@ -2343,6 +2376,14 @@ impl Checkout {
             CheckoutMode::SparseProjection if paths.len() >= 2048 => (2048, 512, 256 * 1024 * 1024),
             CheckoutMode::SparseProjection => (64, 32, 64 * 1024 * 1024),
             CheckoutMode::Merge => (64, 32, 64 * 1024 * 1024),
+            // Forced branch changes and hard resets may project every
+            // tracked file. Reuse authenticated bytes at publication as
+            // for fast-forwards, retaining all observation and CAS barriers.
+            CheckoutMode::Worktree | CheckoutMode::OverwriteIgnored
+                if !require_clean && convert =>
+            {
+                (256, 64, 64 * 1024 * 1024)
+            }
             _ => (usize::MAX, 1, 0),
         };
         let mut verified = if plan.clean.len() + plan.write.len() >= threshold
@@ -3571,6 +3612,26 @@ impl Checkout {
                     .flatten()
                     .filter(|m| m.kind != Kind::Dir);
                 require_identity(&parent, leaf, expected)?;
+                // Compare through the held parent under the same locks as
+                // publication. A stat match alone never proves content.
+                #[cfg(target_os = "linux")]
+                if change.reuse_identical
+                    && cloning.is_none()
+                    && let Some(meta) = expected
+                    && matches!(meta.kind, Kind::File { .. })
+                    && meta.len == change.len()
+                    && let Ok((file, opened)) = parent.open_read(leaf)
+                    && opened == meta
+                    && let Ok(info) = file.metadata()
+                    && std::os::unix::fs::MetadataExt::nlink(&info) == 1
+                    && std::os::unix::fs::MetadataExt::mode(&info) == change.leaf.mode
+                    && matches_regular(file, opened, change, true, Some(&self.images))?
+                    && parent.lstat(leaf)? == expected
+                {
+                    self.confirm_leaf(path, &parent, leaf)?;
+                    self.record_installed(path, expected);
+                    continue;
+                }
                 if change.is_symlink() {
                     self.confirm_leaf(path, &parent, leaf)?;
                     let (_, meta) =
