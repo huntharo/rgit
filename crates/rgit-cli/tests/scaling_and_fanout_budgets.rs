@@ -48,7 +48,7 @@ fn graph_damage_is_visible_before_history_output() -> Result {
     let list = rgit(root, &["rev-list", "HEAD"])?;
     assert!(list.status.success());
     assert_eq!(list.stdout, expected.stdout);
-    assert!(String::from_utf8_lossy(&list.stderr).contains("commit-graph checksum"));
+    assert!(String::from_utf8_lossy(&list.stderr).contains("malformed commit-graph header"));
     let commands = [
         &["merge-base", "--is-ancestor", "HEAD", "HEAD"][..],
         &["log", "--", "d/f0000"],
@@ -60,7 +60,7 @@ fn graph_damage_is_visible_before_history_output() -> Result {
             "{args:?} {out:?}"
         );
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("commit-graph checksum"),
+            String::from_utf8_lossy(&out.stderr).contains("malformed commit-graph header"),
             "{out:?}"
         );
     }

@@ -360,8 +360,8 @@ impl RevListOptions {
             && self.missing == MissingAction::Error
     }
 
-    fn bounded_author_order(&self) -> bool {
-        self.order == Order::AuthorDate
+    fn bounded_order(&self) -> bool {
+        self.order != Order::Default
             && self.max_count.is_some()
             // Pack exclusions are applied by QueryWalk::select.
             && !self.unpacked
@@ -616,7 +616,7 @@ pub(crate) struct QueryWalk {
     omitted: HashSet<ObjectId>,
     object_ends: Vec<usize>,
     pub(crate) nodes: HashMap<ObjectId, CommitNode>,
-    graph: WalkGraph,
+    graph: std::sync::Arc<WalkGraph>,
     bloom_active: bool,
     checked: BitSet,
     visited: BitSet,
@@ -649,7 +649,7 @@ impl QueryWalk {
             omitted: HashSet::new(),
             object_ends: Vec::new(),
             nodes: HashMap::new(),
-            graph: WalkGraph::default(),
+            graph: Default::default(),
             bloom_active: false,
             checked: BitSet::default(),
             visited: BitSet::default(),
@@ -2087,7 +2087,7 @@ impl Repository {
         {
             return Ok(Some(distance));
         }
-        match WalkGraph::with_verified_walk(
+        match WalkGraph::with_query(
             &common.sub(b"objects")?,
             self.object_hash(),
             &[],
@@ -2272,10 +2272,9 @@ impl Repository {
         // including ties (saturated v1). Mark negatives on discovery,
         // so a shared cut stops the positive walk immediately. A
         // positive row already counted cannot subsequently turn
-        // negative. Even on an unverified snapshot each row enters
-        // at most once and verification still decides the result.
+        // negative. Check a row's rank before ordering the frontier.
         let mut visited = BitSet::with_bits(graph.len());
-        let mut visit = |pos| -> Result<(), Error> {
+        let mut visit = |parent_count: usize| -> Result<(), Error> {
             crate::store::bump_graph_visited_nodes();
             rows += 1;
             if rows > limits.max_commits {
@@ -2284,7 +2283,7 @@ impl Repository {
                     limit: limits.max_commits,
                 });
             }
-            edges = edges.saturating_add(graph.parents(pos).len());
+            edges = edges.saturating_add(parent_count);
             if edges > limits.max_parent_links {
                 return Err(Error::GraphLimit {
                     resource: "parent links",
@@ -2301,16 +2300,19 @@ impl Repository {
         let mut frontier = BinaryHeap::new();
         for pos in negative {
             if visited.insert(pos) {
-                visit(pos)?;
-                frontier.push((graph.rank(pos)?, pos));
+                let (rank, parents) = graph.ranked_parents(pos);
+                visit(parents.len())?;
+                frontier.push((rank, pos));
             }
         }
         while let Some(pos) = positive.pop() {
             if visited.contains(pos) {
                 continue;
             }
-            if !frontier.is_empty() {
-                let rank = graph.rank(pos)?;
+            let parents = if frontier.is_empty() {
+                graph.parents(pos)
+            } else {
+                let (rank, parents) = graph.ranked_parents(pos);
                 while let Some(&(top, row)) = frontier.peek()
                     && top >= rank
                     && !visited.contains(pos)
@@ -2318,15 +2320,16 @@ impl Repository {
                     frontier.pop();
                     for &parent in graph.parents(row).iter().take(negative_limit) {
                         if visited.insert(parent) {
-                            visit(parent)?;
-                            frontier.push((graph.rank(parent)?, parent));
+                            let (rank, links) = graph.ranked_parents(parent);
+                            visit(links.len())?;
+                            frontier.push((rank, parent));
                         }
                     }
                 }
-            }
+                parents
+            };
             if visited.insert(pos) {
-                visit(pos)?;
-                let parents = graph.parents(pos);
+                visit(parents.len())?;
                 count += usize::from(options.selects_parent_count(parents.len()));
                 positive.extend(parents.iter().take(parent_limit).copied());
             }
@@ -2444,8 +2447,7 @@ impl Repository {
     ) -> Result<RevList, Error> {
         let mut filter = filter;
         let mut walk = QueryWalk::open(self, limits, options.read_grafts)?;
-        if (options.order != Order::AuthorDate
-            || options.bounded_author_order() && filter.is_none())
+        if (options.order != Order::AuthorDate || options.bounded_order() && filter.is_none())
             && options.missing == MissingAction::Error
             && filter
                 .as_ref()
@@ -2504,10 +2506,11 @@ impl Repository {
                 None
             };
             let bloom_keys = specs.as_ref().and_then(bloom_path_keys);
-            let loaded = match &bloom_keys {
-                Some(keys) => WalkGraph::load_for_paths(&objects, self.object_hash(), keys),
-                None => WalkGraph::load(&objects, self.object_hash()),
-            };
+            let loaded = WalkGraph::open_query(
+                &objects,
+                self.object_hash(),
+                bloom_keys.as_deref().unwrap_or_default(),
+            );
             let graph = match loaded {
                 Ok(Some(graph)) => graph,
                 Ok(None) => return self.rev_list_walk(revisions, options, walk, filter, shortlog),
@@ -2526,9 +2529,25 @@ impl Repository {
             walk.checked.resize_bits(graph.len());
             walk.visited.resize_bits(graph.len());
             walk.bloom_active = bloom_keys.is_some();
-            walk.graph = graph;
+            let graph = std::sync::Arc::new(graph);
+            walk.graph = graph.clone();
             let dates = filter.as_mut().map(|(f, _)| (&mut **f, false));
-            match self.rev_list_walk(revisions, options, walk, dates, shortlog) {
+            let result = self.rev_list_walk(revisions, options, walk, dates, shortlog);
+            match graph.check_query() {
+                Ok(()) => {}
+                Err(
+                    error @ (crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)),
+                ) => {
+                    walk = QueryWalk::open(self, limits, options.read_grafts)?;
+                    let mut list =
+                        self.rev_list_walk(revisions, options, walk, filter, shortlog)?;
+                    list.graph_warning = Some(error);
+                    return Ok(list);
+                }
+                Err(error) => return Err(error.into()),
+            }
+            match result {
                 Err(Error::Other(err)) if err.is::<StaleGraph>() => {
                     walk = QueryWalk::open(self, limits, options.read_grafts)?;
                 }
@@ -2553,6 +2572,54 @@ impl Repository {
         let mut negative_objects = Vec::new();
         let mut exclusions = Vec::new();
         let db = self.inner.object_database()?;
+        // The CLI consumes the same ordered, side-labelled records for
+        // --left-right and --left-right --count. Resolve graph names before
+        // the general tag/object path, which would inflate both tips.
+        if walk.graph.len() != 0
+            && filter.is_none()
+            && !shortlog
+            && let [revision] = revisions
+            && let Some(at) = range_prefix(revision)
+                .windows(3)
+                .position(|part| part == b"...")
+            && !options.has_ref_selectors()
+            && !options.uses_graph_selection()
+            && !options.include_parents
+            && !options.first_parent
+            && !options.exclude_first_parent_only
+            && !options.maximal_only
+            && !options.no_walk
+            && !options.objects
+            && !options.unpacked
+            && !options.no_kept_objects
+            && !options.disk_usage
+            && !options.rewrite_merges()
+            && options.paths.is_empty()
+            && options.order == Order::Default
+            && options.object_type.is_none()
+            && options.bisect.is_none()
+            && !options.bisect_refs
+        {
+            let refs = self.inner.lookup_view()?;
+            let position = |name: &[u8]| -> Result<Option<u32>, Error> {
+                let name = if name.is_empty() { b"HEAD" } else { name };
+                Ok(self
+                    .inner
+                    .resolve_name_only(name, &refs)?
+                    .and_then(|id| walk.graph.position(id)))
+            };
+            if let (Some(left), Some(right)) =
+                (position(&revision[..at])?, position(&revision[at + 3..])?)
+                && let Some((commits, checked)) =
+                    crate::graph::symmetric_listing(&walk.graph, [left, right], limits, options)?
+                && db.covers_graph_positions(&walk.graph, &checked)?
+            {
+                return Ok(RevList {
+                    commits,
+                    ..Default::default()
+                });
+            }
+        }
         use crate::store::odb::{ObjectDatabase, ReadSession};
         let mut reader =
             if walk.graph.len() != 0 && revisions.len() == 1 && !options.has_ref_selectors() {
@@ -2741,7 +2808,7 @@ impl Repository {
         // can start at both tips without computing per-commit side labels.
         let prefix = if filter.is_none()
             && (shortlog && (ranged || options.max_count.is_some())
-                || options.bounded_author_order() && tips.len() == 1
+                || options.bounded_order() && tips.len() == 1
                 || ranged
                     && options.first_parent_listing()
                     && !options.exclude_first_parent_only

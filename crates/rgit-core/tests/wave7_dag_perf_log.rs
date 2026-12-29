@@ -356,8 +356,7 @@ fn large_graph_named_pages_skip_the_graph_but_date_order_checks_it() -> Result {
             assert!(page.iter().map(|entry| entry.id).eq(ids.iter().copied()));
         }
     }
-    // Even when structural validation overlaps the checksum, a bad
-    // trailer must veto the result before exposing the first page.
+    // A trailer-only fault leaves the selected date page intact.
     let mut damaged = std::fs::read(&file)?;
     *damaged.last_mut().ok_or("empty graph")? ^= 1;
     std::fs::rename(&file, file.with_extension("saved"))?;
@@ -370,9 +369,11 @@ fn large_graph_named_pages_skip_the_graph_but_date_order_checks_it() -> Result {
             None,
             None,
             MergeDiff::Ordinary,
-        )
-        .is_err(),
-        "date order accepted a bad graph checksum"
+        )?
+        .iter()
+        .map(|entry| entry.id)
+        .eq(ids.iter().copied()),
+        "date order changed under a trailer-only fault"
     );
     Ok(())
 }

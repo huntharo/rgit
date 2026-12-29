@@ -1,8 +1,46 @@
-//! Keep wire-format chunks in a private snapshot. The full graph decoder
-//! remains available for maintenance and verification.
+//! History queries borrow records from anchored, privately cached pages.
+//! Consumers needing an exhaustive verdict keep the full snapshot path.
+use super::pages::Pages;
 use super::*;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+enum Storage {
+    Snapshot(Arc<crate::fsx::Snapshot>),
+    Paged(Pages),
+}
+
+impl Storage {
+    fn snapshot(&self) -> Result<&[u8], Error> {
+        match self {
+            Self::Snapshot(bytes) => Ok(bytes),
+            Self::Paged(_) => Err(Error::Malformed("verification needs a complete graph")),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Snapshot(bytes) => bytes.len(),
+            Self::Paged(pages) => pages.len,
+        }
+    }
+
+    #[inline]
+    fn get(&self, range: Range<usize>) -> Result<Cow<'_, [u8]>, Error> {
+        match self {
+            Self::Snapshot(bytes) => bytes
+                .get(range)
+                .map(Cow::Borrowed)
+                .ok_or(Error::Malformed("commit-graph range")),
+            Self::Paged(pages) => pages.get(range),
+        }
+    }
+
+    fn word(&self, at: usize) -> Result<u32, Error> {
+        Ok(be(&self.get(at..at + 4)?, 0))
+    }
+}
 
 use rgit_kernel::commit_graph::{
     checked_layer_end, clamp_level, direct_parent, index_high, select_offset,
@@ -52,10 +90,15 @@ fn in_order<R: Send, T: Send>(
 pub(crate) struct WalkGraph {
     layers: Vec<WalkLayer>,
     uses_v2: bool,
+    // Some consumers need infallible position callbacks (e.g. sorting).
+    // Retain their first fault and discard the entire speculative result.
+    fault: Mutex<Option<Error>>,
+    damaged: AtomicBool,
+    checked: Vec<AtomicU64>,
 }
 
 struct WalkLayer {
-    raw: Arc<crate::fsx::Snapshot>,
+    raw: Storage,
     hash: HashKind,
     checksum: Oid,
     start: usize,
@@ -65,6 +108,7 @@ struct WalkLayer {
     data: usize,
     offsets: Option<usize>,
     wide: Range<usize>,
+    extra: Range<usize>,
     octopus: std::collections::HashMap<usize, Vec<u32>>,
     /// Keys of the requested paths, when this layer can answer for them.
     probe: Option<PathProbe>,
@@ -72,19 +116,40 @@ struct WalkLayer {
     bloom: (Option<Range<usize>>, Option<Range<usize>>),
 }
 
-/// Positive paths prepared for this layer's Bloom filters. `verify_bloom`
-/// has accepted the chunks, so every row's filter range is in bounds.
+/// Positive paths prepared for this layer's Bloom filters.
 struct PathProbe {
     index: usize,
     filters: usize,
+    limit: usize,
     hashes: u32,
-    keys: Vec<(u32, u32)>,
+    keys: Vec<PathKey>,
+}
+
+struct PathKey {
+    full: (u32, u32),
+    directory: Option<(u32, u32)>,
+}
+
+impl PathKey {
+    fn new(path: &[u8]) -> Self {
+        // A changed path also marks each enclosing directory. One extra
+        // probe on a positive result filters false hits without hashing
+        // every prefix of an arbitrarily deep path.
+        Self {
+            full: bloom_hashes(path),
+            directory: path
+                .iter()
+                .rposition(|&b| b == b'/')
+                .map(|i| bloom_hashes(&path[..i])),
+        }
+    }
 }
 
 /// Ordinary commits need at most two words on the stack.
 pub(crate) enum Parents<'a> {
     Pair([u32; 2], usize),
     Many(&'a [u32]),
+    Octopus(Vec<u32>),
 }
 
 impl std::ops::Deref for Parents<'_> {
@@ -93,6 +158,7 @@ impl std::ops::Deref for Parents<'_> {
         match self {
             Self::Pair(pair, n) => &pair[..*n],
             Self::Many(slice) => slice,
+            Self::Octopus(list) => list,
         }
     }
 }
@@ -108,44 +174,61 @@ fn index(value: u32) -> usize {
 }
 
 impl WalkLayer {
-    fn names(&self) -> &[u8] {
-        &self.raw[self.names..][..(self.end - self.start) * self.hash.byte_len()]
+    fn names(&self) -> Result<&[u8], Error> {
+        Ok(&self.raw.snapshot()?[self.names..][..(self.end - self.start) * self.hash.byte_len()])
     }
 
-    fn position(&self, id: Oid) -> Option<u32> {
+    fn id(&self, row: usize) -> Result<Oid, Error> {
+        let width = self.hash.byte_len();
+        let at = self.names + row * width;
+        let id = Oid::from_bytes(self.hash, &self.raw.get(at..at + width)?)?;
+        let bucket = id.as_bytes()[0] as usize;
+        if matches!(self.raw, Storage::Paged(_))
+            && (row >= self.raw.word(self.fan + 4 * bucket)? as usize
+                || bucket > 0 && row < self.raw.word(self.fan + 4 * bucket - 4)? as usize)
+        {
+            return Err(Error::Malformed("commit-graph OIDL bucket"));
+        }
+        Ok(id)
+    }
+
+    fn position(&self, id: Oid) -> Result<Option<u32>, Error> {
         if self.hash != id.kind() {
-            return None;
+            return Ok(None);
         }
         let bucket = id.as_bytes()[0] as usize;
-        let hi = be(&self.raw, self.fan + 4 * bucket) as usize;
-        let lo = if bucket == 0 {
+        let mut hi = self.raw.word(self.fan + 4 * bucket)? as usize;
+        let mut lo = if bucket == 0 {
             0
         } else {
-            be(&self.raw, self.fan + 4 * bucket - 4) as usize
+            self.raw.word(self.fan + 4 * bucket - 4)? as usize
         };
-        let row = match id {
-            Oid::Sha1(key) => self.names().as_chunks::<20>().0[lo..hi].binary_search(&key),
-            Oid::Sha256(key) => self.names().as_chunks::<32>().0[lo..hi].binary_search(&key),
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.id(mid)?.cmp(&id) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(Some((self.start + mid) as u32)),
+            }
         }
-        .ok()?;
-        Some((self.start + lo + row) as u32)
+        Ok(None)
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
-        match self.hash {
+    fn overlaps(&self, other: &Self) -> Result<bool, Error> {
+        Ok(match self.hash {
             HashKind::Sha1 => overlaps(
-                self.names().as_chunks::<20>().0,
-                other.names().as_chunks::<20>().0,
+                self.names()?.as_chunks::<20>().0,
+                other.names()?.as_chunks::<20>().0,
             ),
             HashKind::Sha256 => overlaps(
-                self.names().as_chunks::<32>().0,
-                other.names().as_chunks::<32>().0,
+                self.names()?.as_chunks::<32>().0,
+                other.names()?.as_chunks::<32>().0,
             ),
-        }
+        })
     }
 
     fn verify_checksum(&self) -> Result<(), Error> {
-        let body = &self.raw[..self.raw.len() - self.hash.byte_len()];
+        let body = &self.raw.snapshot()?[..self.raw.len() - self.hash.byte_len()];
         Graph::verify_checksum(self.hash, body, self.checksum)
     }
 
@@ -153,14 +236,48 @@ impl WalkLayer {
         self.data + row * (self.hash.byte_len() + 16) + self.hash.byte_len()
     }
 
-    fn parents(&self, row: usize) -> Parents<'_> {
+    fn parents(&self, row: usize) -> Result<Parents<'_>, Error> {
         let at = self.record(row);
-        let a = be(&self.raw, at);
-        let b = be(&self.raw, at + 4);
-        if b & EDGE != 0 {
-            return Parents::Many(&self.octopus[&row]);
+        let pair = self.raw.get(at..at + 8)?;
+        let a = be(&pair, 0);
+        let b = be(&pair, 4);
+        if a == NONE && b != NONE {
+            return Err(Error::Malformed("commit-graph parent order"));
         }
-        Parents::Pair([a, b], usize::from(a != NONE) + usize::from(b != NONE))
+        if a != NONE && (!direct_parent(pair[0]) || a as usize >= self.end)
+            || b != NONE && b & EDGE == 0 && b as usize >= self.end
+        {
+            return Err(Error::Malformed("commit-graph parent position"));
+        }
+        if b & EDGE == 0 {
+            return Ok(Parents::Pair(
+                [a, b],
+                usize::from(a != NONE) + usize::from(b != NONE),
+            ));
+        }
+        if let Some(list) = self.octopus.get(&row) {
+            return Ok(Parents::Many(list));
+        }
+        let mut pos = index(b);
+        let mut list = vec![a];
+        loop {
+            if pos >= self.extra.len() / 4 {
+                return Err(Error::Malformed("commit-graph EDGE position"));
+            }
+            let edge = self.raw.word(self.extra.start + 4 * pos)?;
+            if index(edge) >= self.end {
+                return Err(Error::Malformed("commit-graph parent position"));
+            }
+            list.push(edge & !EDGE);
+            if edge & EDGE != 0 {
+                break;
+            }
+            pos += 1;
+        }
+        if list.len() < 3 {
+            return Err(Error::Malformed("short commit-graph EDGE list"));
+        }
+        Ok(Parents::Octopus(list))
     }
 
     /// Compare the stored generation data of `range` with what the parents'
@@ -173,7 +290,7 @@ impl WalkLayer {
         for i in range {
             let mut level = 0;
             let mut date = 0;
-            for &parent in self.parents(i).iter() {
+            for &parent in self.parents(i)?.iter() {
                 let (parent_level, parent_date) = known[parent as usize];
                 level = level.max(parent_level);
                 date = date.max(parent_date);
@@ -183,7 +300,7 @@ impl WalkLayer {
                 return Err(Error::GenerationMismatch("commit-graph generation number"));
             }
             if self.offsets.is_some() {
-                if corrected_date(date, self.time(i)).ok() != Some(stored_date) {
+                if corrected_date(date, self.time(i)?).ok() != Some(stored_date) {
                     return Err(Error::GenerationMismatch(
                         "commit-graph corrected commit date",
                     ));
@@ -195,88 +312,91 @@ impl WalkLayer {
         Ok(false)
     }
 
-    fn level(&self, row: usize) -> u64 {
-        u64::from(be(&self.raw, self.record(row) + 8) >> 2)
+    fn level(&self, row: usize) -> Result<u64, Error> {
+        Ok(u64::from(self.raw.word(self.record(row) + 8)? >> 2))
     }
 
-    fn time(&self, row: usize) -> u64 {
+    fn time(&self, row: usize) -> Result<u64, Error> {
         let at = self.record(row);
-        (u64::from(self.raw[at + 11] & 3) << 32) | u64::from(be(&self.raw, at + 12))
+        let data = self.raw.get(at + 8..at + 16)?;
+        Ok((u64::from(data[3] & 3) << 32) | u64::from(be(&data, 4)))
     }
 
     fn date(&self, row: usize) -> Result<u64, Error> {
         let Some(start) = self.offsets else {
-            return Ok(self.level(row));
+            return self.level(row);
         };
-        let value = be(&self.raw, start + 4 * row);
+        self.corrected(start, row, self.time(row)?)
+    }
+
+    fn corrected(&self, start: usize, row: usize, time: u64) -> Result<u64, Error> {
+        let value = self.raw.word(start + 4 * row)?;
         let overflow = if value & EDGE != 0 {
-            let at = index(value)
-                .checked_mul(8)
-                .ok_or_else(|| Error::Malformed("commit-graph GDO2 position"))?;
-            wide(&self.raw[self.wide.clone()], at)?
+            let pos = index(value);
+            if pos >= self.wide.len() / 8 {
+                return Err(Error::Malformed("commit-graph GDO2 position"));
+            }
+            let at = self.wide.start + 8 * pos;
+            wide(&self.raw.get(at..at + 8)?, 0)?
         } else {
             0
         };
-        self.time(row)
-            .checked_add(select_offset(value.into(), overflow))
-            .ok_or_else(|| Error::GenerationMismatch("commit-graph corrected commit date"))
+        time.checked_add(select_offset(value.into(), overflow))
+            .ok_or(Error::GenerationMismatch(
+                "commit-graph corrected commit date",
+            ))
     }
 
-    /// Whether every requested path misses this row's non-empty filter.
-    /// Evaluated per visited row, so a bounded walk reads few filters.
-    fn unchanged(&self, row: usize) -> bool {
-        let Some(probe) = &self.probe else {
-            return false;
+    #[inline]
+    fn generations(&self, row: usize, v2: bool) -> Result<(u64, u64, u64), Error> {
+        let at = self.record(row) + 8;
+        let bytes = self.raw.get(at..at + 8)?;
+        let upper = be(&bytes, 0);
+        let level = u64::from(upper >> 2);
+        let time = (u64::from(upper & 3) << 32) | u64::from(be(&bytes, 4));
+        let date = match self.offsets {
+            Some(start) if v2 => self.corrected(start, row, time)?,
+            _ => 0,
         };
-        let end = |row: usize| be(&self.raw, probe.index + 4 * row) as usize;
-        let begin = row.checked_sub(1).map_or(0, end);
-        let filter = &self.raw[probe.filters + begin..probe.filters + end(row)];
-        !filter.is_empty()
-            && probe
-                .keys
-                .iter()
-                .all(|&key| bloom_misses(filter, probe.hashes, key))
+        Ok((level, date, time))
+    }
+
+    fn unchanged(&self, row: usize) -> Result<bool, Error> {
+        let Some(probe) = &self.probe else {
+            return Ok(false);
+        };
+        let end = self.raw.word(probe.index + 4 * row)? as usize;
+        let begin = if row == 0 {
+            0
+        } else {
+            self.raw.word(probe.index + 4 * row - 4)? as usize
+        };
+        if begin > end || end > probe.limit - probe.filters {
+            return Err(Error::Malformed("commit-graph BIDX offsets"));
+        }
+        // Bound the copy even for a valid but unusually large spanning filter.
+        if begin == end || end - begin > 1024 * 1024 {
+            return Ok(false);
+        }
+        let filter = self.raw.get(probe.filters + begin..probe.filters + end)?;
+        let misses = |key| bloom_misses(&filter, probe.hashes, key);
+        Ok(probe
+            .keys
+            .iter()
+            .all(|key| misses(key.full) || key.directory.is_some_and(misses)))
     }
 
     fn check_edges(&mut self, extra: Range<usize>) -> Result<(), Error> {
-        let extra = &self.raw[extra];
-        if !extra.len().is_multiple_of(4) {
-            return Err(Error::Malformed("commit-graph EDGE size"));
-        }
         let mut used = BitSet::with_bits(extra.len() / 4);
         let mut consumed = 0;
         for row in 0..self.end - self.start {
-            let at = self.record(row);
-            let a = be(&self.raw, at);
-            let b = be(&self.raw, at + 4);
-            if a == NONE && b != NONE {
-                return Err(Error::Malformed("commit-graph parent order"));
-            }
-            if a != NONE && (!direct_parent(self.raw[at]) || a as usize >= self.end)
-                || b != NONE && b & EDGE == 0 && b as usize >= self.end
-            {
-                return Err(Error::Malformed("commit-graph parent position"));
-            }
-            if b & EDGE != 0 {
-                let mut pos = index(b);
-                let mut list = vec![a];
-                loop {
-                    if pos >= extra.len() / 4 || !used.insert(pos as u32) {
+            if let Parents::Octopus(list) = self.parents(row)? {
+                let first = index(self.raw.word(self.record(row) + 4)?);
+                for pos in first..first + list.len() - 1 {
+                    if !used.insert(pos as u32) {
                         return Err(Error::Malformed("commit-graph EDGE position"));
                     }
                     consumed += 1;
-                    let edge = be(extra, pos * 4);
-                    if index(edge) >= self.end {
-                        return Err(Error::Malformed("commit-graph parent position"));
-                    }
-                    list.push(edge & !EDGE);
-                    if edge & EDGE != 0 {
-                        break;
-                    }
-                    pos += 1;
-                }
-                if list.len() < 3 {
-                    return Err(Error::Malformed("short commit-graph EDGE list"));
                 }
                 self.octopus.insert(row, list);
             }
@@ -290,7 +410,7 @@ impl WalkLayer {
 
 impl WalkGraph {
     /// For a bounded, unfiltered log the lazy commit heap is cheaper than
-    /// decoding a large graph (including all generation data) up front.
+    /// opening a graph and checking its coverage for a handful of rows.
     pub(crate) fn large_base(objects: &Anchor, hash: HashKind) -> Result<bool, Error> {
         const LARGE: u64 = 1024 * 1024;
         if let Some(meta) = objects.lstat(GRAPH)? {
@@ -390,53 +510,23 @@ impl WalkGraph {
     /// header, chunk table, base links, sorted fanout and edge bounds.
     /// The answer of a query over this graph may be used only after
     /// [`Self::verify_deferred`] accepts the same snapshot.
+    #[cfg(test)]
     pub(crate) fn load_deferred(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
         Self::load_deferred_for_paths(objects, hash, &[])
     }
 
-    /// Start a single layer's checksum before even the fanout and edge
-    /// scans. The same private bytes back both workers and the walk. Never
-    /// expose its result (including errors) before both verdicts are in.
-    pub(crate) fn with_verified_walk<T>(
+    /// Exercise the verified consumer used by blame, including its
+    /// speculative callback. Ordinary history uses `with_query` instead.
+    #[cfg(test)]
+    pub(super) fn with_verified_walk<T>(
         objects: &Anchor,
         hash: HashKind,
         paths: &[&[u8]],
         walk: impl FnOnce(&Self, &AtomicBool) -> T,
     ) -> Result<Option<T>, Error> {
-        let Some(raw) = snapshot(objects, GRAPH)? else {
-            // A split chain has its own layer checksum schedule.
-            let mut graph = Self::default();
-            match graph.append_chain(objects, hash, paths, true) {
-                Ok(false) => return Ok(None),
-                Ok(true) => graph.uses_v2 = graph.layers.iter().all(|l| l.offsets.is_some()),
-                // Preserve checksum failure precedence for malformed layers.
-                Err(_) => {
-                    return Self::load_for_paths(objects, hash, paths)
-                        .map(|loaded| loaded.map(|graph| walk(&graph, &AtomicBool::new(false))));
-                }
-            }
-            return graph
-                .verified_beside(|damaged| walk(&graph, damaged))
-                .map(Some);
-        };
-        let raw = Arc::new(raw);
-        Graph::with_checksum(hash, &raw, None, |_, _| {
-            let mut graph = Self::default();
-            graph.append(Arc::clone(&raw), hash, None, paths, true)?;
-            graph.uses_v2 = graph.layers[0].offsets.is_some();
-            graph
-                .check_beside(
-                    || {
-                        // Path probes already checked the Bloom offsets in append.
-                        if paths.is_empty() {
-                            graph.verify_layer(0)?;
-                        }
-                        graph.validate_generations()
-                    },
-                    |damaged| walk(&graph, damaged),
-                )
-                .map(Some)
-        })
+        Self::load_deferred_for_paths(objects, hash, paths)?
+            .map(|graph| graph.verified_beside(|damaged| walk(&graph, damaged)))
+            .transpose()
     }
 
     /// The checks `load_deferred` postponed: trailer checksums, duplicate
@@ -518,13 +608,16 @@ impl WalkGraph {
 
     fn verify_layer(&self, i: usize) -> Result<(), Error> {
         let layer = &self.layers[i];
-        if self.layers[..i].iter().any(|l| l.overlaps(layer)) {
-            return Err(Error::Malformed("duplicate commit-graph commit"));
+        for previous in &self.layers[..i] {
+            if previous.overlaps(layer)? {
+                return Err(Error::Malformed("duplicate commit-graph commit"));
+            }
         }
+        let raw = layer.raw.snapshot()?;
         let (idx, bloom) = &layer.bloom;
         verify_bloom(
-            idx.clone().map(|r| &layer.raw[r]),
-            bloom.clone().map(|r| &layer.raw[r]),
+            idx.clone().map(|r| &raw[r]),
+            bloom.clone().map(|r| &raw[r]),
             layer.end - layer.start,
         )
     }
@@ -537,69 +630,83 @@ impl WalkGraph {
         paths: &[&[u8]],
         deferred: bool,
     ) -> Result<(), Error> {
+        if !deferred {
+            let (body, checksum) = Graph::split_checksum(hash, &raw, expected)?;
+            Graph::verify_checksum(hash, body, checksum)?;
+        }
+        self.append_storage(Storage::Snapshot(raw), hash, expected, paths, deferred)
+    }
+
+    fn append_storage(
+        &mut self,
+        raw: Storage,
+        hash: HashKind,
+        expected: Option<Oid>,
+        paths: &[&[u8]],
+        deferred: bool,
+    ) -> Result<(), Error> {
         let width = hash.byte_len();
         let start = self.len();
-        let decode = |body: &[u8], checksum: Oid| {
-            let Some(&[b'C', b'G', b'P', b'H', 1, version, count, bases]) = body.get(..8) else {
-                return Err(Error::Malformed("commit-graph header"));
-            };
-            if version != hash_version(hash) || bases as usize != self.layers.len() {
-                return Err(Error::Malformed("commit-graph base count or hash version"));
-            }
-            let chunks = read_chunks(body, count.into())?;
-            let get = |id: &[u8; 4]| {
-                chunks
-                    .iter()
-                    .find(|(key, _)| key == id)
-                    .map(|(_, r)| &body[r.clone()])
-            };
-            match get(b"BASE") {
-                Some(data)
-                    if bases != 0
-                        && data
-                            .iter()
-                            .eq(self.layers.iter().flat_map(|l| l.checksum.as_bytes())) => {}
-                None if bases == 0 => {}
-                _ => return Err(Error::Malformed("commit-graph base layers")),
-            }
-            let ids = get(b"OIDL").ok_or(Error::Malformed("missing commit-graph OIDL"))?;
-            if get(b"OIDF") != Some(fanout(ids, width)?.as_slice()) {
-                return Err(Error::Malformed("commit-graph fanout"));
-            }
-            if !deferred
-                && self.layers.iter().any(|l| match hash {
-                    HashKind::Sha1 => {
-                        overlaps(l.names().as_chunks::<20>().0, ids.as_chunks::<20>().0)
-                    }
-                    HashKind::Sha256 => {
-                        overlaps(l.names().as_chunks::<32>().0, ids.as_chunks::<32>().0)
-                    }
-                })
-            {
-                return Err(Error::Malformed("duplicate commit-graph commit"));
-            }
-            Ok((chunks, checksum))
+        let body = raw
+            .len()
+            .checked_sub(width)
+            .ok_or(Error::Malformed("truncated commit-graph"))?;
+        let checksum = Oid::from_bytes(hash, &raw.get(body..raw.len())?)?;
+        if expected.is_some_and(|id| id != checksum) {
+            return Err(Error::Checksum("commit-graph chain layer"));
+        }
+        let header = raw.get(0..8)?;
+        let [b'C', b'G', b'P', b'H', 1, version, chunks, bases] = *header else {
+            return Err(Error::Malformed("commit-graph header"));
         };
-        let (chunks, checksum) = if deferred {
-            let (body, checksum) = Graph::split_checksum(hash, &raw, expected)?;
-            decode(body, checksum)?
-        } else {
-            Graph::with_checksum(hash, &raw, expected, decode)?
-        };
+        if version != hash_version(hash) || bases as usize != self.layers.len() {
+            return Err(Error::Malformed("commit-graph base count or hash version"));
+        }
+        let table = raw.get(0..8 + 12 * (chunks as usize + 1))?;
+        let chunks = parse_table(&table, chunks.into(), body)?;
         let get = |id: &[u8; 4]| {
             chunks
                 .iter()
                 .find(|(key, _)| key == id)
                 .map(|(_, r)| r.clone())
         };
+        match get(b"BASE") {
+            Some(range)
+                if bases != 0
+                    && range.len() == width * bases as usize
+                    && raw
+                        .get(range.clone())?
+                        .iter()
+                        .eq(self.layers.iter().flat_map(|l| l.checksum.as_bytes())) => {}
+            None if bases == 0 => {}
+            _ => return Err(Error::Malformed("commit-graph base layers")),
+        }
         let names = get(b"OIDL").ok_or(Error::Malformed("missing commit-graph OIDL"))?;
-        let fan = get(b"OIDF")
-            .ok_or(Error::Malformed("missing commit-graph OIDF"))?
-            .start;
+        let fan = get(b"OIDF").ok_or(Error::Malformed("missing commit-graph OIDF"))?;
         let count = names.len() / width;
         let end = checked_layer_end(start as u64, count as u64) as usize;
         if count != 0 && end == 0 {
             return Err(Error::Limit("commit-graph size"));
+        }
+        if !names.len().is_multiple_of(width) || fan.len() != 1024 {
+            return Err(Error::Malformed("commit-graph fanout"));
+        }
+        let fan = fan.start;
+        let buckets = raw.get(fan..fan + 1024)?;
+        let mut last = 0;
+        for at in (0..1024).step_by(4) {
+            let next = be(&buckets, at) as usize;
+            if next < last || next > count {
+                return Err(Error::Malformed("commit-graph fanout"));
+            }
+            last = next;
+        }
+        if last != count {
+            return Err(Error::Malformed("commit-graph fanout"));
+        }
+        let eager = matches!(raw, Storage::Snapshot(_));
+        if eager && *buckets != fanout(&raw.get(names.clone())?, width)? {
+            return Err(Error::Malformed("commit-graph fanout"));
         }
         let data = get(b"CDAT").ok_or(Error::Malformed("missing commit-graph CDAT"))?;
         if count.checked_mul(width + 16) != Some(data.len()) {
@@ -615,26 +722,40 @@ impl WalkGraph {
             return Err(Error::Malformed("commit-graph generation data size"));
         }
         let bloom_ranges = (get(b"BIDX"), get(b"BDAT"));
-        let idx = bloom_ranges.0.clone().map(|r| &raw[r]);
-        let bloom = bloom_ranges.1.clone().map(|r| &raw[r]);
-        // Filter probes index by these offsets, so a path walk needs them
-        // checked before its first row.
-        if !deferred || !paths.is_empty() {
-            verify_bloom(idx, bloom, count)?;
+        let extra = get(b"EDGE").unwrap_or_default();
+        if !extra.len().is_multiple_of(4) {
+            return Err(Error::Malformed("commit-graph EDGE size"));
         }
-        let probe = match (&bloom_ranges, bloom) {
-            ((Some(i), Some(b)), Some(data)) if !paths.is_empty() => {
-                let hashes = word(data, 4)?;
-                let answers =
-                    hashes <= 32 && (word(data, 0)? != 1 || paths.iter().all(|p| p.is_ascii()));
+        let probe = match &bloom_ranges {
+            (None, None) => None,
+            (Some(i), Some(b)) if i.len() == count * 4 && b.len() >= 12 => {
+                let header = raw.get(b.start..b.start + 12)?;
+                let version = be(&header, 0);
+                let hashes = be(&header, 4);
+                let payload = b.len() - 12;
+                if !matches!(version, 1 | 2)
+                    || hashes == 0
+                    || be(&header, 8) == 0
+                    || (if count == 0 {
+                        0
+                    } else {
+                        raw.word(i.end - 4)? as usize
+                    }) != payload
+                {
+                    return Err(Error::Malformed("commit-graph Bloom settings"));
+                }
+                let answers = !paths.is_empty()
+                    && hashes <= 32
+                    && (version != 1 || paths.iter().all(|p| p.is_ascii()));
                 answers.then(|| PathProbe {
                     index: i.start,
                     filters: b.start + 12,
+                    limit: b.end,
                     hashes,
-                    keys: paths.iter().map(|path| bloom_hashes(path)).collect(),
+                    keys: paths.iter().map(|path| PathKey::new(path)).collect(),
                 })
             }
-            _ => None,
+            _ => return Err(Error::Malformed("commit-graph Bloom chunks")),
         };
         let mut layer = WalkLayer {
             raw,
@@ -647,12 +768,18 @@ impl WalkGraph {
             data: data.start,
             offsets: offsets.map(|r| r.start),
             wide: wide.unwrap_or_default(),
+            extra: extra.clone(),
             octopus: Default::default(),
             probe,
             bloom: bloom_ranges,
         };
-        layer.check_edges(get(b"EDGE").unwrap_or_default())?;
+        if eager {
+            layer.check_edges(extra)?;
+        }
         self.layers.push(layer);
+        if eager && (!deferred || !paths.is_empty()) {
+            self.verify_layer(self.layers.len() - 1)?;
+        }
         Ok(())
     }
 
@@ -671,7 +798,7 @@ impl WalkGraph {
             }
             in_order(&mut rows[layer.start..layer.end], |first, chunk| {
                 for (row, slot) in (first..).zip(chunk) {
-                    *slot = (layer.level(row), layer.date(row)?);
+                    *slot = (layer.level(row)?, layer.date(row)?);
                 }
                 Ok(())
             })
@@ -696,7 +823,7 @@ impl WalkGraph {
         for l in &self.layers {
             let decoded = base.decode_body(
                 l.hash,
-                &l.raw[..l.raw.len() - l.hash.byte_len()],
+                &l.raw.snapshot()?[..l.raw.len() - l.hash.byte_len()],
                 l.checksum,
             )?;
             base.layers.push(decoded.layer);
@@ -710,7 +837,10 @@ impl WalkGraph {
         self.layers.last().map_or(0, |l| l.end)
     }
     pub(crate) fn position(&self, id: Oid) -> Option<u32> {
-        self.layers.iter().rev().find_map(|l| l.position(id))
+        self.layers
+            .iter()
+            .rev()
+            .find_map(|l| self.capture(l.position(id), None))
     }
     fn local(&self, pos: u32) -> (&WalkLayer, usize) {
         // The oldest layer typically covers almost all positions.
@@ -731,13 +861,7 @@ impl WalkGraph {
             // runs and compare full IDs only for ties in the first word.
             let mut keys: Vec<_> = positions
                 .iter()
-                .map(|&pos| {
-                    let (layer, row) = self.local(pos);
-                    (
-                        be(&layer.raw, layer.names + row * layer.hash.byte_len()),
-                        pos,
-                    )
-                })
+                .map(|&pos| (be(self.id(pos).as_bytes(), 0), pos))
                 .collect();
             keys.sort_by(|&(a, i), &(b, j)| a.cmp(&b).then_with(|| self.id(i).cmp(&self.id(j))));
             for (out, (_, pos)) in positions.iter_mut().zip(keys) {
@@ -747,69 +871,177 @@ impl WalkGraph {
     }
     pub(crate) fn id(&self, pos: u32) -> Oid {
         let (l, i) = self.local(pos);
-        match l.hash {
-            HashKind::Sha1 => Oid::Sha1(l.names().as_chunks::<20>().0[i]),
-            HashKind::Sha256 => Oid::Sha256(l.names().as_chunks::<32>().0[i]),
-        }
+        let null = match l.hash {
+            HashKind::Sha1 => Oid::Sha1([0; 20]),
+            HashKind::Sha256 => Oid::Sha256([0; 32]),
+        };
+        self.capture(l.id(i), null)
     }
     pub(crate) fn unchanged(&self, pos: u32) -> bool {
         let (l, i) = self.local(pos);
-        l.unchanged(i)
+        self.capture(l.unchanged(i), false)
     }
-    /// Topological level. Unlike [`Self::generation`], this is only a table
-    /// read, so a walk beside [`Self::verify_deferred`] may use it.
+    /// The topological level field, used to detect saturation.
     pub(crate) fn level(&self, pos: u32) -> u64 {
         let (l, i) = self.local(pos);
-        l.level(i)
+        self.capture(l.level(i), 0)
     }
-    /// Corrected commit date, or the topological level where a layer has
-    /// none. Either ranks a child above its parents. Unlike
-    /// [`Self::generation`], a walk beside [`Self::verify_deferred`] may use
-    /// it, since damage is an error here.
+    /// Use corrected commit dates only if every layer supplies them.
     pub(crate) fn rank(&self, pos: u32) -> Result<u64, Error> {
         let (l, i) = self.local(pos);
-        if self.uses_v2 {
-            l.date(i)
-        } else {
-            Ok(l.level(i))
+        // A bad priority can hide an edge even when this row is never
+        // popped. Check the recurrence before putting it on any frontier.
+        if !self.validated(pos as usize) {
+            return Ok(self.ranked_parents(pos).0);
         }
+        if self.uses_v2 { l.date(i) } else { l.level(i) }
+    }
+    /// A range count needs both the priority and the links on discovery.
+    /// Keep the values already read for the recurrence, even if a negative
+    /// frontier must be settled before we follow those links.
+    pub(crate) fn ranked_parents(&self, pos: u32) -> (u64, Parents<'_>) {
+        let (l, i) = self.local(pos);
+        let row = l.parents(i).and_then(|parents| {
+            let rank = if self.validated(pos as usize) {
+                if self.uses_v2 {
+                    l.date(i)?
+                } else {
+                    l.level(i)?
+                }
+            } else {
+                self.validate_rank(l, i, &parents)?
+            };
+            Ok((rank, parents))
+        });
+        self.capture(row, (0, Parents::Pair([0; 2], 0)))
     }
     pub(crate) fn time(&self, pos: u32) -> i64 {
         let (l, i) = self.local(pos);
-        l.time(i) as i64
+        self.capture(l.time(i), 0) as i64
     }
     pub(crate) fn tree(&self, pos: u32) -> Result<Oid, Error> {
         let (l, i) = self.local(pos);
         let end = l.record(i);
         Ok(Oid::from_bytes(
             l.hash,
-            &l.raw[end - l.hash.byte_len()..end],
+            &l.raw.get(end - l.hash.byte_len()..end)?,
         )?)
     }
     pub(crate) fn parents(&self, pos: u32) -> Parents<'_> {
         let (l, i) = self.local(pos);
-        l.parents(i)
+        if !self.validated(pos as usize) {
+            return self.ranked_parents(pos).1;
+        }
+        self.capture(l.parents(i), Parents::Pair([0; 2], 0))
     }
     pub(crate) fn uses_v2(&self) -> bool {
         self.uses_v2
     }
-    /// [`Self::generation`] for a graph whose deferred checks may still fail.
     pub(crate) fn unproven_generation(&self, pos: u32) -> Result<u64, Error> {
-        let (l, i) = self.local(pos);
-        if self.uses_v2 {
-            l.date(i)
+        self.rank(pos)
+    }
+
+    pub(crate) fn generation(&self, pos: u32) -> u64 {
+        self.capture(self.rank(pos), 0)
+    }
+}
+
+impl WalkGraph {
+    /// Ordinary history queries validate the directory now and each row as
+    /// it is used. Full-snapshot consumers retain the exhaustive loader.
+    pub(crate) fn open_query(
+        objects: &Anchor,
+        hash: HashKind,
+        paths: &[&[u8]],
+    ) -> Result<Option<Self>, Error> {
+        let mut graph = Self::default();
+        if let Some(raw) = Pages::open(objects, GRAPH)? {
+            graph.append_storage(Storage::Paged(raw), hash, None, paths, true)?;
         } else {
-            Ok(l.level(i))
+            let Some(chain) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? else {
+                return Ok(None);
+            };
+            for id in parse_chain(hash, &chain)? {
+                let raw = Pages::open(objects, &layer_path(id))?
+                    .ok_or(Error::Malformed("missing commit-graph chain layer"))?;
+                graph.append_storage(Storage::Paged(raw), hash, Some(id), paths, true)?;
+            }
+        }
+        graph.uses_v2 = graph.layers.iter().all(|l| l.offsets.is_some());
+        graph.checked = (0..graph.len().div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        Ok(Some(graph))
+    }
+
+    pub(crate) fn with_query<T>(
+        objects: &Anchor,
+        hash: HashKind,
+        paths: &[&[u8]],
+        walk: impl FnOnce(&Self, &AtomicBool) -> T,
+    ) -> Result<Option<T>, Error> {
+        let Some(graph) = Self::open_query(objects, hash, paths)? else {
+            return Ok(None);
+        };
+        let answer = walk(&graph, &graph.damaged);
+        graph.check_query()?;
+        Ok(Some(answer))
+    }
+
+    fn capture<T>(&self, value: Result<T, Error>, fallback: T) -> T {
+        match value {
+            Ok(result) => result,
+            Err(error) => {
+                if let Ok(mut slot) = self.fault.lock() {
+                    slot.get_or_insert(error);
+                }
+                self.damaged.store(true, Ordering::Relaxed);
+                fallback
+            }
         }
     }
-    pub(crate) fn generation(&self, pos: u32) -> u64 {
-        let (l, i) = self.local(pos);
-        if self.uses_v2 {
-            // The immutable snapshot passed validate_generations, including
-            // every overflow index and checked date sum.
-            l.date(i).unwrap_or_else(|_| unreachable!("validated date"))
-        } else {
-            l.level(i)
+
+    /// A failed read outranks any result or error produced using that row.
+    pub(crate) fn check_query(&self) -> Result<(), Error> {
+        if self.damaged.load(Ordering::Relaxed) {
+            return Err(self
+                .fault
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .unwrap_or(Error::Malformed("commit-graph reader")));
         }
+        Ok(())
+    }
+
+    fn validated(&self, pos: usize) -> bool {
+        self.checked.is_empty()
+            || self.checked[pos / 64].load(Ordering::Relaxed) & (1 << (pos % 64)) != 0
+    }
+
+    fn validate_rank(&self, layer: &WalkLayer, row: usize, parents: &[u32]) -> Result<u64, Error> {
+        let pos = layer.start + row;
+        let (mut level, mut date) = (0, 0);
+        for &parent in parents.iter() {
+            let (p, i) = self.local(parent);
+            let (parent_level, parent_date, _) = p.generations(i, self.uses_v2)?;
+            level = level.max(parent_level);
+            date = date.max(parent_date);
+        }
+        let (stored_level, stored_date, time) = layer.generations(row, self.uses_v2)?;
+        if level == MAX_LEVEL || stored_level != level + 1 {
+            return Err(Error::GenerationMismatch("commit-graph generation number"));
+        }
+        if self.uses_v2 && corrected_date(date, time).ok() != Some(stored_date) {
+            return Err(Error::GenerationMismatch(
+                "commit-graph corrected commit date",
+            ));
+        }
+        self.checked[pos / 64].fetch_or(1 << (pos % 64), Ordering::Relaxed);
+        Ok(if self.uses_v2 {
+            stored_date
+        } else {
+            stored_level
+        })
     }
 }

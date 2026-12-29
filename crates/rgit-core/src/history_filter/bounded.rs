@@ -97,7 +97,7 @@ impl crate::Repository {
                     if self.has_history_overrides(&common, limits)? || objects.has_replacements() {
                         return Ok(None);
                     }
-                    return WalkGraph::with_verified_walk(
+                    return WalkGraph::with_query(
                         &store,
                         self.object_hash(),
                         &[],
@@ -188,16 +188,13 @@ impl crate::Repository {
             Vec::new()
         };
         let hash = self.object_hash();
-        let rows = match WalkGraph::load_deferred_for_paths(&common.sub(b"objects")?, hash, &keys) {
+        let rows = match WalkGraph::open_query(&common.sub(b"objects")?, hash, &keys) {
             Ok(Some(rows)) => rows,
             Ok(None) | Err(crate::store::Error::Malformed("missing commit-graph chain layer")) => {
                 return Ok(None);
             }
             Err(error) => return Err(error.into()),
         };
-        // Verify the checksum alongside the generation and edge checks.
-        // Do not use a generation cutoff until both have succeeded.
-        rows.verify_deferred()?;
         let mut graph = LogGraph::new(&rows);
         let mut roots: Vec<_> = tips.iter().map(|t| t.0).collect();
         roots.extend(&negatives);
@@ -225,7 +222,9 @@ impl crate::Repository {
             return Ok(None);
         };
         for pos in check {
-            if walker.commit(pos)?.is_none() {
+            let entry = walker.commit(pos);
+            rows.check_query()?;
+            if entry?.is_none() {
                 return Ok(None);
             }
         }
@@ -346,6 +345,7 @@ impl crate::Repository {
         {
             return Ok(None);
         }
+        rows.check_query()?;
         if walk.reverse {
             entries.reverse();
         }

@@ -289,7 +289,7 @@ fn commit_graph_round_trip_preserves_octopus_parents_and_skewed_merge_bases() ->
             assert_eq!(actual.stdout, expected.stdout);
             assert_eq!(
                 String::from_utf8(actual.stderr)?.trim_end(),
-                "warning: commit-graph checksum mismatch; using object history"
+                "warning: malformed commit-graph header; using object history"
             );
         }
     }

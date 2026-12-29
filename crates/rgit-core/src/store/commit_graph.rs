@@ -109,6 +109,7 @@ impl DecodedLayer<'_> {
     }
 }
 
+mod pages;
 mod walk;
 pub(crate) use walk::{Parents, WalkGraph};
 
@@ -835,6 +836,10 @@ impl Graph {
 type Chunks = Vec<([u8; 4], Range<usize>)>;
 
 fn read_chunks(body: &[u8], count: usize) -> Result<Chunks, Error> {
+    parse_table(body, count, body.len())
+}
+
+fn parse_table(body: &[u8], count: usize, end_of_body: usize) -> Result<Chunks, Error> {
     let mut chunks: Chunks = Vec::with_capacity(count);
     let mut start = 8 + (count + 1) * 12;
     for row in 0..count {
@@ -844,7 +849,7 @@ fn read_chunks(body: &[u8], count: usize) -> Result<Chunks, Error> {
             .map_err(|_| Error::Malformed("commit-graph chunk offset"))?;
         let end = usize::try_from(wide(body, at + 16)?)
             .map_err(|_| Error::Malformed("commit-graph chunk offset"))?;
-        let range = chunk_range(start, offset, end, body.len())
+        let range = chunk_range(start, offset, end, end_of_body)
             .map_err(|_| Error::Malformed("commit-graph chunk table"))?;
         if id == [0; 4] || chunks.iter().any(|(name, _)| *name == id) {
             return Err(Error::Malformed("commit-graph chunk table"));
@@ -852,7 +857,7 @@ fn read_chunks(body: &[u8], count: usize) -> Result<Chunks, Error> {
         chunks.push((id, range));
         start = end;
     }
-    if word(body, 8 + count * 12)? != 0 || start != body.len() {
+    if word(body, 8 + count * 12)? != 0 || start != end_of_body {
         return Err(Error::Malformed("commit-graph chunk terminator"));
     }
     Ok(chunks)

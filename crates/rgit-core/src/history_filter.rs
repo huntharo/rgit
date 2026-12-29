@@ -354,6 +354,18 @@ impl TreeChanges {
         specs: &crate::pathspec::Pathspecs<'_>,
         trees: bool,
     ) -> Result<Changes, Error> {
+        if !trees
+            && let [item] = specs.items()
+            && item.is_plain()
+            && !item.has_wildcards()
+            && !item.pattern.is_empty()
+            && !item.pattern.ends_with(b"/")
+            && !item.pattern.contains(&b'\\')
+            && specs.matches_in_tree(&item.pattern)?
+            && let Some(changes) = self.literal_change(before, after, &item.pattern)?
+        {
+            return Ok(changes);
+        }
         self.walk(before, after, trees, |path| {
             let leaf = specs.matches_in_tree(path)?;
             Ok((leaf, leaf || specs.may_match_below(path)))
@@ -1393,7 +1405,7 @@ impl Repository {
             && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
             && !replaced
         {
-            match WalkGraph::load_for_paths(&common.sub(b"objects")?, self.object_hash(), &keys) {
+            match WalkGraph::open_query(&common.sub(b"objects")?, self.object_hash(), &keys) {
                 Ok(graph) => graph,
                 Err(crate::store::Error::Malformed("missing commit-graph chain layer")) => None,
                 Err(error) => return Err(error.into()),
@@ -1562,6 +1574,9 @@ impl Repository {
                 Ok(node.time)
             }
         };
+        if let Some(graph) = &bloom {
+            graph.check_query()?;
+        }
         let mut fixed = if ordered {
             let within = |id: &ObjectId| !excluded.contains(id) && !off_path(id);
             let graph = bloom.is_some()
@@ -1569,7 +1584,8 @@ impl Repository {
                     && stored_edges
                     && !replaced
                     && self.config_bool("core.commitgraph")? != Some(false)
-                    && WalkGraph::load(&common.sub(b"objects")?, self.object_hash())?.is_some();
+                    && WalkGraph::open_query(&common.sub(b"objects")?, self.object_hash(), &[])?
+                        .is_some();
             let counted = |id: &ObjectId, first: bool| {
                 let parents = nodes[id].parents.iter().copied();
                 parents.take(if first { 1 } else { usize::MAX })
@@ -2022,7 +2038,7 @@ impl Repository {
                         Store::Malformed(_) | Store::GenerationMismatch(_) | Store::Checksum(_)
                     )
         };
-        match WalkGraph::with_verified_walk(
+        match WalkGraph::with_query(
             &objects,
             self.object_hash(),
             bloom_keys.as_deref().unwrap_or_default(),
@@ -2150,7 +2166,7 @@ impl Repository {
     }
 
     /// The walk of [`Self::history_walk_graph_fast`]. Its result is valid
-    /// only once the graph is verified.
+    /// only after checking for failed graph reads.
     #[allow(clippy::too_many_arguments)]
     fn history_walk_graph(
         &self,
@@ -2263,7 +2279,22 @@ impl Repository {
                     None => break,
                 }
             };
-            let raw_parents = walker.graph.parents(pos).to_vec();
+            // No child counting or display-parent rewrite can revisit a
+            // decision here. A negative first-parent comparison needs
+            // neither a heap-allocated parent list nor a decision entry.
+            let raw_parents = walker.graph.parents(pos);
+            if limited
+                && use_bloom
+                && !waits
+                && !rewrite
+                && !replayed
+                && let Some(&first) = raw_parents.first()
+                && walker.graph.unchanged(pos)
+            {
+                walker.advance(pos, &[first])?;
+                continue;
+            }
+            let raw_parents = raw_parents.to_vec();
             let (show, following) = walker.decide(pos)?;
             let mut data = None;
             let mut selected = replayed

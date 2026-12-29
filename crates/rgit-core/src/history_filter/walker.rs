@@ -300,6 +300,9 @@ pub(super) struct Walker<'a> {
     ranged: bool,
     /// Children not shown yet, for orders that wait for them.
     children: HashMap<u32, u32>,
+    // Stack candidates can overtake earlier releases of the same parent.
+    // Count releases when pushed, then settle only the winning candidate.
+    released: HashMap<u32, u32>,
     ready: Ready,
     admitted: BitSet,
     serial: usize,
@@ -345,6 +348,7 @@ impl<'a> Walker<'a> {
             frontier: BinaryHeap::new(),
             ranged: !excludes.is_empty(),
             children: HashMap::new(),
+            released: HashMap::new(),
             serial: 0,
             sources: (tips.len() > 1)
                 .then(|| tips.iter().enumerate().map(|(i, &pos)| (pos, i)).collect()),
@@ -517,7 +521,20 @@ impl<'a> Walker<'a> {
                 Ready::Newest(heap) => heap.pop().map(|(_, _, pos)| pos),
             };
             let Some(pos) = next else { return Ok(None) };
-            if !self.admitted.contains(pos) {
+            if self.options.order == Order::Topo && !self.ranged && self.sources.is_none() {
+                if let Some(&released) = self.released.get(&pos) {
+                    self.settle(self.graph.rank(pos)?)?;
+                    if self.children.get(&pos) != Some(&released) {
+                        continue;
+                    }
+                    self.released.remove(&pos);
+                    self.children.remove(&pos);
+                    self.admitted.insert(pos);
+                } else if self.visited.contains(pos) && self.admitted.contains(pos) {
+                    // An older stack entry for an already emitted parent.
+                    continue;
+                }
+            } else if !self.admitted.contains(pos) {
                 // Deferred releases have identical times for the same
                 // parent. Only the last one admits it, with exactly the
                 // serial it would have received in eager child order.
@@ -542,6 +559,15 @@ impl<'a> Walker<'a> {
 
     /// Continue from `pos`, which was just taken, to the parents it follows.
     pub(super) fn advance(&mut self, pos: u32, follow: &[u32]) -> Result<(), Error> {
+        if self.options.order == Order::Topo && !self.ranged && self.sources.is_none() {
+            for &parent in follow {
+                if !self.too_old(parent) && !self.admitted.contains(parent) {
+                    *self.released.entry(parent).or_default() += 1;
+                    self.push(parent, 0);
+                }
+            }
+            return Ok(());
+        }
         let source = self.source(pos);
         for &parent in follow {
             if self.waits() {
@@ -589,21 +615,10 @@ impl<'a> Walker<'a> {
                 let mut same = None;
                 for &parent in &parents {
                     let old = self.graph.tree(parent)?;
-                    // Equal directory entries prove the rest of a literal
-                    // path unchanged. Keep the full matcher for differences,
-                    // including directory/file transitions and exclusions.
-                    let identical = match specs.items() {
-                        [item] if item.is_plain() && !item.has_wildcards() => {
-                            let path = item.pattern.strip_suffix(b"/").unwrap_or(&item.pattern);
-                            self.changes.same_entry(old, tree, path)?
-                        }
-                        _ => false,
-                    };
-                    if identical
-                        || self
-                            .changes
-                            .between_with(Some(old), tree, specs)?
-                            .is_empty()
+                    if self
+                        .changes
+                        .between_with(Some(old), tree, specs)?
+                        .is_empty()
                     {
                         same = Some(parent);
                         break;
@@ -972,8 +987,8 @@ impl TreeChanges {
                 .iter()
                 .position(|&byte| byte == b'/')
                 .map_or(path.len(), |len| start + len);
-            let before = self.tree_slot(old, path, start..end)?;
-            let after = self.tree_slot(new, path, start..end)?;
+            let before = self.tree_slot(old, path, start..end, false)?;
+            let after = self.tree_slot(new, path, start..end, false)?;
             if before == after {
                 return Ok(true);
             }
@@ -988,11 +1003,82 @@ impl TreeChanges {
         Ok(true)
     }
 
+    /// Resolve exactly one ordinary file. Comparing each pair of
+    /// directory entries first avoids opening a shared subtree. A terminal
+    /// directory may match many files and still needs the general walker.
+    pub(super) fn literal_change(
+        &mut self,
+        mut old: Option<ObjectId>,
+        after: ObjectId,
+        path: &[u8],
+    ) -> Result<Option<Changes>, Error> {
+        use rgit_kernel::tree::TreeMode;
+        let mut new = Some(after);
+        let mut start = 0;
+        let initial = self.tree_rows;
+        loop {
+            if old == new {
+                return Ok(Some(Changes::new()));
+            }
+            let end = path[start..]
+                .iter()
+                .position(|&b| b == b'/')
+                .map_or(path.len(), |n| n + start);
+            let mut slot = |tree: Option<ObjectId>| match tree {
+                Some(tree) => self.tree_slot(tree, path, start..end, true),
+                None => Ok(None),
+            };
+            let pair = [slot(old)?, slot(new)?];
+            if self.tree_rows - initial > 16_000_000 {
+                return Err(Error::GraphLimit {
+                    resource: "history tree entries",
+                    limit: 16_000_000,
+                });
+            }
+            if pair[0] == pair[1] {
+                return Ok(Some(Changes::new()));
+            }
+            if end == path.len() {
+                if pair
+                    .iter()
+                    .flatten()
+                    .any(|(mode, _)| *mode == TreeMode::Tree)
+                {
+                    return Ok(None);
+                }
+                crate::inspection::validate_path(path)?;
+                let [before, after] = pair.map(|slot| {
+                    slot.map(|(mode, id)| IndexEntry {
+                        path: path.to_vec(),
+                        id,
+                        mode: crate::inspection::tree_mode_bits(mode),
+                        stage: 0,
+                        assume_unchanged: false,
+                        skip_worktree: false,
+                        intent_to_add: false,
+                    })
+                });
+                return Ok(Some(Changes::from([(
+                    path.to_vec(),
+                    Change {
+                        copied: false,
+                        before,
+                        after,
+                    },
+                )])));
+            }
+            [old, new] =
+                pair.map(|slot| slot.and_then(|(mode, id)| (mode == TreeMode::Tree).then_some(id)));
+            start = end + 1;
+        }
+    }
+
     fn tree_slot(
         &mut self,
         tree: ObjectId,
         path: &[u8],
         name: std::ops::Range<usize>,
+        direct: bool,
     ) -> Result<TreeSlot, Error> {
         // Two generations bound the memory for any length of history.
         const GENERATION: usize = 1 << 14;
@@ -1012,8 +1098,24 @@ impl TreeChanges {
             slot
         } else {
             let data = self.read_tree(tree)?;
-            self.memo
-                .lookup((index, name.start), data, tree.kind(), &path[name])?
+            if direct {
+                // Tree records are variable length. Stop at the component,
+                // without constructing a vector of unrelated siblings.
+                let mut rest = data.as_slice();
+                let mut found = None;
+                while !rest.is_empty() {
+                    let entry = crate::inspection::next_tree_entry(&mut rest, tree.kind())?;
+                    self.tree_rows = self.tree_rows.saturating_add(1);
+                    if entry.name == &path[name.clone()] {
+                        found = Some((entry.mode, entry.oid.into()));
+                        break;
+                    }
+                }
+                found
+            } else {
+                self.memo
+                    .lookup((index, name.start), data, tree.kind(), &path[name])?
+            }
         };
         if self.memo.recent.len() >= GENERATION {
             self.memo.older = std::mem::take(&mut self.memo.recent);

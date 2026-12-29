@@ -83,3 +83,25 @@ Any base found among them is final. Both phases count commits and parent
 links against the same caller limits. More than 65,536 unindexed commits, and
 every case that already declined the graph, still take the full walk.
 `merge_base_unindexed` compares random histories with C Git.
+
+## Amendment for lazy history queries (PWR-1114 through PWR-1116)
+
+The [query read contract](0002-compute-ancestry-from-decoded-parent-edges.md)
+supersedes the whole-file loading and checksum rules above for these queries.
+The object walk remains the fallback for unavailable coverage and history
+overrides. Preserve caller limits and the merge-base parent comparisons.
+
+A covered symmetric range uses two queues over the same position flags.
+The generation queue settles contributions before the date queue displays
+a candidate. A common row and its ancestors are stale. Once no live row
+remains, the common tail cannot contribute to either side. The same ordered
+records serve listings and counts.
+
+Bounded topological, committer-date and author-date listings share the log
+walker's incremental child counts. Before releasing a parent, settle the
+frontier only above that parent's generation. On a single topological lane,
+count releases when the children are shown and defer testing the parent
+until its stack entry wins. A later release can overtake an earlier entry
+on the stack. Emit the parent once, after every reachable child, preserving
+parent order and date tie breaks. The full walk still handles unsupported
+combinations and histories without usable ranks.

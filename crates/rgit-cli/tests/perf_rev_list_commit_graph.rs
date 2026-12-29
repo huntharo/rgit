@@ -156,7 +156,12 @@ fn broken_graph_files_fall_back() -> Result {
                     );
                     assert_eq!(ours.stdout, theirs.stdout, "{args:?}");
                 }
-                // `log` reports graph damage and prints nothing.
+                // Only a split trailer is part of the chain identity.
+                if !split && bytes.len() == bad.len() {
+                    same(root, &["log", "--oneline", "-n", "3"])?;
+                    continue;
+                }
+                // Truncation and broken chain links still stop log.
                 let out = rgit(root, &["log", "--oneline", "-n", "3"])?;
                 assert_eq!(out.status.code(), Some(128), "{out:?}");
                 assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{out:?}");

@@ -317,8 +317,9 @@ fn selected_graph_and_pack_damage_fail_before_output() -> Result {
         fs::rename(&graph, objects.join("saved-graph"))?;
         fs::write(&graph, data)?;
         check(&["blame", "--reverse", "HEAD~2..HEAD", "--", "init/main.c"])?;
-        check(&["describe", "--tags", "--match", "v*"])?;
-        check(&["log", "-n", "2", "--date-order", "tip"])?;
+        // Only the trailer changed. Lazy history queries can still use these rows.
+        same(root, &["describe", "--tags", "--match", "v*"])?;
+        same(root, &["log", "-n", "2", "--date-order", "tip"])?;
         for mode in ["--stdin", "--annotate-stdin"] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
             cmd.current_dir(root)
