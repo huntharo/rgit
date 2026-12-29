@@ -4544,7 +4544,10 @@ which `-q` silences. Outside a worktree, in a bare repository or a Git
 directory, existence is one `lstat` from the invocation directory, and
 an empty operand names no path. `.` and `..` after a name exist only
 when that name is a directory or a link, so `file/..` and `missing/.`
-name nothing. On Windows such a name is reduced before the lookup.
+name nothing. On Windows such a name is reduced before the lookup, a
+name of three or more dots is the current directory, and outside a
+worktree a name is looked up without the separators that end it, so
+`HEAD/` names the file, as in Git for Windows.
 With `--prefix`, a path is looked up below the top of the worktree.
 `--default <rev>` is printed before the first path it stands in for. A
 later implicit path without wildcard characters that does not exist
@@ -4555,7 +4558,10 @@ refused, a name that climbs above the top of the worktree is refused,
 `--default HEAD --` prints the default after the separator, and a link
 before `.` or `..` counts as a directory whatever it points to, because
 the lookup never follows a link: Git refuses `link/..` when the link
-leads to a file or to nothing.
+leads to a file or to nothing. In a worktree on Windows a name is
+looked up as written, where Git for Windows drops the dots and
+separators that end it and takes `f.`, `f..`, `f/` and `sub/....` as
+the file or directory before them.
 
 Negative history counts mean unlimited and negative `--skip` means zero.
 A negative `--abbrev=` selects full IDs in `log`, `show`, `diff` and

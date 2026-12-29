@@ -376,10 +376,11 @@ impl Repository {
         // These directories always exist. Recognize them lexically for
         // revision disambiguation without looking outside the anchor. A
         // subsequent pathspec parse still enforces worktree containment.
-        // Win32 also treats a bare "..." as the current directory.
-        // Recognize that alias only for disambiguation. Never pass it to
-        // anchored filesystem operations or relax path validation.
-        if matches!(raw, b"." | b"..") || cfg!(windows) && raw == b"..." {
+        // Win32 removes the dots that end a name, so there a longer run of
+        // dots is the current directory as well. Recognize that alias only
+        // for disambiguation. Never pass it to anchored filesystem
+        // operations or relax path validation.
+        if matches!(raw, b"." | b"..") || cfg!(windows) && win32_dot_run(raw) {
             return Ok(true);
         }
         let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
@@ -446,6 +447,12 @@ impl Repository {
             !separators.contains(&raw[raw.len() - 1]) || meta.kind == crate::fsx::Kind::Dir
         }))
     }
+}
+
+/// Whether Win32 reads `raw` as the current directory: three or more dots
+/// and nothing else.
+fn win32_dot_run(raw: &[u8]) -> bool {
+    raw.len() >= 3 && raw.iter().all(|&byte| byte == b'.')
 }
 
 /// Exclusions are consumed by the next pseudo-ref option. Keep them separate

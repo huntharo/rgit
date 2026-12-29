@@ -679,7 +679,12 @@ fn operand_path_exists(
         return Ok(false);
     }
     // No worktree confines this lookup, and it reads nothing but whether the
-    // name exists.
+    // name exists. Git for Windows looks a name up without the separators
+    // that end it, so there `HEAD/` names the file.
+    let path = match path.iter().rposition(|byte| !separator(byte)) {
+        Some(last) if cfg!(windows) => &path[..=last],
+        _ => path,
+    };
     let Ok(name) = crate::native_path(path) else {
         return Ok(false);
     };
