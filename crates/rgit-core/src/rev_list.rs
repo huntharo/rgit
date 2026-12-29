@@ -22,6 +22,20 @@ pub fn is_range(raw: &[u8]) -> bool {
     range_prefix(raw).windows(2).any(|pair| pair == b"..")
 }
 
+fn head_distance(range: &[u8]) -> Option<usize> {
+    let left = range
+        .strip_suffix(b"..HEAD")
+        .or_else(|| range.strip_suffix(b".."))?;
+    let digits = left.strip_prefix(b"HEAD~")?;
+    if digits.is_empty() {
+        return Some(1);
+    }
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
 fn range_prefix(raw: &[u8]) -> &[u8] {
     if raw.windows(3).any(|p| p == b"^{/") {
         &[]
@@ -2287,6 +2301,7 @@ impl Repository {
                 .resolve_name_only(name, &refs)?
                 .map(ObjectId::from))
         };
+        let mut reader = crate::store::odb::ReadSession::new(self.inner.object_database()?);
         let mut peeled = HashSet::new();
         let mut resolve_pos = |name: &[u8]| -> Result<Option<u32>, Error> {
             let Some(id) = resolve_id(name)? else {
@@ -2297,7 +2312,7 @@ impl Repository {
             }
             // An annotated release tag is not itself a graph row. Peel
             // only on a miss and check the crossing like an uncovered tip.
-            let (oid, object) = self.inner.object_database()?.peel_tags(id.oid())?;
+            let (oid, object) = reader.peel(id.oid(), None)?;
             let Some(pos) = graph.position(oid) else {
                 return Ok(None);
             };
@@ -2354,13 +2369,11 @@ impl Repository {
         // The walk enters the file at these tips. A row that disagrees
         // with its commit leaves the count to the listing, which reports it.
         if !positive.is_empty() || !negative.is_empty() {
-            let common = self.common_anchor()?;
-            let mut objects = InspectionObjects::new(self, &common)?;
             for &pos in positive.iter().chain(&negative) {
                 if peeled.insert(pos) {
-                    let (kind, data) = objects.read(graph.id(pos).into())?;
-                    if kind != ObjectKind::Commit
-                        || !row_matches(graph, self.object_hash(), pos, &data)?
+                    let object = reader.read(graph.id(pos))?;
+                    if object.kind != ObjectKind::Commit.kernel()
+                        || !row_matches(graph, self.object_hash(), pos, &object.data)?
                     {
                         return Ok(None);
                     }
@@ -2608,36 +2621,60 @@ impl Repository {
                 && options.first_parent_listing()
                 && !options.include_parents
                 && let Ok(true) = WalkGraph::large_base(&objects, self.object_hash())
-                && let Ok(Some([bottom, tip])) = self.short_range(revisions)
+                && let [range] = revisions
+                && range.windows(2).any(|w| w == b"..")
             {
-                // Bound speculative work on a miss. Only a positive proof
-                // may bypass ordinary resolution and graph diagnostics.
-                let mut pos = tip;
-                for _ in 0..limits.max_commits.min(256) {
-                    if pos == bottom {
-                        let excluded =
-                            CommitSet::from_hash_set(&HashSet::from([bottom]), &walk.graph);
-                        let commits = walk.select(
-                            &[Tip {
-                                id: tip,
-                                side: Side::Right,
-                            }],
-                            &excluded,
-                            options,
-                            None,
-                            &HashSet::new(),
-                        )?;
-                        return Ok(RevList {
-                            commits,
-                            ..Default::default()
-                        });
+                // For HEAD~N..HEAD the endpoint is the proof itself. Read
+                // the chain once, retaining its nodes for selection.
+                let distance = head_distance(range).filter(|&n| n <= 256);
+                let endpoints = if let Some(n) = distance {
+                    walk.objects
+                        .head_commit(self)
+                        .ok()
+                        .map(|tip| (tip, None, n))
+                } else {
+                    self.short_range(revisions)
+                        .ok()
+                        .flatten()
+                        .map(|[bottom, tip]| (tip, Some(bottom), 255))
+                };
+                if let Some((tip, bottom, bound)) = endpoints {
+                    let mut pos = tip;
+                    for depth in 0..=bound.min(limits.max_commits) {
+                        if bottom.map_or(depth == bound, |id| pos == id) {
+                            let bottom = pos;
+                            if distance.is_some()
+                                && !matches!(walk.objects.read(bottom), Ok((ObjectKind::Commit, _)))
+                            {
+                                break;
+                            }
+                            let excluded =
+                                CommitSet::from_hash_set(&HashSet::from([bottom]), &walk.graph);
+                            let commits = walk.select(
+                                &[Tip {
+                                    id: tip,
+                                    side: Side::Right,
+                                }],
+                                &excluded,
+                                options,
+                                None,
+                                &HashSet::new(),
+                            )?;
+                            return Ok(RevList {
+                                commits,
+                                ..Default::default()
+                            });
+                        }
+                        if depth == bound {
+                            break;
+                        }
+                        crate::store::bump_odb_frontier_visits();
+                        let Ok(node) = walk.node(pos) else { break };
+                        let Some(&first) = node.parents.first() else {
+                            break;
+                        };
+                        pos = first;
                     }
-                    crate::store::bump_odb_frontier_visits();
-                    let Ok(node) = walk.node(pos) else { break };
-                    let Some(&first) = node.parents.first() else {
-                        break;
-                    };
-                    pos = first;
                 }
                 // Speculative nodes must not be charged again as graph rows.
                 walk = QueryWalk::open(self, limits, options.read_grafts)?;
@@ -2891,20 +2928,19 @@ impl Repository {
             let range = range_prefix(raw);
             if let Some(offset) = range.windows(2).position(|pair| pair == b"..") {
                 let (left, right) = raw.split_at(offset);
-                let left =
-                    self.resolve(BStr::new(&self.expand_revision(if left.is_empty() {
-                        b"HEAD".as_slice()
+                // Both endpoints and subsequent peeling share one catalog.
+                // Path expressions still need the general tree resolver.
+                let mut endpoint = |raw: &[u8]| -> Result<ObjectId, Error> {
+                    let name = self.expand_revision(if raw.is_empty() { b"HEAD" } else { raw })?;
+                    if name.contains(&b':') {
+                        self.resolve(BStr::new(&name))
                     } else {
-                        left
-                    })?))?;
+                        Ok(self.inner.resolve_with(&name, &mut reader)?.into())
+                    }
+                };
                 let symmetric = right.starts_with(b"...");
-                let right = &right[if symmetric { 3 } else { 2 }..];
-                let right =
-                    self.resolve(BStr::new(&self.expand_revision(if right.is_empty() {
-                        b"HEAD".as_slice()
-                    } else {
-                        right
-                    })?))?;
+                let left = endpoint(left)?;
+                let right = endpoint(&right[if symmetric { 3 } else { 2 }..])?;
                 add(left, b"", Side::Left, !symmetric, &mut reader)?;
                 add(right, b"", Side::Right, false, &mut reader)?;
             } else if let Some(exclude) = raw.strip_prefix(b"^") {

@@ -8,7 +8,7 @@ use crate::log_show::Person;
 use crate::rev_list::QueryWalk;
 use crate::store::commit_graph::{BitSet, WalkGraph};
 use crate::store::glob;
-use crate::store::odb::ReadSession;
+use crate::store::odb::{ObjectDatabase, ReadSession};
 use crate::{BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository};
 
 #[derive(Default)]
@@ -166,7 +166,15 @@ impl DescribeCache {
                 let patterns: Vec<_> = options.patterns.iter().map(BStr::new).collect();
                 let exclude: Vec<_> = options.exclude.iter().map(BStr::new).collect();
                 slot.insert(TagSet {
-                    tags: collect_tags(repo, false, options.tags, &patterns, &exclude, false)?,
+                    tags: collect_tags(
+                        repo,
+                        &mut ReadSession::new(repo.inner.object_database()?),
+                        false,
+                        options.tags,
+                        &patterns,
+                        &exclude,
+                        false,
+                    )?,
                     distances: HashMap::new(),
                 })
             }
@@ -204,6 +212,7 @@ impl DescribeCache {
 
 fn collect_tags(
     repo: &Repository,
+    reader: &mut ReadSession<ObjectDatabase>,
     all: bool,
     include_lightweight: bool,
     patterns: &[&BStr],
@@ -250,7 +259,7 @@ fn collect_tags(
         candidates.retain(|_, tag| tag.packed.is_some());
         if !ties.is_empty() {
             candidates.extend(read_tags(
-                repo,
+                reader,
                 all,
                 include_lightweight,
                 patterns,
@@ -261,7 +270,7 @@ fn collect_tags(
         return Ok(candidates);
     }
     read_tags(
-        repo,
+        reader,
         all,
         include_lightweight,
         patterns,
@@ -271,15 +280,13 @@ fn collect_tags(
 }
 
 fn read_tags(
-    repo: &Repository,
+    reader: &mut ReadSession<ObjectDatabase>,
     all: bool,
     include_lightweight: bool,
     patterns: &[&BStr],
     exclude: &[&BStr],
     references: Vec<crate::store::refs::Reference>,
 ) -> Result<HashMap<ObjectId, Tag>, Error> {
-    let db = repo.inner.object_database()?;
-    let mut reader = ReadSession::new(&db);
     let mut tags = HashMap::<ObjectId, Tag>::new();
     let mut pattern_budget = glob::budget();
     for reference in references {
@@ -402,6 +409,7 @@ impl Repository {
         let message = if !options.always
             && collect_tags(
                 self,
+                &mut ReadSession::new(self.inner.object_database()?),
                 options.all,
                 true,
                 options.patterns,
@@ -439,9 +447,22 @@ impl Repository {
                 );
             }
         }
-        let id = self.commit_id(revision.unwrap_or(BStr::new(b"HEAD")))?;
+        // Share the catalog used to peel the requested commit, the tag
+        // candidates and the winning tag. A new reader for each phase
+        // would parse the same pack index several times.
+        let revision = revision.unwrap_or(BStr::new(b"HEAD"));
+        let refs = if revision.split(|&b| matches!(b, b'^' | b'~')).next() == Some(b"HEAD") {
+            self.inner.head_view()?
+        } else {
+            self.inner.lookup_view()?
+        };
+        let mut reader = ReadSession::new(self.inner.object_database()?);
+        let id = self
+            .resolve_commit_with_refs(revision, &refs, &mut reader)?
+            .into();
         let tags = collect_tags(
             self,
+            &mut reader,
             options.all,
             options.tags,
             options.patterns,
@@ -471,7 +492,7 @@ impl Repository {
             found
         } else {
             let mut walk = QueryWalk::new(self, GraphLimits::default())?;
-            self.describe_distance(&mut walk, id, &tags, limit)?
+            self.describe_distance(&mut walk, &mut reader, id, &tags, limit)?
         };
 
         let mut result = match candidate {
@@ -479,8 +500,14 @@ impl Repository {
                 let tag = &tags[&target];
                 let loaded;
                 let tag = if let Some(reference) = &tag.packed {
-                    loaded =
-                        read_tags(self, false, options.tags, &[], &[], vec![reference.clone()])?;
+                    loaded = read_tags(
+                        &mut reader,
+                        false,
+                        options.tags,
+                        &[],
+                        &[],
+                        vec![reference.clone()],
+                    )?;
                     loaded
                         .get(&target)
                         .ok_or(crate::store::Error::Malformed("packed reference peeled ID"))?
@@ -524,6 +551,7 @@ impl Repository {
     fn describe_distance(
         &self,
         walk: &mut QueryWalk,
+        reader: &mut ReadSession<ObjectDatabase>,
         id: ObjectId,
         tags: &HashMap<ObjectId, Tag>,
         limit: usize,
@@ -543,9 +571,25 @@ impl Repository {
                     {
                         return Ok(Some(Some(found)));
                     }
-                    let mut reader = InspectionObjects::new(self, &common)?;
-                    let Some((graph, tip)) = LogGraph::checked_tip(rows, id, &mut reader)? else {
-                        return Ok(None);
+                    let (graph, tip) = if let Some(pos) = rows.position(id.oid()) {
+                        let object = reader.read(id.oid())?;
+                        if object.kind != ObjectKind::Commit.kernel()
+                            || !crate::rev_list::row_matches(
+                                rows,
+                                self.object_hash(),
+                                pos,
+                                &object.data,
+                            )?
+                        {
+                            return Ok(None);
+                        }
+                        (LogGraph::new(rows), pos)
+                    } else {
+                        let mut objects = InspectionObjects::new(self, &common)?;
+                        let Some(start) = LogGraph::checked_tip(rows, id, &mut objects)? else {
+                            return Ok(None);
+                        };
+                        start
                     };
                     let mut visited = BitSet::with_bits(rows.len());
                     let found = nearest_in(
