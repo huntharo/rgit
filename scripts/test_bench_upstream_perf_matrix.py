@@ -1,13 +1,257 @@
 import json
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from scripts import bench_upstream_perf_matrix as matrix
 
+# Stands in for a tool that ignores its private index: it appends to the
+# file named by its first argument, then exits with the second.
+MUTATOR = (
+    "import sys\n"
+    "with open(sys.argv[1], 'ab') as fh:\n"
+    "    fh.write(b'changed by ' + sys.argv[3].encode())\n"
+    "sys.exit(int(sys.argv[2]))\n"
+)
+
+
+def _git(git_bin, repo, *args, stdin=None):
+    done = subprocess.run(
+        [git_bin, "-C", str(repo), *args],
+        input=stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=matrix.isolated_env(),
+        check=True,
+    )
+    return done.stdout
+
+
+def _one_file_repository(git_bin, root):
+    """A committed one-file repository and a patch that edits the file."""
+    repo = root / "wt"
+    repo.mkdir()
+    _git(git_bin, repo, "init", "-q")
+    (repo / "f.txt").write_bytes(b"one\ntwo\nthree\n")
+    _git(git_bin, repo, "add", "f.txt")
+    _git(git_bin, repo, "commit", "-q", "-m", "base")
+    (repo / "f.txt").write_bytes(b"one\n2\nthree\n")
+    patch = _git(git_bin, repo, "diff")
+    _git(git_bin, repo, "checkout", "-q", "--", "f.txt")
+    return repo, patch
+
+
+def _object_files(repo):
+    objects = repo / ".git" / "objects"
+    return sorted(
+        str(path.relative_to(objects)) for path in objects.rglob("*") if path.is_file()
+    )
+
 
 class UpstreamPerfMatrixTests(unittest.TestCase):
+    def test_protected_files_restore_changed_created_and_removed_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kept = root / "kept"
+            removed = root / "removed"
+            absent = root / "absent"
+            kept.write_bytes(b"kept bytes")
+            removed.write_bytes(b"removed bytes")
+            guard = matrix.ProtectedFiles((kept, removed, absent), root)
+            try:
+                self.assertEqual([], guard.check_and_restore())
+
+                kept.write_bytes(b"KEPT BYTES")  # same size, other content
+                removed.unlink()
+                absent.write_bytes(b"created")
+                self.assertEqual(
+                    sorted(map(str, (kept, removed, absent))),
+                    sorted(guard.check_and_restore()),
+                )
+                self.assertEqual(b"kept bytes", kept.read_bytes())
+                self.assertEqual(b"removed bytes", removed.read_bytes())
+                self.assertFalse(absent.exists())
+                # The restore is complete: a second check finds nothing.
+                self.assertEqual([], guard.check_and_restore())
+            finally:
+                guard.close()
+            self.assertEqual(
+                ["kept", "removed"], sorted(path.name for path in root.iterdir())
+            )
+
+    def test_trial_that_changes_a_protected_file_fails_and_is_undone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared = root / "shared-index"
+            shared.write_bytes(b"original index bytes")
+            script = root / "mutator.py"
+            script.write_text(MUTATOR, encoding="utf-8")
+            seen = []
+
+            def prepare(ephemeral):
+                # Every trial must start from the original shared bytes.
+                seen.append(shared.read_bytes())
+                return root
+
+            def case_for(culprit):
+                def build(binary, _dir):
+                    target = shared if binary == culprit else root / f"private-{binary}"
+                    return [sys.executable, str(script), str(target), "0", binary]
+
+                return matrix.BenchCase(
+                    case_id=f"guard_{culprit}",
+                    upstream="p0007",
+                    subsystem="index_worktree",
+                    description="guarded",
+                    build_args=build,
+                    mutating=True,
+                    prepare_trial=prepare,
+                    protected_paths=(shared,),
+                )
+
+            for culprit, status, parity in (
+                ("rgit", "rgit_error", "failed"),
+                ("git", "git_error", "skipped"),
+            ):
+                seen.clear()
+                row = matrix.run_bench_case(
+                    case_for(culprit),
+                    fixture_name="guard",
+                    fixture_dir=root,
+                    git_bin="git",
+                    rgit_bin="rgit",
+                    samples=3,
+                    warmup=1,
+                    timeout=60.0,
+                    scratch_root=root,
+                )
+                other = "git" if culprit == "rgit" else "rgit"
+                self.assertEqual(status, row["status"], msg=row)
+                self.assertEqual(parity, row["parity"], msg=row)
+                self.assertIsNone(row["wall_ratio"])
+                self.assertEqual([str(shared)], row[culprit]["isolation_violations"])
+                self.assertEqual([], row[other]["isolation_violations"])
+                self.assertIn("isolation violation", row[culprit]["stderr_excerpt"])
+                # The culprit's exit status was 0: only the guard failed it,
+                # and its remaining trials were not run.
+                self.assertEqual(0, row[culprit]["rc"])
+                self.assertEqual(1, len(row[culprit]["samples_wall_ms"]))
+                self.assertEqual(3, len(row[other]["samples_wall_ms"]))
+                self.assertEqual(4, len(seen))
+                self.assertEqual({b"original index bytes"}, set(seen))
+                self.assertEqual(b"original index bytes", shared.read_bytes())
+            self.assertEqual([], [p.name for p in root.glob("pm-*")])
+
+    def test_private_git_dir_isolates_index_mutation_across_trials(self):
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin, "git must be installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, patch = _one_file_repository(git_bin, root)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            shared_index = repo / ".git" / "index"
+            index_before = shared_index.read_bytes()
+            objects_before = _object_files(repo)
+            head_tree = _git(git_bin, repo, "rev-parse", "HEAD^{tree}")
+            staged = []
+
+            def prepare(ephemeral):
+                private = matrix.make_private_git_dir(repo, ephemeral)
+                env = {"GIT_DIR": str(private), "GIT_WORK_TREE": str(repo)}
+                # Each trial sees the index the worktree started with, not
+                # one that an earlier trial patched.
+                done = subprocess.run(
+                    [git_bin, "-C", str(repo), "write-tree"],
+                    stdout=subprocess.PIPE,
+                    env=matrix.isolated_env(env),
+                    check=True,
+                )
+                staged.append(done.stdout)
+                return repo, env
+
+            case = matrix.BenchCase(
+                case_id="apply_cached",
+                upstream="p0007",
+                subsystem="index_worktree",
+                description="apply --cached",
+                build_args=lambda b, _d: [b, "-C", str(repo), "apply", "--cached"],
+                stdin_bytes=patch,
+                mutating=True,
+                prepare_trial=prepare,
+                protected_paths=(shared_index,),
+            )
+            row = matrix.run_bench_case(
+                case,
+                fixture_name="isolation",
+                fixture_dir=repo,
+                git_bin=git_bin,
+                rgit_bin=git_bin,
+                samples=3,
+                warmup=1,
+                timeout=60.0,
+                scratch_root=scratch,
+            )
+            self.assertEqual("ok", row["status"], msg=row)
+            for label in ("git", "rgit"):
+                # A patch applies once. Three passing trials therefore mean
+                # three unpatched indexes.
+                self.assertEqual(0, row[label]["rc"], msg=row)
+                self.assertEqual(3, len(row[label]["samples_wall_ms"]))
+                self.assertEqual([], row[label]["isolation_violations"])
+            self.assertEqual([head_tree] * 6, staged)
+            self.assertEqual(index_before, shared_index.read_bytes())
+            self.assertEqual(objects_before, _object_files(repo))
+            self.assertEqual(head_tree, _git(git_bin, repo, "write-tree"))
+            self.assertEqual(b"", _git(git_bin, repo, "status", "--porcelain"))
+            self.assertEqual([], list(scratch.iterdir()))
+
+    def test_private_git_dir_keeps_new_objects_out_of_the_shared_store(self):
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin, "git must be installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, patch = _one_file_repository(git_bin, root)
+            objects_before = _object_files(repo)
+            ephemeral = root / "trial"
+            ephemeral.mkdir()
+            private = matrix.make_private_git_dir(repo, ephemeral)
+            env = matrix.isolated_env(
+                {"GIT_DIR": str(private), "GIT_WORK_TREE": str(repo)}
+            )
+            subprocess.run(
+                [git_bin, "-C", str(repo), "apply", "--cached"],
+                input=patch,
+                env=env,
+                check=True,
+            )
+            tree = subprocess.run(
+                [git_bin, "-C", str(repo), "write-tree"],
+                stdout=subprocess.PIPE,
+                env=env,
+                check=True,
+            ).stdout
+            self.assertNotEqual(_git(git_bin, repo, "rev-parse", "HEAD^{tree}"), tree)
+            self.assertEqual(objects_before, _object_files(repo))
+            private_objects = [
+                path
+                for path in (private / "objects").rglob("*")
+                if path.is_file() and path.name != "alternates"
+            ]
+            # The patched blob and the new root tree.
+            self.assertEqual(2, len(private_objects))
+            # HEAD and the branch came along, so history still resolves.
+            head = subprocess.run(
+                [git_bin, "-C", str(repo), "rev-parse", "HEAD"],
+                stdout=subprocess.PIPE,
+                env=env,
+                check=True,
+            ).stdout
+            self.assertEqual(_git(git_bin, repo, "rev-parse", "HEAD"), head)
+
     def test_scaling_ladder_flags_superlinear_cliff(self):
         rows = [
             {
@@ -152,6 +396,16 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
             )
             self.assertGreaterEqual(mega_card["ok_cases"], 6)
             self.assertEqual(0, mega_card["errors_or_mismatches"])
+            by_id = {row["case_id"]: row for row in mega_card["rows"]}
+            for case_id in (
+                "mega_p0007_apply_cached_index",
+                "mega_p0090_write_tree_after_apply",
+            ):
+                row = by_id[case_id]
+                self.assertEqual("ok", row["status"], msg=row)
+                for label in ("git", "rgit"):
+                    self.assertEqual([], row[label]["isolation_violations"], msg=row)
+            self.assertEqual("exact", by_id["mega_p0090_write_tree_after_apply"]["parity"])
 
 
 if __name__ == "__main__":
