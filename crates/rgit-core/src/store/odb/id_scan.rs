@@ -588,6 +588,7 @@ fn open_pack_dir_sources(
     objects: &Anchor,
     hash: HashKind,
     sources: &mut Vec<SortedIdSource>,
+    unordered: Option<&mut Vec<Vec<u8>>>,
 ) -> Result<(), Error> {
     if objects.lstat(b"pack")?.is_none() {
         return Ok(());
@@ -596,6 +597,7 @@ fn open_pack_dir_sources(
     let mut covered_by_midx = BTreeSet::new();
     let mut midx_pack_count = 0usize;
 
+    let offsets_needed = unordered.is_some();
     let open_midx_layer = |name: &[u8],
                            pack_limit: usize,
                            expected_checksum: Option<Oid>,
@@ -603,8 +605,9 @@ fn open_pack_dir_sources(
                            midx_packs: &mut usize,
                            sources: &mut Vec<SortedIdSource>|
      -> Result<(), Error> {
-        if let Some(OpenedMidxStream { names, stream }) =
-            StreamMidxSource::try_open(&pack_dir, name, hash, pack_limit, expected_checksum)?
+        if !offsets_needed
+            && let Some(OpenedMidxStream { names, stream }) =
+                StreamMidxSource::try_open(&pack_dir, name, hash, pack_limit, expected_checksum)?
         {
             for pack_idx in names {
                 if !covered.insert(pack_idx) {
@@ -696,6 +699,10 @@ fn open_pack_dir_sources(
     if midx_pack_count + on_disk_idxs.len() > PACK_LIMIT {
         return Err(Error::Limit("pack count"));
     }
+    if let Some(names) = unordered {
+        names.extend(on_disk_idxs);
+        return Ok(());
+    }
     for idx_name in on_disk_idxs {
         sources.push(SortedIdSource::Idx(Box::new(StreamIdxSource::open(
             &pack_dir, &idx_name, hash,
@@ -715,7 +722,7 @@ fn scan_sorted(
 
     for store in std::iter::once(db).chain(db.alternates.iter().map(Arc::as_ref)) {
         collect_loose_ids(&store.objects, hash, &mut loose)?;
-        open_pack_dir_sources(&store.objects, hash, &mut sources)?;
+        open_pack_dir_sources(&store.objects, hash, &mut sources, None)?;
     }
     if !loose.is_empty() {
         loose.sort_unstable();
@@ -855,6 +862,75 @@ fn try_scan_unordered_local(
     Ok(true)
 }
 
+/// Mixed stores and incremental indexes can include packs without a
+/// physical .idx. Use their MIDX locations to preserve physical ordering.
+fn scan_unordered_mixed(
+    db: &ObjectDatabase,
+    visit: &mut impl FnMut(ObjectId) -> Result<(), crate::Error>,
+) -> Result<(), crate::Error> {
+    let hash = db.kind;
+    let mut loose = Vec::new();
+    let mut packs = Vec::new();
+    for store in std::iter::once(db).chain(db.alternates.iter().map(Arc::as_ref)) {
+        collect_loose_ids(&store.objects, hash, &mut loose)?;
+        if store.objects.lstat(b"pack")?.is_none() {
+            continue;
+        }
+        let dir = store.objects.sub(b"pack")?;
+        let mut layers = Vec::new();
+        let mut names = Vec::new();
+        open_pack_dir_sources(&store.objects, hash, &mut layers, Some(&mut names))?;
+        let mut enqueue = |name: &[u8], ids: Vec<Oid>| -> Result<(), Error> {
+            let pack = pack_name(name)?;
+            let mtime = dir.lstat(&pack)?.or(dir.lstat(name)?).map(|m| m.mtime);
+            packs.push((Reverse(mtime), pack, ids));
+            Ok(())
+        };
+        for source in layers {
+            let SortedIdSource::MidxParsed { midx, .. } = source else {
+                return Err(Error::Malformed("missing MIDX locations").into());
+            };
+            let mut groups = vec![Vec::new(); midx.names.len()];
+            for (row, bytes) in midx.oid_bytes().chunks_exact(hash.byte_len()).enumerate() {
+                let (slot, offset) = midx.location(row)?;
+                let id = Oid::from_bytes(hash, bytes).map_err(Error::from)?;
+                groups
+                    .get_mut(slot)
+                    .ok_or(Error::Malformed("MIDX pack number"))?
+                    .push((offset, id));
+            }
+            for (name, mut rows) in midx.names.iter().zip(groups) {
+                rows.sort_unstable();
+                enqueue(name, rows.into_iter().map(|(_, id)| id).collect())?;
+            }
+        }
+        for name in names {
+            let bytes = pack::read_index(&dir, &name, hash, PACK_INDEX_LIMIT)?
+                .ok_or(Error::Malformed("missing pack index"))?;
+            let index = Index::parse(hash, bytes)?;
+            if index.pack_hash() != idx_oid(&name, hash)? {
+                return Err(Error::Checksum("pack index name").into());
+            }
+            let ids = (0..index.object_count())
+                .map(|i| index.oid_at_row(index.row_at_order(i)))
+                .collect::<Result<_, _>>()?;
+            enqueue(&name, ids)?;
+        }
+    }
+    loose.sort_unstable();
+    packs.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    let mut seen = BTreeSet::new();
+    for id in loose
+        .into_iter()
+        .chain(packs.into_iter().flat_map(|(_, _, ids)| ids))
+    {
+        if seen.insert(id) {
+            visit(id.into())?;
+        }
+    }
+    Ok(())
+}
+
 impl crate::Repository {
     /// Visit the object ID of every distinct stored object (including
     /// configured and environment alternates) directly from `.idx` / MIDX OID
@@ -874,8 +950,11 @@ impl crate::Repository {
             visit(id)?;
             Ok(())
         };
-        if !ordered && try_scan_unordered_local(&db, &mut adapter)? {
-            return Ok(());
+        if !ordered {
+            if try_scan_unordered_local(&db, &mut adapter)? {
+                return Ok(());
+            }
+            return scan_unordered_mixed(&db, &mut adapter);
         }
         scan_sorted(&db, &mut adapter)
     }

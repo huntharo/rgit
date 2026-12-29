@@ -295,6 +295,7 @@ fn cli_mega_renames_adr0003_failpoints_recovery() -> Result {
     for (hash, ref_format) in [("sha1", "files"), ("sha256", "reftable")] {
         for point in [
             "integration.rebase-orig-head",
+            "integration.rebase-detached",
             "integration.before-checkout",
             "integration.after-index",
             "integration.after-ref",
@@ -399,6 +400,147 @@ fn cli_mega_renames_adr0003_failpoints_recovery() -> Result {
                 "{hash}/{ref_format} {point}: mid-ref tree mismatch"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn rebase_refuses_occupied_branch_and_busy_index_before_detaching() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    setup_cli_mega_renames(root, "sha1", "files", false)?;
+    let args = ["rebase", "--onto", "HEAD", "base", "hwmon-updates"];
+    let lock = root.join(".git/index.lock");
+    fs::write(&lock, b"another writer")?;
+    assert!(!rgit(root, &args)?.status.success());
+    assert_eq!(fs::read(&lock)?, b"another writer");
+    fs::remove_file(lock)?;
+    assert_eq!(
+        git(root, &["symbolic-ref", "--short", "HEAD"])?.stdout,
+        b"5.4-renames\n"
+    );
+    assert!(!root.join(".git/rebase-merge").exists());
+    let linked = tempfile::tempdir()?;
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            linked.path().to_str().ok_or("worktree")?,
+            "hwmon-updates",
+        ],
+    )?;
+    let before = git(root, &["rev-parse", "hwmon-updates"])?.stdout;
+    assert!(!rgit(root, &args)?.status.success());
+    assert_eq!(before, git(root, &["rev-parse", "hwmon-updates"])?.stdout);
+    assert_eq!(
+        git(root, &["symbolic-ref", "--short", "HEAD"])?.stdout,
+        b"5.4-renames\n"
+    );
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn interrupt_rebase(root: &Path, args: &[&str], point: &str) -> Result {
+    let cut = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("no-config"))
+        .env("RGIT_FAILPOINT", point)
+        .output()?;
+    assert!(!cut.status.success(), "{point} {cut:?}");
+    assert!(root.join(".git/rebase-merge").exists());
+    let mut locks = Vec::new();
+    collect_locks(&root.join(".git"), &mut locks)?;
+    for lock in locks {
+        fs::remove_file(lock)?;
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn recovery_observes_onto_and_original_head_on_both_sides_of_detach() -> Result {
+    for (explicit, point) in [
+        (true, "integration.rebase-orig-head"),
+        (false, "integration.rebase-detached"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        setup_cli_mega_renames(root, "sha1", "files", false)?;
+        let mut args = vec!["rebase", "--onto", "5.4-renames", "base"];
+        if explicit {
+            git(root, &["checkout", "-q", "main"])?;
+            args.push("hwmon-updates");
+        } else {
+            git(root, &["checkout", "-q", "hwmon-updates"])?;
+        }
+        interrupt_rebase(root, &args, point)?;
+        let out = rgit(root, &["rebase", "--continue"])?;
+        assert!(out.status.success(), "{point}: {out:?}");
+        git(
+            root,
+            &["merge-base", "--is-ancestor", "5.4-renames", "HEAD"],
+        )?;
+        assert_eq!(
+            git(root, &["symbolic-ref", "--short", "HEAD"])?.stdout,
+            b"hwmon-updates\n"
+        );
+        assert!(root.join("pilots/hwmon/adm1177.c").exists());
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn recovery_keeps_prefix_across_final_drop_and_conflict() -> Result {
+    for conflict in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init_repo(root, "sha1", "files")?;
+        for (name, content) in [("base", "base"), ("prefix", "unique"), ("last", "topic")] {
+            fs::write(root.join(name), content)?;
+            git(root, &["add", name])?;
+            git(root, &["commit", "-qm", name])?;
+        }
+        git(root, &["checkout", "-qb", "release", "HEAD~2"])?;
+        fs::write(
+            root.join("last"),
+            if conflict { "different" } else { "topic" },
+        )?;
+        fs::write(root.join("release"), "release")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "release"])?;
+        git(root, &["checkout", "-q", "main"])?;
+        interrupt_rebase(
+            root,
+            &["rebase", "--onto", "release", "release^"],
+            if conflict {
+                "integration.stopped"
+            } else {
+                "integration.after-index"
+            },
+        )?;
+        if conflict {
+            assert_eq!(
+                git(root, &["log", "-1", "--format=%s"])?.stdout,
+                b"prefix\n"
+            );
+        }
+        let out = rgit(
+            root,
+            &["rebase", if conflict { "--skip" } else { "--continue" }],
+        )?;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            git(root, &["rev-parse", "HEAD^"])?.stdout,
+            git(root, &["rev-parse", "release"])?.stdout
+        );
+        assert_eq!(fs::read(root.join("prefix"))?, b"unique");
+        assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
     }
     Ok(())
 }

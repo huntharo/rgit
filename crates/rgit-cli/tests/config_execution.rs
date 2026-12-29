@@ -589,47 +589,67 @@ cat > rewrites"#,
 #[test]
 fn rebase_post_rewrite_retains_committed_mappings_after_interruption() -> Result {
     use std::os::unix::process::ExitStatusExt;
-    let temp = tempfile::tempdir()?;
-    let repo = temp.path().join("resume");
-    initialize(&repo, "sha256", "reftable")?;
-    change(&repo, "base", b"base\n", "base")?;
-    ok(both(&repo, false).args(["checkout", "-b", "side"]))?;
-    change(&repo, "first", b"first\n", "first")?;
-    let first = head(&repo)?;
-    change(&repo, "last", b"last\n", "last")?;
-    let last = head(&repo)?;
-    ok(both(&repo, false).args(["checkout", "group/main"]))?;
-    change(&repo, "main", b"main\n", "main")?;
-    ok(both(&repo, false).args(["checkout", "side"]))?;
-    script(
-        &repo.join(".git/hooks/post-rewrite"),
-        "printf '%s\\n' \"$1\" >> deliveries; cat >> deliveries",
-    )?;
+    for batched in [true, false] {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("resume");
+        initialize(&repo, "sha256", "reftable")?;
+        change(&repo, "base", b"base\n", "base")?;
+        ok(both(&repo, false).args(["checkout", "-b", "side"]))?;
+        change(&repo, "first", b"first\n", "first")?;
+        let first = head(&repo)?;
+        change(&repo, "last", b"last\n", "last")?;
+        let last = head(&repo)?;
+        ok(both(&repo, false).args(["checkout", "group/main"]))?;
+        change(&repo, "main", b"main\n", "main")?;
+        ok(both(&repo, false).args(["checkout", "side"]))?;
+        script(
+            &repo.join(".git/hooks/post-rewrite"),
+            "printf '%s\\n' \"$1\" >> deliveries; cat >> deliveries",
+        )?;
 
-    let cut = both(&repo, true)
-        .args(["rebase", "group/main"])
-        .env("RGIT_FAILPOINT", "integration.rewrite-recorded")
-        .output()?;
-    assert_eq!(cut.status.signal(), Some(6), "{cut:?}");
-    assert!(!repo.join("deliveries").exists());
-    let rewritten_first = head(&repo)?;
-    assert_ne!(rewritten_first, first);
-    // The subprocess is dead. Clear the lock that the abort left behind.
-    assert!(!repo.join(".git/worktrees.rgit.lock").exists());
-    ok(both(&repo, true).args(["rebase", "--continue"]))?;
-    let rewritten_last = head(&repo)?;
-    assert_ne!(rewritten_last, last);
-    let expect = format!("rebase\n{first} {rewritten_first}\n{last} {rewritten_last}\n");
-    assert_eq!(fs::read_to_string(repo.join("deliveries"))?, expect);
-    assert!(
-        !both(&repo, true)
-            .args(["rebase", "--continue"])
-            .output()?
-            .status
-            .success()
-    );
-    assert_eq!(fs::read_to_string(repo.join("deliveries"))?, expect);
-    ok(both(&repo, false).args(["fsck", "--strict"]))?;
+        let cut = both(&repo, true)
+            .arg("rebase")
+            .args((!batched).then_some("--whitespace=fix"))
+            .arg("group/main")
+            .env("RGIT_FAILPOINT", "integration.rewrite-recorded")
+            .output()?;
+        assert_eq!(cut.status.signal(), Some(6), "{cut:?}");
+        assert!(!repo.join("deliveries").exists());
+        let interrupted = head(&repo)?;
+        // The subprocess is dead. Clear the lock that the abort left behind.
+        assert!(!repo.join(".git/worktrees.rgit.lock").exists());
+        ok(both(&repo, true).args(["rebase", "--continue"]))?;
+        let rewritten_last = head(&repo)?;
+        let rewritten_first = String::from_utf8(
+            both(&repo, false)
+                .args(["rev-parse", "HEAD^"])
+                .output()?
+                .stdout,
+        )?
+        .trim()
+        .to_owned();
+        assert_eq!(
+            &interrupted,
+            if batched {
+                &rewritten_last
+            } else {
+                &rewritten_first
+            }
+        );
+        assert_ne!(rewritten_first, first);
+        assert_ne!(rewritten_last, last);
+        let expect = format!("rebase\n{first} {rewritten_first}\n{last} {rewritten_last}\n");
+        assert_eq!(fs::read_to_string(repo.join("deliveries"))?, expect);
+        assert!(
+            !both(&repo, true)
+                .args(["rebase", "--continue"])
+                .output()?
+                .status
+                .success()
+        );
+        assert_eq!(fs::read_to_string(repo.join("deliveries"))?, expect);
+        ok(both(&repo, false).args(["fsck", "--strict"]))?;
+    }
     Ok(())
 }
 

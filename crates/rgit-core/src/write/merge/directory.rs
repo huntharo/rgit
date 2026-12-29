@@ -325,25 +325,16 @@ fn detect(
             .filter(|e| !pairs.contains_key(&e.path))
             .collect::<Vec<_>>();
         if !sources.is_empty() && !targets.is_empty() {
-            let matrix_ok = rename_limit == 0
-                || (sources.len() as u128).saturating_mul(targets.len() as u128)
-                    <= (rename_limit as u128).saturating_mul(rename_limit as u128);
-            if matrix_ok {
-                let more = if sources.len().saturating_mul(targets.len()) > 1_000_000 {
-                    crate::rename::detect_merge(&sources, &targets, threshold, |_| true, read)?
-                } else {
-                    let mut limit = crate::rename::Limit::new(rename_limit);
-                    crate::rename::detect_limited(
-                        &sources,
-                        &targets,
-                        threshold,
-                        crate::rename::Mode::Renames,
-                        &mut limit,
-                        read,
-                    )?
-                };
-                pairs.extend(more);
-            }
+            // The limit applies after unique-basename candidates are resolved.
+            let mut limit = crate::rename::Limit::new(rename_limit);
+            let mode = if sources.len().saturating_mul(targets.len()) > 1_000_000 {
+                crate::rename::Mode::Plain
+            } else {
+                crate::rename::Mode::Renames
+            };
+            pairs.extend(crate::rename::detect_limited(
+                &sources, &targets, threshold, mode, &mut limit, read,
+            )?);
         }
     }
     Ok(pairs

@@ -53,6 +53,31 @@ def _object_files(repo):
 
 
 class UpstreamPerfMatrixTests(unittest.TestCase):
+    def test_noop_delete_cannot_claim_exact_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def prepare(trial):
+                (trial / "target").touch()
+                (trial / "survivor").touch()
+                return trial
+
+            case = matrix.BenchCase(
+                case_id="delete", upstream="p1400", subsystem="refs", description="delete",
+                build_args=lambda b, d: [sys.executable, "-c",
+                    "import os; os.remove('target')" if b == "git" else "pass"],
+                mutating=True, prepare_trial=prepare,
+                verify_trial=lambda d: sorted(p.name for p in d.iterdir()) == ["survivor"],
+            )
+            row = matrix.run_bench_case(
+                case, fixture_name="refs", fixture_dir=root, git_bin="git",
+                rgit_bin="rgit", samples=1, warmup=0, timeout=60, scratch_root=root,
+            )
+            self.assertEqual("rgit_error", row["status"], row)
+            self.assertEqual("failed", row["parity"])
+            self.assertIsNone(row["wall_ratio"])
+
+
     def test_protected_files_restore_changed_created_and_removed_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

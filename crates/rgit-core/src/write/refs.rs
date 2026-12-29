@@ -358,7 +358,8 @@ impl Repository {
             None => {
                 self.check_directory_conflicts(anchors, location)?;
                 if location.shared {
-                    Ok(packed_refs(&anchors.common, hash)?.lookup(&location.name)?)
+                    Ok(packed_refs(&anchors.common, hash, &location.name)?
+                        .lookup(&location.name)?)
                 } else {
                     Ok(None)
                 }
@@ -474,7 +475,7 @@ impl Repository {
         let hash = self.object_hash();
         match read_loose(anchors.of(&location), name, hash)? {
             Some(value) => Ok(Some(value)),
-            None if location.shared => Ok(packed_refs(&anchors.common, hash)?
+            None if location.shared => Ok(packed_refs(&anchors.common, hash, name)?
                 .lookup(name)?
                 .map(Loose::Direct)),
             None => Ok(None),
@@ -505,7 +506,7 @@ impl Repository {
             match value {
                 Some(Loose::Direct(id)) => return Ok(Some(id)),
                 Some(Loose::Symbolic(target)) => name = target,
-                None if location.shared => return packed_refs(common, hash)?.lookup(&name),
+                None if location.shared => return packed_refs(common, hash, &name)?.lookup(&name),
                 None => return Ok(None),
             }
         }
@@ -637,7 +638,7 @@ impl Repository {
             return Err(Error::AlreadyExists(shown(anchor, name)));
         }
         if location.shared {
-            let packed = packed_refs(&anchors.common, self.object_hash())?;
+            let packed = packed_refs(&anchors.common, self.object_hash(), name)?;
             for prefix in &prefix_paths {
                 if packed.lookup(prefix)?.is_some() {
                     return Err(Error::AlreadyExists(shown(anchor, prefix)));
@@ -841,11 +842,12 @@ pub(super) fn read_loose_with_meta(
     Ok((Some(loose), Some(meta)))
 }
 
-/// `packed-refs` of the common directory, opened through its anchor without
-/// eager full-file materialization on sorted packed-refs files.
-fn packed_refs(common: &Anchor, hash: HashKind) -> Result<PackedRefs, Error> {
-    Ok(PackedRefs(super::update_ref::PackedStore::open(
-        common, hash,
+/// Validate apparent misses before a write can rely on them.
+fn packed_refs(common: &Anchor, hash: HashKind, name: &[u8]) -> Result<PackedRefs, Error> {
+    Ok(PackedRefs(super::update_ref::PackedStore::for_edits(
+        common,
+        hash,
+        std::iter::once(name),
     )?))
 }
 
@@ -1467,7 +1469,11 @@ impl Repository {
             }
             let mut packed_lock = self.inner.lock_ref(anchor, b"packed-refs")?;
             let hash = self.object_hash();
-            let packed = super::update_ref::PackedStore::open(anchor, hash)?;
+            let packed = super::update_ref::PackedStore::for_edits(
+                anchor,
+                hash,
+                edits.iter().map(|e| e.name.as_slice()),
+            )?;
             let mut staged = Vec::with_capacity(edits.len());
             let mut deletes = std::collections::BTreeSet::new();
             for edit in edits {
@@ -1538,6 +1544,12 @@ impl Repository {
             }
             super::failpoint("transport.refs-locked")?;
             publish_objects()?;
+            packed_lock.confirm_ownership()?;
+            if !packed.is_unchanged(anchor, packed_rewrite.as_ref())? {
+                return Err(TransportError::Protocol(
+                    "packed-refs changed during transport",
+                ));
+            }
             if packed_rewrite.is_some() {
                 packed_lock.publish_synced()?;
             }
@@ -2123,6 +2135,44 @@ fn verify_loose_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave14_transport_checks_packed_refs_after_object_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = crate::write::init(tmp.path(), &Default::default())?;
+        let path = tmp.path().join(".git/packed-refs");
+        let oid = ObjectId::from_hex(&[b'a'; 40])?;
+        let mut rows = String::from("# pack-refs with: sorted\n");
+        for i in 0..100 {
+            rows.push_str(&format!("{oid} refs/heads/r{i:03}\n"));
+        }
+        std::fs::write(&path, &rows)?;
+        let changed = rows.replacen("aaaa", "bbbb", 1);
+        let result = repo.publish_transport_refs(
+            &[crate::write::RefEdit {
+                name: b"refs/heads/r050".to_vec(),
+                action: crate::write::RefAction::Delete,
+                expected: RefExpectation::MustEqual(oid),
+            }],
+            false,
+            || {
+                std::fs::write(&path, &changed)?;
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(
+                result,
+                Err(crate::transport::Error::Protocol(
+                    "packed-refs changed during transport"
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, changed);
+        Ok(())
+    }
 
     #[test]
     fn atomic_images_must_fit_packed_ref_reader() -> Result<(), Box<dyn std::error::Error>> {

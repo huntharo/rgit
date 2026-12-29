@@ -423,6 +423,7 @@ class BenchCase:
     stdin_bytes: Optional[bytes] = None
     stdin_path: Optional[Path] = None
     prepare_trial: Optional[Callable[[Path], Path]] = None
+    verify_trial: Optional[Callable[[Path], bool]] = None
     # Shared fixture files that a trial must leave byte-identical.
     protected_paths: Tuple[Path, ...] = ()
 
@@ -483,6 +484,13 @@ def run_bench_case(
                         timeout=timeout,
                         hash_stdout=case.hash_stdout,
                     )
+                    # Check mutating postconditions outside the measured interval,
+                    # while the private trial directory still exists.
+                    if (case.verify_trial and not obs["timed_out"]
+                            and obs["rc"] in case.expected_rcs
+                            and not case.verify_trial(trial_dir)):
+                        obs["rc"] = 125
+                        obs["stderr_excerpt"] = "trial result failed verification"
                 finally:
                     # Restore even when the trial raised, so that the next
                     # case starts from the original shared files.
@@ -2297,6 +2305,19 @@ def run_synthetic_refs_group(
     run_setup([git_bin, "-C", str(del_repo), "pack-refs", "--all"])
     target_ref = f"refs/heads/r{del_n // 2:06d}"
 
+    expected_refs = "".join(
+        f"{name} {del_head}\n"
+        for name in ["refs/heads/main"] + [f"refs/heads/r{i:06d}" for i in range(del_n)]
+        if name != target_ref
+    ).encode()
+
+    def verify_packed_delete(trial: Path) -> bool:
+        refs = run_setup([
+            git_bin, "-C", str(trial), "for-each-ref", "--sort=refname",
+            "--format=%(refname) %(objectname)",
+        ])
+        return refs.stdout == expected_refs
+
     packed_del_cases = [
         BenchCase(
             case_id="syn_p1400_packed_delete",
@@ -2307,6 +2328,7 @@ def run_synthetic_refs_group(
             build_args=lambda b, d, ref=target_ref: [b, "-C", str(d), "update-ref", "-d", ref],
             mutating=True,
             prepare_trial=lambda tmp, s=del_repo: _copy_repo(s, tmp),
+            verify_trial=verify_packed_delete,
         ),
     ]
     _run_filtered_cases(

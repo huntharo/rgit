@@ -320,6 +320,11 @@ fn mega_renames_scaling_by_commit_count_n_2n_4n() -> Result {
             stats["rename_cache_hits"] >= commits as u64,
             "commits={commits}: expected persistent rename cache hits >= {commits}: {stats:?}"
         );
+        let candidates = stats["exact_candidate_visits"];
+        assert!(
+            candidates >= 24 && candidates <= 30 + 4 * commits as u64,
+            "non-incremental pairing: {stats:?}"
+        );
         tree_reads.push(stats["tree_reads"]);
     }
 
@@ -491,6 +496,154 @@ fn mega_renames_directory_policies_conflicts_empty_and_update_refs_parity() -> R
         git(rgit_dir.path(), &["rev-parse", "mid-stack^{tree}"])?.stdout,
         git(git_dir.path(), &["rev-parse", "mid-stack^{tree}"])?.stdout,
         "stacked ref mid-stack tree mismatch"
+    );
+    Ok(())
+}
+
+fn snapshot(root: &Path, subject: &str) -> Result {
+    git(root, &["add", "-A"])?;
+    git(root, &["commit", "-qm", subject])?;
+    Ok(())
+}
+
+#[test]
+fn right_rename_reads_and_unique_names_precede_matrix_limit() -> Result {
+    for directory_policy in ["false", "true"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init_repo(root, "sha1", "files")?;
+        git(root, &["config", "merge.renameLimit", "1"])?;
+        git(
+            root,
+            &["config", "merge.directoryRenames", directory_policy],
+        )?;
+        fs::create_dir_all(root.join("old/sub"))?;
+        let body = |name: &str| (0..30).map(|i| format!("{name} {i}\n")).collect::<String>();
+        for name in ["a", "b"] {
+            fs::write(root.join("old/sub").join(name), body(name))?;
+        }
+        snapshot(root, "base")?;
+        git(root, &["branch", "base"])?;
+        git(root, &["checkout", "-qb", "topic"])?;
+        fs::rename(root.join("old"), root.join("new"))?;
+        for name in ["a", "b"] {
+            fs::write(
+                root.join("new/sub").join(name),
+                format!("topic\n{}", body(name)),
+            )?;
+        }
+        snapshot(root, "move")?;
+        git(root, &["checkout", "-q", "main"])?;
+        for name in ["a", "b"] {
+            fs::write(
+                root.join("old/sub").join(name),
+                format!("{}upstream\n", body(name)),
+            )?;
+        }
+        snapshot(root, "upstream")?;
+        Repository::reset_rebase_rename_stats();
+        let repo = Repository::discover_integration(root)?;
+        let outcome = repo.rebase_with_options(
+            RebaseOptions {
+                upstream: Some(b"base"),
+                onto: Some(b"HEAD"),
+                branch: Some(b"topic"),
+                ..Default::default()
+            },
+            &commit_request(),
+        )?;
+        assert_eq!(outcome, HistoryOutcome::Complete);
+        for name in ["a", "b"] {
+            assert_eq!(
+                fs::read_to_string(root.join("new/sub").join(name))?,
+                format!("topic\n{}upstream\n", body(name))
+            );
+        }
+        if directory_policy == "false" {
+            let stats = Repository::rebase_rename_stats();
+            assert_eq!(stats["rename_blob_reads"], 4, "{stats:?}");
+            assert_eq!(stats["worktree_checkouts"], 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn directory_rename_carries_upstream_addition_above_matching_subtree() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init_repo(root, "sha1", "files")?;
+    git(root, &["config", "merge.directoryRenames", "true"])?;
+    fs::create_dir_all(root.join("old/sub"))?;
+    fs::write(root.join("old/sub/a"), "content\n")?;
+    snapshot(root, "base")?;
+    git(root, &["branch", "base"])?;
+    git(root, &["checkout", "-qb", "topic"])?;
+    fs::rename(root.join("old"), root.join("new"))?;
+    snapshot(root, "move")?;
+    git(root, &["checkout", "-q", "main"])?;
+    fs::write(root.join("old/extra"), "upstream\n")?;
+    snapshot(root, "addition")?;
+    let repo = Repository::discover_integration(root)?;
+    let outcome = repo.rebase_with_options(
+        RebaseOptions {
+            upstream: Some(b"base"),
+            onto: Some(b"HEAD"),
+            branch: Some(b"topic"),
+            ..Default::default()
+        },
+        &commit_request(),
+    )?;
+    assert_eq!(outcome, HistoryOutcome::Complete);
+    assert_eq!(fs::read(root.join("new/extra"))?, b"upstream\n");
+    assert!(!root.join("old/extra").exists());
+    Ok(())
+}
+
+#[test]
+fn competing_rename_sources_choose_higher_similarity_after_clean_pick() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init_repo(root, "sha1", "files")?;
+    let body = |n| {
+        (0..20)
+            .map(|i| format!("{} {i:02}\n", if i < n { "same" } else { "diff" }))
+            .collect::<String>()
+    };
+    for (path, n) in [("a", 12), ("b", 18)] {
+        fs::write(root.join(path), body(n))?;
+    }
+    snapshot(root, "base")?;
+    git(root, &["branch", "base"])?;
+    git(root, &["checkout", "-qb", "topic"])?;
+    fs::write(root.join("prefix"), "prefix\n")?;
+    snapshot(root, "prefix")?;
+    for (path, n) in [("a", 12), ("b", 18)] {
+        fs::write(root.join(path), format!("edit {path}\n{}", body(n)))?;
+    }
+    snapshot(root, "edit both")?;
+    git(root, &["checkout", "-q", "main"])?;
+    git(root, &["rm", "a", "b"])?;
+    fs::write(root.join("c"), body(20))?;
+    snapshot(root, "rename b")?;
+    let repo = Repository::discover_integration(root)?;
+    let outcome = repo.rebase_with_options(
+        RebaseOptions {
+            upstream: Some(b"base"),
+            onto: Some(b"HEAD"),
+            branch: Some(b"topic"),
+            ..Default::default()
+        },
+        &commit_request(),
+    )?;
+    assert!(matches!(outcome, HistoryOutcome::Conflicted(_)));
+    assert_eq!(
+        fs::read_to_string(root.join("c"))?,
+        format!("edit b\n{}", body(20))
+    );
+    assert_eq!(
+        git(root, &["diff", "--name-only", "--diff-filter=U"])?.stdout,
+        b"a\n"
     );
     Ok(())
 }

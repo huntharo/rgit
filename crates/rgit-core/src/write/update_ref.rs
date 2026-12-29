@@ -816,7 +816,8 @@ impl Repository {
         // Names are checked against the refs that exist before the batch,
         // before any path below a conflicting name is touched. The
         // compare-and-swap under the locks below still guards publication.
-        let unlocked_packed = PackedStore::open(&anchors.common, hash)?;
+        let unlocked_packed =
+            PackedStore::for_edits(&anchors.common, hash, edits.keys().map(Vec::as_slice))?;
         let mut avail_ctx = (&mut dirs, &mut loose_meta_cache);
         check_name_availability(
             &names.iter().map(Vec::as_slice).collect::<Vec<_>>(),
@@ -887,7 +888,7 @@ impl Repository {
         let packed = if unlocked_packed.matches_meta(&anchors.common)? {
             unlocked_packed
         } else {
-            PackedStore::open(&anchors.common, hash)?
+            PackedStore::for_edits(&anchors.common, hash, edits.keys().map(Vec::as_slice))?
         };
         // Materialize every ref parent directory once per unique directory and
         // cache existing log parent directories before freezing `dirs` so every
@@ -1221,7 +1222,36 @@ pub(super) enum PackedStore {
 impl PackedStore {
     const LARGE_THRESHOLD: usize = 4096;
 
+    pub(super) fn for_edits<'a>(
+        common: &Anchor,
+        hash: HashKind,
+        names: impl ExactSizeIterator<Item = &'a [u8]>,
+    ) -> Result<Self, Error> {
+        // Dense batches should pay for one parse, not thousands of probes.
+        if names.len() > 16 {
+            return Self::open_inner(common, hash, false);
+        }
+        let store = Self::open(common, hash)?;
+        if let Self::Sorted(sorted) = &store {
+            for name in names {
+                // A stale sorted header cannot prove absence. Before checking
+                // availability for a new name, index all rows (including
+                // potential ancestor and descendant conflicts).
+                if !is_per_worktree_ref(name) && sorted.value(name)?.is_none() {
+                    sorted.ensure_fallback()?;
+                    sorted.record_cache.borrow_mut().clear();
+                    break;
+                }
+            }
+        }
+        Ok(store)
+    }
+
     pub(super) fn open(common: &Anchor, hash: HashKind) -> Result<Self, Error> {
+        Self::open_inner(common, hash, true)
+    }
+
+    fn open_inner(common: &Anchor, hash: HashKind, probe: bool) -> Result<Self, Error> {
         let Some(meta) = common.lstat(PACKED)? else {
             return Ok(Self::Empty);
         };
@@ -1254,7 +1284,7 @@ impl PackedStore {
                 meta: open_meta,
             });
         }
-        if let Some(first) = detect_sorted_header(&mut file, len)? {
+        if probe && let Some(first) = detect_sorted_header(&mut file, len)? {
             return Ok(Self::Sorted(SortedPackedFile {
                 file: RefCell::new(file),
                 first,
@@ -1360,7 +1390,26 @@ impl PackedStore {
                 }
                 Ok(stream_matches_bytes(&mut file, raw)?)
             }
-            Self::Sorted(sorted) => Ok(common.lstat(PACKED)? == Some(sorted.meta)),
+            Self::Sorted(sorted) => {
+                if common.lstat(PACKED)? != Some(sorted.meta) {
+                    return Ok(false);
+                }
+                if let Some(index) = sorted.fallback.borrow().as_ref() {
+                    let (mut file, meta) = common.open_read(PACKED)?;
+                    return Ok(
+                        meta == sorted.meta && stream_matches_bytes(&mut file, &index.bytes)?
+                    );
+                }
+                // Windows creation time does not track writes. Verify guarded
+                // values from a fresh handle even if length and mtime match.
+                let fresh = Self::open(common, sorted.hash)?;
+                for (name, old) in sorted.record_cache.borrow().iter() {
+                    if fresh.value(name)? != old.as_ref().map(|(oid, _)| *oid) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             Self::Large { index, meta } => {
                 if common.lstat(PACKED)? != Some(*meta) {
                     return Ok(false);
@@ -2467,4 +2516,26 @@ fn normalize(
         return Err(symbolic_conflict(name));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn wave14_packed_fingerprint_checks_content_with_matching_metadata() -> Result<(), Error> {
+    let tmp = tempfile::tempdir()?;
+    let common = Anchor::open(tmp.path(), crate::fsx::Root::CommonDir)?;
+    let bytes = b"# pack-refs with: sorted\n";
+    std::fs::write(tmp.path().join("packed-refs"), bytes)?;
+    let meta = common
+        .lstat(PACKED)?
+        .ok_or(Error::Injected("fixture missing"))?;
+    let mut fp = PackedRewriteFingerprint {
+        meta,
+        len: bytes.len(),
+        crc32: crc32fast::hash(bytes),
+    };
+    let store = PackedStore::Empty;
+    assert!(store.is_unchanged(&common, Some(&fp))?);
+    fp.crc32 ^= 1;
+    assert!(!store.is_unchanged(&common, Some(&fp))?);
+    Ok(())
 }

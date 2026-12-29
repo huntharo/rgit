@@ -243,3 +243,22 @@ fn unchanged_prefix_uses_changed_path_graph() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn structure_matches_git_empty_tree_accounting() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        git(root, &["commit", "--allow-empty", "-qm", "empty"])?;
+        for packed in [false, true] {
+            if packed {
+                git(root, &["repack", "-adq"])?;
+            }
+            let stats = Repository::discover_integration(root)?.repository_structure()?;
+            assert_eq!(stats.counts[1], 1);
+            assert_eq!(stats.disk[1], 0, "{hash} packed={packed}");
+        }
+    }
+    Ok(())
+}

@@ -2458,6 +2458,7 @@ impl Repository {
                     reader.expect_long_walk();
                 }
                 let (kind, size, disk) = if id.is_empty_tree() {
+                    // Git 2.56.1 reports zero even for a stored canonical empty tree.
                     (ObjectKind::Tree, 0, 0)
                 } else {
                     let (kind, size) = reader.read_header(id.oid())?;

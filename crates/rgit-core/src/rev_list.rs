@@ -2726,7 +2726,10 @@ impl Repository {
             };
             for name in std::iter::once(left).chain(right) {
                 let name = if name.is_empty() { b"HEAD" } else { name };
-                match self.resolve(BStr::new(name)) {
+                match self
+                    .expand_revision(name)
+                    .and_then(|expr| self.resolve(BStr::new(&expr)))
+                {
                     Ok(_) => (),
                     Err(Error::MissingObject(_)) => continue 'args,
                     Err(Error::Store(e))

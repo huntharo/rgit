@@ -1269,12 +1269,12 @@ pub fn run(
                 let mode = crate::diff_cli::Dirstat::parse(params)?;
                 diff = HistoryDiff::Dirstat {
                     mode: mode.mode(),
-                    stat: args.mode.stat,
+                    stat: stats,
                     patch: matches!(diff, HistoryDiff::Patch | HistoryDiff::StatPatch),
                 };
                 format.dirstat = Some(Box::new(pretty::LogDirstat {
                     mode,
-                    show_stat: args.mode.stat,
+                    show_stat: stats,
                 }));
             }
             use rgit_core::log_show::MergeDiff;

@@ -97,6 +97,7 @@ pub(super) struct RefUpdates {
 
 #[derive(Default)]
 pub(super) struct RebaseSettings {
+    pub detaching: Option<Head>,
     pub fix_whitespace: bool,
     pub trailers: Vec<Vec<u8>>,
     pub autostash: Option<Oid>,
@@ -294,6 +295,10 @@ impl State {
             )
             .as_bytes(),
         );
+        if let Some(head) = &self.rebase.detaching {
+            raw.extend_from_slice(b"detaching ");
+            raw.extend_from_slice(&head.encode()?);
+        }
         let (phase, tree, result) = match self.phase {
             Phase::Ready => (b"ready".as_slice(), None, None),
             Phase::Applying(tree) => (b"applying".as_slice(), Some(tree), None),
@@ -492,7 +497,33 @@ impl State {
         if count > MAX_COMMITS || position > count || fields.next().is_some() {
             return Err(invalid().into());
         }
-        let phase = chunks.next().ok_or_else(invalid)?;
+        let mut phase = chunks.next().ok_or_else(invalid)?;
+        let detaching = if let Some(head) = phase.strip_prefix(b"detaching ") {
+            phase = chunks.next().ok_or_else(invalid)?;
+            let previous = match head.strip_prefix(b"ref: ") {
+                Some(name) if name.starts_with(b"refs/heads/") => {
+                    rgit_kernel::refname::validate_refname(name)?;
+                    Head::Branch(name.to_vec())
+                }
+                Some(_) => return Err(invalid().into()),
+                None if parse_oid(hash, head)? == current => Head::Detached(current),
+                _ => return Err(invalid().into()),
+            };
+            if kind != HistoryKind::Rebase
+                || position != 0
+                || phase != b"ready"
+                || (if previous == original_head {
+                    current != original
+                } else {
+                    Some(current) != onto
+                })
+            {
+                return Err(invalid().into());
+            }
+            Some(previous)
+        } else {
+            None
+        };
         let tree = optional_oid(hash, chunks.next().ok_or_else(invalid)?)?;
         let result = optional_oid(hash, chunks.next().ok_or_else(invalid)?)?;
         let phase = match (phase, tree, result) {
@@ -669,7 +700,10 @@ impl State {
         } else {
             None
         };
-        let mut rebase = RebaseSettings::default();
+        let mut rebase = RebaseSettings {
+            detaching,
+            ..Default::default()
+        };
         if has_settings {
             if kind != HistoryKind::Rebase || version < 4 {
                 return Err(invalid().into());

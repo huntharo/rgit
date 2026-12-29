@@ -37,6 +37,7 @@ const MAX_TREE_DEPTH: usize = 128;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RebaseRenameStats {
     pub tree_reads: u64,
+    pub exact_candidate_visits: u64,
     pub rename_blob_reads: u64,
     pub rename_index_builds: u64,
     pub exact_subtree_matches: u64,
@@ -49,6 +50,7 @@ pub(crate) struct RebaseRenameStats {
 thread_local! {
     static STATS: Cell<RebaseRenameStats> = const { Cell::new(RebaseRenameStats {
         tree_reads: 0,
+        exact_candidate_visits: 0,
         rename_blob_reads: 0,
         rename_index_builds: 0,
         exact_subtree_matches: 0,
@@ -93,6 +95,7 @@ pub(super) struct TreeCache<'a> {
     hash: HashKind,
     trees: BTreeMap<Oid, Arc<Vec<CachedEntry>>>,
     pending_trees: BTreeMap<Oid, Vec<u8>>,
+    installed_trees: Vec<Oid>,
     loose_trees: BTreeSet<Oid>,
     subtree_leaf_counts: BTreeMap<Oid, usize>,
 }
@@ -104,6 +107,7 @@ impl<'a> TreeCache<'a> {
             hash,
             trees: BTreeMap::new(),
             pending_trees: BTreeMap::new(),
+            installed_trees: Vec::new(),
             loose_trees: BTreeSet::new(),
             subtree_leaf_counts: BTreeMap::new(),
         }
@@ -111,6 +115,19 @@ impl<'a> TreeCache<'a> {
 
     pub(super) fn loose_read_trees(&self) -> &BTreeSet<Oid> {
         &self.loose_trees
+    }
+
+    pub(super) fn installed(&mut self) {
+        // Keep the current generated trees hot for the next pick. Older
+        // versions are durable and no longer need a decoded copy per pick.
+        for oid in self.installed_trees.drain(..) {
+            if !self.pending_trees.contains_key(&oid) {
+                self.trees.remove(&oid);
+            }
+        }
+        self.installed_trees
+            .extend(self.pending_trees.keys().copied());
+        self.pending_trees.clear();
     }
 
     pub(super) fn clear_loose_read_trees(&mut self) {
@@ -500,6 +517,9 @@ impl<'a> TreeCache<'a> {
                 let empty = Vec::new();
                 let oid = hash_object(self.hash, ObjectKind::Tree, &empty)?.oid();
                 self.pending_trees.insert(oid, empty.clone());
+                if self.trees.len() >= MAX_TREE_CACHE_ENTRIES {
+                    self.trees.clear();
+                }
                 self.trees.insert(oid, Arc::new(Vec::new()));
                 created.push((oid, empty));
                 oid
@@ -586,6 +606,9 @@ impl<'a> TreeCache<'a> {
             })
             .collect();
         self.pending_trees.insert(oid, bytes.clone());
+        if self.trees.len() >= MAX_TREE_CACHE_ENTRIES {
+            self.trees.clear();
+        }
         self.trees.insert(oid, Arc::new(cached));
         created.push((oid, bytes));
         Ok(Some(oid))
@@ -699,6 +722,9 @@ pub(super) struct LeftRenameCache {
     /// Reverse index of `exact_pairs`: `new_path -> old_path`.
     exact_pairs_rev: BTreeMap<Vec<u8>, Vec<u8>>,
     /// Unmatched removed leaves (candidates for lazy inexact rename).
+    sources: BTreeMap<(Oid, u32), BTreeSet<Vec<u8>>>,
+    destinations: BTreeMap<(Oid, u32), BTreeSet<Vec<u8>>>,
+    dirty_content: BTreeSet<(Oid, u32)>,
     unmatched_removed: BTreeMap<Vec<u8>, Leaf>,
     /// Unmatched added leaves (candidates for lazy inexact rename).
     unmatched_added: BTreeMap<Vec<u8>, Leaf>,
@@ -756,6 +782,9 @@ impl LeftRenameCache {
             added_leaves: BTreeMap::new(),
             exact_pairs: BTreeMap::new(),
             exact_pairs_rev: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            destinations: BTreeMap::new(),
+            dirty_content: BTreeSet::new(),
             unmatched_removed: BTreeMap::new(),
             unmatched_added: BTreeMap::new(),
             unmatched_rem_by_base: HashMap::new(),
@@ -883,8 +912,14 @@ impl LeftRenameCache {
             }
         }
 
-        this.removed_leaves = rem_leaves;
-        this.added_leaves = add_leaves;
+        for (path, leaf) in rem_leaves {
+            this.removed_leaves.insert(path.clone(), leaf);
+            this.insert_unmatched_removed(path, leaf);
+        }
+        for (path, leaf) in add_leaves {
+            this.added_leaves.insert(path.clone(), leaf);
+            this.insert_unmatched_added(path, leaf);
+        }
 
         // Exact blob-OID pairing on the remaining leaves (non-gitlink).
         this.pair_exact_remaining();
@@ -1015,11 +1050,21 @@ impl LeftRenameCache {
             .entry(basename(&path).to_vec())
             .or_default()
             .insert(path.clone());
+        let key = (leaf.oid, leaf.mode & 0o170000);
+        self.dirty_content.insert(key);
+        self.sources.entry(key).or_default().insert(path.clone());
         self.unmatched_removed.insert(path, leaf);
     }
 
     fn remove_unmatched_removed(&mut self, path: &[u8]) {
-        if self.unmatched_removed.remove(path).is_some() {
+        if let Some(leaf) = self.unmatched_removed.remove(path) {
+            let key = (leaf.oid, leaf.mode & 0o170000);
+            if let Some(paths) = self.sources.get_mut(&key) {
+                paths.remove(path);
+                if paths.is_empty() {
+                    self.sources.remove(&key);
+                }
+            }
             let base = basename(path);
             if let Some(set) = self.unmatched_rem_by_base.get_mut(base) {
                 set.remove(path);
@@ -1038,11 +1083,24 @@ impl LeftRenameCache {
             .entry(basename(&path).to_vec())
             .or_default()
             .insert(path.clone());
+        let key = (leaf.oid, leaf.mode & 0o170000);
+        self.dirty_content.insert(key);
+        self.destinations
+            .entry(key)
+            .or_default()
+            .insert(path.clone());
         self.unmatched_added.insert(path, leaf);
     }
 
     fn remove_unmatched_added(&mut self, path: &[u8]) {
-        if self.unmatched_added.remove(path).is_some() {
+        if let Some(leaf) = self.unmatched_added.remove(path) {
+            let key = (leaf.oid, leaf.mode & 0o170000);
+            if let Some(paths) = self.destinations.get_mut(&key) {
+                paths.remove(path);
+                if paths.is_empty() {
+                    self.destinations.remove(&key);
+                }
+            }
             let base = basename(path);
             if let Some(set) = self.unmatched_add_by_base.get_mut(base) {
                 set.remove(path);
@@ -1056,84 +1114,42 @@ impl LeftRenameCache {
     /// Pair exact `(blob_oid, file_type)` matches across `removed_leaves` and `added_leaves`
     /// that are not yet paired, preferring same-basename then path order.
     fn pair_exact_remaining(&mut self) {
-        let mut by_content: BTreeMap<(Oid, u32), VecDeque<Vec<u8>>> = BTreeMap::new();
-        let mut by_content_base: BTreeMap<(Oid, u32, Vec<u8>), VecDeque<Vec<u8>>> = BTreeMap::new();
-
-        for (path, &leaf) in &self.removed_leaves {
-            if leaf.mode == GITLINK_MODE || self.exact_pairs.contains_key(path) {
+        // Existing pairs cannot participate until an endpoint is evicted.
+        // Revisit only content buckets that gained a candidate.
+        for key in std::mem::take(&mut self.dirty_content) {
+            let (Some(sources), Some(destinations)) =
+                (self.sources.get(&key), self.destinations.get(&key))
+            else {
                 continue;
+            };
+            let mut by_name: BTreeMap<&[u8], VecDeque<&Vec<u8>>> = BTreeMap::new();
+            for from in sources {
+                by_name.entry(basename(from)).or_default().push_back(from);
             }
-            let ftype = leaf.mode & 0o170000;
-            by_content
-                .entry((leaf.oid, ftype))
-                .or_default()
-                .push_back(path.clone());
-            by_content_base
-                .entry((leaf.oid, ftype, basename(path).to_vec()))
-                .or_default()
-                .push_back(path.clone());
-        }
-
-        let mut used_sources = BTreeSet::new();
-        let mut new_pairs = Vec::new();
-        let mut new_unmatched_add = Vec::new();
-
-        for (to, &leaf) in &self.added_leaves {
-            if leaf.mode == GITLINK_MODE || self.exact_pairs_rev.contains_key(to) {
-                continue;
-            }
-            let ftype = leaf.mode & 0o170000;
-            let mut source = None;
-            if let Some(queue) = by_content_base.get_mut(&(leaf.oid, ftype, basename(to).to_vec()))
-            {
-                while let Some(cand) = queue.pop_front() {
-                    if !used_sources.contains(&cand) {
-                        source = Some(cand);
-                        break;
+            let mut available = sources.iter().collect::<BTreeSet<_>>();
+            let mut pairs = Vec::new();
+            for to in destinations {
+                let preferred = by_name.get_mut(basename(to)).and_then(|queue| {
+                    while let Some(candidate) = queue.pop_front() {
+                        if available.remove(candidate) {
+                            return Some(candidate);
+                        }
                     }
-                }
+                    None
+                });
+                let Some(from) = preferred.or_else(|| available.pop_first()) else {
+                    break;
+                };
+                pairs.push((from.clone(), to.clone()));
             }
-            if source.is_none()
-                && let Some(queue) = by_content.get_mut(&(leaf.oid, ftype))
-            {
-                while let Some(cand) = queue.pop_front() {
-                    if !used_sources.contains(&cand) {
-                        source = Some(cand);
-                        break;
-                    }
-                }
+            record_stat(|s| s.exact_candidate_visits += (sources.len() + pairs.len()) as u64);
+            for (from, to) in pairs {
+                self.remove_unmatched_removed(&from);
+                self.remove_unmatched_added(&to);
+                self.add_leaf_votes(&from, &to);
+                self.exact_pairs_rev.insert(to.clone(), from.clone());
+                self.exact_pairs.insert(from, to);
             }
-            if let Some(from) = source {
-                used_sources.insert(from.clone());
-                new_pairs.push((from, to.clone()));
-            } else {
-                new_unmatched_add.push((to.clone(), leaf));
-            }
-        }
-
-        let new_unmatched_rem: Vec<_> = self
-            .removed_leaves
-            .iter()
-            .filter(|(p, leaf)| {
-                leaf.mode != GITLINK_MODE
-                    && !self.exact_pairs.contains_key(*p)
-                    && !used_sources.contains(*p)
-            })
-            .map(|(p, &leaf)| (p.clone(), leaf))
-            .collect();
-
-        for (from, to) in new_pairs {
-            self.remove_unmatched_removed(&from);
-            self.remove_unmatched_added(&to);
-            self.add_leaf_votes(&from, &to);
-            self.exact_pairs_rev.insert(to.clone(), from.clone());
-            self.exact_pairs.insert(from, to);
-        }
-        for (path, leaf) in new_unmatched_rem {
-            self.insert_unmatched_removed(path, leaf);
-        }
-        for (path, leaf) in new_unmatched_add {
-            self.insert_unmatched_added(path, leaf);
         }
     }
 
@@ -1663,9 +1679,11 @@ impl LeftRenameCache {
             match (b, o) {
                 (Some(leaf), None) => {
                     self.removed_leaves.insert(p.clone(), leaf);
+                    self.insert_unmatched_removed(p.clone(), leaf);
                 }
                 (None, Some(leaf)) => {
                     self.added_leaves.insert(p.clone(), leaf);
+                    self.insert_unmatched_added(p.clone(), leaf);
                 }
                 _ => {}
             }
@@ -1717,11 +1735,6 @@ pub(super) enum StepOutcome {
         blobs: Blobs,
         right_delta: FlatDelta,
     },
-    Conflicted {
-        edits: BTreeMap<Vec<u8>, Option<Leaf>>,
-        stages: BTreeMap<Vec<u8>, Stages>,
-        blobs: Blobs,
-    },
     Fallback,
 }
 
@@ -1750,6 +1763,21 @@ pub(super) fn merge_pick_step(
     else {
         return Ok(StepOutcome::Fallback);
     };
+
+    // The single-source shortcut cannot arbitrate competing similarity scores.
+    if left_cache.threshold > 0
+        && left_cache.threshold < 100
+        && !left_cache.unmatched_added.is_empty()
+        && right_delta
+            .modified
+            .keys()
+            .chain(right_delta.removed.keys())
+            .filter(|p| left_cache.unmatched_removed.contains_key(*p))
+            .nth(1)
+            .is_some()
+    {
+        return Ok(StepOutcome::Fallback);
+    }
 
     // 1. Resolve relevant left-side (`base -> ours`) renames for touched paths.
     let mut step_renames = Renames::default();
@@ -1811,8 +1839,7 @@ pub(super) fn merge_pick_step(
             let mut right_emptied = false;
             if left_cache.dir_policy != Policy::Disabled {
                 let mut checked_dirs = BTreeSet::new();
-                for path in right_delta.removed.keys() {
-                    let dir = parent(path);
+                for dir in right_delta.removed.keys().flat_map(|path| parents(path)) {
                     if !dir.is_empty()
                         && checked_dirs.insert(dir)
                         && !cache.has_dir(theirs_tree, dir)?
@@ -1844,7 +1871,10 @@ pub(super) fn merge_pick_step(
                 &add_refs,
                 100,
                 |_| true,
-                |e| cache.read_blob(e.id.oid()),
+                |e| {
+                    record_stat(|s| s.rename_blob_reads += 1);
+                    cache.read_blob(e.id.oid())
+                },
             )?;
             if left_cache.threshold < 100 {
                 let used: BTreeSet<&Vec<u8>> = pairs.values().map(|p| &p.from).collect();
@@ -1869,7 +1899,10 @@ pub(super) fn merge_pick_step(
                         left_cache.threshold,
                         crate::rename::Mode::Renames,
                         &mut limit,
-                        |e| cache.read_blob(e.id.oid()),
+                        |e| {
+                            record_stat(|s| s.rename_blob_reads += 1);
+                            cache.read_blob(e.id.oid())
+                        },
                     )?;
                     pairs.extend(more);
                 }
@@ -2311,10 +2344,6 @@ pub(super) fn merge_pick_step(
             right_delta,
         })
     } else {
-        Ok(StepOutcome::Conflicted {
-            edits,
-            stages: stages_map,
-            blobs: new_blobs,
-        })
+        Ok(StepOutcome::Fallback)
     }
 }

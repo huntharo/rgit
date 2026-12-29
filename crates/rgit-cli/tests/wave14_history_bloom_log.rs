@@ -57,6 +57,9 @@ fn literal_history_and_follow_stat_cross_split_layers() -> Result {
             &["rev-list", "-3", "HEAD", "--", "tools/a", "tools/c"],
         )?;
         same(root, &["log", "--numstat"])?;
+        same(root, &["log", "--numstat", "--dirstat"])?;
+        same(root, &["rev-list", "--ignore-missing", ":/first"])?;
+        same(root, &["rev-list", "--ignore-missing", "HEAD@{1}..HEAD"])?;
         same(root, &["log", "--numstat", "--follow", "--", "tools/c"])?;
         same(root, &["log", "--numstat", "-p", "-1"])?;
         same(root, &["log", "--raw"])?;
@@ -111,6 +114,7 @@ fn combined_raw_includes_all_parent_modes_and_ids() -> Result {
             )?;
             same(root, &["log", "--raw", flag, "--merges"])?;
         }
+        same(root, &["log", "--raw", "-m", "--merges"])?;
         same(
             root,
             &[

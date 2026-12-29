@@ -488,6 +488,7 @@ impl Repository {
         let s = ort::stats();
         BTreeMap::from([
             ("tree_reads", s.tree_reads),
+            ("exact_candidate_visits", s.exact_candidate_visits),
             ("rename_blob_reads", s.rename_blob_reads),
             ("rename_index_builds", s.rename_index_builds),
             ("exact_subtree_matches", s.exact_subtree_matches),
@@ -1433,6 +1434,36 @@ impl Repository {
             history.validate_shallow_merge(&state)?;
         }
         if kind == HistoryKind::Rebase {
+            if let Head::Branch(name) = &state.original_head {
+                history.local.require_unused(name, true)?;
+            }
+            if let Some(previous) = state.rebase.detaching.take() {
+                let actual = history.local.head()?;
+                let detached = Head::Detached(state.current);
+                if actual != previous && actual != detached {
+                    return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
+                }
+                history.local.check_head(&actual, Some(state.current))?;
+                history.ensure_rebase_markers(&state)?;
+                // An explicit branch can batch only when we already started on onto.
+                // Otherwise resume the ordinary onto step on the original HEAD.
+                if previous != state.original_head {
+                    if actual != detached {
+                        history.move_head(
+                            &actual,
+                            state.current,
+                            &detached,
+                            state.current,
+                            None,
+                        )?;
+                    }
+                    state.position = 1;
+                    state.rewrites = Some(vec![None]);
+                } else if actual != previous {
+                    history.move_head(&actual, state.current, &previous, state.current, None)?;
+                }
+                history.write_state(&state)?;
+            }
             if matches!(state.phase, Phase::Stopped(_) | Phase::Paused(_)) {
                 let dir = history.local.git.sub(REBASE)?;
                 if read(&dir, b"orig-head", LIMIT)? != Some(direct(state.original)?) {
@@ -2926,22 +2957,15 @@ impl<'a> History<'a> {
     }
 
     fn can_fast_rebase(&self, state: &State) -> bool {
-        if state.kind != HistoryKind::Rebase
-            || self.sparse.is_some()
-            || state.root_replay
-            || state.interactive.is_some()
-            || !state.actions.is_empty()
-            || state.rebase.fix_whitespace
-            || !state.rebase.subtree.is_empty()
-            || state.strategy.renormalize
-            || state.todo.len() < 2
-        {
-            return false;
-        }
-        if is_per_step_failpoint() {
-            return false;
-        }
-        true
+        state.kind == HistoryKind::Rebase
+            && self.sparse.is_none()
+            && !state.root_replay
+            && state.interactive.is_none()
+            && state.actions.is_empty()
+            && !state.rebase.fix_whitespace
+            && state.rebase.subtree.is_empty()
+            && !state.strategy.renormalize
+            && state.todo.len() >= 2
     }
 
     fn write_in_memory_commit(
@@ -2975,30 +2999,9 @@ impl<'a> History<'a> {
         start_head: &Head,
         start_tip: Oid,
     ) -> Result<Option<HistoryOutcome>, Error> {
-        enum BatchResult {
-            Complete {
-                final_commit: Oid,
-                final_tree: Oid,
-                rewrites: Vec<Option<Oid>>,
-                last_rewritten: Option<Oid>,
-            },
-            Stopped {
-                pos: usize,
-                prev_commit: Oid,
-                worktree_tree: Oid,
-                stages: BTreeMap<Vec<u8>, Stages>,
-                blobs: Blobs,
-                message: Vec<u8>,
-                rewrites: Vec<Option<Oid>>,
-            },
-            Fallback {
-                pos: usize,
-                prev_commit: Oid,
-                prev_tree: Oid,
-                rewrites: Vec<Option<Oid>>,
-            },
+        if start_head != &state.original_head && Some(start_tip) != state.onto {
+            return Ok(None);
         }
-
         // Preflight identity, reflog signature, and state before any lock or write.
         self.require_commit_identity()?;
         if self.will_log_ref(start_head, &state.original_head)? {
@@ -3010,6 +3013,7 @@ impl<'a> History<'a> {
         if start_head != &state.original_head
             && let Head::Branch(name) = &state.original_head
         {
+            self.local.require_unused(name, false)?;
             self.local.check_branch(name, Some(state.original))?;
         }
         self.preflight_state(state)?;
@@ -3022,10 +3026,9 @@ impl<'a> History<'a> {
         let start_tree = tree_id(&self.db, start_tip)?;
         let mut input = self.decode(&snapshot)?;
         let source_leaves = indexed_gitlinks(&input.entries, false)?;
-        if !self.checked_replay {
-            let expected_start = self.local.tree(Some(start_tip))?;
-            self.clean_index(&expected_start, &source_leaves)?;
-        }
+        let expected_start = self.local.tree(Some(start_tip))?;
+        self.clean_index(&expected_start, &source_leaves)?;
+        drop(expected_start);
 
         let mut cache = ort::TreeCache::new(&self.db, hash);
         let mut left_cache: Option<ort::LeftRenameCache> = None;
@@ -3035,7 +3038,6 @@ impl<'a> History<'a> {
         let mut batch_updates: BTreeMap<Oid, Oid> = BTreeMap::new();
         let mut last_rewritten: Option<Oid> = None;
         let mut known_trees: Vec<ObjectId> = vec![cur_tree.into()];
-        let mut batch_stop: Option<BatchResult> = None;
 
         for pos in 1..state.todo.len() {
             let target = state.todo[pos];
@@ -3096,62 +3098,7 @@ impl<'a> History<'a> {
                 (&base_label, &replay),
                 state.strategy,
             )? {
-                ort::StepOutcome::Fallback => {
-                    batch_stop = Some(BatchResult::Fallback {
-                        pos,
-                        prev_commit: cur_commit,
-                        prev_tree: cur_tree,
-                        rewrites: rewrites.clone(),
-                    });
-                    break;
-                }
-                ort::StepOutcome::Conflicted {
-                    edits,
-                    stages,
-                    blobs,
-                } => {
-                    // Persist conflict-marker blobs & worktree tree before names (ADR-0003).
-                    if !blobs.is_empty() {
-                        self.repo.install_prepared(
-                            &self.local.common,
-                            blobs.iter().map(|(&oid, data)| {
-                                (oid.into(), ObjectKind::Blob, data.as_slice())
-                            }),
-                        )?;
-                    }
-                    for s in stages.values() {
-                        for leaf in [s.base, s.ours, s.theirs].into_iter().flatten() {
-                            if leaf.mode != 0o160000 {
-                                self.local.sync_object(leaf.oid)?;
-                            }
-                        }
-                    }
-                    let (worktree_tree, new_trees) = cache.apply_leaf_edits(cur_tree, &edits)?;
-                    if !new_trees.is_empty() {
-                        self.repo.install_prepared(
-                            &self.local.common,
-                            new_trees.iter().map(|(oid, data)| {
-                                ((*oid).into(), ObjectKind::Tree, data.as_slice())
-                            }),
-                        )?;
-                        known_trees.extend(new_trees.iter().map(|(oid, _)| ObjectId::from(*oid)));
-                    }
-                    let loose = cache.loose_read_trees().clone();
-                    if !loose.is_empty() {
-                        self.local.sync_checkout_objects(loose)?;
-                        cache.clear_loose_read_trees();
-                    }
-                    batch_stop = Some(BatchResult::Stopped {
-                        pos,
-                        prev_commit: cur_commit,
-                        worktree_tree,
-                        stages,
-                        blobs,
-                        message: request.message,
-                        rewrites: rewrites.clone(),
-                    });
-                    break;
-                }
+                ort::StepOutcome::Fallback => return Ok(None),
                 ort::StepOutcome::Clean {
                     edits,
                     blobs,
@@ -3173,6 +3120,7 @@ impl<'a> History<'a> {
                                 ((*oid).into(), ObjectKind::Tree, data.as_slice())
                             }),
                         )?;
+                        cache.installed();
                         known_trees.extend(new_trees.iter().map(|(oid, _)| ObjectId::from(*oid)));
                     }
                     let loose = cache.loose_read_trees().clone();
@@ -3201,18 +3149,7 @@ impl<'a> History<'a> {
                                 &BTreeMap::new(),
                             )?;
                         }
-                        EmptyChoice::Stop => {
-                            batch_stop = Some(BatchResult::Stopped {
-                                pos,
-                                prev_commit: cur_commit,
-                                worktree_tree: cur_tree,
-                                stages: BTreeMap::new(),
-                                blobs: Blobs::new(),
-                                message: request.message,
-                                rewrites: rewrites.clone(),
-                            });
-                            break;
-                        }
+                        EmptyChoice::Stop => return Ok(None),
                         EmptyChoice::Keep => {
                             let new_commit =
                                 self.write_in_memory_commit(cur_commit, next_tree, &request)?;
@@ -3231,36 +3168,12 @@ impl<'a> History<'a> {
             }
         }
 
-        let batch = batch_stop.unwrap_or(BatchResult::Complete {
-            final_commit: cur_commit,
-            final_tree: cur_tree,
-            rewrites,
-            last_rewritten,
-        });
-
-        // With no completed picks there is no prefix to batch. Publish the
-        // onto commit through the ordinary journal before exposing a first
-        // conflict, so an interrupted move can resume the pending pick.
-        if let BatchResult::Fallback { pos: 1, .. } | BatchResult::Stopped { pos: 1, .. } = batch {
-            drop(guard);
+        // Publishing records the final pick's mapping. Stops and trailing
+        // drops need the ordinary per-pick journal, before any checkout.
+        if last_rewritten.is_none() || cur_commit == start_tip {
             return Ok(None);
         }
-
-        // Compute the SINGLE worktree & index transition from `start_tree`
-        // directly to the batch's target worktree tree!
-        let (target_tree, stop_stages, stop_blobs) = match &batch {
-            BatchResult::Complete { final_tree, .. } => {
-                (*final_tree, BTreeMap::new(), Blobs::new())
-            }
-            BatchResult::Stopped {
-                worktree_tree,
-                stages,
-                blobs,
-                ..
-            } => (*worktree_tree, stages.clone(), blobs.clone()),
-            BatchResult::Fallback { prev_tree, .. } => (*prev_tree, BTreeMap::new(), Blobs::new()),
-        };
-
+        let target_tree = cur_tree;
         let checkout_delta = cache.diff_trees_flat_all(start_tree, target_tree)?;
         let mut target_leaves = source_leaves.clone();
         let mut paths = BTreeSet::new();
@@ -3284,14 +3197,10 @@ impl<'a> History<'a> {
             )?;
         }
 
-        let mut plan_blobs = Images::default();
-        for (oid, data) in stop_blobs {
-            plan_blobs.save(&self.local.git, oid, &data)?;
-        }
         let plan = IntegrationPlan {
             worktree: target_leaves,
-            stages: stop_stages,
-            blobs: plan_blobs,
+            stages: BTreeMap::new(),
+            blobs: Images::default(),
         };
 
         let wt = self.local.workdir()?;
@@ -3360,44 +3269,23 @@ impl<'a> History<'a> {
         }
         discard((source_leaves, input));
 
-        // ADR-0003 publication sequence: write markers/journal, detach HEAD to
-        // start_tip (0 files touched), apply the single minimal checkout, then
-        // atomically publish index + journal and advance/finish!
-        let active_head = if start_head == &state.original_head {
-            self.write_state(state)?;
-            self.write_original(state.original)?;
-            self.start_rebase_markers(state)?;
-            if matches!(start_head, Head::Branch(_)) {
-                self.move_head(
-                    start_head,
-                    start_tip,
-                    &Head::Detached(start_tip),
-                    start_tip,
-                    None,
-                )?;
-            }
-            Head::Detached(start_tip)
-        } else {
-            if matches!(start_head, Head::Branch(_)) {
-                self.move_head(
-                    start_head,
-                    start_tip,
-                    &Head::Detached(start_tip),
-                    start_tip,
-                    None,
-                )?;
-            }
-            state.current = start_tip;
-            state.position = 1;
-            state.rewrites = Some(vec![None]);
-            self.write_state(state)?;
-            self.write_original(state.original)?;
-            self.start_rebase_markers(state)?;
-            Head::Detached(start_tip)
-        };
-
         let mut index_lock =
             LockFile::acquire_at(&self.local.git, b"index", crate::fsx::FsyncComponent::Index)?;
+        snapshot.confirm(&self.local.git)?;
+        checkout.confirm(wt)?;
+        // Record both identities before detaching. Recovery can observe
+        // either side of the atomic HEAD replacement.
+        state.current = start_tip;
+        state.rebase.detaching = Some(start_head.clone());
+        self.write_state(state)?;
+        self.write_original(state.original)?;
+        self.start_rebase_markers(state)?;
+        let active_head = Head::Detached(start_tip);
+        if start_head != &active_head {
+            self.move_head(start_head, start_tip, &active_head, start_tip, None)?;
+        }
+        failpoint("integration.rebase-detached")?;
+        state.rebase.detaching = None;
         let head_lock = self.local.store.lock_ref(&self.local.git, HEAD)?;
         let packed_guard = (!self.local.store.format().reftable)
             .then(|| {
@@ -3417,18 +3305,6 @@ impl<'a> History<'a> {
         }
         state.phase = Phase::Applying(target_tree);
         self.write_state(state)?;
-
-        if let BatchResult::Stopped {
-            pos,
-            ref message,
-            ref rewrites,
-            ..
-        } = batch
-        {
-            state.position = pos;
-            state.rewrites = Some(rewrites.clone());
-            self.stop_markers(state, message)?;
-        }
 
         head_lock.confirm_ownership()?;
         index_lock.confirm_ownership()?;
@@ -3455,144 +3331,22 @@ impl<'a> History<'a> {
             }
         };
 
-        let outcome = match batch {
-            BatchResult::Complete {
-                final_commit,
-                final_tree,
-                rewrites,
-                last_rewritten,
-            } => {
-                if last_rewritten.is_some() && final_commit != start_tip {
-                    state.position = state.todo.len() - 1;
-                    state.rewrites = Some(rewrites[..state.position].to_vec());
-                    apply_batch_updates(state);
-                    state.current = start_tip;
-                    state.phase = Phase::Publishing {
-                        worktree: final_tree,
-                        result: final_commit,
-                    };
-                    let journal = stage_file(&self.local.git, JOURNAL, &state.encode()?)?;
-                    snapshot.confirm(&self.local.git)?;
-                    index_lock.publish_synced()?;
-                    journal.publish_synced()?;
-                    drop(packed_guard);
-                    drop(head_lock);
-                    failpoint("integration.after-index")?;
-                    self.run(state)?
-                } else {
-                    state.position = state.todo.len();
-                    state.rewrites = Some(rewrites);
-                    apply_batch_updates(state);
-                    state.current = start_tip;
-                    state.phase = Phase::Ready;
-                    let journal = stage_file(&self.local.git, JOURNAL, &state.encode()?)?;
-                    snapshot.confirm(&self.local.git)?;
-                    index_lock.publish_synced()?;
-                    journal.publish_synced()?;
-                    drop(packed_guard);
-                    drop(head_lock);
-                    failpoint("integration.after-index")?;
-                    if final_commit != start_tip {
-                        self.move_head(
-                            &Head::Detached(start_tip),
-                            start_tip,
-                            &Head::Detached(final_commit),
-                            final_commit,
-                            None,
-                        )?;
-                        state.current = final_commit;
-                        self.write_state(state)?;
-                    }
-                    failpoint("integration.after-ref")?;
-                    self.finish(state)?;
-                    HistoryOutcome::Complete
-                }
-            }
-            BatchResult::Stopped {
-                pos,
-                prev_commit,
-                worktree_tree,
-                rewrites,
-                ..
-            } => {
-                state.position = pos;
-                state.rewrites = Some(rewrites);
-                apply_batch_updates(state);
-                state.current = start_tip;
-                state.phase = Phase::Stopped(worktree_tree);
-                let journal = stage_file(&self.local.git, JOURNAL, &state.encode()?)?;
-                snapshot.confirm(&self.local.git)?;
-                index_lock.publish_synced()?;
-                journal.publish_synced()?;
-                drop(packed_guard);
-                drop(head_lock);
-                if prev_commit != start_tip {
-                    self.move_head(
-                        &Head::Detached(start_tip),
-                        start_tip,
-                        &Head::Detached(prev_commit),
-                        prev_commit,
-                        None,
-                    )?;
-                    state.current = prev_commit;
-                    self.write_state(state)?;
-                }
-                failpoint("integration.stopped")?;
-                self.run(state)?
-            }
-            BatchResult::Fallback {
-                pos,
-                prev_commit,
-                prev_tree,
-                rewrites,
-            } => {
-                if prev_commit != start_tip
-                    && pos >= 2
-                    && rewrites.get(pos - 1).copied().flatten() == Some(prev_commit)
-                {
-                    state.position = pos - 1;
-                    state.rewrites = Some(rewrites[..pos - 1].to_vec());
-                    apply_batch_updates(state);
-                    state.current = start_tip;
-                    state.phase = Phase::Publishing {
-                        worktree: prev_tree,
-                        result: prev_commit,
-                    };
-                    let journal = stage_file(&self.local.git, JOURNAL, &state.encode()?)?;
-                    snapshot.confirm(&self.local.git)?;
-                    index_lock.publish_synced()?;
-                    journal.publish_synced()?;
-                    drop(packed_guard);
-                    drop(head_lock);
-                    self.run(state)?
-                } else {
-                    state.position = pos;
-                    state.rewrites = Some(rewrites);
-                    apply_batch_updates(state);
-                    state.current = start_tip;
-                    state.phase = Phase::Ready;
-                    let journal = stage_file(&self.local.git, JOURNAL, &state.encode()?)?;
-                    snapshot.confirm(&self.local.git)?;
-                    index_lock.publish_synced()?;
-                    journal.publish_synced()?;
-                    drop(packed_guard);
-                    drop(head_lock);
-                    if prev_commit != start_tip {
-                        self.move_head(
-                            &Head::Detached(start_tip),
-                            start_tip,
-                            &Head::Detached(prev_commit),
-                            prev_commit,
-                            None,
-                        )?;
-                        state.current = prev_commit;
-                        self.write_state(state)?;
-                    }
-                    self.run(state)?
-                }
-            }
+        state.position = state.todo.len() - 1;
+        state.rewrites = Some(rewrites[..state.position].to_vec());
+        apply_batch_updates(state);
+        state.current = start_tip;
+        state.phase = Phase::Publishing {
+            worktree: cur_tree,
+            result: cur_commit,
         };
-
+        let journal = stage_file(&self.local.git, JOURNAL, &state.encode()?)?;
+        snapshot.confirm(&self.local.git)?;
+        index_lock.publish_synced()?;
+        journal.publish_synced()?;
+        drop(packed_guard);
+        drop(head_lock);
+        failpoint("integration.after-index")?;
+        let outcome = self.run(state)?;
         drop(guard);
         if matches!(outcome, HistoryOutcome::Complete) {
             self.notify_completion(state)?;
@@ -5630,6 +5384,11 @@ impl<'a> History<'a> {
     }
 
     fn finish(&self, state: &State) -> Result<(), Error> {
+        if state.kind == HistoryKind::Rebase
+            && let Head::Branch(name) = &state.original_head
+        {
+            self.local.require_unused(name, true)?;
+        }
         if state.ref_updates().next().is_some() {
             let head = self.local.head()?;
             let current = self.local.head_oid(&head)?;
@@ -5945,25 +5704,6 @@ impl Error {
         let obstruction = cause.downcast_ref::<UntrackedMerge>()?;
         Some((&obstruction.path, obstruction.fast_forward))
     }
-}
-
-/// Per-step failpoints that specifically assert intermediate per-commit HEAD
-/// publication during a multi-commit rebase (e.g. `integration.rewrite-recorded`).
-#[cfg(all(feature = "failpoints", debug_assertions))]
-fn is_per_step_failpoint() -> bool {
-    let Some(spec) = std::env::var_os("RGIT_FAILPOINT") else {
-        return false;
-    };
-    let spec = spec.to_string_lossy();
-    let (point, _) = spec.split_once(':').unwrap_or((&spec, "abort"));
-    point == "integration.rewrite-recorded"
-        || point.starts_with("integration.autosquash-")
-        || point.starts_with("integration.interactive-")
-}
-
-#[cfg(not(all(feature = "failpoints", debug_assertions)))]
-fn is_per_step_failpoint() -> bool {
-    false
 }
 
 /// Free large collections of paths without making the caller wait.

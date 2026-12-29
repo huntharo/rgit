@@ -518,7 +518,7 @@ impl Midx {
 
     // The complete OOFF and LOFF chunks were checked at parse time.
     // Reuse the immutable bytes instead of expanding every pair to 16 bytes.
-    fn location(&self, row: usize) -> Result<(usize, u64), Error> {
+    pub(super) fn location(&self, row: usize) -> Result<(usize, u64), Error> {
         let offsets = &self.raw[self.locations.clone()];
         let slot = word(offsets, row * 8)? as usize;
         let value = word(offsets, row * 8 + 4)?;

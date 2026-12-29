@@ -183,7 +183,7 @@ fn scan_object_ids_skips_packs_and_matches_git_across_layouts() -> TestResult {
             }
         }
         // Add one loose blob directly so loose + packed + MIDX coexist.
-        run_git_stdin(&repo_dir, &["hash-object", "-w", "--stdin"], b"loose w14\n")?;
+        let loose_id = run_git_stdin(&repo_dir, &["hash-object", "-w", "--stdin"], b"loose w14\n")?;
 
         let check_layout = |label: &str, env_alt: Option<&Path>| -> TestResult {
             let mut cmd = git_cmd(&repo_dir);
@@ -249,6 +249,11 @@ fn scan_object_ids_skips_packs_and_matches_git_across_layouts() -> TestResult {
                 if ordered {
                     assert_eq!(got, expected, "{hash} {label} sorted mismatch");
                 } else {
+                    assert_eq!(
+                        got.first().map(String::as_str),
+                        Some(loose_id.trim()),
+                        "{label} loose first"
+                    );
                     let unique: BTreeSet<_> = got.iter().cloned().collect();
                     assert_eq!(
                         unique.len(),
@@ -297,6 +302,10 @@ fn scan_object_ids_skips_packs_and_matches_git_across_layouts() -> TestResult {
             .ok_or("missing idx")?;
         // Remove MIDX so the `.idx` is read directly.
         fs::remove_file(&midx_path)?;
+        if run_git(&repo_dir, &["multi-pack-index", "write", "--incremental"]).is_ok() {
+            check_layout("incremental-midx", None)?;
+            fs::remove_dir_all(pack_dir.join("multi-pack-index.d"))?;
+        }
         let mut idx_bytes = fs::read(&idx_path)?;
         let last = idx_bytes.len() - 1;
         idx_bytes[last] ^= 0xff;
@@ -421,6 +430,7 @@ fn streaming_packed_refs_delete_preserves_peels_cas_and_scaling() -> TestResult 
         let before_tamper = fs::read(&packed_path)?;
         let c1_hex = c1.to_string();
         let c2_hex = c2.to_string();
+        let mut changed = None;
         let tampered_err = repo.transact_refs(
             &[RefCommand::from(RefEdit {
                 name: b"refs/heads/r00101".to_vec(),
@@ -434,13 +444,58 @@ fn streaming_packed_refs_delete_preserves_peels_cas_and_scaling() -> TestResult 
                 let replacement = format!("{c1_hex} refs/heads/r00102\n");
                 assert_eq!(needle.len(), replacement.len());
                 text = text.replacen(&needle, &replacement, 1);
+                assert_ne!(text.as_bytes(), before_tamper);
                 fs::write(&tamper_path, text.as_bytes())?;
+                changed = Some(text);
                 Ok(true)
             },
         );
+        assert_eq!(
+            fs::read_to_string(&packed_path)?,
+            changed.ok_or("decide not reached")?
+        );
+        let err = tampered_err.err().ok_or("rogue edit must conflict")?;
         assert!(
-            tampered_err.is_err(),
-            "{hash}: rogue packed-refs edit during decide() must conflict"
+            err.to_string()
+                .contains("reference or lock changed: packed-refs"),
+            "{hash}: {err}"
+        );
+        // A prepared non-delete must recheck the guarded value even if
+        // the writer restores mtime and preserves the file length.
+        fs::write(&packed_path, &before_tamper)?;
+        let mtime = fs::metadata(&packed_path)?.modified()?;
+        let mut decided = false;
+        let err = repo
+            .transact_refs(
+                &[RefCommand::from(RefEdit {
+                    name: b"refs/heads/r00102".to_vec(),
+                    action: RefAction::Verify,
+                    expected: RefExpectation::MustEqual(c2),
+                })],
+                &test_log(b"verify"),
+                || {
+                    let text = fs::read_to_string(&packed_path)?.replacen(
+                        &format!("{c2_hex} refs/heads/r00102\n"),
+                        &format!("{c1_hex} refs/heads/r00102\n"),
+                        1,
+                    );
+                    fs::write(&packed_path, text)?;
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&packed_path)?
+                        .set_modified(mtime)?;
+                    decided = true;
+                    Ok(true)
+                },
+            )
+            .err()
+            .ok_or("stale verify")?;
+        assert!(
+            decided
+                && err
+                    .to_string()
+                    .contains("reference or lock changed: packed-refs"),
+            "{err}"
         );
         // Restore clean packed-refs and verify fsync policy under core.fsync=all.
         fs::write(&packed_path, &before_tamper)?;
@@ -508,6 +563,7 @@ fn packed_refs_n_2n_4n_work_count_scaling_probe() -> TestResult {
             &test_log(b"update"),
         )?;
         let upd_hp = hotpath_counters();
+        assert!(upd_hp.packed_refs_bytes > 0);
         update_bytes.push((n, file_len, upd_hp.packed_refs_bytes));
 
         // Probe 2: Single packed delete streams without 3x-4x full-file re-reads.
@@ -521,6 +577,7 @@ fn packed_refs_n_2n_4n_work_count_scaling_probe() -> TestResult {
             &test_log(b"delete"),
         )?;
         let del_hp = hotpath_counters();
+        assert!(del_hp.packed_refs_bytes >= file_len);
         delete_bytes.push((n, file_len, del_hp.packed_refs_bytes));
 
         assert!(
@@ -528,6 +585,39 @@ fn packed_refs_n_2n_4n_work_count_scaling_probe() -> TestResult {
             "n={n} file_len={file_len} read={} (should be <= 2*file_len + 256 KiB)",
             del_hp.packed_refs_bytes
         );
+        let dense: Vec<_> = (0..n / 10)
+            .map(|i| {
+                RefCommand::from(RefEdit {
+                    name: format!("refs/heads/r{i:06}").into_bytes(),
+                    action: RefAction::Delete,
+                    expected: RefExpectation::MustEqual(c2),
+                })
+            })
+            .collect();
+        reset_hotpath_counters();
+        assert!(repo.transact_refs(&dense, &test_log(b"dense"), || Ok(true))?);
+        let bytes = hotpath_counters().packed_refs_bytes;
+        assert!(
+            (file_len..=3 * file_len).contains(&bytes),
+            "dense n={n} bytes={bytes}"
+        );
+        let packed = repo_dir.join("packed-refs");
+        let mut text = fs::read_to_string(&packed)?;
+        text.push_str(&format!("{c2} refs/heads/a\n"));
+        fs::write(&packed, &text)?;
+        assert!(
+            repo.edit_single_ref(
+                RefCommand::from(RefEdit {
+                    name: b"refs/heads/a".to_vec(),
+                    action: RefAction::Set(c1),
+                    expected: RefExpectation::MustNotExist,
+                }),
+                &test_log(b"disordered")
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(packed)?, text);
+        assert!(!repo_dir.join("refs/heads/a").exists());
     }
 
     // At 4n, non-delete update reads far less than the full packed-refs file

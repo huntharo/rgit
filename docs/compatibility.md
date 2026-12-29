@@ -879,7 +879,9 @@ command.
   lockfile, omitting deleted names and their peeled rows. Under the lock,
   the writer compares file metadata, length and a streaming CRC32 before
   publication. The checksum is a bounded-memory change detector. Small
-  and unsorted files retain separate readers (PWR-1151).
+  and unsorted files retain separate readers. Dense transactions use a
+  shared index. Before creating a name, the writer checks apparent misses
+  against the full index even if the header claims sorted order (PWR-1151).
 
 Extended `grep -E` expressions support ASCII whitespace (`\s`, `\S`) and
 word characters (`\w`, `\W`) with bounded repeats `{m}` and `{m,n}`.
@@ -2037,7 +2039,9 @@ For inexact rename detection, `merge.renameLimit` takes precedence over
 `diff.renameLimit`. Zero removes the matrix limit. During eligible linear
 rebases, exact tree IDs pair moved subtrees. Sequential picks reuse the
 base-to-ours rename cache and build intermediate commits in memory. A clean
-sequence checks out once. Conflicts still expose the stopped pick for
+sequence ending in a rewritten pick checks out once. The journal records
+both HEAD identities before detaching. Stops, ambiguous rename matches
+and trailing drops use per-pick publication. Conflicts expose the stopped pick for
 `--continue`, `--skip` or `--abort`. Objects precede names and locked
 publication follows [ADR-0003](decisions/0003-local-write-lifecycle.md)
 (PWR-1147).
