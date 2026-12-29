@@ -649,6 +649,38 @@ pub(crate) fn check_revision_operands(
     Ok(None)
 }
 
+/// Whether a `rev-parse` argument that names no revision is an existing
+/// path. Git looks from the directory the command runs in, so `.` and `..`
+/// exist with or without a worktree, and a bare repository or a Git
+/// directory offers the files it holds.
+fn operand_path_exists(
+    repo: &Repository,
+    directory: &Path,
+    inside_worktree: bool,
+    path: &[u8],
+) -> Result<bool> {
+    if repo.revision_path_exists(directory, path)? {
+        return Ok(true);
+    }
+    let separator = |byte: &u8| *byte == b'/' || cfg!(windows) && *byte == b'\\';
+    if path.first().is_some_and(|byte| !separator(byte))
+        && path
+            .split(separator)
+            .all(|part| matches!(part, b"" | b"." | b".."))
+    {
+        return Ok(true);
+    }
+    if inside_worktree {
+        return Ok(false);
+    }
+    // No worktree confines this lookup, and it reads nothing but whether the
+    // name exists.
+    let Ok(name) = crate::native_path(path) else {
+        return Ok(false);
+    };
+    Ok(std::fs::symlink_metadata(directory.join(name)).is_ok())
+}
+
 // After the first implicit path, later arguments are paths as well.
 // Unlike explicit pathspecs after --, literal paths must already exist.
 fn check_implicit_path(repo: &Repository, directory: &Path, path: &[u8]) -> Result<()> {
@@ -1763,7 +1795,11 @@ fn rev_parse(
             _ => true,
         };
         if operand {
+            let first = !saw_revision;
             saw_revision = true;
+            // A range that names no revisions may still be a path, such as
+            // `../` or `a..b` in the directory the command runs in.
+            let mut unresolved = false;
             match repo.range_set(raw).and_then(|range| match range {
                 Some(set) => Ok(Some(set)),
                 None => repo.parent_set(raw),
@@ -1791,13 +1827,13 @@ fn rev_parse(
                             | rgit_core::store::Error::InvalidRef(_)
                     ) =>
                 {
-                    if !verify && !has_separator && output.paths() {
-                        output.path(out, raw, prefix)?;
+                    if verify || has_separator {
+                        if quiet && verify {
+                            return Ok(1);
+                        }
+                        return Err(format!("bad revision '{}'", BStr::new(raw)).into());
                     }
-                    if quiet {
-                        return Ok(1);
-                    }
-                    return Err(format!("bad revision '{}'", BStr::new(raw)).into());
+                    unresolved = true;
                 }
                 Err(e) => return Err(e.into()),
                 Ok(None) => {}
@@ -1811,9 +1847,13 @@ fn rev_parse(
             };
             if verify {
                 candidates.push(raw);
-            } else if let Err(error) =
-                revision(repo, out, operand, symbolic, quiet, None, &mut output)
-            {
+                continue;
+            }
+            if !unresolved {
+                let Err(error) = revision(repo, out, operand, symbolic, quiet, None, &mut output)
+                else {
+                    continue;
+                };
                 let Some(rgit_core::Error::Store(cause)) = error.downcast_ref::<rgit_core::Error>()
                 else {
                     return Err(error);
@@ -1833,6 +1873,12 @@ fn rev_parse(
                 if has_separator {
                     return Err(format!("bad revision '{}'", BStr::new(raw)).into());
                 }
+            }
+            {
+                // The default revision precedes the paths it stands in for.
+                if first && let Some(name) = fallback.take() {
+                    revision(repo, out, name, symbolic, quiet, None, &mut output)?;
+                }
                 if !output.paths() {
                     break;
                 }
@@ -1848,11 +1894,23 @@ fn rev_parse(
                     )
                     .into());
                 }
-                if repo.revision_path_exists(directory, &path)? {
+                let inside = worktree.is_some();
+                if operand_path_exists(repo, directory, inside, &path)? {
                     for arg in args.by_ref() {
                         let path = RevOutput::prefixed(os_bytes(arg)?, prefix)?;
                         output.argument(out, &path)?;
-                        check_implicit_path(repo, directory, &path)?;
+                        if path.starts_with(b"-") {
+                            check_implicit_path(repo, directory, &path)?;
+                        }
+                        if !path.iter().any(|b| b"*?[".contains(b))
+                            && !operand_path_exists(repo, directory, inside, &path)?
+                        {
+                            return Err(format!(
+                                "{}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.",
+                                BStr::new(&path)
+                            )
+                            .into());
+                        }
                     }
                     break;
                 }
