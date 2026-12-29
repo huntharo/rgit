@@ -931,6 +931,7 @@ fn rev_list(
             .map(|value| os_bytes(value).map(|bytes| bytes.to_vec()))
             .collect::<Result<_>>()?,
         boundary: order.boundary,
+        object_ids_only: display.no_object_names,
         objects_edge: scope.objects_edge || scope.objects_edge_aggressive,
         objects_edge_aggressive: scope.objects_edge_aggressive,
         filter,

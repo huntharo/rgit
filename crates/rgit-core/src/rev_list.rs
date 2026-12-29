@@ -75,6 +75,9 @@ pub struct RevListOptions {
     pub skip: usize,
     pub reverse: bool,
     pub objects: bool,
+    /// Plain ID listings need only the presence of tree-referenced blobs.
+    /// Pack construction and other library callers keep verified payload reads.
+    pub object_ids_only: bool,
     /// Measure selected records in the walk's object session before returning.
     pub disk_usage: bool,
     pub cherry: PatchEquivalence,
@@ -702,6 +705,60 @@ pub(crate) fn row_matches(
             .iter()
             .map(|&p| graph.id(p))
             .eq(commit.parents.iter().map(|id| id.oid())))
+}
+
+/// Dense edges into the selected commits only, shared by ordering and
+/// bisection. Parents outside the range contribute no weight.
+struct OrderedRows {
+    order: Vec<usize>,
+    offsets: Vec<usize>,
+    parents: Vec<usize>,
+}
+
+/// Half-open runs of ancestors numbered in parents-first order. A linear
+/// chain is one run. A merge combines runs without revisiting graph rows.
+#[derive(Clone, Default)]
+struct BisectReach {
+    runs: Vec<(usize, usize)>,
+    weight: usize,
+}
+
+impl BisectReach {
+    fn append(&mut self, start: usize, end: usize) {
+        if let Some((_, last)) = self.runs.last_mut()
+            && start <= *last
+        {
+            self.weight += end.saturating_sub(*last);
+            *last = (*last).max(end);
+        } else {
+            self.runs.push((start, end));
+            self.weight += end - start;
+        }
+    }
+
+    fn union(&mut self, other: &Self, budget: &mut usize) -> Result<(), Error> {
+        Self::charge(budget, self.runs.len() + other.runs.len())?;
+        let mut merged = Self::default();
+        let mut left = self.runs.iter().copied().peekable();
+        for &(start, end) in &other.runs {
+            while let Some((a, b)) = left.next_if(|&(a, _)| a <= start) {
+                merged.append(a, b);
+            }
+            merged.append(start, end);
+        }
+        for (a, b) in left {
+            merged.append(a, b);
+        }
+        *self = merged;
+        Ok(())
+    }
+
+    fn charge(budget: &mut usize, work: usize) -> Result<(), Error> {
+        *budget = budget.checked_sub(work).ok_or(Error::UnsupportedHistory(
+            "bisect merge reachability exceeds limits",
+        ))?;
+        Ok(())
+    }
 }
 
 pub(crate) struct QueryWalk {
@@ -1454,6 +1511,20 @@ impl QueryWalk {
         order: Order,
         first_parent: bool,
     ) -> Result<Vec<ListedCommit>, Error> {
+        let output = self.ordered_rows(&list, order, first_parent)?.order;
+        let mut slots: Vec<Option<ListedCommit>> = list.into_iter().map(Some).collect();
+        Ok(output
+            .into_iter()
+            .filter_map(|index| slots[index].take())
+            .collect())
+    }
+
+    fn ordered_rows(
+        &mut self,
+        list: &[ListedCommit],
+        order: Order,
+        first_parent: bool,
+    ) -> Result<OrderedRows, Error> {
         let position: HashMap<ObjectId, usize> = list
             .iter()
             .enumerate()
@@ -1462,7 +1533,7 @@ impl QueryWalk {
         let mut offsets = vec![0];
         let mut parents = Vec::with_capacity(list.len());
         let mut indegree = vec![0usize; list.len()];
-        for entry in &list {
+        for entry in list {
             for parent in self.parents_of(entry.id, first_parent)? {
                 if let Some(&index) = position.get(&parent) {
                     indegree[index] += 1;
@@ -1488,9 +1559,9 @@ impl QueryWalk {
             }
             Order::Date | Order::AuthorDate => {
                 let mut times = Vec::with_capacity(list.len());
-                for entry in &list {
+                for entry in list {
                     times.push(if order == Order::Date {
-                        self.summary(entry.id)?.0
+                        entry.time
                     } else {
                         self.author_time(entry.id)?
                     });
@@ -1516,15 +1587,13 @@ impl QueryWalk {
         if output.len() != list.len() {
             return Err(Error::GraphCycle);
         }
-        let mut slots: Vec<Option<ListedCommit>> = list.into_iter().map(Some).collect();
-        Ok(output
-            .into_iter()
-            .filter_map(|index| slots[index].take())
-            .collect())
+        Ok(OrderedRows {
+            order: output,
+            offsets,
+            parents,
+        })
     }
 
-    // Like write::bisect's midpoint, count each reachable candidate once.
-    // Linear chains reuse the parent weight. Only merges need a union walk.
     fn bisect(
         &mut self,
         commits: &mut Vec<ListedCommit>,
@@ -1535,45 +1604,43 @@ impl QueryWalk {
         if total == 0 {
             return Ok(None);
         }
-        let order = self.sort_order(std::mem::take(commits), Order::Date, first_parent)?;
-        let mut weights = HashMap::with_capacity(total);
+        let rows = self.ordered_rows(commits, Order::Date, first_parent)?;
+        let mut children = vec![0usize; total];
+        for &parent in &rows.parents {
+            children[parent] += 1;
+        }
         let mut distances = HashMap::with_capacity(total);
-        let mut visited = HashSet::new();
-        let mut stack = Vec::new();
-        let mut work = 0usize;
-        let mut best = None;
-        let mut parents = Vec::new();
-        for entry in order.iter().rev() {
-            let id = entry.id;
-            parents.clear();
-            parents.extend(
-                self.parents_of(id, first_parent)?
-                    .filter(|p| weights.contains_key(p)),
-            );
-            let weight = match parents.as_slice() {
-                [] => 1,
-                [parent] => weights[parent] + 1,
-                _ => {
-                    visited.clear();
-                    stack.extend_from_slice(&parents);
-                    while let Some(node) = stack.pop() {
-                        work += 1;
-                        if work > 64_000_000 {
-                            return Err(Error::UnsupportedHistory(
-                                "bisect merge reachability exceeds limits",
-                            ));
-                        }
-                        if visited.insert(node) {
-                            stack.extend(
-                                self.parents_of(node, first_parent)?
-                                    .filter(|p| weights.contains_key(p)),
-                            );
-                        }
+        let mut live = HashMap::<usize, BisectReach>::new();
+        let mut budget = 64_000_000usize;
+        let mut best: Option<((usize, usize), ObjectId, usize)> = None;
+        for (number, &row) in rows.order.iter().rev().enumerate() {
+            let id = commits[row].id;
+            let parents = &rows.parents[rows.offsets[row]..rows.offsets[row + 1]];
+            let mut reach = BisectReach::default();
+            for (i, &parent) in parents.iter().enumerate() {
+                children[parent] -= 1;
+                // Transfer the first parent's storage to its last child.
+                // Only forks copy runs. Drop other parents at their last use.
+                if i == 0 && children[parent] == 0 {
+                    reach = live.remove(&parent).ok_or(Error::GraphCycle)?;
+                } else {
+                    let inherited = live.get(&parent).ok_or(Error::GraphCycle)?;
+                    if i == 0 {
+                        BisectReach::charge(&mut budget, inherited.runs.len())?;
+                        reach = inherited.clone();
+                    } else {
+                        reach.union(inherited, &mut budget)?;
                     }
-                    visited.len() + 1
+                    if children[parent] == 0 {
+                        live.remove(&parent);
+                    }
                 }
-            };
-            weights.insert(id, weight);
+            }
+            reach.append(number, number + 1);
+            let weight = reach.weight;
+            if children[row] != 0 {
+                live.insert(row, reach);
+            }
             let distance = weight.min(total - weight);
             distances.insert(id, distance);
             // Prefer a halving merge, then a halving non-root. Equal
@@ -1584,14 +1651,17 @@ impl QueryWalk {
                 0
             };
             let key = (priority, distance);
-            if best.is_none_or(|(old, _)| key > old) {
-                best = Some((key, id));
+            let better = best.is_none_or(|(old, old_id, _)| match mode {
+                BisectMode::Midpoint => key > old,
+                BisectMode::All => (distance, Reverse(id)) > (old.1, Reverse(old_id)),
+            });
+            if better {
+                best = Some((key, id, weight));
             }
         }
-        *commits = order;
+        let (_, id, reachable) = best.ok_or(Error::GraphCycle)?;
         match mode {
             BisectMode::Midpoint => {
-                let (_, id) = best.ok_or(Error::GraphCycle)?;
                 commits.retain(|entry| entry.id == id);
             }
             BisectMode::All => {
@@ -1609,7 +1679,7 @@ impl QueryWalk {
         Ok(Some(BisectResult {
             revision,
             total,
-            reachable: weights[&revision],
+            reachable,
             steps,
             distances,
             decorations: HashMap::new(),
@@ -1692,6 +1762,11 @@ impl QueryWalk {
             .transpose()?
             .unwrap_or_default();
         let missing = options.missing;
+        let ids_only = options.object_ids_only
+            && !options.disk_usage
+            && filter.is_none()
+            && paths.is_empty()
+            && missing == MissingAction::Error;
         for (root, provided) in pending {
             stack.push((root, 0u64, provided && !options.filter_provided_objects));
             while let Some((mut item, depth, explicit)) = stack.pop() {
@@ -1747,7 +1822,16 @@ impl QueryWalk {
                     }
                     continue;
                 }
-                let (kind, data) = if options.disk_usage
+                let (kind, data) = if ids_only
+                    && item.kind == ObjectKind::Blob
+                    && !explicit
+                    && !self.objects.has_replacements()
+                    && self.objects.contains_local(item.id)?
+                {
+                    // Missing (including promised) blobs still go through
+                    // the normal reader. A file entry has no outgoing edges.
+                    (ObjectKind::Blob, Vec::new())
+                } else if options.disk_usage
                     && sparse.is_empty()
                     && options
                         .object_type
@@ -1864,11 +1948,15 @@ impl QueryWalk {
                                     continue;
                                 }
                             }
-                            let mut name = item.name.clone();
-                            if !name.is_empty() {
-                                name.push(b'/');
+                            let mut name = Vec::new();
+                            if !ids_only {
+                                name.reserve(item.name.len() + 1 + entry.name.len());
+                                if !item.name.is_empty() {
+                                    name.extend_from_slice(&item.name);
+                                    name.push(b'/');
+                                }
+                                name.extend_from_slice(entry.name);
                             }
-                            name.extend_from_slice(entry.name);
                             // Commit simplification selects revisions. The
                             // object walk must also prune unrelated siblings.
                             let selected = paths.is_empty()
@@ -3123,7 +3211,9 @@ impl Repository {
             || options.ancestry_path;
         let candidates = if prefix.is_some() {
             Vec::new()
-        } else if reordered || options.objects {
+        } else if reordered || options.objects && ranged {
+            // Only a negative frontier needs the edge pass. In particular,
+            // --objects -n N without exclusions must stop at N commits.
             let mut candidates =
                 walk.select(&tips, &excluded, &walk_only, None, &HashSet::new())?;
             if options.maximal_only {
