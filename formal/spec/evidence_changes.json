@@ -446,5 +446,13 @@
   "REQ-PARITY-1197": {
     "revision_sha256": "e874ee7d3daee23522aba135d537ecfdb13b44f565d5ad73b2636bf8f4eca1dc",
     "reason": "PWR-1128: Histogram finishes the scan that used to force a retry on this shape, so the oracle bounds the work and no longer requires a retry witness."
+  },
+  "REQ-PERF-996": {
+    "revision_sha256": "f5a509b1dd081314b274a6883b06a3675228bc6caa342c49a5e889edc1cac1a9",
+    "reason": "PWR-1121 to PWR-1130: The macOS debug image alone held 31.6 MiB before this change, 80 KiB under the 32 MiB bound with the 24 MiB blob. The bound that catches a record read whole is the growth over a 1 MiB blob, which the oracle already asserts and the statement now names. Debug builds share one sanity bound."
+  },
+  "REQ-PERF-997": {
+    "revision_sha256": "ed6b045225cf7f272a3ca9b4ecd90003978a080230cfad30f91e7d4787fa33f4",
+    "reason": "PWR-1121 to PWR-1130: The macOS debug image alone held 31.6 MiB before this change, 80 KiB under the 32 MiB bound with the 24 MiB blob. The bound that catches a record read whole is the growth over a 1 MiB blob, which the oracle already asserts and the statement now names. Debug builds share one sanity bound."
   }
 }

@@ -4552,7 +4552,10 @@ fails with Git's `no such path in the working tree` message.
 `rev-parse` still differs from Git in these forms: `--short` leaves
 range ends unabbreviated, `^@`, `HEAD^/..` and absolute operands are
 refused, a name that climbs above the top of the worktree is refused,
-and `--default HEAD --` prints the default after the separator.
+`--default HEAD --` prints the default after the separator, and a link
+before `.` or `..` counts as a directory whatever it points to, because
+the lookup never follows a link: Git refuses `link/..` when the link
+leads to a file or to nothing.
 
 Negative history counts mean unlimited and negative `--skip` means zero.
 A negative `--abbrev=` selects full IDs in `log`, `show`, `diff` and

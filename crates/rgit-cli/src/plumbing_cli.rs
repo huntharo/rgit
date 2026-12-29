@@ -1352,8 +1352,12 @@ impl Batch<'_> {
                     block.clear();
                 }
                 Ok(())
-            })?;
-        out.write_all(&block)?;
+            });
+        // A scan that fails part-way has still listed the objects before
+        // the failure, as Git has printed them before it dies.
+        let written = out.write_all(&block);
+        let scanned = scanned?;
+        written?;
         Ok(scanned)
     }
 

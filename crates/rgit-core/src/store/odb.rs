@@ -3645,6 +3645,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
             // Physical order emits a base before the deltas made from it.
             plan.sort_unstable_by_key(|&(slot, entry, _)| (slot, entry.offset));
+            // A repack can retire a pack between its discovery and its
+            // first read. Open each one here, where that restarts the plan
+            // on a fresh catalog. No record can be taken back once written.
+            let mut opened = None;
+            for &(slot, _, _) in &plan {
+                if opened != Some(slot) {
+                    catalog.open_pack(slot)?;
+                    opened = Some(slot);
+                }
+            }
             Ok(Some(plan))
         })?;
         let Some(plan) = plan else {
@@ -6541,6 +6551,124 @@ mod tests {
                     "{hash}, preloaded index = {preload_index}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Sparse reuse plans from a positional index, which stays readable
+    /// after a repack unlinks it. The pack is opened with the plan, where a
+    /// missing one restarts on a fresh catalog, and not at the first copy.
+    #[cfg(unix)]
+    #[test]
+    fn sparse_reuse_reloads_after_git_retires_a_discovered_pack()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in ["sha1", "sha256"] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            packed_commit(root, hash)?;
+            // Enough stored objects to make one of them a sparse selection.
+            for n in 0..SPARSE_REUSE_RATIO {
+                git(
+                    root,
+                    &["commit", "--allow-empty", "-qm", &format!("more {n}")],
+                )?;
+            }
+            git(root, &["repack", "-ad"])?;
+            // The empty tree is stored whole, so its record needs no base.
+            let tree = String::from_utf8(git(root, &["rev-parse", "HEAD^{tree}"])?)?;
+            let oid = Oid::from_hex(tree.trim_end().as_bytes()).map_err(Error::from)?;
+            let db = Repository::discover(root)?.object_database()?;
+            let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("missing catalog")?;
+            assert_eq!(catalog.slots.len(), 1);
+            let name = catalog.slots[0].idx_name.clone();
+            let mut budget = INDEX_BUDGET;
+            let point =
+                pack::point::PointIndex::open(&catalog.pack_dir, &name, db.kind, &mut budget)?;
+            assert!(point.count() >= SPARSE_REUSE_RATIO, "{hash}");
+            catalog.slots[0].index = None;
+            catalog.slots[0].point = Some(Box::new(point));
+            assert!(catalog.slots[0].pack.is_none());
+            let mut reader = ReadSession::new(&db);
+            reader.catalog = Some(Some(catalog));
+
+            // A concurrent repack installs its pack, then retires this one.
+            git(root, &["commit", "--allow-empty", "-qm", "later"])?;
+            git(root, &["repack", "-ad"])?;
+            let packs = db.objects.sub(b"pack")?;
+            assert!(packs.lstat(&pack_name(&name)?)?.is_none());
+
+            let mut writer = pack::write::PackWriter::new(Vec::new(), u64::MAX);
+            let reused =
+                reader.reuse_selected(&BTreeSet::from([oid]), &mut writer, true, |_, _| {
+                    Ok::<_, crate::Error>(())
+                })?;
+            assert_eq!(reused, BTreeSet::from([oid]), "{hash}");
+            assert!(!writer.finish()?.0.is_empty(), "{hash}");
+        }
+        Ok(())
+    }
+
+    /// An unordered scan lists loose objects before it reads a pack. Every
+    /// pack is open by then, so a repack that retires them during the scan
+    /// neither fails it nor restarts it after rows were reported.
+    #[cfg(unix)]
+    #[test]
+    fn unordered_header_scan_survives_packs_retired_after_its_first_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in ["sha1", "sha256"] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            packed_commit(root, hash)?;
+            git(root, &["commit", "--allow-empty", "-qm", "second"])?;
+            git(root, &["repack", "-d"])?;
+            git(root, &["commit", "--allow-empty", "-qm", "loose"])?;
+            let head = String::from_utf8(git(root, &["rev-parse", "HEAD"])?)?;
+            let head = Oid::from_hex(head.trim_end().as_bytes()).map_err(Error::from)?;
+            let listed = String::from_utf8(git(
+                root,
+                &[
+                    "cat-file",
+                    "--batch-all-objects",
+                    "--batch-check=%(objectname)",
+                ],
+            )?)?;
+            let mut expected = BTreeSet::new();
+            for line in listed.lines() {
+                expected.insert(Oid::from_hex(line.as_bytes()).map_err(Error::from)?);
+            }
+            // Two commits and their tree in two packs, and one loose commit.
+            assert_eq!(expected.len(), 4, "{hash}");
+            let dir = root.join(".git/objects/pack");
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(&dir)? {
+                files.push(entry?.path());
+            }
+            let packs = files
+                .iter()
+                .filter(|path| path.extension().is_some_and(|ext| ext == "pack"))
+                .count();
+            assert_eq!(packs, 2, "{hash}");
+
+            let db = Repository::discover(root)?.object_database()?;
+            let mut reader = ReadSession::new(&db);
+            let mut seen = BTreeSet::new();
+            let scanned = reader.scan_headers::<Error>(
+                &BTreeMap::from([(head, 1)]),
+                false,
+                &mut |header| {
+                    if seen.is_empty() {
+                        assert_eq!(header.id, head, "{hash}");
+                        for file in &files {
+                            let _ = std::fs::remove_file(file);
+                        }
+                    }
+                    assert!(seen.insert(header.id), "{hash}: listed twice");
+                    Ok(())
+                },
+            )?;
+            assert!(scanned, "{hash}");
+            assert!(std::fs::read_dir(&dir)?.next().is_none(), "{hash}");
+            assert_eq!(seen, expected, "{hash}");
         }
         Ok(())
     }

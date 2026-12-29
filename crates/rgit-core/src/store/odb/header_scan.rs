@@ -366,6 +366,10 @@ fn scan(
         for &(_, _, slot) in &slots {
             catalog.index(slot)?;
             indexes.push(catalog.scan_index(slot)?);
+            // A repack can retire a pack while an earlier one is scanned.
+            // Open them all before the first row, while a missing pack can
+            // still restart the scan on a fresh catalog.
+            catalog.open_pack(slot)?;
         }
     }
 

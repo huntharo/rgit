@@ -766,11 +766,10 @@ fn common_record_transfer(payload_mib: usize) -> Result<[u64; 2]> {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
                     let peak = peak_rss_kib(&cwd, args)?;
-                    let limit = if cfg!(all(target_os = "linux", debug_assertions)) {
-                        64
-                    } else {
-                        32
-                    };
+                    // A debug image alone holds about 31 MiB on macOS, more
+                    // on Linux, and grows with the code. The caller's bound
+                    // on growth is what catches a record read whole.
+                    let limit = if cfg!(debug_assertions) { 64 } else { 32 };
                     assert!(
                         (1..limit * 1024).contains(&peak),
                         "{args:?} peak {peak} KiB"

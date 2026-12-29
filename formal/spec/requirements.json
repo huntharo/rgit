@@ -6611,13 +6611,13 @@
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
     },
     "REQ-PERF-996": {
-      "statement": "A second incremental fetch with a 24 MiB stored common blob stays under 52 MiB peak RSS on Linux debug builds and 32 MiB on other Linux builds and macOS.",
+      "statement": "A second incremental fetch with a 24 MiB stored common blob peaks less than 8 MiB above the same fetch with a 1 MiB blob, and stays under 64 MiB peak RSS on debug builds and 32 MiB on release builds.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
     },
     "REQ-PERF-997": {
-      "statement": "A second incremental push with a 24 MiB stored common blob stays under 52 MiB peak RSS on Linux debug builds and 32 MiB on other Linux builds and macOS.",
+      "statement": "A second incremental push with a 24 MiB stored common blob peaks less than 8 MiB above the same push with a 1 MiB blob, and stays under 64 MiB peak RSS on debug builds and 32 MiB on release builds.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
@@ -13363,6 +13363,24 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/wave12_hardening_mbt.rs::seeded_header_scans_report_every_stored_object_once"
+    },
+    "REQ-OBJ-1010": {
+      "statement": "Sparse record reuse opens every pack of its plan before it writes a record, so a pack that a repack retired after discovery restarts the plan on a fresh catalog and the selection is still reused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::sparse_reuse_reloads_after_git_retires_a_discovered_pack"
+    },
+    "REQ-OBJ-1011": {
+      "statement": "An unordered header scan opens every pack before it reports its first object, so packs retired after the first row neither fail the scan nor repeat a row, and every stored object is reported once.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::unordered_header_scan_survives_packs_retired_after_its_first_row"
+    },
+    "REQ-OBJ-1012": {
+      "statement": "cat-file --batch-check --batch-all-objects --unordered that is refused at a damaged pack record has printed the rows of the objects it listed before that record.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::header_scan_prints_the_rows_before_a_damaged_record"
     }
   }
 }

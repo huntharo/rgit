@@ -1278,6 +1278,58 @@ fn header_scan_of_a_damaged_pack_refuses_or_lists_what_git_lists() -> Result {
     Ok(())
 }
 
+/// An unordered scan lists the loose objects, then each pack. When a
+/// record of the pack is damaged the scan is refused, and the objects it
+/// listed before that record are on standard output, as C Git has printed
+/// them before it dies.
+///
+/// Catches: rows formatted before the failure that never reach the output.
+#[test]
+fn header_scan_prints_the_rows_before_a_damaged_record() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        quiet(root)?;
+        fs::write(root.join("packed"), numbered(20, 0))?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "packed"])?;
+        git(root, &["repack", "-qad"])?;
+        fs::write(root.join("loose"), b"one loose object\n")?;
+        git(root, &["add", "loose"])?;
+        let blob = String::from_utf8(git(root, &["rev-parse", ":loose"])?.stdout)?;
+        let row = format!("{} blob 17\n", blob.trim());
+        let args = [
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check",
+            "--unordered",
+        ];
+        let clean = run_within(ours(root).args(args), DEADLINE)?;
+        assert!(clean.status.success(), "{hash}: {clean:?}");
+        assert!(
+            clean.stdout.starts_with(row.as_bytes()),
+            "{hash}: {clean:?}"
+        );
+
+        // The first record starts after the 12-byte header. Entry kind 5
+        // is reserved, so no reader accepts the record.
+        let pack = packs(root)?.pop().ok_or("pack")?;
+        let mut damaged = fs::read(&pack)?;
+        damaged[12] = (damaged[12] & 0x8f) | 0x50;
+        replace(&pack, &damaged)?;
+        let output = run_within(ours(root).args(args), DEADLINE)?;
+        assert!(refused(&output), "{hash}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            row,
+            "{hash}: {}",
+            stderr(&output)
+        );
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------
 // Damaged commit-graphs
 // ---------------------------------------------------------------------
