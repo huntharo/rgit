@@ -749,6 +749,14 @@ command.
   covered tip and each shown commit with the commit object and keeps at
   most 64 MiB of commit text read outside the graph. Line history and
   merge rewriting still load the whole history.
+- A commit-graph and a pack index are read at explicit offsets and are
+  never mapped from the file, so a concurrent truncation is an error and
+  not a fault. A walk that keeps returning to one 256 KiB group of a
+  commit-graph chunk copies that group into private memory once. A long
+  walk copies the tables of a pack index into private memory only after
+  it has read as many 4 KiB pages as they hold, within 512 MiB for all
+  indexes. A merge or a blame that looks up a few thousand objects leaves
+  the index on disk (PWR-1123, PWR-1124). Git maps both files.
 - The `cat-file --batch-all-objects` listing, sparse `pack-objects`
   reuse and path deltas are described under
   [storage and object plumbing](#storage-and-object-plumbing-experimental).
