@@ -265,11 +265,16 @@ impl Sections {
     }
 
     fn check_objects(self, hash: Hash) -> Result<(), Error> {
+        // C Git populates `object_id_len` (2..=min(31, hash_len)) in the footer
+        // whenever a table emits a ref index, even when no object blocks are
+        // written (for example, tombstone-only or symbolic-only ref tables).
+        let max_id_len = 31.min(hash.width());
+        let valid_id_len = (2..=max_id_len).contains(&usize::from(self.object_id_len));
         if self.objects > u64::MAX >> 5
             || if self.objects == 0 {
-                self.object_id_len != 0 || self.object_index != 0
+                self.object_index != 0 || (self.object_id_len != 0 && !valid_id_len)
             } else {
-                !(2..=31.min(hash.width())).contains(&usize::from(self.object_id_len))
+                !valid_id_len
             }
         {
             return Err(Error::Position);

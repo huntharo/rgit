@@ -20,13 +20,24 @@ pub(super) fn stage_list<'a>(
     header: Header,
     bytes: impl Into<Cow<'a, [u8]>>,
 ) -> Result<StagedList<'a>, Error> {
+    let names: Vec<&[u8]> = prefix.iter().map(|layer| layer.name.as_slice()).collect();
+    stage_list_names(dir, lock, &names, header, bytes)
+}
+
+pub(super) fn stage_list_names<'a>(
+    dir: &'a Anchor,
+    lock: &mut LockFile<'_>,
+    prefix: &[&[u8]],
+    header: Header,
+    bytes: impl Into<Cow<'a, [u8]>>,
+) -> Result<StagedList<'a>, Error> {
     check_lock(dir, lock)?;
     let bytes = bytes.into();
     let name = write_table(dir, header, &bytes)?;
     let mut list = Vec::new();
     for name in prefix
         .iter()
-        .map(|layer| layer.name.as_slice())
+        .copied()
         .chain(std::iter::once(name.as_slice()))
     {
         list.extend_from_slice(name);
