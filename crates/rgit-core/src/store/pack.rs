@@ -474,8 +474,12 @@ pub(super) fn validate_oids(fanout: &[u8], oids: &[u8], width: usize) -> Result<
 }
 
 pub(super) fn find_oid(fanout: &[u8], oids: &[u8], oid: Oid) -> Result<Option<usize>, Error> {
-    let target = oid.as_bytes();
-    let first = usize::from(target[0]);
+    find_oid_bytes(fanout, oids, oid.as_bytes())
+}
+
+/// [`find_oid`] for a name still in its table. `target` has the table's width.
+fn find_oid_bytes(fanout: &[u8], oids: &[u8], target: &[u8]) -> Result<Option<usize>, Error> {
+    let first = usize::from(*target.first().ok_or(Error::Malformed("object ID width"))?);
     let mut lo = if first == 0 {
         0
     } else {
@@ -677,17 +681,44 @@ impl PackPositions {
     }
 
     pub(super) fn at(&self, index: &Index, offset: u64) -> Result<Entry, Error> {
+        index.entry_at(self.order_of(index, offset)?)
+    }
+
+    /// The physical position of the record starting at `offset`.
+    pub(super) fn order_of(&self, index: &Index, offset: u64) -> Result<usize, Error> {
         let page = (offset >> Self::SHIFT) as usize;
         let invalid = Error::Malformed("pack offset outside index");
         let Some(&end) = self.first.get(page + 1) else {
             return Err(invalid);
         };
         let start = self.first[page];
-        let pos = (start..end)
+        (start..end)
             .find(|&pos| index.offsets[index.by_offset[pos as usize] as usize] == offset)
-            .ok_or(invalid)?;
-        index.entry_at(pos as usize)
+            .map(|pos| pos as usize)
+            .ok_or(invalid)
     }
+}
+
+/// Rows in increasing offset order. Sorting row numbers through the offset
+/// table costs a cache miss per comparison on a multi-million-row index, so
+/// pack each row beside its offset and sort the words themselves.
+fn physical_order(offsets: &[u64]) -> Vec<u32> {
+    const ROW_BITS: u32 = MAX_PACK_OBJECTS.trailing_zeros();
+    let count = offsets.len();
+    if count > MAX_PACK_OBJECTS || offsets.iter().any(|&offset| offset >> (64 - ROW_BITS) != 0) {
+        let mut rows: Vec<_> = (0..count as u32).collect();
+        rows.sort_unstable_by_key(|&row| offsets[row as usize]);
+        return rows;
+    }
+    let mut keys: Vec<u64> = offsets
+        .iter()
+        .zip(0u64..)
+        .map(|(&offset, row)| offset << ROW_BITS | row)
+        .collect();
+    keys.sort_unstable();
+    keys.into_iter()
+        .map(|key| (key & ((1 << ROW_BITS) - 1)) as u32)
+        .collect()
 }
 
 impl Index {
@@ -811,9 +842,7 @@ impl Index {
             }
             order.iter().map(|&row| row as u32).collect()
         } else {
-            let mut rows: Vec<_> = (0..count as u32).collect();
-            rows.sort_unstable_by_key(|&row| offsets[row as usize]);
-            rows
+            physical_order(&offsets)
         };
         if by_offset
             .first()
@@ -877,6 +906,47 @@ impl Index {
 
     pub(super) fn offsets(&self) -> impl Iterator<Item = u64> + '_ {
         self.offsets.iter().copied()
+    }
+
+    /// The OID-table row of the record at physical position `order`.
+    #[inline]
+    pub(super) fn row_at_order(&self, order: usize) -> usize {
+        self.by_offset[order] as usize
+    }
+
+    /// The physical position of the record named by OID-table row `row`.
+    pub(super) fn order_of_row(&self, row: usize) -> Option<usize> {
+        self.order_of_offset(*self.offsets.get(row)?)
+    }
+
+    /// The OID-table row naming `oid`, if this pack stores it.
+    pub(super) fn row_of(&self, oid: Oid) -> Result<Option<usize>, Error> {
+        find_oid(
+            &self.raw[8..8 + FANOUT_SIZE],
+            &self.raw[self.oids.clone()],
+            oid,
+        )
+    }
+
+    /// [`Self::row_of`] for a name borrowed from another index of this
+    /// object format.
+    pub(super) fn row_of_bytes(&self, name: &[u8]) -> Result<Option<usize>, Error> {
+        if name.len() != self.kind.byte_len() {
+            return Err(Error::Malformed("object ID width"));
+        }
+        find_oid_bytes(
+            &self.raw[8..8 + FANOUT_SIZE],
+            &self.raw[self.oids.clone()],
+            name,
+        )
+    }
+
+    pub(super) fn oid_at_row(&self, row: usize) -> Result<Oid, Error> {
+        let width = self.kind.byte_len();
+        let name = self.raw[self.oids.clone()]
+            .get(row * width..(row + 1) * width)
+            .ok_or(Error::Malformed("pack index row"))?;
+        Ok(Oid::from_bytes(self.kind, name)?)
     }
 
     pub(super) fn rows(&self) -> impl Iterator<Item = Result<(Oid, u64), Error>> + '_ {
@@ -2702,8 +2772,43 @@ impl Pack {
         } else {
             file_read_exact_at(&mut self.file, &mut buf[..n], entry.offset)?;
         }
-        let mut input = &buf[..n];
-        let (kind, size) = read_header(&mut input, entry.offset, self.hash)?;
+        self.header_from(entry.offset, len, &buf[..n], stream)
+    }
+
+    /// [`Self::header`] for a scan over every record in offset order. The
+    /// window cache then reads the pack once, front to back, and a record
+    /// larger than a window costs only the window holding its first bytes.
+    pub(super) fn scan_header(
+        &mut self,
+        offset: u64,
+        end: u64,
+        stream: &mut Option<Inflate>,
+    ) -> Result<RecordHeader, Error> {
+        super::count_work(|w| w.pack_headers += 1);
+        let len = end
+            .checked_sub(offset)
+            .filter(|&len| len > 0 && end <= self.end)
+            .ok_or(Error::Malformed("pack entry range"))?;
+        // Enough for the header and the start of most delta streams. A
+        // longer Huffman table continues through the window reader.
+        let mut buf = [0; 128];
+        let n = len.min(buf.len() as u64) as usize;
+        self.windows
+            .read_exact_into(&mut self.file, offset, &mut buf[..n])?;
+        self.header_from(offset, len, &buf[..n], stream)
+    }
+
+    /// Parse a record header from the first bytes of its `len`-byte record.
+    fn header_from(
+        &mut self,
+        offset: u64,
+        len: u64,
+        prefix: &[u8],
+        stream: &mut Option<Inflate>,
+    ) -> Result<RecordHeader, Error> {
+        let n = prefix.len();
+        let mut input = prefix;
+        let (kind, size) = read_header(&mut input, offset, self.hash)?;
         // CMF/FLG, at least one deflate block and the Adler-32 trailer.
         if input.len() < 8
             || input[0] & 15 != 8
@@ -2722,7 +2827,7 @@ impl Pack {
             let mut rest = WindowReader {
                 file: &mut self.file,
                 windows: &mut self.windows,
-                pos: entry.offset + n as u64,
+                pos: offset + n as u64,
                 remaining: len.min(COMPRESSED_LIMIT as u64) - n as u64,
             };
             Some(delta_sizes(stream, size, input.chain(&mut rest))?)

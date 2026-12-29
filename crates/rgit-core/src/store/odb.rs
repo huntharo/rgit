@@ -7,6 +7,8 @@ use std::{
 
 use crate::fsx::{Anchor, Kind};
 
+mod header_scan;
+
 use super::{
     Error, HashKind, ObjectKind, Oid, Repository, alternates, loose,
     midx::{Midx, idx_oid, valid_idx, valid_midx_idx},

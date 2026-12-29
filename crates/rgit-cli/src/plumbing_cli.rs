@@ -1300,6 +1300,63 @@ impl Batch<'_> {
         self.write(object.id, info, Some(object.data), rest, out)
     }
 
+    /// Print the header of every stored object from one pass over the
+    /// object directory, without reading a payload. Returns `false`, having
+    /// printed nothing, when the storage layout needs per-object lookups.
+    fn scan_all(&mut self, ordered: bool, out: &mut impl Write) -> Result<bool> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        // Standard output flushes at every newline. Hand it whole blocks.
+        const BLOCK: usize = 64 * 1024;
+        let (pieces, selection, delimiter) = (&self.pieces, &self.selection, self.delimiter);
+        let mut block = Vec::with_capacity(BLOCK + 256);
+        fn decimal(block: &mut Vec<u8>, mut value: u64) {
+            let mut digits = [0; 20];
+            let mut at = digits.len();
+            loop {
+                at -= 1;
+                digits[at] = b'0' + (value % 10) as u8;
+                value /= 10;
+                if value == 0 {
+                    break;
+                }
+            }
+            block.extend_from_slice(&digits[at..]);
+        }
+        let scanned = self
+            .repo
+            .scan_object_headers(ordered, &mut |id, info, disk| {
+                if !selection.includes(info.kind, info.size) {
+                    return Ok(());
+                }
+                for piece in pieces {
+                    match piece {
+                        BatchPiece::Text(text) => block.extend_from_slice(text),
+                        BatchPiece::Name => {
+                            let mut hex = [0; 64];
+                            let bytes = id.as_bytes();
+                            for (pair, &byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+                                *pair = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]];
+                            }
+                            block.extend_from_slice(&hex[..bytes.len() * 2]);
+                        }
+                        BatchPiece::Kind => block.extend_from_slice(info.kind.as_str().as_bytes()),
+                        BatchPiece::Size => decimal(&mut block, info.size),
+                        BatchPiece::DiskSize => decimal(&mut block, disk),
+                        // Enumerated objects carry no request text.
+                        BatchPiece::Rest => {}
+                    }
+                }
+                block.push(delimiter);
+                if block.len() >= BLOCK {
+                    out.write_all(&block)?;
+                    block.clear();
+                }
+                Ok(())
+            })?;
+        out.write_all(&block)?;
+        Ok(scanned)
+    }
+
     /// Answer one request for `name`; an unresolved name prints `missing`.
     fn answer(&mut self, request: &[u8], contents: bool, out: &mut impl Write) -> Result<()> {
         let (name, rest) = if self.splits_rest {
@@ -1405,6 +1462,10 @@ fn cat_file(
             buffer: args.targets.buffer,
         };
         if args.targets.batch_all_objects {
+            if !contents && batch.scan_all(!args.targets.unordered, out)? {
+                out.flush()?;
+                return Ok(());
+            }
             for id in repo.all_object_ids(args.targets.unordered)? {
                 if contents {
                     let object = batch.reader.by_id(id)?;

@@ -340,6 +340,36 @@ impl Repository {
         Ok(ids)
     }
 
+    /// Visit the type, size and stored length of every distinct object in
+    /// this repository's object directory without inflating a payload: the
+    /// same set as [`Self::all_object_ids`]. With `ordered` the objects
+    /// arrive in name order. Otherwise loose objects come first, then each
+    /// pack from newest to oldest in offset order. Replacement objects are
+    /// not substituted.
+    ///
+    /// Returns `false` before the first visit when the pack layout has no
+    /// record boundaries to scan (a pack known only to a multi-pack index).
+    /// Enumerate [`Self::all_object_ids`] and look each one up instead.
+    pub fn scan_object_headers(
+        &self,
+        ordered: bool,
+        visit: &mut dyn FnMut(ObjectId, crate::ObjectInfo, u64) -> io::Result<()>,
+    ) -> Result<bool, Error> {
+        let storage = Storage::open(self)?;
+        let loose: BTreeMap<Oid, u64> = storage
+            .loose()?
+            .into_iter()
+            .map(|(id, meta)| (id, meta.len))
+            .collect();
+        ReadSession::new(&storage.db).scan_headers::<Error>(&loose, ordered, &mut |header| {
+            let info = crate::ObjectInfo {
+                kind: header.kind.into(),
+                size: header.size,
+            };
+            Ok(visit(header.id.into(), info, header.disk)?)
+        })
+    }
+
     pub fn index_pack_stream(
         &self,
         input: impl Read,
