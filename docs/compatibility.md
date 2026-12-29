@@ -730,6 +730,51 @@ command.
   pairs without reading blob contents for the statistic. Inexact similarity,
   pickaxe and additional patch output can still require blob reads.
 
+## Worktree, history and transfer (PWR-1133–PWR-1144)
+
+- Raw `diff-files` uses the tracked-file checks from status, including the
+  racy-file and APFS guards. Cached `diff-index` can skip matching ranges
+  of the index `TREE` extension. [ADR-0009](decisions/0009-slab-index-reader.md)
+  describes when a sparse directory can stay collapsed. Work still grows
+  with the number of directory entries in the sparse index.
+- `clean -n` reuses the tracked path's parent directory while checking
+  aliases. On Linux, forced checkout and hard reset can keep a single-link
+  regular file whose tracked entry is unchanged. They compare the bytes
+  with the verified checkout image and recheck identity under the held
+  parent. Conversion, replacement objects, clone donors and worktree
+  fsync exclude this optimization.
+- `rebase -q` and `--quiet` suppress progress and the up-to-date notice.
+  With `diff-tree -p`, requested `--stat`, `--shortstat` and `--summary`
+  output precedes the patch. Histogram diff reuses line IDs and match chains.
+- In bare repositories `last-modified` interprets paths from the repository
+  root. Entries resolved at the same commit follow Git 2.56.1 path-table
+  order. `ls-tree -l` asks for object headers to obtain sizes. Plain
+  `rev-list --objects --no-object-names` checks blob presence without
+  inflating each payload. Neither listing verifies all object contents.
+- Bisect weights reuse topological runs between merges. Short first-parent
+  ranges reuse a pack catalog and stop at the range boundary. History and
+  merge-base queries share object lookups within a query. Perl grep can
+  skip lines missing a required case-sensitive literal.
+- For positive revision walks, `pack-objects --filter=blob:none` skips
+  blobs reached through tree edges but keeps explicitly requested blobs.
+  MIDX bitmap construction and complete pack reuse verify records in
+  independent packs and consume the verified chunks. A reference clone
+  can omit transfer when the alternate supplies the entire required closure.
+- Local push and receive-pack apply `transfer.hideRefs` and
+  `receive.hideRefs` in configuration order. A later `!` can expose a ref
+  and `^` matches the full name. A mixed batch targeting hidden and visible
+  refs is rejected as a unit, even where Git could accept individual edits.
+  `fast-export` strips commit signatures and other extension headers,
+  including continuation lines. Encoding limits and the separate
+  `--signed-tags` policy still apply.
+- Git 2.56.1 can record an object prefix width in a reftable footer with
+  no object blocks, for example after deleting many refs. With `objects == 0`
+  the object index must still be absent. The width may be zero or between
+  2 and the smaller of 31 and the hash width. Files-backend
+  `update-ref --stdin` batches pool directory handles and borrow names
+  from one packed-refs image, retaining lock-time comparisons and the
+  configured reference fsync policy.
+
 ## Linux object listing, ranges and alternate indexes (PWR-1121–PWR-1130)
 
 - With a commit-graph, `rev-list` and `log` ranges paint rows in rank
