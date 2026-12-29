@@ -825,7 +825,17 @@ impl Repository {
             }
             // Keep tree-to-worktree expansion overlapped with index decoding.
             // Cached diffs need only the root until the index is available.
-            let (view, baseline) =
+            let sparse = if matches!(source, IndexToWorktree)
+                && !request.similarity.copies_harder
+                && self.config_bool("index.sparse")? == Some(true)
+            {
+                self.visible_sparse_index(&git, &self.worktree_anchor()?, None)?
+            } else {
+                None
+            };
+            let (view, baseline) = if let Some(view) = sparse {
+                (view, Ok((Vec::new(), None)))
+            } else {
                 self.read_index_view_deferred(&git, pending, || -> Result<_, Error> {
                     let id = match source {
                         IndexToWorktree => None,
@@ -845,7 +855,8 @@ impl Repository {
                     objects.expect_long_walk();
                     let root = objects.tree_id(id, hash)?;
                     Ok((Vec::new(), Some((objects, root))))
-                })?;
+                })?
+            };
             let (entries, baseline) = baseline?;
             if payload || inspect_lines {
                 indexed_attributes.extend(
@@ -902,17 +913,8 @@ impl Repository {
                     // A guarded row is plain, regular, and already verified
                     // against this index. There is no baseline tree to merge
                     // for index-to-worktree comparisons.
-                    if from_index && parallel_stat {
-                        #[cfg(target_os = "macos")]
-                        const PROVEN: StatCheck = StatCheck::Guarded;
-                        #[cfg(not(target_os = "macos"))]
-                        const PROVEN: StatCheck = StatCheck::Match;
-                        checks.prefetch_stats(&mut worktree, pos);
-                        if checks.stats[pos - checks.stat_start] == PROVEN
-                            && !worktree.monitor.contains(view.path(pos))
-                        {
-                            continue;
-                        }
+                    if from_index && parallel_stat && checks.proven(&mut worktree, pos) {
+                        continue;
                     }
                     let path = view.path(pos);
                     if !selected(path) {
@@ -950,18 +952,7 @@ impl Repository {
                         };
                     let change = match observed {
                         None | Some(GitlinkObservation::Replaced) => {
-                            if entry.stage == 0
-                                && entry.mode != GITLINK
-                                && (!parallel_stat
-                                    || !view.plain(pos)
-                                    || !matches!(entry.mode, 0o100644 | 0o100755))
-                                && trust.unchanged(pos, &entry, &mut dirs)
-                                && worktree.stat_match_safe(entry)
-                            {
-                                None
-                            } else {
-                                checks.change(&mut worktree, pos, entry)?
-                            }
+                            checks.tracked_change(&mut worktree, &mut dirs, pos, entry)?
                         }
                         Some(GitlinkObservation::Missing) => Some((b'D', None)),
                         Some(GitlinkObservation::Unpopulated) => None,
@@ -2399,6 +2390,38 @@ impl<'a> ContentChecks<'a> {
             stat_start: 0,
             stats: Vec::new(),
             trust,
+        }
+    }
+
+    // Only plain regular rows can be proven clean by the parallel pass.
+    pub(crate) fn proven(&mut self, reader: &mut WorktreeRead<'_>, pos: usize) -> bool {
+        #[cfg(target_os = "macos")]
+        const PROVEN: StatCheck = StatCheck::Guarded;
+        #[cfg(not(target_os = "macos"))]
+        const PROVEN: StatCheck = StatCheck::Match;
+        self.prefetch_stats(reader, pos);
+        self.stats[pos - self.stat_start] == PROVEN
+            && !reader.monitor.contains(self.index.path(pos))
+    }
+
+    pub(crate) fn tracked_change(
+        &mut self,
+        reader: &mut WorktreeRead<'_>,
+        dirs: &mut crate::status::DirCache,
+        pos: usize,
+        entry: EntryRef<'_>,
+    ) -> Result<Option<(u8, Option<Version>)>, Error> {
+        if entry.stage == 0
+            && entry.mode != crate::submodule::GITLINK
+            && (!self.parallel_stat()
+                || !self.index.plain(pos)
+                || !matches!(entry.mode, 0o100644 | 0o100755))
+            && self.trust.unchanged(pos, &entry, dirs)
+            && reader.stat_match_safe(entry)
+        {
+            Ok(None)
+        } else {
+            self.change(reader, pos, entry)
         }
     }
 

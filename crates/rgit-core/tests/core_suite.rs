@@ -64,6 +64,7 @@ mod wave12_hardening_mbt;
 mod wave12_hardening_scaling;
 mod wave12_odb_pack;
 mod wave12_stash_histogram_apply;
+mod wave13_worktree_diff_sparse;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;

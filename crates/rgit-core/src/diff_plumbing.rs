@@ -284,79 +284,131 @@ impl Repository {
     ) -> Result<Vec<RawDiff>, Error> {
         let pairing = renames.is_some() || similarity.active();
         let specs = validate_paths(paths)?;
-        let index = self.index_entries()?;
+        let git = self.git_dir_anchor()?;
         let common = self.common_anchor()?;
-        let old = if let Some(revision) = revision {
+        let hash = self.object_hash();
+        let (index, baseline) = self.read_index_view_with(&git, || -> Result<_, Error> {
+            let Some(rev) = revision else { return Ok(None) };
             let mut objects = InspectionObjects::new(self, &common)?;
-            let root = tree_root(self, &mut objects, self.resolve(revision)?)?;
-            tree_snapshot(self, &mut objects, root, true, paths)?
-        } else {
-            index
-                .iter()
-                .filter(|row| !row.intent_to_add)
-                .cloned()
-                .collect()
-        };
-        let old = old
-            .into_iter()
-            .filter(|row| specs.select(&row.path))
-            .collect::<Vec<_>>();
-        let before = stage_zero(&old);
+            let root = objects.tree_id(self.resolve(rev)?, hash)?;
+            Ok(Some((objects, root)))
+        })?;
+        let mut old = Vec::new();
         let mut target = Vec::new();
         let mut versions = BTreeMap::new();
         let mut conflicts = BTreeMap::new();
-        let wt = if cached {
-            None
+        let mut reader = None;
+        let wt;
+        // Unchanged copy sources are needed only for --find-copies-harder.
+        let prune = !similarity.copies_harder;
+        let mut positions = None;
+        if let Some((mut objects, root)) = baseline? {
+            if cached && prune && paths.is_empty() {
+                use crate::status::cache_tree::{CacheTree, head_view};
+                let cache = CacheTree::for_index(&index, hash)?;
+                let head = head_view(&mut objects, root, hash, &index, Some(&cache))?;
+                positions = Some(head.outside_shared(index.len()));
+                old = head.entries;
+            } else {
+                old = tree_snapshot(self, &mut objects, root, true, paths)?;
+                old.retain(|row| specs.select(&row.path));
+            }
+        }
+        let mut record_conflict = |row: crate::store::index::EntryRef<'_>| {
+            let previous = conflicts
+                .entry(row.path.to_vec())
+                .or_insert_with(|| row.to_index_entry());
+            if row.stage == 2 {
+                *previous = row.to_index_entry();
+            }
+        };
+        if cached {
+            let mut add = |pos| {
+                if let Some(row) = index.get(pos)
+                    && specs.select(row.path)
+                {
+                    if row.stage != 0 {
+                        record_conflict(row);
+                    } else {
+                        if revision.is_none() && !row.intent_to_add {
+                            old.push(row.to_index_entry());
+                        }
+                        target.push(row.to_index_entry());
+                    }
+                }
+            };
+            if let Some(positions) = positions {
+                positions.for_each(add);
+            } else {
+                (0..index.len()).for_each(&mut add);
+            }
         } else {
             self.inspection_execution_policy()?;
-            Some(self.worktree_anchor()?)
-        };
-        let mut reader = wt
-            .as_ref()
-            .map(|wt| {
-                WorktreeRead::new_lazy(
-                    self,
-                    wt,
-                    &common,
-                    index
-                        .iter()
-                        .filter(|entry| entry.path.ends_with(b".gitattributes"))
-                        .cloned(),
-                )
-            })
-            .transpose()?;
-        for row in index.iter().filter(|row| specs.select(&row.path)) {
-            if row.stage != 0 {
-                let previous: &mut &IndexEntry =
-                    conflicts.entry(row.path.as_slice()).or_insert(row);
-                if row.stage == 2 {
-                    *previous = row;
+            wt = self.worktree_anchor()?;
+            let worktree = reader.insert(WorktreeRead::new_lazy(
+                self,
+                &wt,
+                &common,
+                index
+                    .iter()
+                    .filter(|entry| entry.path.ends_with(b".gitattributes"))
+                    .map(|row| row.to_index_entry()),
+            )?);
+            #[cfg(target_os = "macos")]
+            worktree.enable_apfs_cache(&git, index.modified());
+            let monitor = crate::fsmonitor::precise(self, &git, index.fsmonitor());
+            let trust =
+                crate::status::Trust::new(self, &index, monitor.as_ref(), worktree.ignorecase)?;
+            worktree.set_monitor(monitor.unwrap_or_default());
+            let mut dirs = crate::status::DirCache::new(&wt);
+            let mut checks = crate::diff::ContentChecks::new(&index, &trust, paths.is_empty());
+            let skip_clean = revision.is_none() && prune;
+            for pos in 0..index.len() {
+                if skip_clean && checks.parallel_stat() && checks.proven(worktree, pos) {
+                    continue;
                 }
-            } else if let Some(reader) = &mut reader {
-                if row.mode == 0o160000 && !row.skip_worktree && !row.assume_unchanged {
+                let Some(row) = index.get(pos) else { continue };
+                if !specs.select(row.path) {
+                    continue;
+                }
+                if row.stage != 0 {
+                    record_conflict(row);
+                    continue;
+                }
+                if row.mode == 0o160000 && !row.skip_worktree && !row.assume_valid {
                     return Err(Error::UnsupportedCapability("submodule worktree status"));
                 }
-                match reader.change(row)? {
+                let change = checks.tracked_change(worktree, &mut dirs, pos, row)?;
+                if skip_clean && change.is_none() && !row.intent_to_add {
+                    continue;
+                }
+                if revision.is_none() && !row.intent_to_add {
+                    old.push(row.to_index_entry());
+                }
+                match change {
                     Some((_, Some(version))) => {
-                        let mut current = row.clone();
+                        let mut current = row.to_index_entry();
                         current.mode = version.mode;
-                        current.id = ObjectId::null(self.object_hash());
+                        current.id = ObjectId::null(hash);
                         current.intent_to_add = false;
                         target.push(current);
                         if stats || pairing {
-                            versions.insert(row.path.clone(), version);
+                            versions.insert(row.path.to_vec(), version);
                         }
                     }
                     Some((_, None)) => {}
-                    None if !row.intent_to_add || revision.is_none() => target.push(row.clone()),
+                    None if !row.intent_to_add || revision.is_none() => {
+                        target.push(row.to_index_entry())
+                    }
                     None => {}
                 }
-            } else {
-                target.push(row.clone());
             }
+            #[cfg(target_os = "macos")]
+            worktree.finish_apfs_cache();
         }
+        let before = stage_zero(&old);
         let after = stage_zero(&target);
-        let ignored = conflicts.keys().copied().collect();
+        let ignored = conflicts.keys().map(Vec::as_slice).collect();
         let mut rows = compare(&before, &after, &ignored);
         if pairing {
             let mut objects = InspectionObjects::new(self, &common)?;
@@ -374,7 +426,8 @@ impl Repository {
                 },
             )?;
         }
-        for (path, stage) in conflicts {
+        for (path, stage) in &conflicts {
+            let path = path.as_slice();
             let new = reader
                 .as_mut()
                 .map(|reader| reader.version(stage))

@@ -251,6 +251,57 @@ impl Repository {
         )
     }
 
+    /// An absent sparse directory cannot contribute worktree changes.
+    /// For status also prove the staged tree equals HEAD, hashing the
+    /// stored directory IDs as tree entries without visiting their leaves.
+    /// A materialized directory or staged difference needs the full reader.
+    pub(crate) fn visible_sparse_index(
+        &self,
+        git: &Anchor,
+        wt: &Anchor,
+        head: Option<ObjectId>,
+    ) -> Result<Option<IndexView>, Error> {
+        let mut state = self.read_index_raw_anchored(git)?;
+        let mut collapsed = false;
+        for row in &state.entries {
+            if row.mode != 0o040000 {
+                continue;
+            }
+            let Some(path) = row.path.strip_suffix(b"/") else {
+                return Ok(None);
+            };
+            if !row.skip_worktree || row.stage != 0 || !matches!(wt.lstat(path), Ok(None)) {
+                return Ok(None);
+            }
+            collapsed = true;
+        }
+        if !collapsed {
+            return Ok(None);
+        }
+        if let Some(root) = head {
+            let entries = state
+                .entries
+                .iter()
+                .map(|row| crate::store::index::EntryRef {
+                    path: &row.path,
+                    id: row.id,
+                    mode: row.mode,
+                    stage: row.stage,
+                    assume_valid: row.assume_valid,
+                    skip_worktree: row.skip_worktree,
+                    intent_to_add: row.intent_to_add,
+                    stat: row.stat,
+                });
+            let cache = cache_tree::CacheTree::from_rows(entries, state.hash)?;
+            if cache.nodes.first().and_then(|node| node.valid) != Some((state.entries.len(), root))
+            {
+                return Ok(None);
+            }
+        }
+        state.entries.retain(|row| row.mode != 0o040000);
+        Ok(Some(IndexView::from_state(state)?))
+    }
+
     fn status_report_filtered(
         &self,
         options: StatusOptions,
@@ -281,33 +332,49 @@ impl Repository {
             && matches!(options.untracked, UntrackedMode::Normal)
             && options.ignored == IgnoredMode::No;
         let slot = std::sync::OnceLock::new();
-        let (index, head_tree, analysis) = self.read_index_view_into(
-            &git,
-            &slot,
-            || -> Result<_, Error> {
-                let (head_name, head_id) = self.inner.head_reference()?;
-                let id = head_id.map(ObjectId::from);
-                let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
-                let root = id.map(|id| objects.tree_id(id, hash)).transpose()?;
-                Ok((head_name, id, objects, root))
-            },
-            |index| {
-                // Without a usable `TREE` extension, hashing the index's
-                // trees is far cheaper than reading all of HEAD's.
-                let cache_tree = cache_tree::CacheTree::for_index(index, hash);
-                let prepared = untracked_cache
-                    .then(|| crate::status::untracked_cache::prepare(index, hash, ignorecase));
-                (cache_tree, prepared)
-            },
-        )?;
-        let (head_name, id, mut objects, root) = head_tree?;
-        let (cache_tree, prepared) = analysis;
-        let head = match root {
-            Some(root) => {
-                cache_tree::head_view(&mut objects, root, hash, index, Some(&cache_tree?))?
-            }
-            None => cache_tree::HeadView::empty(),
+        let resolve_head = || -> Result<_, Error> {
+            let (head_name, head_id) = self.inner.head_reference()?;
+            let id = head_id.map(ObjectId::from);
+            let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+            let root = id.map(|id| objects.tree_id(id, hash)).transpose()?;
+            Ok((head_name, id, objects, root))
         };
+        let sparse = if !checkout && self.config_bool("index.sparse")? == Some(true) {
+            let (name, id, objects, root) = resolve_head()?;
+            if let Some(root) = root
+                && !objects.has_replacements()
+            {
+                self.visible_sparse_index(&git, &wt, Some(root))?
+                    .map(|view| (view, name, id, objects))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (index, head_name, id, head, prepared, mut objects) =
+            if let Some((view, name, id, objects)) = sparse {
+                let head = cache_tree::HeadView::shared_index(view.len());
+                (slot.get_or_init(|| view), name, id, head, None, objects)
+            } else {
+                let (index, head_tree, analysis) =
+                    self.read_index_view_into(&git, &slot, resolve_head, |index| {
+                        let cache_tree = cache_tree::CacheTree::for_index(index, hash);
+                        let prepared = untracked_cache.then(|| {
+                            crate::status::untracked_cache::prepare(index, hash, ignorecase)
+                        });
+                        (cache_tree, prepared)
+                    })?;
+                let (head_name, id, mut objects, root) = head_tree?;
+                let (cache_tree, prepared) = analysis;
+                let head = match root {
+                    Some(root) => {
+                        cache_tree::head_view(&mut objects, root, hash, index, Some(&cache_tree?))?
+                    }
+                    None => cache_tree::HeadView::empty(),
+                };
+                (index, head_name, id, head, prepared, objects)
+            };
         let branch = options
             .branch
             .then(|| self.status_branch(head_name, id))
