@@ -461,6 +461,9 @@ impl<'a> Storage<'a> {
         let mut read = ReadSession::new(&self.db);
         let mut reached = Reachable::default();
         let mut edges = roots.len();
+        // The graph writer charges roots and commit parents, independently
+        // of bitmap rows. All GC roots are a cheap upper bound on graph tips.
+        let mut parent_room = commit_graph::edge_limit().checked_sub(roots.len());
         if edges > resident_limit || edges > work_limit {
             return Err(crate::store::Error::Limit("reachable object graph").into());
         }
@@ -468,10 +471,11 @@ impl<'a> Storage<'a> {
             let actual = match reached.links.get(&oid) {
                 Some(&(kind, _)) => kind,
                 None => {
+                    let mut decoded = None;
                     let (kind, mut links) =
                         if let Some((kind, Some(links))) = known.links.remove(&oid) {
-                            if capture_commits && let Some(commit) = known.commits.remove(&oid) {
-                                reached.commits.insert(oid, commit);
+                            if capture_commits && kind == ObjectKind::Commit {
+                                decoded = known.commits.remove(&oid);
                             }
                             (kind, links)
                         } else if known.verified_blobs.remove(&oid.into()) {
@@ -481,13 +485,21 @@ impl<'a> Storage<'a> {
                             let mut links = crate::transport::object_links(self.hash, &object)
                                 .map_err(boxed)?;
                             links.shrink_to_fit();
-                            if capture_commits && object.kind == ObjectKind::Commit {
-                                reached
-                                    .commits
-                                    .insert(oid, commit_graph::decode_commit(oid, &object));
+                            if capture_commits
+                                && parent_room.is_some()
+                                && object.kind == ObjectKind::Commit
+                            {
+                                decoded = Some(commit_graph::decode_commit(oid, &object));
                             }
                             (object.kind, links)
                         };
+                    if let (Some(room), Some(commit)) = (parent_room, decoded) {
+                        let parents = commit.as_ref().map_or(0, |c| c.parents.len());
+                        parent_room = room.checked_sub(parents);
+                        if parent_room.is_some() {
+                            reached.commits.insert(oid, commit);
+                        }
+                    }
                     if shallow.contains(&oid) {
                         links.retain(|&(_, kind)| kind != ObjectKind::Commit);
                     }
@@ -507,6 +519,14 @@ impl<'a> Storage<'a> {
                 }
             };
             expect_kind(expected, actual)?;
+        }
+        if capture_commits && parent_room.is_none() {
+            // A large index or reflog can exhaust the estimate without
+            // contributing a single graph edge. Check the exact ref closure
+            // before publishing packs or expiring logs.
+            drop(known);
+            reached.commits.clear();
+            reached.commits = commit_graph::preflight(self)?;
         }
         #[cfg(test)]
         REACHABILITY_EDGES.set(edges);

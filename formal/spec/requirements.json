@@ -13382,6 +13382,24 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/maintenance/repack/recovery.rs::verified_survivor_distinguishes_allocation_drift_from_replacement"
     },
+    "REQ-WRITE-1021": {
+      "statement": "GC matches Git for partially specified reflog rules and skips scoped expiry when both global cutoffs are disabled.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::gc_matches_git_for_partial_rules_and_disabled_global_expiry"
+    },
+    "REQ-WRITE-1022": {
+      "statement": "GC rejects over-budget commit graphs before repack or reflog expiry and accepts the exact limit for loose and packed merge parents.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::gc_preflights_commit_graph_parent_limit_before_repack"
+    },
+    "REQ-PERF-1026": {
+      "statement": "Creation entries with repeated direct tips incur commit reads bounded by distinct tips within one reflog expiry operation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::repeated_creation_tips_read_each_loose_commit_once_per_planner"
+    },
     "REQ-PERF-1025": {
       "statement": "GC bounds ancestry visits for creation logs of unchanged remote tips on shared history and checks ancestry after a tip moves.",
       "tier": "os_oracle",

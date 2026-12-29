@@ -113,7 +113,9 @@ impl ExpireOptions {
             .map(|(_, value)| value);
         let stash = name == b"refs/stash";
         let default = |days: i64| {
-            if stash {
+            // A matching pattern supplies the entire policy. Its omitted
+            // cutoff is disabled, even if the global policy would expire it.
+            if stash || scoped.is_some() {
                 Expiry::Never
             } else {
                 Expiry::Before(self.now.saturating_sub(days * 86400))
@@ -161,6 +163,14 @@ impl Repository {
     }
 
     pub(crate) fn expire_maintenance_reflogs(&self, options: &ExpireOptions) -> Result<(), Error> {
+        // Git GC skips the expiry task itself in this case, even if a
+        // pattern would expire entries during an explicit reflog expire.
+        if matches!(
+            (options.configured.expire, options.configured.unreachable),
+            (Some(Expiry::Never), Some(Expiry::Never))
+        ) {
+            return Ok(());
+        }
         self.expire_reflogs_in(&[], options, true, None).map(|_| ())
     }
 
@@ -185,6 +195,7 @@ impl Repository {
             reader: ReadSession::new(&db),
             shallow: self.history_boundaries(&common, GraphLimits::default())?,
             complete: HashMap::new(),
+            creation_tips: HashSet::new(),
             reach: None,
             head_roots: None,
             decisions: Vec::new(),
@@ -463,6 +474,8 @@ struct Planner<'a> {
     reader: ReadSession<&'a ObjectDatabase>,
     shallow: HashSet<ObjectId>,
     complete: HashMap<(ObjectId, crate::ObjectKind), bool>,
+    // Validated direct commits only. Membership proves nothing about parents.
+    creation_tips: HashSet<ObjectId>,
     reach: Option<(ObjectId, HashSet<ObjectId>)>,
     head_roots: Option<HashSet<ObjectId>>,
     decisions: Vec<ExpireDecision>,
@@ -535,9 +548,13 @@ impl Planner<'_> {
                 // ancestry once per remote ref. Tags and missing tips still
                 // need the ordinary peeling and reachability rules.
                 if ends[0].is_null() && ends[1] == root {
+                    if self.creation_tips.contains(&root) {
+                        return Ok(false);
+                    }
                     match self.reader.read(root.oid()) {
                         Ok(object) if object.kind == ObjectKind::Commit => {
                             self.walk.node(root)?;
+                            self.creation_tips.insert(root);
                             return Ok(false);
                         }
                         Ok(_) | Err(store::Error::MissingObject(_)) => {}

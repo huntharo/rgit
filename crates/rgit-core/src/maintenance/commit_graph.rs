@@ -27,6 +27,18 @@ use super::{MAX_EDGES, MAX_OBJECTS, Storage, changed, expect_kind, publish};
 
 pub(super) type CommitCache = BTreeMap<Oid, Result<Commit, Error>>;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static EDGE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_EDGES) };
+}
+
+pub(super) fn edge_limit() -> usize {
+    #[cfg(test)]
+    return EDGE_LIMIT.get();
+    #[cfg(not(test))]
+    MAX_EDGES
+}
+
 /// How `commit-graph write --split` combines the new layer with the chain.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SplitStrategy {
@@ -152,6 +164,23 @@ fn generation_data(storage: &Storage<'_>) -> Result<bool, Error> {
     }
 }
 
+/// Only needed when the GC walk could not prove that the graph fits.
+pub(super) fn preflight(storage: &Storage<'_>) -> Result<CommitCache, Error> {
+    if !crate::replace::for_reads(&storage.repo.inner)?.is_empty() {
+        return Ok(CommitCache::new());
+    }
+    let commits = collect_commits(
+        storage,
+        CommitSource::Reachable,
+        &mut CommitCache::new(),
+        &Graph::default(),
+    )?;
+    Ok(commits
+        .into_iter()
+        .map(|(id, commit)| (id, Ok(commit)))
+        .collect())
+}
+
 fn collect_commits(
     storage: &Storage<'_>,
     source: CommitSource<'_>,
@@ -166,6 +195,7 @@ fn collect_commits(
     match source {
         CommitSource::Reachable => {
             let mut peeled = BTreeMap::new();
+            let mut tip_room = edge_limit();
             for (tip, expected) in storage.refs()? {
                 if let Some(&kind) = peeled.get(&tip) {
                     expect_kind(expected, kind)?;
@@ -175,10 +205,15 @@ fn collect_commits(
                 expect_kind(expected, object.kind)?;
                 peeled.insert(tip, object.kind);
                 if object.kind == ObjectKind::Commit {
-                    if known.position(id).is_none() {
-                        cached
-                            .entry(id)
-                            .or_insert_with(|| decode_commit(id, &object));
+                    if known.position(id).is_none()
+                        && let std::collections::btree_map::Entry::Vacant(slot) = cached.entry(id)
+                    {
+                        // Bound decoded tips even before the parent walk starts.
+                        let commit = decode_commit(id, &object)?;
+                        tip_room = tip_room
+                            .checked_sub(commit.parents.len())
+                            .ok_or(crate::store::Error::Limit("commit-graph size"))?;
+                        slot.insert(Ok(commit));
                     }
                     pending.push(id);
                 }
@@ -290,7 +325,7 @@ fn collect_commits(
             (None, None) => read_commit(&mut read, id)?,
         };
         edges += commit.parents.len();
-        if commits.len() >= MAX_OBJECTS || edges > MAX_EDGES {
+        if commits.len() >= MAX_OBJECTS || edges > edge_limit() {
             return Err(crate::store::Error::Limit("commit-graph size").into());
         }
         pending.extend(commit.parents.iter().copied());

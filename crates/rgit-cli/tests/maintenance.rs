@@ -701,6 +701,78 @@ fn maintenance_lock_and_prefetch_preserve_reference_and_object_boundaries() -> R
 }
 
 #[test]
+fn gc_matches_git_for_partial_rules_and_disabled_global_expiry() -> Result {
+    let current = "refs/remotes/origin/current";
+    let moved = "refs/remotes/origin/moved";
+    for backend in ["files", "reftable"] {
+        for (config, expected) in [
+            (
+                vec![
+                    "gc.reflogExpire=never",
+                    "gc.refs/remotes/*.reflogExpireUnreachable=never",
+                ],
+                [1, 2],
+            ),
+            (
+                vec![
+                    "gc.reflogExpireUnreachable=never",
+                    "gc.refs/remotes/*.reflogExpire=never",
+                ],
+                [1, 2],
+            ),
+            (
+                vec![
+                    "gc.reflogExpire=never",
+                    "gc.reflogExpireUnreachable=never",
+                    "gc.refs/remotes/*.reflogExpire=all",
+                ],
+                [1, 2],
+            ),
+            (
+                vec![
+                    "gc.reflogExpire=never",
+                    "gc.refs/remotes/*.reflogExpire=all",
+                ],
+                [0, 0],
+            ),
+        ] {
+            let mut outcomes = Vec::new();
+            for native in [false, true] {
+                let Some(temp) = fixture("sha1", backend)? else {
+                    break;
+                };
+                let root = temp.path();
+                let lost = text(git(root, &["commit-tree", "HEAD^{tree}", "-m", "lost"])?)?;
+                for (name, id) in [(current, "HEAD"), (moved, &lost), (moved, "HEAD")] {
+                    let out = git_command(root)
+                        .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+                        .args(["update-ref", "--create-reflog", name, id])
+                        .output()?;
+                    assert!(out.status.success(), "{out:?}");
+                }
+                let mut args = Vec::new();
+                for setting in &config {
+                    args.extend(["-c", *setting]);
+                }
+                args.extend(["gc", "--no-detach"]);
+                if native {
+                    ok(root, &args)?;
+                } else {
+                    git(root, &args)?;
+                }
+                let entries = |name| text(git(root, &["reflog", "show", "--format=%H", name])?);
+                outcomes.push([entries(current)?, entries(moved)?]);
+            }
+            if let [oracle, actual] = outcomes.as_slice() {
+                assert_eq!(oracle.each_ref().map(|s| s.lines().count()), expected);
+                assert_eq!(actual, oracle, "{backend} {config:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn gc_matches_git_for_overlapping_reflog_rules() -> Result {
     for backend in ["files", "reftable"] {
         for specific_first in [true, false] {
