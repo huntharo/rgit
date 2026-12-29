@@ -251,7 +251,7 @@ fn config_cas_and_crash_cuts_preserve_complete_snapshots() -> Result {
 }
 
 #[test]
-fn parallel_graph_checks_reject_checksum_and_generation_damage() -> Result {
+fn bounded_history_checks_visited_generations_and_verify_checks_checksum() -> Result {
     let dir = init("sha256")?;
     let root = dir.path();
     let mut stream = Vec::new();

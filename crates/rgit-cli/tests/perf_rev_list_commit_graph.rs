@@ -316,9 +316,8 @@ fn grow(root: &Path, from: usize, count: usize) -> Result {
 }
 
 #[test]
-fn concurrent_count_verification_gates_the_answer() -> Result {
-    // A graph this large is counted while another thread verifies its
-    // checksums and generations. The count must wait for that verdict.
+fn visited_edges_and_coverage_gate_the_count() -> Result {
+    // Both layouts must reject the visited shortcut before returning a count.
     for hash in ["sha1", "sha256"] {
         for split in [false, true] {
             let dir = fixture(hash)?;

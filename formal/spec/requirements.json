@@ -3324,7 +3324,7 @@
       "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::new_commits_cross_into_existing_graph"
     },
     "REQ-DAG-933": {
-      "statement": "Missing, truncated or checksum-invalid graph layers fall back to the object walk.",
+      "statement": "Missing, truncated or identity-mismatched split layers and truncated single graphs select the object walk for rev-list. A single-file trailer change alone permits ordinary queries.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::broken_graph_files_fall_back"
@@ -8391,7 +8391,7 @@
       "rust_symbol": "crates/rgit-core/tests/grep_syscall_perf.rs::grep_matches_c_git_across_sources_threads_and_symlink_boundaries"
     },
     "REQ-PERF-795": {
-      "statement": "merge-base --independent resolves graphed tips directly on compact commit-graph indices with zero commit ODB inflations, prunes via generation numbers, shares ref and pack-catalog state, and propagates corrupt-graph errors.",
+      "statement": "merge-base --independent resolves covered tips by position with zero commit inflations, prunes by generation, shares ref and pack state and rejects malformed headers while tolerating single-file trailer damage.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::merge_base_independent_uses_commit_graph_and_prunes_generations"
@@ -10120,10 +10120,10 @@
       "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::config_cas_and_crash_cuts_preserve_complete_snapshots"
     },
     "REQ-PARITY-1068": {
-      "statement": "First-parent counts expand reflog and message selectors on large graphs. Bounded ancestry and line history reject bad graph checksums and independently checksummed generation damage before emitting output.",
+      "statement": "First-parent counts expand reflog and message selectors on large graphs. Bounded ancestry and line history accept trailer-only damage but reject inconsistent visited generations before output.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::parallel_graph_checks_reject_checksum_and_generation_damage"
+      "rust_symbol": "crates/rgit-cli/tests/wave6_linux_hunt.rs::bounded_history_checks_visited_generations_and_verify_checks_checksum"
     },
     "REQ-PARITY-1069": {
       "statement": "Seeded history, presentation, path, stage and config transitions agree with Git in SHA-1 and SHA-256 repositories.",
@@ -10336,16 +10336,16 @@
       "rust_symbol": "crates/rgit-cli/tests/wave7_dag_perf_log.rs::split_merge_pages_headers_filters_and_mode_overrides"
     },
     "REQ-PARITY-1104": {
-      "statement": "Selected graph checksum failures and mismatched pack trailers stop the covered history queries before output.",
+      "statement": "A changed graph trailer stops reverse blame and name-rev before output but permits date-ordered log and describe. Mismatched pack trailers still stop the covered queries.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/wave7_dag_perf_log.rs::selected_graph_and_pack_damage_fail_before_output"
+      "rust_symbol": "crates/rgit-cli/tests/wave7_dag_perf_log.rs::graph_trailer_policy_depends_on_consumer_and_pack_damage_stops_output"
     },
     "REQ-PARITY-1105": {
-      "statement": "Small named default pages bypass large graphs while date-ordered pages reject a corrupt graph trailer.",
+      "statement": "Small named default pages bypass large graphs. Date-ordered pages visit graph rows and tolerate a single-file trailer mismatch.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/tests/wave7_dag_perf_log.rs::large_graph_named_pages_skip_the_graph_but_date_order_checks_it"
+      "rust_symbol": "crates/rgit-core/tests/wave7_dag_perf_log.rs::large_graph_named_pages_bypass_and_date_pages_tolerate_trailer_damage"
     },
     "REQ-PARITY-1106": {
       "statement": "Sparse named log pages and streaming annotation of one or one hundred commits bound history visits independently of older mainline length.",
@@ -11555,10 +11555,10 @@
       "rust_symbol": "crates/rgit-cli/tests/transport_ssh.rs::in_process_ssh_reuses_a_connection_or_replaces_a_refused_one"
     },
     "REQ-DAG-940": {
-      "statement": "A commit count that runs beside graph verification is returned only after every check passes; a wrong edge under a stale or recomputed checksum selects the object walk and a missing root is an error without output.",
+      "statement": "A visited shortcut inconsistent with graph generations selects the object count even with a recomputed checksum. A missing reachable root fails without output.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::concurrent_count_verification_gates_the_answer"
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::visited_edges_and_coverage_gate_the_count"
     },
     "REQ-DAG-941": {
       "statement": "Deferred graph loading with its postponed checks accepts exactly the graphs the eager reader accepts and exposes the same rows, under bit flips and truncation of every layer with stale and recomputed checksums.",
@@ -12239,10 +12239,10 @@
       "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::parallel_and_sequential_merges_agree"
     },
     "REQ-PARITY-646": {
-      "statement": "A merge base computed while the commit-graph is still being checked is discarded if any byte of that file is damaged or a row that was used names other parents than its commit.",
+      "statement": "Merge-base retains the expected fork across sampled byte damage and discards a graph answer when an expanded parent list disagrees with the commit, even under a matching checksum.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::merge_base_never_trusts_a_damaged_commit_graph"
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::merge_base_checks_expanded_edges_against_objects"
     },
     "REQ-PARITY-647": {
       "statement": "A merge pairs edited files whose directory moved when the other side only added files to the old directory, and places those files as C Git does.",
@@ -12745,6 +12745,108 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/src/pack/plan.rs::version_segment_boundary_matrix"
+    },
+    "REQ-DAG-960": {
+      "statement": "Queries tolerate unrelated damage, verify and fsck detect it, malformed headers, fanout and visited edges cause fallback or refusal, and invalid Bloom bounds stop log.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_lazy_graph_lca_topo_bloom.rs::unused_damage_is_for_verification_and_visited_damage_is_rejected"
+    },
+    "REQ-DAG-961": {
+      "statement": "Both hash formats preserve ancestry, ordered pages and literal path results on skewed criss-cross and octopus histories with and without generation and Bloom data.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_lazy_graph_lca_topo_bloom.rs::criss_cross_skew_octopus_and_object_fallback"
+    },
+    "REQ-DAG-962": {
+      "statement": "Seeded skewed histories agree with Git for topological and date windows and symmetric listings and counts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_lazy_graph_lca_topo_bloom.rs::seeded_order_and_symmetric_ranges"
+    },
+    "REQ-DAG-963": {
+      "statement": "For two graphed tips with distinct generation ranks, plain merge-base prefers the highest-ranked base while --all uses committer dates.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_lazy_graph_lca_topo_bloom.rs::single_base_prefers_generation_while_all_sorts_by_date"
+    },
+    "REQ-DAG-964": {
+      "statement": "Symmetric counts exclude every shared ancestor even when a common merge predates its ancestors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_lazy_graph_lca_topo_bloom.rs::symmetric_count_excludes_common_tail_despite_clock_skew"
+    },
+    "REQ-PERF-1000": {
+      "statement": "Fixed-size history pages, independent tips, nearby merge bases, symmetric ranges and literal path queries retain bounded work as the cold prefix grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave11_lazy_graph_lca_topo_bloom.rs::bounded_windows_ignore_repository_depth"
+    },
+    "REQ-PARITY-1219": {
+      "statement": "Describe preserves annotated packed tag tie handling and embedded names on covered commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_lazy_graph_lca_topo_bloom.rs::packed_tag_ties_and_embedded_names"
+    },
+    "REQ-PERF-1001": {
+      "statement": "After indexed apply, write-tree rebuilds changed ancestors and a warm pass probes each distinct packed subtree once.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave11_apply_write_tree_perf.rs::repeated_packed_subtrees_share_one_probe_per_distinct_tree"
+    },
+    "REQ-IDX-1000": {
+      "statement": "Index hash reuse covers early and late edits and rejects damaged input for both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave11_apply_write_tree_perf.rs::large_writer_checksums_cover_early_and_late_edits_and_refuse_corruption"
+    },
+    "REQ-IDX-1001": {
+      "statement": "Indexed apply, prefix and full tree writes and commit agree with an independent Git tree for index versions 2 and 4.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_apply_write_tree_perf.rs::apply_refresh_and_commit_match_independent_git_tree"
+    },
+    "REQ-WRITE-1000": {
+      "statement": "Incomplete v3 publication leaves no journal. Replay across published cuts refuses damaged blocks, tails and competing index bytes, preserves foreign locks and reaches the expected tree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_apply_write_tree_perf.rs::compact_journal_replays_and_refresh_respects_foreign_lock"
+    },
+    "REQ-WRITE-1001": {
+      "statement": "Indexed v1 and private-image v2 apply journals replay after interruption for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_apply_write_tree_perf.rs::full_index_and_private_image_journals_remain_replayable"
+    },
+    "REQ-APFS-1000": {
+      "statement": "Live and final-unmap edits to the mapped preimage prevent indexed apply publication for both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_apply_write_tree_perf.rs::native_apfs_mapped_preimage_blocks_indexed_apply"
+    },
+    "REQ-PARITY-1220": {
+      "statement": "History pattern flags select the last engine independently of case folding and filter before pagination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_log_e_rename_limit.rs::history_patterns_choose_the_last_engine_before_pagination"
+    },
+    "REQ-PARITY-1221": {
+      "statement": "Diff and history rename limits use remaining candidates and preserve matches and diagnostics across config and command overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_log_e_rename_limit.rs::limit_uses_residual_matrix_and_warns_only_when_exhaustive_search_is_skipped"
+    },
+    "REQ-PERF-1002": {
+      "statement": "Residual 1000 by 1000 rename searches fit the default limit. A 1001 by 1001 search skips exhaustive work and preserves exact moves.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave11_log_e_rename_limit.rs::default_matrix_boundary_is_strict_after_exact_pruning"
+    },
+    "REQ-PARITY-1222": {
+      "statement": "Parallel histogram patches preserve serial output order and exact matches on an oversized rename matrix for both hash widths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave11_log_e_rename_limit.rs::large_histogram_patch_preserves_order_and_exact_pairs"
     }
   }
 }

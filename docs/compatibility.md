@@ -27,7 +27,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit ls-tree [-r] [-d] [-t] [-l\|--name-only\|--name-status\|--object-only\|--format=<format>] [--abbrev[=<n>]] [--full-name] [--full-tree] [-z] <revision> [<path>...]` | List the immediate entries by default. Optional recursion, directory rows and blob sizes. Tree and gitlink sizes are displayed as a dash. |
 | `rgit -C <directory> status [--long\|-s\|--porcelain[=v1\|v2]] [--branch] [-z] [--ignored] [-u[no\|normal\|all]] [--no-renames] [--[no-]ahead-behind] [--[no-]show-stash] [-- <pathspec>...]` | Git's long human format by default (see [status formats](#status-formats-and-pathspecs)), or short and porcelain v1/v2 output with tracked, untracked and ignored groups separately sorted. |
 | `rgit -C <directory> diff [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [--cc\|-c] [--compact-summary] [--color-words[=<regex>]]` | Index-to-worktree or HEAD-to-index comparison; default output is a patch. Unmerged paths print Git's combined conflict patch. Quiet implies exit-code; changes exit 1, unchanged exits 0, errors exit 128. |
-| `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases follow descending committer date, with ties in discovery order. Plain mode returns the first. |
+| `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. With two covered tips, plain mode selects the first base in generation order. `--all` lists bases by descending committer date, breaking ties in discovery order. |
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
 | `rgit -C <directory> init [-q] [--bare] [--shared[=<mode>]] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
@@ -618,9 +618,10 @@ command.
   small graph.
 - Small unfiltered `log -n` pages at one named tip can skip a large
   commit-graph, including with `--decorate-refs`, `--pretty=raw` and
-  `--date=format:<format>`. `--date-order` uses verified generation data
-  when available. Graph verification still reads the selected graph
-  linearly. Sparse pack index lookups avoid scanning the full name table.
+  `--date=format:<format>`. `--date-order` uses generation data checked at visited rows.
+  Sparse pack index lookups avoid scanning the full name table. With
+  fully peeled packed tags and no replacements or name filters, `describe`
+  looks up candidates by peeled ID, opening tags for ties and the winner.
 - With a requested diff, `log -m` compares a merge separately with each
   parent. `-S`, `-G` and `--find-object` check the parent comparisons
   before counting a merge against the page limit. Only matching comparisons
@@ -661,8 +662,10 @@ command.
   until its date reaches the front of the queue. A changed-path Bloom
   miss on a merge proves the selected path unchanged against the first
   parent for ordinary history simplification. Equal directory IDs also
-  avoid descending a literal path. Walks using the graph still check the
-  entire snapshot's checksum, layout, edges and generation data.
+  avoid descending a literal path. A bounded topological walk waits for
+  all reachable children before emitting a parent. Ordinary walks read
+  graph pages as needed under [ADR 0002](decisions/0002-compute-ancestry-from-decoded-parent-edges.md)
+  (PWR-1114, PWR-1115, PWR-1116).
 - `show -m` compares a merge with each parent separately. It accepts
   paths, patch, raw, name, summary and statistics output, including
   `--numstat`, `--compact-summary` and `--dirstat`. `--first-parent`
@@ -734,13 +737,15 @@ or `log -- name` for the path.
 
 `log` accepts `--topo-order`, `--date-order` and `--author-date-order`.
 The date orders select the newest ready commit after its children.
-A single literal path may use a changed-path Bloom miss to skip the
-first-parent tree comparison. The graph must pass the normal structural
-and checksum checks, and the tree and first parent must match the commit.
-This trusts the filter contents. Wildcards, replacements, shallow history,
-`--follow`, absent graphs, missing split layers and `core.commitGraph=false` use ordinary tree
-comparisons. If a selected graph cannot be opened or decoded, the path
-query reports the error. Version 1 filters are used only for ASCII paths.
+A changed-path Bloom filter can skip the first-parent tree comparison
+when every requested literal path has a negative probe. A possible hit
+can also be ruled out by probing its immediate directory. Each probe
+checks the layer's offset bounds. The walk trusts the filter bits and
+checks the commit's tree and first parent. Literal file lookups reuse
+directory entries by tree ID and component. Wildcards, replacements,
+shallow history, `--follow`, absent graphs and `core.commitGraph=false`
+use ordinary tree comparisons. A selected graph that cannot be opened
+or decoded stops the query. Version 1 filters are used only for ASCII paths.
 
 `log` and `show` expand message tabs every eight columns in medium, full
 and fuller output. Use `--expand-tabs[=<width>]` or `--no-expand-tabs` to
@@ -773,13 +778,20 @@ the mailmap by default.
 `%aN`, `%aE`, `%cN` and `%cE` request canonical identities. The
 corresponding lowercase tokens use the stored fields.
 
-`log` and `rev-list` accept `--author`, `--committer`, `--grep`,
-`-i/--regexp-ignore-case`, `-F/--fixed-strings`, `--all-match`, and
-`--invert-grep`. Repeated patterns within one field are alternatives by
-default. `--all-match` requires every message pattern to occur somewhere in
-the message. `--invert-grep` selects messages that match none of the patterns.
-Author, committer and message conditions combine together. Matching uses the basic byte expressions and
-ASCII case folding described below for `grep`. Author and committer filters
+`log`, `rev-list` and `show` accept `--author`, `--committer`, `--grep`,
+`--all-match` and `--invert-grep`. The last of `--basic-regexp` (default),
+`-E/--extended-regexp`, `-F/--fixed-strings` and `-P/--perl-regexp`
+selects the pattern syntax. `-i/--regexp-ignore-case` controls ASCII
+case folding independently. Extended patterns allow up to 128 expanded
+alternatives per expression, single-atom repeats and optional groups.
+Repeated groups and multiple `--all-match` message patterns with extended
+alternatives are unsupported. `-P` accepts literals and refuses patterns
+requiring PCRE with the diagnostic from a Git build without PCRE (PWR-1120).
+
+Repeated patterns within one field are alternatives by default.
+`--all-match` requires every message pattern somewhere in the message.
+`--invert-grep` selects messages that match none of the patterns. Author,
+committer and message conditions combine together. Author and committer filters
 match through the closing email bracket. `--since/--after`
 and `--until/--before` use committer time. They accept Unix seconds, ISO 8601
 and `YYYY/MM/DD` timestamps, RFC 2822 dates, and natural/relative approxidate
@@ -992,6 +1004,20 @@ fresh mutating apply replays a pending journal before reading
 another patch. Recovery accepts only the old or already-published value at
 each destination. The operator must confirm the old process is gone before
 clearing its stale locks. See [ADR 0003](decisions/0003-local-write-lifecycle.md).
+
+For large checksummed index edits, the private `rgit apply 3` journal
+can store both versions of each changed 4 KiB block and both index tails
+instead of two full copies. Recovery combines these with the unchanged
+blocks of the current index, verifies both reconstructed checksums and
+then compares the current bytes with the old and new images under
+`index.lock`. Recover a pending v3 journal with this build or newer.
+Older rgit versions cannot replay it. This build still reads v1 and v2
+journals. Git's on-disk formats are unchanged (PWR-1117).
+
+The index writer clears racy sizes before computing the checksum. It
+can resume from a verified hash state only for a byte-identical prefix.
+When reusing cached subtrees, ordered probes check each distinct packed
+tree ID once even if many directories share it.
 
 Mailbox replay records the expected commit before applying its checkout and
 updating the ref. Replay recognizes an already-published commit and advances
@@ -3093,20 +3119,18 @@ another worktree's private refs; rgit retains them.
   allows up to 16 million tree rows and 64 MiB of changed path bytes.
   Writes refuse grafts, replacement
   refs and timestamps outside the format's unsigned 34-bit range.
-  `merge-base` and `rev-list` derive ancestry from commit parents. Ancestor
-  checks (`merge-base --is-ancestor` and library callers) prune commits
-  whose graph generation is below the ancestor's, preferring corrected dates
-  and falling back to generation v1. Parents are still read from the
-  objects. An absent or disabled graph, a graph row whose parents disagree
-  with the object, shallow history or replacement refs select the full parent
-  walk. If stored generations disagree with the values computed from graph
-  edges, `merge-base --is-ancestor` warns and walks object parents. Other
-  graph read or decode errors remain fatal for this command. Library
-  `is_ancestor` calls and ambiguous three-dot diff ordering propagate graph
-  errors. For a malformed or checksum-invalid
-  graph, `rev-list` warns on stderr and uses the object walk (REQ-DAG-933).
-  The library retains the cause in `RevList::graph_warning`. Filesystem
-  errors and errors checking physical index coverage propagate (PWR-723).
+  `merge-base` and `rev-list` derive ancestry from parent edges.
+  Ancestor checks prune below the target generation, preferring corrected
+  dates on all-v2 chains. Shallow history, replacements, missing coverage
+  or an entry row that disagrees with its commit can require object walks.
+  `merge-base --is-ancestor` warns and retries on inconsistent generations.
+  Other graph read or decode errors remain fatal for this command.
+  Library `is_ancestor` and ambiguous three-dot diff ordering propagate
+  graph errors. On a malformed header, missing listed layer or invalid
+  visited row, `rev-list` discards the speculative result, warns and walks
+  objects (REQ-DAG-933). The library retains the cause in
+  `RevList::graph_warning`. Filesystem and physical coverage errors
+  propagate (PWR-723).
 - Fsck checks the original mode bytes. It warns once per tree for
   `badFilemode`, exempting `100664` unless `--strict` is set. This warning
   leaves the exit status unchanged. `zeroPaddedFilemode` is a warning by
@@ -3175,14 +3199,15 @@ These reads do not audit unrelated pack records.
 
 Graph queries peel annotated tags to commits and treat declared shallow
 commits as roots. Missing or malformed history encountered during traversal
-is an error. Iterative validation rejects cycles without recursion. With a
-verified commit-graph, ancestor checks prune strictly lower generations and
-merge-base processes newer generations first. It verifies expanded parent
-lists against the objects and stops when the remaining work is covered by
-known common ancestors. The checksum and generation numbers of the whole
-graph are checked while the walk runs, and its answer is dropped if they fail.
-A pruned walk may leave unrelated damage undetected.
-Use `commit-graph verify` and `fsck` to check the entire store.
+is an error. Iterative validation rejects cycles without recursion. With
+a usable graph, merge-base checks expanded parent lists against the objects
+and stops when the remaining work is covered by known common ancestors.
+A covered symmetric range shares one generation frontier across both tips.
+It excludes shared ancestors even under clock skew. In a reduced case
+with a low-dated common merge, Git 2.56.1 reported `3 1` for
+`rev-list --left-right --count` where the parent sets give `2 1`.
+rgit returns the set difference. Covered independent tips and symmetric
+ranges can use graph positions without inflating commit objects.
 
 The default `GraphLimits` allows 1,879,048,191 commits (below the reserved
 0x70000000 parent sentinel) and uses the host size range for parent links.
@@ -3190,34 +3215,32 @@ Library callers can set smaller limits. The shallow file allows up to 66
 bytes and one record per permitted commit. A split file may identify up to
 255 base layers. Topological levels saturate at 0x3fffffff.
 
-The walk reader checks the entire encoded graph, including checksums, and
-keeps one private snapshot per layer. On Linux and macOS the reader fills an
-anonymous mapping from the anchored file. Other platforms use byte vectors.
-Both keep validated bytes stable across truncation or replacement. When a
-graph file fails these checks, `rev-list` and `merge-base` ignore it and
-walk the object store, and `log` and the other history commands report the
-damage and stop. An empty graph file is such a failure (PWR-917). C Git
-warns and continues in every case. Memory
-includes the encoded files, octopus edges and query state. Full object
-fallbacks, graph maintenance and mixed chains requiring generation
-recomputation can use additional O(V + E) storage.
+Ordinary `merge-base`, `merge-tree` base selection, `rev-list`, `log` and
+`describe` open each graph layer through the objects directory anchor.
+They check header and chunk layout, object format, fanout order and total,
+base links and split-layer trailer identities. Each open handle survives
+replacement by rename. Private pages are filled on demand, with copies
+for records spanning pages. A short read after truncation is an error.
+Walks decode visited edges and check levels and corrected dates against
+immediate parents before using them as priorities or cutoffs.
+
+A single-file trailer mismatch alone does not invalidate an ordinary
+query. Plausible interior changes, incorrect Bloom bits and unvisited
+damage can go undetected. `commit-graph verify` and `fsck` still check the
+entire graph and checksum. `blame` and `name-rev` retain exhaustive
+verification when they use a graph. A malformed selected graph, including
+an empty file, can stop `log` before output. `merge-base` can fall back to
+object parents. Set `core.commitGraph=false` to bypass the cache.
 
 For a single positive revision outside the graph, `rev-list --count`
 walks commit objects until reaching covered history. It checks the tree,
 parents and timestamp at each crossing, counts shared ancestors once and
 checks that visited graph commits are present in the object store.
 
-A graph of 4,096 or more commits is counted while another thread verifies
-it. The count path first decodes the header, chunk table, base links, fanout
-and edge bounds, which make positions, parents and IDs safe to read. The
-layer checksums, duplicate commits across layers, Bloom layout and
-generation data are then checked beside the walk. No count is returned until
-every check passes. A failed check discards the walk, including any error it
-reported, and the commits are counted from the object store instead. The
-checks accept exactly the graphs the ordinary reader accepts. Smaller graphs
-are verified before the walk.
-
-Blame walks a graph of that size beside its verification too. It also checks
+Counts use the same visited-row checks regardless of graph size.
+A bad visited generation or parent position discards the count and
+selects the object walk. Blame can walk a graph of 4,096 or more commits
+beside full verification. It also checks
 the Bloom layout of the requested path before the first row. Damage outranks
 any result or error of the walk and is reported. For a committed symlink
 at a single-parent tip, blame can rule out an earlier origin by checking
@@ -4456,9 +4479,8 @@ commits and those as new as its bottom. Commits newer than the commit-graph are
 read first. Without a commit-graph these orders read the whole history, as in
 C Git. Plain `log --ancestry-path A..B` prunes at the lowest excluded
 generation and propagates reachability from the bottoms. Single-path `-L`
-can stop after enough matching changes. Both validate the graph checksum
-and generation metadata before relying on it. This validation is linear
-in graph size. Multiple simultaneous line claims, `--boundary`,
+can stop after enough matching changes. Both check visited generation
+metadata and tolerate a single-file trailer mismatch. Multiple simultaneous line claims, `--boundary`,
 `--cherry-mark`, `--left-right`, path-based merge simplification, grafts,
 shallow boundaries and replacements retain the general walk.
 
@@ -4516,6 +4538,14 @@ Porcelain diff detects renames by default. `diff.renames`, `--no-renames`,
 `--find-copies[=<n>]`, `--find-copies-harder` and
 `--break-rewrites[=<n>[/<m>]]` (`-B`). Similarity candidate work is bounded,
 so ambiguous or low-overlap pairs can differ from C Git.
+
+For `diff`, `log` and `show`, `-l<N>` overrides `diff.renameLimit`
+(default 1000, zero unlimited). After exact moves and eligible basename
+matches, rgit skips exhaustive similarity detection only when the number
+of remaining sources times the number of remaining destinations strictly
+exceeds the square of the nonzero limit. It retains earlier matches and
+warns once with the largest required limit. Merge configuration and the
+merge write path are unchanged (PWR-1120).
 
 Sources that tie on similarity for one destination pair as C Git's candidate
 slots decide (PWR-917). Git keeps four candidates for each destination. It

@@ -308,7 +308,7 @@ fn generated_forks_share_a_naming_frontier_and_count_unique_ancestors() -> Resul
 }
 
 #[test]
-fn large_graph_named_pages_skip_the_graph_but_date_order_checks_it() -> Result {
+fn large_graph_named_pages_bypass_and_date_pages_tolerate_trailer_damage() -> Result {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     git(root, &["init", "-qb", "main"])?;

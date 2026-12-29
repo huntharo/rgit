@@ -289,7 +289,7 @@ fn history_queries_with_split_graph_and_newer_tip() -> Result {
 }
 
 #[test]
-fn selected_graph_and_pack_damage_fail_before_output() -> Result {
+fn graph_trailer_policy_depends_on_consumer_and_pack_damage_stops_output() -> Result {
     use crate::support::rgit;
     use std::fs;
     for hash in ["sha1", "sha256"] {
