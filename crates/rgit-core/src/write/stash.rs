@@ -53,6 +53,10 @@ impl From<bool> for StashFiles {
     }
 }
 
+std::thread_local! {
+    static CAPTURE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const REF: &[u8] = b"refs/stash";
 const LOG: &[u8] = b"logs/refs/stash";
 const LOG_LIMIT: usize = 32 * 1024 * 1024;
@@ -281,7 +285,11 @@ impl Stack {
 
 struct Capture {
     tree: Tree,
+    /// The bytes of every captured file that differs from its index entry.
     blobs: BTreeMap<Oid, Vec<u8>>,
+    /// Tracked paths that were read and hold exactly their index blob. Their
+    /// bytes are neither kept nor charged: the object store already has them.
+    same: BTreeSet<Vec<u8>>,
     size: usize,
 }
 
@@ -464,12 +472,16 @@ impl Capture {
                     let saved = patch.edit(&reader.read(old.oid)?.data, &path)?;
                     let mode = patch.new_mode.unwrap_or(old.mode);
                     patch.reverse();
-                    let rest = patch.edit(
-                        self.blobs
-                            .get(&new.oid)
-                            .ok_or(WorkflowError::Malformed("stash working blob"))?,
-                        &path,
-                    )?;
+                    // A file that still holds its index blob was not kept.
+                    let stored;
+                    let working = match self.blobs.get(&new.oid) {
+                        Some(data) => data,
+                        None => {
+                            stored = reader.read(new.oid)?.data;
+                            &stored
+                        }
+                    };
+                    let rest = patch.edit(working, &path)?;
                     let mut capture = |data: Vec<u8>, mode| -> Result<Leaf, Error> {
                         let oid = hash_object(repo.hash(), ObjectKind::Blob, &data)?.oid();
                         self.size = self
@@ -501,6 +513,7 @@ impl Capture {
         Self {
             tree: Tree::new(),
             blobs: BTreeMap::new(),
+            same: BTreeSet::new(),
             size: 0,
         }
     }
@@ -531,7 +544,10 @@ impl Capture {
                 } else {
                     0o100644
                 };
-                let data = read(wt, path, CONTENT_LIMIT - self.size)?
+                if meta.len > CONTENT_LIMIT as u64 {
+                    return Err(WorkflowError::Limit("stash data").into());
+                }
+                let data = read(wt, path, CONTENT_LIMIT)?
                     .ok_or_else(|| WorkflowError::ChangedPath(path.to_vec()))?;
                 (mode, data)
             }
@@ -542,13 +558,22 @@ impl Capture {
         if current.is_none_or(|current| current.id != meta.id || current.kind != meta.kind) {
             return Err(WorkflowError::ChangedPath(path.to_vec()).into());
         }
-        let oid = hash_object(repo.hash(), ObjectKind::Blob, &data)?.oid();
-        self.tree.insert(path.to_vec(), Leaf { mode, oid });
-        self.size += data.len();
+        let leaf = Leaf {
+            mode,
+            oid: hash_object(repo.hash(), ObjectKind::Blob, &data)?.oid(),
+        };
+        self.tree.insert(path.to_vec(), leaf);
+        if old == Some(leaf) {
+            // Unchanged content only counts while this one file is read. A
+            // large worktree with few edits must not reach the limit.
+            self.same.insert(path.to_vec());
+            return Ok(());
+        }
+        self.size = self.size.saturating_add(data.len());
         if self.size > CONTENT_LIMIT {
             return Err(WorkflowError::Limit("stash data").into());
         }
-        self.blobs.entry(oid).or_insert(data);
+        self.blobs.entry(leaf.oid).or_insert(data);
         Ok(())
     }
 
@@ -557,6 +582,7 @@ impl Capture {
     fn normalize(
         &mut self,
         repo: &LocalRepository,
+        wt: &Anchor,
         rules: &super::switch::Projection,
         index: &Tree,
         db: &crate::store::odb::ObjectDatabase,
@@ -567,13 +593,31 @@ impl Capture {
             if leaf.mode == 0o120000 {
                 continue;
             }
-            let Some(raw) = self.blobs.get(&leaf.oid) else {
+            let unchanged = self.same.contains(path);
+            let held = self.blobs.get(&leaf.oid);
+            // A path taken from the index by its stat data was never read.
+            if held.is_none() && !unchanged {
                 continue;
-            };
+            }
             let rule = rules.for_path(path)?;
             if !rule.builtin.active() {
                 continue;
             }
+            // Conversion can still change a file that holds its index blob.
+            // Its bytes were dropped, so read them again and compare.
+            let reread;
+            let raw = match held {
+                Some(raw) => raw,
+                None => {
+                    reread = read(wt, path, CONTENT_LIMIT)?
+                        .filter(|data| {
+                            hash_object(repo.hash(), ObjectKind::Blob, data)
+                                .is_ok_and(|id| id.oid() == leaf.oid)
+                        })
+                        .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
+                    &reread
+                }
+            };
             let old = index.get(path).filter(|old| old.mode != 0o120000);
             let clean =
                 rule.builtin
@@ -584,7 +628,8 @@ impl Capture {
                         None => Ok(false),
                     })?;
             if clean != *raw {
-                self.size = (self.size - raw.len()).saturating_add(clean.len());
+                let charged = if unchanged { 0 } else { raw.len() };
+                self.size = (self.size - charged).saturating_add(clean.len());
                 if self.size > CONTENT_LIMIT {
                     return Err(WorkflowError::Limit("stash data").into());
                 }
@@ -608,6 +653,14 @@ impl Capture {
 }
 
 impl LocalRepository {
+    /// Cumulative tracked files that stash pushes on this thread had to
+    /// read, because the index stat data did not prove them unchanged.
+    /// Sample before and after a push to measure its capture work.
+    #[doc(hidden)]
+    pub fn stash_capture_reads() -> usize {
+        CAPTURE_READS.get()
+    }
+
     pub fn stashes(&self) -> Result<Vec<SavedStash>, Error> {
         Ok(Stack::read(self)?
             .entries
@@ -796,17 +849,35 @@ impl LocalRepository {
         let captured_paths = staged_paths.as_ref().unwrap_or(&selected);
         let mut working = Capture::new();
         let mut untouched = Tree::new();
-        for entry in entries.entries {
+        // Like Git, take a tracked file from the index when its stat data
+        // proves it unchanged. Only the others are read, so the cost and the
+        // content limit follow the edits and not the size of the worktree.
+        let mut unsettled: BTreeSet<Vec<u8>> = entries
+            .entries
+            .iter()
+            .filter(|entry| {
+                !(entry.skip_worktree && visibility.skipped.contains(&entry.path))
+                    && captured_paths.contains(&entry.path)
+            })
+            .map(|entry| entry.path.clone())
+            .collect();
+        super::index::skip_stat_clean(self, &entries, &mut unsettled)?;
+        let mut settled = BTreeSet::new();
+        for entry in &entries.entries {
             let path = &entry.path;
             let leaf = index[path];
             if (entry.skip_worktree && visibility.skipped.contains(path))
                 || !captured_paths.contains(path)
             {
-                untouched.insert(entry.path, leaf);
-            } else {
+                untouched.insert(path.clone(), leaf);
+            } else if unsettled.contains(path) {
                 working.add(self, wt, path, Some(leaf), trust_mode)?;
+            } else {
+                working.tree.insert(path.clone(), leaf);
+                settled.insert(path.clone());
             }
         }
+        CAPTURE_READS.set(CAPTURE_READS.get().saturating_add(unsettled.len()));
         let mut extra = Capture::new();
 
         let include_untracked = matches!(files, StashFiles::Untracked | StashFiles::All);
@@ -851,8 +922,8 @@ impl LocalRepository {
             false,
         )?;
         let mut original = BTreeMap::new();
-        working.normalize(self, &rules, &index, &db, &mut original)?;
-        extra.normalize(self, &rules, &index, &db, &mut original)?;
+        working.normalize(self, wt, &rules, &index, &db, &mut original)?;
+        extra.normalize(self, wt, &rules, &index, &db, &mut original)?;
         working.tree.extend(untouched);
         let restrict = |tree: &Tree| -> Tree {
             tree.iter()
@@ -988,8 +1059,20 @@ impl LocalRepository {
             Head::Branch(name) => name.strip_prefix(b"refs/heads/").unwrap_or(name),
             Head::Detached(_) => b"(no branch)",
         };
-        let hex = base.to_hex()?;
-        let description = [branch, b": ", &hex[..7], b" ", &first_line(base_message)].concat();
+        // Git names the base by its unique abbreviation, which grows with the
+        // object count and follows `core.abbrev`.
+        let short = Repository {
+            inner: self.store.clone(),
+        }
+        .abbreviate(base.into())?;
+        let description = [
+            branch,
+            b": ",
+            short.as_bytes(),
+            b" ",
+            &first_line(base_message),
+        ]
+        .concat();
         let summary = message.map_or_else(
             || [b"WIP on ", description.as_slice()].concat(),
             |message| [b"On ", branch, b": ", message].concat(),
@@ -1008,7 +1091,12 @@ impl LocalRepository {
             .then(|| tree_plan(&extra.tree))
             .transpose()?;
 
-        for leaf in index.values() {
+        // HEAD already names every blob the index shares with it. Read and
+        // sync only what the index adds, which the new commits name first.
+        for (path, leaf) in &index {
+            if baseline.get(path) == Some(leaf) {
+                continue;
+            }
             let actual = ObjectKind::from(reader.read(leaf.oid)?.kind);
             if actual != ObjectKind::Blob {
                 return Err(Error::UnexpectedKind {
@@ -1041,12 +1129,21 @@ impl LocalRepository {
             }
         }
         let confirm_capture = || {
+            // The files taken from the index must still match its stat data.
+            let mut changed = settled.clone();
+            super::index::skip_stat_clean(self, &entries, &mut changed)?;
+            if let Some(path) = changed.into_iter().next() {
+                return Err(WorkflowError::ChangedPath(path).into());
+            }
             validate_capture(
                 wt,
                 &db,
                 &checked_index,
                 &checked_source,
-                &visibility.skipped,
+                Unread {
+                    skipped: &visibility.skipped,
+                    settled: &settled,
+                },
                 trust_mode,
                 |path, oid| {
                     original
@@ -1793,12 +1890,20 @@ fn changed_paths(before: &Tree, after: &Tree) -> BTreeSet<Vec<u8>> {
         .collect()
 }
 
+/// Captured paths whose worktree content `validate_capture` does not read.
+struct Unread<'a> {
+    /// Outside the sparse checkout: the file must still be absent.
+    skipped: &'a BTreeSet<Vec<u8>>,
+    /// Taken from the index. The caller compares them with its stat data.
+    settled: &'a BTreeSet<Vec<u8>>,
+}
+
 fn validate_capture<'a>(
     wt: &Anchor,
     db: &crate::store::odb::ObjectDatabase,
     indexed: &Tree,
     source: &Tree,
-    skipped: &BTreeSet<Vec<u8>>,
+    unread: Unread<'_>,
     trust_mode: bool,
     captured: impl Fn(&[u8], &Oid) -> Option<&'a Vec<u8>>,
 ) -> Result<(), Error> {
@@ -1807,7 +1912,10 @@ fn validate_capture<'a>(
         .keys()
         .chain(indexed.keys().filter(|path| !source.contains_key(*path)))
     {
-        let unchanged = match source.get(path).filter(|_| !skipped.contains(path)) {
+        if unread.settled.contains(path) {
+            continue;
+        }
+        let unchanged = match source.get(path).filter(|_| !unread.skipped.contains(path)) {
             Some(&leaf) => match captured(path, &leaf.oid) {
                 Some(data) => {
                     super::switch::check_captured_content(wt, path, leaf, data, trust_mode)?
