@@ -90,18 +90,21 @@ pub(crate) fn align_text<T: Eq + Hash>(
     }
     let mut intern = HashMap::with_capacity(old.len().max(new.len()).min(65536));
     let mut next = 0u32;
-    let [old, new] = [old, new].map(|lines| {
-        lines
-            .iter()
-            .map(|line| {
-                *intern.entry(line).or_insert_with(|| {
-                    let key = next;
-                    next += 1;
-                    key
-                })
-            })
-            .collect::<Vec<_>>()
-    });
+    // The matching ends still participate in anchor selection, but their
+    // keys are already known after interning the old side.
+    let mut key = |line| {
+        *intern.entry(line).or_insert_with(|| {
+            let key = next;
+            next += 1;
+            key
+        })
+    };
+    let old = old.iter().map(&mut key).collect::<Vec<_>>();
+    let mut new_ids = Vec::with_capacity(new.len());
+    new_ids.extend_from_slice(&old[..prefix]);
+    new_ids.extend(new[prefix..new.len() - suffix].iter().map(key));
+    new_ids.extend_from_slice(&old[old.len() - suffix..]);
+    let new = new_ids;
     drop(intern);
     let mut counts = vec![[0; 2]; next as usize];
     align_ids(&old, &new, &mut counts, kind, preferred, text)
@@ -1099,6 +1102,12 @@ fn histogram_ranges(lines: Lines<'_>, budget: &mut usize, ops: &mut Vec<DiffOp>)
             continue;
         }
         *budget -= work;
+        // A single unmatched pair has no anchor. Don't evict the
+        // frequency table for the remaining suffix to discover this.
+        if lines.old.len() == 1 && lines.new.len() == 1 && lines.old != lines.new {
+            ops.extend(lines.replacement());
+            continue;
+        }
         match index.longest(lines, budget) {
             Some((x, y, length)) => {
                 pending.push(Step::Range(lines.tail(x + length, y + length)));
@@ -1301,9 +1310,11 @@ fn patience(lines: Lines<'_>) -> Vec<(usize, usize, usize)> {
 }
 
 /// The old lines of one range, listed by key. The tables cover the whole
-/// pair of files and are cleared range by range, so that building a range
-/// costs its own length and allocates nothing.
-struct HistogramIndex {
+/// pair of files. Absolute positions let a suffix reuse occurrence
+/// chains by retiring just the prefix consumed by the previous anchor.
+struct HistogramIndex<'a> {
+    old: &'a [u32],
+    active: std::ops::Range<usize>,
     /// How often each key occurs among the old lines of the range.
     count: Vec<u32>,
     /// The first old line of each key, counted from one.
@@ -1314,14 +1325,16 @@ struct HistogramIndex {
     base: usize,
 }
 
-impl HistogramIndex {
+impl<'a> HistogramIndex<'a> {
     /// `None` when a line number does not fit the tables.
-    fn new(lines: Lines<'_>) -> Option<Self> {
+    fn new(lines: Lines<'a>) -> Option<Self> {
         if lines.old.len() >= u32::MAX as usize {
             return None;
         }
         let keys = lines.old.iter().chain(lines.new).max()?;
         Some(Self {
+            old: lines.old,
+            active: 0..0,
             count: vec![0; *keys as usize + 1],
             first: vec![0; *keys as usize + 1],
             next: vec![0; lines.old.len()],
@@ -1335,19 +1348,28 @@ impl HistogramIndex {
     /// run, or when the scan runs out of `budget`.
     fn longest(&mut self, lines: Lines<'_>, budget: &mut usize) -> Option<(usize, usize, usize)> {
         let origin = lines.a - self.base;
-        // Chain from the end, so that each key lists its lines in order.
-        for (a, &id) in lines.old.iter().enumerate().rev() {
-            let key = id as usize;
-            self.next[origin + a] = self.first[key];
-            self.first[key] = (a + 1) as u32;
-            self.count[key] = self.count[key].saturating_add(1);
+        let end = origin + lines.old.len();
+        if end == self.active.end && origin >= self.active.start {
+            for pos in self.active.start..origin {
+                let key = self.old[pos] as usize;
+                self.first[key] = self.next[pos];
+                self.count[key] -= 1;
+            }
+        } else {
+            for &id in &self.old[self.active.clone()] {
+                self.first[id as usize] = 0;
+                self.count[id as usize] = 0;
+            }
+            // Chain from the end so each list is in old-file order.
+            for pos in (origin..end).rev() {
+                let key = self.old[pos] as usize;
+                self.next[pos] = self.first[key];
+                self.first[key] = (pos + 1) as u32;
+                self.count[key] += 1;
+            }
         }
-        let found = self.scan(lines, origin, budget);
-        for &id in lines.old {
-            self.first[id as usize] = 0;
-            self.count[id as usize] = 0;
-        }
-        found
+        self.active = origin..end;
+        self.scan(lines, origin, budget)
     }
 
     fn scan(
@@ -1371,7 +1393,7 @@ impl HistogramIndex {
             }
             let mut slot = self.first[lines.new[b] as usize] as usize;
             while slot != 0 {
-                let a = slot - 1;
+                let a = slot - 1 - origin;
                 *budget = budget.checked_sub(1)?;
                 let mut start = 0;
                 let mut end = 1;
@@ -1396,8 +1418,8 @@ impl HistogramIndex {
                 }
                 // The run already covers its own repeats of this line.
                 slot = self.next[origin + a] as usize;
-                while slot != 0 && slot - 1 < a + end {
-                    slot = self.next[origin + slot - 1] as usize;
+                while slot != 0 && slot - 1 < origin + a + end {
+                    slot = self.next[slot - 1] as usize;
                 }
             }
         }
