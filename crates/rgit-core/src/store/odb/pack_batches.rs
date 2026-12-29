@@ -1,0 +1,186 @@
+//! Verify independent incremental packs in parallel. Each worker keeps a
+//! pack's delta chains together and consumes exactly the bytes it checked.
+use super::{
+    BaseCache, Catalog, CatalogError, Error, ObjectDatabase, Oid, ReadSession, ResolvedBases,
+    add_scan_perf, odb_perf_counters, pack,
+};
+use crate::store::bitmap;
+use std::collections::{BTreeSet, HashSet};
+
+#[derive(Clone, Copy)]
+pub(super) enum Batch<'a> {
+    Bitmap(&'a bitmap::Inventory),
+    Reuse {
+        ids: &'a BTreeSet<Oid>,
+        offsets: bool,
+    },
+}
+
+impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
+    pub(crate) fn complete_pack_chunks(
+        &mut self,
+        ids: &BTreeSet<Oid>,
+        offsets: bool,
+    ) -> Result<Option<Vec<Vec<u8>>>, Error> {
+        if self.shards().0 != [0; 4] {
+            return Ok(None);
+        }
+        self.with_catalog(|db, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(None);
+            };
+            if !db.replacements.is_empty() || !db.alternates.is_empty() || catalog.midx.is_empty() {
+                return Ok(None);
+            }
+            Self::pack_batches(catalog, Batch::Reuse { ids, offsets })
+        })
+    }
+
+    /// Bound retained compressed bytes and the extra REF_DELTA header
+    /// space. Larger packs have their own within-pack scan parallelism.
+    pub(super) fn pack_batches(
+        catalog: &mut Catalog,
+        batch: Batch<'_>,
+    ) -> Result<Option<Vec<Vec<u8>>>, CatalogError> {
+        let count = catalog.slots.len();
+        if count < 2 || !cfg!(unix) {
+            return Ok(None);
+        }
+        let mut rows = 0;
+        for slot in 0..count {
+            let Some(index) = catalog.index(slot)? else {
+                return Ok(None);
+            };
+            if index.object_count() >= 4096 {
+                return Ok(None);
+            }
+            rows += index.object_count();
+        }
+        if rows < 1024 {
+            return Ok(None);
+        }
+        if let Batch::Reuse { ids, .. } = batch {
+            if rows != ids.len() {
+                return Ok(None);
+            }
+            // Equality of counts alone cannot rule out duplicate copies.
+            let mut remaining: HashSet<_> =
+                ids.iter().copied().map(crate::ObjectId::from).collect();
+            for slot in 0..count {
+                for row in catalog.scan_index(slot)?.rows() {
+                    if !remaining.remove(&crate::ObjectId::from(row?.0)) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let mut bytes = 0;
+        for slot in 0..count {
+            bytes += catalog.open_pack(slot)?.len();
+            if bytes > 32 * 1024 * 1024 {
+                return Ok(None);
+            }
+        }
+        let mut packs = Vec::with_capacity(count);
+        for slot in 0..count {
+            let index = catalog.scan_index(slot)?;
+            let pack = catalog.open_pack(slot)?;
+            pack.verify()?;
+            let reader = pack.scan_reader()?;
+            packs.push(Catalog::single_pack(
+                &catalog.pack_dir,
+                catalog.hash,
+                index,
+                reader,
+            ));
+        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4).min(count));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for group in packs.chunks_mut(count.div_ceil(workers)) {
+                handles.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let result = group
+                                .iter_mut()
+                                .map(|pack| Self::scan_batch(pack, batch))
+                                .collect::<Result<Option<Vec<_>>, _>>();
+                            (
+                                result,
+                                crate::store::hotpath_counters(),
+                                odb_perf_counters(),
+                            )
+                        })
+                        .map_err(Error::from)?,
+                );
+            }
+            let mut chunks = Vec::with_capacity(count);
+            for handle in handles {
+                let (result, work, perf) = handle
+                    .join()
+                    .map_err(|_| Error::Malformed("pack scan worker failed"))?;
+                crate::store::add_scan_work(&work);
+                add_scan_perf(&perf);
+                let Some(group) = result? else {
+                    return Ok(None);
+                };
+                chunks.extend(group);
+            }
+            Ok(Some(chunks))
+        })
+    }
+
+    fn scan_batch(local: &mut Catalog, batch: Batch<'_>) -> Result<Option<Vec<u8>>, CatalogError> {
+        let index = local.scan_index(0)?;
+        let mut bases = ResolvedBases::default();
+        let mut bytes = Vec::new();
+        let mut output = Vec::new();
+        for entry in index.entries_in_pack_order() {
+            let entry = entry?;
+            let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+            let record = local.open_pack(0)?.read_compressed(entry, &mut bytes)?;
+            // Forward or external references need the general planner.
+            if let pack::Kind::Reference(base) = record.kind
+                && index
+                    .find_offset(base)?
+                    .is_none_or(|offset| offset >= entry.offset)
+            {
+                return Ok(None);
+            }
+            let checked = Self::resolve_entry(
+                None,
+                local,
+                0,
+                entry,
+                BaseCache::Batch(&mut bases),
+                Some(&record),
+                None,
+            )?;
+            match batch {
+                Batch::Bitmap(cache) => {
+                    let _ = cache.record(id, &checked.object);
+                }
+                Batch::Reuse { offsets, .. } => {
+                    if checked.depth > usize::from(pack::write::MAX_DEPTH) {
+                        return Ok(None);
+                    }
+                    // With every physical record retained, OFS distances
+                    // stay valid across concatenation. Otherwise only the
+                    // base header changes, never the zlib payload.
+                    if !offsets && let pack::Kind::Offset(base) = record.kind {
+                        let base = index
+                            .at(base)?
+                            .oid
+                            .ok_or(Error::Malformed("missing indexed base"))?;
+                        pack::transfer::object_header(&mut output, 7, record.size);
+                        output.extend_from_slice(base.as_bytes());
+                        output.extend_from_slice(record.data());
+                    } else {
+                        output.extend_from_slice(record.bytes());
+                    }
+                }
+            }
+        }
+        Ok(Some(output))
+    }
+}

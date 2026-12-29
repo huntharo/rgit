@@ -879,6 +879,7 @@ impl LocalPack {
         &self,
         positive: &[Oid],
         negative: &[Oid],
+        omit_blobs: bool,
         links: impl Fn(&Object) -> Result<Vec<(Oid, ObjectKind)>, crate::Error>,
     ) -> Result<Vec<u8>, crate::Error> {
         use rgit_kernel::tree::TreeMode;
@@ -988,6 +989,9 @@ impl LocalPack {
                                     ObjectKind::Blob
                                 }
                             };
+                            if omit_blobs && kind == ObjectKind::Blob {
+                                continue;
+                            }
                             let pos = batch.lookup(&positions, entry.oid)?;
                             let actual = kind_at(pos)?;
                             if actual != kind {
@@ -1030,11 +1034,16 @@ impl LocalPack {
         mut writer: super::write::PackWriter<super::PackStream<&mut dyn io::Write>>,
         limit: Option<u32>,
         reverse: bool,
+        build_index: bool,
     ) -> Result<LocalOutput, crate::Error> {
         let mut reader = self.reader()?;
         let mut bytes = Vec::new();
         let mut offsets = vec![0u64; self.rows.len()];
-        let mut crcs = vec![0u32; self.rows.len()];
+        let mut crcs = if build_index {
+            vec![0u32; self.rows.len()]
+        } else {
+            Vec::new()
+        };
         let mut depths = vec![0u8; self.rows.len()];
         for (pos, row) in self.rows.iter().enumerate() {
             if selected[pos] != INCLUDED {
@@ -1067,13 +1076,22 @@ impl LocalPack {
                 None => writer.emit_base(&*reader.read(pos)?)?,
             };
             offsets[pos] = offset;
-            crcs[pos] = crc;
+            if build_index {
+                crcs[pos] = crc;
+            }
             depths[pos] = depth;
         }
         drop(reader);
         drop(depths);
         let (stream, _, _) = writer.finish()?;
         let hash = stream.finish()?;
+        if !build_index {
+            return Ok(LocalOutput {
+                hash,
+                index: Vec::new(),
+                reverse: None,
+            });
+        }
         let count = Self::selected_count(selected);
         let width = hash.kind().byte_len();
         let start = 8 + super::FANOUT_SIZE;
@@ -1260,7 +1278,7 @@ pub(crate) fn full_object_header(pack: &mut Vec<u8>, kind: super::super::ObjectK
     object_header(pack, kind, size);
 }
 
-pub(super) fn object_header(pack: &mut Vec<u8>, kind: u8, mut size: usize) {
+pub(in crate::store) fn object_header(pack: &mut Vec<u8>, kind: u8, mut size: usize) {
     let mut byte = (kind << 4) | (size & 15) as u8;
     size >>= 4;
     while size > 0 {

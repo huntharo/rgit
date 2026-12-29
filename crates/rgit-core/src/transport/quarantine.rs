@@ -1046,8 +1046,12 @@ impl Existing<'_> {
     fn count(&mut self) {
         self.reads += 1;
         if self.promote && self.reads == LONG_WALK {
-            self.reader = ReadSession::new(self.db);
-            self.reader.long_walk = true;
+            // Promote in place so a reference clone retains the verified
+            // bases and index pages already loaded from its alternates.
+            if self.db.alternate_count() == 0 {
+                self.reader = ReadSession::new(self.db);
+            }
+            self.reader.expect_long_walk();
         }
     }
 }
@@ -1254,7 +1258,7 @@ fn validate_graph<'r>(
         db,
         reader: ReadSession::new(db),
         reads: 0,
-        promote: received_pack && validation.common_tips.is_some(),
+        promote: (received_pack && validation.common_tips.is_some()) || db.alternate_count() != 0,
     });
     followed.extend(validation.optional.iter().copied().filter(|reference| {
         reference

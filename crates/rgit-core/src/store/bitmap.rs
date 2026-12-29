@@ -624,6 +624,7 @@ impl<'a> Bitmap<'a> {
         roots: &[Oid],
         layout: &Layout,
         set: &mut Bits,
+        omit_blobs: bool,
     ) -> Result<bool, Error> {
         if roots.is_empty() {
             return Ok(true);
@@ -681,6 +682,11 @@ impl<'a> Bitmap<'a> {
             if !reach.has(position) {
                 return Err(Error::Malformed("bitmap does not include its commit"));
             }
+            // Only filter blobs reached through commits. Explicit blobs
+            // and tags pointing at blobs are positive roots even with --all.
+            if omit_blobs {
+                reach.and_not(&self.types[2]);
+            }
             set.or(&reach);
         }
         Ok(deferred.into_iter().all(|position| set.has(position)))
@@ -696,12 +702,13 @@ impl<'a> Bitmap<'a> {
     ) -> Result<Option<Answer>, Error> {
         let mut included = Bits::new(layout.ids.len());
         let mut excluded = Bits::new(layout.ids.len());
-        if !(self.add_roots(db, positive, layout, &mut included)?
-            && self.add_roots(db, negative, layout, &mut excluded)?)
+        let omit_blobs = matches!(query, Query::Pack { omit_blobs: true });
+        if !(self.add_roots(db, positive, layout, &mut included, omit_blobs)?
+            && self.add_roots(db, negative, layout, &mut excluded, false)?)
         {
             return Ok(None);
         }
-        if matches!(query, Query::Pack) && !negative.is_empty() {
+        if matches!(query, Query::Pack { .. }) && !negative.is_empty() {
             return Ok(Some(Answer::Objects(self.pack_objects(
                 db, layout, positive, negative, included, &excluded,
             )?)));
@@ -714,7 +721,7 @@ impl<'a> Bitmap<'a> {
                 }
                 Answer::Count(included.count())
             }
-            Query::List | Query::Pack | Query::Transfer => {
+            Query::List | Query::Pack { .. } | Query::Transfer => {
                 let mut objects = Vec::with_capacity(included.count());
                 // Commits first, then trees, blobs and tags, each in
                 // bitmap order, as C Git prints a bitmap traversal.
@@ -828,7 +835,7 @@ fn pack_links(oid: Oid, object: &super::odb::Object) -> Result<Vec<(Oid, ObjectK
 pub(crate) enum Query {
     Count { commits_only: bool },
     List,
-    Pack,
+    Pack { omit_blobs: bool },
     Transfer,
 }
 
@@ -982,11 +989,11 @@ impl BitmapFiles {
                         let oid = super::oid_from_hex(kind, stem)?;
                         let name = [b"pack-".as_slice(), stem, b".pack"].concat();
                         check_pack_trailer(&pack, &name, oid)?;
-                        if matches!(query, Query::Pack | Query::Transfer) {
+                        if matches!(query, Query::Pack { .. } | Query::Transfer) {
                             indexed &= pack.lstat(index)?.is_some();
                         }
                     }
-                    if indexed && matches!(query, Query::Pack | Query::Transfer) {
+                    if indexed && matches!(query, Query::Pack { .. } | Query::Transfer) {
                         // Check MIDX positions against the physical indexes before
                         // using them to select data for a new pack.
                         ReadSession::new(db).validate_bitmap_inventory(&midx, &order)?;

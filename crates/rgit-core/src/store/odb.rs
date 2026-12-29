@@ -8,6 +8,7 @@ use std::{
 use crate::fsx::{Anchor, Kind};
 
 mod header_scan;
+mod pack_batches;
 
 use super::{
     Error, HashKind, ObjectKind, Oid, Repository, alternates, loose,
@@ -3177,21 +3178,72 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
             return midx.validate_single_index(index);
         }
+        if midx.pack_names().len() > 1
+            && let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)?
+            && catalog.slots.len() == midx.pack_names().len()
+            && catalog
+                .slots
+                .iter()
+                .map(|s| &s.idx_name)
+                .eq(midx.pack_names())
+        {
+            let mut indexes = Vec::with_capacity(catalog.slots.len());
+            for (slot, name) in midx.pack_names().iter().enumerate() {
+                let index = catalog
+                    .index(slot)?
+                    .ok_or(Error::Malformed("MIDX pack has no index"))?;
+                if index.pack_hash() != idx_oid(name, db.kind)? {
+                    return Err(Error::Checksum("pack index name"));
+                }
+                indexes.push(catalog.scan_index(slot)?);
+            }
+            if indexes.iter().map(|idx| idx.object_count()).sum::<usize>() == midx.object_count() {
+                let indexes: Vec<_> = indexes.iter().map(AsRef::as_ref).collect();
+                return midx.validate_disjoint(db.kind, &indexes);
+            }
+        }
         midx.validate_inventory(db.kind, &self.physical_pack_inventory(false)?)
     }
 
     pub(crate) fn physical_pack_inventory(&self, verify: bool) -> Result<PackInventory, Error> {
+        self.physical_inventory(verify, None)
+    }
+
+    /// Rebuild independently of any old MIDX. Capture the verified links
+    /// while each pack is open, before dropping its bounded delta cache.
+    pub(crate) fn physical_inventory(
+        &self,
+        verify: bool,
+        bitmap: Option<&mut super::bitmap::Inventory>,
+    ) -> Result<PackInventory, Error> {
         let db = self.db.borrow();
         let mut catalog = Catalog::open_with_midx(&db.objects, db.kind, false)?;
         let inventory = Self::inventory(
             db,
             catalog.as_mut(),
-            verify,
+            false,
             false,
             ScanMode::Full,
             |_, _| Ok(()),
         )?;
-        if let Some(catalog) = catalog {
+        if let Some(mut catalog) = catalog {
+            if let Some(cache) = bitmap {
+                *cache = super::bitmap::Inventory::new(&inventory)?;
+                if Self::pack_batches(&mut catalog, pack_batches::Batch::Bitmap(cache))?.is_none() {
+                    Self::verify_inventory(
+                        db,
+                        &mut catalog,
+                        true,
+                        ScanMode::Full,
+                        |id, object| {
+                            let _ = cache.record(id, object);
+                            Ok(())
+                        },
+                    )?;
+                }
+            } else if verify {
+                Self::verify_inventory(db, &mut catalog, false, ScanMode::Full, |_, _| Ok(()))?;
+            }
             for slot in catalog.slots {
                 let index = slot
                     .index

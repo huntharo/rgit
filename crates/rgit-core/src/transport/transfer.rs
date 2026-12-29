@@ -2619,18 +2619,33 @@ fn receive(
     } else {
         false
     };
-    // A ref may be new even when the entire closure is already present.
-    // Validate the closure against the destination before skipping transfer.
+    // Validate the destination closure before asking a local sender to
+    // subtract the same history. A private clone has no published tips,
+    // so check every dependency through the installed alternates.
+    let reference_clone = plan.log.is_none()
+        && matches!(peer, Peer::Local(..))
+        && plan.fsck.is_none()
+        && destination
+            .as_ref()
+            .is_some_and(|db| db.alternate_count() != 0)
+        && !plan.haves.is_empty();
     if !copied
-        && plan.log.is_some()
+        && (plan.log.is_some() || reference_clone)
         && plan.depth == Depth::Keep
         && previous.is_empty()
         && plan.filter.is_none()
         && plan.optional_tags.is_empty()
         && !wants.is_empty()
     {
-        let db = repo.inner.local_object_database()?;
-        let mut reader = crate::store::odb::ReadSession::new(&db);
+        let opened;
+        let db = match &destination {
+            Some(db) => db,
+            None => {
+                opened = repo.inner.local_object_database()?;
+                &opened
+            }
+        };
+        let mut reader = crate::store::odb::ReadSession::new(db);
         if let Some(first) = wants.first()
             && reader.contains_local(*first)?
         {
@@ -2639,12 +2654,13 @@ fn receive(
                 optional: &[],
                 boundaries: &complete,
                 previous: &complete,
-                destination: Some(&db),
+                destination: Some(db),
                 filter: None,
                 follow_seed_tags: false,
                 // As for an incoming pack, verify the full snapshot
                 // of a published have but do not replay its prior history.
-                common_tips: (!plan.haves.is_empty()
+                common_tips: (plan.log.is_some()
+                    && !plan.haves.is_empty()
                     && matches!(peer, Peer::Local(..))
                     && !promisor::configured(&repo.inner))
                 .then_some(&plan.haves),
