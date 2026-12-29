@@ -1007,6 +1007,7 @@ fn render_pairs(
     stats: bool,
 ) -> Result<CommitDiff> {
     let content = rgit_core::diff_options::ContentDiff {
+        auto_abbrev: output.format.abbrev.is_none(),
         abbreviation: Some(output.format.abbrev.unwrap_or(7)),
         prefixes: output.format.prefixes.resolve([b"a/", b"b/"])?,
         reverse_prefixes: reverse,
@@ -1044,6 +1045,7 @@ fn print_patch(
         order: Default::default(),
         content: rgit_core::diff_options::ContentDiff {
             prefixes: output.format.prefixes.resolve([b"a/", b"b/"])?,
+            auto_abbrev: output.format.abbrev.is_none(),
             abbreviation: Some(output.format.abbrev.unwrap_or(7)),
             indent_heuristic: (output.format.indent_heuristic || output.format.no_indent_heuristic)
                 .then_some(output.format.indent_heuristic),

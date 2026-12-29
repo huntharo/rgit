@@ -37,6 +37,11 @@ fn patch_follows_all_requested_tree_summaries() -> Result {
             }
         }
         same(root, &["diff-tree", "--stat", "-p", "HEAD~2", "HEAD"])?;
+        // Reproduce the wider default on a large packed repository without
+        // requiring tens of thousands of objects in this fixture.
+        git(root, &["config", "core.abbrev", "12"])?;
+        same(root, &["diff-tree", "--stat", "-p", "HEAD"])?;
+        same(root, &["diff-tree", "--abbrev=9", "--stat", "-p", "HEAD"])?;
     }
     Ok(())
 }

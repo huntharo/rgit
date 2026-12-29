@@ -96,6 +96,12 @@ impl Repository {
         if content.indent_heuristic.is_none() {
             content.indent_heuristic = self.config_bool("diff.indentheuristic")?;
         }
+        // Resolve the configured or automatic minimum once for the whole
+        // patch. Individual IDs may need more digits to be unambiguous.
+        let mut abbreviations = content
+            .abbreviation
+            .map(|n| self.abbreviations((!content.auto_abbrev).then_some(n)))
+            .transpose()?;
         let mut report = crate::DiffReport::default();
         for row in rows {
             let old = row
@@ -115,13 +121,14 @@ impl Repository {
                 }),
                 dissimilarity: row.similarity.filter(|_| row.status == b'M'),
             };
-            crate::diff::render_classified(
+            crate::diff::render_classified_with_ids(
                 &mut report,
                 &change,
                 old.as_ref(),
                 new.as_ref(),
                 style,
                 content,
+                abbreviations.as_mut(),
             )?;
         }
         Ok(report.diff)

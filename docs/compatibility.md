@@ -745,7 +745,9 @@ command.
   fsync exclude this optimization.
 - `rebase -q` and `--quiet` suppress progress and the up-to-date notice.
   With `diff-tree -p`, requested `--stat`, `--shortstat` and `--summary`
-  output precedes the patch. Histogram diff reuses line IDs and match chains.
+  output precedes the patch. Patch IDs use the repository's abbreviation
+  length unless explicitly overridden, extending ambiguous prefixes.
+  Histogram diff reuses line IDs and match chains.
 - In bare repositories `last-modified` interprets paths from the repository
   root. Entries resolved at the same commit follow Git 2.56.1 path-table
   order. Equal-date merge parents keep discovery order. When `describe`

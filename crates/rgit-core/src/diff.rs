@@ -3756,6 +3756,18 @@ pub(crate) fn render_classified(
     style: HistoryDiff,
     content: ContentDiff,
 ) -> Result<(), Error> {
+    render_classified_with_ids(report, change, old, new, style, content, None)
+}
+
+pub(crate) fn render_classified_with_ids(
+    report: &mut DiffReport,
+    change: &DiffChange,
+    old: Option<&Version>,
+    new: Option<&Version>,
+    style: HistoryDiff,
+    content: ContentDiff,
+    abbreviations: Option<&mut crate::log_show::Abbreviations>,
+) -> Result<(), Error> {
     let path = change.path.as_slice();
     let from = change.rename.as_ref().map_or(path, |pair| &pair.from);
     let pair = DiffPair {
@@ -3796,7 +3808,7 @@ pub(crate) fn render_classified(
             whitespace: None,
         },
         None,
-        None,
+        abbreviations,
     )?;
     Ok(())
 }
