@@ -55,6 +55,8 @@ SCALE_PROFILES: Dict[str, Dict[str, Any]] = {
         "dag_ladder": (120, 240, 480),
         "batch_oids": 400,
         "rebase_commits": 6,
+        "packed_delete_refs": 400,
+        "rename_dir_files": 60,
     },
     "medium": {
         "worktree_files": 5000,
@@ -68,6 +70,8 @@ SCALE_PROFILES: Dict[str, Dict[str, Any]] = {
         "dag_ladder": (1000, 2000, 4000),
         "batch_oids": 5000,
         "rebase_commits": 20,
+        "packed_delete_refs": 10000,
+        "rename_dir_files": 500,
     },
     "mega": {
         "worktree_files": 50000,
@@ -81,6 +85,8 @@ SCALE_PROFILES: Dict[str, Dict[str, Any]] = {
         "dag_ladder": (4000, 8000, 16000),
         "batch_oids": 50000,
         "rebase_commits": 40,
+        "packed_delete_refs": 100000,
+        "rename_dir_files": 2500,
     },
 }
 
@@ -637,7 +643,11 @@ def _fast_import_dag(
         lines.append(f"M 100644 inline {d}/f{fi:04d}.c\n".encode())
         lines.append(f"data {len(body)}\n".encode() + body)
     # Add a hot source file (`init/main.c`) for path-filtered log / line-log / blame.
-    hot_body = "\n".join(f"int line_{i:03d} = {i};" for i in range(1, 61)).encode() + b"\n"
+    hot_body = (
+        "int bench_entry(int seed)\n{\n"
+        + "\n".join(f"    int line_{i:03d} = seed + {i};" for i in range(1, 56))
+        + "\n    return line_001;\n}\n"
+    ).encode()
     lines.append(b"M 100644 inline init/main.c\n")
     lines.append(f"data {len(hot_body)}\n".encode() + hot_body)
 
@@ -682,9 +692,10 @@ def _fast_import_dag(
         if ci % 25 == 0 and not is_side:
             # Touch init/main.c periodically so path-filtered log has real hits.
             hbody = (
-                f"int line_001 = {ci};\n"
-                + "\n".join(f"int line_{i:03d} = {i};" for i in range(2, 61))
-                + "\n"
+                "int bench_entry(int seed)\n{\n"
+                + f"    int line_001 = seed + {ci};\n"
+                + "\n".join(f"    int line_{i:03d} = seed + {i};" for i in range(2, 56))
+                + "\n    return line_001;\n}\n"
             ).encode()
             lines.append(b"M 100644 inline init/main.c\n")
             lines.append(f"data {len(hbody)}\n".encode() + hbody)
@@ -851,6 +862,70 @@ def discover_mega_repo(
     if len(tips) < 2 and p1 and p2:
         tips = [p1, p2]
 
+    # Wave 13 & 14 probes: bisect range, Linux directories, tag match, all tags, C funcname.
+    bisect_range = f"{base_ref}..HEAD"
+    for cand in ("HEAD~500", "HEAD~50", "HEAD~20"):
+        if (
+            run_setup([git_bin, "-C", str(repo), "rev-parse", "--verify", cand], check=False).returncode
+            == 0
+        ):
+            bisect_range = f"{cand}..HEAD"
+            break
+
+    def has_tree_path(rel: str) -> bool:
+        out = run_setup(
+            [git_bin, "-C", str(repo), "ls-tree", "HEAD", "--", rel],
+            check=False,
+        ).stdout
+        return bool(out.strip())
+
+    gpu_dir = "drivers/gpu/" if has_tree_path("drivers/gpu") else f"{top_dir}/" if top_dir != "." else "."
+    tools_dir = "tools" if has_tree_path("tools") else top_dir
+
+    all_tags = (
+        run_setup(
+            [
+                git_bin,
+                "-C",
+                str(repo),
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/tags/",
+            ]
+        )
+        .stdout.decode()
+        .splitlines()
+    )
+    if len(all_tags) < 2:
+        all_tags = list(tips)
+
+    tag_match = "*"
+    if tags:
+        if any(t.startswith("v6.") for t in tags):
+            tag_match = "v6.*"
+        else:
+            first_tag = tags[0]
+            dot = first_tag.find(".")
+            tag_match = f"{first_tag[:dot + 1]}*" if dot > 0 else f"{first_tag[:1]}*"
+
+    hot_text = run_setup(
+        [git_bin, "-C", str(repo), "show", f"HEAD:{hot_path}"],
+        check=False,
+    ).stdout.decode("utf-8", "replace")
+    line_func: Optional[str] = None
+    for cand in ("start_kernel", "bench_entry"):
+        if re.search(rf"\b{re.escape(cand)}\s*\(", hot_text):
+            line_func = cand
+            break
+    if line_func is None:
+        m = re.search(
+            r"^(?:static\s+)?[a-zA-Z_][a-zA-Z0-9_*\s]+\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^;]*$",
+            hot_text,
+            re.MULTILINE,
+        )
+        if m:
+            line_func = m.group(1)
+
     return {
         "head": head,
         "merge_oid": merge_oid,
@@ -863,6 +938,12 @@ def discover_mega_repo(
         "largest_idx": largest_idx,
         "has_bitmap": has_bitmap,
         "tips": tips,
+        "bisect_range": bisect_range,
+        "gpu_dir": gpu_dir,
+        "tools_dir": tools_dir,
+        "all_tags": all_tags,
+        "tag_match": tag_match,
+        "line_func": line_func,
     }
 
 
@@ -933,6 +1014,58 @@ def build_mega_repo_cases(
                 description="describe --tags --always HEAD",
                 build_args=lambda b, d: [b, "-C", str(d), "describe", "--tags", "--always", "HEAD"],
             ),
+            # Wave 13 Linux backfill
+            BenchCase(
+                case_id="mega_p6030_rev_list_bisect",
+                upstream="p6030",
+                subsystem="dag",
+                wave_tag="W13",
+                description=f"rev-list --bisect {info['bisect_range']} (W13)",
+                build_args=lambda b, d, r=info["bisect_range"]: [
+                    b, "-C", str(d), "rev-list", "--bisect", r,
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p0001_rev_list_objects_100",
+                upstream="p0001",
+                subsystem="dag",
+                wave_tag="W13",
+                description="rev-list --objects --no-object-names -n 100 HEAD (W13)",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "rev-list", "--objects", "--no-object-names", "-n", "100", "HEAD",
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p0002_ls_tree_gpu",
+                upstream="p0002",
+                subsystem="index_worktree",
+                wave_tag="W13",
+                description=f"ls-tree -r -l --abbrev HEAD -- {info['gpu_dir']} (W13)",
+                build_args=lambda b, d, gd=info["gpu_dir"]: [
+                    b, "-C", str(d), "ls-tree", "-r", "-l", "--abbrev", "HEAD", "--", gd,
+                ],
+            ),
+            # Wave 14 Linux DAG/history cliffs
+            BenchCase(
+                case_id="mega_p1500_topo_tools",
+                upstream="p1500",
+                subsystem="dag",
+                wave_tag="W14",
+                description=f"rev-list --topo-order -100 HEAD -- {info['tools_dir']} (W14 topo-tools)",
+                build_args=lambda b, d, td=info["tools_dir"]: [
+                    b, "-C", str(d), "rev-list", "--topo-order", "-100", "HEAD", "--", td,
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p6100_linux_describe",
+                upstream="p6100",
+                subsystem="dag",
+                wave_tag="W14",
+                description=f"describe --match={info['tag_match']} --always HEAD (W14 linux-describe)",
+                build_args=lambda b, d, pat=info["tag_match"]: [
+                    b, "-C", str(d), "describe", f"--match={pat}", "--always", "HEAD",
+                ],
+            ),
         ]
     )
 
@@ -984,6 +1117,21 @@ def build_mega_repo_cases(
                 subsystem="dag",
                 description=f"merge-base --independent ({len(tips)} tips)",
                 build_args=lambda b, d, t=tips: [b, "-C", str(d), "merge-base", "--independent", *t],
+            )
+        )
+
+    if len(info["all_tags"]) >= 2:
+        all_tags = list(info["all_tags"])
+        cases.append(
+            BenchCase(
+                case_id="mega_p6011_all_tags",
+                upstream="p6011",
+                subsystem="dag",
+                wave_tag="W14",
+                description=f"merge-base --independent across {len(all_tags)} tags (W14 all-tags)",
+                build_args=lambda b, d, t=all_tags: [
+                    b, "-C", str(d), "merge-base", "--independent", *t,
+                ],
             )
         )
 
@@ -1085,8 +1233,77 @@ def build_mega_repo_cases(
                 ],
                 expected_rcs=(0, 1),
             ),
+            # Wave 14 log / grep / last-modified cliffs
+            BenchCase(
+                case_id="mega_p4216_follow_linux",
+                upstream="p4216",
+                subsystem="log_grep",
+                wave_tag="W14",
+                description=f"log --stat --follow -- {hot_path} (W14 follow-linux)",
+                build_args=lambda b, d, p=hot_path: [
+                    b, "-C", str(d), "log", "--stat", "--follow", "--", p,
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p4205_linux_numstat",
+                upstream="p4205",
+                subsystem="log_grep",
+                wave_tag="W14",
+                description="log --numstat -n 200 HEAD (W14 linux-numstat)",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "log", "--numstat", "-n", "200", "HEAD",
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p4205_combined",
+                upstream="p4205",
+                subsystem="log_grep",
+                wave_tag="W14",
+                description="log --raw --no-abbrev --no-renames -c --merges -n 50 HEAD (W14 combined)",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "log", "--raw", "--no-abbrev", "--no-renames",
+                    "-c", "--merges", "-n", "50", "HEAD",
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p8020_zig_last",
+                upstream="p8020",
+                subsystem="log_grep",
+                wave_tag="W14",
+                description=f"last-modified -z -t --max-depth=0 HEAD -- {top_dir}/ (W14 zig-last)",
+                build_args=lambda b, d, td=top_dir: [
+                    b, "-C", str(d), "last-modified", "-z", "-t", "--max-depth=0", "HEAD",
+                    "--", f"{td}/" if td != "." else ".",
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p7820_mac_ere",
+                upstream="p7820",
+                subsystem="log_grep",
+                wave_tag="W14",
+                description=f"grep -E with \\s/{{16}}/{{40}} HEAD -- {top_dir} (W14 mac-ere)",
+                build_args=lambda b, d, td=top_dir: [
+                    b, "-C", str(d), "grep", "-E", "-c", r"[0-9a-f]{40}|\s+[a-z_]{16}", "HEAD", "--", td,
+                ],
+                expected_rcs=(0, 1),
+            ),
         ]
     )
+
+    if info.get("line_func"):
+        func = info["line_func"]
+        cases.append(
+            BenchCase(
+                case_id="mega_p4211_line_full",
+                upstream="p4211",
+                subsystem="log_grep",
+                wave_tag="W14",
+                description=f"log -L:{func}:{hot_path} -n 10 --no-patch (W14 line-full)",
+                build_args=lambda b, d, fn=func, p=hot_path: [
+                    b, "-C", str(d), "log", f"-L:{fn}:{p}", "-n", "10", "--no-patch",
+                ],
+            )
+        )
 
     # 3. Diff
     if p1 and p2:
@@ -1144,6 +1361,25 @@ def build_mega_repo_cases(
                 ],
                 check_stdout_parity=False,
                 hash_stdout=False,
+            ),
+            BenchCase(
+                case_id="mega_p1006_cat_sorted",
+                upstream="p1006",
+                subsystem="pack_odb",
+                wave_tag="W14-P6",
+                description="cat-file --batch-all-objects --batch-check=%(objectname) (W14-P6 cat-sorted)",
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "cat-file", "--batch-all-objects", "--batch-check=%(objectname)",
+                ],
+            ),
+            BenchCase(
+                case_id="mega_p1450_repo_structure",
+                upstream="p1450",
+                subsystem="pack_odb",
+                wave_tag="W14",
+                description="repo structure (W14)",
+                build_args=lambda b, d: [b, "-C", str(d), "repo", "structure"],
+                check_stdout_parity=False,
             ),
             BenchCase(
                 case_id="mega_p5313_pack_objects_range_50",
@@ -1291,6 +1527,26 @@ def build_mega_repo_cases(
                     description="ls-files -o --exclude-standard (mega-repo worktree)",
                     build_args=lambda b, _d, wt=worktree_dir: [
                         b, "-C", str(wt), "ls-files", "-o", "--exclude-standard",
+                    ],
+                ),
+                BenchCase(
+                    case_id="mega_p4000_diff_files_raw",
+                    upstream="p4000",
+                    subsystem="index_worktree",
+                    wave_tag="W13",
+                    description="diff-files --raw (mega-repo worktree) (W13)",
+                    build_args=lambda b, _d, wt=worktree_dir: [
+                        b, "-C", str(wt), "diff-files", "--raw",
+                    ],
+                ),
+                BenchCase(
+                    case_id="mega_p4000_diff_index_cached",
+                    upstream="p4000",
+                    subsystem="index_worktree",
+                    wave_tag="W13",
+                    description="diff-index --cached HEAD (mega-repo worktree) (W13)",
+                    build_args=lambda b, _d, wt=worktree_dir: [
+                        b, "-C", str(wt), "diff-index", "--cached", "HEAD",
                     ],
                 ),
                 BenchCase(
@@ -1503,6 +1759,17 @@ def run_synthetic_worktree_group(
             build_args=lambda b, d: [b, "-C", str(d), "grep", "-P", "-c", r"\b\w+_init_\d+\b"],
         ),
         BenchCase(
+            case_id="syn_p7820_mac_ere",
+            upstream="p7820",
+            subsystem="log_grep",
+            wave_tag="W14",
+            description=f"grep -E with \\s/{{16}}/{{40}} ({n_files} files) (W14 mac-ere)",
+            build_args=lambda b, d: [
+                b, "-C", str(d), "grep", "-E", "-c", r"[0-9a-f]{40}|\s+[a-z_]{16}",
+            ],
+            expected_rcs=(0, 1),
+        ),
+        BenchCase(
             case_id="syn_p4001_diff_no_index",
             upstream="p4001",
             subsystem="merge_diff",
@@ -1591,6 +1858,74 @@ def run_synthetic_worktree_group(
         cases,
         fixture_name="syn-worktree",
         fixture_dir=repo,
+        git_bin=git_bin,
+        rgit_bin=rgit_bin,
+        samples=samples,
+        warmup=warmup,
+        timeout=timeout,
+        scratch=scratch,
+        only_filter=only_filter,
+        completed=completed,
+        emit=emit,
+    )
+
+    # Wave 14 `mega-renames`: bulk directory-rename rebase fixture.
+    ren_n = int(prof["rename_dir_files"])
+    ren_repo = root / "mega_renames"
+    ren_repo.mkdir(parents=True, exist_ok=True)
+    run_setup([git_bin, "init", "-q", "-b", "main", str(ren_repo)])
+    rstream: List[bytes] = [
+        b"commit refs/heads/main\nmark :1\n",
+        b"committer Perf Bench <perf@example.invalid> 1700000000 +0000\n",
+        _fi_data(b"seed rename tree\n"),
+    ]
+    for i in range(ren_n):
+        body = f"module {i}\nunique_payload_token_{i:05d}\nline_a_{i}\nline_b_{i}\n".encode()
+        rstream.append(f"M 100644 inline legacy_dir/sub{i // 32:02d}/m{i:04d}.c\n".encode() + _fi_data(body))
+    rstream.extend([
+        b"commit refs/heads/rename_upstream\nmark :2\n",
+        b"committer Perf Bench <perf@example.invalid> 1700000060 +0000\n",
+        _fi_data(b"bulk rename legacy_dir -> modern_dir\n"),
+        b"from :1\n",
+        b"D legacy_dir\n",
+    ])
+    for i in range(ren_n):
+        body = f"module {i}\nunique_payload_token_{i:05d}\nline_a_{i}\nline_b_{i}\n".encode()
+        rstream.append(f"M 100644 inline modern_dir/sub{i // 32:02d}/m{i:04d}.c\n".encode() + _fi_data(body))
+    prev_m = 1
+    for ci in range(3):
+        mk = 3 + ci
+        rstream.extend([
+            f"commit refs/heads/rename_topic\nmark :{mk}\n".encode(),
+            f"committer Perf Bench <perf@example.invalid> {1700000120 + ci * 60} +0000\n".encode(),
+            _fi_data(f"topic tweak {ci}\n".encode()),
+            f"from :{prev_m}\n".encode(),
+        ])
+        body = f"module {ci}\nunique_payload_token_{ci:05d}\nline_a_{ci}\nline_b_{ci}\n/* edit {ci} */\n".encode()
+        rstream.append(f"M 100644 inline legacy_dir/sub00/m{ci:04d}.c\n".encode() + _fi_data(body))
+        prev_m = mk
+    rstream.append(b"done\n")
+    run_setup([git_bin, "-C", str(ren_repo), "fast-import", "--quiet"], stdin_bytes=b"".join(rstream))
+    run_setup([git_bin, "-C", str(ren_repo), "checkout", "-q", "-f", "rename_topic"])
+    run_setup([git_bin, "-C", str(ren_repo), "gc", "-q"])
+
+    mega_rename_cases = [
+        BenchCase(
+            case_id="syn_p3400_mega_renames",
+            upstream="p3400",
+            subsystem="merge_diff",
+            wave_tag="W14",
+            description=f"rebase across bulk directory rename ({ren_n} files) (W14 mega-renames)",
+            build_args=lambda b, d: [b, "-C", str(d), "rebase", "-q", "rename_upstream", "rename_topic"],
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=lambda tmp, s=ren_repo: _copy_repo(s, tmp),
+        ),
+    ]
+    _run_filtered_cases(
+        mega_rename_cases,
+        fixture_name=f"syn-mega-renames-{ren_n}",
+        fixture_dir=ren_repo,
         git_bin=git_bin,
         rgit_bin=rgit_bin,
         samples=samples,
@@ -1933,6 +2268,51 @@ def run_synthetic_refs_group(
         completed=completed,
         emit=emit,
     )
+
+    # Wave 14 `W14-P7` (`PWR-1151`): single delete from N packed refs (100k on mega).
+    del_n = int(prof["packed_delete_refs"])
+    del_repo = root / f"packed_del_{del_n}.git"
+    run_setup([git_bin, "init", "-q", "--bare", "-b", "main", str(del_repo)])
+    run_setup(
+        [git_bin, "-C", str(del_repo), "fast-import", "--quiet"],
+        stdin_bytes=(
+            b"blob\nmark :1\ndata 4\nval\n"
+            b"commit refs/heads/main\ncommitter Perf Bench <perf@example.invalid> 1700000000 +0000\n"
+            b"data 2\nc\nM 100644 :1 f\ndone\n"
+        ),
+    )
+    del_head = run_setup([git_bin, "-C", str(del_repo), "rev-parse", "main"]).stdout.decode().strip()
+    del_create = "".join(f"create refs/heads/r{i:06d} {del_head}\n" for i in range(del_n)).encode()
+    run_setup([git_bin, "-C", str(del_repo), "update-ref", "--stdin"], stdin_bytes=del_create)
+    run_setup([git_bin, "-C", str(del_repo), "pack-refs", "--all"])
+    target_ref = f"refs/heads/r{del_n // 2:06d}"
+
+    packed_del_cases = [
+        BenchCase(
+            case_id="syn_p1400_packed_delete",
+            upstream="p1400",
+            subsystem="refs",
+            wave_tag="W14-P7",
+            description=f"update-ref -d {target_ref} on {del_n} packed refs (W14-P7 packed-delete)",
+            build_args=lambda b, d, ref=target_ref: [b, "-C", str(d), "update-ref", "-d", ref],
+            mutating=True,
+            prepare_trial=lambda tmp, s=del_repo: _copy_repo(s, tmp),
+        ),
+    ]
+    _run_filtered_cases(
+        packed_del_cases,
+        fixture_name=f"syn-packed-delete-{del_n}",
+        fixture_dir=del_repo,
+        git_bin=git_bin,
+        rgit_bin=rgit_bin,
+        samples=samples,
+        warmup=warmup,
+        timeout=timeout,
+        scratch=scratch,
+        only_filter=only_filter,
+        completed=completed,
+        emit=emit,
+    )
     shutil.rmtree(root, ignore_errors=True)
 
 
@@ -2088,6 +2468,25 @@ def run_synthetic_packs_group(
             check_stdout_parity=False,
             prepare_trial=prep_empty_bare,
         ),
+        BenchCase(
+            case_id="syn_p1006_cat_sorted",
+            upstream="p1006",
+            subsystem="pack_odb",
+            wave_tag="W14-P6",
+            description="cat-file --batch-all-objects --batch-check=%(objectname) (W14-P6 cat-sorted)",
+            build_args=lambda b, d: [
+                b, "-C", str(d), "cat-file", "--batch-all-objects", "--batch-check=%(objectname)",
+            ],
+        ),
+        BenchCase(
+            case_id="syn_p1450_repo_structure",
+            upstream="p1450",
+            subsystem="pack_odb",
+            wave_tag="W14",
+            description="repo structure (W14)",
+            build_args=lambda b, d: [b, "-C", str(d), "repo", "structure"],
+            check_stdout_parity=False,
+        ),
     ]
     _run_filtered_cases(
         cases_single,
@@ -2149,6 +2548,52 @@ def run_synthetic_packs_group(
         cases_multi,
         fixture_name=f"syn-packs-multi-{n_packs}",
         fixture_dir=multi,
+        git_bin=git_bin,
+        rgit_bin=rgit_bin,
+        samples=samples,
+        warmup=warmup,
+        timeout=timeout,
+        scratch=scratch,
+        only_filter=only_filter,
+        completed=completed,
+        emit=emit,
+    )
+
+    # Wave 14 `W14-F` (`PWR-1158`): `cat-file --batch-check --unordered` stdin mode with alternates.
+    alt_repo = root / "alt_client.git"
+    run_setup([git_bin, "init", "-q", "--bare", "-b", "main", str(alt_repo)])
+    (alt_repo / "objects" / "info" / "alternates").write_text(
+        str((single / "objects").resolve()) + "\n", encoding="utf-8"
+    )
+    run_setup(
+        [git_bin, "-C", str(alt_repo), "fast-import", "--quiet"],
+        stdin_bytes=(
+            b"blob\nmark :1\ndata 10\nlocal_alt\n"
+            b"commit refs/heads/main\ncommitter Perf Bench <perf@example.invalid> 1700000999 +0000\n"
+            b"data 6\nlocal\nM 100644 :1 local.txt\ndone\n"
+        ),
+    )
+    alt_oids_path = root / "alt_batch_oids.txt"
+    alt_oids_raw = (
+        run_setup([git_bin, "-C", str(alt_repo), "rev-parse", "main"]).stdout
+        + run_setup([git_bin, "-C", str(single), "rev-list", "-n", "200", "main"]).stdout
+    )
+    alt_oids_path.write_bytes(alt_oids_raw)
+    alt_cases = [
+        BenchCase(
+            case_id="syn_p1006_alternate_batch",
+            upstream="p1006",
+            subsystem="pack_odb",
+            wave_tag="W14-F",
+            description="cat-file --batch-check --unordered stdin over alternates (W14-F alternate-batch)",
+            build_args=lambda b, d: [b, "-C", str(d), "cat-file", "--batch-check", "--unordered"],
+            stdin_path=alt_oids_path,
+        ),
+    ]
+    _run_filtered_cases(
+        alt_cases,
+        fixture_name="syn-alternate-batch",
+        fixture_dir=alt_repo,
         git_bin=git_bin,
         rgit_bin=rgit_bin,
         samples=samples,
@@ -2240,6 +2685,30 @@ def run_synthetic_dag_ladder(
                 scale_n=int(n_commits),
                 build_args=lambda b, d: [b, "-C", str(d), "last-modified", "HEAD"],
             ),
+            BenchCase(
+                case_id=f"syn_p8020_go_two_n{n_commits}",
+                upstream="p8020",
+                subsystem="log_grep",
+                wave_tag="W14",
+                description=f"rev-list -10 HEAD -- {hot_path} d00/f0000.c (N={n_commits}) (W14 go-two)",
+                scale_group="p8020_go_two",
+                scale_n=int(n_commits),
+                build_args=lambda b, d, p=hot_path: [
+                    b, "-C", str(d), "rev-list", "-10", "HEAD", "--", p, "d00/f0000.c",
+                ],
+            ),
+            BenchCase(
+                case_id=f"syn_p8020_zig_last_n{n_commits}",
+                upstream="p8020",
+                subsystem="log_grep",
+                wave_tag="W14",
+                description=f"last-modified -z -t --max-depth=0 HEAD -- d00/ (N={n_commits}) (W14 zig-last)",
+                scale_group="p8020_zig_last",
+                scale_n=int(n_commits),
+                build_args=lambda b, d: [
+                    b, "-C", str(d), "last-modified", "-z", "-t", "--max-depth=0", "HEAD", "--", "d00/",
+                ],
+            ),
         ]
         if p1 and p2:
             cases.append(
@@ -2277,9 +2746,14 @@ def _matches_filter(case: BenchCase, only_filter: Optional[set[str]]) -> bool:
         return True
     tokens = {case.upstream.lower(), case.case_id.lower(), case.subsystem.lower()}
     if case.wave_tag:
-        tokens.add(case.wave_tag.lower())
+        wt = case.wave_tag.lower()
+        tokens.add(wt)
+        if "-" in wt:
+            tokens.add(wt.split("-", 1)[0])
+    cid_norm = case.case_id.lower().replace("_", "-")
     for want in only_filter:
-        if want in tokens or want in case.case_id.lower():
+        want_norm = want.replace("_", "-")
+        if want in tokens or want_norm in tokens or want_norm in cid_norm:
             return True
     return False
 
@@ -2405,7 +2879,9 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
     rgit_wins = [r for r in ok_rows if r["wall_ratio"] <= 1.0]
     slowdowns = sorted(ok_rows, key=lambda r: r["wall_ratio"], reverse=True)
     wins_sorted = sorted(rgit_wins, key=lambda r: r["wall_ratio"])
-    wave11_rows = [r for r in rows if r.get("wave_tag")]
+    wave11_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W11")]
+    wave13_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W13")]
+    wave14_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W14")]
     errors = [r for r in rows if r["status"] != "ok" or r["parity"] in ("rc_mismatch", "stdout_mismatch")]
     ladders = compute_scaling_ladders(rows)
 
@@ -2436,6 +2912,8 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         "geomean_wall_ratio_rgit_over_git": geom_mean,
         "metas": metas,
         "wave11": wave11_rows,
+        "wave13": wave13_rows,
+        "wave14": wave14_rows,
         "scaling_ladders": ladders,
         "rows": rows,
     }
@@ -2453,16 +2931,21 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         "",
     ]
 
-    if wave11_rows:
-        md += [
-            "## Wave 11 Tracker (`W11-P1`–`W11-P4`)",
-            "",
-            "| Wave | `pXXXX` | Case | `rgit` ms (RSS) | `git` ms (RSS) | `rgit/git` | Parity |",
-            "| --- | --- | --- | ---: | ---: | ---: | --- |",
-        ]
-        for r in wave11_rows:
-            md.append(_format_md_row(r, include_wave=True))
-        md.append("")
+    for heading, wrows in (
+        ("Wave 11 Tracker (`W11-P1`–`W11-P4`)", wave11_rows),
+        ("Wave 13 Tracker (`W13`)", wave13_rows),
+        ("Wave 14 Tracker (`W14`)", wave14_rows),
+    ):
+        if wrows:
+            md += [
+                f"## {heading}",
+                "",
+                "| Wave | `pXXXX` | Case | `rgit` ms (RSS) | `git` ms (RSS) | `rgit/git` | Parity |",
+                "| --- | --- | --- | ---: | ---: | ---: | --- |",
+            ]
+            for r in wrows:
+                md.append(_format_md_row(r, include_wave=True))
+            md.append("")
 
     if slowdowns:
         md += [
