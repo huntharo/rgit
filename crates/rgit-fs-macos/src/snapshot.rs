@@ -19,9 +19,21 @@ unsafe impl Sync for Snapshot {}
 
 impl Snapshot {
     pub fn read(mut file: File, len: usize) -> io::Result<Self> {
+        Self::fill(len, |bytes| file.read_exact(bytes))
+    }
+
+    /// `len` private bytes that `fill` initializes before anyone can read
+    /// them. A failed `fill` releases the bytes.
+    pub fn fill(len: usize, fill: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
         if len == 0 || len > isize::MAX as usize {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        // Every byte is written next. Linux can supply the pages with the
+        // mapping instead of taking one fault for each of them.
+        #[cfg(target_os = "linux")]
+        let populate = libc::MAP_POPULATE;
+        #[cfg(not(target_os = "linux"))]
+        let populate = 0;
         // SAFETY: No fixed address, file or shared mapping. On success the
         // kernel supplies len zero-initialized bytes owned by this instance.
         let raw = unsafe {
@@ -29,7 +41,7 @@ impl Snapshot {
                 std::ptr::null_mut(),
                 len,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
+                libc::MAP_PRIVATE | libc::MAP_ANON | populate,
                 -1,
                 0,
             )
@@ -44,7 +56,7 @@ impl Snapshot {
         };
         let snapshot = Self { start, len };
         // SAFETY: The mapping is live, writable and has no other references.
-        file.read_exact(unsafe { std::slice::from_raw_parts_mut(start.as_ptr(), len) })?;
+        fill(unsafe { std::slice::from_raw_parts_mut(start.as_ptr(), len) })?;
         Ok(snapshot)
     }
 }
@@ -82,6 +94,47 @@ mod tests {
         let copy = Snapshot::read(file.try_clone()?, 8192)?;
         file.set_len(0)?;
         assert_eq!(&*copy, &[17; 8192]);
+        Ok(())
+    }
+
+    #[test]
+    fn fill_shares_only_initialized_bytes_and_releases_a_failed_mapping() -> io::Result<()> {
+        // Larger than one page and not a multiple of it.
+        let len = 3 * 4096 + 17;
+        let filled = Snapshot::fill(len, |bytes| {
+            assert!(bytes.iter().all(|&byte| byte == 0));
+            for (at, byte) in bytes.iter_mut().enumerate() {
+                *byte = (at % 251) as u8;
+            }
+            Ok(())
+        })?;
+        assert_eq!(filled.len(), len);
+        assert!(
+            filled
+                .iter()
+                .enumerate()
+                .all(|(at, &byte)| byte == (at % 251) as u8)
+        );
+        for len in [0, (isize::MAX as usize) + 1] {
+            let mut reached = false;
+            let refused = Snapshot::fill(len, |_| {
+                reached = true;
+                Ok(())
+            });
+            assert_eq!(
+                refused.err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidData)
+            );
+            assert!(!reached);
+        }
+        let failed = Snapshot::fill(len, |bytes| {
+            bytes[0] = 1;
+            Err(io::ErrorKind::UnexpectedEof.into())
+        });
+        assert_eq!(
+            failed.err().map(|e| e.kind()),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
         Ok(())
     }
 

@@ -376,10 +376,11 @@ impl Repository {
         // These directories always exist. Recognize them lexically for
         // revision disambiguation without looking outside the anchor. A
         // subsequent pathspec parse still enforces worktree containment.
-        // Win32 also treats a bare "..." as the current directory.
-        // Recognize that alias only for disambiguation. Never pass it to
-        // anchored filesystem operations or relax path validation.
-        if matches!(raw, b"." | b"..") || cfg!(windows) && raw == b"..." {
+        // Win32 removes the dots that end a name, so there a longer run of
+        // dots is the current directory as well. Recognize that alias only
+        // for disambiguation. Never pass it to anchored filesystem
+        // operations or relax path validation.
+        if matches!(raw, b"." | b"..") || cfg!(windows) && win32_dot_run(raw) {
             return Ok(true);
         }
         let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
@@ -392,15 +393,47 @@ impl Repository {
             .components()
             .map(|component| component.as_os_str().as_encoded_bytes())
             .collect();
+        let mut named = false;
         for part in raw.split(|byte| separators.contains(byte)) {
             match part {
-                b"" | b"." => {}
-                b".." => {
-                    if parts.pop().is_none() {
+                b"" => {}
+                b"." | b".." => {
+                    // Only a directory holds these entries. Git asks the
+                    // filesystem, where `file/..` and `missing/.` name
+                    // nothing. A link may lead to a directory. Win32
+                    // removes the entries from a name before it looks, so
+                    // there the answer stays lexical.
+                    if cfg!(not(windows)) && named && !parts.is_empty() {
+                        let name = parts.join(&b'/');
+                        if crate::inspection::validate_path(&name).is_ok() {
+                            let directory = match root.lstat(&name) {
+                                Ok(meta) => meta.is_some_and(|meta| {
+                                    matches!(
+                                        meta.kind,
+                                        crate::fsx::Kind::Dir | crate::fsx::Kind::Symlink
+                                    )
+                                }),
+                                // A file earlier in the name.
+                                Err(Error::Io(error))
+                                    if error.kind() == std::io::ErrorKind::NotADirectory =>
+                                {
+                                    false
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            if !directory {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if part == b".." && parts.pop().is_none() {
                         return Ok(false);
                     }
                 }
-                part => parts.push(part),
+                part => {
+                    parts.push(part);
+                    named = true;
+                }
             }
         }
         if parts.is_empty() {
@@ -414,6 +447,12 @@ impl Repository {
             !separators.contains(&raw[raw.len() - 1]) || meta.kind == crate::fsx::Kind::Dir
         }))
     }
+}
+
+/// Whether Win32 reads `raw` as the current directory: three or more dots
+/// and nothing else.
+fn win32_dot_run(raw: &[u8]) -> bool {
+    raw.len() >= 3 && raw.iter().all(|&byte| byte == b'.')
 }
 
 /// Exclusions are consumed by the next pseudo-ref option. Keep them separate

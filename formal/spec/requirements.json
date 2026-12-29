@@ -6425,7 +6425,7 @@
       "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::thin_pack_uses_an_excluded_base_and_round_trips"
     },
     "REQ-PERF-965": {
-      "statement": "Damaged source indexes and packs fail before pack-objects emits a stream in bitmap and full-walk modes.",
+      "statement": "Damaged source indexes and packs fail before pack-objects emits a stream in bitmap and full-walk modes when the selection exceeds one eighth of the objects stored in packs.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::corrupt_source_fails_before_output"
@@ -6611,13 +6611,13 @@
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
     },
     "REQ-PERF-996": {
-      "statement": "A second incremental fetch with a 24 MiB stored common blob stays under 52 MiB peak RSS on Linux debug builds and 32 MiB on other Linux builds and macOS.",
+      "statement": "A second incremental fetch with a 24 MiB stored common blob peaks less than 8 MiB above the same fetch with a 1 MiB blob, and stays under 64 MiB peak RSS on debug builds and 32 MiB on release builds.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
     },
     "REQ-PERF-997": {
-      "statement": "A second incremental push with a 24 MiB stored common blob stays under 52 MiB peak RSS on Linux debug builds and 32 MiB on other Linux builds and macOS.",
+      "statement": "A second incremental push with a 24 MiB stored common blob peaks less than 8 MiB above the same push with a 1 MiB blob, and stays under 64 MiB peak RSS on debug builds and 32 MiB on release builds.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
@@ -8457,10 +8457,10 @@
       "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::blame_abbreviation_reuses_single_view_and_matches_c_git"
     },
     "REQ-PERF-806": {
-      "statement": "rev-list --count on a commit-graph-covered history traverses commits via dense u32 bitsets with zero ODB commit reads and falls back safely when tips are uncovered or objects are missing.",
+      "statement": "rev-list --count on a commit-graph-covered history traverses commits via dense u32 bitsets, reads the commit of each tip to compare it with its row and no commit that it only counts, and falls back safely when tips are uncovered or objects are missing.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads"
+      "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::rev_list_count_walks_dense_bitsets_and_reads_only_its_tips"
     },
     "REQ-PERF-807": {
       "statement": "log -n K --oneline reads only O(K) commit objects instead of O(total history) via dense u32 commit-graph walks or lazy ODB traversal with exact C Git parity.",
@@ -10894,7 +10894,7 @@
       "rust_symbol": "crates/rgit-cli/tests/wave10_merge_apply_followups.rs::native_apfs_unified_binary_apply_preserves_mapped_edits"
     },
     "REQ-PARITY-1197": {
-      "statement": "Histogram retries visit at most nine times the original line count across all slices and the resulting script reconstructs the target.",
+      "statement": "Histogram merge alignment visits at most nine times the original line count across all slices, with or without a retry, and the resulting script reconstructs the target.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/write/merge/lines.rs::repeated_line_retries_have_a_shared_linear_budget"
@@ -12239,7 +12239,7 @@
       "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::parallel_and_sequential_merges_agree"
     },
     "REQ-PARITY-646": {
-      "statement": "Merge-base retains the expected fork across sampled byte damage and discards a graph answer when an expanded parent list disagrees with the commit, even under a matching checksum.",
+      "statement": "Merge-base retains the expected fork across sampled byte damage. An untrue row between the tips and the answer, under a matching checksum, gives C Git's answer and fails commit-graph verify. The same untruth in a tip row discards the graph answer.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::merge_base_checks_expanded_edges_against_objects"
@@ -12341,7 +12341,7 @@
       "rust_symbol": "crates/rgit-core/src/patch_exchange/stream.rs::record_budget_is_charged_while_parsing"
     },
     "REQ-PARITY-663": {
-      "statement": "A corrupt loose commit takes precedence over a packed copy during batched commit-graph verification.",
+      "statement": "A corrupt loose copy of a packed commit fails merge-base at either tip and at the reported base. Between them the answer matches C Git and commit-graph verify reports the damage.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::packed_walk_checks_loose_interior_commits"
@@ -12871,6 +12871,516 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave11_log_e_rename_limit.rs::combined_matches_and_direct_history_use_the_effective_limit"
+    },
+    "REQ-OBJ-1000": {
+      "statement": "cat-file --batch-check --batch-all-objects prints C Git's rows for loose objects, overlapping packs, a multi-pack index, an annotated tag and a replaced object across output formats, object filters and both hash formats. --unordered prints the same rows, each object once.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_catfile_pack_clean.rs::batch_all_objects_listing_matches_git_across_layouts"
+    },
+    "REQ-PERF-1003": {
+      "statement": "cat-file --batch-check --batch-all-objects reads one header per packed record and one per loose object in either order, inflates no payload and hashes no pack. Its delta header bytes grow linearly with the record count at delta depth 50.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_catfile_pack_clean.rs::batch_all_objects_reads_each_stored_header_once"
+    },
+    "REQ-PARITY-1226": {
+      "statement": "pack-objects --revs with an excluded revision writes packs that C Git indexes strictly and that hold exactly the objects of rev-list --objects, with and without offset deltas, reuse, a window, a depth limit and a blob filter. Versions of a rewritten path are stored as deltas, and filtered blobs are neither packed nor read.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_catfile_pack_clean.rs::pack_objects_range_packs_are_strictly_valid_and_select_gits_objects"
+    },
+    "REQ-PERF-1004": {
+      "statement": "A pack-objects range that selects a few objects beside a 44,000-object pack hashes no whole pack and reads at most 512 pack records, with and without a blob filter or offset deltas. A damaged selected record fails the command and leaves no stream that C Git can index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_catfile_pack_clean.rs::small_selection_of_a_large_pack_skips_the_whole_pack_hash"
+    },
+    "REQ-PARITY-1227": {
+      "statement": "clean -q and --quiet print nothing while previewing or removing exactly what C Git selects. The last of --quiet and --no-quiet wins.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_catfile_pack_clean.rs::clean_quiet_prints_nothing_and_removes_what_git_removes"
+    },
+    "REQ-PARITY-1228": {
+      "statement": "clean -q without --force or --dry-run fails with a diagnostic and removes nothing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_catfile_pack_clean.rs::clean_quiet_still_reports_a_refusal"
+    },
+    "REQ-OBJ-1001": {
+      "statement": "The object header scan reports C Git's name, type, size and stored size for each distinct loose and packed object in both hash formats, in name order or with loose objects first. An object stored more than once is reported once.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_odb_pack.rs::header_scan_matches_git_for_loose_packed_and_duplicated_objects"
+    },
+    "REQ-PERF-1005": {
+      "statement": "The object header scan reads one header per packed record and no payload, object or pack checksum at delta depth 50. Its delta header bytes grow linearly from 40 to 160 commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_odb_pack.rs::header_scan_work_grows_with_records_not_chain_depth"
+    },
+    "REQ-OBJ-1002": {
+      "statement": "The object header scan stops at the first visitor error in either order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_odb_pack.rs::header_scan_stops_at_the_first_visitor_error"
+    },
+    "REQ-DAG-966": {
+      "statement": "Merge bases of seeded tangled histories match C Git, with and without --all, for both hash formats and generation versions and for full, partial and absent commit-graphs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_dag_history.rs::merge_bases_of_tangled_histories_match_git"
+    },
+    "REQ-PERF-1006": {
+      "statement": "With a commit-graph, merge-base reads the same number of commits, at most eight, as two branches grow from 48 to 192 commits, and visits no more rows than twice the branch length plus eight.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_dag_history.rs::merge_base_reads_the_tips_and_the_answer_only"
+    },
+    "REQ-PERF-1007": {
+      "statement": "Left-right, cherry-mark and boundary logs of a fixed range list C Git's commits and visit the same rows and commits as the excluded history grows from 150 to 600 commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_dag_history.rs::ranged_logs_leave_the_excluded_history_unread"
+    },
+    "REQ-PERF-1008": {
+      "statement": "A two-entry log simplified by decoration lists C Git's commits and reads the same number of commits, at most twelve, as the history grows from 120 to 480 commits in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_dag_history.rs::decoration_walks_read_only_what_they_show"
+    },
+    "REQ-PARITY-1229": {
+      "statement": "rev-parse matches C Git's exit status, output and diagnostics for dot, range and path operands from a worktree root, a subdirectory, the Git directory and a bare repository in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_dag_revparse.rs::rev_parse_reads_dots_as_git_does"
+    },
+    "REQ-PARITY-1230": {
+      "statement": "rev-parse .. prints the operand and succeeds without a diagnostic from a worktree root, a subdirectory, the Git directory and a bare repository.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_dag_revparse.rs::rev_parse_of_the_parent_directory_succeeds"
+    },
+    "REQ-DAG-967": {
+      "statement": "Merge-base, rev-list, log and merge-tree queries over ranges, cherry marks, boundaries, ancestry paths, decorations and paths match C Git's exit status and output without a commit-graph, with each generation version and with a partial graph, in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_dag_revparse.rs::ranged_history_queries_match_git"
+    },
+    "REQ-PARITY-1231": {
+      "statement": "Histogram matches C Git in both hash formats on a pair whose rare lines alternate with a common line and whose histogram and Myers patches differ. Patience, Myers and minimal match on the same pair.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_stash_histogram_apply.rs::histogram_finishes_the_scan_that_a_step_budget_used_to_cut_short"
+    },
+    "REQ-PARITY-1232": {
+      "statement": "Histogram, patience, Myers and minimal match C Git on a pair with 200 nested anchors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_stash_histogram_apply.rs::histogram_recursion_has_no_depth_limit"
+    },
+    "REQ-PARITY-1233": {
+      "statement": "Histogram, patience, Myers and minimal match C Git as a line's occurrence count crosses histogram's limit of 64, in four shapes from 62 to 67 occurrences.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_stash_histogram_apply.rs::histogram_matches_git_around_the_occurrence_limit"
+    },
+    "REQ-PARITY-1234": {
+      "statement": "Histogram, patience, Myers and minimal patches match C Git on 96 seeded edits of repetitive files for each hash format.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_stash_histogram_apply.rs::seeded_repetitive_files_match_git_for_every_algorithm"
+    },
+    "REQ-PERF-1009": {
+      "statement": "Histogram alignment work on alternating common lines at most triples for each doubling from 2,000 to 8,000 rare lines, with C Git's patch at each size.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_stash_histogram_apply.rs::histogram_work_on_alternating_common_lines_grows_linearly"
+    },
+    "REQ-PERF-1010": {
+      "statement": "A stash push with untracked files reads exactly the three changed tracked files among 50, 200 and 800 and writes C Git's stash commits in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_stash_histogram_apply.rs::stash_reads_only_files_whose_stat_data_does_not_settle_them"
+    },
+    "REQ-PARITY-1235": {
+      "statement": "Under the default configuration, a stash of a racy same-size edit and a staged-then-edited file writes C Git's commits and restores C Git's status and index in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_stash_histogram_apply.rs::stash_of_racy_and_default_configured_worktrees_matches_git"
+    },
+    "REQ-WRITE-1002": {
+      "statement": "Applying to a named index file outside the repository, in the Git directory or in the worktree writes the tree C Git writes for both hash formats, leaves the repository's index and worktree unchanged and leaves no lock or journal. A check writes nothing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_stash_histogram_apply.rs::apply_patches_the_named_index_file_and_leaves_the_repository_index"
+    },
+    "REQ-WRITE-1003": {
+      "statement": "Naming the repository's own index, directly or through a hard link, takes the ordinary indexed apply.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_stash_histogram_apply.rs::apply_to_the_repository_index_by_name_or_link_is_the_usual_apply"
+    },
+    "REQ-WRITE-1004": {
+      "statement": "A lock name, a directory and a missing or damaged index file are refused before any object is written. Another writer's lock on the named index refuses the apply and stays in place.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_stash_histogram_apply.rs::apply_refuses_unusable_index_files_and_respects_a_foreign_lock"
+    },
+    "REQ-PARITY-1236": {
+      "statement": "Histogram diffs of repetitive files match C Git through diff options, diff.algorithm, show and the worktree route in both hash formats. Patience, Myers, minimal and anchored diffs of the same history match too.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::histogram_output_matches_git_across_commands_and_other_algorithms_keep_parity"
+    },
+    "REQ-PARITY-1237": {
+      "statement": "diff --no-index matches C Git's exit status and patch on the minimized repetitive pair with histogram, patience, Myers and minimal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::histogram_no_index_matches_git_on_the_minimized_pair"
+    },
+    "REQ-PARITY-1238": {
+      "statement": "stash push -u in a store whose automatic abbreviation exceeds seven characters writes C Git's stash commits, output and messages in both hash formats, with and without a message. Each tool restores the other's entry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::stash_push_untracked_writes_the_commits_git_writes_in_a_large_object_store"
+    },
+    "REQ-WRITE-1005": {
+      "statement": "A stash push -u interrupted before the save, after it or after the worktree cleanup passes strict fsck with the old index, keeps the changes in the worktree or in C Git's stash entry, and recovers with either tool.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::stash_push_untracked_crash_cuts_keep_the_changes_and_recover"
+    },
+    "REQ-WRITE-1006": {
+      "statement": "A tracked file that stash settled by stat data and that changes before publication stops the push with status 128, with and without the write-generation cache. Nothing is saved, the edit stays and no lock remains.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::stash_push_refuses_when_a_stat_settled_file_changes_before_publication"
+    },
+    "REQ-APFS-1001": {
+      "statement": "stash push -u saves same-size edits made through a live and a finally unmapped APFS mapping of a stat-clean file, with and without the write-generation cache.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::stash_push_takes_live_and_final_unmap_edits_of_a_stat_clean_file"
+    },
+    "REQ-PARITY-1239": {
+      "statement": "apply --cached under GIT_INDEX_FILE matches C Git's exit status and resulting tree for an index outside the repository, in the Git directory and in the worktree, taking a relative name from the top of the worktree, in both hash formats. The repository's own index and the worktree are unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::apply_cached_patches_the_index_git_index_file_names_like_git"
+    },
+    "REQ-WRITE-1007": {
+      "statement": "With an alternate GIT_INDEX_FILE, apply --index, --3way, --intent-to-add and --reject exit 128 as unsupported before any index, worktree, reject file or object is written. A worktree-only apply reads no index, and naming the repository's own index changes nothing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::apply_modes_beyond_cached_refuse_an_alternate_index_before_writing"
+    },
+    "REQ-WRITE-1008": {
+      "statement": "An alternate-index apply interrupted before its lock, under it or after the rename leaves the whole old or the whole new index with the blob already stored, in both hash formats. A dead writer's lock refuses later runs until the operator removes it.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::apply_cached_alternate_index_crash_cuts_leave_the_old_or_the_new_file"
+    },
+    "REQ-WRITE-1009": {
+      "statement": "An alternate index that another writer replaces after planning stops the apply with status 128, keeps the other writer's file and leaves no lock. A retry applies beside the other change.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::apply_cached_alternate_index_refuses_an_index_that_changed_after_planning"
+    },
+    "REQ-APFS-1002": {
+      "statement": "apply --cached reads an alternate index's bytes as edited through a live and a finally unmapped APFS mapping and refuses the damaged file without writing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_stash_histogram_apply.rs::apply_cached_alternate_index_reads_live_and_final_unmap_edits"
+    },
+    "REQ-WRITE-1010": {
+      "statement": "An apply --cached under GIT_INDEX_FILE that crashes or fails at any alternate-index failpoint leaves that index entirely old or entirely new in both hash formats and at each index location, and never removes a foreign lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::apply_cached_alternate_index_cut_matrix_is_old_or_new_and_keeps_foreign_locks"
+    },
+    "REQ-WRITE-1011": {
+      "statement": "The lock that apply --cached holds on an alternate index excludes C Git and rgit writers until it is released.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::apply_cached_alternate_index_lock_excludes_git_and_rgit_until_release"
+    },
+    "REQ-PARITY-1240": {
+      "statement": "apply --cached under GIT_INDEX_FILE ignores a lock on the repository index, as C Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::apply_cached_alternate_index_ignores_a_lock_on_the_repository_index_like_git"
+    },
+    "REQ-WRITE-1012": {
+      "statement": "A stash push with untracked files that crashes or fails at any save failpoint on seeded worktrees saves the whole stash or nothing. Its commits and reflog equal a C Git twin, and C Git restores it.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::stash_push_untracked_cut_matrix_saves_all_or_nothing_on_seeded_worktrees"
+    },
+    "REQ-WRITE-1013": {
+      "statement": "A stash push with untracked files under a foreign lock refuses and moves no file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::stash_push_untracked_refuses_under_a_foreign_lock_and_moves_nothing"
+    },
+    "REQ-OBJ-1003": {
+      "statement": "Sparse pack-objects reuse over truncated or bit-flipped records refuses or writes exactly C Git's objects, and never a pack that index-pack --strict rejects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::pack_objects_sparse_reuse_of_damaged_records_fails_or_writes_exactly_gits_objects"
+    },
+    "REQ-OBJ-1004": {
+      "statement": "With --filter=blob:none, sparse pack-objects reuse reads no damaged blob and refuses damage in each record it selects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::pack_objects_blobless_sparse_reuse_reads_no_damaged_blob_and_refuses_the_rest"
+    },
+    "REQ-OBJ-1005": {
+      "statement": "Sparse pack-objects reuse of damaged SHA-256 records with --delta-base-offset refuses or writes exactly C Git's objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::pack_objects_sparse_reuse_of_damaged_sha256_records_fails_or_writes_exactly_gits_objects"
+    },
+    "REQ-OBJ-1006": {
+      "statement": "Whole-store pack-objects reuse over damaged records in one or two source packs and both hash formats refuses or writes exactly C Git's objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::pack_objects_whole_store_reuse_of_damaged_records_fails_or_writes_exactly_gits_objects"
+    },
+    "REQ-OBJ-1007": {
+      "statement": "The header scan of cat-file --batch-check --batch-all-objects over a damaged pack, ordered or unordered, refuses, prints the undamaged listing or prints C Git's listing. Its only other outcome is a size decoded from a damaged delta header.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::header_scan_of_a_damaged_pack_refuses_or_lists_what_git_lists"
+    },
+    "REQ-DAG-968": {
+      "statement": "On a SHA-1 commit-graph with corrected dates, each seeded edit of the header, chunk table, fanout, generation or a tip row ends in the object answer or a refusal for merge-base, rev-list, counts and log. An interior edit may give C Git's reading of the file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::commit_graph_damage_ends_in_the_object_answer_a_refusal_or_gits_reading"
+    },
+    "REQ-DAG-969": {
+      "statement": "On a SHA-256 commit-graph with corrected dates, each seeded edit of a checked field or a tip row ends in the object answer or a refusal, and an interior edit may give C Git's reading of the file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::commit_graph_damage_ends_in_the_object_answer_a_refusal_or_gits_reading_sha256"
+    },
+    "REQ-DAG-970": {
+      "statement": "On a commit-graph with topological levels alone, each seeded edit of a checked field or a tip row ends in the object answer or a refusal, and an interior edit may give C Git's reading of the file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::commit_graph_damage_ends_in_the_object_answer_a_refusal_or_gits_reading_levels"
+    },
+    "REQ-DAG-971": {
+      "statement": "Truncations, row edits and base-graph link edits of a SHA-1 commit-graph larger than one read group end in the object answer or a refusal before the walk uses them.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::commit_graph_damage_across_pages_is_checked_before_the_walk"
+    },
+    "REQ-DAG-972": {
+      "statement": "Truncations, row edits and base-graph link edits of a SHA-256 commit-graph larger than one read group end in the object answer or a refusal before the walk uses them.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::commit_graph_damage_across_pages_is_checked_before_the_walk_sha256"
+    },
+    "REQ-DAG-973": {
+      "statement": "A missing layer, a cut chain file and damaged rows of a split commit-graph end in the object answer or a refusal before the walk uses them.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::commit_graph_damage_across_layers_is_checked_before_the_walk"
+    },
+    "REQ-PERF-1011": {
+      "statement": "The header scan of cat-file --batch-check --batch-all-objects reads one header per stored record and one probe per loose object at 1, 2 and 4 times the packs, and no object body as blobs grow.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_scaling.rs::header_scan_work_follows_stored_records_not_packs_squared_or_blob_bytes"
+    },
+    "REQ-PERF-1012": {
+      "statement": "pack-objects record reads for a fixed small range are the same above stores of 40,000, 80,000 and 160,000 objects, with no whole-pack verification and no blob read under --filter=blob:none.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_scaling.rs::small_range_pack_work_ignores_the_size_of_the_store"
+    },
+    "REQ-PERF-1013": {
+      "statement": "pack-objects record reads for a small range grow linearly with the commits and files it selects, within six reads per selected object plus a fixed allowance for chains below the range.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_scaling.rs::small_range_pack_work_grows_with_the_selection_and_no_faster"
+    },
+    "REQ-PERF-1014": {
+      "statement": "A pack-objects selection above one eighth of the store hashes each source pack once at 1, 2 and 4 times the selection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_scaling.rs::large_selection_hashes_each_source_pack_once"
+    },
+    "REQ-PERF-1015": {
+      "statement": "merge-base rows grow linearly with the width of a DAG of merges, stay the same as branches lengthen, and read at most eight commits in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_scaling.rs::merge_base_work_follows_the_width_of_the_dag_not_its_area"
+    },
+    "REQ-PERF-1016": {
+      "statement": "A left-right count, a topological listing and a ranged log visit the same rows and read the same commits above 200, 400 and 800 excluded commits, and rows grow linearly with the range.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_scaling.rs::range_walk_work_follows_the_range_not_the_history_below_it"
+    },
+    "REQ-PERF-1017": {
+      "statement": "log --simplify-by-decoration commit reads grow linearly with the decorations it shows and stay the same when the history between decorations grows fourfold.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_scaling.rs::decoration_walk_reads_follow_the_decorations_and_rows_the_history"
+    },
+    "REQ-PARITY-1241": {
+      "statement": "log and rev-list --simplify-by-decoration show a root commit when its tree is not empty and omit an undecorated root with an empty tree, as C Git does, in both hash formats with and without a commit-graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_scaling.rs::decoration_walk_shows_a_root_for_its_tree_and_not_for_its_refs"
+    },
+    "REQ-PERF-1018": {
+      "statement": "A stash push with untracked files reads tracked files in proportion to the edits alone. The count stays the same as untracked files and unchanged tracked files grow fourfold, in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_hardening_scaling.rs::stash_capture_reads_follow_the_edits_alone"
+    },
+    "REQ-PERF-1019": {
+      "statement": "Histogram work on nested anchors grows at most quadratically with nesting depths of 100, 200 and 400.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_hardening_scaling.rs::histogram_work_on_nested_anchors_is_at_most_quadratic_in_depth"
+    },
+    "REQ-PERF-1020": {
+      "statement": "Histogram work on repeated lines grows linearly with length and stays capped from 16 to 256 copies of a line.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_hardening_scaling.rs::histogram_work_on_repeated_lines_is_linear_in_length_and_capped_in_copies"
+    },
+    "REQ-PERF-1021": {
+      "statement": "A commit-graph reader keeps small windows as 1 KiB pages, copies a group once after repeated misses, and returns the bytes first observed for every range afterwards.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph/pages.rs::small_windows_stay_sparse_and_hot_groups_preserve_their_bytes"
+    },
+    "REQ-PERF-1022": {
+      "statement": "Concurrent commit-graph readers that race a group copy never observe a byte that differs from the file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph/pages.rs::concurrent_readers_never_change_observed_bytes"
+    },
+    "REQ-FS-1000": {
+      "statement": "A commit-graph truncated under a reader fails page and group reads beyond the cut with an I/O error and keeps serving the pages already read.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph/pages.rs::truncation_fails_page_and_group_reads_but_keeps_read_pages"
+    },
+    "REQ-PERF-1023": {
+      "statement": "Commit-graph memory follows the rows a walk touches: sparse pages and copied groups stay the same when the file grows around them.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph/pages.rs::materialized_pages_follow_touched_rows_not_file_size"
+    },
+    "REQ-FS-1001": {
+      "statement": "A private snapshot filled by a callback shares only bytes the callback initialized, and a failed fill releases the mapping.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-fs-macos/src/snapshot.rs::fill_shares_only_initialized_bytes_and_releases_a_failed_mapping"
+    },
+    "REQ-PERF-1024": {
+      "statement": "A positional pack index stays on disk until a long walk has read as many 4 KiB pages as its tables hold, and is then copied into private memory exactly once.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/pack/point.rs::repeated_point_queries_reuse_oid_crc_and_large_offset_pages"
+    },
+    "REQ-PARITY-1242": {
+      "statement": "Seeded cat-file batch listings over loose, packed and repacked stores equal C Git's listings in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_object_listings_match_git"
+    },
+    "REQ-OBJ-1008": {
+      "statement": "Seeded pack-objects --revs ranges write packs that hold exactly the objects of C Git's packs in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_revision_packs_hold_gits_objects"
+    },
+    "REQ-PARITY-1243": {
+      "statement": "Seeded clean flag mixes with -q give C Git's exit code, output and resulting worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_quiet_cleans_remove_what_git_removes"
+    },
+    "REQ-DAG-974": {
+      "statement": "Seeded rev-list, log and merge-base queries over tangled histories equal C Git's output in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_history_queries_match_git"
+    },
+    "REQ-PARITY-1244": {
+      "statement": "Seeded dot, range and path operands of rev-parse give C Git's output and exit code from the worktree top, subdirectories, the Git directory, a bare repository and outside any repository.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_dotted_rev_parse_operands_match_git"
+    },
+    "REQ-PARITY-1245": {
+      "statement": "rev-parse matches C Git for --verify with an unresolved range, an empty operand outside a worktree, dot entries after a name that is no directory, and a --prefix path from a subdirectory.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::pinned_rev_parse_operands_match_git"
+    },
+    "REQ-PARITY-1246": {
+      "statement": "Seeded diff --histogram output equals C Git's in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_histogram_diffs_match_git"
+    },
+    "REQ-WRITE-1014": {
+      "statement": "Seeded stash push with untracked files writes C Git's stash commits in both hash formats, and the stash restores the saved worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_untracked_stashes_write_gits_commits_and_round_trip"
+    },
+    "REQ-WRITE-1015": {
+      "statement": "Seeded apply --cached under GIT_INDEX_FILE, from the worktree top and from subdirectories, leaves the named index as C Git leaves it and the repository index unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_cached_applies_patch_the_named_index_like_git"
+    },
+    "REQ-WRITE-1016": {
+      "statement": "Seeded apply modes other than --cached refuse an alternate index before writing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_apply_modes_beyond_cached_refuse_an_alternate_index"
+    },
+    "REQ-DAG-975": {
+      "statement": "Seeded merge bases, ancestry tests and range counts equal a transitive-closure model in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_hardening_mbt.rs::seeded_merge_bases_and_range_counts_match_a_reachability_model"
+    },
+    "REQ-OBJ-1009": {
+      "statement": "Seeded header scans report every stored object once with the modelled size and agree with cat-file --batch-all-objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave12_hardening_mbt.rs::seeded_header_scans_report_every_stored_object_once"
+    },
+    "REQ-OBJ-1010": {
+      "statement": "Sparse record reuse opens every pack of its plan before it writes a record, so a pack that a repack retired after discovery restarts the plan on a fresh catalog and the selection is still reused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::sparse_reuse_reloads_after_git_retires_a_discovered_pack"
+    },
+    "REQ-OBJ-1011": {
+      "statement": "An unordered header scan opens every pack before it reports its first object, so packs retired after the first row neither fail the scan nor repeat a row, and every stored object is reported once.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::unordered_header_scan_survives_packs_retired_after_its_first_row"
+    },
+    "REQ-OBJ-1012": {
+      "statement": "cat-file --batch-check --batch-all-objects --unordered that is refused at a damaged pack record has printed the rows of the objects it listed before that record.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_dst.rs::header_scan_prints_the_rows_before_a_damaged_record"
     }
   }
 }

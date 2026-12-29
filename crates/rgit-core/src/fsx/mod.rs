@@ -935,6 +935,27 @@ pub(crate) use rgit_fs_macos::Snapshot;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) type Snapshot = Vec<u8>;
 
+/// `len` private bytes that `fill` initializes before they are shared.
+pub(crate) fn filled(
+    len: usize,
+    fill: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<Snapshot> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        Snapshot::fill(len, fill)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(std::io::Error::other)?;
+        bytes.resize(len, 0);
+        fill(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
 impl Anchor {
     pub(crate) fn snapshot(&self, path: &[u8]) -> Result<Option<Snapshot>, Error> {
         let (file, meta) = match self.open_read(path) {

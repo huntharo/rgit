@@ -184,10 +184,12 @@ fn blame_abbreviation_reuses_single_view_and_matches_c_git() -> Result {
 }
 
 /// REQ-PERF-806: `rev-list --count` on a commit-graph-covered history traverses
-/// dense `u32` bitsets with zero commit object reads from ODB across SHA-1 and
-/// SHA-256, and falls back safely on uncovered tips or missing commit objects.
+/// dense `u32` bitsets across SHA-1 and SHA-256. It reads the commit of each
+/// tip it enters the graph at, to compare it with its row, and no commit that
+/// it only counts. It falls back safely on uncovered tips or missing commit
+/// objects.
 #[test]
-fn rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads() -> Result {
+fn rev_list_count_walks_dense_bitsets_and_reads_only_its_tips() -> Result {
     for hash in ["sha1", "sha256"] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -232,16 +234,20 @@ fn rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads() -> Result 
         git(root, &["commit-graph", "write", "--reachable"])?;
 
         let repo = Repository::discover(root)?;
-        let cases: &[(&[&str], &[&str], RevListOptions)] = &[
+        // Each case names its distinct tips: `--all` enters at `main`,
+        // `base` and `side`.
+        let cases: &[(&[&str], &[&str], RevListOptions, usize)] = &[
             (
                 &["HEAD"],
                 &["rev-list", "--count", "HEAD"],
                 RevListOptions::default(),
+                1,
             ),
             (
                 &["base..HEAD"],
                 &["rev-list", "--count", "base..HEAD"],
                 RevListOptions::default(),
+                2,
             ),
             (
                 &["HEAD"],
@@ -250,6 +256,7 @@ fn rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads() -> Result 
                     first_parent: true,
                     ..RevListOptions::default()
                 },
+                1,
             ),
             (
                 &["HEAD"],
@@ -258,6 +265,7 @@ fn rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads() -> Result 
                     merges: true,
                     ..RevListOptions::default()
                 },
+                1,
             ),
             (
                 &["HEAD"],
@@ -266,6 +274,7 @@ fn rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads() -> Result 
                     no_merges: true,
                     ..RevListOptions::default()
                 },
+                1,
             ),
             (
                 &[],
@@ -274,10 +283,11 @@ fn rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads() -> Result 
                     all: true,
                     ..RevListOptions::default()
                 },
+                3,
             ),
         ];
 
-        for (revs, git_args, opts) in cases {
+        for &(revs, git_args, ref opts, tips) in cases {
             let expected: usize = String::from_utf8(git_stdout(root, git_args)?)?
                 .trim()
                 .parse()?;
@@ -288,11 +298,14 @@ fn rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads() -> Result 
             assert_eq!(actual, Some(expected), "{hash} {git_args:?}");
             assert_eq!(
                 c.odb_commit_reads, 0,
-                "rev_list_count must perform 0 ODB commit reads for {hash} {git_args:?}, got {c:?}"
+                "rev_list_count must walk no commit object for {hash} {git_args:?}, got {c:?}"
             );
-            assert_eq!(
-                c.pack_record_reads, 0,
-                "rev_list_count must perform 0 pack record reads for {hash} {git_args:?}, got {c:?}"
+            // Every object is packed. Each tip is read once to compare it
+            // with its row, with at most the delta chain under it, and
+            // never the 146 commits of the history.
+            assert!(
+                (tips..=tips * 16).contains(&c.pack_record_reads),
+                "rev_list_count must read its tips alone for {hash} {git_args:?}, got {c:?}"
             );
         }
 

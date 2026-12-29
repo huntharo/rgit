@@ -50,8 +50,20 @@ pub(crate) struct PackWriter<W> {
     /// Objects the receiver already has, sorted by size: REF_DELTA bases
     /// for a thin pack that are never written into it.
     thin: [Vec<(Oid, Base)>; 4],
+    /// Earlier records of the path group being written by `add_grouped`.
+    versions: VecDeque<Version>,
+    group: Option<(usize, u32)>,
+    best_delta: Vec<u8>,
     #[cfg(test)]
     candidates: usize,
+}
+
+/// One earlier version of a path, kept as a delta base for the next ones.
+struct Version {
+    id: Oid,
+    offset: u64,
+    depth: u8,
+    data: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -106,6 +118,9 @@ impl<W: Write> PackWriter<W> {
             bases: std::array::from_fn(|_| VecDeque::new()),
             offset_deltas: true,
             thin: std::array::from_fn(|_| Vec::new()),
+            versions: VecDeque::new(),
+            group: None,
+            best_delta: Vec::new(),
             #[cfg(test)]
             candidates: 0,
         }
@@ -133,6 +148,12 @@ impl<W: Write> PackWriter<W> {
         if self.max_depth == 0 || self.window == 0 {
             self = self.without_deltas();
         }
+        self
+    }
+
+    /// Name every new delta base by ID, for readers without `ofs-delta`.
+    pub(crate) fn without_offset_deltas(mut self) -> Self {
+        self.offset_deltas = false;
         self
     }
 
@@ -174,6 +195,95 @@ impl<W: Write> PackWriter<W> {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// Add one version of a path. The caller passes all versions of a
+    /// `group` consecutively, so only they are delta candidates: the
+    /// smallest raw delta in the window wins and only the winner is
+    /// deflated. Without offset deltas the base is named by its ID, which
+    /// every reader of a non-thin pack resolves inside the pack.
+    pub(crate) fn add_grouped(&mut self, id: Oid, object: Object, group: u32) -> Result<(), Error> {
+        if !self.pending.is_empty() {
+            self.flush()?;
+        }
+        let key = (kind_order(object.kind), group);
+        if self.group != Some(key) {
+            self.group = Some(key);
+            self.versions.clear();
+        }
+        let len = object.data.len();
+        let eligible = self.delta && (BLOCK * 2..=MAX_DELTA_INPUT).contains(&len);
+        let mut best = None;
+        // A delta larger than half the object rarely beats its own deflate.
+        let mut limit = len.saturating_sub(MIN_SAVING) / 2;
+        for base in self.versions.iter().rev().filter(|_| eligible) {
+            if base.depth >= self.max_depth || len.abs_diff(base.data.len()) >= limit {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.candidates += 1;
+            }
+            let ok = encode_delta_with_prepared_into(
+                object.kind,
+                id.kind(),
+                &base.data,
+                None,
+                &object.data,
+                limit,
+                &mut self.delta_scratch,
+                &mut self.delta_out,
+            )
+            .map_err(crate::store::Error::from)?;
+            if !ok || self.delta_out.len() >= limit {
+                continue;
+            }
+            limit = self.delta_out.len();
+            std::mem::swap(&mut self.best_delta, &mut self.delta_out);
+            best = Some((base.id, base.offset, base.depth + 1));
+            if limit <= len / 16 {
+                break;
+            }
+        }
+        let (record, depth) = match best {
+            Some((base, offset, depth)) => {
+                let mut record = Vec::new();
+                if self.offset_deltas {
+                    object_header(&mut record, 6, self.best_delta.len());
+                    offset_bytes(&mut record, self.offset - offset);
+                } else {
+                    object_header(&mut record, 7, self.best_delta.len());
+                    record.extend_from_slice(base.as_bytes());
+                }
+                self.compressor.reset();
+                compress_with(
+                    &mut record,
+                    b"",
+                    &self.best_delta,
+                    &mut self.compressor,
+                    &mut self.scratch,
+                )?;
+                (record, depth)
+            }
+            None => (self.full_record(&object)?, 0),
+        };
+        if eligible {
+            let mut cached: usize = self.versions.iter().map(|base| base.data.len()).sum();
+            while self.versions.len() >= self.window
+                || (!self.versions.is_empty() && cached.saturating_add(len) > MAX_CACHED_BASE_BYTES)
+            {
+                if let Some(evicted) = self.versions.pop_front() {
+                    cached = cached.saturating_sub(evicted.data.len());
+                }
+            }
+            self.versions.push_back(Version {
+                id,
+                offset: self.offset,
+                depth,
+                data: object.data,
+            });
+        }
+        self.write_record(id, &record)
     }
 
     /// Immediately emit an authenticated full object as the new base of

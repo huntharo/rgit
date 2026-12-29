@@ -19,7 +19,7 @@ pub(in crate::store) struct PointIndex {
     pages: Vec<(usize, Vec<u8>)>,
     page_reads: usize,
     promote_len: usize,
-    resident: std::sync::Arc<Vec<u8>>,
+    resident: Option<std::sync::Arc<crate::fsx::Snapshot>>,
     // Loaded only by on-disk size queries. An empty snapshot means absent.
     reverse: Option<std::sync::Arc<Vec<u8>>>,
 }
@@ -66,7 +66,7 @@ impl PointIndex {
             pages: Vec::new(),
             page_reads: 0,
             promote_len: 0,
-            resident: Default::default(),
+            resident: None,
             reverse: None,
         })
     }
@@ -94,7 +94,9 @@ impl PointIndex {
 
     /// A long walk can revisit every index page many times in random order.
     /// Reserve from a catalog-wide allowance, but pay for the contiguous
-    /// tables only after the small LRU has sustained enough misses.
+    /// tables only after the small LRU has read as many pages as they hold.
+    /// Reading one page costs about what copying one page of the tables
+    /// does, so a walk never pays much more than twice its cheapest choice.
     pub(in crate::store) fn allow_resident(&mut self, budget: &mut usize) {
         let len = self.count() * (self.pack_hash.kind().byte_len() + 8) + self.large_rows * 8;
         if len <= *budget {
@@ -113,20 +115,21 @@ impl PointIndex {
         if row >= rows {
             return Err(Error::Malformed("pack index row"));
         }
-        if self.promote_len != 0
-            && self.page_reads >= (self.promote_len / (PAGE_BYTES * 8)).max(128)
-        {
-            let mut tables = vec![0; self.promote_len];
-            file_read_exact_at(&mut self.file, &mut tables, START as u64)?;
-            self.resident = std::sync::Arc::new(tables);
+        if self.promote_len != 0 && self.page_reads >= (self.promote_len / PAGE_BYTES).max(128) {
+            let file = &mut self.file;
+            let tables = crate::fsx::filled(self.promote_len, |tables| {
+                file_read_exact_at(file, tables, START as u64)
+            })?;
+            self.resident = Some(std::sync::Arc::new(tables));
             self.pages.clear();
             self.promote_len = 0;
         }
-        if !self.resident.is_empty() {
+        if self.resident.is_some() {
             let offset = table - START + row * width;
             return self
                 .resident
-                .get(offset..offset + width)
+                .as_deref()
+                .and_then(|tables| tables.get(offset..offset + width))
                 .ok_or(Error::Malformed("pack index row"));
         }
         let per_page = PAGE_BYTES / width;
@@ -160,11 +163,11 @@ impl PointIndex {
         let (mut lo, mut hi) = (self.fanout[first], self.fanout[first + 1]);
         // After promotion, compare borrowed names in place without
         // re-entering the page cache or constructing intermediate OIDs.
-        if !self.resident.is_empty() {
+        if let Some(resident) = &self.resident {
             let width = self.pack_hash.kind().byte_len();
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if &self.resident[mid * width..][..width] < id.as_bytes() {
+                if &resident[mid * width..][..width] < id.as_bytes() {
                     lo = mid + 1;
                 } else {
                     hi = mid;
@@ -189,10 +192,9 @@ impl PointIndex {
             // or constructing an OID at each binary search step.
             self.record(START, self.count(), width, start)?;
             // This very read can promote the index and clear the LRU.
-            let data = if self.resident.is_empty() {
-                self.pages[0].1.as_slice()
-            } else {
-                &self.resident[page * width..]
+            let data = match &self.resident {
+                None => self.pages[0].1.as_slice(),
+                Some(resident) => &resident[page * width..],
             };
             let at = |row: usize| {
                 let offset = (row - page) * width;
@@ -654,6 +656,20 @@ mod tests {
             let mut budget = 4 * 1024 * 1024;
             index.allow_resident(&mut budget);
             assert_eq!(budget, 4 * 1024 * 1024 - table_bytes);
+            // The tables stay on disk until the walk has read as many pages
+            // as they hold: a short walk never pays for the whole index.
+            let table_pages = table_bytes / PAGE_BYTES;
+            for n in 0.. {
+                // One lookup reads at most a few name pages and one page
+                // of each other table.
+                if index.page_reads + 8 >= table_pages {
+                    break;
+                }
+                let row = (n * 7919) % 65536;
+                let entry = index.find(oid(row)?)?.ok_or("missing early row")?;
+                assert_eq!(entry.stream_crc, Some(row));
+                assert!(index.resident.is_none(), "{hash:?}: {}", index.page_reads);
+            }
             for passes in [1, 2, 4] {
                 for n in 0..passes * 1024 {
                     let row = (n * 7919) % 65536;
@@ -661,15 +677,19 @@ mod tests {
                     assert_eq!(entry.stream_crc, Some(row));
                     assert_eq!(entry.offset, (1u64 << 33) + u64::from(row));
                 }
-                assert_eq!(budget + index.resident.len(), 4 * 1024 * 1024);
-                assert!(index.page_reads < 400);
+                let resident = index.resident.as_ref().ok_or("tables stayed on disk")?;
+                assert_eq!(budget + resident.len(), 4 * 1024 * 1024);
+                assert_eq!(index.page_reads, table_pages);
                 assert!(index.pages.is_empty());
             }
 
             #[cfg(unix)]
             for _ in 0..4 {
                 let mut reader = index.history_reader()?;
-                assert!(std::sync::Arc::ptr_eq(&reader.resident, &index.resident));
+                assert!(matches!(
+                    (&reader.resident, &index.resident),
+                    (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b)
+                ));
                 for row in (0..65536).step_by(131) {
                     assert_eq!(
                         reader.find(oid(row)?)?.ok_or("worker miss")?.stream_crc,

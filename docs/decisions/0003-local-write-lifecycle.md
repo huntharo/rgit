@@ -856,3 +856,33 @@ order, as by one thread. An active failpoint keeps every step on one thread.
 A merge takes the directories of the current commit from the index if they hash
 to its tree. It still requires each of those trees to exist before it changes
 anything, because the result and the index can name any of them.
+
+## Alternate-index apply and stat-settled stash (PWR-1125, PWR-1130)
+
+`apply --cached` on an index file that `GIT_INDEX_FILE` names, other than the
+repository's own, changes one file and has no journal. A lock name, a
+directory and a missing or damaged file are refused before the first object
+write. The new blobs are stored first. The command then takes `<name>.lock`
+beside the named file through a handle on its directory, compares the file
+with the image the patch was planned on, writes the new index into the lock,
+syncs it as `core.fsync` directs for the index, confirms that it still owns
+the lock and renames it into place. A
+file that changed since planning is refused under the lock and keeps the other
+writer's bytes. A crash leaves the whole old or the whole new file. A blob
+stored before a refusal or a crash is unreferenced.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `apply.index-file-before-lock` | new blobs stored; the named index is unchanged and has no lock |
+| `apply.index-file-locked` | `<name>.lock` holds the complete new index after the comparison under the lock, not yet renamed |
+| `apply.index-file-published` | the lock is renamed over the named index |
+
+The lock of a writer that died at `apply.index-file-locked` stays and refuses
+every later run until the operator removes it. At each cut the repository's
+own index, its locks and the apply journal are untouched.
+
+A stash push takes a tracked regular file from the index when the index stat
+data proves it unchanged, and reads the others. Before publication it
+compares the unread files with the same stat data again and refuses with the
+changed path, having saved nothing. The `stash.before-save`,
+`stash.after-save` and `stash.after-worktree` cuts are unchanged.

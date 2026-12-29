@@ -3,7 +3,10 @@ use std::collections::{HashMap, HashSet};
 
 use super::RevListOptions;
 use crate::{
-    Error, ObjectId, Repository, history_filter::TreeChanges, log_show::Decorate,
+    Error, ObjectId, Repository,
+    history_filter::{IdSet, TreeChanges},
+    inspection::IdMap,
+    log_show::Decorate,
     pathspec::Pathspecs,
 };
 
@@ -77,7 +80,7 @@ pub(crate) fn simplify(
     range: &Range<'_>,
     node: impl FnMut(ObjectId) -> Result<(ObjectId, Vec<ObjectId>, bool), Error>,
     graph: bool,
-) -> Result<HashMap<ObjectId, Decision>, Error> {
+) -> Result<IdMap<Decision>, Error> {
     simplify_history(
         repo,
         walk,
@@ -108,7 +111,7 @@ pub(crate) fn simplify_history(
     range: &Range<'_>,
     mut node: impl FnMut(ObjectId) -> Result<(ObjectId, Vec<ObjectId>, bool), Error>,
     mode: Mode,
-) -> Result<HashMap<ObjectId, Decision>, Error> {
+) -> Result<IdMap<Decision>, Error> {
     let rewrite = walk.rewrite_merges();
     // An ancestry path needs every line that joins it.
     let full_history = walk.full_history || walk.ancestry_path;
@@ -120,8 +123,8 @@ pub(crate) fn simplify_history(
         HashMap::new()
     };
     let mut pending: Vec<_> = tips.map(|id| (id, false)).collect();
-    let mut visiting = HashSet::new();
-    let mut decisions = HashMap::<ObjectId, Decision>::new();
+    let mut visiting = IdSet::default();
+    let mut decisions = IdMap::<Decision>::default();
     let mut lines = Lines::default();
     while let Some((id, done)) = pending.pop() {
         if (range.excluded)(id) || decisions.contains_key(&id) {
@@ -148,8 +151,8 @@ pub(crate) fn simplify_history(
         let mut edges = Vec::new();
         let mut first_differs = false;
         let mut pulls = false;
-        let mut equal = HashSet::new();
-        let mut seen = HashSet::new();
+        let mut equal = IdSet::default();
+        let mut seen = IdSet::default();
         for (index, &parent) in parents.iter().enumerate() {
             let same = !important
                 && (paths.is_empty()
@@ -203,7 +206,11 @@ pub(crate) fn simplify_history(
         let mut forward = range.sole_parent(&edges);
         if parents.is_empty() {
             // A root is tested against the empty tree even if decorated.
-            show = paths.is_empty() || !changes.between_with(None, tree, &specs)?.is_empty();
+            show = if paths.is_empty() {
+                !walk.simplify_by_decoration || !tree.is_empty_tree()
+            } else {
+                !changes.between_with(None, tree, &specs)?.is_empty()
+            };
         } else if rewrite {
             if edges.len() > 1 {
                 lines.reduce(&mut edges, &equal);
@@ -272,7 +279,7 @@ impl Changed {
 /// Simplified parents, with each commit one deeper than its deepest parent.
 /// Excluded commits join with the parents they have.
 #[derive(Default)]
-struct Lines(HashMap<ObjectId, (usize, Vec<ObjectId>)>);
+struct Lines(IdMap<(usize, Vec<ObjectId>)>);
 
 impl Lines {
     fn depth(&self, id: &ObjectId) -> usize {
@@ -310,9 +317,9 @@ impl Lines {
     /// Eliminate parents reachable from other parents. Stop at the depth of
     /// the shallowest candidate, and preserve at least one TREESAME edge
     /// when a merge discarded the other side's changes.
-    fn reduce(&self, edges: &mut Vec<ObjectId>, equal: &HashSet<ObjectId>) {
+    fn reduce(&self, edges: &mut Vec<ObjectId>, equal: &IdSet) {
         let floor = edges.iter().map(|id| self.depth(id)).min().unwrap_or(0);
-        let mut redundant = HashSet::new();
+        let mut redundant = IdSet::default();
         let mut pending = edges.clone();
         while let Some(id) = pending.pop() {
             if let Some((depth, parents)) = self.0.get(&id)
@@ -337,7 +344,7 @@ impl Lines {
 
 pub(crate) fn selected(
     tips: impl Iterator<Item = ObjectId>,
-    decisions: &HashMap<ObjectId, Decision>,
+    decisions: &IdMap<Decision>,
 ) -> HashSet<ObjectId> {
     let mut pending: Vec<_> = tips.collect();
     let mut seen = HashSet::new();

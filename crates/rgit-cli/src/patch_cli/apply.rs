@@ -376,6 +376,39 @@ fn publish(repo: &Repository, patches: &[FilePatch], args: &Apply, check: bool) 
     } else {
         ApplyTarget::Worktree
     };
+    // Like Git, a relative `GIT_INDEX_FILE` is taken from the top of the
+    // worktree. Every mode but a plain worktree patch reads or writes the
+    // index, so none of them may fall back to the repository's own.
+    if !matches!(target, ApplyTarget::Worktree)
+        && let Some(index) = rgit_core::environment::var_os("GIT_INDEX_FILE")
+    {
+        let index = repo.work_dir().unwrap_or(repo.git_dir()).join(index);
+        if !matches!(target, ApplyTarget::Index) || args.target.three_way || args.reject {
+            // The repository's own index, however it is named, is no alternate.
+            let own = repo.git_dir().join("index");
+            let same = match (dunce::canonicalize(&index), dunce::canonicalize(&own)) {
+                (Ok(named), Ok(own)) => named == own,
+                _ => index == own,
+            };
+            if !same {
+                return Err(rgit_core::Error::UnsupportedCapability(
+                    "GIT_INDEX_FILE with apply --index, --3way, --intent-to-add or --reject",
+                )
+                .into());
+            }
+        } else {
+            return match repo.apply_to_index_file(patches, &index, check) {
+                Ok(()) => Ok(0),
+                Err(rgit_core::Error::Other(error))
+                    if error.is::<patch_exchange::PatchMismatch>() =>
+                {
+                    diagnostic!("error: {error}");
+                    Ok(1)
+                }
+                Err(error) => Err(error.into()),
+            };
+        }
+    }
     if args.target.three_way {
         match repo.apply_three_way(patches, args.target.cached, check)? {
             ThreeWayApply::Recovered => return Ok(0),

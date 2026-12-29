@@ -1,7 +1,7 @@
 //! Pack plumbing over the native object database and anchored publication.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     io::{self, Read, Write},
     path::Path,
@@ -123,10 +123,18 @@ struct PackRoots {
     negative: Vec<Oid>,
 }
 
+/// Delta grouping of listed trees and blobs: the path group, then the
+/// listing position, which puts the newest version of a path first.
+type PathGroups = BTreeMap<Oid, (u32, u32)>;
+
 enum Selection {
-    Ids(BTreeSet<Oid>),
+    Ids(BTreeSet<Oid>, PathGroups),
     Indexed(Box<LocalPack>, Vec<u8>),
 }
+
+/// Listed objects whose path is kept to group delta candidates. Later
+/// objects are still packed, as full records.
+const MAX_GROUPED_OBJECTS: usize = 4 * 1024 * 1024;
 
 /// Bounds the objects a thin pack may use as unsent delta bases.
 const MAX_THIN_BASES: usize = 4_096;
@@ -338,6 +346,36 @@ impl Repository {
             ids.sort_unstable();
         }
         Ok(ids)
+    }
+
+    /// Visit the type, size and stored length of every distinct object in
+    /// this repository's object directory without inflating a payload: the
+    /// same set as [`Self::all_object_ids`]. With `ordered` the objects
+    /// arrive in name order. Otherwise loose objects come first, then each
+    /// pack from newest to oldest in offset order. Replacement objects are
+    /// not substituted.
+    ///
+    /// Returns `false` before the first visit when the pack layout has no
+    /// record boundaries to scan (a pack known only to a multi-pack index).
+    /// Enumerate [`Self::all_object_ids`] and look each one up instead.
+    pub fn scan_object_headers(
+        &self,
+        ordered: bool,
+        visit: &mut dyn FnMut(ObjectId, crate::ObjectInfo, u64) -> io::Result<()>,
+    ) -> Result<bool, Error> {
+        let storage = Storage::open(self)?;
+        let loose: BTreeMap<Oid, u64> = storage
+            .loose()?
+            .into_iter()
+            .map(|(id, meta)| (id, meta.len))
+            .collect();
+        ReadSession::new(&storage.db).scan_headers::<Error>(&loose, ordered, &mut |header| {
+            let info = crate::ObjectInfo {
+                kind: header.kind.into(),
+                size: header.size,
+            };
+            Ok(visit(header.id.into(), info, header.disk)?)
+        })
     }
 
     pub fn index_pack_stream(
@@ -733,6 +771,7 @@ impl Repository {
             .clone()
             .filter_map(|line| line.strip_prefix(b"^"))
             .peekable();
+        let mut groups = PathGroups::new();
         let (mut ids, cruft_mtimes): (BTreeSet<Oid>, Option<BTreeMap<Oid, u32>>) = if options
             .stdin_packs
             || options.cruft
@@ -746,7 +785,10 @@ impl Repository {
         } else if options.revisions || options.all {
             let revisions = lines.map(BStr::new).collect::<Vec<_>>();
             match self.pack_revision_ids(&revisions, &options)? {
-                Selection::Ids(ids) => (ids, None),
+                Selection::Ids(ids, listed) => {
+                    groups = listed;
+                    (ids, None)
+                }
                 Selection::Indexed(pack, selected) => {
                     let count = LocalPack::selected_count(&selected);
                     if count == 0 && non_empty {
@@ -863,9 +905,14 @@ impl Repository {
                 }
             }
             writer = writer.with_thin_bases(bases, options.delta_base_offset);
-        } else if !options.delta_base_offset {
+        } else if groups.is_empty() && !options.delta_base_offset {
             writer = writer.without_deltas();
+        } else if !options.delta_base_offset {
+            // Versions of one path still delta against each other, with the
+            // base named by ID as C Git does without --delta-base-offset.
+            writer = writer.without_offset_deltas();
         }
+        let grouped = !groups.is_empty() && !options.delta_islands && !options.thin;
         writer = writer.with_limits(options.depth, options.window);
         let reused = if options.no_reuse_object {
             BTreeSet::new()
@@ -877,8 +924,23 @@ impl Repository {
                 |_, _| Ok::<_, Error>(()),
             )?
         };
-        for &id in ids.difference(&reused) {
-            writer.add(id, read.read(id)?)?;
+        if grouped {
+            let mut rest: Vec<(Option<(u32, u32)>, Oid)> = ids
+                .difference(&reused)
+                .map(|id| (groups.get(id).copied(), *id))
+                .collect();
+            rest.sort_unstable();
+            for (group, id) in rest {
+                let object = read.read(id)?;
+                match group {
+                    Some((group, _)) => writer.add_grouped(id, object, group)?,
+                    None => writer.add(id, object)?,
+                }
+            }
+        } else {
+            for &id in ids.difference(&reused) {
+                writer.add(id, read.read(id)?)?;
+            }
         }
         let (stream, _, entries) = writer.finish()?;
         let id = stream.finish()?;
@@ -1075,6 +1137,7 @@ impl Repository {
             if let Some(objects) = bitmap {
                 return Ok(Selection::Ids(
                     objects.into_iter().map(|(_, id)| id).collect(),
+                    PathGroups::new(),
                 ));
             }
             if !roots.negative.is_empty() {
@@ -1111,7 +1174,7 @@ impl Repository {
                     }
                 }
             }
-            return Ok(Selection::Ids(selected));
+            return Ok(Selection::Ids(selected, PathGroups::new()));
         }
         self.list_pack_ids(revisions, options)
     }
@@ -1132,14 +1195,24 @@ impl Repository {
             },
             GraphLimits::default(),
         )?;
-        Ok(Selection::Ids(
-            result
-                .commits
-                .into_iter()
-                .map(|row| row.id.oid())
-                .chain(result.objects.into_iter().map(|row| row.id.oid()))
-                .collect(),
-        ))
+        let mut ids: BTreeSet<Oid> = result.commits.into_iter().map(|row| row.id.oid()).collect();
+        let mut names: HashMap<(bool, Vec<u8>), u32> = HashMap::new();
+        let mut groups = PathGroups::new();
+        for (position, row) in result.objects.into_iter().enumerate() {
+            let id = row.id.oid();
+            ids.insert(id);
+            if !matches!(row.kind, crate::ObjectKind::Tree | crate::ObjectKind::Blob)
+                || position >= MAX_GROUPED_OBJECTS
+            {
+                continue;
+            }
+            let next = names.len() as u32;
+            let group = *names
+                .entry((row.kind == crate::ObjectKind::Tree, row.name))
+                .or_insert(next);
+            groups.entry(id).or_insert((group, position as u32));
+        }
+        Ok(Selection::Ids(ids, groups))
     }
 
     fn pack_roots(&self, revisions: &[&BStr], all: bool) -> Result<Option<PackRoots>, Error> {

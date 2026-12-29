@@ -746,6 +746,9 @@ impl crate::Repository {
         };
         let mut skip = options.skip;
         let mut result = Vec::new();
+        // Rows this listing names. The frontier settles many more than it
+        // lists, and the object store is asked only about the named ones.
+        let mut named = starts.to_vec();
         let limit = options.max_count.unwrap_or(usize::MAX);
         while result.len() < limit
             && let Some(pos) = walker.next()?
@@ -753,6 +756,7 @@ impl crate::Repository {
             if options.selects_parent_count(walker.graph.parents(pos).len())
                 && super::past_skip(&mut skip)
             {
+                named.push(pos);
                 result.push(ListedCommit {
                     id: walker.graph.id(pos),
                     time: walker.graph.time(pos),
@@ -776,7 +780,7 @@ impl crate::Repository {
         if !self
             .inner
             .object_database()?
-            .covers_graph_positions(rows, &walker.visited_rows())?
+            .covers_graph_positions(rows, &named)?
         {
             return Ok(None);
         }

@@ -15,7 +15,9 @@ type Page = OnceLock<Box<[u8]>>;
 struct Group {
     pages: Box<[Page]>,
     misses: Mutex<usize>,
-    dense: Page,
+    // A long walk copies every group of the chunks it reads. Fresh heap
+    // memory would take one fault for each page of that copy.
+    dense: OnceLock<crate::fsx::Snapshot>,
 }
 
 pub(super) struct Pages {
@@ -58,7 +60,7 @@ impl Pages {
         let group = self.groups[index / GROUP].get_or_init(|| Group {
             pages: (0..GROUP).map(|_| Page::new()).collect(),
             misses: Mutex::new(0),
-            dense: Page::new(),
+            dense: OnceLock::new(),
         });
         let local = index % GROUP;
         if let Some(bytes) = group.dense.get() {
@@ -68,6 +70,25 @@ impl Pages {
             return Ok(bytes);
         }
         self.miss(group, index, record_len)
+    }
+
+    /// The range was valid at open. A short read here is a physical
+    /// failure, distinct from an invalid range in the graph directory.
+    fn read(&self, bytes: &mut [u8], offset: usize) -> std::io::Result<()> {
+        // Unix positional reads never move the shared file cursor. Pack
+        // coverage workers can read disjoint fanout buckets concurrently.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_exact_at(&self.file, bytes, offset as u64)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| std::io::Error::other("commit-graph reader"))?;
+            crate::store::pack::file_read_exact_at(&mut file, bytes, offset as u64)
+        }
     }
 
     #[cold]
@@ -98,40 +119,26 @@ impl Pages {
         } else {
             GROUP / 8
         };
-        let dense = *misses > threshold;
-        let (offset, size) = if dense {
-            ((index - local) * PAGE, GROUP * PAGE)
-        } else {
-            (index * PAGE, PAGE)
-        };
-        let mut bytes = vec![0; size.min(self.len - offset)].into_boxed_slice();
-        // Unix positional reads never move the shared file cursor. Pack
-        // coverage workers can read disjoint fanout buckets concurrently.
-        #[cfg(unix)]
-        let read = std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut bytes, offset as u64);
-        #[cfg(not(unix))]
-        let read = {
-            let mut file = self
-                .file
-                .lock()
-                .map_err(|_| Error::Malformed("commit-graph reader"))?;
-            crate::store::pack::file_read_exact_at(&mut file, &mut bytes, offset as u64)
-        };
-        // The range was valid at open. A short read here is a physical
-        // failure, distinct from an invalid range in the graph directory.
-        read?;
-        if dense {
-            // Preserve every byte observed before promotion, even if a
-            // writer edited the file in place. Future lookups can now
-            // borrow across page boundaries without a second indirection.
-            for (dest, page) in bytes.chunks_mut(PAGE).zip(group.pages.iter()) {
-                if let Some(original) = page.get() {
-                    dest.copy_from_slice(original);
+        if *misses > threshold {
+            let offset = (index - local) * PAGE;
+            let size = (GROUP * PAGE).min(self.len - offset);
+            let bytes = crate::fsx::filled(size, |bytes| {
+                self.read(bytes, offset)?;
+                // Preserve every byte observed before promotion, even if a
+                // writer edited the file in place. Future lookups can now
+                // borrow across page boundaries without a second indirection.
+                for (dest, page) in bytes.chunks_mut(PAGE).zip(group.pages.iter()) {
+                    if let Some(original) = page.get() {
+                        dest.copy_from_slice(original);
+                    }
                 }
-            }
-            let bytes = group.dense.get_or_init(|| bytes);
-            Ok(&bytes[local * PAGE..])
+                Ok(())
+            })?;
+            Ok(&group.dense.get_or_init(|| bytes)[local * PAGE..])
         } else {
+            let offset = index * PAGE;
+            let mut bytes = vec![0; PAGE.min(self.len - offset)].into_boxed_slice();
+            self.read(&mut bytes, offset)?;
             Ok(group.pages[local].get_or_init(|| bytes))
         }
     }
@@ -162,18 +169,42 @@ impl Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Outcome = Result<(), Box<dyn std::error::Error>>;
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|n| (n % 251) as u8).collect()
+    }
+
+    fn open(dir: &tempfile::TempDir, data: &[u8]) -> Result<Pages, Box<dyn std::error::Error>> {
+        let objects = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+        std::fs::write(dir.path().join("graph"), data)?;
+        Ok(Pages::open(&objects, b"graph")?.ok_or("missing file")?)
+    }
+
+    /// Pages read one at a time, and groups copied whole.
+    fn materialized(pages: &Pages) -> (usize, usize) {
+        let groups = pages.groups.iter().filter_map(OnceLock::get);
+        groups.fold((0, 0), |(sparse, dense), group| {
+            (
+                sparse
+                    + group
+                        .pages
+                        .iter()
+                        .filter(|page| page.get().is_some())
+                        .count(),
+                dense + usize::from(group.dense.get().is_some()),
+            )
+        })
+    }
+
     #[test]
-    fn small_windows_stay_sparse_and_hot_groups_preserve_their_bytes()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn small_windows_stay_sparse_and_hot_groups_preserve_their_bytes() -> Outcome {
         for groups in [2, 4, 8] {
             let dir = tempfile::tempdir()?;
-            let objects = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
             let file = dir.path().join("graph");
-            let data: Vec<u8> = (0..PAGE * GROUP * groups + 7)
-                .map(|n| (n % 251) as u8)
-                .collect();
-            std::fs::write(&file, &data)?;
-            let pages = Pages::open(&objects, b"graph")?.ok_or("missing file")?;
+            let data = pattern(PAGE * GROUP * groups + 7);
+            let pages = open(&dir, &data)?;
             assert!(pages.groups.iter().all(|g| g.get().is_none()));
             let range = PAGE - 13..PAGE + 13;
             assert_eq!(*pages.get(range.clone())?, data[range]);
@@ -197,12 +228,141 @@ mod tests {
                 data[data.len() - 12..]
             );
             assert!(pages.get(data.len() - 1..data.len() + 1).is_err());
+            let objects = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
             let fresh = Pages::open(&objects, b"graph")?.ok_or("missing graph")?;
             std::fs::File::create(&file)?.set_len(PAGE as u64)?;
             assert!(
                 matches!(fresh.get(PAGE..PAGE+4), Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::UnexpectedEof)
             );
         }
+        Ok(())
+    }
+
+    /// Whichever reader copies a group, and whenever it does, every range
+    /// keeps the bytes of its first read while a writer edits the file in
+    /// place.
+    #[test]
+    fn concurrent_readers_never_change_observed_bytes() -> Outcome {
+        const READERS: u64 = 4;
+        let dir = tempfile::tempdir()?;
+        let data = pattern(PAGE * GROUP * 6 + 333);
+        let pages = open(&dir, &data)?;
+        let file = dir.path().join("graph");
+        let (pages, data) = (&pages, &data);
+        let seen = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..READERS)
+                .map(|reader| {
+                    scope.spawn(move || {
+                        let mut seed = 0x9e37_79b9_7f4a_7c15 ^ (reader + 1);
+                        let mut seen = Vec::new();
+                        for _ in 0..6000 {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            let start = seed as usize % (data.len() - 64);
+                            let range = start..start + 1 + (seed >> 40) as usize % 63;
+                            let Ok(bytes) = pages.get(range.clone()) else {
+                                return Err("read failed");
+                            };
+                            seen.push((range, bytes.into_owned()));
+                        }
+                        Ok(seen)
+                    })
+                })
+                .collect();
+            // Edit while the readers are still filling pages and groups.
+            let edit = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, &vec![0xee; data.len()]));
+            let seen: Result<Vec<_>, _> = readers
+                .into_iter()
+                .map(|reader| reader.join().unwrap_or(Err("reader panicked")))
+                .collect();
+            edit.map_err(|_| "edit failed").and(seen)
+        })?;
+        assert!(materialized(pages).1 > 0, "no group was copied whole");
+        for (range, first) in seen.into_iter().flatten() {
+            // Each byte is the original or the edit, and a second read of
+            // the range returns exactly what the first one returned.
+            assert!(
+                first
+                    .iter()
+                    .zip(&data[range.clone()])
+                    .all(|(&got, &old)| got == old || got == 0xee),
+                "{range:?}"
+            );
+            assert_eq!(*pages.get(range.clone())?, first, "{range:?}");
+        }
+        Ok(())
+    }
+
+    /// A cut file fails the reads that need the missing bytes, including
+    /// the whole-group copy, and keeps serving what was read before the cut.
+    #[test]
+    fn truncation_fails_page_and_group_reads_but_keeps_read_pages() -> Outcome {
+        let dir = tempfile::tempdir()?;
+        let data = pattern(PAGE * GROUP * 2);
+        let pages = open(&dir, &data)?;
+        assert_eq!(*pages.get(5..41)?, data[5..41]);
+        let kept = PAGE * GROUP / 2 + 100;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("graph"))?
+            .set_len(kept as u64)?;
+        let eof = |read: Result<Cow<'_, [u8]>, Error>| matches!(read, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof);
+        for at in [kept - 2, kept, PAGE * (GROUP - 1), PAGE * GROUP + 9] {
+            assert!(eof(pages.get(at..at + 4)), "at={at}");
+        }
+        // The bytes left in the cut page are refused with it.
+        assert!(eof(pages.get(kept - 50..kept - 10)));
+        let mut refused = 0;
+        for i in 1..GROUP / 2 {
+            let range = i * PAGE + 5..i * PAGE + 41;
+            match pages.get(range.clone()) {
+                Ok(bytes) => assert_eq!(*bytes, data[range]),
+                // Past the threshold the group is read whole, and is short.
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => refused += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        assert!(refused > 0, "the whole-group read was never tried");
+        assert_eq!(materialized(&pages).1, 0);
+        assert_eq!(*pages.get(5..41)?, data[5..41]);
+        Ok(())
+    }
+
+    /// Reads follow the rows a walk touches, not the size of the file. An
+    /// exhaustive pass copies each group once and keeps no more than the
+    /// file plus the pages read before each copy.
+    #[test]
+    fn materialized_pages_follow_touched_rows_not_file_size() -> Outcome {
+        const ROWS: usize = GROUP / 16;
+        let mut sparse_counts = Vec::new();
+        for groups in [8, 16, 32] {
+            let dir = tempfile::tempdir()?;
+            let data = pattern(PAGE * GROUP * groups);
+            let pages = open(&dir, &data)?;
+            // The same rows whatever the size of the file.
+            for row in 0..ROWS * 8 {
+                let at = (row * 7919 * PAGE) % (PAGE * GROUP * 8) + 17;
+                assert_eq!(*pages.get(at..at + 36)?, data[at..at + 36]);
+            }
+            let (sparse, dense) = materialized(&pages);
+            assert_eq!(dense, 0, "{groups} groups");
+            assert!(sparse <= ROWS * 8, "{groups} groups read {sparse} pages");
+            sparse_counts.push(sparse);
+            for at in (0..data.len() - 36).step_by(PAGE / 2) {
+                assert_eq!(*pages.get(at..at + 36)?, data[at..at + 36]);
+            }
+            let (sparse, dense) = materialized(&pages);
+            assert_eq!(dense, groups);
+            assert!(
+                sparse <= groups * (GROUP / 8 + 1),
+                "{groups} groups kept {sparse} pages"
+            );
+        }
+        assert!(sparse_counts.windows(2).all(|pair| pair[0] == pair[1]));
         Ok(())
     }
 }

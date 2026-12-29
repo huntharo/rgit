@@ -295,10 +295,96 @@ def measure_command(
             stdin_file.close()
 
 
+def _file_fingerprint(path: Path) -> Optional[Tuple[int, str]]:
+    """Size and SHA-256 of a file, or None when it does not exist."""
+    try:
+        with path.open("rb") as fh:
+            digest = hashlib.sha256()
+            size = 0
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                size += len(chunk)
+                digest.update(chunk)
+    except FileNotFoundError:
+        return None
+    return size, digest.hexdigest()
+
+
+class ProtectedFiles:
+    """Shared fixture files that no trial may change.
+
+    A trial that works on a private copy must leave the shared original
+    alone, or every later trial measures a different fixture. Each file is
+    fingerprinted and backed up once. `check_and_restore` puts back any
+    file that changed and names it, so that the trial is reported as failed
+    and the next one starts from the original bytes again.
+    """
+
+    def __init__(self, paths: Sequence[Path], scratch_root: Path) -> None:
+        self._backup_dir = Path(
+            tempfile.mkdtemp(prefix="pm-protected-", dir=str(scratch_root))
+        )
+        self._entries: List[Tuple[Path, Optional[Tuple[int, str]], Path]] = []
+        for number, path in enumerate(paths):
+            backup = self._backup_dir / f"{number}.orig"
+            fingerprint = _file_fingerprint(path)
+            if fingerprint is not None:
+                shutil.copy2(path, backup)
+            self._entries.append((path, fingerprint, backup))
+
+    def check_and_restore(self) -> List[str]:
+        changed: List[str] = []
+        for path, fingerprint, backup in self._entries:
+            if _file_fingerprint(path) == fingerprint:
+                continue
+            changed.append(str(path))
+            if fingerprint is None:
+                path.unlink(missing_ok=True)
+                continue
+            # Replace by rename, so that no reader sees a partial file.
+            staged = path.with_name(f"{path.name}.pm-restore-{os.getpid()}")
+            shutil.copy2(backup, staged)
+            os.replace(staged, path)
+        return changed
+
+    def close(self) -> None:
+        shutil.rmtree(self._backup_dir, ignore_errors=True)
+
+
+def make_private_git_dir(worktree_dir: Path, ephemeral: Path) -> Path:
+    """Build a throwaway Git directory that shares only objects with a worktree.
+
+    The copy has its own index, HEAD, refs and config. It borrows the
+    objects of `worktree_dir` through `objects/info/alternates`, so new
+    objects land in the copy. With `GIT_DIR` and `GIT_WORK_TREE` pointing
+    at it, an index-mutating command cannot reach the shared index or
+    object store, whether or not the tool honors `GIT_INDEX_FILE`.
+    """
+    source = worktree_dir / ".git"
+    private = ephemeral / "gitdir"
+    (private / "objects" / "info").mkdir(parents=True)
+    for name in ("HEAD", "config", "packed-refs", "index"):
+        if (source / name).is_file():
+            shutil.copy2(source / name, private / name)
+    if (source / "refs").is_dir():
+        shutil.copytree(source / "refs", private / "refs")
+    else:
+        (private / "refs").mkdir()
+    (private / "objects" / "info" / "alternates").write_bytes(
+        os.fsencode(str((source / "objects").resolve())) + b"\n"
+    )
+    return private
+
+
 def summarize_samples(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
     wall = [s["wall_ms"] for s in samples if s.get("wall_ms") is not None]
     cpu = [s["cpu_ms"] for s in samples if s.get("cpu_ms") is not None]
     rss = [s["peak_rss_mib"] for s in samples if s.get("peak_rss_mib") is not None]
+    violations = sorted(
+        {path for s in samples for path in s.get("isolation_violations", ())}
+    )
     return {
         "rc": samples[-1]["rc"],
         "timed_out": any(s["timed_out"] for s in samples),
@@ -309,6 +395,7 @@ def summarize_samples(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
         "stdout_sha256": samples[-1]["stdout_sha256"],
         "stderr_excerpt": samples[-1]["stderr_excerpt"],
         "samples_wall_ms": wall,
+        "isolation_violations": violations,
     }
 
 
@@ -330,6 +417,8 @@ class BenchCase:
     stdin_bytes: Optional[bytes] = None
     stdin_path: Optional[Path] = None
     prepare_trial: Optional[Callable[[Path], Path]] = None
+    # Shared fixture files that a trial must leave byte-identical.
+    protected_paths: Tuple[Path, ...] = ()
 
 
 def run_bench_case(
@@ -346,58 +435,91 @@ def run_bench_case(
 ) -> Dict[str, Any]:
     """Execute one head-to-head benchmark case for git and rgit."""
     per_impl: Dict[str, Dict[str, Any]] = {}
-    for label, binary in (("git", git_bin), ("rgit", rgit_bin)):
-        trial_results: List[Dict[str, Any]] = []
-        total_iters = (0 if case.mutating else warmup) + samples
-        for idx in range(total_iters):
-            trial_dir = fixture_dir
-            ephemeral: Optional[Path] = None
-            if case.prepare_trial is not None:
-                ephemeral = Path(
-                    tempfile.mkdtemp(
-                        prefix=f"pm-{case.case_id}-{label}-{idx}-",
-                        dir=str(scratch_root),
-                    )
-                )
-                prepared = case.prepare_trial(ephemeral)
-                if isinstance(prepared, tuple):
-                    trial_dir, prep_env = prepared
-                else:
-                    trial_dir, prep_env = prepared, None
-            else:
+    guard = (
+        ProtectedFiles(case.protected_paths, scratch_root)
+        if case.protected_paths
+        else None
+    )
+    try:
+        for label, binary in (("git", git_bin), ("rgit", rgit_bin)):
+            trial_results: List[Dict[str, Any]] = []
+            total_iters = (0 if case.mutating else warmup) + samples
+            for idx in range(total_iters):
+                trial_dir = fixture_dir
+                ephemeral: Optional[Path] = None
                 prep_env = None
-            try:
-                argv = list(case.build_args(binary, trial_dir))
-                env_extra = dict(case.env_extra or {})
-                if prep_env:
-                    env_extra.update(prep_env)
-                if case.mutating:
-                    env_extra.pop("GIT_OPTIONAL_LOCKS", None)
-                obs = measure_command(
-                    argv,
-                    cwd=trial_dir,
-                    env=env_extra if env_extra else None,
-                    stdin_bytes=case.stdin_bytes,
-                    stdin_path=case.stdin_path,
-                    timeout=timeout,
-                    hash_stdout=case.hash_stdout,
-                )
-            finally:
-                if ephemeral is not None:
-                    shutil.rmtree(ephemeral, ignore_errors=True)
+                changed: List[str] = []
+                try:
+                    if case.prepare_trial is not None:
+                        ephemeral = Path(
+                            tempfile.mkdtemp(
+                                prefix=f"pm-{case.case_id}-{label}-{idx}-",
+                                dir=str(scratch_root),
+                            )
+                        )
+                        prepared = case.prepare_trial(ephemeral)
+                        if isinstance(prepared, tuple):
+                            trial_dir, prep_env = prepared
+                        else:
+                            trial_dir = prepared
+                    argv = list(case.build_args(binary, trial_dir))
+                    env_extra = dict(case.env_extra or {})
+                    if prep_env:
+                        env_extra.update(prep_env)
+                    if case.mutating:
+                        env_extra.pop("GIT_OPTIONAL_LOCKS", None)
+                    obs = measure_command(
+                        argv,
+                        cwd=trial_dir,
+                        env=env_extra if env_extra else None,
+                        stdin_bytes=case.stdin_bytes,
+                        stdin_path=case.stdin_path,
+                        timeout=timeout,
+                        hash_stdout=case.hash_stdout,
+                    )
+                finally:
+                    # Restore even when the trial raised, so that the next
+                    # case starts from the original shared files.
+                    if guard is not None:
+                        changed = guard.check_and_restore()
+                    if ephemeral is not None:
+                        shutil.rmtree(ephemeral, ignore_errors=True)
+                obs["isolation_violations"] = changed
+                if changed:
+                    note = (
+                        "isolation violation: the trial changed shared "
+                        + ", ".join(changed)
+                        + " (restored)"
+                    )
+                    obs["stderr_excerpt"] = f"{note}; {obs['stderr_excerpt']}"[:400]
 
-            is_warmup = (not case.mutating) and (idx < warmup)
-            if not is_warmup:
-                trial_results.append(obs)
-                # Abort remaining trials on failure or timeout.
-                if obs["timed_out"] or obs["rc"] not in case.expected_rcs:
-                    break
-        per_impl[label] = summarize_samples(trial_results)
+                is_warmup = (not case.mutating) and (idx < warmup)
+                if not is_warmup:
+                    trial_results.append(obs)
+                    # Abort remaining trials on failure, timeout or a violation.
+                    if (
+                        obs["timed_out"]
+                        or obs["rc"] not in case.expected_rcs
+                        or changed
+                    ):
+                        break
+            per_impl[label] = summarize_samples(trial_results)
+    finally:
+        if guard is not None:
+            guard.close()
 
     g = per_impl["git"]
     r = per_impl["rgit"]
-    git_ok = (not g["timed_out"]) and (g["rc"] in case.expected_rcs)
-    rgit_ok = (not r["timed_out"]) and (r["rc"] in case.expected_rcs)
+    git_ok = (
+        (not g["timed_out"])
+        and (g["rc"] in case.expected_rcs)
+        and not g["isolation_violations"]
+    )
+    rgit_ok = (
+        (not r["timed_out"])
+        and (r["rc"] in case.expected_rcs)
+        and not r["isolation_violations"]
+    )
 
     parity: str
     if not git_ok:
@@ -1117,11 +1239,18 @@ def build_mega_repo_cases(
             f"{ctx_body}"
         ).encode("utf-8")
 
+        # Each index-mutating trial runs in its own Git directory, built from
+        # the worktree's index. The shared index and object store are never
+        # written, even by a tool that ignores `GIT_INDEX_FILE`, and the
+        # guard below fails the case if the shared index changes anyway.
+        shared_index = worktree_dir / ".git" / "index"
+
         def prep_index_copy(ephemeral: Path) -> Tuple[Path, Dict[str, str]]:
-            idx_src = worktree_dir / ".git" / "index"
-            idx_dst = ephemeral / "index"
-            shutil.copy2(idx_src, idx_dst)
-            return worktree_dir, {"GIT_INDEX_FILE": str(idx_dst)}
+            private = make_private_git_dir(worktree_dir, ephemeral)
+            return worktree_dir, {
+                "GIT_DIR": str(private),
+                "GIT_WORK_TREE": str(worktree_dir),
+            }
 
         def prep_patched_index_copy(ephemeral: Path) -> Tuple[Path, Dict[str, str]]:
             wt, env_map = prep_index_copy(ephemeral)
@@ -1174,6 +1303,7 @@ def build_mega_repo_cases(
                     stdin_bytes=wt_patch,
                     mutating=True,
                     prepare_trial=prep_index_copy,
+                    protected_paths=(shared_index,),
                 ),
                 BenchCase(
                     case_id="mega_p0090_write_tree_after_apply",
@@ -1184,6 +1314,7 @@ def build_mega_repo_cases(
                     build_args=lambda b, _d, wt=worktree_dir: [b, "-C", str(wt), "write-tree"],
                     mutating=True,
                     prepare_trial=prep_patched_index_copy,
+                    protected_paths=(shared_index,),
                 ),
             ]
         )

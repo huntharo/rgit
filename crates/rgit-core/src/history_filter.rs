@@ -29,7 +29,12 @@ use crate::{
 };
 
 mod line_trace;
+mod nodes;
 mod walker;
+
+/// Commits keyed by name, hashed as [`IdMap`] hashes them.
+pub(crate) type IdSet =
+    HashSet<ObjectId, std::hash::BuildHasherDefault<crate::inspection::IdHasher>>;
 pub use line_trace::LineTrace;
 pub(crate) use walker::LogGraph;
 use walker::{Follow, FollowStep, Origin, PathMemo, WalkOptions, Walker};
@@ -1137,6 +1142,38 @@ struct Node {
 
 type LogTip = (ObjectId, Vec<u8>);
 
+/// Boundary commits in the order Git lists them after a walk it did not
+/// sort: the one found last comes first, and each follows the boundary
+/// commits that are its children, even when dates are skewed.
+fn boundary_order(found: Vec<ObjectId>, nodes: &IdMap<Node>) -> Result<Vec<ObjectId>, Error> {
+    let members: HashSet<_> = found.iter().copied().collect();
+    let parents = |id: &ObjectId| nodes.get(id).map_or(&[][..], |node| &node.parents);
+    let mut children = HashMap::<ObjectId, usize>::new();
+    for parent in found.iter().flat_map(parents) {
+        if members.contains(parent) {
+            *children.entry(*parent).or_default() += 1;
+        }
+    }
+    let mut pending = found;
+    pending.retain(|id| !children.contains_key(id));
+    let mut order = Vec::new();
+    while let Some(id) = pending.pop() {
+        order.push(id);
+        for parent in parents(&id) {
+            if let Some(waiting) = children.get_mut(parent) {
+                *waiting -= 1;
+                if *waiting == 0 {
+                    pending.push(*parent);
+                }
+            }
+        }
+    }
+    if order.len() != members.len() {
+        return Err(Error::GraphCycle);
+    }
+    Ok(order)
+}
+
 /// Whether `--skip` lets the next selected commit through. Git counts skipped
 /// commits before it looks at any diff, so `-S` and `--follow` never see them.
 fn past_skip(skip: &mut usize) -> bool {
@@ -1175,6 +1212,25 @@ impl Repository {
         options: &HistoryOptions<'_>,
         mailmap: Option<&Mailmap>,
         separate: bool,
+    ) -> Result<Vec<HistoryEntry>, Error> {
+        match self.history_filtered_from(revisions, options, mailmap, separate, true) {
+            // The commits decide whenever a commit-graph row disagrees with
+            // one of them, or cannot be read.
+            Err(Error::Other(error)) if error.is::<crate::rev_list::StaleGraph>() => {
+                self.history_filtered_from(revisions, options, mailmap, separate, false)
+            }
+            result => result,
+        }
+    }
+
+    /// `rows` lets the general walk take commits from commit-graph rows.
+    fn history_filtered_from(
+        &self,
+        revisions: &[&BStr],
+        options: &HistoryOptions<'_>,
+        mailmap: Option<&Mailmap>,
+        separate: bool,
+        rows: bool,
     ) -> Result<Vec<HistoryEntry>, Error> {
         let paths = options.paths;
         // Like Git, line history implies topological order (PWR-504).
@@ -1296,7 +1352,7 @@ impl Repository {
                 "-L requires one starting revision and no path, follow, pickaxe or stat options",
             ));
         }
-        let mut sources = HashMap::new();
+        let mut sources = IdMap::default();
         for (index, (tip, _)) in tips.iter().enumerate() {
             sources.entry(*tip).or_insert(index);
         }
@@ -1337,54 +1393,60 @@ impl Repository {
                 limits,
             );
         }
-        let mut nodes = HashMap::new();
-        let mut edges = 0usize;
-        let mut bytes = 0usize;
-        let mut pending: Vec<_> = tips.iter().map(|(id, _)| *id).collect();
-        pending.extend(&exclude);
-        while let Some(id) = pending.pop() {
-            if nodes.contains_key(&id) {
-                continue;
+        // Stored edges are what a commit-graph row describes. An author-date
+        // order needs every commit itself.
+        let rows = if rows
+            && stored_edges
+            && !replaced
+            && walk.order != Order::AuthorDate
+            && self.config_bool("core.commitgraph")? != Some(false)
+        {
+            use crate::store::Error as Store;
+            match WalkGraph::open_query(&common.sub(b"objects")?, self.object_hash(), &[]) {
+                Ok(graph) => graph,
+                Err(Store::Malformed(_) | Store::GenerationMismatch(_) | Store::Checksum(_)) => {
+                    None
+                }
+                Err(error) => return Err(error.into()),
             }
-            let (kind, data) = objects.read(id)?;
-            if kind != ObjectKind::Commit {
-                return Err(Error::UnexpectedKind {
-                    expected: ObjectKind::Commit,
-                    actual: kind,
-                });
+        } else {
+            None
+        };
+        let rows = rows.as_ref();
+        let stale_rows = |graph: &WalkGraph| {
+            use crate::store::Error as Store;
+            match graph.check_query() {
+                Err(Store::Malformed(_) | Store::GenerationMismatch(_) | Store::Checksum(_)) => {
+                    Err(Error::Other(Box::new(crate::rev_list::StaleGraph)))
+                }
+                result => result.map_err(Error::from),
             }
-            let commit = Commit::parse(&data, self.object_hash())?;
-            let time = commit.committer.seconds;
-            let tree = commit.tree;
-            let parents = overrides.take_parents(id, commit.parents);
-            edges = edges.saturating_add(parents.len());
-            bytes = bytes.saturating_add(data.len());
-            if nodes.len() >= limits.max_commits
-                || edges > limits.max_parent_links
-                || bytes > 512 * 1024 * 1024
-            {
-                return Err(store_corrupt("History query limit exceeded"));
-            }
-            pending.extend(parents.iter().copied());
-            nodes.insert(
-                id,
-                Node {
-                    shallow: overrides.is_shallow(id),
-                    data,
-                    parents,
-                    time,
-                    tree,
-                },
-            );
+        };
+        let starts: Vec<_> = tips.iter().map(|(id, _)| *id).collect();
+        let nodes::Loaded {
+            nodes,
+            excluded,
+            authors,
+        } = nodes::load(
+            self,
+            &mut objects,
+            &mut overrides,
+            rows,
+            &nodes::Request {
+                tips: &starts,
+                exclude: &exclude,
+                // Merge simplification measures the excluded history, and a
+                // line trace follows its own parents.
+                bounded: !walk.rewrite_merges() && options.line_trace.is_none(),
+                author_dates: walk.order == Order::AuthorDate,
+                limits,
+            },
+        )?;
+        if let Some(graph) = rows {
+            stale_rows(graph)?;
         }
-        let mut excluded = HashSet::new();
         let bottoms: HashSet<_> = exclude.iter().copied().collect();
-        pending.extend(exclude);
-        while let Some(id) = pending.pop() {
-            if excluded.insert(id) {
-                pending.extend(nodes[&id].parents.iter().copied());
-            }
-        }
+        let mut pending = Vec::new();
 
         let mut trace = options
             .line_trace
@@ -1491,8 +1553,8 @@ impl Repository {
         } else {
             None
         };
-        let mut visible = HashMap::new();
-        let mut children = HashMap::<_, usize>::new();
+        let mut visible = IdMap::default();
+        let mut children = IdMap::<usize>::default();
         pending.extend(tips.iter().rev().map(|(id, _)| *id));
         let mut follow = options
             .follow
@@ -1504,7 +1566,7 @@ impl Repository {
         let rewrite = walk.simplifies(paths)
             || (!paths.is_empty() && (options.graph || walk.include_parents));
         let limited = decisions.is_some() || ordered;
-        let mut cut: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+        let mut cut: IdMap<Vec<ObjectId>> = IdMap::default();
         while let Some(id) = pending.pop() {
             if excluded.contains(&id) || visible.contains_key(&id) || limited && off_path(&id) {
                 continue;
@@ -1582,13 +1644,11 @@ impl Repository {
         }
 
         let priority = |id: ObjectId| -> Result<i64, Error> {
-            let node = &nodes[&id];
             if walk.order == Order::AuthorDate {
-                Ok(Commit::parse(&node.data, self.object_hash())?
-                    .author
-                    .seconds)
+                let author = authors.get(&id).copied();
+                author.ok_or_else(|| store_corrupt("Missing author date"))
             } else {
-                Ok(node.time)
+                Ok(nodes[&id].time)
             }
         };
         if let Some(graph) = &bloom {
@@ -1607,8 +1667,8 @@ impl Repository {
                 let parents = nodes[id].parents.iter().copied();
                 parents.take(if first { 1 } else { usize::MAX })
             };
-            let mut waiting = HashMap::<_, usize>::new();
-            let mut reached = HashSet::new();
+            let mut waiting = IdMap::<usize>::default();
+            let mut reached = IdSet::default();
             let mut pending: Vec<_> = tips.iter().map(|tip| tip.0).filter(within).collect();
             while let Some(id) = pending.pop() {
                 if reached.insert(id) {
@@ -1663,7 +1723,7 @@ impl Repository {
         };
         let mut ready = BinaryHeap::new();
         let mut topological = Vec::new();
-        let mut queued = HashSet::new();
+        let mut queued = IdSet::default();
         let mut entries = Vec::new();
         for &(tip, _) in &tips {
             if visible.contains_key(&tip)
@@ -1683,7 +1743,7 @@ impl Repository {
         let mut skip = walk.skip;
         let mut decorations = self.history_decorations(options.decorate)?;
         let mut traversed = 0;
-        let mut simplified = HashMap::new();
+        let mut simplified = IdMap::default();
         // Git reverses the selected commits before it looks at any diff, so
         // the diff filters neither extend the count nor see newer paths.
         let hold = walk.reverse && (options.follow || pickaxe.is_some());
@@ -1734,10 +1794,11 @@ impl Repository {
                         .as_ref()
                         .is_none_or(|selected| selected.contains_key(&id))
                     && filter.within_date_filter(node.time)
-                    && filter.matches_with_mailmap(
-                        &Commit::parse(&node.data, self.object_hash())?,
-                        mailmap,
-                    )?
+                    && (!options.filters.requires_commit() || {
+                        let text = nodes::text(&mut objects, rows, self.object_hash(), id, node)?;
+                        let commit = Commit::parse(&text, self.object_hash())?;
+                        filter.matches_with_mailmap(&commit, mailmap)?
+                    })
                     && past_skip(&mut skip);
             if selected && hold && !replayed {
                 held.push(id);
@@ -1873,7 +1934,8 @@ impl Repository {
                         shallow: node.shallow,
                         abbreviation: abbreviations.abbreviate(id)?,
                         source: tips[source].1.clone(),
-                        data: node.data.clone(),
+                        data: nodes::text(&mut objects, rows, self.object_hash(), id, node)?
+                            .into_owned(),
                         display_parents,
                         graph_parents,
                         skipped_graph_rows: Vec::new(),
@@ -1919,6 +1981,7 @@ impl Repository {
         if walk.boundary {
             let shown: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
             let mut seen = HashSet::new();
+            let mut found = Vec::new();
             let mut uninteresting = Vec::new();
             let mut interesting = Vec::new();
             for entry in &entries {
@@ -1926,6 +1989,7 @@ impl Repository {
                     if shown.contains(parent) || !seen.insert(*parent) {
                         continue;
                     }
+                    found.push(*parent);
                     if excluded.contains(parent) {
                         uninteresting.push(*parent);
                     } else {
@@ -1933,9 +1997,14 @@ impl Repository {
                     }
                 }
             }
-            uninteresting.sort_by_key(|id| Reverse(nodes[id].time));
-            interesting.reverse();
-            for id in uninteresting.into_iter().chain(interesting) {
+            let listed = if walk.order == Order::Default && !topo {
+                boundary_order(found, &nodes)?
+            } else {
+                uninteresting.sort_by_key(|id| Reverse(nodes[id].time));
+                interesting.reverse();
+                uninteresting.into_iter().chain(interesting).collect()
+            };
+            for id in listed {
                 let node = nodes
                     .get(&id)
                     .ok_or_else(|| store_corrupt("Missing boundary commit"))?;
@@ -1944,7 +2013,8 @@ impl Repository {
                     shallow: node.shallow,
                     abbreviation: abbreviations.abbreviate(id)?,
                     source: Vec::new(),
-                    data: node.data.clone(),
+                    data: nodes::text(&mut objects, rows, self.object_hash(), id, node)?
+                        .into_owned(),
                     display_parents: node.parents.clone(),
                     graph_parents: None,
                     skipped_graph_rows: Vec::new(),
@@ -1958,6 +2028,9 @@ impl Repository {
         }
         if walk.reverse {
             entries.reverse();
+        }
+        if let Some(graph) = rows {
+            stale_rows(graph)?;
         }
         Ok(entries)
     }
@@ -2239,7 +2312,8 @@ impl Repository {
         if walk.first_parent && waits && tips.len() > 1 {
             return Ok(None);
         }
-        if options.follow {
+        // A path sends the walk through many trees, whatever the count.
+        if options.follow || limited {
             changes.objects.expect_long_walk();
         }
         let positions: Vec<_> = tips.iter().map(|tip| tip.0).collect();
@@ -2516,10 +2590,17 @@ impl Repository {
                 }
             }
         }
-        let visited = walker.visited_rows();
-        if !visited.is_empty() {
+        // Every listed commit was read and compared with its row. The tips
+        // can stay unlisted, so ask the object store about them. Rows the
+        // frontier only settled are not looked up.
+        let starts: Vec<u32> = positions
+            .iter()
+            .copied()
+            .filter(|&pos| (pos as usize) < rows.len())
+            .collect();
+        if !starts.is_empty() {
             let db = self.inner.object_database()?;
-            if !db.covers_graph_positions(rows, &visited)? {
+            if !db.covers_graph_positions(rows, &starts)? {
                 return Ok(None);
             }
         }
@@ -2788,12 +2869,19 @@ impl Repository {
         } else {
             revisions
         };
-        let filters = FilterOptions {
-            since,
-            ..FilterOptions::default()
-        };
         let limits = GraphLimits::default();
-        let listed = self.rev_list_filtered(revisions, &options, limits, &filters)?;
+        // Without a date bound this is the listing `rev-list` gives, and a
+        // symmetric range can come straight from the commit-graph.
+        let listed = match since {
+            Some(_) => {
+                let filters = FilterOptions {
+                    since,
+                    ..FilterOptions::default()
+                };
+                self.rev_list_filtered(revisions, &options, limits, &filters)?
+            }
+            None => self.rev_list(revisions, &options, limits)?,
+        };
         Ok(Some(
             listed
                 .commits
@@ -3198,9 +3286,9 @@ pub(crate) fn render_history_diff(
 /// ends the search and is kept.
 fn rewritten_parents(
     id: ObjectId,
-    visible: &HashMap<ObjectId, (Vec<ObjectId>, bool, usize)>,
-    cut: &HashMap<ObjectId, Vec<ObjectId>>,
-    simplified: &mut HashMap<ObjectId, Option<ObjectId>>,
+    visible: &IdMap<(Vec<ObjectId>, bool, usize)>,
+    cut: &IdMap<Vec<ObjectId>>,
+    simplified: &mut IdMap<Option<ObjectId>>,
 ) -> Result<Vec<ObjectId>, Error> {
     let edges = |id: &ObjectId| {
         let (parents, show, _) = visible.get(id)?;
