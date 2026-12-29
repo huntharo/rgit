@@ -431,6 +431,10 @@
     "revision_sha256": "80b5b35d689bc504cd5d0a97e555fe1b8df422ef4579846459621bfd67dd7338",
     "reason": "ADR-0002 (PWR-1114): Bounded date order uses checked ranks without reading the full graph."
   },
+  "REQ-PERF-806": {
+    "revision_sha256": "71d77d31bf8d9ee3910f0066c1f05867abe15af4a044279a1f838dc6698ede89",
+    "reason": "ADR-0002 (PWR-1124): A count enters the commit-graph at its tips and compares each tip row with its commit, as every other walk does. It still reads no commit that it only counts."
+  },
   "REQ-PERF-965": {
     "revision_sha256": "4c0ec8ccfcee253a7c9476a49b18fab690bd5f649d23494b9d35b0a2c526726e",
     "reason": "PWR-1122: A selection of at most one eighth of the objects stored in packs is checked per copied record (REQ-PERF-1004). Whole-pack damage detection is claimed only above that share."

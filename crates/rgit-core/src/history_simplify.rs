@@ -206,7 +206,11 @@ pub(crate) fn simplify_history(
         let mut forward = range.sole_parent(&edges);
         if parents.is_empty() {
             // A root is tested against the empty tree even if decorated.
-            show = paths.is_empty() || !changes.between_with(None, tree, &specs)?.is_empty();
+            show = if paths.is_empty() {
+                !walk.simplify_by_decoration || !tree.is_empty_tree()
+            } else {
+                !changes.between_with(None, tree, &specs)?.is_empty()
+            };
         } else if rewrite {
             if edges.len() > 1 {
                 lines.reduce(&mut edges, &equal);

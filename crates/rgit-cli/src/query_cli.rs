@@ -662,6 +662,11 @@ fn operand_path_exists(
     if repo.revision_path_exists(directory, path)? {
         return Ok(true);
     }
+    // An empty name is no path. Joined to the directory it would name the
+    // directory itself.
+    if path.is_empty() {
+        return Ok(false);
+    }
     let separator = |byte: &u8| *byte == b'/' || cfg!(windows) && *byte == b'\\';
     if path.first().is_some_and(|byte| !separator(byte))
         && path
@@ -679,6 +684,27 @@ fn operand_path_exists(
         return Ok(false);
     };
     Ok(std::fs::symlink_metadata(directory.join(name)).is_ok())
+}
+
+/// The name to look a `rev-parse` path up by from `directory`. `--prefix`
+/// puts a path below the top of the worktree, wherever the command runs, so
+/// the name first steps up to the top.
+fn below_prefix<'a>(
+    path: &'a [u8],
+    prefixed: bool,
+    directory: &Path,
+    worktree: Option<&Path>,
+) -> Cow<'a, [u8]> {
+    if prefixed
+        && let Some(root) = worktree
+        && let Ok(below) = directory.strip_prefix(root)
+    {
+        let depth = below.components().count();
+        if depth > 0 {
+            return Cow::Owned([b"../".repeat(depth).as_slice(), path].concat());
+        }
+    }
+    Cow::Borrowed(path)
 }
 
 // After the first implicit path, later arguments are paths as well.
@@ -1844,10 +1870,15 @@ fn rev_parse(
                             | rgit_core::store::Error::InvalidRef(_)
                     ) =>
                 {
-                    if verify || has_separator {
-                        if quiet && verify {
+                    // `--verify` takes one revision and never a range, so Git
+                    // does not name the operand it could not resolve.
+                    if verify {
+                        if quiet {
                             return Ok(1);
                         }
+                        return Err("Needed a single revision".into());
+                    }
+                    if has_separator {
                         return Err(format!("bad revision '{}'", BStr::new(raw)).into());
                     }
                     unresolved = true;
@@ -1912,15 +1943,19 @@ fn rev_parse(
                     .into());
                 }
                 let inside = worktree.is_some();
-                if operand_path_exists(repo, directory, inside, &path)? {
+                let took_prefix = matches!(path, Cow::Owned(_));
+                let lookup = below_prefix(&path, took_prefix, directory, worktree);
+                if operand_path_exists(repo, directory, inside, &lookup)? {
                     for arg in args.by_ref() {
                         let path = RevOutput::prefixed(os_bytes(arg)?, prefix)?;
                         output.argument(out, &path)?;
                         if path.starts_with(b"-") {
                             check_implicit_path(repo, directory, &path)?;
                         }
+                        let took_prefix = matches!(path, Cow::Owned(_));
+                        let lookup = below_prefix(&path, took_prefix, directory, worktree);
                         if !path.iter().any(|b| b"*?[".contains(b))
-                            && !operand_path_exists(repo, directory, inside, &path)?
+                            && !operand_path_exists(repo, directory, inside, &lookup)?
                         {
                             return Err(format!(
                                 "{}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.",

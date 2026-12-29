@@ -392,15 +392,47 @@ impl Repository {
             .components()
             .map(|component| component.as_os_str().as_encoded_bytes())
             .collect();
+        let mut named = false;
         for part in raw.split(|byte| separators.contains(byte)) {
             match part {
-                b"" | b"." => {}
-                b".." => {
-                    if parts.pop().is_none() {
+                b"" => {}
+                b"." | b".." => {
+                    // Only a directory holds these entries. Git asks the
+                    // filesystem, where `file/..` and `missing/.` name
+                    // nothing. A link may lead to a directory. Win32
+                    // removes the entries from a name before it looks, so
+                    // there the answer stays lexical.
+                    if cfg!(not(windows)) && named && !parts.is_empty() {
+                        let name = parts.join(&b'/');
+                        if crate::inspection::validate_path(&name).is_ok() {
+                            let directory = match root.lstat(&name) {
+                                Ok(meta) => meta.is_some_and(|meta| {
+                                    matches!(
+                                        meta.kind,
+                                        crate::fsx::Kind::Dir | crate::fsx::Kind::Symlink
+                                    )
+                                }),
+                                // A file earlier in the name.
+                                Err(Error::Io(error))
+                                    if error.kind() == std::io::ErrorKind::NotADirectory =>
+                                {
+                                    false
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            if !directory {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if part == b".." && parts.pop().is_none() {
                         return Ok(false);
                     }
                 }
-                part => parts.push(part),
+                part => {
+                    parts.push(part);
+                    named = true;
+                }
             }
         }
         if parts.is_empty() {

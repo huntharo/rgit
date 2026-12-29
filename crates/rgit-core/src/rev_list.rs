@@ -2175,8 +2175,9 @@ impl Repository {
     }
 
     /// Count reachable commits directly on dense `u32` `WalkGraph` positions
-    /// using 1-bit-per-commit bitsets and zero ODB commit object reads when
-    /// every tip is covered by the commit-graph. Returns `Ok(None)` to fall
+    /// using 1-bit-per-commit bitsets when every tip is covered by the
+    /// commit-graph. It reads the commit of each tip to compare it with its
+    /// row and no commit that it only counts. Returns `Ok(None)` to fall
     /// back to the full revision walk.
     pub fn rev_list_count(
         &self,
@@ -2350,9 +2351,9 @@ impl Repository {
             };
             positive.push(pos);
         }
-        // A tag miss used to enter the checked listing. Preserve its
-        // endpoint checks for every other tip in the same count query.
-        if !peeled.is_empty() {
+        // The walk enters the file at these tips. A row that disagrees
+        // with its commit leaves the count to the listing, which reports it.
+        if !positive.is_empty() || !negative.is_empty() {
             let common = self.common_anchor()?;
             let mut objects = InspectionObjects::new(self, &common)?;
             for &pos in positive.iter().chain(&negative) {
@@ -2803,7 +2804,18 @@ impl Repository {
                 // does not look either.
                 let mut named = listing.listed;
                 named.extend([left, right]);
-                if db.covers_graph_positions(&walk.graph, &named)? {
+                // The walk enters the file at its two ends. A row that
+                // disagrees with its commit leaves the answer to the walk
+                // below, which reports it.
+                let mut entered = db.covers_graph_positions(&walk.graph, &named)?;
+                for pos in [left, right] {
+                    if entered {
+                        let (kind, data) = walk.objects.read(walk.graph.id(pos).into())?;
+                        entered = kind == ObjectKind::Commit
+                            && row_matches(&walk.graph, walk.hash, pos, &data)?;
+                    }
+                }
+                if entered {
                     return Ok(RevList {
                         commits: listing.commits,
                         side_counts: options.count_only.then_some(listing.counts),

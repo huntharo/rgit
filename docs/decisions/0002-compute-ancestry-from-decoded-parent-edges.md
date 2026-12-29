@@ -127,6 +127,13 @@ budgets apply to rows as they do to objects.
   history grow.
 - wave12_dag_revparse compares ranged, cherry, boundary and decoration
   queries with Git on each of those files.
+- wave12_hardening_dst edits each field of a commit-graph, of a file
+  larger than one read group and of a split chain. A checked field or a
+  tip row ends in the object answer or a refusal for merge-base, the
+  listings, the counts and log. An interior row may give Git's reading.
+  The sweep found the symmetric listing and the plain `rev-list --count`
+  taking their tips as stored. Both now compare each tip row with its
+  commit, and the count still reads no commit that it only counts.
 
 ## Explicit rev-list queries (PWR-660)
 

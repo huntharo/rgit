@@ -60,6 +60,8 @@ mod wave11_apply_write_tree_perf;
 mod wave11_lazy_graph_lca_topo_bloom;
 mod wave11_log_e_rename_limit;
 mod wave12_dag_history;
+mod wave12_hardening_mbt;
+mod wave12_hardening_scaling;
 mod wave12_odb_pack;
 mod wave12_stash_histogram_apply;
 mod wave26_28_mbt;

@@ -739,11 +739,14 @@ command.
   does not exceed its parents' discards the paint. The commit and link
   budgets count rows as they count objects.
 - `rev-list --left-right --count A...B` counts from graph positions
-  without listing a commit. `--cherry-mark`, `--cherry-pick` and
-  `--cherry` use the positional listing when one side is empty. The
-  object store must hold both ends and every listed commit. Rows that are
-  only passed or counted are not looked up, so a pruned ancestor below
-  the listing goes unnoticed, as in C Git.
+  without listing a commit. It and the plain `rev-list --count` compare
+  the row of every tip with its commit first, and a row that disagrees
+  leaves the answer to the object walk. The plain count also checks
+  that the store holds every commit it counts. `--cherry-mark`,
+  `--cherry-pick` and `--cherry` use the positional listing when one
+  side is empty. The object store must hold both ends and every listed
+  commit. Other rows that are only passed or counted are not looked up,
+  so a pruned ancestor below the listing goes unnoticed, as in C Git.
 - The general `log` walk takes parents, tree and date from graph rows and
   reads a commit when it shows or matches it. It compares the row of each
   covered tip and each shown commit with the commit object and keeps at
@@ -770,6 +773,21 @@ command.
   `log -p` can ignore it.
 - Without `--left-right`, `%m` can print a side marker other than C Git's
   `>`.
+- Seeded comparisons with Git 2.56.1 left these differences, which are
+  older than this work. `log` in topological order, with `--graph` or
+  with `--simplify-by-decoration` reverses tips that tie on commit date,
+  and `merge-base` can order or choose among bases of equal date
+  differently. `clean -X` does not descend into an untracked directory
+  without `-d` and leaves it with `-d`, and `clean -x -X` exits 2 where
+  Git exits 128. `stash push -u` leaves empty untracked directories, and
+  `stash pop` and `stash apply` print no status summary. `apply --cached`
+  exits 128 on an index mismatch where Git exits 1, refuses a mode
+  mismatch that Git warns about, and from a subdirectory refuses a
+  rename that crosses it.
+- `cat-file --batch-check --batch-all-objects` prints the size it decodes
+  from a damaged delta header where Git prints `missing`. `pack-objects
+  --revs` on a store with one pack and no loose object hashes that pack
+  whole for any range.
 
 ## Log, tag verification and status boundaries (PWR-664)
 
@@ -2914,6 +2932,8 @@ For path-limited `log` and `rev-list`, `--full-history` walks all merge
 parents. `--simplify-merges` rewrites parents through unchanged commits,
 then removes redundant ancestry. `--simplify-by-decoration` also preserves
 commits named by HEAD, branches, tags, remote-tracking refs or the stash.
+Without paths it shows an undecorated root only when its tree is not
+empty, as Git does.
 The commits keep the order of the unsimplified history. A rewritten parent
 outside the range stays a parent, and `--first-parent` leaves the other
 parents of a merge unchanged.
@@ -4518,13 +4538,21 @@ For `rev-parse`, an operand that names no revision is a path when it
 exists (PWR-1129). An operand made only of `.`, `..` and separators that
 does not start with a separator always exists, so `rev-parse ..` prints
 `..` and exits 0. A range whose ends do not resolve, such as
-`nosuch..HEAD`, is tried as a path as well. With `--verify` or before a
-`--` it remains a bad revision, and `-q` silences that error only with
-`--verify`. Outside a worktree, in a bare repository or a Git directory,
-existence is one `lstat` from the invocation directory. `--default <rev>`
-is printed before the first path it stands in for. A later implicit path
-without wildcard characters that does not exist fails with Git's
-`no such path in the working tree` message.
+`nosuch..HEAD`, is tried as a path as well. Before a `--` it remains a
+bad revision. With `--verify` it fails with `Needed a single revision`,
+which `-q` silences. Outside a worktree, in a bare repository or a Git
+directory, existence is one `lstat` from the invocation directory, and
+an empty operand names no path. `.` and `..` after a name exist only
+when that name is a directory or a link, so `file/..` and `missing/.`
+name nothing. On Windows such a name is reduced before the lookup.
+With `--prefix`, a path is looked up below the top of the worktree.
+`--default <rev>` is printed before the first path it stands in for. A
+later implicit path without wildcard characters that does not exist
+fails with Git's `no such path in the working tree` message.
+`rev-parse` still differs from Git in these forms: `--short` leaves
+range ends unabbreviated, `^@`, `HEAD^/..` and absolute operands are
+refused, a name that climbs above the top of the worktree is refused,
+and `--default HEAD --` prints the default after the separator.
 
 Negative history counts mean unlimited and negative `--skip` means zero.
 A negative `--abbrev=` selects full IDs in `log`, `show`, `diff` and
