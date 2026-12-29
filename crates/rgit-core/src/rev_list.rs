@@ -1190,6 +1190,30 @@ impl QueryWalk {
             .collect())
     }
 
+    // Reaching the exclusion along actual first parents proves the cut.
+    fn first_parent_cut(
+        &mut self,
+        tip: ObjectId,
+        bottom: ObjectId,
+        options: &RevListOptions,
+    ) -> Result<RevList, Error> {
+        let excluded = CommitSet::from_hash_set(&HashSet::from([bottom]), &self.graph);
+        let commits = self.select(
+            &[Tip {
+                id: tip,
+                side: Side::Right,
+            }],
+            &excluded,
+            options,
+            None,
+            &HashSet::new(),
+        )?;
+        Ok(RevList {
+            commits,
+            ..Default::default()
+        })
+    }
+
     fn select(
         &mut self,
         tips: &[Tip],
@@ -2736,22 +2760,7 @@ impl Repository {
                             {
                                 break;
                             }
-                            let excluded =
-                                CommitSet::from_hash_set(&HashSet::from([bottom]), &walk.graph);
-                            let commits = walk.select(
-                                &[Tip {
-                                    id: tip,
-                                    side: Side::Right,
-                                }],
-                                &excluded,
-                                options,
-                                None,
-                                &HashSet::new(),
-                            )?;
-                            return Ok(RevList {
-                                commits,
-                                ..Default::default()
-                            });
+                            return walk.first_parent_cut(tip, bottom, options);
                         }
                         if depth == bound {
                             break;
@@ -2839,6 +2848,31 @@ impl Repository {
     ) -> Result<RevList, Error> {
         let limits = walk.limits;
         walk.missing = options.missing;
+        // On smaller graphs keep row validation and selection in the same
+        // pack session. Enter every row, including the negative endpoint,
+        // before trusting the chain in place of a separate HEAD~N peel.
+        if walk.graph.len() != 0
+            && filter.is_none()
+            && options.first_parent_listing()
+            && !options.include_parents
+            && let [range] = revisions
+            && let Some(n) = head_distance(range).filter(|&n| n <= limits.max_commits.min(256))
+            && let Ok(tip) = walk.objects.head_commit(self)
+        {
+            let mut id = tip;
+            for depth in 0..=n {
+                let Visit::Row(pos) = walk.enter(id)? else {
+                    break;
+                };
+                if depth == n {
+                    return walk.first_parent_cut(tip, id, options);
+                }
+                let Some(&first) = walk.graph.parents(pos).first() else {
+                    break;
+                };
+                id = walk.graph.id(first).into();
+            }
+        }
         let mut tips = Vec::new();
         let mut objects = Vec::new();
         let mut negative_objects = Vec::new();

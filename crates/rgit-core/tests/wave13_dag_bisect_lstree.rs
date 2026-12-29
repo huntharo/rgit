@@ -66,6 +66,28 @@ fn object_prefix_and_long_listing_bound_payload_reads() -> Result {
         assert!(rows.iter().all(|r| r.size == Some(4)));
         assert_eq!(work.odb_blob_reads, 0, "{work:?}");
         assert_eq!(work.header_lookups, 2, "{work:?}");
+
+        // PWR-1138. Resolving the lower bound must not reopen the pack
+        // catalog or scan the history behind a fixed first-parent cut.
+        let expected = git(root, &["rev-list", "--first-parent", "HEAD~20..HEAD"])?;
+        reset_hotpath_counters();
+        let range = repo.rev_list(
+            &[BStr::new("HEAD~20..HEAD")],
+            &RevListOptions {
+                first_parent: true,
+                ..Default::default()
+            },
+            GraphLimits::default(),
+        )?;
+        let work = hotpath_counters();
+        let actual: String = range
+            .commits
+            .iter()
+            .map(|c| format!("{}\n", c.id))
+            .collect();
+        assert_eq!(actual.as_bytes(), expected.stdout);
+        assert_eq!(work.pack_catalog_opens, 1, "{work:?}");
+        assert_eq!(work.graph_visited_nodes, 20, "{work:?}");
     }
     Ok(())
 }
