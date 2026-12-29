@@ -21,6 +21,24 @@ use rgit_core::{ObjectId, Repository, measure_fsync};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+// Git creates read-only indexes. Windows enforces that attribute on
+// deletion as well as writes, so clear it only on our corruption fixtures.
+fn allow_index_damage(path: &Path) -> std::io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(windows)]
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows read-only attribute"
+    )]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)
+}
+
 fn git_cmd(root: &Path) -> Command {
     let mut cmd = Command::new("git");
     for (key, _) in std::env::vars_os() {
@@ -285,6 +303,7 @@ fn scan_object_ids_skips_packs_and_matches_git_across_layouts() -> TestResult {
         let original = fs::read(&midx_path)?;
         let mut damaged = original.clone();
         *damaged.last_mut().ok_or("empty MIDX")? ^= 1;
+        allow_index_damage(&midx_path)?;
         fs::remove_file(&midx_path)?;
         for bytes in [&damaged[..], &original[..8]] {
             fs::write(&midx_path, bytes)?;
@@ -304,17 +323,16 @@ fn scan_object_ids_skips_packs_and_matches_git_across_layouts() -> TestResult {
         fs::remove_file(&midx_path)?;
         if run_git(&repo_dir, &["multi-pack-index", "write", "--incremental"]).is_ok() {
             check_layout("incremental-midx", None)?;
-            fs::remove_dir_all(pack_dir.join("multi-pack-index.d"))?;
+            let layers = pack_dir.join("multi-pack-index.d");
+            for entry in fs::read_dir(&layers)? {
+                allow_index_damage(&entry?.path())?;
+            }
+            fs::remove_dir_all(layers)?;
         }
         let mut idx_bytes = fs::read(&idx_path)?;
         let last = idx_bytes.len() - 1;
         idx_bytes[last] ^= 0xff;
-        // `git repack` creates `.idx` files read-only (0444); make owner-writable before corrupting.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o644))?;
-        }
+        allow_index_damage(&idx_path)?;
         fs::write(&idx_path, &idx_bytes)?;
         let repo = Repository::discover_scripting(&repo_dir)?;
         let err = repo.scan_object_ids(true, &mut |_| Ok(()));

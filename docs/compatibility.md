@@ -869,7 +869,9 @@ command.
   It accepts `--format=table` (default), `--format=lines`, `--format=nul`,
   `-z` and `--[no-]progress`. The table uses decimal units for counts
   from 1,000 up and binary units for sizes above 1,024 bytes. Lines and
-  NUL records retain the original numbers (PWR-1159).
+  NUL records retain the original numbers (PWR-1159). Reference counts
+  follow Git 2.56.1 on Linux. Git for Windows 2.56.1.windows.2 also
+  prints an annotated-tag subtotal, which rgit omits on all platforms.
 - `cat-file --unordered` accepts batch requests on stdin and preserves
   request order, including lookups through alternates. For `--batch-all-objects
   --batch-check=%(objectname)`, the packed portion needs only the pack

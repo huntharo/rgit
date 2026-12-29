@@ -1,6 +1,77 @@
 use crate::support::{Result, git, git_command, rgit, same};
 use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
-use std::fs;
+use std::{fs, path::Path};
+
+// Git for Windows 2.56.1.windows.2 adds an annotated-tag subtotal
+// to the four reference counts printed by Git 2.56.1 on Linux.
+// Check that extra value against the fixture and compare every other byte.
+fn structure_2561(output: &str, annotated: usize) -> String {
+    let end = if output.contains('\0') { '\0' } else { '\n' };
+    let mut extra = None;
+    let mut result = String::new();
+    for record in output.split_inclusive(end) {
+        let row = record.trim_end_matches(end);
+        let value = if let Some(rest) = row.strip_prefix("|       * Annotated ") {
+            rest.trim_matches(['|', ' '])
+        } else if let Some((key, value)) = row.split_once(['=', '\n'])
+            && key.starts_with("references.")
+            && key.contains("annotated")
+        {
+            value
+        } else {
+            result.push_str(record);
+            continue;
+        };
+        assert!(extra.replace(value).is_none(), "duplicate subtotal: {row}");
+        assert_eq!(value, annotated.to_string(), "{row}");
+    }
+    result
+}
+
+fn same_structure(root: &Path, args: &[&str], annotated: usize) -> Result {
+    if !cfg!(windows) {
+        return same(root, args);
+    }
+    let expected = git_command(root).args(args).output()?;
+    let actual = rgit(root, args)?;
+    assert_eq!(actual.status.code(), expected.status.code(), "{args:?}");
+    if expected.status.success() {
+        let canonical = structure_2561(std::str::from_utf8(&expected.stdout)?, annotated);
+        assert_eq!(actual.stdout, canonical.as_bytes(), "{args:?}");
+        assert!(actual.stderr.is_empty(), "{args:?}: {actual:?}");
+    } else {
+        assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn structure_subtotal_preserves_other_rows_and_delimiters() {
+    for (tags, subtotal, remotes) in [
+        (
+            "|     * Tags                |   1   |\n",
+            "|       * Annotated         |   1   |\n",
+            "|     * Remotes             |   0   |\n",
+        ),
+        (
+            "references.tags.count=1\n",
+            "references.tags.annotated.count=1\n",
+            "references.remotes.count=0\n",
+        ),
+        (
+            "references.tags.count\n1\0",
+            "references.tags.annotated.count\n1\0",
+            "references.remotes.count\n0\0",
+        ),
+    ] {
+        let expected = format!("{tags}{remotes}");
+        assert_eq!(
+            structure_2561(&format!("{tags}{subtotal}{remotes}"), 1),
+            expected
+        );
+        assert_eq!(structure_2561(&expected, 1), expected);
+    }
+}
 
 #[test]
 fn structure_reachable_only_and_last_modified_forced_parents() -> Result {
@@ -14,8 +85,8 @@ fn structure_reachable_only_and_last_modified_forced_parents() -> Result {
             .status
             .success();
         if structure {
-            same(root, &["repo", "structure"])?;
-            same(root, &["repo", "structure", "--format=lines"])?;
+            same_structure(root, &["repo", "structure"], 0)?;
+            same_structure(root, &["repo", "structure", "--format=lines"], 0)?;
         }
         fs::create_dir_all(root.join("doc/langref/sub"))?;
         fs::write(root.join("doc/langref/sub/item"), "item")?;
@@ -70,7 +141,7 @@ fn structure_reachable_only_and_last_modified_forced_parents() -> Result {
                     &["repo", "structure", "--format=bogus"],
                     &["repo", "structure", "extra"],
                 ] {
-                    same(root, args)?;
+                    same_structure(root, args, 1)?;
                 }
             }
             if git_command(root)
@@ -201,8 +272,8 @@ fn structure_table_scales_counts_in_decimal_units() -> Result {
             refs.push_str(&format!("{} refs/tags/t{i:04}\n", tip.trim()));
         }
         fs::write(root.join(".git/packed-refs"), refs)?;
-        same(root, &["repo", "structure"])?;
-        same(root, &["repo", "structure", "--format=lines"])?;
+        same_structure(root, &["repo", "structure"], 0)?;
+        same_structure(root, &["repo", "structure", "--format=lines"], 0)?;
     }
     Ok(())
 }

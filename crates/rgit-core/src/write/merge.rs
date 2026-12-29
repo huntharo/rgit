@@ -2523,7 +2523,8 @@ impl<'a> History<'a> {
             id,
             &staged,
         )?;
-        self.clean_index(&tree.leaves, &staged)?;
+        Self::check_staged(&tree.leaves, &staged)?;
+        self.check_worktree(&tree.leaves)?;
         Ok((head, id))
     }
 
@@ -2597,13 +2598,18 @@ impl<'a> History<'a> {
     }
 
     fn clean(&self, tree: &Tree, index: &IndexSnapshot) -> Result<(), Error> {
-        self.clean_index(tree, &self.indexed(index)?)
+        Self::check_staged(tree, &self.indexed(index)?)?;
+        self.check_worktree(tree)
     }
 
-    fn clean_index(&self, tree: &Tree, staged: &Tree) -> Result<(), Error> {
+    fn check_staged(tree: &Tree, staged: &Tree) -> Result<(), Error> {
         if staged != tree {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
         }
+        Ok(())
+    }
+
+    fn check_worktree(&self, tree: &Tree) -> Result<(), Error> {
         let mut checkout = Checkout::new(
             &self.local,
             None,
@@ -3027,7 +3033,13 @@ impl<'a> History<'a> {
         let mut input = self.decode(&snapshot)?;
         let source_leaves = indexed_gitlinks(&input.entries, false)?;
         let expected_start = self.local.tree(Some(start_tip))?;
-        self.clean_index(&expected_start, &source_leaves)?;
+        // The index can change after start_replay, so check the snapshot
+        // used for checkout even when the initial worktree scan succeeded.
+        // Checkout validates affected paths again at publication.
+        Self::check_staged(&expected_start, &source_leaves)?;
+        if !self.checked_replay {
+            self.check_worktree(&expected_start)?;
+        }
         drop(expected_start);
 
         let mut cache = ort::TreeCache::new(&self.db, hash);
