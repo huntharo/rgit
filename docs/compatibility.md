@@ -772,8 +772,9 @@ rejects `-uno`. `--ignored=no` suppresses ignored rows.
 
 ## History search and patch equivalence
 
-Log's human-readable author and committer fields and identity filters use
-the mailmap by default.
+Human-readable author and committer fields and identity filters in
+`log` and `show` use the mailmap by default. Ordinary `show` evaluates
+commit predicates after peeling tags and before reading diff inputs.
 `--mailmap` and `--no-mailmap` override `log.mailmap`. Pretty tokens
 `%aN`, `%aE`, `%cN` and `%cE` request canonical identities. The
 corresponding lowercase tokens use the stored fields.
@@ -782,8 +783,9 @@ corresponding lowercase tokens use the stored fields.
 `--all-match` and `--invert-grep`. The last of `--basic-regexp` (default),
 `-E/--extended-regexp`, `-F/--fixed-strings` and `-P/--perl-regexp`
 selects the pattern syntax. `-i/--regexp-ignore-case` controls ASCII
-case folding independently. Extended patterns allow up to 128 expanded
-alternatives per expression, single-atom repeats and optional groups.
+case folding independently. The extended matcher preserves anchors inside
+groups. Patterns allow up to 128 combinations of alternatives per
+expression, single-atom repeats and optional groups.
 Repeated groups and multiple `--all-match` message patterns with extended
 alternatives are unsupported. `-P` accepts literals and refuses patterns
 requiring PCRE with the diagnostic from a Git build without PCRE (PWR-1120).
@@ -4539,13 +4541,17 @@ Porcelain diff detects renames by default. `diff.renames`, `--no-renames`,
 `--break-rewrites[=<n>[/<m>]]` (`-B`). Similarity candidate work is bounded,
 so ambiguous or low-overlap pairs can differ from C Git.
 
-For `diff`, `log` and `show`, `-l<N>` overrides `diff.renameLimit`
+For `diff`, `diff-tree`, `log` and `show`, `-l<N>` overrides `diff.renameLimit`
 (default 1000, zero unlimited). After exact moves and eligible basename
 matches, rgit skips exhaustive similarity detection only when the number
 of remaining sources times the number of remaining destinations strictly
 exceeds the square of the nonzero limit. It retains earlier matches and
-warns once with the largest required limit. Merge configuration and the
-merge write path are unchanged (PWR-1120).
+warns once with the largest required limit across all displayed sections.
+With `--find-copies-harder`, if the changed sources alone fit, rgit searches
+those sources and warns that it restricted the search. Quiet comparisons
+suppress these warnings. Combined parent comparisons enforce the limit
+without printing a warning. Merge configuration and the merge write path
+are unchanged (PWR-1120).
 
 Sources that tie on similarity for one destination pair as C Git's candidate
 slots decide (PWR-917). Git keeps four candidates for each destination. It

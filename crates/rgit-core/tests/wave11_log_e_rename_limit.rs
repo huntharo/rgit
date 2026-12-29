@@ -24,6 +24,13 @@ fn fixture(hash: &str, n: usize) -> Result<tempfile::TempDir> {
     for (mark, bytes) in [(1, "old\n"), (2, "new\n"), (3, "moved\n")] {
         writeln!(data, "blob\nmark :{mark}\ndata {}\n{bytes}", bytes.len())?;
     }
+    // Force a point index (> 1 MiB for either hash width) in the
+    // parallel fixture without changing the trees in the comparison.
+    if n >= 2050 {
+        for id in 0..38_000 {
+            writeln!(data, "blob\ndata 5\n{id:05}")?;
+        }
+    }
     for (mark, side) in [(1, "before"), (2, "after")] {
         writeln!(
             data,
@@ -117,8 +124,18 @@ fn large_histogram_patch_preserves_order_and_exact_pairs() -> Result {
         let dir = fixture(hash, 2050)?;
         let root = dir.path();
         let run = || compare(root, HistoryDiff::Patch, None);
+        use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+        reset_hotpath_counters();
         let serial = with_sequential_content_checks(run)?;
+        assert_eq!(hotpath_counters().patch_worker_pairs, 0);
         let parallel = run()?;
+        let pairs = hotpath_counters().patch_worker_pairs;
+        if cfg!(unix) && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            assert!(pairs > 0, "{hash}: no patch worker supplied data");
+            eprintln!("{hash}: {pairs} pairs from patch workers");
+        } else {
+            eprintln!("{hash}: serial-only patch comparison on this platform");
+        }
         assert_eq!(parallel.needed_rename_limit, 2050);
         assert_eq!(parallel.entries, serial.entries);
         assert!(parallel.diff.patch == serial.diff.patch);

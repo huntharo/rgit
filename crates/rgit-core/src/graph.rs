@@ -200,11 +200,20 @@ pub(crate) fn symmetric_listing(
     options: &crate::rev_list::RevListOptions,
 ) -> Result<Option<SymmetricListing>, Error> {
     use crate::rev_list::{ListedCommit, Side};
+    if !graph.uses_v2()
+        && tips
+            .iter()
+            .any(|&pos| graph.level(pos) == crate::store::commit_graph::MAX_LEVEL)
+    {
+        return Ok(None);
+    }
     const QUEUED: u8 = 16;
     let mut paint = Paint::default();
     let mut ready = BinaryHeap::new();
     let mut serial = 0;
-    let mut checked = Vec::new();
+    // Coverage includes both endpoints even when the page is empty,
+    // and every marked row whose color or rank can suppress output.
+    let mut checked = tips.to_vec();
     let mut commits = Vec::new();
     let mut skip = options.skip;
     let limit = options.max_count.unwrap_or(usize::MAX);
@@ -256,13 +265,13 @@ pub(crate) fn symmetric_listing(
                 }
             }
             crate::store::bump_graph_visited_nodes();
-            checked.push(pos);
             let parents = graph.parents(pos);
             paint.charge_links(parents.len(), limits)?;
             if stale && paint.live == [0, 0] {
                 break;
             }
             for &parent in parents.iter() {
+                let prior_rows = paint.rows;
                 if !paint.mark(
                     graph,
                     parent,
@@ -270,6 +279,9 @@ pub(crate) fn symmetric_listing(
                     limits,
                 )? {
                     return Ok(None);
+                }
+                if paint.rows != prior_rows {
+                    checked.push(parent);
                 }
             }
         }

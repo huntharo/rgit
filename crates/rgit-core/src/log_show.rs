@@ -572,171 +572,7 @@ pub enum MergeDiff {
     Remerge,
 }
 
-impl FilterOptions {
-    /// The history walker accepts alternatives of basic expressions. Keep
-    /// matching in the walk (before skip, max-count and reverse), lowering
-    /// finite choices only when the basic matcher can represent them.
-    pub fn extended_patterns(&mut self) -> Result<(), Error> {
-        let convert = |expressions: &[Vec<u8>]| -> Result<Vec<Vec<u8>>, Error> {
-            let mut patterns = Vec::new();
-            for raw in expressions {
-                crate::grep::extended::Regex::compile(raw, self.ignore_case)?;
-                patterns.extend(history_alternatives(&mut raw.as_slice())?);
-            }
-            Ok(patterns)
-        };
-        let grep = convert(&self.grep)?;
-        if self.all_match && !self.invert_grep && grep.len() != self.grep.len() {
-            if self.grep.len() > 1 {
-                return Err(Error::UnsupportedCapability(
-                    "multiple --all-match patterns with extended alternatives",
-                ));
-            }
-            self.all_match = false;
-        }
-        self.grep = grep;
-        self.author = convert(&self.author)?;
-        self.committer = convert(&self.committer)?;
-        Ok(())
-    }
-}
-
-// The extended compiler has already checked syntax, nesting and size.
-// Bound distribution independently so a short expression cannot expand
-// into exponentially many history predicates.
-fn history_alternatives(input: &mut &[u8]) -> Result<Vec<Vec<u8>>, Error> {
-    const UNSUPPORTED: Error = Error::UnsupportedCapability("extended history expression");
-    const MAX_ALTERNATIVES: usize = 128;
-    let mut branches = Vec::new();
-    let mut current = vec![Vec::new()];
-    while let Some((&byte, rest)) = input.split_first() {
-        *input = rest;
-        if byte == b')' {
-            break;
-        }
-        if byte == b'|' {
-            branches.append(&mut current);
-            if branches.len() >= MAX_ALTERNATIVES {
-                return Err(UNSUPPORTED);
-            }
-            current.push(Vec::new());
-            continue;
-        }
-        if byte == b'(' {
-            let mut group = history_alternatives(input)?;
-            if let Some(rest) = input.strip_prefix(b"?") {
-                *input = rest;
-                group.push(Vec::new());
-            }
-            if current.len() * group.len() + branches.len() > MAX_ALTERNATIVES {
-                return Err(UNSUPPORTED);
-            }
-            current = current
-                .iter()
-                .flat_map(|prefix| {
-                    group
-                        .iter()
-                        .map(move |suffix| [prefix.as_slice(), suffix.as_slice()].concat())
-                })
-                .collect();
-            continue;
-        }
-        let original = &input[..];
-        let atom = match byte {
-            b'[' => {
-                let mut offset = usize::from(original.starts_with(b"^"));
-                offset += usize::from(original.get(offset) == Some(&b']'));
-                while original.get(offset) != Some(&b']') {
-                    if original.get(offset..).is_some_and(|s| s.starts_with(b"[:")) {
-                        offset += original[offset..]
-                            .iter()
-                            .position(|&c| c == b']')
-                            .ok_or(UNSUPPORTED)?
-                            + 1;
-                    } else if offset < original.len() {
-                        offset += 1;
-                    } else {
-                        return Err(UNSUPPORTED);
-                    }
-                }
-                *input = &original[offset + 1..];
-                [b"[".as_slice(), &original[..=offset]].concat()
-            }
-            b'\\' => {
-                let (&escaped, tail) = input.split_first().ok_or(UNSUPPORTED)?;
-                *input = tail;
-                if b"(){}+?|".contains(&escaped) {
-                    vec![escaped]
-                } else {
-                    vec![byte, escaped]
-                }
-            }
-            b'+' | b'*' | b'?' | b'{' => return Err(UNSUPPORTED),
-            _ => vec![byte],
-        };
-        let (minimum, maximum) = match *input {
-            [b'*', tail @ ..] => {
-                *input = tail;
-                (0, None)
-            }
-            [b'+', tail @ ..] => {
-                *input = tail;
-                (1, None)
-            }
-            [b'?', tail @ ..] => {
-                *input = tail;
-                (0, Some(1))
-            }
-            [b'{', tail @ ..] => {
-                let end = tail.iter().position(|&b| b == b'}').ok_or(UNSUPPORTED)?;
-                *input = &tail[end + 1..];
-                let bounds = std::str::from_utf8(&tail[..end]).map_err(|_| UNSUPPORTED)?;
-                let (lo, hi) = bounds.split_once(',').unwrap_or((bounds, bounds));
-                let parse = |value: &str| value.parse::<usize>().map_err(|_| UNSUPPORTED);
-                (parse(lo)?, (!hi.is_empty()).then(|| parse(hi)).transpose()?)
-            }
-            _ => (1, Some(1)),
-        };
-        let last = maximum.unwrap_or(minimum);
-        if last < minimum
-            || (last - minimum + 1) * current.len() + branches.len() > MAX_ALTERNATIVES
-            || current
-                .iter()
-                .any(|p| p.len() + atom.len() * (last + usize::from(maximum.is_none())) > 4096)
-        {
-            return Err(UNSUPPORTED);
-        }
-        let mut choices = Vec::new();
-        for n in minimum..last {
-            let suffix = atom.repeat(n);
-            for pattern in &current {
-                choices.push([pattern.as_slice(), &suffix].concat());
-            }
-        }
-        for pattern in &mut current {
-            for _ in 0..last {
-                pattern.extend_from_slice(&atom);
-            }
-            if maximum.is_none() {
-                pattern.extend_from_slice(&atom);
-                pattern.push(b'*');
-            }
-        }
-        current.extend(choices);
-    }
-    branches.extend(current);
-    Ok(branches)
-}
-
 impl HistoryEntry {
-    pub fn matches_filters(&self, options: &FilterOptions) -> Result<bool, Error> {
-        let commit = Commit::parse(&self.data, self.id.kind())?;
-        let mut filter = options.compile()?;
-        Ok(!filter.too_old(commit.committer.seconds)
-            && filter.within_date_filter(commit.committer.seconds)
-            && filter.matches(&commit)?)
-    }
-
     pub fn set_remerge(&mut self, report: crate::DiffReport, style: HistoryDiff) {
         self.diff = report.diff;
         self.files.clear();
@@ -871,9 +707,9 @@ impl Repository {
         mailmap: Option<&crate::mailmap::Mailmap>,
         filter: Option<&DiffFilter>,
         merge: MergeDiff,
-    ) -> Result<(Vec<HistoryEntry>, usize), Error> {
+    ) -> Result<(Vec<HistoryEntry>, crate::RenameWarning), Error> {
         options.similarity.configure_limit(self)?;
-        crate::rename::with_history_limit(options.similarity.rename_limit, || {
+        options.similarity.with_rename_warnings(|| {
             self.walk_with_diff_filter(revisions, options, mailmap, filter, merge)
         })
     }
@@ -1227,6 +1063,7 @@ impl Repository {
                 recursive: true,
                 paths: selection.paths,
                 renames: selection.similarity.history_threshold(),
+                similarity: selection.similarity,
                 filter: selection.filter,
                 ..Default::default()
             },
@@ -1512,11 +1349,23 @@ impl Repository {
         revision: &BStr,
         decorate: Decorate,
         abbreviation: Option<usize>,
+        selection: ShowDiff<'_>,
+    ) -> Result<(Vec<ShowObject>, crate::RenameWarning), Error> {
+        self.show_object_filtered_report(revision, decorate, abbreviation, selection, None)
+    }
+
+    /// Apply commit predicates after peeling and before reading any diff inputs.
+    pub fn show_object_filtered_report(
+        &self,
+        revision: &BStr,
+        decorate: Decorate,
+        abbreviation: Option<usize>,
         mut selection: ShowDiff<'_>,
-    ) -> Result<(Vec<ShowObject>, usize), Error> {
+        predicate: Option<(&mut crate::history_filter::Filter, &crate::mailmap::Mailmap)>,
+    ) -> Result<(Vec<ShowObject>, crate::RenameWarning), Error> {
         selection.similarity.configure_limit(self)?;
-        crate::rename::with_history_limit(selection.similarity.rename_limit, || {
-            self.show_selected(revision, decorate, abbreviation, selection)
+        selection.similarity.with_rename_warnings(|| {
+            self.show_selected(revision, decorate, abbreviation, selection, predicate)
         })
     }
 
@@ -1526,6 +1375,7 @@ impl Repository {
         decorate: Decorate,
         abbreviation: Option<usize>,
         selection: ShowDiff<'_>,
+        predicate: Option<(&mut crate::history_filter::Filter, &crate::mailmap::Mailmap)>,
     ) -> Result<Vec<ShowObject>, Error> {
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
@@ -1549,6 +1399,16 @@ impl Repository {
             let (kind, data) = objects.read(id)?;
             match kind {
                 ObjectKind::Commit => {
+                    if let Some((filter, map)) = predicate {
+                        let commit = Commit::parse(&data, id.kind())?;
+                        let time = commit.committer.seconds;
+                        if filter.too_old(time)
+                            || !filter.within_date_filter(time)
+                            || !filter.matches_with_mailmap(&commit, Some(map))?
+                        {
+                            return Ok(Vec::new());
+                        }
+                    }
                     let mut overrides = self.parent_overrides(&common, GraphLimits::default())?;
                     let parents =
                         overrides.take_parents(id, commit_parents(&data, self.object_hash())?);

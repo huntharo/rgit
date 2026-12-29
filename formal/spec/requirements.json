@@ -12777,7 +12777,7 @@
       "rust_symbol": "crates/rgit-cli/tests/wave11_lazy_graph_lca_topo_bloom.rs::symmetric_count_excludes_common_tail_despite_clock_skew"
     },
     "REQ-PERF-1000": {
-      "statement": "Fixed-size history pages, independent tips, nearby merge bases, symmetric ranges and literal path queries retain bounded work as the cold prefix grows.",
+      "statement": "Fixed-size history pages, independent tips, nearby merge bases, symmetric ranges and literal path queries retain bounded work as the cold prefix grows, including a date page above a cold merge parent. Decoded EDGE entries grow linearly with octopus fanout.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/wave11_lazy_graph_lca_topo_bloom.rs::bounded_windows_ignore_repository_depth"
@@ -12825,7 +12825,7 @@
       "rust_symbol": "crates/rgit-cli/tests/wave11_apply_write_tree_perf.rs::native_apfs_mapped_preimage_blocks_indexed_apply"
     },
     "REQ-PARITY-1220": {
-      "statement": "History pattern flags select the last engine independently of case folding and filter before pagination.",
+      "statement": "History pattern flags select the last engine independently of case folding, preserve grouped anchors and filter before pagination.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave11_log_e_rename_limit.rs::history_patterns_choose_the_last_engine_before_pagination"
@@ -12843,10 +12843,34 @@
       "rust_symbol": "crates/rgit-core/tests/wave11_log_e_rename_limit.rs::default_matrix_boundary_is_strict_after_exact_pruning"
     },
     "REQ-PARITY-1222": {
-      "statement": "Parallel histogram patches preserve serial output order and exact matches on an oversized rename matrix for both hash widths.",
+      "statement": "Histogram patches preserve serial output order and exact matches on an oversized rename matrix for both hash widths, with worker delivery checked on multicore Unix.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/wave11_log_e_rename_limit.rs::large_histogram_patch_preserves_order_and_exact_pairs"
+    },
+    "REQ-DAG-965": {
+      "statement": "Symmetric pages require both physical tip objects even if one is too cold to emit or both endpoints are common.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_lazy_graph_lca_topo_bloom.rs::symmetric_pages_require_both_tip_objects"
+    },
+    "REQ-PARITY-1223": {
+      "statement": "Ordinary and walked show filter mapped identities when enabled and skip rejected commits before reading their diff inputs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_log_e_rename_limit.rs::show_maps_identities_before_reading_diff_inputs"
+    },
+    "REQ-PARITY-1224": {
+      "statement": "Harder copy detection preserves exact matches and retries changed sources when their matrix fits the limit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_log_e_rename_limit.rs::harder_retries_changed_sources_and_preserves_exact_copies"
+    },
+    "REQ-PARITY-1225": {
+      "statement": "Combined merge diffs and direct history queries honor explicit and configured rename limits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave11_log_e_rename_limit.rs::combined_matches_and_direct_history_use_the_effective_limit"
     }
   }
 }

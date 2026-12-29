@@ -94,6 +94,8 @@ fn history_patterns_choose_the_last_engine_before_pagination() -> Result {
             ][..],
             &["show", "-s", "-E", "--grep=^revert", "--format=%s", "HEAD"],
             &["log", "-E", "--grep=(fix|revert)", "-n", "100", "--oneline"],
+            &["log", "-E", "--grep=.*(^fix|XYZnever)", "--format=%s"],
+            &["log", "-E", "--grep=(3$|XYZnever).*", "--format=%s"],
             &["log", "-E", "--grep=^fix [0-9]{2,4}$", "--format=%s"],
             &[
                 "rev-list",
@@ -200,6 +202,21 @@ fn limit_uses_residual_matrix_and_warns_only_when_exhaustive_search_is_skipped()
             git(root, &["config", "diff.renameLimit", "2"])?;
             for options in [
                 &["diff", "--diff-algorithm=histogram", "HEAD~", "HEAD"][..],
+                &["diff", "--quiet", "-M", "-l1", "HEAD~", "HEAD"],
+                &[
+                    "diff-tree",
+                    "-r",
+                    "-M",
+                    "-l1",
+                    "--name-status",
+                    "HEAD~",
+                    "HEAD",
+                ],
+                &["show", "--grep=neverXYZ", "-M", "-l1", "HEAD"],
+                &["show", "--format=%s", "-m", "--name-status", "-M", "-l1"],
+                &["show", "--format=%s", "--raw", "-M", "-l1"],
+                &["log", "-1", "--format=%s", "--stat", "-M", "-l1"],
+                &["log", "-1", "--format=%s", "--stat", "-M", "-l0"],
                 &["diff", "-M100%", "--name-status", "HEAD~", "HEAD"],
                 &["diff", "--no-renames", "--name-status", "HEAD~", "HEAD"],
                 &["diff", "-C", "-l1", "--name-status", "HEAD~", "HEAD"],
@@ -235,6 +252,219 @@ fn limit_uses_residual_matrix_and_warns_only_when_exhaustive_search_is_skipped()
                 &["log", "-l1", "--format=%s", "-p", "-n", "1"],
             ] {
                 compare(root, options)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn renamed_history_stats_use_diff_line_counts_and_raw_abbreviations() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-b", "main", "--object-format", hash])?;
+        git(root, &["config", "core.abbrev", "11"])?;
+        for (name, bytes) in [("old", "a\rb\rc"), ("new", "x\ry\rz")] {
+            if name == "new" {
+                git(root, &["rm", "old"])?;
+            }
+            fs::write(
+                root.join(name),
+                format!("a long line shared by both files\n{bytes}\n"),
+            )?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-m", name])?;
+        }
+        compare(root, &["log", "-1", "--format=%s", "--stat", "-M", "-l0"])?;
+        compare(root, &["show", "--format=%s", "--raw", "-M", "-l0"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn show_maps_identities_before_reading_diff_inputs() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = rename_fixture(hash, 5)?;
+        let root = dir.path();
+        git(
+            root,
+            &[
+                "commit",
+                "--amend",
+                "--no-edit",
+                "--author=Alias <alias@example.org>",
+            ],
+        )?;
+        fs::write(
+            root.join(".mailmap"),
+            "Canonical <person@example.org> Alias <alias@example.org>\n",
+        )?;
+        for flag in ["--mailmap", "--no-mailmap"] {
+            for author in ["--author=Canonical", "--author=Alias"] {
+                for end in ["HEAD", "HEAD~..HEAD"] {
+                    compare(root, &["show", "-s", "--format=%an %s", flag, author, end])?;
+                }
+            }
+        }
+        let oid = String::from_utf8(git(root, &["rev-parse", "HEAD:after/target"])?.stdout)?;
+        let oid = oid.trim();
+        fs::remove_file(root.join(".git/objects").join(&oid[..2]).join(&oid[2..]))?;
+        compare(root, &["show", "--grep=neverXYZ", "-M", "-l0", "HEAD"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn harder_retries_changed_sources_and_preserves_exact_copies() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-b", "main", "--object-format", hash])?;
+        for i in 0..12 {
+            fs::write(root.join(format!("unchanged-{i}")), format!("kept {i}\n"))?;
+        }
+        fs::write(root.join("gone"), "distinctive shared content\nold\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "old"])?;
+        git(root, &["rm", "gone"])?;
+        fs::write(root.join("moved"), "distinctive shared content\nnew\n")?;
+        fs::write(root.join("extra"), "unrelated\n")?;
+        fs::copy(root.join("unchanged-1"), root.join("duplicate"))?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "new"])?;
+        for limit in ["-l1", "-l2", "-l0"] {
+            compare(
+                root,
+                &[
+                    "diff",
+                    "-C",
+                    "--find-copies-harder",
+                    limit,
+                    "--name-status",
+                    "HEAD~",
+                    "HEAD",
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn combined_matches_and_direct_history_use_the_effective_limit() -> Result {
+    use rgit_core::{
+        BStr, Repository,
+        log_show::{Decorate, HistoryDiff, HistoryOptions},
+    };
+    for hash in ["sha1", "sha256"] {
+        let dir = rename_fixture(hash, 5)?;
+        let root = dir.path();
+        let other =
+            String::from_utf8(git(root, &["commit-tree", "HEAD~^{tree}", "-m", "other"])?.stdout)?;
+        let merge = String::from_utf8(
+            git(
+                root,
+                &[
+                    "commit-tree",
+                    "HEAD^{tree}",
+                    "-p",
+                    "HEAD~",
+                    "-p",
+                    other.trim(),
+                    "-m",
+                    "combined",
+                ],
+            )?
+            .stdout,
+        )?;
+        git(root, &["config", "diff.renameLimit", "1"])?;
+        for limit in ["-l1", "-l0"] {
+            compare(
+                root,
+                &["show", "--cc", "--format=%s", "-M", limit, merge.trim()],
+            )?;
+            for cmd in ["show", "log"] {
+                compare(
+                    root,
+                    &[
+                        cmd,
+                        "-1",
+                        "--stat",
+                        "--cc",
+                        "--format=%s",
+                        "-M",
+                        limit,
+                        merge.trim(),
+                    ],
+                )?;
+            }
+            compare(
+                root,
+                &[
+                    "show",
+                    "--stat",
+                    "--cc",
+                    "--format=%s",
+                    "-M",
+                    limit,
+                    merge.trim(),
+                ],
+            )?;
+        }
+        let repo = Repository::discover_history(root)?;
+        for maximum in [None, Some(1), Some(0)] {
+            let mut options = HistoryOptions {
+                walk: Default::default(),
+                filters: Default::default(),
+                paths: &[],
+                diff: HistoryDiff::NameStatus,
+                similarity: Default::default(),
+                graph: false,
+                show_pulls: false,
+                pickaxe: None,
+                find_object: None,
+                show_trees: false,
+                pickaxe_regex: false,
+                pickaxe_lines: None,
+                line_trace: None,
+                pickaxe_all: false,
+                follow: false,
+                decorate: Decorate::No,
+                abbreviation: None,
+            };
+            options.walk.max_count = Some(1);
+            options.similarity.rename_limit = maximum;
+            let input = rgit_core::diff_plumbing::TreeDiffOptions {
+                recursive: true,
+                renames: Some(50),
+                similarity: options.similarity,
+                ..Default::default()
+            };
+            let (_, warning) = options.similarity.with_rename_warnings(|| {
+                repo.combined_rows_with_options(
+                    BStr::new(merge.trim()),
+                    &[BStr::new(b"HEAD~"), BStr::new(other.trim())],
+                    &input,
+                )
+            })?;
+            assert_eq!(
+                warning.combined_needed,
+                if maximum == Some(0) { 0 } else { 5 }
+            );
+            assert_eq!(warning.needed, 0);
+            let tips = [BStr::new(b"HEAD")];
+            for rows in [
+                repo.history_filtered(&tips, &options)?,
+                repo.history_filtered_with_mailmap(&tips, &options, None)?,
+            ] {
+                assert_eq!(
+                    rows[0]
+                        .files
+                        .iter()
+                        .any(|f| f.path == b"after/target" && f.status == b'R'),
+                    maximum == Some(0)
+                );
             }
         }
     }

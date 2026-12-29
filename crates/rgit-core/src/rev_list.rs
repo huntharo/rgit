@@ -1055,15 +1055,22 @@ impl QueryWalk {
         for tip in tips {
             insert(self, &mut pending, Visit::Object(tip.id), tip.side)?;
         }
+        // A paged octopus row owns its decoded EDGE vector. Keep it
+        // through the expansion, independently of mutable walk state.
+        let graph = self.graph.clone();
         let mut skip = options.skip;
         while let Some((time, _, next, side)) = pending.pop() {
             if filter.as_ref().is_some_and(|(f, _)| f.too_old(time)) {
                 continue;
             }
             let id = self.id(next);
-            let count = match next {
-                Visit::Row(pos) => self.graph.parents(pos).len(),
-                Visit::Object(id) => self.nodes[&id].parents.len(),
+            let (parents, count) = match next {
+                Visit::Row(pos) => {
+                    let parents = graph.parents(pos);
+                    let count = parents.len();
+                    (Some(parents), count)
+                }
+                Visit::Object(id) => (None, self.nodes[&id].parents.len()),
             };
             let mut selected = options.selects_parent_count(count);
             if selected && let Some((f, needs_commit)) = &mut filter {
@@ -1098,12 +1105,15 @@ impl QueryWalk {
             } else {
                 count
             };
-            for i in 0..follow {
-                let parent = match next {
-                    Visit::Row(pos) => Visit::Row(self.graph.parents(pos)[i]),
-                    Visit::Object(id) => Visit::Object(self.nodes[&id].parents[i]),
-                };
-                insert(self, &mut pending, parent, side)?;
+            if let Some(parents) = parents {
+                for &parent in &parents[..follow] {
+                    insert(self, &mut pending, Visit::Row(parent), side)?;
+                }
+            } else {
+                for i in 0..follow {
+                    let parent = self.nodes[&id].parents[i];
+                    insert(self, &mut pending, Visit::Object(parent), side)?;
+                }
             }
         }
         if options.reverse {

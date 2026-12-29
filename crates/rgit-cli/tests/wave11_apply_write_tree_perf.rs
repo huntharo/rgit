@@ -130,6 +130,14 @@ fn compact_journal_replays_and_refresh_respects_foreign_lock() -> Result {
             corrupt.extend([offset + 3, offset + 4 + 99, offset + 4 + 4096 + 99]);
             let current = fs::read(&index)?;
             let worktree = fs::read(root.join("mapped"))?;
+            let foreign = root.join(".git/index.lock");
+            fs::write(&foreign, b"other writer")?;
+            assert!(!rgit(root, APPLY)?.status.success());
+            assert_eq!(fs::read(&foreign)?, b"other writer");
+            assert_eq!(fs::read(&journal)?, saved);
+            assert_eq!(fs::read(&index)?, current);
+            assert_eq!(fs::read(root.join("mapped"))?, worktree);
+            fs::remove_file(foreign)?;
             for at in corrupt {
                 let mut damaged = saved.clone();
                 damaged[at] ^= 1;

@@ -34,6 +34,24 @@ fn bounded_windows_ignore_repository_depth() -> Result {
             "commit refs/heads/side\ncommitter A <a@a> 1800000000 +0000\ndata 1\ny\nfrom :{}\n",
             n - 6
         )?;
+        writeln!(
+            input,
+            "commit refs/heads/cold\nmark :{}\ncommitter A <a@a> 1600000000 +0000\ndata 1\nc\n",
+            n + 1
+        )?;
+        writeln!(
+            input,
+            "commit refs/heads/warm\ncommitter A <a@a> 1800000001 +0000\ndata 1\nm\nfrom :{n}\nmerge :{}\n",
+            n + 1
+        )?;
+        writeln!(
+            input,
+            "commit refs/heads/octo\ncommitter A <a@a> 1800000002 +0000\ndata 1\no\nfrom :1"
+        )?;
+        for i in 2..=n {
+            writeln!(input, "merge :{i}")?;
+        }
+        writeln!(input)?;
         let mut child = git_command(root)
             .args(["fast-import", "--quiet"])
             .stdin(Stdio::piped())
@@ -50,6 +68,28 @@ fn bounded_windows_ignore_repository_depth() -> Result {
             max_commits: 16,
             max_parent_links: 16,
         };
+        reset_hotpath_counters();
+        let page = repo.rev_list(
+            &[BStr::new(b"warm")],
+            &RevListOptions {
+                order: Order::Date,
+                max_count: Some(2),
+                ..Default::default()
+            },
+            limits,
+        )?;
+        assert_eq!(page.commits.len(), 2);
+        assert_eq!(hotpath_counters().graph_visited_nodes, 2);
+        reset_hotpath_counters();
+        let octo = repo.rev_list(
+            &[BStr::new(b"octo")],
+            &RevListOptions::default(),
+            GraphLimits::default(),
+        )?;
+        assert_eq!(octo.commits.len(), n + 1);
+        let edges = hotpath_counters().graph_extra_edges;
+        eprintln!("parents={n} decoded={edges}");
+        assert!((n - 1..=10 * n).contains(&edges));
         let tips = [BStr::new(b"main"), BStr::new(b"side")];
         reset_hotpath_counters();
         let base = repo

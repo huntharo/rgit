@@ -122,6 +122,12 @@ fn unused_damage_is_for_verification_and_visited_damage_is_rejected() -> Result 
         let island = row("island")?;
         let query = ["rev-list", "--topo-order", "-n", "2", "HEAD"];
         let expected = git(root, &query)?.stdout;
+        let line_query = ["log", "-n", "2", "-L", "1,1:init/main.c"];
+        let clean = rgit(root, &line_query)?;
+        assert!(
+            clean.status.success() && !clean.stdout.is_empty(),
+            "{clean:?}"
+        );
         fs::rename(&file, file.with_extension("orig"))?;
         let parent = |pos: usize| data + pos * (width + 16) + width;
         for at in [bytes.len() - 1, parent(island)] {
@@ -153,6 +159,12 @@ fn unused_damage_is_for_verification_and_visited_damage_is_rejected() -> Result 
                 "{hash} byte {at} {log:?}"
             );
         }
+        // The last corruption above is the interior row reached by -L.
+        let line = rgit(root, &line_query)?;
+        assert!(
+            !line.status.success() && line.stdout.is_empty(),
+            "{hash} {line:?}"
+        );
         let mut bad = bytes.clone();
         let offset = chunk(&bytes, b"BIDX")? + 4 * head;
         bad[offset..offset + 4].fill(0xff);
@@ -310,6 +322,32 @@ fn symmetric_count_excludes_common_tail_despite_clock_skew() -> Result {
         let result = rgit(root, &["rev-list", "--left-right", "--count", "n12...n11"])?;
         assert!(result.status.success(), "{result:?}");
         assert_eq!(result.stdout, b"2\t1\n");
+    }
+    Ok(())
+}
+
+#[test]
+fn symmetric_pages_require_both_tip_objects() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        git(root, &["commit", "--allow-empty", "-qm", "old"])?;
+        git(root, &["branch", "cold"])?;
+        git(root, &["commit", "--allow-empty", "-qm", "new"])?;
+        git(root, &["commit-graph", "write", "--reachable"])?;
+        let cold = String::from_utf8(git(root, &["rev-parse", "cold"])?.stdout)?;
+        let (sub, name) = cold.trim().split_at(2);
+        fs::remove_file(root.join(".git/objects").join(sub).join(name))?;
+        for args in [
+            &["rev-list", "--left-right", "--count", "cold...cold"][..],
+            &["rev-list", "--left-right", "-n", "1", "HEAD...cold"],
+        ] {
+            let result = rgit(root, args)?;
+            assert!(
+                !result.status.success() && result.stdout.is_empty(),
+                "{hash} {args:?}: {result:?}"
+            );
+        }
     }
     Ok(())
 }

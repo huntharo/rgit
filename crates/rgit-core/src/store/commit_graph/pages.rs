@@ -117,10 +117,9 @@ impl Pages {
                 .map_err(|_| Error::Malformed("commit-graph reader"))?;
             crate::store::pack::file_read_exact_at(&mut file, &mut bytes, offset as u64)
         };
-        read.map_err(|err| match err.kind() {
-            std::io::ErrorKind::UnexpectedEof => Error::Malformed("truncated commit-graph"),
-            _ => err.into(),
-        })?;
+        // The range was valid at open. A short read here is a physical
+        // failure, distinct from an invalid range in the graph directory.
+        read?;
         if dense {
             // Preserve every byte observed before promotion, even if a
             // writer edited the file in place. Future lookups can now
@@ -198,6 +197,11 @@ mod tests {
                 data[data.len() - 12..]
             );
             assert!(pages.get(data.len() - 1..data.len() + 1).is_err());
+            let fresh = Pages::open(&objects, b"graph")?.ok_or("missing graph")?;
+            std::fs::File::create(&file)?.set_len(PAGE as u64)?;
+            assert!(
+                matches!(fresh.get(PAGE..PAGE+4), Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::UnexpectedEof)
+            );
         }
         Ok(())
     }

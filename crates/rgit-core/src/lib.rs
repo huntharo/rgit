@@ -217,6 +217,7 @@ pub mod signing;
 pub use inspection::IndexEntry;
 mod rename;
 pub use rename::Rename;
+pub use rename::RenameWarning;
 mod status;
 pub mod status_long;
 pub use status::{

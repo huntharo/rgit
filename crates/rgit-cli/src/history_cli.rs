@@ -62,7 +62,8 @@ impl FilterArgs {
                 .map(|arg| Ok(os_bytes(arg)?.to_vec()))
                 .collect()
         };
-        let mut options = FilterOptions {
+        let options = FilterOptions {
+            extended: self.extended_regexp,
             author: patterns(&self.author)?,
             committer: patterns(&self.committer)?,
             grep: patterns(&self.grep)?,
@@ -78,9 +79,6 @@ impl FilterArgs {
                 .transpose()?,
             until: self.until.as_deref().map(history_date).transpose()?,
         };
-        if self.extended_regexp {
-            options.extended_patterns()?;
-        }
         if self.perl_regexp
             && options
                 .author

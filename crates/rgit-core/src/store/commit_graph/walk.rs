@@ -277,6 +277,7 @@ impl WalkLayer {
         if list.len() < 3 {
             return Err(Error::Malformed("short commit-graph EDGE list"));
         }
+        crate::store::bump_graph_extra_edges(list.len() - 1);
         Ok(Parents::Octopus(list))
     }
 
@@ -983,9 +984,13 @@ impl WalkGraph {
         let Some(graph) = Self::open_query(objects, hash, paths)? else {
             return Ok(None);
         };
-        let answer = walk(&graph, &graph.damaged);
-        graph.check_query()?;
-        Ok(Some(answer))
+        Ok(Some(graph.run_query(|damaged| walk(&graph, damaged))?))
+    }
+
+    pub(crate) fn run_query<T>(&self, walk: impl FnOnce(&AtomicBool) -> T) -> Result<T, Error> {
+        let answer = walk(&self.damaged);
+        self.check_query()?;
+        Ok(answer)
     }
 
     fn capture<T>(&self, value: Result<T, Error>, fallback: T) -> T {
@@ -1029,7 +1034,7 @@ impl WalkGraph {
             date = date.max(parent_date);
         }
         let (stored_level, stored_date, time) = layer.generations(row, self.uses_v2)?;
-        if level == MAX_LEVEL || stored_level != level + 1 {
+        if stored_level != clamp_level(level + 1, MAX_LEVEL) {
             return Err(Error::GenerationMismatch("commit-graph generation number"));
         }
         if self.uses_v2 && corrected_date(date, time).ok() != Some(stored_date) {

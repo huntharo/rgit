@@ -468,6 +468,17 @@ impl crate::Repository {
         parents: &[&crate::BStr],
         options: &crate::diff_plumbing::TreeDiffOptions<'_>,
     ) -> Result<Vec<CombinedRow>, crate::Error> {
+        options
+            .similarity
+            .combined_comparisons(|| self.compare_parents(result, parents, options))
+    }
+
+    fn compare_parents(
+        &self,
+        result: &crate::BStr,
+        parents: &[&crate::BStr],
+        options: &crate::diff_plumbing::TreeDiffOptions<'_>,
+    ) -> Result<Vec<CombinedRow>, crate::Error> {
         use crate::diff_plumbing::{TreeDiffInput, TreeDiffOptions};
         if !options.show_trees
             && options.max_depth.is_none()
@@ -477,7 +488,13 @@ impl crate::Repository {
             && !options.filter.is_some_and(|filter| filter.all_or_none())
             && options.recursive
         {
-            let mut rows = self.combined_rows(result, parents, options.paths, options.renames)?;
+            let mut rows = self.combined_rows_limited(
+                result,
+                parents,
+                options.paths,
+                options.renames,
+                options.similarity,
+            )?;
             if let Some(filter) = options.filter {
                 rows.retain(|row| row.statuses().all(|status| filter.matches(status)));
             }
@@ -557,6 +574,21 @@ impl crate::Repository {
         paths: &[Vec<u8>],
         renames: Option<u8>,
     ) -> Result<Vec<CombinedRow>, crate::Error> {
+        self.combined_rows_limited(result, parents, paths, renames, Default::default())
+    }
+
+    fn combined_rows_limited(
+        &self,
+        result: &crate::BStr,
+        parents: &[&crate::BStr],
+        paths: &[Vec<u8>],
+        renames: Option<u8>,
+        mut similarity: crate::SimilarityOptions,
+    ) -> Result<Vec<CombinedRow>, crate::Error> {
+        similarity.configure_limit(self)?;
+        let maximum = similarity
+            .rename_limit
+            .unwrap_or(crate::rename::DEFAULT_DIFF_LIMIT);
         if !(2..=32).contains(&parents.len()) {
             return Err(crate::Error::UnsupportedCapability(
                 "combined diff needs two to 32 parents",
@@ -592,11 +624,12 @@ impl crate::Repository {
                     .filter(|c| c.before.is_none())
                     .filter_map(|c| c.after.as_ref())
                     .collect::<Vec<_>>();
-                let pairs = crate::rename::detect_diff(
+                let pairs = crate::rename::detect_limited(
                     &removed,
                     &added,
                     threshold,
                     crate::rename::Mode::Renames,
+                    &mut crate::rename::Limit::new(maximum),
                     |entry| crate::diff::diff_blob(&mut walk.objects, entry).map(|blob| blob.data),
                 )?;
                 for (to, rename) in pairs {
@@ -627,6 +660,49 @@ impl crate::Repository {
         Ok(common.into_values().collect())
     }
 
+    /// Combined output counts first-parent changes even when only a subset
+    /// of the paths changed relative to every parent.
+    pub fn combined_first_parent_stats(
+        &self,
+        first: &crate::BStr,
+        result: &crate::BStr,
+        options: &crate::diff_plumbing::TreeDiffOptions<'_>,
+    ) -> Result<Vec<crate::log_show::FileStat>, crate::Error> {
+        use crate::{
+            diff_plumbing::{TreeDiffInput, TreeDiffOptions},
+            log_show::HistoryDiff,
+        };
+        options.similarity.combined_comparisons(|| {
+            if options.filter.is_none()
+                && !options.show_trees
+                && options.max_depth.is_none()
+                && options.find_object.is_none()
+                && options.similarity.rename_limit.is_none()
+                && !options.similarity.active()
+            {
+                return Ok(self
+                    .diff_with_options(
+                        crate::DiffSource::Trees(first, result),
+                        options.paths,
+                        HistoryDiff::Stat,
+                        options.renames,
+                    )?
+                    .1
+                    .stats);
+            }
+            let diff = self.diff_tree(
+                TreeDiffInput::Trees(first, result),
+                &TreeDiffOptions {
+                    stats: false,
+                    ..*options
+                },
+            )?;
+            Ok(self
+                .pair_diff(&diff.rows, HistoryDiff::Stat, Default::default())?
+                .stats)
+        })
+    }
+
     /// Git displays the first-parent stat before the dense combined patch.
     pub fn combined_history_diff(
         &self,
@@ -636,7 +712,7 @@ impl crate::Repository {
     ) -> Result<crate::log_show::CommitDiff, crate::Error> {
         use crate::{
             BStr,
-            diff_plumbing::{TreeDiffInput, TreeDiffOptions},
+            diff_plumbing::TreeDiffOptions,
             log_show::{CommitDiff, HistoryDiff},
         };
         let id = entry.id.to_string();
@@ -652,6 +728,7 @@ impl crate::Repository {
             recursive: true,
             paths: selection.paths,
             renames: selection.similarity.history_threshold(),
+            similarity: selection.similarity,
             filter: selection.filter,
             ..Default::default()
         };
@@ -660,16 +737,7 @@ impl crate::Repository {
             let first = parents
                 .first()
                 .ok_or(crate::Error::UnsupportedCapability("missing merge parent"))?;
-            let rows = self
-                .diff_tree(
-                    TreeDiffInput::Trees(first, result),
-                    &TreeDiffOptions {
-                        stats: true,
-                        ..options
-                    },
-                )?
-                .rows;
-            diff.stats = rows.into_iter().filter_map(|row| row.stat).collect();
+            diff.stats = self.combined_first_parent_stats(first, result, &options)?;
         }
         if matches!(style, HistoryDiff::NameOnly | HistoryDiff::NameStatus) {
             let rows = self.combined_rows_with_options(result, &parents, &options)?;

@@ -762,7 +762,15 @@ impl crate::Repository {
             }
             if result.len() < limit {
                 let (_, parents) = walker.decide(pos)?;
-                walker.advance(pos, &parents)?;
+                if options.order == Order::Date
+                    && options.max_count.is_some()
+                    && starts.len() == 1
+                    && excludes.is_empty()
+                {
+                    walker.queue_dates(&parents);
+                } else {
+                    walker.advance(pos, &parents)?;
+                }
             }
         }
         if !self

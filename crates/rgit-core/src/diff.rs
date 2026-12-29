@@ -206,6 +206,7 @@ impl SimilarityOptions {
 pub struct DiffReport {
     /// Largest remaining side when exhaustive rename detection was skipped.
     pub needed_rename_limit: usize,
+    pub copies_from_modified_only: bool,
     pub entries: Vec<DiffChange>,
     pub raw: Vec<RawDiff>,
     pub issues: Vec<CheckPath>,
@@ -1266,7 +1267,8 @@ impl Repository {
                 None => Ok(diff_blob(&mut objects, entry)?.data),
             },
         )?;
-        report.needed_rename_limit = needed;
+        report.needed_rename_limit = needed.needed;
+        report.copies_from_modified_only = needed.modified_only;
         if let Some(id) = request.pickaxe.object {
             changes.retain(|change| {
                 let path = change.path.as_slice();
@@ -1567,16 +1569,17 @@ impl Repository {
             std::thread::scope(|scope| {
                 let readers = patch_readers(scope, &objects, &reads);
                 for (index, change) in changes.into_iter().enumerate() {
-                    let ready =
-                        if !readers.is_empty()
-                            && let Some(reader) = &readers[index % readers.len()]
-                        {
-                            Some(reader.recv().map_err(|_| {
-                                crate::inspection::store_corrupt("diff reader failed")
-                            })?)
-                        } else {
-                            None
-                        };
+                    let ready = if !readers.is_empty()
+                        && let Some(reader) = &readers[index % readers.len()]
+                    {
+                        let pair = reader
+                            .recv()
+                            .map_err(|_| crate::inspection::store_corrupt("diff reader failed"))?;
+                        crate::store::bump_patch_worker_pair();
+                        Some(pair)
+                    } else {
+                        None
+                    };
                     render(change, &mut objects, ready)?;
                 }
                 Ok::<_, Error>(())
@@ -1900,7 +1903,7 @@ pub(crate) fn classify_similarity(
     options: SimilarityOptions,
     unhashed: impl Fn(&[u8]) -> bool,
     mut read: impl FnMut(&IndexEntry, bool) -> Result<Vec<u8>, Error>,
-) -> Result<(BTreeSet<Vec<u8>>, usize), Error> {
+) -> Result<(BTreeSet<Vec<u8>>, crate::RenameWarning), Error> {
     let copies = options.copies.or(options.copies_harder.then_some(50));
     let mut broken = BTreeSet::new();
     if let Some((rename_threshold, rewrite_threshold)) = options.rewrites {
@@ -1941,7 +1944,7 @@ pub(crate) fn classify_similarity(
         }
     }
     let Some(threshold) = renames.or(copies) else {
-        return Ok((broken, 0));
+        return Ok((broken, crate::RenameWarning::default()));
     };
     let sources: Vec<_> = changes
         .iter()
@@ -1955,17 +1958,25 @@ pub(crate) fn classify_similarity(
         .filter_map(|row| after.get(row.path.as_slice()).copied())
         .collect();
     if additions.is_empty() {
-        return Ok((broken, 0));
+        return Ok((broken, crate::RenameWarning::default()));
     }
-    let eligible: Vec<_> = if copies.is_none() {
+    let modified: Vec<_> = if copies.is_none() {
         Vec::new()
-    } else if options.copies_harder {
-        before.values().copied().collect()
     } else {
         changes
             .iter()
             .filter_map(|row| before.get(row.path.as_slice()).copied())
             .collect()
+    };
+    let all: Vec<_> = if options.copies_harder {
+        before.values().copied().collect()
+    } else {
+        Vec::new()
+    };
+    let eligible = if options.copies_harder {
+        &all
+    } else {
+        &modified
     };
     // Git hashes every file that it offers a source.
     let mut hashed = broken.clone();
@@ -1977,8 +1988,10 @@ pub(crate) fn classify_similarity(
         .filter(|row| row.code == b'D' || broken.contains(&row.path))
         .filter_map(|row| before.get(row.path.as_slice()).copied())
         .collect();
-    let mode = if copies.is_some() {
-        rename::Mode::WithCopies(&eligible)
+    let mode = if options.copies_harder {
+        rename::Mode::Harder(&all, &modified)
+    } else if copies.is_some() {
+        rename::Mode::WithCopies(eligible)
     } else if broken.is_empty() {
         rename::Mode::Renames
     } else {
@@ -1995,13 +2008,18 @@ pub(crate) fn classify_similarity(
             )
         })?;
     let copied = if let Some(threshold) = copies
-        && limit.needed == 0
+        && (limit.warning.needed == 0 || limit.warning.modified_only)
     {
         let unpaired: Vec<_> = additions
             .into_iter()
             .filter(|entry| !pairs.contains_key(&entry.path))
             .collect();
-        rename::copies(&eligible, &unpaired, threshold, |entry| {
+        let retry = if limit.warning.modified_only {
+            &modified
+        } else {
+            eligible
+        };
+        rename::copies(retry, &unpaired, threshold, |entry| {
             read(
                 entry,
                 before
@@ -2049,7 +2067,7 @@ pub(crate) fn classify_similarity(
             change.rename = Some(pair.clone());
         }
     }
-    Ok((hashed, limit.needed))
+    Ok((hashed, limit.warning))
 }
 
 pub(crate) fn detect_renames(

@@ -42,9 +42,14 @@ pub(crate) struct SimilarityArgs {
     break_rewrites: Option<String>,
 }
 
-pub(crate) fn warn_rename_limit(needed: usize) {
+pub(crate) fn warn_rename_limit(warning: rgit_core::RenameWarning) {
+    let needed = warning.needed;
     if needed != 0 {
-        diagnostic!("warning: exhaustive rename detection was skipped due to too many files.");
+        if warning.modified_only {
+            diagnostic!("warning: only found copies from modified paths due to too many files.");
+        } else {
+            diagnostic!("warning: exhaustive rename detection was skipped due to too many files.");
+        }
         diagnostic!(
             "warning: you may want to set your diff.renameLimit variable to at least {needed} and retry the command."
         );
@@ -1249,8 +1254,12 @@ impl DiffArgs {
         for (path, reason) in &report.conversion_warnings {
             crate::line_ending_warning(path, reason);
         }
-        warn_rename_limit(report.needed_rename_limit);
         if !self.output.quiet {
+            warn_rename_limit(rgit_core::RenameWarning {
+                needed: report.needed_rename_limit,
+                modified_only: report.copies_from_modified_only,
+                ..Default::default()
+            });
             // Statistics are colored whether or not a patch follows.
             let enabled = (!self.output.nul || word_diff.is_some())
                 && (colors.force
