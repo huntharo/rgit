@@ -190,6 +190,20 @@
       "rust_symbol": "crates/rgit-cli/tests/wave14_odb_packed_refs.rs::update_ref_delete_on_large_packed_refs_cli_parity",
       "notes": "PWR-1151, debug failpoints"
     },
+    "REQ-PARITY-1328": {
+      "statement": "Raw combined log preserves Git parent records across 8, 16 and 32 merges with a bounded number of pack catalog opens.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_history_bloom_log.rs::combined_raw_shares_pack_catalog_across_merges",
+      "notes": "PWR-1153"
+    },
+    "REQ-PARITY-1329": {
+      "statement": "Repository structure scales table counts at one thousand while line records retain exact counts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_dag_describe_ere.rs::structure_table_scales_counts_in_decimal_units",
+      "notes": "PWR-1159"
+    },
     "REQ-ANNEAL-950": {
       "statement": "The index assume-valid flag depends only on the top bit of the high flags byte.",
       "tier": "anneal_mir",

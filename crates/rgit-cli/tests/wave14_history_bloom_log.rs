@@ -252,3 +252,66 @@ fn bloom_history_reopens_after_graph_damage() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn combined_raw_shares_pack_catalog_across_merges() -> Result {
+    use crate::support::{git_command, rgit};
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    for n in [8, 16, 32] {
+        let dir = init("sha1")?;
+        let root = dir.path();
+        let mut child = git_command(root)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().ok_or("stdin")?;
+        for i in 0..=2 * n {
+            let branch = if i % 2 == 0 { "main" } else { "side" };
+            writeln!(
+                input,
+                "commit refs/heads/{branch}\nmark :{}\ncommitter A <a@a> {} +0000\ndata 1\nx",
+                i + 1,
+                1700000000 + i
+            )?;
+            if i % 2 == 1 {
+                writeln!(input, "from :{i}")?;
+            } else if i > 0 {
+                writeln!(input, "from :{}\nmerge :{i}", i - 1)?;
+            }
+            writeln!(input, "M 100644 inline f\ndata 4\n{i:04}\n")?;
+        }
+        drop(input);
+        assert!(child.wait()?.success());
+        git(root, &["repack", "-adqf", "--window=0"])?;
+        let args = [
+            "log",
+            "--raw",
+            "-c",
+            "--merges",
+            "--no-renames",
+            "--no-abbrev",
+        ];
+        let expected = git(root, &args)?;
+        reset_hotpath_counters();
+        let actual = rgit(root, &args)?;
+        let work = hotpath_counters();
+        assert_eq!(actual.stdout, expected.stdout);
+        assert_eq!(
+            actual
+                .stdout
+                .split(|&b| b == b'\n')
+                .filter(|l| l.starts_with(b"::"))
+                .count(),
+            n
+        );
+        assert!(
+            (1..=12).contains(&work.pack_catalog_opens),
+            "n={n} {work:?}"
+        );
+        assert!(work.pack_record_reads <= 12 * n, "n={n} {work:?}");
+    }
+    Ok(())
+}

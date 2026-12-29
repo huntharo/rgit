@@ -3238,9 +3238,10 @@ impl<'a> History<'a> {
             last_rewritten,
         });
 
-        // If the very first pick requested fallback before any state change,
-        // release the lock and hand off cleanly to the standard path.
-        if let BatchResult::Fallback { pos: 1, .. } = batch {
+        // With no completed picks there is no prefix to batch. Publish the
+        // onto commit through the ordinary journal before exposing a first
+        // conflict, so an interrupted move can resume the pending pick.
+        if let BatchResult::Fallback { pos: 1, .. } | BatchResult::Stopped { pos: 1, .. } = batch {
             drop(guard);
             return Ok(None);
         }

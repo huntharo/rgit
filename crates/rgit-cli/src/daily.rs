@@ -196,34 +196,18 @@ impl Log {
         selection: &rgit_core::log_show::ShowDiff<'_>,
         first_parent: bool,
     ) -> Result<()> {
-        use rgit_core::{BStr, ObjectId, diff_plumbing::TreeDiffOptions};
+        use rgit_core::{ObjectId, combined_diff::CombinedHistory};
+        let mut combined = CombinedHistory::new(repo);
         let mut ids = repo.abbreviations(self.pretty.abbrev())?;
         let null = ObjectId::null(repo.object_hash());
         for entry in history {
             let merge = entry.display_parents.len() > 1;
             let mut raw = Vec::new();
             if merge && (self.search_display.cc || self.search_display.full_combined) {
-                let names: Vec<_> = entry
-                    .display_parents
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
-                let parents: Vec<_> = names.iter().map(|s| BStr::new(s.as_bytes())).collect();
-                let rows = repo.combined_rows_with_options(
-                    BStr::new(entry.id.to_string().as_bytes()),
-                    &parents,
-                    &TreeDiffOptions {
-                        recursive: true,
-                        paths: selection.paths,
-                        filter: selection.filter,
-                        renames: selection.similarity.history_threshold(),
-                        similarity: selection.similarity,
-                        ..Default::default()
-                    },
-                )?;
+                let rows = combined.rows(entry, selection)?;
                 entry.diff.combined = Some(Vec::new());
                 for row in rows {
-                    raw.extend(std::iter::repeat_n(b':', parents.len()));
+                    raw.extend(std::iter::repeat_n(b':', entry.display_parents.len()));
                     let versions = row.parents.iter().chain([&row.result]);
                     for version in versions.clone() {
                         write!(raw, "{:06o} ", version.as_ref().map_or(0, |v| v.mode))?;

@@ -2941,6 +2941,22 @@ impl StructureTable {
             let size = humanize_bytes(number);
             let (value, unit) = size.split_once(' ').unwrap_or((&size, ""));
             (value.to_string(), unit.to_string())
+        } else if !bytes && number >= 1000 {
+            let mut scale = 1_000u64;
+            let mut unit = "k";
+            for next in ["M", "G", "T", "P", "E"] {
+                if number / scale < 1000 {
+                    break;
+                }
+                scale *= 1000;
+                unit = next;
+            }
+            let hundredths =
+                (u128::from(number) + u128::from(scale / 200)) / u128::from(scale / 100);
+            (
+                format!("{}.{:02}", hundredths / 100, hundredths % 100),
+                unit.to_owned(),
+            )
         } else {
             (number.to_string(), if bytes { "B" } else { "" }.to_owned())
         };

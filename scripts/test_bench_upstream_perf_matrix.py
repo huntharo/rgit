@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -475,7 +476,7 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                     "--git",
                     git_bin,
                     "--rgit",
-                    git_bin,
+                    os.path.relpath(git_bin) if os.name == "posix" else git_bin,
                     "--allow-any-git",
                     "--out-dir",
                     str(mega_out),

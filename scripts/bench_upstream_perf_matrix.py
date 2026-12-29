@@ -1390,7 +1390,6 @@ def build_mega_repo_cases(
                 wave_tag="W14",
                 description="repo structure (W14)",
                 build_args=lambda b, d: [b, "-C", str(d), "repo", "structure"],
-                check_stdout_parity=False,
             ),
             BenchCase(
                 case_id="mega_p5313_pack_objects_range_50",
@@ -2496,7 +2495,6 @@ def run_synthetic_packs_group(
             wave_tag="W14",
             description="repo structure (W14)",
             build_args=lambda b, d: [b, "-C", str(d), "repo", "structure"],
-            check_stdout_parity=False,
         ),
     ]
     _run_filtered_cases(
@@ -3084,7 +3082,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--shard must satisfy 0 <= shard < num-shards")
 
     git_bin = shutil.which(args.git) or args.git
-    rgit_bin = shutil.which(args.rgit) or str(Path(args.rgit).resolve())
+    # Trials change cwd. which() can return a relative path for an existing
+    # executable such as the default target/release/rgit.
+    rgit_bin = str(Path(shutil.which(args.rgit) or args.rgit).absolute())
     if not Path(rgit_bin).is_file():
         raise SystemExit(f"rgit binary not found: {rgit_bin}")
 

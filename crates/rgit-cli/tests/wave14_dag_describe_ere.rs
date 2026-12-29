@@ -177,3 +177,32 @@ fn repeated_classes_scan_each_index_blob_once() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn structure_table_scales_counts_in_decimal_units() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-qb", "main"])?;
+    if !git_command(root)
+        .args(["repo", "structure"])
+        .output()?
+        .status
+        .success()
+    {
+        return Ok(());
+    }
+    fs::write(root.join("file"), "contents\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    let tip = String::from_utf8(git(root, &["rev-parse", "HEAD"])?.stdout)?;
+    for count in [999, 1000, 1005] {
+        let mut refs = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for i in 1..count {
+            refs.push_str(&format!("{} refs/tags/t{i:04}\n", tip.trim()));
+        }
+        fs::write(root.join(".git/packed-refs"), refs)?;
+        same(root, &["repo", "structure"])?;
+        same(root, &["repo", "structure", "--format=lines"])?;
+    }
+    Ok(())
+}

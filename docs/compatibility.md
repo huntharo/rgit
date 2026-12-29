@@ -867,7 +867,9 @@ command.
   surviving tips in input order (PWR-1148, PWR-1149).
 - `repo structure` reports counts, sizes and maxima for reachable objects.
   It accepts `--format=table` (default), `--format=lines`, `--format=nul`,
-  `-z` and `--[no-]progress` (PWR-1159).
+  `-z` and `--[no-]progress`. The table uses decimal units for counts
+  from 1,000 up and binary units for sizes above 1,024 bytes. Lines and
+  NUL records retain the original numbers (PWR-1159).
 - `cat-file --unordered` accepts batch requests on stdin and preserves
   request order, including lookups through alternates. For `--batch-all-objects
   --batch-check=%(objectname)`, the packed portion needs only the pack
