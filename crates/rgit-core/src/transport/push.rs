@@ -778,7 +778,7 @@ fn push_one(
         ),
         Peer::Bundle(..) => return Err(Error::Protocol("cannot push to a bundle")),
         Peer::Local(destination, _) => {
-            check_receiver(&destination)?;
+            let hidden = check_receiver(&destination)?;
             if !push_options.is_empty()
                 && !destination
                     .config_bool("receive.advertisepushoptions")?
@@ -786,7 +786,10 @@ fn push_one(
             {
                 return Err(Error::Protocol("remote does not support push options"));
             }
-            let announced = local::list(&destination, cancel)?;
+            let mut announced = local::list(&destination, cancel)?;
+            announced
+                .refs
+                .retain(|r| r.name != b"HEAD" && !hidden.is_hidden(&r.name));
             let remote = ReceiveAdvertisement {
                 hash: announced.object_format,
                 refs: announced.refs,
@@ -798,7 +801,33 @@ fn push_one(
                 push_cert: false,
                 atomic: true,
             };
-            let (updates, outcomes) = prepare(&remote)?;
+            let (mut updates, mut outcomes) = prepare(&remote)?;
+            // The advertisement cannot protect against an explicit create,
+            // force or delete. Reject these before selecting or staging a pack.
+            let statuses = &mut outcomes.2;
+            let mut denied = false;
+            updates.retain(|update| {
+                if let Some(reason) =
+                    hidden.rejection(&update.name, ObjectId::from(update.new).is_null())
+                {
+                    denied = true;
+                    statuses.insert(
+                        update.name.clone(),
+                        PushStatus::Rejected(reason.as_bytes().to_vec()),
+                    );
+                    false
+                } else {
+                    true
+                }
+            });
+            if denied && push.atomic {
+                for update in updates.drain(..) {
+                    statuses.insert(
+                        update.name,
+                        PushStatus::Rejected(ATOMIC_PUSH_FAILED.to_vec()),
+                    );
+                }
+            }
             let wants = updates
                 .iter()
                 .map(|u| u.new)
@@ -1286,7 +1315,7 @@ fn non_fast_forward(
     }
 }
 
-fn check_receiver(repo: &Repository) -> Result<(), Error> {
+fn check_receiver(repo: &Repository) -> Result<super::server::HiddenRefs, Error> {
     let common = repo.inner.shared();
     if repo.inner.git_dir() != repo.inner.common_dir() || common.lstat(b"worktrees")?.is_some() {
         return Err(Error::Protocol(
@@ -1305,7 +1334,11 @@ fn check_receiver(repo: &Repository) -> Result<(), Error> {
             b"reference-transaction",
         ],
     )?;
+    let mut hidden = super::server::HiddenRefs::default();
     for entry in super::configuration(repo) {
+        if hidden.receive_rule(entry)? {
+            continue;
+        }
         if entry.section.as_ref() == b"receive"
             && entry.subsection.is_none()
             && entry.name == b"advertisepushoptions"
@@ -1319,7 +1352,7 @@ fn check_receiver(repo: &Repository) -> Result<(), Error> {
             ));
         }
     }
-    Ok(())
+    Ok(hidden)
 }
 
 enum LocalPack {

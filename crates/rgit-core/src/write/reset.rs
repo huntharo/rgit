@@ -431,6 +431,10 @@ impl LocalRepository {
                     );
                 }
                 let mut plan = self.reset_checkout(wt, &db, &source, &target, paths, keep)?;
+                #[cfg(target_os = "linux")]
+                if mode == ResetMode::Hard {
+                    plan.files.reuse_identical_files(&source);
+                }
                 if !require_clean.is_empty() {
                     // An assume-unchanged promise must not authorize overwriting
                     // local edits when the target changes the staged object.

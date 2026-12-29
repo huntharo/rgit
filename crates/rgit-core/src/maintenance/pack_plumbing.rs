@@ -696,7 +696,7 @@ impl Repository {
     ) -> Result<EncodedPack, Error> {
         let mut data = Vec::new();
         let mut pack = self
-            .encode_pack(input, options, false, &mut data, MAX_BUFFERED_PACK)?
+            .encode_pack(input, options, false, &mut data, MAX_BUFFERED_PACK, true)?
             .ok_or(store::Error::Malformed("missing output pack"))?;
         pack.data = data;
         Ok(pack)
@@ -715,8 +715,14 @@ impl Repository {
         if let Some(base) = base {
             let (dir, _) = explicit(base)?;
             let mut file = StagedFile::new(&dir)?;
-            let Some(pack) =
-                self.encode_pack(input, options, non_empty, &mut file.writer, MAX_STREAM_PACK)?
+            let Some(pack) = self.encode_pack(
+                input,
+                options,
+                non_empty,
+                &mut file.writer,
+                MAX_STREAM_PACK,
+                true,
+            )?
             else {
                 return Ok(None);
             };
@@ -728,7 +734,14 @@ impl Repository {
             // escape to a caller, including when a later pack is corrupt.
             let temp = std::cell::OnceCell::new();
             let mut stream = Spool::new(&temp);
-            self.encode_pack(input, options, non_empty, &mut stream, MAX_STREAM_PACK)?;
+            self.encode_pack(
+                input,
+                options,
+                non_empty,
+                &mut stream,
+                MAX_STREAM_PACK,
+                false,
+            )?;
             stream.finish(output)?;
             Ok(None)
         }
@@ -741,6 +754,7 @@ impl Repository {
         non_empty: bool,
         output: &mut dyn Write,
         limit: u64,
+        build_index: bool,
     ) -> Result<Option<EncodedPack>, Error> {
         // PackWriter counts header and records. PackStream adds the digest.
         let records_end = record_limit(limit, self.object_hash())?;
@@ -809,6 +823,7 @@ impl Repository {
                         writer.with_limits(options.depth, options.window),
                         options.offset_limit,
                         reverse,
+                        build_index,
                     )?;
                     return Ok(Some(EncodedPack {
                         id: result.hash.into(),
@@ -869,6 +884,40 @@ impl Repository {
             return Ok(None);
         }
         let stream = PackStream::start(output, self.object_hash(), ids.len())?;
+        // Stdout needs neither a new index nor per-object output positions.
+        // Join whole verified packs only when every object appears once
+        // and no option requires changing the delta plan.
+        if !build_index
+            && options.all
+            && options.filter.is_none()
+            && !options.incremental
+            && !options.stdin_packs
+            && !options.cruft
+            && !options.no_reuse_delta
+            && !options.no_reuse_object
+            && !options.delta_islands
+            && !options.thin
+            && options.window.is_none()
+            && options.depth.is_none()
+            && let Some(chunks) = read.complete_pack_chunks(&ids, options.delta_base_offset)?
+        {
+            let mut stream = stream;
+            let mut end = 12u64;
+            for chunk in chunks {
+                end = end
+                    .checked_add(chunk.len() as u64)
+                    .filter(|&n| n <= records_end)
+                    .ok_or(store::Error::Limit("pack size"))?;
+                stream.write_all(&chunk)?;
+            }
+            return Ok(Some(EncodedPack {
+                id: stream.finish()?.into(),
+                data: Vec::new(),
+                index: Vec::new(),
+                mtimes: None,
+                reverse: None,
+            }));
+        }
         let mut writer = PackWriter::new(stream, records_end).with_compression(compression);
         if options.delta_islands {
             // A full record is independent of every other island. Do not
@@ -1095,9 +1144,11 @@ impl Repository {
         revisions: &[&BStr],
         options: &PackOptions,
     ) -> Result<Selection, Error> {
-        if options.filter.is_none()
+        let omit_blobs = matches!(options.filter, Some(ObjectFilter::BlobNone));
+        if (options.filter.is_none() || omit_blobs)
             && options.missing == MissingAction::Error
             && let Some(roots) = self.pack_roots(revisions, options.all)?
+            && (!omit_blobs || roots.negative.is_empty())
         {
             let db = self.inner.object_database()?;
             let bitmap = if !options.no_bitmap
@@ -1108,7 +1159,7 @@ impl Repository {
                     self.object_hash(),
                     &roots.positive,
                     &roots.negative,
-                    store::bitmap::Query::Pack,
+                    store::bitmap::Query::Pack { omit_blobs },
                 )? {
                 Some(objects)
             } else {
@@ -1128,7 +1179,7 @@ impl Repository {
                 let selected = if let Some(objects) = bitmap {
                     pack.bitmap_selection(objects)?
                 } else {
-                    pack.reachable(&roots.positive, &roots.negative, |object| {
+                    pack.reachable(&roots.positive, &roots.negative, omit_blobs, |object| {
                         links(self.object_hash(), object).map_err(boxed)
                     })?
                 };
@@ -1166,6 +1217,9 @@ impl Repository {
                     ObjectKind::Blob => {}
                 });
                 for (child, kind) in links(self.object_hash(), &object).map_err(boxed)? {
+                    if omit_blobs && object.kind == ObjectKind::Tree && kind == ObjectKind::Blob {
+                        continue;
+                    }
                     if selected.insert(child) && kind != ObjectKind::Blob {
                         pending.push((child, Some(kind)));
                     }
@@ -1297,7 +1351,11 @@ impl Repository {
         let pack = storage.objects.sub(b"pack")?;
         let old = pack.lstat(MIDX)?;
         let files = pack_files(&pack)?;
-        let rows = ReadSession::new(&storage.db).physical_pack_inventory(true)?;
+        let mut known = (options.bitmap
+            && storage.db.alternate_count() == 0
+            && storage.graph_policy()?.is_empty())
+        .then(store::bitmap::Inventory::default);
+        let rows = ReadSession::new(&storage.db).physical_inventory(true, known.as_mut())?;
         if rows.is_empty() {
             return Ok(false);
         }
@@ -1331,15 +1389,20 @@ impl Repository {
         let mut bitmap = None;
         // A bitmap needs a closed object set, which packs that borrow from
         // alternates cannot provide.
-        if options.bitmap && storage.db.alternate_count() == 0 && storage.graph_policy()?.is_empty()
-        {
+        if let Some(known) = known {
             let width = storage.hash.byte_len();
             let id = Oid::from_bytes(storage.hash, &data[data.len() - width..])?;
             let parsed = midx::Midx::parse(storage.hash, data.clone(), 96)?;
             let roots: Vec<_> = storage.refs()?.into_iter().map(|(id, _)| id).collect();
             if let Some(layout) = parsed.bitmap_layout(storage.hash, &pack, id)?
-                && let Some(bytes) =
-                    store::bitmap::encode(&storage.db, id, &layout, &roots, true, None)?
+                && let Some(bytes) = store::bitmap::encode(
+                    &storage.db,
+                    id,
+                    &layout,
+                    &roots,
+                    true,
+                    Some(store::bitmap::Known::Packed(known)),
+                )?
             {
                 let name = format!("multi-pack-index-{}.bitmap", ObjectId::from(id));
                 bitmap = Some((name.into_bytes(), bytes));
@@ -2320,6 +2383,7 @@ fn complete_pack_limits_include_the_trailer() -> Result<(), Box<dyn std::error::
             false,
             &mut output,
             limit,
+            true,
         )?;
         Ok::<_, Error>(output)
     };

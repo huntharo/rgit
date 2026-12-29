@@ -1,6 +1,7 @@
 //! Read references without decoding a table's logs, object map or index.
 //! [`file::decode`](super::file::decode) remains the complete decoder for
 //! updates, compaction and verification.
+use std::cmp::Ordering;
 use std::ops::Range;
 
 use rgit_kernel::{
@@ -8,7 +9,6 @@ use rgit_kernel::{
     reftable::{BlockKind, Header, MAX_BLOCK_SIZE, Sections, block_header, read_u24, read_varint},
 };
 
-#[cfg(test)]
 use super::RefValue;
 use super::{
     Anchor, DIR, Error, FormatError, Hash, LIST, Stack, read, reload_after, validate_stack,
@@ -17,15 +17,17 @@ use crate::store::{HashKind, refs::is_per_worktree};
 
 /// One consistent list of tables, oldest first.
 pub(crate) struct RefTables {
-    common: Vec<RefTable>,
+    pub(super) common: Vec<RefTable>,
     /// The private stack of a linked worktree. It owns `HEAD` and the
     /// per-worktree namespaces, and the common stack owns everything else.
     local: Option<Vec<RefTable>>,
 }
 
-struct RefTable {
-    bytes: Vec<u8>,
-    header: Header,
+pub(super) struct RefTable {
+    pub(super) name: Vec<u8>,
+    pub(super) bytes: Vec<u8>,
+    pub(super) header: Header,
+    pub(super) has_logs: bool,
     blocks: Vec<Span>,
 }
 
@@ -45,6 +47,19 @@ pub(crate) enum Found {
     Symbolic(Vec<u8>),
 }
 
+impl Found {
+    pub(crate) fn into_ref_value(self) -> RefValue {
+        match self {
+            Self::Deletion => RefValue::Deletion,
+            Self::Direct(oid, None) => RefValue::Direct(oid.as_bytes().to_vec()),
+            Self::Direct(oid, Some(peeled)) => {
+                RefValue::Peeled(oid.as_bytes().to_vec(), peeled.as_bytes().to_vec())
+            }
+            Self::Symbolic(target) => RefValue::Symbolic(target),
+        }
+    }
+}
+
 /// Live references in name order. Names share one buffer.
 #[derive(Default)]
 pub(crate) struct RefRows {
@@ -59,11 +74,10 @@ impl RefRows {
             .map(|(name, value)| (&self.names[name.clone()], value))
     }
 
-    pub(crate) fn get(&self, name: &[u8]) -> Option<&Found> {
-        self.rows
-            .binary_search_by(|(range, _)| self.names[range.clone()].cmp(name))
-            .ok()
-            .map(|row| &self.rows[row].1)
+    fn push(&mut self, name: &[u8], value: Found) {
+        let start = self.names.len();
+        self.names.extend_from_slice(name);
+        self.rows.push((start..self.names.len(), value));
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&[u8], &Found) -> bool) {
@@ -72,32 +86,55 @@ impl RefRows {
             .retain(|(range, value)| keep(&names[range.clone()], value));
     }
 
-    fn append(&mut self, other: Self) {
-        let base = self.names.len();
-        self.names.extend_from_slice(&other.names);
-        self.rows.extend(
-            other
-                .rows
-                .into_iter()
-                .map(|(name, value)| (name.start + base..name.end + base, value)),
-        );
-    }
-
-    /// Order by name. Rows were added oldest table first, so the last row
-    /// of equal names is the current one.
-    fn settle(&mut self) {
-        let names = &self.names;
-        let name = |row: &(Range<usize>, Found)| &names[row.0.clone()];
-        if !self.rows.is_sorted_by(|a, b| name(a) < name(b)) {
-            self.rows.sort_by(|a, b| name(a).cmp(name(b)));
-            self.rows.dedup_by(|later, kept| {
-                let same = name(later) == name(kept);
-                if same {
-                    std::mem::swap(later, kept);
+    fn merge_sorted(older: &Self, newer: &Self, drop_deletions: bool) -> Self {
+        let cap_rows = if drop_deletions {
+            older.rows.len().max(newer.rows.len())
+        } else {
+            older.rows.len() + newer.rows.len()
+        };
+        let mut out = Self {
+            names: Vec::with_capacity(older.names.len().max(newer.names.len())),
+            rows: Vec::with_capacity(cap_rows),
+        };
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < older.rows.len() && j < newer.rows.len() {
+            let (or, ov) = &older.rows[i];
+            let (nr, nv) = &newer.rows[j];
+            let oname = &older.names[or.clone()];
+            let nname = &newer.names[nr.clone()];
+            match oname.cmp(nname) {
+                Ordering::Less => {
+                    if !drop_deletions || *ov != Found::Deletion {
+                        out.push(oname, ov.clone());
+                    }
+                    i += 1;
                 }
-                same
-            });
+                Ordering::Greater => {
+                    if !drop_deletions || *nv != Found::Deletion {
+                        out.push(nname, nv.clone());
+                    }
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    if !drop_deletions || *nv != Found::Deletion {
+                        out.push(nname, nv.clone());
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
         }
+        for (r, v) in &older.rows[i..] {
+            if !drop_deletions || *v != Found::Deletion {
+                out.push(&older.names[r.clone()], v.clone());
+            }
+        }
+        for (r, v) in &newer.rows[j..] {
+            if !drop_deletions || *v != Found::Deletion {
+                out.push(&newer.names[r.clone()], v.clone());
+            }
+        }
+        out
     }
 }
 
@@ -127,12 +164,14 @@ impl<'a> Cursor<'a> {
 
 impl RefTable {
     /// Check the footer and frame each reference block.
-    fn open(bytes: Vec<u8>, hash: Hash) -> Result<Self, Error> {
+    fn open(name: Vec<u8>, bytes: Vec<u8>, hash: Hash) -> Result<Self, Error> {
         let (header, sections, end) = Sections::decode(&bytes)?;
         if header.hash != hash {
             return Err(FormatError::Hash.into());
         }
         let header_size = header.version.header_size();
+        let has_logs =
+            sections.logs != 0 || (end > header_size && bytes.get(header_size) == Some(&b'g'));
         let mut blocks = Vec::new();
         let mut start = 0;
         while start < end && end != header_size {
@@ -188,8 +227,10 @@ impl RefTable {
             return Err(FormatError::Position.into());
         }
         Ok(Self {
+            name,
             bytes,
             header,
+            has_logs,
             blocks,
         })
     }
@@ -202,6 +243,22 @@ impl RefTable {
         }
         let length = usize::try_from(input.varint()? >> 3).map_err(|_| FormatError::Overflow)?;
         input.take(length)
+    }
+
+    /// Return the record byte offset and whole key for restart `index`.
+    fn restart_key(&self, block: &Span, index: usize) -> Result<(usize, &[u8]), FormatError> {
+        let off = block.restarts.start + index * 3;
+        let at =
+            block.start + read_u24([self.bytes[off], self.bytes[off + 1], self.bytes[off + 2]]);
+        if at < block.records.start || at >= block.records.end {
+            return Err(FormatError::Restart);
+        }
+        let mut input = Cursor(&self.bytes[at..block.records.end]);
+        if input.varint()? != 0 {
+            return Err(FormatError::Restart);
+        }
+        let length = usize::try_from(input.varint()? >> 3).map_err(|_| FormatError::Overflow)?;
+        Ok((at, input.take(length)?))
     }
 
     /// The last block whose first key is not above `key`.
@@ -221,25 +278,59 @@ impl RefTable {
     /// Add the row named `from` if `exact`, or every row whose name starts
     /// with `from`.
     fn collect(&self, from: &[u8], exact: bool, out: &mut RefRows) -> Result<(), FormatError> {
+        if self.blocks.is_empty() {
+            return Ok(());
+        }
         let kind = match self.header.hash {
             Hash::Sha1 => HashKind::Sha1,
             Hash::Sha256 => HashKind::Sha256,
         };
         let oid = |bytes: &[u8]| Oid::from_bytes(kind, bytes).map_err(|_| FormatError::Value);
         let width = kind.byte_len();
-        let mut key: Vec<u8> = Vec::new();
-        for block in &self.blocks[self.block_for(from)?..] {
-            let mut restarts = self.bytes[block.restarts.clone()]
-                .as_chunks::<3>()
-                .0
+        let mut key: Vec<u8> = Vec::with_capacity(64);
+        let start_block = if from.is_empty() {
+            0
+        } else {
+            self.block_for(from)?
+        };
+        for (block_idx, block) in self.blocks[start_block..].iter().enumerate() {
+            let restart_chunks = self.bytes[block.restarts.clone()].as_chunks::<3>().0;
+            if restart_chunks.first().map(|&at| block.start + read_u24(at))
+                != Some(block.records.start)
+            {
+                return Err(FormatError::Restart);
+            }
+            // Binary-search the restart table in the first block when seeking to a
+            // non-empty key or prefix so point lookups decode at most one run.
+            let start_restart = if block_idx == 0 && !from.is_empty() && restart_chunks.len() > 1 {
+                let (mut low, mut high) = (0usize, restart_chunks.len());
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    let (_, rkey) = self.restart_key(block, mid)?;
+                    if rkey <= from {
+                        low = mid + 1;
+                    } else {
+                        high = mid;
+                    }
+                }
+                low.saturating_sub(1)
+            } else {
+                0
+            };
+            let start_offset = if start_restart == 0 {
+                block.records.start
+            } else {
+                self.restart_key(block, start_restart)?.0
+            };
+            let mut restarts = restart_chunks[start_restart..]
                 .iter()
                 .map(|&at| block.start + read_u24(at))
                 .peekable();
-            if restarts.peek() != Some(&block.records.start) {
-                return Err(FormatError::Restart);
-            }
-            let mut input = Cursor(&self.bytes[block.records.clone()]);
+            let mut input = Cursor(&self.bytes[start_offset..block.records.end]);
             let mut first = true;
+            if start_restart > 0 {
+                key.clear();
+            }
             while !input.0.is_empty() {
                 let at = block.records.end - input.0.len();
                 let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
@@ -292,9 +383,10 @@ impl RefTable {
                     _ => return Err(FormatError::Value),
                 };
                 if key == from || !exact && key.starts_with(from) {
-                    let start = out.names.len();
-                    out.names.extend_from_slice(&key);
-                    out.rows.push((start..out.names.len(), value));
+                    out.push(&key, value);
+                    if exact {
+                        return Ok(());
+                    }
                 } else if key.as_slice() > from {
                     return Ok(());
                 }
@@ -305,33 +397,267 @@ impl RefTable {
         }
         Ok(())
     }
+
+    /// Look up one exact key without allocating a [`RefRows`] buffer.
+    pub(super) fn find_exact(&self, target: &[u8]) -> Result<Option<Found>, FormatError> {
+        if self.blocks.is_empty() {
+            return Ok(None);
+        }
+        let kind = match self.header.hash {
+            Hash::Sha1 => HashKind::Sha1,
+            Hash::Sha256 => HashKind::Sha256,
+        };
+        let oid = |bytes: &[u8]| Oid::from_bytes(kind, bytes).map_err(|_| FormatError::Value);
+        let width = kind.byte_len();
+        let mut key: Vec<u8> = Vec::with_capacity(target.len().max(64));
+        let start_block = self.block_for(target)?;
+        for (block_idx, block) in self.blocks[start_block..].iter().enumerate() {
+            let restart_chunks = self.bytes[block.restarts.clone()].as_chunks::<3>().0;
+            if restart_chunks.first().map(|&at| block.start + read_u24(at))
+                != Some(block.records.start)
+            {
+                return Err(FormatError::Restart);
+            }
+            let start_restart = if block_idx == 0 && restart_chunks.len() > 1 {
+                let (mut low, mut high) = (0usize, restart_chunks.len());
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    let (_, rkey) = self.restart_key(block, mid)?;
+                    if rkey <= target {
+                        low = mid + 1;
+                    } else {
+                        high = mid;
+                    }
+                }
+                low.saturating_sub(1)
+            } else {
+                0
+            };
+            let start_offset = if start_restart == 0 {
+                block.records.start
+            } else {
+                self.restart_key(block, start_restart)?.0
+            };
+            let mut restarts = restart_chunks[start_restart..]
+                .iter()
+                .map(|&at| block.start + read_u24(at))
+                .peekable();
+            let mut input = Cursor(&self.bytes[start_offset..block.records.end]);
+            let mut first = true;
+            if start_restart > 0 {
+                key.clear();
+            }
+            while !input.0.is_empty() {
+                let at = block.records.end - input.0.len();
+                let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
+                if let Some(&restart) = restarts.peek() {
+                    if restart < at || (restart == at && shared != 0) {
+                        return Err(FormatError::Restart);
+                    }
+                    if restart == at {
+                        restarts.next();
+                    }
+                }
+                let packed = input.varint()?;
+                let length = usize::try_from(packed >> 3).map_err(|_| FormatError::Overflow)?;
+                let suffix = input.take(length)?;
+                if shared > if first { 0 } else { key.len() }
+                    || shared.saturating_add(length) > MAX_BLOCK_SIZE
+                {
+                    return Err(FormatError::Key);
+                }
+                let tail = key.get(shared..).ok_or(FormatError::Key)?;
+                if !key.is_empty() && tail >= suffix {
+                    return Err(FormatError::Order);
+                }
+                key.truncate(shared);
+                key.extend_from_slice(suffix);
+                if key.is_empty() || suffix.contains(&0) {
+                    return Err(FormatError::Key);
+                }
+                first = false;
+                let update = self
+                    .header
+                    .min
+                    .checked_add(input.varint()?)
+                    .ok_or(FormatError::UpdateRange)?;
+                if update > self.header.max {
+                    return Err(FormatError::UpdateRange);
+                }
+                let value = match packed & 7 {
+                    0 => Found::Deletion,
+                    1 => Found::Direct(oid(input.take(width)?)?, None),
+                    2 => Found::Direct(oid(input.take(width)?)?, Some(oid(input.take(width)?)?)),
+                    3 => {
+                        let target_ref = input.sized()?;
+                        if target_ref.is_empty() || target_ref.contains(&0) {
+                            return Err(FormatError::Key);
+                        }
+                        Found::Symbolic(target_ref.to_vec())
+                    }
+                    _ => return Err(FormatError::Value),
+                };
+                match key.as_slice().cmp(target) {
+                    Ordering::Equal => return Ok(Some(value)),
+                    Ordering::Greater => return Ok(None),
+                    Ordering::Less => {}
+                }
+            }
+            if restarts.next().is_some() {
+                return Err(FormatError::Restart);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Return whether this table contains any record (live or deletion) whose
+    /// key starts with `prefix`, without allocating a [`RefRows`] buffer.
+    fn has_prefix(&self, prefix: &[u8]) -> Result<bool, FormatError> {
+        if self.blocks.is_empty() {
+            return Ok(false);
+        }
+        let width = self.header.hash.width();
+        let mut key: Vec<u8> = Vec::with_capacity(prefix.len().max(64));
+        let start_block = self.block_for(prefix)?;
+        for (block_idx, block) in self.blocks[start_block..].iter().enumerate() {
+            let restart_chunks = self.bytes[block.restarts.clone()].as_chunks::<3>().0;
+            if restart_chunks.first().map(|&at| block.start + read_u24(at))
+                != Some(block.records.start)
+            {
+                return Err(FormatError::Restart);
+            }
+            let start_restart = if block_idx == 0 && !prefix.is_empty() && restart_chunks.len() > 1
+            {
+                let (mut low, mut high) = (0usize, restart_chunks.len());
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    let (_, rkey) = self.restart_key(block, mid)?;
+                    if rkey <= prefix {
+                        low = mid + 1;
+                    } else {
+                        high = mid;
+                    }
+                }
+                low.saturating_sub(1)
+            } else {
+                0
+            };
+            let start_offset = if start_restart == 0 {
+                block.records.start
+            } else {
+                self.restart_key(block, start_restart)?.0
+            };
+            let mut restarts = restart_chunks[start_restart..]
+                .iter()
+                .map(|&at| block.start + read_u24(at))
+                .peekable();
+            let mut input = Cursor(&self.bytes[start_offset..block.records.end]);
+            let mut first = true;
+            if start_restart > 0 {
+                key.clear();
+            }
+            while !input.0.is_empty() {
+                let at = block.records.end - input.0.len();
+                let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
+                if let Some(&restart) = restarts.peek() {
+                    if restart < at || (restart == at && shared != 0) {
+                        return Err(FormatError::Restart);
+                    }
+                    if restart == at {
+                        restarts.next();
+                    }
+                }
+                let packed = input.varint()?;
+                let length = usize::try_from(packed >> 3).map_err(|_| FormatError::Overflow)?;
+                let suffix = input.take(length)?;
+                if shared > if first { 0 } else { key.len() }
+                    || shared.saturating_add(length) > MAX_BLOCK_SIZE
+                {
+                    return Err(FormatError::Key);
+                }
+                let tail = key.get(shared..).ok_or(FormatError::Key)?;
+                if !key.is_empty() && tail >= suffix {
+                    return Err(FormatError::Order);
+                }
+                key.truncate(shared);
+                key.extend_from_slice(suffix);
+                if key.is_empty() || suffix.contains(&0) {
+                    return Err(FormatError::Key);
+                }
+                first = false;
+                let update = self
+                    .header
+                    .min
+                    .checked_add(input.varint()?)
+                    .ok_or(FormatError::UpdateRange)?;
+                if update > self.header.max {
+                    return Err(FormatError::UpdateRange);
+                }
+                match packed & 7 {
+                    0 => {}
+                    1 => {
+                        input.take(width)?;
+                    }
+                    2 => {
+                        input.take(width * 2)?;
+                    }
+                    3 => {
+                        let target_ref = input.sized()?;
+                        if target_ref.is_empty() || target_ref.contains(&0) {
+                            return Err(FormatError::Key);
+                        }
+                    }
+                    _ => return Err(FormatError::Value),
+                }
+                if key.starts_with(prefix) {
+                    return Ok(true);
+                }
+                if key.as_slice() > prefix {
+                    return Ok(false);
+                }
+            }
+            if restarts.next().is_some() {
+                return Err(FormatError::Restart);
+            }
+        }
+        Ok(false)
+    }
 }
 
-fn merged(tables: &[RefTable], prefixes: &[&[u8]]) -> Result<RefRows, Error> {
-    let mut rows = RefRows::default();
-    for table in tables {
-        for prefix in prefixes {
-            table.collect(prefix, false, &mut rows)?;
-        }
+fn merged(tables: &[RefTable], prefixes: &[&[u8]], drop_deletions: bool) -> Result<RefRows, Error> {
+    if tables.is_empty() {
+        return Ok(RefRows::default());
     }
-    rows.settle();
-    Ok(rows)
+    if tables.len() == 1 {
+        let mut rows = RefRows::default();
+        for prefix in prefixes {
+            tables[0].collect(prefix, false, &mut rows)?;
+        }
+        if drop_deletions {
+            rows.retain(|_, value| *value != Found::Deletion);
+        }
+        return Ok(rows);
+    }
+    // Balanced merges copy each row at most once per level. Tombstones
+    // must survive until the final merge, including in the newer half.
+    let (older, newer) = tables.split_at(tables.len() / 2);
+    let older = merged(older, prefixes, false)?;
+    let newer = merged(newer, prefixes, false)?;
+    Ok(RefRows::merge_sorted(&older, &newer, drop_deletions))
 }
 
 impl RefTables {
     /// Current references whose names start with one of `prefixes`, which
     /// are in order and do not contain one another.
     pub(crate) fn rows(&self, prefixes: &[&[u8]]) -> Result<RefRows, Error> {
-        let mut rows = merged(&self.common, prefixes)?;
-        if let Some(local) = &self.local {
-            rows.retain(|name, _| !is_per_worktree(name));
-            let mut private = merged(local, prefixes)?;
-            private.retain(|name, _| is_per_worktree(name));
-            rows.append(private);
-            rows.settle();
-        }
-        rows.retain(|_, value| *value != Found::Deletion);
-        Ok(rows)
+        let Some(local) = &self.local else {
+            return merged(&self.common, prefixes, true);
+        };
+        let mut rows = merged(&self.common, prefixes, false)?;
+        rows.retain(|name, _| !is_per_worktree(name));
+        let mut private = merged(local, prefixes, false)?;
+        private.retain(|name, _| is_per_worktree(name));
+        Ok(RefRows::merge_sorted(&rows, &private, true))
     }
 
     pub(crate) fn find(&self, name: &[u8]) -> Result<Option<Found>, Error> {
@@ -340,13 +666,56 @@ impl RefTables {
             _ => &self.common,
         };
         for table in tables.iter().rev() {
-            let mut rows = RefRows::default();
-            table.collect(name, true, &mut rows)?;
-            if let Some(found) = rows.get(name) {
-                return Ok((*found != Found::Deletion).then(|| found.clone()));
+            if let Some(found) = table.find_exact(name)? {
+                return Ok((found != Found::Deletion).then_some(found));
             }
         }
         Ok(None)
+    }
+
+    /// Return the first live reference strictly below `dir` (which ends in `/`).
+    pub(crate) fn first_live_under(&self, dir: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let mut any = false;
+        for table in &self.common {
+            if table.has_prefix(dir)? {
+                any = true;
+                break;
+            }
+        }
+        if !any && let Some(local) = &self.local {
+            for table in local {
+                if table.has_prefix(dir)? {
+                    any = true;
+                    break;
+                }
+            }
+        }
+        if !any {
+            return Ok(None);
+        }
+        let rows = self.rows(&[dir])?;
+        Ok(rows.iter().next().map(|(name, _)| name.to_vec()))
+    }
+
+    // A restart search can only prove absence in a sorted block. Validate
+    // the immutable bytes once before using point reads for write preconditions.
+    pub(crate) fn validate_for_update(&self) -> Result<(), Error> {
+        for layer in &self.common {
+            super::file::decode(&layer.bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_logs(&self) -> bool {
+        self.common.iter().any(|t| t.has_logs)
+            || self
+                .local
+                .as_ref()
+                .is_some_and(|local| local.iter().any(|t| t.has_logs))
+    }
+
+    pub(super) fn max_update(&self) -> u64 {
+        self.common.last().map_or(0, |table| table.header.max)
     }
 }
 
@@ -354,14 +723,14 @@ impl Stack {
     /// Every reference block of one snapshot of the stack. Rows are decoded
     /// on demand from bytes that no later publication can change.
     pub(crate) fn ref_tables(&self) -> Result<RefTables, Error> {
-        let common = self.physical_ref_tables()?;
+        let (_, common) = self.physical_ref_tables()?;
         let Some(local) = &self.local else {
             return Ok(RefTables {
                 common,
                 local: None,
             });
         };
-        let local = local.physical_ref_tables()?;
+        let (_, local) = local.physical_ref_tables()?;
         if common.is_empty() || local.is_empty() {
             return Err(Error::InvalidList);
         }
@@ -371,11 +740,26 @@ impl Stack {
         })
     }
 
-    fn physical_ref_tables(&self) -> Result<Vec<RefTable>, Error> {
+    /// Open the unlinked physical stack's ref tables alongside the exact
+    /// `tables.list` bytes that produced them.
+    pub(crate) fn ref_tables_with_list(&self) -> Result<(Vec<u8>, RefTables), Error> {
+        debug_assert!(self.local.is_none());
+        let (list, common) = self.physical_ref_tables()?;
+        Ok((
+            list,
+            RefTables {
+                common,
+                local: None,
+            },
+        ))
+    }
+
+    pub(super) fn physical_ref_tables(&self) -> Result<(Vec<u8>, Vec<RefTable>), Error> {
         let dir = self.git.sub(DIR)?;
         let mut list = read(&dir, LIST)?;
         for _ in 0..16 {
             match self.open_ref_tables(&dir, &list) {
+                Ok(tables) => return Ok((list, tables)),
                 Err(error) if reload_after(&error) => {
                     let next = read(&dir, LIST)?;
                     if next == list {
@@ -383,7 +767,7 @@ impl Stack {
                     }
                     list = next;
                 }
-                result => return result,
+                Err(error) => return Err(error),
             }
         }
         Err(Error::ChangedStack)
@@ -392,7 +776,11 @@ impl Stack {
     fn open_ref_tables(&self, dir: &Anchor, list: &[u8]) -> Result<Vec<RefTable>, Error> {
         let mut tables = Vec::new();
         for name in super::table_names(list)? {
-            tables.push(RefTable::open(super::read_table(dir, name)?, self.hash)?);
+            tables.push(RefTable::open(
+                name.to_vec(),
+                super::read_table(dir, name)?,
+                self.hash,
+            )?);
         }
         validate_stack(tables.iter().map(|table| table.header))?;
         Ok(tables)
@@ -422,7 +810,7 @@ mod tests {
         }
     }
 
-    /// Random stacks of one to four tables with small and large blocks. The
+    /// Random stacks of up to 64 tables with small and large blocks. The
     /// complete decoder and merge are the oracle for listings and lookups.
     #[test]
     fn scans_agree_with_the_complete_decoder() -> Result<(), Error> {
@@ -443,7 +831,12 @@ mod tests {
                 .map(String::into_bytes)
                 .collect();
             let mut list = String::new();
-            for update in 1..=1 + next(&mut state) as u64 % 4 {
+            let layers = if seed == 0 {
+                64
+            } else {
+                1 + next(&mut state) as u64 % 4
+            };
+            for update in 1..=layers {
                 let keep = 1 + next(&mut state) % 4;
                 let mut refs: Vec<Entry> = Vec::new();
                 for key in &universe {
@@ -531,6 +924,58 @@ mod tests {
     /// Any flipped byte in a reference block gives an error or rows, never a
     /// panic, and truncation is always an error.
     #[test]
+    fn write_preimage_rejects_unordered_keys_and_replans_a_stale_list() -> Result<(), Error> {
+        let tmp = tempfile::tempdir().map_err(crate::Error::from)?;
+        let dir = tmp.path().join("reftable");
+        std::fs::create_dir(&dir).map_err(crate::Error::from)?;
+        std::fs::write(dir.join("tables.list"), b"").map_err(crate::Error::from)?;
+        let stack = Stack::open(tmp.path(), Hash::Sha1)?;
+        let change = |name: &[u8]| crate::reftable::Change {
+            name: name.to_vec(),
+            expected: None,
+            value: RefValue::Direct(vec![1; 20]),
+        };
+        let (list, tables) = stack.ref_tables_with_list()?;
+        stack.update(
+            &[
+                change(b"refs/heads/a"),
+                change(b"refs/heads/y"),
+                change(b"refs/heads/z"),
+            ],
+            &[],
+        )?;
+        let mut called = false;
+        stack.update_scripting_observed(
+            &list,
+            &tables,
+            &[change(b"refs/heads/b")],
+            &[],
+            &[],
+            || {
+                called = true;
+                Ok(())
+            },
+        )?;
+        assert!(called);
+        let mut current = stack.ref_tables()?;
+        assert_eq!(current.rows(&[b"refs/heads/"])?.iter().count(), 4);
+        current.validate_for_update()?;
+        // Only the variable suffix bytes of these two non-restart keys differ.
+        let bytes = &mut current.common[0].bytes;
+        let y = bytes
+            .iter()
+            .position(|&b| b == b'y')
+            .ok_or(FormatError::Key)?;
+        let z = bytes
+            .iter()
+            .position(|&b| b == b'z')
+            .ok_or(FormatError::Key)?;
+        bytes.swap(y, z);
+        assert!(current.validate_for_update().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn damaged_tables_never_panic() -> Result<(), Error> {
         let refs = (0..40)
             .map(|n| Entry {
@@ -554,11 +999,11 @@ mod tests {
             for bit in 0..8 {
                 let mut bad = bytes.clone();
                 bad[at] ^= 1 << bit;
-                let result = RefTable::open(bad, Hash::Sha1)
-                    .and_then(|table| merged(&[table], &[b""]).map(|rows| rows.rows.len()));
+                let result = RefTable::open(b"bad.ref".to_vec(), bad, Hash::Sha1)
+                    .and_then(|table| merged(&[table], &[b""], false).map(|rows| rows.rows.len()));
                 refused += usize::from(result.is_err());
             }
-            assert!(RefTable::open(bytes[..at].to_vec(), Hash::Sha1).is_err());
+            assert!(RefTable::open(b"bad.ref".to_vec(), bytes[..at].to_vec(), Hash::Sha1).is_err());
         }
         assert!(refused > bytes.len(), "{refused}");
         Ok(())

@@ -324,6 +324,19 @@ fn ls_tree(
         &paths,
         depth,
     )?;
+    // Resolve large sets of prefixes in pack-index order. The session
+    // retains the results while output stays in tree order.
+    if let Some(session) = &mut abbreviations
+        && walk.rows.len() >= 4096
+        && fields.iter().any(|field| matches!(field, FileField::Name))
+    {
+        let mut ids: Vec<_> = walk.rows.iter().map(|row| row.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            session.diff_id(id)?;
+        }
+    }
     for row in walk.rows {
         for field in &fields {
             match field {

@@ -725,25 +725,19 @@ impl Repository {
                     TreeMode::Gitlink => ObjectKind::Commit,
                     TreeMode::File | TreeMode::Executable | TreeMode::Symlink => ObjectKind::Blob,
                 };
-                let size = if opts.long && kind == ObjectKind::Blob {
-                    match objects.read(id.into()) {
-                        Ok((_, bytes)) => Some(bytes.len()),
-                        Err(Error::MissingObject(_)) => None,
-                        Err(error) => return Err(error),
-                    }
-                } else {
-                    None
-                };
                 rows.push(TreeListing {
                     path: path.clone(),
                     mode: tree_mode_bits(mode),
                     kind,
                     id: id.into(),
-                    size,
+                    size: None,
                 });
             }
             if descend {
                 if depth >= max_depth {
+                    if opts.long {
+                        fill_tree_sizes(&mut objects, &mut rows)?;
+                    }
                     return Ok(TreeWalk {
                         rows,
                         depth_exceeded: true,
@@ -759,11 +753,50 @@ impl Repository {
                 load(&path, depth + 1, &data, &mut pending)?;
             }
         }
+        if opts.long {
+            fill_tree_sizes(&mut objects, &mut rows)?;
+        }
         Ok(TreeWalk {
             rows,
             depth_exceeded: false,
         })
     }
+}
+
+/// Probe only the selected leaves. Group large listings by ID for pack
+/// index locality, then restore the original traversal order for output.
+fn fill_tree_sizes(objects: &mut InspectionObjects, rows: &mut [TreeListing]) -> Result<(), Error> {
+    let mut headers = crate::inspection::IdMap::default();
+    if rows.len() >= 4096 {
+        let mut ids: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == ObjectKind::Blob)
+            .map(|row| row.id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        // A missing blob is a per-entry BAD field. Retry unfilled slots
+        // individually so the other headers still reach the listing.
+        match objects.batch_headers(&ids, &mut headers) {
+            Ok(()) | Err(Error::MissingObject(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    for row in rows.iter_mut().filter(|row| row.kind == ObjectKind::Blob) {
+        let size = match headers.get(&row.id) {
+            Some((_, size)) => *size,
+            None => match objects.header(row.id) {
+                Ok((_, size)) => size,
+                Err(Error::MissingObject(_)) => continue,
+                Err(error) => return Err(error),
+            },
+        };
+        row.size = Some(
+            usize::try_from(size)
+                .map_err(|_| Error::UnsupportedCapability("ls-tree object size"))?,
+        );
+    }
+    Ok(())
 }
 
 fn cached_tag(entry: &IndexEntry) -> u8 {

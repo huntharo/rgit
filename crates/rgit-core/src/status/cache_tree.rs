@@ -161,7 +161,7 @@ impl<'a> CacheTree<'a> {
         Ok(out)
     }
 
-    fn from_rows(
+    pub(super) fn from_rows(
         entries: impl Iterator<Item = crate::store::index::EntryRef<'a>>,
         hash: HashKind,
     ) -> Result<Self, Error> {
@@ -237,7 +237,13 @@ impl<'a> CacheTree<'a> {
         let mut count = 0;
         for (position, entry) in entries.enumerate() {
             count += 1;
-            let path = entry.path;
+            // Sparse directories are already trees. Their trailing slash
+            // belongs to the index sort key, not the tree record.
+            let path = if entry.mode == 0o040000 {
+                entry.path.strip_suffix(b"/").unwrap_or(entry.path)
+            } else {
+                entry.path
+            };
             let (directory, name) = match path.iter().rposition(|&byte| byte == b'/') {
                 Some(slash) => (&path[..slash], &path[slash + 1..]),
                 None => (&path[..0], path),
@@ -275,6 +281,7 @@ impl<'a> CacheTree<'a> {
                 break;
             };
             let mode: &[u8] = match entry.mode {
+                0o040000 if entry.skip_worktree && entry.path.ends_with(b"/") => b"40000",
                 0o100644 => b"100644",
                 0o100755 => b"100755",
                 0o120000 => b"120000",
@@ -317,6 +324,13 @@ pub(crate) struct HeadView {
 }
 
 impl HeadView {
+    pub(super) fn shared_index(len: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            shared: vec![(0, len)],
+        }
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             entries: Vec::new(),
@@ -370,8 +384,12 @@ pub(crate) fn head_view(
 ) -> Result<HeadView, Error> {
     let mut view = HeadView::empty();
     let root_node = cache.filter(|cache| !cache.nodes.is_empty()).map(|_| 0);
-    let mut pending = vec![(Vec::new(), root, root_node)];
-    while let Some((directory, id, node)) = pending.pop() {
+    let mut pending = vec![(Vec::new(), root, root_node, 0)];
+    let mut visited = 0u32;
+    while let Some((directory, id, node, depth)) = pending.pop() {
+        if depth >= 128 {
+            return Err(Error::UnsupportedCapability("tree plumbing depth limit"));
+        }
         if let (Some(cache), Some(node)) = (cache, node)
             && let Some(range) = shared_range(cache, node, &directory, id, index)
             && !objects.is_replaced(id)?
@@ -391,6 +409,9 @@ pub(crate) fn head_view(
             _ => Vec::new(),
         };
         for row in decode_tree(&data, hash)? {
+            visited = visited
+                .checked_add(1)
+                .ok_or(Error::UnsupportedCapability("tree plumbing entry limit"))?;
             let path = crate::status::join(&directory, row.name);
             validate_path(&path)?;
             if row.mode == tree::TreeMode::Tree {
@@ -399,7 +420,7 @@ pub(crate) fn head_view(
                     .ok()
                     .and_then(|found| children.get(found))
                     .map(|&(_, child)| child);
-                pending.push((path, row.oid.into(), child));
+                pending.push((path, row.oid.into(), child, depth + 1));
             } else {
                 view.entries.push(IndexEntry {
                     path,

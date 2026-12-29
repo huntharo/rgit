@@ -336,15 +336,36 @@ impl Repository {
         objects: &mut crate::inspection::InspectionObjects,
     ) -> Result<bool, Error> {
         let mut entries: Vec<u32> = seeds.iter().map(|&(pos, _)| pos).collect();
-        entries.sort_unstable();
+        // Split graph layers are each sorted independently. Sort across
+        // layers too so a wide unindexed frontier needs no linear ID scans.
+        graph.sort_by_id(&mut entries);
         entries.dedup();
         let ids: Vec<_> = entries.iter().map(|&pos| graph.id(pos)).collect();
         objects.visit_commits(&ids, |id, data| {
-            let Some(at) = ids.iter().position(|&entry| entry == id) else {
+            let Ok(at) = ids.binary_search_by(|entry| entry.as_bytes().cmp(id.as_bytes())) else {
                 return Ok(false);
             };
             crate::rev_list::row_matches(graph, self.object_hash(), entries[at], data)
         })
+    }
+
+    // Full IDs already present in the graph are checked against their
+    // objects by entries_match. Avoid peeling them in another pack catalog.
+    // A tag ID, uncovered commit or unusable graph needs ordinary resolution.
+    fn indexed_bases(
+        &self,
+        left: &BStr,
+        right: &BStr,
+        limits: GraphLimits,
+        order: BaseOrder,
+    ) -> Result<Option<Vec<ObjectId>>, Error> {
+        let (Ok(a), Ok(b)) = (ObjectId::from_hex(left), ObjectId::from_hex(right)) else {
+            return Ok(None);
+        };
+        if a.kind() != self.object_hash() || b.kind() != self.object_hash() {
+            return Ok(None);
+        }
+        self.try_paint(&[a, b], limits, order, true)
     }
 
     fn painted_bases(
@@ -352,6 +373,16 @@ impl Repository {
         roots: &[ObjectId],
         limits: GraphLimits,
         order: BaseOrder,
+    ) -> Result<Option<Vec<ObjectId>>, Error> {
+        self.try_paint(roots, limits, order, false)
+    }
+
+    fn try_paint(
+        &self,
+        roots: &[ObjectId],
+        limits: GraphLimits,
+        order: BaseOrder,
+        indexed_only: bool,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         let common = self.common_anchor()?;
         if roots.len() < 2
@@ -368,18 +399,30 @@ impl Repository {
                     | crate::store::Error::Checksum(_)
             )
         };
+        let fallback = || {
+            if indexed_only {
+                Ok(None)
+            } else {
+                self.painted_bases_odb(&common, roots, limits)
+            }
+        };
         if self.config_bool("core.commitgraph")? == Some(false) {
-            return self.painted_bases_odb(&common, roots, limits);
+            return fallback();
         }
         match WalkGraph::with_query(
             &common.sub(b"objects")?,
             self.object_hash(),
             &[],
-            |graph, _| self.paint_graph(graph, roots, limits, &common, order),
+            |graph, _| {
+                if indexed_only && roots.iter().any(|id| graph.position(id.oid()).is_none()) {
+                    return Ok(None);
+                }
+                self.paint_graph(graph, roots, limits, &common, order)
+            },
         ) {
             Ok(Some(walked)) => walked,
-            Ok(None) => self.painted_bases_odb(&common, roots, limits),
-            Err(error) if distrusted(&error) => self.painted_bases_odb(&common, roots, limits),
+            Ok(None) => fallback(),
+            Err(error) if distrusted(&error) => fallback(),
             Err(error) => Err(error.into()),
         }
     }
@@ -916,6 +959,9 @@ impl Repository {
         right: &BStr,
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
+        if let Some(bases) = self.indexed_bases(left, right, limits, BaseOrder::ByDate)? {
+            return Ok(bases);
+        }
         let roots = self.commit_ids(&[left, right])?;
         if let Some(bases) = self.painted_bases(&roots, limits, BaseOrder::ByDate)? {
             return Ok(bases);
@@ -1170,6 +1216,9 @@ impl Repository {
         right: &BStr,
         limits: GraphLimits,
     ) -> Result<Option<ObjectId>, Error> {
+        if let Some(bases) = self.indexed_bases(left, right, limits, BaseOrder::FirstPainted)? {
+            return Ok(bases.into_iter().next());
+        }
         let roots = self.commit_ids(&[left, right])?;
         let bases =
             if let Some(bases) = self.painted_bases(&roots, limits, BaseOrder::FirstPainted)? {
@@ -1190,6 +1239,9 @@ impl Repository {
         others: &[&BStr],
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
+        if let [right] = others {
+            return self.merge_bases(first, right, limits);
+        }
         let mut revisions = Vec::with_capacity(1 + others.len());
         revisions.push(first);
         revisions.extend_from_slice(others);

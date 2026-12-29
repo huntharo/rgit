@@ -233,3 +233,49 @@ fn merge_preserves_winners_and_tombstones() -> Result<(), Error> {
     assert_eq!(geometric_suffix(&[800, 200, 100, 40]), None);
     Ok(())
 }
+
+#[test]
+fn footer_objects_zero_allows_valid_object_id_len_and_rejects_invalid() -> Result<(), Error> {
+    for (hash, max_id_len) in [(Hash::Sha1, 20u8), (Hash::Sha256, 31u8)] {
+        let header = Header::unaligned(hash, 1, 2);
+        // C Git writes a non-zero `object_id_len` (commonly 2) even when
+        // `objects == 0` on multi-block tombstone-only or symbolic-only tables.
+        for valid in [0u8, 2, 4, max_id_len] {
+            let sections = Sections {
+                object_id_len: valid,
+                ..Sections::default()
+            };
+            let mut bytes = header.encode()?;
+            bytes.extend_from_slice(&sections.encode(header)?);
+            let (decoded_header, decoded_sections, end) = Sections::decode(&bytes)?;
+            assert_eq!(decoded_header, header);
+            assert_eq!(decoded_sections, sections);
+            assert_eq!(end, header.version.header_size());
+        }
+        // Still reject invalid `object_id_len` (1 or exceeding hash width / 5-bit range)
+        // and non-zero `object_index` when `objects == 0`.
+        for invalid in [1u8, max_id_len + 1, 32] {
+            let sections = Sections {
+                object_id_len: invalid,
+                ..Sections::default()
+            };
+            assert_eq!(sections.encode(header), Err(Error::Position));
+        }
+        let bad_index = Sections {
+            object_id_len: 2,
+            object_index: header.version.header_size() as u64,
+            ..Sections::default()
+        };
+        assert_eq!(bad_index.encode(header), Err(Error::Position));
+        // Non-zero `objects` still strictly requires `object_id_len` in `2..=max_id_len`.
+        for invalid in [0u8, 1, max_id_len + 1, 32] {
+            let sections = Sections {
+                objects: header.version.header_size() as u64,
+                object_id_len: invalid,
+                ..Sections::default()
+            };
+            assert_eq!(sections.encode(header), Err(Error::Position));
+        }
+    }
+    Ok(())
+}

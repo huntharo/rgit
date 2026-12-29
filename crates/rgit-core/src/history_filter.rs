@@ -2598,7 +2598,18 @@ impl Repository {
             .copied()
             .filter(|&pos| (pos as usize) < rows.len())
             .collect();
-        if !starts.is_empty() {
+        if limited && let [start] = starts.as_slice() {
+            // Reuse the path walk's pack catalog. A listed tip has already
+            // passed the row check. For a skipped tip, checking one commit
+            // is cheaper than scanning the index again for its presence.
+            if entries
+                .first()
+                .is_none_or(|entry| entry.id != walker.graph.id(*start))
+                && walker.commit(*start)?.is_none()
+            {
+                return Ok(None);
+            }
+        } else if !starts.is_empty() {
             let db = self.inner.object_database()?;
             if !db.covers_graph_positions(rows, &starts)? {
                 return Ok(None);

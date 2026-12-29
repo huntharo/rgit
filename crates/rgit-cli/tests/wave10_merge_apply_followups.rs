@@ -8,6 +8,9 @@ fn branches(hash: &str, write: impl Fn(&Path, usize) -> Result) -> Result<tempfi
     let root = dir.path();
     git(root, &["init", "-qb", "main", "--object-format", hash])?;
     git(root, &["config", "core.autocrlf", "false"])?;
+    // The crash oracle compares every pre-existing lock. A detached Git
+    // maintenance job could release objects/maintenance.lock between reads.
+    git(root, &["config", "maintenance.auto", "false"])?;
     for (i, name) in ["main", "left", "right"].into_iter().enumerate() {
         if i != 0 {
             git(root, &["switch", "-qc", name, "main"])?;

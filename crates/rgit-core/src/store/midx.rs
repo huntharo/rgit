@@ -538,6 +538,31 @@ impl Midx {
         Ok(())
     }
 
+    /// In a disjoint pack set the MIDX OID table is an interleaving
+    /// of the physical indexes. Compare every name and offset in one
+    /// forward pass, retaining just one cursor per pack.
+    pub(super) fn validate_disjoint(
+        &self,
+        hash: HashKind,
+        indexes: &[&super::pack::Index],
+    ) -> Result<(), Error> {
+        let mut cursors: Vec<_> = indexes.iter().map(|index| index.rows()).collect();
+        for (row, bytes) in self.raw[self.oids.clone()]
+            .chunks_exact(hash.byte_len())
+            .enumerate()
+        {
+            let (slot, offset) = self.location(row)?;
+            let physical = cursors.get_mut(slot).and_then(Iterator::next).transpose()?;
+            if physical != Some((Oid::from_bytes(hash, bytes)?, offset)) {
+                return Err(Error::Malformed("MIDX disagrees with pack index"));
+            }
+        }
+        if cursors.iter_mut().any(|rows| rows.next().is_some()) {
+            return Err(Error::Malformed("object absent from MIDX"));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_inventory(
         &self,
         hash: HashKind,

@@ -231,6 +231,10 @@ pub struct DiffTreeArgs {
 #[derive(Args)]
 #[group(skip)]
 struct DiffTreeMode {
+    #[arg(long)]
+    shortstat: bool,
+    #[arg(long)]
+    summary: bool,
     #[command(flatten)]
     filter: crate::diff_cli::DiffFilterArgs,
     #[arg(short = 'r')]
@@ -988,7 +992,7 @@ fn diff_pairs(repo: &Repository, args: &DiffOutput, out: &mut impl Write) -> Res
     if args.format.patch
         || !(args.summary.raw || args.summary.name_only || args.summary.name_status || args.stats())
     {
-        render_pairs(repo, &rows, args, false, out)?;
+        out.write_all(&render_pairs(repo, &rows, args, false, false)?.patch)?;
     } else {
         print_diff_output(repo, rows, args, out)?;
     }
@@ -1000,9 +1004,10 @@ fn render_pairs(
     rows: &[RawDiff],
     output: &DiffOutput,
     reverse: bool,
-    out: &mut impl Write,
-) -> Result<()> {
+    stats: bool,
+) -> Result<CommitDiff> {
     let content = rgit_core::diff_options::ContentDiff {
+        auto_abbrev: output.format.abbrev.is_none(),
         abbreviation: Some(output.format.abbrev.unwrap_or(7)),
         prefixes: output.format.prefixes.resolve([b"a/", b"b/"])?,
         reverse_prefixes: reverse,
@@ -1010,9 +1015,13 @@ fn render_pairs(
             .then_some(output.format.indent_heuristic),
         ..Default::default()
     };
-    let diff = repo.pair_diff(rows, rgit_core::log_show::HistoryDiff::Patch, content)?;
-    out.write_all(&diff.patch)?;
-    Ok(())
+    use rgit_core::log_show::HistoryDiff;
+    let style = if stats {
+        HistoryDiff::StatPatch
+    } else {
+        HistoryDiff::Patch
+    };
+    Ok(repo.pair_diff(rows, style, content)?)
 }
 
 fn print_patch(
@@ -1036,6 +1045,7 @@ fn print_patch(
         order: Default::default(),
         content: rgit_core::diff_options::ContentDiff {
             prefixes: output.format.prefixes.resolve([b"a/", b"b/"])?,
+            auto_abbrev: output.format.abbrev.is_none(),
             abbreviation: Some(output.format.abbrev.unwrap_or(7)),
             indent_heuristic: (output.format.indent_heuristic || output.format.no_indent_heuristic)
                 .then_some(output.format.indent_heuristic),
@@ -1247,8 +1257,15 @@ fn diff_tree(
             || args.input.show_trees
             || args.input.find_object.is_some()
             || args.output.format.max_depth.is_some()
-            || args.output.format.patch,
-        stats: args.output.stats() && !args.status.quiet,
+            || args.output.format.patch
+            || args.mode.summary,
+        // Patch rendering computes its own statistics from the same blobs.
+        stats: (args.output.stats() || args.mode.shortstat)
+            && (!args.output.format.patch
+                || args.mode.remerge_diff
+                || args.input.cc
+                || args.input.combined)
+            && !args.status.quiet,
         root: args.mode.root,
         // Quiet comparison tests the original add/delete pairs even with -M.
         renames: args.mode.rename.filter(|_| !args.status.quiet),
@@ -1268,6 +1285,9 @@ fn diff_tree(
     };
     let tree =
         |input: TreeDiffInput<'_>| -> Result<TreeDiff> { Ok(repo.diff_tree(input, &options)?) };
+    if args.mode.remerge_diff && (args.mode.shortstat || args.mode.summary) {
+        return Err("diff-tree --shortstat and --summary are unsupported for remerge diffs".into());
+    }
     if args.input.combined || args.input.cc || args.input.format.is_some() {
         let [commit] = args.input.revisions.as_slice() else {
             return Err("combined or formatted diff-tree requires one commit".into());
@@ -1275,6 +1295,11 @@ fn diff_tree(
         let rev = os_bytes(commit)?;
         let parents = repo.commit_parents(rev)?;
         let combined = (args.input.combined || args.input.cc) && parents.len() > 1;
+        if combined && (args.mode.shortstat || args.mode.summary) {
+            return Err(
+                "diff-tree --shortstat and --summary are unsupported for combined merges".into(),
+            );
+        }
         let mut listing = Vec::new();
         let changed = if combined && args.status.quiet {
             // The combined plumbing header survives --quiet, the records do not.
@@ -1312,7 +1337,13 @@ fn diff_tree(
                     )?;
                     if !header.is_empty() {
                         out.write_all(&header)?;
-                        out.write_all(b"\n")?;
+                        if template != "oneline" {
+                            if args.output.summary.stat && args.output.format.patch {
+                                out.write_all(b"---\n")?;
+                            } else {
+                                out.write_all(b"\n")?;
+                            }
+                        }
                     }
                 } else {
                     write!(out, "{}", repo.resolve(rev)?)?;
@@ -1453,18 +1484,58 @@ fn print_tree(
         out.write_all(terminator(args.output.summary.nul && !explicit_trees))?;
     }
     let changed = !diff.rows.is_empty();
-    if !args.status.quiet {
-        if args.output.format.patch
-            || args.input.cc
-                && !args.output.stats()
-                && !args.output.summary.raw
-                && !args.output.summary.name_only
-                && !args.output.summary.name_status
-        {
-            render_pairs(repo, &diff.rows, &args.output, args.mode.reverse, out)?;
-        } else {
-            print_diff_output(repo, diff.rows, &args.output, out)?;
+    if changed && !args.status.quiet {
+        let summary = &args.output.summary;
+        if summary.name_only || summary.name_status {
+            print_diff(repo, &diff.rows, &args.output, out)?;
+            return Ok(changed);
         }
+        let stats = args.output.stats() || args.mode.shortstat;
+        let patch = args.output.format.patch
+            || args.input.cc && !stats && !summary.raw && !args.mode.summary;
+        if !patch && !args.mode.summary && !args.mode.shortstat {
+            print_diff_output(repo, diff.rows, &args.output, out)?;
+            return Ok(changed);
+        }
+        let mut prefix = Vec::new();
+        if summary.raw {
+            print_diff(repo, &diff.rows, &args.output, &mut prefix)?;
+        }
+        let mut rendered = if patch {
+            render_pairs(repo, &diff.rows, &args.output, args.mode.reverse, stats)?
+        } else {
+            CommitDiff {
+                stats: diff
+                    .rows
+                    .iter()
+                    .filter_map(|row| row.stat.clone())
+                    .collect(),
+                ..Default::default()
+            }
+        };
+        let patch_bytes = std::mem::take(&mut rendered.patch);
+        if summary.numstat {
+            for stat in &rendered.stats {
+                crate::pretty::numstat_counts(&mut prefix, stat)?;
+                numstat_path(&mut prefix, stat.from.as_deref(), &stat.path, summary.nul)?;
+            }
+        }
+        if summary.stat {
+            crate::pretty::diff(&mut prefix, &rendered)?;
+        }
+        if args.mode.shortstat {
+            crate::pretty::shortstat(&mut prefix, &rendered.stats)?;
+        }
+        if args.mode.summary {
+            crate::diff_cli::write_summary(&mut prefix, &diff.rows)?;
+        }
+        if !prefix.is_empty() {
+            out.write_all(&prefix)?;
+            if !patch_bytes.is_empty() {
+                out.write_all(terminator(summary.nul))?;
+            }
+        }
+        out.write_all(&patch_bytes)?;
     }
     Ok(changed)
 }

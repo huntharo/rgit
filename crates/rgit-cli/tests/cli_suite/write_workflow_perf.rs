@@ -585,14 +585,35 @@ fn add_retains_untouched_cache_tree_across_two_edits() -> Result {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn narrow_add_bounds_rss_on_long_index_paths() -> Result {
+    // Linux debug builds can fault in several MiB more executable pages
+    // as the binary warms up. Bracket the series with the same edit and
+    // one unrelated row to separate that fixed cost from index growth.
+    let control = || -> Result<u64> {
+        if cfg!(all(target_os = "linux", debug_assertions)) {
+            Ok(long_path_rss(1)?.0)
+        } else {
+            Ok(32 * 1024)
+        }
+    };
+    let before = control()?;
+    let mut samples = Vec::new();
     for n in [8192, 16384, 32768] {
-        long_path_rss(n)?;
+        let (peak, image) = long_path_rss(n)?;
+        samples.push((n, peak, image));
+    }
+    let fixed_kib = before.max(control()?);
+    for (n, peak, image) in samples {
+        let growth_kib = (2 * image).div_ceil(1 << 20) * 1024;
+        assert!(
+            peak < fixed_kib + growth_kib,
+            "{n} paths: {peak} KiB, control {fixed_kib} KiB, two-image budget {growth_kib} KiB"
+        );
     }
     Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn long_path_rss(n: usize) -> Result {
+fn long_path_rss(n: usize) -> Result<(u64, u64)> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     git(root, &["init", "-qb", "main"])?;
@@ -614,18 +635,9 @@ fn long_path_rss(n: usize) -> Result {
     );
     fs::write(root.join("file"), b"updated")?;
     let image = fs::metadata(root.join(".git/index"))?.len();
-    // Ubuntu's debug CLI peaks around 40–45 MiB even on small inputs.
-    // Budget that fixed cost separately from the two index images.
-    let fixed_mib = if cfg!(all(target_os = "linux", debug_assertions)) {
-        48
-    } else {
-        32
-    };
-    assert_rss_below(
-        root,
-        &["add", "file"],
-        (fixed_mib + (2 * image).div_ceil(1 << 20)).min(64),
-    )?;
+    let peak = peak_rss_kib(root, &["add", "file"])?;
+    assert!((1..64 * 1024).contains(&peak), "{n} paths: {peak} KiB");
+    assert_eq!(git(root, &["show", ":file"])?.stdout, b"updated");
     // Repeat with a cache tree. Only the selected record needs encoding,
     // even if the first add and this one share an mtime second.
     git(root, &["write-tree"])?;
@@ -640,7 +652,7 @@ fn long_path_rss(n: usize) -> Result {
         id.as_bytes()
     );
     assert_eq!(git(root, &["show", ":file"])?.stdout, b"again");
-    Ok(())
+    Ok((peak, image))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

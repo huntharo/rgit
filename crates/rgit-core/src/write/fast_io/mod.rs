@@ -185,11 +185,27 @@ fn path(input: &[u8], last: bool) -> Result<(Vec<u8>, &[u8]), Error> {
     Ok((path, rest))
 }
 
-fn write_path(out: &mut impl Write, path: &[u8]) -> Result<(), Error> {
+fn write_path(out: &mut impl Write, path: &[u8], force_quote: bool) -> Result<(), Error> {
+    if !force_quote
+        && path
+            .iter()
+            .all(|&byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\'))
+    {
+        out.write_all(path)?;
+        out.write_all(b"\n")?;
+        return Ok(());
+    }
     out.write_all(b"\"")?;
     for &byte in path {
         match byte {
             b'"' | b'\\' => out.write_all(&[b'\\', byte])?,
+            7 => out.write_all(b"\\a")?,
+            8 => out.write_all(b"\\b")?,
+            b'\t' => out.write_all(b"\\t")?,
+            b'\n' => out.write_all(b"\\n")?,
+            11 => out.write_all(b"\\v")?,
+            12 => out.write_all(b"\\f")?,
+            b'\r' => out.write_all(b"\\r")?,
             32..=126 => out.write_all(&[byte])?,
             _ => write!(out, "\\{byte:03o}")?,
         }
@@ -201,7 +217,6 @@ fn write_path(out: &mut impl Write, path: &[u8]) -> Result<(), Error> {
 fn write_data(out: &mut impl Write, bytes: &[u8]) -> Result<(), Error> {
     writeln!(out, "data {}", bytes.len())?;
     out.write_all(bytes)?;
-    out.write_all(b"\n")?;
     Ok(())
 }
 

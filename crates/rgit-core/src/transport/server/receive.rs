@@ -24,7 +24,7 @@ use crate::{
         },
     },
     transport::{
-        Cancellation, RemoteRef, configuration, local,
+        Cancellation, RemoteRef, local,
         quarantine::{Quarantine, Validation, preflight, validate_objects},
         shallow,
     },
@@ -59,6 +59,7 @@ struct Capabilities {
 }
 
 struct Policy {
+    hidden: super::HiddenRefs,
     deny_non_fast_forwards: bool,
     deny_deletes: bool,
     push_options: bool,
@@ -86,7 +87,12 @@ impl Policy {
         if hooks.is_none() {
             super::super::check_hooks(repo, &[b"pre-receive", b"update", b"post-receive"])?;
         }
-        for entry in configuration(repo) {
+        let mut hidden = super::HiddenRefs::default();
+        let overrides = crate::config_overrides();
+        for entry in super::effective_config(repo, &overrides) {
+            if hidden.receive_rule(entry)? {
+                continue;
+            }
             if (entry.section.as_ref() == b"transfer" && entry.name != b"advertisesid")
                 || (entry.section.as_ref() == b"receive"
                     && !matches!(
@@ -117,6 +123,7 @@ impl Policy {
             }
         };
         Ok(Self {
+            hidden,
             deny_non_fast_forwards: repo
                 .config_bool("receive.denynonfastforwards")?
                 .unwrap_or(false),
@@ -237,6 +244,7 @@ fn advertise(
     let mut refs = refs
         .refs
         .iter()
+        .filter(|r| !policy.hidden.is_hidden(&r.name))
         .filter_map(|r| (r.name != b"HEAD").then_some((r.id?, r.name.as_slice())))
         .peekable();
     let empty = [(ObjectId::null(hash), b"capabilities^{}".as_slice())];
@@ -450,6 +458,13 @@ fn classify(
     for (index, update) in updates.iter().enumerate() {
         let branch = update.edit.name.starts_with(b"refs/heads/");
         let current = head.as_ref() == Some(&update.edit.name);
+        if let Some(reason) = policy
+            .hidden
+            .rejection(&update.edit.name, update.new.is_null())
+        {
+            statuses.push(Some(reason));
+            continue;
+        }
         statuses.push(if current && update.new.is_null() {
             Some("deletion of the current branch is prohibited")
         } else if !repo.is_bare() && current && !policy.update_instead {
@@ -769,6 +784,7 @@ mod tests {
     fn receive_commands_validation_rejects_malformed_and_duplicate_updates()
     -> Result<(), Box<dyn std::error::Error>> {
         let policy = Policy {
+            hidden: Default::default(),
             deny_non_fast_forwards: false,
             deny_deletes: false,
             push_options: false,

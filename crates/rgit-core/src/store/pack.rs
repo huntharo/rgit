@@ -2062,7 +2062,7 @@ impl Pack {
                 work.pack_verify_bytes += self.end;
             });
             let mut digest = super::loose::Checksum::new(self.hash);
-            let mut buf = vec![0u8; 1024 * 1024];
+            let mut buf = vec![0u8; self.end.min(1024 * 1024) as usize];
             let mut pos = 0u64;
             while pos < self.end {
                 let want = (self.end - pos).min(buf.len() as u64) as usize;

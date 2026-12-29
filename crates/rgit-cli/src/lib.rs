@@ -726,6 +726,8 @@ pub(crate) struct HistoryEditArgs {
 #[derive(Args)]
 #[command(group(ArgGroup::new("rebase_recovery").args(["resume", "skip", "abort", "quit", "edit_todo"])))]
 struct RebaseArgs {
+    #[arg(short, long)]
+    quiet: bool,
     #[arg(long)]
     no_verify: bool,
     #[command(flatten)]
@@ -3311,6 +3313,9 @@ fn run_command(
                     needs_runner.then_some(&launcher as &dyn rgit_core::write::RebaseRunner),
                 )?
             };
+            if args.quiet && matches!(result, HistoryOutcome::UpToDate) {
+                return Ok(0);
+            }
             return print_history(out, result, "rebase");
         }
         Command::Workflow(WorkflowCommand::Add(args)) => {
@@ -6401,6 +6406,7 @@ mod tests {
                 &["rgit", "clean", "-id", "-e", "keep"],
                 &["rgit", "column", "--mode=row,dense", "--width=48"],
                 &["rgit", "rebase", "--no-verify", "trunk"],
+                &["rgit", "rebase", "-q", "main", "topic"],
                 &["rgit", "refs", "exists", "refs/heads/main"],
                 &["rgit", "submodule--helper", "get-default-remote", "lib"],
                 &[
@@ -6820,6 +6826,7 @@ mod tests {
                 &["rgit", "update-index", "--refresh"],
                 &["rgit", "diff-tree", "-r", "--stdin"],
                 &["rgit", "diff-tree", "--numstat", "--exit-code", "HEAD"],
+                &["rgit", "diff-tree", "--stat", "--summary", "-p", "HEAD"],
                 &["rgit", "diff-index", "--cached", "HEAD"],
                 &[
                     "rgit",

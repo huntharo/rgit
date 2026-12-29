@@ -11,10 +11,9 @@ use rgit_kernel::tree::TreeMode;
 
 use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
-    inspection::decode_tree,
+    inspection::{InspectionObjects, decode_tree},
     log_show::Commit,
     pathspec::Pathspecs,
-    plumbing::ObjectReader,
     rev_list::{Order, RevListOptions},
     store::HashKind,
 };
@@ -42,6 +41,27 @@ pub struct LastModifiedEntry {
     /// and therefore resolved at a boundary commit (`^<oid>`).
     pub boundary: bool,
     pub path: Vec<u8>,
+}
+
+/// Git 2.56 emits paths resolved at the same commit in path-table order.
+/// Black-box fixtures show FNV-1 buckets, initially 64, growing fourfold
+/// above 80% occupancy. New paths precede older collisions and each resize
+/// reverses the chains already inserted. Apply those permutations once,
+/// before the walk, so the final tie breaker is just the path index.
+fn order_paths(paths: &mut [Vec<u8>]) {
+    let mut buckets = 64;
+    paths.reverse();
+    while paths.len() > buckets * 4 / 5 {
+        let start = paths.len() - (buckets * 4 / 5 + 1);
+        paths[start..].reverse();
+        buckets *= 4;
+    }
+    paths.sort_by_cached_key(|path| {
+        let hash = path.iter().fold(2_166_136_261u32, |hash, &byte| {
+            hash.wrapping_mul(16_777_619) ^ u32::from(byte)
+        });
+        hash as usize % buckets
+    });
 }
 
 /// Cached parsed tree entries: `name -> (mode, oid)`.
@@ -173,6 +193,9 @@ impl Repository {
             options.revisions.clone()
         };
 
+        // HEAD and the history walk share one pack catalog, including when
+        // the repository has no worktree.
+        let mut reader = InspectionObjects::new(self, &self.common_anchor()?)?;
         // Parse positive tip and any excluded boundary commits.
         let mut positive_tips = Vec::new();
         let mut has_exclusions = false;
@@ -198,6 +221,8 @@ impl Repository {
                 };
                 self.commit_id(BStr::new(left))?;
                 positive_tips.push(self.commit_id(BStr::new(right))?);
+            } else if rev == b"HEAD" {
+                positive_tips.push(reader.head_commit(self)?);
             } else {
                 positive_tips.push(self.commit_id(BStr::new(rev))?);
             }
@@ -237,7 +262,6 @@ impl Repository {
         };
 
         let hash = self.object_hash();
-        let mut reader = ObjectReader::new(self)?;
         let mut tree_cache: HashMap<ObjectId, DecodedTree> = HashMap::new();
         let mut commit_cache: HashMap<ObjectId, CommitMeta> = HashMap::new();
 
@@ -272,166 +296,74 @@ impl Repository {
             return Ok(Vec::new());
         }
 
+        order_paths(&mut target_paths);
         // Pre-split each path into components for fast hierarchical comparisons.
         let path_components: Vec<Vec<&[u8]>> = target_paths
             .iter()
             .map(|p| p.split(|&b| b == b'/').collect())
             .collect();
 
-        let mut unresolved: HashSet<usize> = (0..target_paths.len()).collect();
-        let mut results: Vec<LastModifiedEntry> = Vec::with_capacity(target_paths.len());
+        let mut results = Vec::with_capacity(target_paths.len());
+        // Equal timestamps retain discovery order, including the order of
+        // merge parents. Object IDs would give different ties for each hash.
+        let mut next = 0usize;
+        let mut heap = BinaryHeap::from([(tip_time, Reverse(next), tip)]);
+        let mut pending = HashMap::<ObjectId, Vec<usize>>::new();
+        pending.insert(tip, (0..target_paths.len()).collect());
 
-        // Max-heap ordered by (committer_time, Reverse(oid)) so newest commits
-        // are processed first.
-        let mut heap: BinaryHeap<(i64, Reverse<ObjectId>)> = BinaryHeap::new();
-        let mut pending: HashMap<ObjectId, Vec<usize>> = HashMap::new();
-        let mut queued: HashSet<ObjectId> = HashSet::new();
-
-        let initial_indices: Vec<usize> = (0..target_paths.len()).collect();
-        pending.insert(tip, initial_indices);
-        queued.insert(tip);
-        heap.push((tip_time, Reverse(tip)));
-
-        while !unresolved.is_empty() {
-            let Some((_, Reverse(cid))) = heap.pop() else {
-                break;
-            };
-            queued.remove(&cid);
+        // Each path belongs to exactly one pending commit. Transfer it to
+        // the first TREESAME parent, or emit it here if no parent matches.
+        while let Some((_, _, cid)) = heap.pop() {
             let Some(mut active) = pending.remove(&cid) else {
                 continue;
             };
-            // Drop any paths already resolved via another path through the DAG.
-            active.retain(|idx| unresolved.contains(idx));
-            if active.is_empty() {
-                continue;
-            }
-            active.sort_unstable();
-            active.dedup();
-
-            // If this commit is a boundary commit of a bounded revision range,
-            // every path arriving here was unmodified after the boundary.
-            if boundary_set.contains(&cid) {
-                for idx in active {
-                    if unresolved.remove(&idx) {
-                        results.push(LastModifiedEntry {
-                            commit: cid,
-                            boundary: true,
-                            path: target_paths[idx].clone(),
-                        });
-                    }
-                }
-                continue;
-            }
-
-            let meta = load_commit(&mut reader, &mut commit_cache, cid, hash)?;
-            let c_tree = meta.tree;
-            let parents = meta.parents.clone();
-
-            if parents.is_empty() {
-                // Root commit introduced all paths still active here.
-                for idx in active {
-                    if unresolved.remove(&idx) {
-                        results.push(LastModifiedEntry {
-                            commit: cid,
-                            boundary: false,
-                            path: target_paths[idx].clone(),
-                        });
-                    }
-                }
-                continue;
-            }
-
-            if parents.len() == 1 {
-                let p_id = parents[0];
-                let p_meta = load_commit(&mut reader, &mut commit_cache, p_id, hash)?;
-                let p_tree = p_meta.tree;
-                let p_time = p_meta.time;
-
-                let mut same = Vec::new();
-                let mut diff = Vec::new();
-                partition_treesame(
-                    &mut reader,
-                    &mut tree_cache,
-                    hash,
-                    c_tree,
-                    p_tree,
-                    &path_components,
-                    &active,
-                    0,
-                    &mut same,
-                    &mut diff,
-                )?;
-
-                for idx in diff {
-                    if unresolved.remove(&idx) {
-                        results.push(LastModifiedEntry {
-                            commit: cid,
-                            boundary: false,
-                            path: target_paths[idx].clone(),
-                        });
-                    }
-                }
-                if !same.is_empty() && !unresolved.is_empty() {
-                    let entry = pending.entry(p_id).or_default();
-                    entry.extend(same);
-                    if queued.insert(p_id) {
-                        heap.push((p_time, Reverse(p_id)));
-                    }
-                }
-            } else {
-                // Merge commit: for each active path, find the first parent
-                // that is TREESAME for that path. Any path differing from ALL
-                // parents was modified by this merge commit itself.
-                let mut remaining = active;
-                for p_id in parents {
-                    if remaining.is_empty() {
+            let boundary = boundary_set.contains(&cid);
+            if !boundary {
+                let meta = load_commit(&mut reader, &mut commit_cache, cid, hash)?;
+                let tree = meta.tree;
+                for parent in meta.parents.clone() {
+                    if active.is_empty() {
                         break;
                     }
-                    let p_meta = load_commit(&mut reader, &mut commit_cache, p_id, hash)?;
-                    let p_tree = p_meta.tree;
-                    let p_time = p_meta.time;
-
+                    let previous = load_commit(&mut reader, &mut commit_cache, parent, hash)?;
                     let mut same = Vec::new();
                     let mut diff = Vec::new();
                     partition_treesame(
                         &mut reader,
                         &mut tree_cache,
                         hash,
-                        c_tree,
-                        p_tree,
+                        tree,
+                        previous.tree,
                         &path_components,
-                        &remaining,
+                        &active,
                         0,
                         &mut same,
                         &mut diff,
                     )?;
                     if !same.is_empty() {
-                        let entry = pending.entry(p_id).or_default();
-                        entry.extend(same);
-                        if queued.insert(p_id) {
-                            heap.push((p_time, Reverse(p_id)));
-                        }
-                    }
-                    remaining = diff;
-                }
-                for idx in remaining {
-                    if unresolved.remove(&idx) {
-                        results.push(LastModifiedEntry {
-                            commit: cid,
-                            boundary: false,
-                            path: target_paths[idx].clone(),
+                        let entry = pending.entry(parent).or_insert_with(|| {
+                            next += 1;
+                            heap.push((previous.time, Reverse(next), parent));
+                            Vec::new()
                         });
+                        entry.extend(same);
                     }
+                    active = diff;
                 }
             }
+            active.sort_unstable();
+            results.extend(active.into_iter().map(|idx| LastModifiedEntry {
+                commit: cid,
+                boundary,
+                path: target_paths[idx].clone(),
+            }));
         }
-
         Ok(results)
     }
 }
 
 fn load_commit<'a>(
-    reader: &mut ObjectReader<'_>,
+    reader: &mut InspectionObjects,
     cache: &'a mut HashMap<ObjectId, CommitMeta>,
     id: ObjectId,
     hash: HashKind,
@@ -440,14 +372,14 @@ fn load_commit<'a>(
     match cache.entry(id) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(slot) => {
-            let obj = reader.by_id(id)?;
-            if obj.kind != ObjectKind::Commit {
+            let (kind, data) = reader.read(id)?;
+            if kind != ObjectKind::Commit {
                 return Err(Error::UnexpectedKind {
                     expected: ObjectKind::Commit,
-                    actual: obj.kind,
+                    actual: kind,
                 });
             }
-            let parsed = Commit::parse(&obj.data, hash)?;
+            let parsed = Commit::parse(&data, hash)?;
             Ok(slot.insert(CommitMeta {
                 time: parsed.committer.seconds,
                 tree: parsed.tree,
@@ -458,7 +390,7 @@ fn load_commit<'a>(
 }
 
 fn load_tree<'a>(
-    reader: &mut ObjectReader<'_>,
+    reader: &mut InspectionObjects,
     cache: &'a mut HashMap<ObjectId, DecodedTree>,
     id: ObjectId,
     hash: HashKind,
@@ -467,14 +399,14 @@ fn load_tree<'a>(
     match cache.entry(id) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(slot) => {
-            let obj = reader.by_id(id)?;
-            if obj.kind != ObjectKind::Tree {
+            let (kind, data) = reader.read(id)?;
+            if kind != ObjectKind::Tree {
                 return Err(Error::UnexpectedKind {
                     expected: ObjectKind::Tree,
-                    actual: obj.kind,
+                    actual: kind,
                 });
             }
-            let entries = decode_tree(&obj.data, hash)?;
+            let entries = decode_tree(&data, hash)?;
             let mut map = HashMap::with_capacity(entries.len());
             for entry in entries {
                 map.insert(entry.name.to_vec(), (entry.mode, ObjectId::from(entry.oid)));
@@ -486,7 +418,7 @@ fn load_tree<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_target_paths(
-    reader: &mut ObjectReader<'_>,
+    reader: &mut InspectionObjects,
     tree_cache: &mut HashMap<ObjectId, DecodedTree>,
     hash: HashKind,
     tree_id: ObjectId,
@@ -498,14 +430,14 @@ fn collect_target_paths(
     subtree_matched: bool,
     out: &mut Vec<Vec<u8>>,
 ) -> Result<(), Error> {
-    let obj = reader.by_id(tree_id)?;
-    if obj.kind != ObjectKind::Tree {
+    let (kind, data) = reader.read(tree_id)?;
+    if kind != ObjectKind::Tree {
         return Err(Error::UnexpectedKind {
             expected: ObjectKind::Tree,
-            actual: obj.kind,
+            actual: kind,
         });
     }
-    let decoded = decode_tree(&obj.data, hash)?;
+    let decoded = decode_tree(&data, hash)?;
     let mut entries: Vec<(Vec<u8>, TreeMode, ObjectId)> = Vec::with_capacity(decoded.len());
     let mut map = HashMap::with_capacity(decoded.len());
     for entry in decoded {
@@ -593,7 +525,7 @@ fn collect_target_paths(
 /// subtrees in O(1) without reading their child tree objects.
 #[allow(clippy::too_many_arguments)]
 fn partition_treesame(
-    reader: &mut ObjectReader<'_>,
+    reader: &mut InspectionObjects,
     tree_cache: &mut HashMap<ObjectId, DecodedTree>,
     hash: HashKind,
     c_tree: ObjectId,

@@ -14,7 +14,7 @@ use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use self::publication::{StagedList, stage_list};
+use self::publication::{StagedList, stage_list, stage_list_names};
 use crate::fsx::{Anchor, Kind, Root, file_id};
 use crate::write::{LockFile, failpoint};
 pub use rgit_kernel::reftable::{Entry, Hash, LogUpdate, Record, RefValue, Table, split_log_key};
@@ -210,14 +210,13 @@ impl Stack {
         } else {
             self
         };
-        Ok(stack.physical_snapshot()?.and_then(|table| {
-            table.refs.into_iter().find_map(|entry| match entry.record {
-                Record::Ref { value, .. } if entry.key == name && value != RefValue::Deletion => {
-                    Some(value)
-                }
-                Record::Ref { .. } | Record::Log(_) | Record::Object(_) | Record::Index(_) => None,
-            })
-        }))
+        let (_, tables) = stack.physical_ref_tables()?;
+        for table in tables.iter().rev() {
+            if let Some(found) = table.find_exact(name)? {
+                return Ok((found != scan::Found::Deletion).then(|| found.into_ref_value()));
+            }
+        }
+        Ok(None)
     }
 
     /// Append a transaction and compact the geometric suffix in the same
@@ -240,6 +239,11 @@ impl Stack {
             .ok_or(Error::InvalidBatch)
     }
 
+    /// Whether this stack has a separate per-worktree local stack.
+    pub(crate) fn is_linked(&self) -> bool {
+        self.local.is_some()
+    }
+
     /// Check read-only refs in the same locked snapshot as mutations. Scripting
     /// batches also check the resulting name space and retire deleted reflogs.
     pub(crate) fn update_scripting(
@@ -252,6 +256,135 @@ impl Stack {
     ) -> Result<(), Error> {
         self.update_with_checks(changes, logs, checks, Some(fold), before_publish)
             .map(drop)
+    }
+
+    /// Fast scripting publication for an unlinked, case-sensitive stack with no
+    /// existing logs whose `observed_tables` were already verified against
+    /// `observed_list` (including D/F availability). Under `tables.list.lock`,
+    /// verifies `tables.list` has not changed, appends the delta table without
+    /// re-decoding unaffected layers (decoding only the compacted suffix if
+    /// geometric compaction triggers), runs `before_publish`, re-verifies
+    /// `tables.list`, and publishes.
+    pub(crate) fn update_scripting_observed(
+        &self,
+        observed_list: &[u8],
+        observed_tables: &scan::RefTables,
+        changes: &[Change],
+        logs: &[LogChange],
+        checks: &[(Vec<u8>, Option<RefValue>)],
+        before_publish: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        debug_assert!(self.local.is_none());
+        debug_assert!(!observed_tables.has_logs());
+        let dir = self.git.sub(DIR)?;
+        for (name, expected) in checks {
+            validate_name(name)?;
+            let actual = observed_tables.find(name)?.map(scan::Found::into_ref_value);
+            if actual.as_ref() != expected.as_ref() {
+                return Err(Error::Conflict(name.clone()));
+            }
+        }
+        let next_update = observed_tables
+            .max_update()
+            .checked_add(1)
+            .ok_or(FormatError::UpdateRange)?;
+        let table = if changes.is_empty() && logs.is_empty() {
+            None
+        } else {
+            let mut refs = BTreeMap::new();
+            for change in changes {
+                validate_name(&change.name)?;
+                if let RefValue::Symbolic(target) = &change.value {
+                    validate_name(target)?;
+                }
+                if change.expected == Some(RefValue::Deletion) || refs.contains_key(&change.name) {
+                    return Err(Error::InvalidBatch);
+                }
+                let actual = observed_tables
+                    .find(&change.name)?
+                    .map(scan::Found::into_ref_value);
+                if actual.as_ref() != change.expected.as_ref() {
+                    return Err(Error::Conflict(change.name.clone()));
+                }
+                refs.insert(
+                    change.name.clone(),
+                    Entry {
+                        key: change.name.clone(),
+                        record: Record::Ref {
+                            update: next_update,
+                            value: change.value.clone(),
+                        },
+                    },
+                );
+            }
+            let log_entries = prepare_logs(logs, next_update)?;
+            Some(Table {
+                header: Header::unaligned(self.hash, next_update, next_update),
+                refs: refs.into_values().collect(),
+                logs: log_entries,
+            })
+        };
+
+        let mut delta_bytes = table.as_ref().map(file::encode).transpose()?;
+        let lock = self.lock(&dir)?;
+        if read(&dir, LIST)? != observed_list {
+            drop(lock);
+            return self.update_scripting(changes, logs, checks, false, before_publish);
+        }
+        check_lock(&dir, &lock)?;
+        let Some(table) = table else {
+            before_publish()?;
+            if read(&dir, LIST)? != observed_list {
+                return Err(Error::Conflict(LIST.to_vec()));
+            }
+            return Ok(());
+        };
+        let mut bytes = delta_bytes.take().ok_or(Error::InvalidBatch)?;
+        let mut sizes: Vec<u64> = observed_tables
+            .common
+            .iter()
+            .map(|t| t.bytes.len() as u64)
+            .collect();
+        sizes.push(bytes.len() as u64);
+        let mut _input_locks = Vec::new();
+        let mut start = observed_tables.common.len();
+        let mut header = table.header;
+        if let Some(candidate) = geometric_suffix(&sizes) {
+            let names: Vec<&[u8]> = observed_tables.common[candidate..]
+                .iter()
+                .map(|t| t.name.as_slice())
+                .collect();
+            match lock_layer_names(&dir, &names) {
+                Ok(inputs) => {
+                    _input_locks = inputs;
+                    let mut decoded = Vec::with_capacity(observed_tables.common.len() - candidate);
+                    for layer in &observed_tables.common[candidate..] {
+                        let t = file::decode(&layer.bytes)?;
+                        if t.header.hash != self.hash {
+                            return Err(FormatError::Hash.into());
+                        }
+                        decoded.push(t);
+                    }
+                    let tables: Vec<&Table> =
+                        decoded.iter().chain(std::iter::once(&table)).collect();
+                    let compacted = merge(&tables)?.ok_or(Error::InvalidBatch)?;
+                    header = compacted.header;
+                    bytes = file::encode(&compacted)?;
+                    start = candidate;
+                }
+                Err(crate::Error::Locked(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        before_publish()?;
+        if read(&dir, LIST)? != observed_list {
+            return Err(Error::Conflict(LIST.to_vec()));
+        }
+        let prefix: Vec<&[u8]> = observed_tables.common[..start]
+            .iter()
+            .map(|t| t.name.as_slice())
+            .collect();
+        publish_names(&dir, lock, &prefix, header, &bytes)
     }
 
     fn update_with_checks(
@@ -585,43 +718,48 @@ impl Stack {
                 },
             );
         }
-        let mut log_entries = BTreeMap::new();
-        for log in logs {
-            validate_name(&log.name)?;
-            let key = log_key(&log.name, update)?;
-            let mut value = log.value.clone();
-            if let Some(log) = &mut value {
-                let subject = log.message.strip_suffix(b"\n").unwrap_or(&log.message);
-                if subject.contains(&b'\n')
-                    || log.message.contains(&0)
-                    || log.name.contains(&0)
-                    || log.email.contains(&0)
-                {
-                    return Err(Error::InvalidBatch);
-                }
-                if !log.message.is_empty() && !log.message.ends_with(b"\n") {
-                    log.message.push(b'\n');
-                }
-            }
-            if log_entries
-                .insert(
-                    key.clone(),
-                    Entry {
-                        key,
-                        record: Record::Log(value),
-                    },
-                )
-                .is_some()
-            {
-                return Err(Error::InvalidBatch);
-            }
-        }
+        let log_entries = prepare_logs(logs, update)?;
         Ok(Table {
             header: Header::unaligned(self.hash, update, update),
             refs: refs.into_values().collect(),
-            logs: log_entries.into_values().collect(),
+            logs: log_entries,
         })
     }
+}
+
+fn prepare_logs(logs: &[LogChange], update: u64) -> Result<Vec<Entry>, Error> {
+    let mut log_entries = BTreeMap::new();
+    for log in logs {
+        validate_name(&log.name)?;
+        let key = log_key(&log.name, update)?;
+        let mut value = log.value.clone();
+        if let Some(log) = &mut value {
+            let subject = log.message.strip_suffix(b"\n").unwrap_or(&log.message);
+            if subject.contains(&b'\n')
+                || log.message.contains(&0)
+                || log.name.contains(&0)
+                || log.email.contains(&0)
+            {
+                return Err(Error::InvalidBatch);
+            }
+            if !log.message.is_empty() && !log.message.ends_with(b"\n") {
+                log.message.push(b'\n');
+            }
+        }
+        if log_entries
+            .insert(
+                key.clone(),
+                Entry {
+                    key,
+                    record: Record::Log(value),
+                },
+            )
+            .is_some()
+        {
+            return Err(Error::InvalidBatch);
+        }
+    }
+    Ok(log_entries.into_values().collect())
 }
 
 fn check_namespaces(
@@ -821,24 +959,41 @@ fn check_lock(dir: &Anchor, lock: &LockFile<'_>) -> Result<(), Error> {
 }
 
 fn lock_layers<'a>(dir: &'a Anchor, layers: &[Layer]) -> Result<Vec<LockFile<'a>>, crate::Error> {
-    layers
+    let names: Vec<&[u8]> = layers.iter().map(|layer| layer.name.as_slice()).collect();
+    lock_layer_names(dir, &names)
+}
+
+fn lock_layer_names<'a>(
+    dir: &'a Anchor,
+    names: &[&[u8]],
+) -> Result<Vec<LockFile<'a>>, crate::Error> {
+    names
         .iter()
-        .map(|layer| {
-            retry_io(|| {
-                LockFile::acquire_at(dir, &layer.name, crate::fsx::FsyncComponent::Reference)
-            })
+        .map(|name| {
+            retry_io(|| LockFile::acquire_at(dir, name, crate::fsx::FsyncComponent::Reference))
         })
         .collect()
 }
 
 fn publish(
     dir: &Anchor,
-    mut lock: LockFile<'_>,
+    lock: LockFile<'_>,
     prefix: &[Layer],
     header: Header,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    let staged = stage_list(dir, &mut lock, prefix, header, bytes)?;
+    let names: Vec<&[u8]> = prefix.iter().map(|layer| layer.name.as_slice()).collect();
+    publish_names(dir, lock, &names, header, bytes)
+}
+
+fn publish_names(
+    dir: &Anchor,
+    mut lock: LockFile<'_>,
+    prefix: &[&[u8]],
+    header: Header,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let staged = stage_list_names(dir, &mut lock, prefix, header, bytes)?;
     // A complete but unlisted table can remain before the list rename.
     failpoint("reftable.table-written")?;
     lock.sync_content()?;

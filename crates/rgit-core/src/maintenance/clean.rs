@@ -92,6 +92,9 @@ impl Repository {
         let settings = self.inner.settings();
         let mut tracked_paths = BTreeSet::new();
         let mut tracked_dir_paths = BTreeSet::new();
+        // Keep the common prefix of adjacent sorted paths open during
+        // dry runs. Removal still resolves every binding independently.
+        let mut held: Vec<(&[u8], Anchor)> = Vec::new();
         for entry in &index.entries {
             tracked_paths.insert(path_key(&entry.path, settings));
             for (offset, _) in entry
@@ -102,10 +105,17 @@ impl Repository {
             {
                 tracked_dir_paths.insert(path_key(&entry.path[..offset], settings));
             }
-            let mut directory = &root;
-            let mut anchors = Vec::new();
-            let mut parts = entry.path.split(|&byte| byte == b'/').peekable();
+            while held
+                .last()
+                .is_some_and(|(prefix, _)| !entry.path.starts_with(prefix))
+            {
+                held.pop();
+            }
+            let start = held.last().map_or(0, |(prefix, _)| prefix.len());
+            let mut end = start;
+            let mut parts = entry.path[start..].split(|&byte| byte == b'/').peekable();
             while let Some(part) = parts.next() {
+                let directory = held.last().map_or(&root, |(_, dir)| dir);
                 let Some(meta) = directory.lstat(part)? else {
                     break;
                 };
@@ -118,10 +128,14 @@ impl Repository {
                 if child.id()? != meta.id {
                     return Err(changed("tracked directory"));
                 }
-                anchors.push(child);
-                directory = anchors.last().ok_or_else(|| changed("tracked directory"))?;
+                end += part.len() + 1;
+                held.push((&entry.path[..end], child));
+            }
+            if options.mode != CleanMode::DryRun || !cfg!(unix) {
+                held.clear();
             }
         }
+        drop(held);
         let start = if prefix.is_empty() {
             None
         } else {

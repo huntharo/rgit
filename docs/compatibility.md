@@ -730,6 +730,69 @@ command.
   pairs without reading blob contents for the statistic. Inexact similarity,
   pickaxe and additional patch output can still require blob reads.
 
+## Worktree, history and transfer (PWR-1133–PWR-1144)
+
+- Raw `diff-files` uses the tracked-file checks from status, including the
+  racy-file and APFS guards. Cached `diff-index` can skip matching ranges
+  of the index `TREE` extension when no replacements are active. The
+  pruned walk enforces the tree plumbing depth and entry limits.
+  [ADR-0009](decisions/0009-slab-index-reader.md)
+  describes when a sparse directory can stay collapsed. Work still grows
+  with the number of directory entries in the sparse index.
+- `clean -n` reuses the tracked path's parent directory while checking
+  aliases. On Linux, forced checkout and hard reset can keep a single-link
+  regular file whose tracked entry is unchanged. They compare the bytes
+  with the verified checkout image and recheck identity under the held
+  parent. Conversion, replacement objects, clone donors and worktree
+  fsync exclude this optimization.
+- `rebase -q` and `--quiet` suppress progress and the up-to-date notice.
+  With `diff-tree -p`, requested `--stat`, `--shortstat` and `--summary`
+  output precedes the patch. Patch IDs use the repository's abbreviation
+  length unless explicitly overridden, extending ambiguous prefixes.
+  Combined merge and remerge output explicitly refuse shortstat and
+  summary requests. Histogram diff reuses line IDs and match chains.
+- In bare repositories `last-modified` interprets paths from the repository
+  root. Entries resolved at the same commit follow Git 2.56.1 path-table
+  order. Equal-date merge parents keep discovery order. When `describe`
+  finds the last candidate, the next queued commit follows its same-date
+  peers for the remaining distance calculation.
+  `ls-tree -l` asks for object headers to obtain sizes. Plain
+  `rev-list --objects --no-object-names` checks blob presence without
+  inflating each payload. A loose hit must be a nonempty regular file.
+  Neither listing verifies all object contents.
+- Bisect weights reuse topological runs between merges. Short first-parent
+  ranges reuse a pack catalog and stop at the range boundary. History and
+  merge-base queries share object lookups within a query. Perl grep can
+  skip lines missing a required case-sensitive literal.
+- For positive revision walks, `pack-objects --filter=blob:none` skips
+  blobs reached through tree edges but keeps explicitly requested blobs.
+  MIDX bitmap construction and complete pack reuse verify records in
+  independent packs and consume the verified chunks. Each worker opens
+  one extra scan reader at a time and tracks the last use of delta bases.
+  A reference clone can omit transfer when the alternate supplies the
+  entire required closure. If a local reference clone discovers a missing
+  dependency during validation, it retries without advertising alternate
+  tips. The source must supply the complete history on that retry.
+- Local push and receive-pack apply `transfer.hideRefs` and
+  `receive.hideRefs` in configuration order. A later `!` can expose a ref
+  and `^` matches the full name. In a mixed batch, visible updates can
+  proceed independently. With `--atomic`, a hidden target rejects the
+  entire batch.
+  `fast-export` strips commit signatures and other extension headers,
+  including continuation lines. Range exports compare trees to the first
+  surviving parent and reset the stream between independent roots.
+  Encoding limits and the separate `--signed-tags` policy still apply.
+- Git 2.56.1 can record an object prefix width in a reftable footer with
+  no object blocks, for example after deleting many refs. With `objects == 0`
+  the object index must still be absent. The width may be zero or between
+  2 and the smaller of 31 and the hash width. Files-backend
+  `update-ref --stdin` batches pool directory handles and borrow names
+  from one packed-refs image, retaining lock-time comparisons and the
+  configured reference fsync policy. Ref and log directory paths are
+  limited to 128 components and 4096 bytes. Reftable transactions validate
+  layer ordering before point lookups and replan if another publication
+  changes the manifest before prepare.
+
 ## Linux object listing, ranges and alternate indexes (PWR-1121–PWR-1130)
 
 - With a commit-graph, `rev-list` and `log` ranges paint rows in rank
@@ -3911,6 +3974,9 @@ outside this surface.
 
 The exporter visits changed directories and skips identical subtrees already
 validated through an emitted parent. Changed paths share a bounded work budget.
+Blob marks follow byte order. For modifications, a path precedes its exact
+prefix. Deletions still come before modifications to preserve file-to-directory
+changes on import, so mixed command streams can differ in order from Git.
 
 Fast import stages payloads in a private directory feeding the native
 pack writer. Command lines have a 64 KiB ceiling, individual payloads a

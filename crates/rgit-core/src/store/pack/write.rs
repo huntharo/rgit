@@ -19,7 +19,7 @@ use super::{
 
 const BATCH: usize = 128;
 const WINDOW: usize = 4;
-const MAX_DEPTH: u8 = 50;
+pub(in crate::store) const MAX_DEPTH: u8 = 50;
 const MAX_DELTA_INPUT: usize = 16 * 1024 * 1024;
 const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHED_BASE_BYTES: usize = 64 * 1024 * 1024;

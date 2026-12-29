@@ -1460,6 +1460,8 @@ impl Write for VerifiedBlob {
 }
 
 struct Change {
+    #[cfg(target_os = "linux")]
+    reuse_identical: bool,
     // A deferred regular file is resolved from the pinned object database
     // or the private image spool. Never interpret an empty blob as missing.
     deferred: bool,
@@ -1528,6 +1530,8 @@ impl Change {
 
     fn new(leaf: Leaf, data: Vec<u8>) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            reuse_identical: false,
             deferred: false,
             data,
             leaf,
@@ -1931,7 +1935,36 @@ impl Checkout {
         if !overwrite_ignored {
             plan.refuse_untracked_overwrites(source)?;
         }
+        #[cfg(target_os = "linux")]
+        if force {
+            let mut plan = plan;
+            plan.reuse_identical_files(source);
+            return Ok(plan);
+        }
         Ok(plan)
+    }
+
+    /// Only forced projections of unchanged tracked regular files can
+    /// retain an existing inode. Require the exact authenticated output
+    /// bytes and leave conversions, replacements and durability alone.
+    #[cfg(target_os = "linux")]
+    pub(super) fn reuse_identical_files(&mut self, source: &Tree) {
+        if self.images.is_empty()
+            || self.db.has_replacements()
+            || crate::fsx::current_fsync_policy().should_sync(crate::fsx::FsyncComponent::Worktree)
+        {
+            return;
+        }
+        for (path, change) in &mut self.write {
+            change.reuse_identical = !change.smudged
+                && !change.diverged
+                && matches!(change.leaf.mode, 0o100644 | 0o100755)
+                && source.get(path) == Some(&change.leaf)
+                && change
+                    .clean_worktree
+                    .is_some_and(|(id, _)| id == change.leaf.oid)
+                && self.images.cached(change.leaf.oid).is_some();
+        }
     }
 
     /// Reconcile local (staged and unstaged) edits with the incoming branch.
@@ -2343,11 +2376,19 @@ impl Checkout {
             CheckoutMode::SparseProjection if paths.len() >= 2048 => (2048, 512, 256 * 1024 * 1024),
             CheckoutMode::SparseProjection => (64, 32, 64 * 1024 * 1024),
             CheckoutMode::Merge => (64, 32, 64 * 1024 * 1024),
+            // Forced branch changes and hard resets may project every
+            // tracked file. Reuse authenticated bytes at publication as
+            // for fast-forwards, retaining all observation and CAS barriers.
+            CheckoutMode::Worktree | CheckoutMode::OverwriteIgnored
+                if !require_clean && convert =>
+            {
+                (256, 64, 64 * 1024 * 1024)
+            }
             _ => (usize::MAX, 1, 0),
         };
         let mut verified = if plan.clean.len() + plan.write.len() >= threshold
             && db.local_only()
-            && !super::object::failpoint_active()
+            && (!super::object::failpoint_active() || batch_cut())
         {
             let mut ids: Vec<_> = [(&plan.clean, &input_rules), (&plan.write, &output_rules)]
                 .into_iter()
@@ -3293,9 +3334,10 @@ impl Checkout {
         // would dominate, so stage bounded batches in one lane.
         #[cfg(unix)]
         let one_lane = !pending.is_empty()
-            && !super::object::failpoint_active()
             && self.case_moves.is_empty()
-            && (pending.len() < 64 || donors.is_some_and(Donors::has_donor));
+            && (batch_cut()
+                || (!super::object::failpoint_active()
+                    && (pending.len() < 64 || donors.is_some_and(Donors::has_donor))));
         #[cfg(not(unix))]
         let one_lane = false;
         if one_lane {
@@ -3571,6 +3613,26 @@ impl Checkout {
                     .flatten()
                     .filter(|m| m.kind != Kind::Dir);
                 require_identity(&parent, leaf, expected)?;
+                // Compare through the held parent under the same locks as
+                // publication. A stat match alone never proves content.
+                #[cfg(target_os = "linux")]
+                if change.reuse_identical
+                    && cloning.is_none()
+                    && let Some(meta) = expected
+                    && matches!(meta.kind, Kind::File { .. })
+                    && meta.len == change.len()
+                    && let Ok((file, opened)) = parent.open_read(leaf)
+                    && opened == meta
+                    && let Ok(info) = file.metadata()
+                    && std::os::unix::fs::MetadataExt::nlink(&info) == 1
+                    && std::os::unix::fs::MetadataExt::mode(&info) == change.leaf.mode
+                    && matches_regular(file, opened, change, true, Some(&self.images))?
+                    && parent.lstat(leaf)? == expected
+                {
+                    self.confirm_leaf(path, &parent, leaf)?;
+                    self.record_installed(path, expected);
+                    continue;
+                }
                 if change.is_symlink() {
                     self.confirm_leaf(path, &parent, leaf)?;
                     let (_, meta) =
@@ -3665,6 +3727,7 @@ impl Checkout {
                     parent.rename_noreplace(&temp.name, leaf)?;
                 }
                 temp.published = true;
+                failpoint("checkout.batch-published")?;
                 if self.stamps {
                     self.record_installed(path, installed_meta(before, parent.lstat(leaf)?));
                 }
@@ -4616,6 +4679,20 @@ fn checkout_workers<T: Sync>(
         }
         Ok(())
     })
+}
+
+// Other fault injection uses serial leaf publication. This cut specifically
+// exercises verified image retention and a partially installed batch.
+fn batch_cut() -> bool {
+    #[cfg(all(unix, feature = "failpoints", debug_assertions))]
+    {
+        std::env::var("RGIT_FAILPOINT")
+            .is_ok_and(|spec| spec.split(':').next() == Some("checkout.batch-published"))
+    }
+    #[cfg(not(all(unix, feature = "failpoints", debug_assertions)))]
+    {
+        false
+    }
 }
 
 // A staged file can pin a distinct parent too. Keep at least half

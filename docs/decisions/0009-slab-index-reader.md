@@ -33,7 +33,7 @@ Read-only commands read the index through `store::index::IndexView`:
   and `REUC` paths. Generated and mutated indexes of versions 2, 3 and 4
   are compared with the owned reader row for row. Path components already
   checked for the previous row's directory are not checked again. Sparse
-  indexes are still expanded by the owned reader, and split indexes
+  indexes use the owned reader, and split indexes
   (PWR-489) are combined with their verified `sharedindex.<oid>` there.
 - **Concurrent verification.** For an index of 4 MiB or more, a helper
   thread decodes the index and publishes the view to a slot owned by the
@@ -54,8 +54,11 @@ Read-only commands read the index through `store::index::IndexView`:
   using up to four workers. Stat and monitor matches are subject to
   [APFS generation checks](0010-apfs-mmap-detection.md). Remaining files
   undergo anchored content verification. Failpoints run in path order.
-  Split and sparse images go through owned decoding and expansion before
-  the diff reads their rows.
+  With a sparse index, index-to-worktree diff without harder copy search
+  can omit absent stage-zero skip-worktree directories. Status also
+  reconstructs the staged root using the directory IDs and requires a
+  match with HEAD. If a directory reappears, absence is uncertain or the
+  required match fails, the owned reader expands the sparse entries.
 - **Integrity unchanged.** The index and the pack keep their full
   collision-detecting checksums. The faster non-collision-detecting SHA-1
   in the dependency graph (ring) was slower than `sha1dc` on Apple silicon,

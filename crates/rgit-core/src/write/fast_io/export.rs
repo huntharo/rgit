@@ -141,6 +141,12 @@ impl Repository {
             emitted: BTreeMap::new(),
             omitted: BTreeSet::new(),
             tags: BTreeMap::new(),
+            stream_started: false,
+            single_tip: if tips.len() == 1 {
+                tips.values().next().copied()
+            } else {
+                None
+            },
             options,
             anonymous: options.anonymize.then(Default::default),
             work: 0,
@@ -180,6 +186,14 @@ impl Repository {
             {
                 continue;
             }
+            // A commit command already sets the stream ref. Multi-tip
+            // exports share it and still need their final resets.
+            if exporter.single_tip == Some(*id)
+                && exporter.emitted.contains_key(id)
+                && exporter.read.read(*id)?.kind == ObjectKind::Commit
+            {
+                continue;
+            }
             let reference = exporter.spelling(*id)?;
             output.write_all(b"reset ")?;
             if let Some(anonymous) = &mut exporter.anonymous {
@@ -204,6 +218,8 @@ struct Exporter<'a> {
     last_mark: u32,
     omitted: BTreeSet<Oid>,
     tags: BTreeMap<Oid, Vec<u8>>,
+    single_tip: Option<Oid>,
+    stream_started: bool,
     anonymous: Option<super::anonymize::Anonymizer>,
     work: usize,
 }
@@ -336,6 +352,7 @@ impl Exporter<'_> {
             } else {
                 write_data(output, data)?;
             }
+            output.write_all(b"\n")?;
         }
         Ok(())
     }
@@ -363,9 +380,9 @@ impl Exporter<'_> {
 
     fn path(&mut self, output: &mut impl Write, name: &[u8]) -> Result<(), Error> {
         if let Some(anonymous) = &mut self.anonymous {
-            write_path(output, &anonymous.path(name)?)
+            write_path(output, &anonymous.path(name)?, true)
         } else {
-            write_path(output, name)
+            write_path(output, name, false)
         }
     }
 
@@ -374,6 +391,7 @@ impl Exporter<'_> {
         base: Option<Oid>,
         current: Oid,
         base_emitted: bool,
+        full_snapshot: bool,
     ) -> Result<TreeDelta, Error> {
         let mut delta = TreeDelta::default();
         let mut pending = vec![(Vec::new(), [base, Some(current)])];
@@ -383,7 +401,7 @@ impl Exporter<'_> {
             // An emitted parent has already checked the paths and tree kinds
             // inherited unchanged by the child. Imported marks alone do not
             // establish that those trees were checked by this exporter.
-            if base_emitted && trees[0] == trees[1] {
+            if !full_snapshot && base_emitted && trees[0] == trees[1] {
                 continue;
             }
             let mut entries = BTreeMap::new();
@@ -422,7 +440,7 @@ impl Exporter<'_> {
                 validate_path(&path)?;
                 let [before, after] =
                     entries.map(|entry| entry.filter(|&(mode, _)| mode != 0o040000));
-                if before != after {
+                if before != after || full_snapshot && after.is_some() {
                     if let Some(after) = after {
                         delta.changed.insert(path.clone(), after);
                     } else {
@@ -460,25 +478,50 @@ impl Exporter<'_> {
             let (key, value) = split_once(header, b' ')
                 .ok_or_else(|| invalid("invalid fast-export commit header"))?;
             match key {
-                b"tree" | b"parent" => {}
                 b"author" => author = Some(value),
                 b"committer" => committer = Some(value),
                 b"encoding" => encoding = Some(value),
-                b"gpgsig" | b"gpgsig-sha256" | b"" => {}
-                _ => {
-                    return Err(Error::UnsupportedCapability(
-                        "fast-export extra commit headers",
-                    ));
-                }
+                // Fast-export strips commit signatures, mergetags and
+                // other extension headers, including their space-prefixed
+                // continuations. Signed-tag policy applies to tag objects.
+                _ => {}
             }
+        }
+        let first = parents
+            .iter()
+            .copied()
+            .find(|parent| !self.omitted.contains(&parent.oid()));
+        let base = first
+            .map(|parent| {
+                let parent = self.read.read(parent.oid())?;
+                commit_tree(self.hash, &parent.data)
+            })
+            .transpose()?;
+        let base_emitted = first.is_some_and(|id| self.emitted.contains_key(&id.oid()));
+        // Git emits every current path when the original first parent
+        // was excluded. Still compute deletions relative to the actual from.
+        let full_snapshot = first.as_ref() != parents.first();
+        let delta = self.tree_delta(base, object_tree, base_emitted, full_snapshot)?;
+        for &(mode, object) in delta.changed.values() {
+            if mode == 0o160000 || self.options.no_data || self.known(object) {
+                continue;
+            }
+            let data = self.read.read(object)?;
+            if data.kind != ObjectKind::Blob {
+                return Err(invalid("fast-export tree points to a non-blob object"));
+            }
+            self.blob(object, &data.data, output)?;
         }
         // No original encoding header or payload survives anonymization.
         let encoding = encoding.filter(|_| self.anonymous.is_none());
         let (encoding, reencoded) = match (encoding, self.options.reencode) {
             (None, _) => (None, None),
             (Some(encoding), Reencode::No) => (Some(encoding), None),
-            (Some(_), Reencode::Abort) => {
-                return Err(invalid("fast-export commit has an encoding header"));
+            (Some(encoding), Reencode::Abort) => {
+                return Err(Error::Other(format!(
+                    "encountered commit-specific encoding {} in commit {}; use --reencode=[yes|no] to handle it",
+                    String::from_utf8_lossy(encoding), ObjectId::from(id)
+                ).into()));
             }
             (Some(encoding), Reencode::Yes) if encoding.eq_ignore_ascii_case(b"UTF-8") => {
                 std::str::from_utf8(message)
@@ -498,33 +541,15 @@ impl Exporter<'_> {
         };
         let message = reencoded.as_deref().unwrap_or(message);
 
-        let first = parents
-            .first()
-            .copied()
-            .filter(|parent| !self.omitted.contains(&parent.oid()));
-        let base = first
-            .map(|parent| {
-                let parent = self.read.read(parent.oid())?;
-                commit_tree(self.hash, &parent.data)
-            })
-            .transpose()?;
-        let base_emitted = first.is_some_and(|id| self.emitted.contains_key(&id.oid()));
-        let delta = self.tree_delta(base, object_tree, base_emitted)?;
-        for &(mode, object) in delta.changed.values() {
-            if mode == 0o160000 || self.options.no_data || self.known(object) {
-                continue;
-            }
-            let data = self.read.read(object)?;
-            if data.kind != ObjectKind::Blob {
-                return Err(invalid("fast-export tree points to a non-blob object"));
-            }
-            self.blob(object, &data.data, output)?;
-        }
-        if first.is_none() {
+        // Without a from directive fast-import inherits the current branch tip.
+        if first.is_none()
+            && (parents.is_empty() || self.single_tip.is_none() || self.stream_started)
+        {
             output.write_all(b"reset ")?;
             output.write_all(reference)?;
             output.write_all(b"\n")?;
         }
+        self.stream_started = true;
         let mark = self.new_mark(id, true)?;
         output.write_all(b"commit ")?;
         output.write_all(reference)?;
@@ -541,19 +566,30 @@ impl Exporter<'_> {
             write_field(output, b"encoding ", encoding)?;
         }
         self.message(output, message)?;
-        if let Some(first) = first {
-            writeln!(output, "from {}", self.spelling(first.oid())?)?;
-        }
-        for &parent in parents.iter().skip(1) {
+        // A range can omit the first parent of a merge. The first
+        // remaining parent starts the commit, even in that case.
+        let mut directive = "from";
+        for parent in parents {
             if !self.omitted.contains(&parent.oid()) {
-                writeln!(output, "merge {}", self.spelling(parent.oid())?)?;
+                writeln!(output, "{directive} {}", self.spelling(parent.oid())?)?;
+                directive = "merge";
             }
         }
         for name in delta.removed {
             output.write_all(b"D ")?;
             self.path(output, &name)?;
         }
-        for (name, (mode, object)) in delta.changed {
+        // Blob marks follow ordinary byte order. Git emits file commands
+        // with a longer path before its exact prefix (abc, ab, a). Keep
+        // deletions first so replacing a file with a directory round-trips.
+        let mut changes: Vec<_> = delta.changed.into_iter().collect();
+        changes.sort_unstable_by(|(a, _), (b, _)| {
+            let common = a.len().min(b.len());
+            a[..common]
+                .cmp(&b[..common])
+                .then_with(|| b.len().cmp(&a.len()))
+        });
+        for (name, (mode, object)) in changes {
             let reference = if mode == 0o160000 {
                 self.object_name(object)?
             } else {
@@ -605,7 +641,15 @@ impl Exporter<'_> {
         self.tags.insert(id, full_ref);
         if let Some(offset) = super::signature_start(message) {
             match self.options.signed_tags {
-                SignedTags::Abort => return Err(invalid("fast-export encountered a signed tag")),
+                SignedTags::Abort => {
+                    return Err(Error::Other(
+                        format!(
+                            "encountered signed tag {}; use --signed-tags=<mode> to handle it",
+                            ObjectId::from(id)
+                        )
+                        .into(),
+                    ));
+                }
                 SignedTags::Strip | SignedTags::WarnStrip => {
                     if matches!(self.options.signed_tags, SignedTags::WarnStrip) {
                         writeln!(
@@ -626,13 +670,20 @@ impl Exporter<'_> {
                 SignedTags::Verbatim => {}
             }
         }
-        let mark = self.new_mark(id, true)?;
         write_field(output, b"tag ", name)?;
-        writeln!(output, "mark :{mark}\nfrom {}", self.spelling(target)?)?;
+        // A sole outer tag needs no mark. Retain marks for nested tags,
+        // shared tips and incremental streams that can refer back to them.
+        if self.single_tip != Some(id) || self.options.export_marks.is_some() {
+            let mark = self.new_mark(id, true)?;
+            writeln!(output, "mark :{mark}")?;
+        }
+        writeln!(output, "from {}", self.spelling(target)?)?;
         if let Some(tagger) = tagger {
             self.identity(output, b"tagger ", tagger)?;
         }
-        self.message(output, message)
+        self.message(output, message)?;
+        output.write_all(b"\n")?;
+        Ok(())
     }
 }
 
@@ -708,6 +759,8 @@ mod tests {
                 last_mark: 0,
                 omitted: BTreeSet::new(),
                 tags: BTreeMap::new(),
+                single_tip: None,
+                stream_started: false,
                 work: 0,
             };
             let mut stream = Vec::new();

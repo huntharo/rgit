@@ -1255,6 +1255,42 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::plumbing_diff_summaries_match_c_git"
     },
+    "REQ-FS-1002": {
+      "statement": "Requested tree statistics and summary precede the patch as in Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_worktree_diff_sparse.rs::patch_follows_all_requested_tree_summaries"
+    },
+    "REQ-PARITY-1247": {
+      "statement": "Quiet rebase replays changes and suppresses the up-to-date notice.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_worktree_diff_sparse.rs::quiet_rebase_replays_and_silences_up_to_date"
+    },
+    "REQ-FS-1005": {
+      "statement": "Cached raw diffs see descendant replacements and enforce the tree plumbing depth limit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_worktree_diff_sparse.rs::cached_diff_checks_nested_replacements_and_tree_depth"
+    },
+    "REQ-FS-1003": {
+      "statement": "Sparse diff and status account for materialized directories and staged edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_worktree_diff_sparse.rs::sparse_directory_reappears_and_staged_edits_survive"
+    },
+    "REQ-WRITE-1027": {
+      "statement": "Forced checkout and reset restore dirty tracked files across image batches. Linux retains verified single-link files, replaces linked files and retries after partial batch publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_worktree_diff_sparse.rs::forced_updates_restore_dirty_files_across_batches"
+    },
+    "REQ-FS-1004": {
+      "statement": "Clean previews preserve tracked aliases when changing parent directories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_worktree_diff_sparse.rs::clean_dry_run_keeps_tracked_aliases_and_switches_parents"
+    },
     "REQ-WRITE-416": {
       "statement": "Recovery of a resolved autosquash conflict agrees with C Git when stopped before or after publication of the replacement commit.",
       "tier": "os_oracle",
@@ -3305,6 +3341,24 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::bisect_merge_distances_match_git"
     },
+    "REQ-PERF-1027": {
+      "statement": "Bounded object and first-parent listings avoid walking older history and long tree listings use blob headers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave13_dag_bisect_lstree.rs::object_prefix_and_long_listing_bound_payload_reads"
+    },
+    "REQ-DAG-977": {
+      "statement": "Bisect handles octopus merges with bounded extra edge decoding.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave13_dag_bisect_lstree.rs::octopus_bisection_decodes_each_edge_a_bounded_number_of_times"
+    },
+    "REQ-DAG-979": {
+      "statement": "An equal-time merge preserves parent discovery order in last-modified and Git 2.56.1 tag distance with and without a commit graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_dag_bisect_lstree.rs::equal_time_merge_keeps_parent_order_and_finishes_tag_distance"
+    },
     "REQ-DAG-928": {
       "statement": "Rev-list allow-promisor permits links from configured promisor packs and rejects unrelated absent blobs.",
       "tier": "os_oracle",
@@ -3576,6 +3630,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::clone_reference_borrows_objects_and_dissociate_copies_them"
+    },
+    "REQ-DAG-981": {
+      "statement": "Range export round-trips merge trees and parent lists when an excluded parent or independent branch is present.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_pack_midx_transport.rs::exported_ranges_roundtrip_surviving_parents_and_independent_roots"
+    },
+    "REQ-DAG-978": {
+      "statement": "Commit extensions, encoding modes and signed tag policies produce Git-compatible export streams.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_pack_midx_transport.rs::export_extra_headers_and_signed_tags"
+    },
+    "REQ-DAG-980": {
+      "statement": "Fast-export assigns blob marks in byte order and emits longer modified names before their exact prefixes as in Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_pack_midx_transport.rs::export_assigns_blob_marks_before_ordering_prefix_paths"
+    },
+    "REQ-TRANSPORT-1000": {
+      "statement": "Ordered receive visibility rules reject hidden updates before publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_pack_midx_transport.rs::receive_visibility_precedes_publication"
+    },
+    "REQ-TRANSPORT-1001": {
+      "statement": "Reference clones borrow complete alternate histories and transfer missing objects for incomplete ones.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_pack_midx_transport.rs::clone_borrows_only_a_complete_alternate"
     },
     "REQ-WRITE-933": {
       "statement": "A dissociating clone is visible only after its alternates file is gone.",
@@ -4807,6 +4891,37 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::midx_bitmaps_round_trip_and_answer_rev_list_like_c_git"
+    },
+    "REQ-PERF-1029": {
+      "statement": "Independent pack batches reuse a shared 5 MiB base and count every worker on forward-delta fallback.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::wave13_batch_shared_large_base_and_forward_fallback"
+    },
+    "REQ-PERF-1030": {
+      "statement": "Parallel reuse handles eighty small packs with one extra reader per worker.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::wave13_batch_many_small_packs"
+    },
+    "REQ-PERF-1028": {
+      "statement": "MIDX bitmap construction and whole-pack reuse bound record verification and produce Git-readable results.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave13_pack_midx_transport.rs::midx_and_whole_pack_reuse_verify_each_record_once",
+      "notes": "Complements REQ-OBJ-942 and the pre-output corruption checks in REQ-PERF-965."
+    },
+    "REQ-OBJ-1025": {
+      "statement": "An ID-only object listing rejects a directory in place of a loose blob.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_dag_bisect_lstree.rs::id_only_listing_rejects_directory_in_place_of_loose_blob"
+    },
+    "REQ-OBJ-1023": {
+      "statement": "The blob exclusion filter skips tree-referenced payloads while retaining explicitly selected blobs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave13_pack_midx_transport.rs::filtered_tree_edges_skip_blob_payloads_but_keep_explicit_targets"
     },
     "REQ-OBJ-943": {
       "statement": "Bitmap rev-list counts and listings decode no commits and read bitmap words that grow sub-linearly with history.",
@@ -8318,6 +8433,19 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::racy_status_and_diff_reuse_dirs_and_avoid_per_file_lstats"
     },
+    "REQ-PERF-1035": {
+      "statement": "Raw diffs detect edited paths while bounding clean payload reads and cached tree traversal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave13_worktree_diff_sparse.rs::raw_diff_skips_clean_payloads_and_shared_subtrees",
+      "notes": "Extends REQ-FS-417 and REQ-PERF-780 to clean raw diff work."
+    },
+    "REQ-PERF-1036": {
+      "statement": "Diff and status on an unchanged sparse index bound tree reads independently of absent leaves.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave13_worktree_diff_sparse.rs::absent_cones_do_not_require_leaf_tree_reads"
+    },
     "REQ-PERF-781": {
       "statement": "Regular-file content reads in status and diff complete in one read call per unchanged regular file (including empty files) while reusing buffers and draining short or concurrently growing reads to EOF.",
       "tier": "os_oracle",
@@ -8869,6 +8997,25 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::last_modified_matches_c_git_across_recursive_depth_trees_merges_and_ranges"
+    },
+    "REQ-PARITY-1248": {
+      "statement": "Bare last-modified resolves repository-root pathspecs like Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_dag_bisect_lstree.rs::bare_last_modified_uses_root_relative_paths"
+    },
+    "REQ-DAG-976": {
+      "statement": "Bisect merge weights and object listings with shared subtrees match Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_dag_bisect_lstree.rs::bisect_merge_weights_and_shared_subtrees_match_git",
+      "notes": "Extends REQ-DAG-926 and REQ-DAG-927 to merge weights and shared subtrees."
+    },
+    "REQ-PARITY-1249": {
+      "statement": "Paths resolved together by bare last-modified appear in Git order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_dag_bisect_lstree.rs::bare_last_modified_keeps_git_order_for_paths_changed_together"
     },
     "REQ-PARITY-822": {
       "statement": "rgit annotate runs native blame in Git compatibility tabular format with full option parity (-L, -s, -w, -M, -C, --porcelain, --reverse, --contents, -e, -l, -t, --abbrev) matching C Git byte-for-byte.",
@@ -13411,6 +13558,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave12_hardening_mbt.rs::seeded_apply_modes_beyond_cached_refuse_an_alternate_index"
+    },
+    "REQ-WRITE-1028": {
+      "statement": "Git and rgit interoperate on multiblock tombstone and symbolic reftables.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave13_refs_reftable.rs::cgit_multiblock_tombstone_and_symbolic_reftables_interop"
+    },
+    "REQ-OBJ-1024": {
+      "statement": "Objectless reftable footers accept zero or a valid hash prefix width but reject an object index and out-of-range widths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/reftable.rs::footer_objects_zero_allows_valid_object_id_len_and_rejects_invalid"
+    },
+    "REQ-WRITE-1029": {
+      "statement": "Batched files updates retain lock-time comparisons, directory conflicts, abort and fsync semantics.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave13_refs_reftable.rs::files_batch_update_ref_preserves_cas_df_fsync_and_abort"
+    },
+    "REQ-WRITE-1030": {
+      "statement": "Packed ref lookup handles unsorted input and rejects duplicate names.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave13_refs_reftable.rs::packed_index_handles_unsorted_and_rejects_duplicates"
+    },
+    "REQ-WRITE-1034": {
+      "statement": "Reftable scripting rejects unsorted preimages and retries a changed manifest before the decision callback.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/reftable/scan.rs::write_preimage_rejects_unordered_keys_and_replans_a_stale_list"
+    },
+    "REQ-WRITE-1031": {
+      "statement": "The injected update-ref.prepared error leaves files and reftable refs unchanged and releases transaction locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave13_refs_reftable.rs::update_ref_prepared_failpoint_leaves_files_and_reftable_unchanged"
+    },
+    "REQ-WRITE-1032": {
+      "statement": "Reftable tombstone scans and stdin ref transactions agree with Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_refs_reftable.rs::cli_reftable_tombstone_scan_and_update_ref_stdin_match_git"
+    },
+    "REQ-WRITE-1023": {
+      "statement": "Files-backend stdin ref transactions agree with Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave13_refs_reftable.rs::cli_files_batched_update_ref_stdin_matches_git"
     },
     "REQ-DAG-975": {
       "statement": "Seeded merge bases, ancestry tests and range counts equal a transitive-closure model in both hash formats.",
