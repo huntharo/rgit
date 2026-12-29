@@ -261,3 +261,38 @@ python3 scripts/bench_upstream_perf_matrix.py \
 python3 scripts/bench_upstream_perf_matrix.py \
   --aggregate-dir .local/perf-matrix/results/<run-id>
 ```
+
+## Wave 13 and Wave 14 regression coverage
+
+Use `--only W13,W14` with both `--linux-repo <repository> --materialize-worktree`
+and `--synthetic-suite`. The Wave 13 cases cover raw worktree diff, cached
+index diff, bisect, object listing and long tree listing. The function log
+case needs a recognizable function in the selected source file. The
+independent walk needs at least two tips. Check the case list in the
+scorecard when changing fixtures.
+
+Each Wave 14 case below has a corresponding Rust work budget. The columns
+give the input sizes and the work observed on generated Linux fixtures
+with Git 2.56.1. CI enforces the bounds in the tests. Wall time remains a
+separate measurement. The test symbols are indexed by issue in
+[the requirements ledger](../formal/spec/requirements.json).
+
+| Issue | Matrix case suffix | Input sizes | Work per invocation |
+| --- | --- | --- | --- |
+| PWR-1145 | `topo_tools` | 32, 64, 128 unchanged commits | 4 tree reads for a two-result page |
+| PWR-1146 | `follow_linux` | 32, 64, 128 commits per gap | 7 tree reads across two renames |
+| PWR-1147 | `mega_renames` | 8, 16, 32 directories at six picks | 24 tree reads, 4 rename blob reads and one checkout |
+| PWR-1147 | `mega_renames` | 4, 8, 16 picks at 20 directories | 18, 30, 54 tree reads and one checkout |
+| PWR-1148 | `linux_describe` | 16, 32, 64 release tips | 2 visits for the newest tag, 137, 281, 569 for the early tag |
+| PWR-1149 | `all_tags` | 16, 32, 64 release tips | 22, 38, 70 graph visits |
+| PWR-1150 | `cat_sorted` | 8, 16, 32 packed commits | Zero pack payload reads |
+| PWR-1151 | `packed_delete` | 1,000, 2,000, 4,000 refs | 182,457, 314,745, 567,033 bytes read |
+| PWR-1152 | `linux_numstat` | 8, 16, 32 changes | 24, 48, 96 pack records |
+| PWR-1153 | `combined` | 8, 16, 32 two-parent merges | At most 12 pack catalog opens per page |
+| PWR-1154 | `ignore_missing` | 8, 16, 32 changes | 9, 17, 33 pack records |
+| PWR-1155 | `line_full` | 8, 16, 32 changes | 25, 49, 97 pack records |
+| PWR-1156 | `go_two` | 32, 64, 128 unchanged commits | 7 tree reads for a two-result page |
+| PWR-1157 | `zig_last` | 32, 64, 128 unchanged commits | 6 pack records |
+| PWR-1158 | `alternate_batch` | 8, 16, 32 groups of four requests | 16, 32, 64 packed headers and two catalog opens |
+| PWR-1159 | `repo_structure` | 32, 64, 128 directory entries | 39, 71, 135 header lookups and zero blob payload reads |
+| PWR-1160 | `mac_ere` | 8, 16, 32 files | 8, 16, 32 packed blob reads |
