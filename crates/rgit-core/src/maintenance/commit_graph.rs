@@ -387,7 +387,9 @@ fn write_with_source(
     source: CommitSource<'_>,
     options: &CommitGraphOptions,
 ) -> Result<CommitGraphOutcome, Error> {
-    storage.mutation_policy()?;
+    // A graph names trees by ID and never rewrites packs. Promised trees
+    // and blobs need not be present to collect commit edges.
+    storage.pack_policy(true)?;
     if !storage.graph_policy()?.is_empty()
         || !crate::replace::for_reads(&storage.repo.inner)?.is_empty()
     {
