@@ -895,6 +895,22 @@ fn fetch_with_heads(
             }
         }
     }
+    // Explicit refspecs do not request HEAD in Git's v2 fetch. Our
+    // advertisement is broader, so do not infer a default from those.
+    let remote_head = if !prefetch
+        && !explicit
+        && !fetch.dry_run
+        && requested.is_empty()
+        && let Some(name) = remote_name.as_deref()
+    {
+        let entries: Box<dyn Iterator<Item = &crate::store::config::Entry> + '_> = match &stack {
+            Some(stack) => Box::new(stack.iter().map(|s| &s.entry)),
+            None => Box::new(super::configuration(repo)),
+        };
+        plan_remote_head(name, &announced, &specs, entries)?
+    } else {
+        None
+    };
     let tags = tag_differences(&local, &announced.refs);
     let log = (!prefetch)
         .then(|| -> Result<_, Error> {
@@ -911,6 +927,7 @@ fn fetch_with_heads(
         &mut peer,
         &root,
         Receive {
+            private_clone: false,
             refs,
             optional_tags,
             updates,
@@ -973,6 +990,39 @@ fn fetch_with_heads(
     if rejected_tag {
         return Err(Error::Rejected("would clobber existing tag"));
     }
+    if let Some(RemoteHeadPlan {
+        name,
+        target,
+        expected,
+        always,
+    }) = remote_head
+        && repo.inner.exact_ref_id(&target)? == Some(expected.oid())
+        && repo
+            .symbolic_reference_with_mode(&name, false, false)?
+            .as_deref()
+            != Some(&target)
+        && (always
+            || (repo.inner.exact_ref_id(&name)?.is_none()
+                && repo
+                    .symbolic_reference_with_mode(&name, false, false)?
+                    .is_none()))
+    {
+        write::failpoint("transport.remote-head-planned")?;
+        let log = if repo.tracking_reflog_enabled(&name)? {
+            Some(write::RefLog {
+                committer: log_identity(repo)?,
+                message: b"fetch".to_vec(),
+            })
+        } else {
+            None
+        };
+        repo.edit_symbolic_ref_checked(
+            &name,
+            Some(&target),
+            log.as_ref(),
+            Some((expected, !always)),
+        )?;
+    }
     if let Some(head) = upstream_head {
         let source = match sources.as_slice() {
             [source] if !requested.is_empty() => Some(source.name.as_slice()),
@@ -1013,6 +1063,64 @@ fn fetch_with_heads(
         },
         integration_target,
     ))
+}
+
+struct RemoteHeadPlan {
+    name: Vec<u8>,
+    target: Vec<u8>,
+    expected: ObjectId,
+    always: bool,
+}
+
+fn plan_remote_head<'a>(
+    remote: &[u8],
+    announced: &RemoteRefs,
+    specs: &[TrackingSpec<'_>],
+    entries: impl Iterator<Item = &'a crate::store::config::Entry>,
+) -> Result<Option<RemoteHeadPlan>, Error> {
+    let mut global = None;
+    let mut specific = None;
+    for entry in entries.filter(|e| e.name == b"followremotehead") {
+        if entry.section.as_ref() == b"remote" && entry.subsection.as_deref() == Some(remote) {
+            specific = entry.value.as_deref();
+        } else if entry.section.as_ref() == b"fetch" && entry.subsection.is_none() {
+            global = entry.value.as_deref();
+        }
+    }
+    let policy = specific.or(global).unwrap_or(b"create");
+    if policy.eq_ignore_ascii_case(b"never") {
+        return Ok(None);
+    }
+    let Some(head) = announced.refs.iter().find(|r| r.name == b"HEAD") else {
+        return Ok(None);
+    };
+    let (Some(source), Some(expected)) = (head.symref_target.as_deref(), head.id) else {
+        return Ok(None);
+    };
+    let Some(branch) = source.strip_prefix(b"refs/heads/") else {
+        return Ok(None);
+    };
+    let prefix = tracking_prefix(remote)?;
+    let name = [prefix.as_slice(), b"HEAD"].concat();
+    let target = [prefix.as_slice(), branch].concat();
+    if target == name
+        || validate_refname(&target).is_err()
+        || !specs
+            .iter()
+            .any(|spec| spec.destination(source).as_ref() == Some(&target))
+        || !announced
+            .refs
+            .iter()
+            .any(|r| r.name == source && r.id == Some(expected))
+    {
+        return Ok(None);
+    }
+    Ok(Some(RemoteHeadPlan {
+        name,
+        target,
+        expected,
+        always: policy.eq_ignore_ascii_case(b"always"),
+    }))
 }
 
 /// Advertised names that a later merge of `FETCH_HEAD` integrates.
@@ -2407,6 +2515,7 @@ pub fn clone_with_mode(
         &mut peer,
         &root,
         Receive {
+            private_clone: true,
             refs,
             optional_tags,
             updates,
@@ -2507,7 +2616,9 @@ pub fn clone_with_mode(
         let fresh = Repository::discover_history(&path)?;
         let populated = if mode.sparse {
             false
-        } else if filter.is_none() && matches!(clone.ref_format, RefFormat::Files) {
+        } else if matches!(clone.ref_format, RefFormat::Files) {
+            // prepare_checkout has materialized the complete tip for
+            // filtered clones too. Use the descriptor-bounded fresh checkout.
             LocalRepository::discover(&path)?.checkout_fresh_clone(&fresh, head)?
         } else {
             write::checkout_gitlink_clone(&fresh, head)?
@@ -2532,6 +2643,7 @@ pub fn clone_with_mode(
 }
 
 struct Receive<'a> {
+    private_clone: bool,
     refs: Vec<&'a RemoteRef>,
     optional_tags: Vec<&'a RemoteRef>,
     updates: BTreeMap<Vec<u8>, RefEdit>,
@@ -2550,6 +2662,44 @@ enum CopyPack {
     Wanted,
 }
 
+struct Publication<'a> {
+    repo: &'a Repository,
+    protect_head: bool,
+    private_files: bool,
+    cancel: &'a super::Cancellation,
+}
+
+impl Publication<'_> {
+    // A private clone is published by one final directory rename. Keep
+    // ref locks bounded inside it, installing the pack exactly once under
+    // the first locks. Never split an existing repository's transaction.
+    fn publish(
+        &self,
+        updates: &[RefEdit],
+        log: Option<&write::TransportLog>,
+        install: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let Self {
+            repo,
+            protect_head,
+            private_files,
+            cancel,
+        } = *self;
+        let limit = (crate::fsx::descriptor_limit() / 4).clamp(1, 256);
+        let split = if private_files {
+            updates.len().min(limit)
+        } else {
+            updates.len()
+        };
+        let (first, rest) = updates.split_at(split);
+        repo.publish_transport_refs_logged(first, protect_head, log, install)?;
+        for batch in rest.chunks(limit) {
+            repo.publish_transport_refs(batch, false, || cancel.check())?;
+        }
+        Ok(())
+    }
+}
+
 fn receive(
     repo: &Repository,
     peer: &mut Peer<'_>,
@@ -2564,6 +2714,12 @@ fn receive(
             .updates
             .keys()
             .any(|name| name.starts_with(b"refs/heads/"));
+    let publication = Publication {
+        repo,
+        protect_head,
+        cancel,
+        private_files: plan.private_clone && !repo.inner.format().reftable,
+    };
     let common = repo.inner.shared();
     let previous = shallow::read(repo, common)?;
     if let Peer::Bundle(_, header, _) = &*peer {
@@ -2720,7 +2876,7 @@ fn receive(
             return Ok(changes);
         }
         let updates: Vec<_> = plan.updates.into_values().collect();
-        repo.publish_transport_refs_logged(&updates, protect_head, log.as_ref(), || {
+        publication.publish(&updates, log.as_ref(), || {
             cancel.check()?;
             if let Some((filter, remote)) = plan.filter {
                 promisor::install_config(repo, remote, filter)?;
@@ -2916,7 +3072,7 @@ fn receive(
     }
     let staged = shallow::Change::stage(repo, common, &previous, first)?;
     let updates: Vec<_> = plan.updates.into_values().collect();
-    repo.publish_transport_refs_logged(&updates, protect_head, log.as_ref(), || {
+    publication.publish(&updates, log.as_ref(), || {
         cancel.check()?;
         if let Some((filter, remote)) = plan.filter {
             promisor::install_config(repo, remote, filter)?;
@@ -3157,6 +3313,7 @@ pub(crate) fn clone_submodule(
         &mut peer,
         &root,
         Receive {
+            private_clone: false,
             refs: required,
             optional_tags: Vec::new(),
             updates,
@@ -3256,6 +3413,7 @@ pub(crate) fn fetch_submodule(
         &mut peer,
         &root,
         Receive {
+            private_clone: false,
             refs: vec![selected],
             optional_tags: Vec::new(),
             updates,

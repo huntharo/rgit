@@ -224,8 +224,23 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
                 .map(|entry| crate::git_path_bytes(dunce::simplified(&entry.path)))
                 .collect::<Result<Vec<_>>>()?;
             let width = paths.iter().map(|path| path.len()).max().unwrap_or(0);
-            for (entry, path) in entries.iter().zip(paths) {
-                print_worktree(out, entry, args, &path, width, null_head.as_bytes())?;
+            let (abbreviated, oid_width) = if args.porcelain {
+                (Vec::new(), 0)
+            } else {
+                repo.abbreviate_worktree_heads(&entries)?
+            };
+            for (index, (entry, path)) in entries.iter().zip(paths).enumerate() {
+                let short_id = abbreviated.get(index).and_then(Option::as_deref);
+                print_worktree(
+                    out,
+                    entry,
+                    args,
+                    &path,
+                    width,
+                    null_head.as_bytes(),
+                    short_id,
+                    oid_width,
+                )?;
             }
         }
         WorktreeCommand::Remove(args) => {
@@ -456,6 +471,7 @@ fn worktree_cutoff(value: &str) -> Result<i64> {
     history_cli::history_date(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_worktree(
     out: &mut impl Write,
     entry: &Worktree,
@@ -463,6 +479,8 @@ fn print_worktree(
     path: &[u8],
     width: usize,
     null_head: &[u8],
+    short_id: Option<&str>,
+    oid_width: usize,
 ) -> Result<()> {
     let nul = args.nul;
     let id = entry
@@ -518,7 +536,12 @@ fn print_worktree(
         if entry.bare {
             out.write_all(b"(bare)")?;
         } else {
-            out.write_all(id.as_ref().map_or(b"0000000".as_slice(), |hex| &hex[..7]))?;
+            let short = short_id.unwrap_or("0000000");
+            out.write_all(short.as_bytes())?;
+            let pad = oid_width.saturating_sub(short.len());
+            if pad > 0 {
+                write!(out, "{:pad$}", "")?;
+            }
             if let Some(branch) = &entry.branch {
                 out.write_all(b" [")?;
                 out.write_all(branch.strip_prefix(b"refs/heads/").unwrap_or(branch))?;
@@ -528,12 +551,9 @@ fn print_worktree(
             }
         }
         if let Some(reason) = &entry.locked {
-            if args.verbose {
-                out.write_all(b"\n\tlocked")?;
-                if !reason.is_empty() {
-                    out.write_all(b": ")?;
-                    out.write_all(reason)?;
-                }
+            if args.verbose && !reason.is_empty() {
+                out.write_all(b"\n\tlocked: ")?;
+                out.write_all(reason)?;
             } else {
                 out.write_all(b" locked")?;
             }

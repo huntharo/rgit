@@ -4714,6 +4714,17 @@ impl MetadataSnapshot {
         )?)
     }
 
+    pub(crate) fn ignored_child(&self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
+        self.check(path, false)?;
+        Ok(crate::store::ignore::from_visible_parent(
+            path,
+            is_dir,
+            self.fold,
+            self.info_exclude.as_ref(),
+            |name| self.ignore.get(name),
+        )?)
+    }
+
     pub(crate) fn is_ignored(&self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
         self.check(path, false)?;
         Ok(crate::store::ignore::from_snapshot(

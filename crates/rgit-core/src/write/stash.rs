@@ -1392,15 +1392,10 @@ impl LocalRepository {
             .filter(|entry| entry.skip_worktree)
             .map(|entry| entry.path.as_slice())
             .collect::<BTreeSet<_>>();
-        let mut checker = crate::store::odb::ReadSession::new(&db);
-        let trust_mode = self
-            .store
-            .config()
-            .boolean(b"core", b"filemode")?
-            .unwrap_or(!cfg!(windows));
-        // Every path the entry records must be clean against HEAD, so the
-        // checkout leaves it at the stash base and the indexed application
-        // cannot conflict after the branch has been created.
+        let mut check = BTreeSet::new();
+        // At the stash base, --keep-index can leave a staged change
+        // already at the requested result. Only carry that change through
+        // checkout if both saved trees agree and the worktree matches it.
         let touched = changed_paths(&base, &saved)
             .into_iter()
             .chain(changed_paths(&base, &staged))
@@ -1408,18 +1403,33 @@ impl LocalRepository {
             .collect::<BTreeSet<_>>();
         for path in &touched {
             let indexed = current.get(path);
-            let clean = indexed == head_tree.get(path)
-                && !(extra.contains_key(path) && base.contains_key(path))
-                && match indexed {
-                    Some(&leaf) => {
-                        hidden.contains(path.as_slice())
-                            || check_content(wt, path, leaf, &mut checker, trust_mode)?
-                    }
-                    None => wt.lstat(path)?.is_none(),
-                };
-            if !clean {
+            let retained = head_tree.get(path) == base.get(path)
+                && indexed == staged.get(path)
+                && indexed == saved.get(path)
+                && !extra.contains_key(path);
+            if (indexed != head_tree.get(path) && !retained)
+                || (extra.contains_key(path) && base.contains_key(path))
+                || (indexed.is_none() && wt.lstat(path)?.is_some())
+            {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
+            if indexed.is_some() && !hidden.contains(path.as_slice()) {
+                check.insert(path.clone());
+            }
+        }
+        if !check.is_empty() {
+            // Compare the clean projection, including EOL conversion, before
+            // creating the branch. The worktree need not equal the raw blob.
+            Checkout::new(
+                self,
+                Some(wt),
+                &current,
+                &current,
+                &BTreeSet::new(),
+                false,
+                &db,
+            )?
+            .require_clean_paths(self, wt, &current, &db, check)?;
         }
         let start = start.to_hex()?;
         if !self.checkout_new_branch(name, &start)? {

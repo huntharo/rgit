@@ -1252,10 +1252,13 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     None => None,
                 },
                 bloom: PackBloom::Unbuilt,
+                evicted: false,
                 pack: None,
             });
         }
         Some(Catalog {
+            open_limit: c.open_limit,
+            recent: Default::default(),
             pack_dir: c.pack_dir.clone(),
             hash: c.hash,
             midx: Vec::new(),
@@ -2441,6 +2444,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         index: slot.index.clone(),
                         point: None,
                         bloom: PackBloom::Unbuilt,
+                        evicted: false,
                         pack,
                     });
                 }
@@ -2450,6 +2454,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     ..Default::default()
                 };
                 session.catalog = Some(Some(Catalog {
+                    open_limit: c.open_limit,
+                    recent: c.recent.clone(),
                     pack_dir: c.pack_dir.clone(),
                     hash: c.hash,
                     midx: Vec::new(),
@@ -2991,6 +2997,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             rows: std::ops::Range<usize>,
         }
         let slots = catalog.slots.len();
+        // The parallel checksum queue borrows every pack simultaneously.
+        if slots > catalog.open_limit {
+            return Ok((0..slots).collect());
+        }
         let mut bytes = 0;
         let mut count = 0;
         for slot in 0..slots {
@@ -3842,7 +3852,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if let Some(Some(catalog)) = &mut self.catalog {
             let dense = selected.saturating_mul(SPARSE_REUSE_RATIO) > stored;
             for slot in 0..catalog.slots.len() {
-                if catalog.slots[slot].pack.is_some()
+                if (catalog.slots[slot].evicted || catalog.slots[slot].pack.is_some())
                     && (dense || catalog.slots[slot].point.is_none())
                 {
                     catalog.open_pack(slot).map_err(Error::from)?.verify()?;
@@ -4667,7 +4677,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..workers {
-                let reader = pack.scan_reader()?;
+                let mut reader = pack.scan_reader()?;
+                if transfer {
+                    reader.scattered_reads();
+                }
                 let scan = &scan;
                 let next_ref = &next;
                 handles.push(
@@ -5048,6 +5061,8 @@ struct Slot {
     index: Option<Arc<Index>>,
     point: Option<Box<pack::point::PointIndex>>,
     bloom: PackBloom,
+    // A batch can still owe a checksum after its handle leaves the LRU.
+    evicted: bool,
     pack: Option<Pack>,
 }
 
@@ -5076,7 +5091,15 @@ fn reader_budget(limit: usize, slots: usize) -> usize {
         .max(1)
 }
 
+// Allow multiple simultaneous catalogs, positional indexes, workers and
+// transient file/ref locks even at a low RLIMIT_NOFILE.
+fn open_pack_budget() -> usize {
+    (crate::fsx::descriptor_limit() / 8).clamp(1, PACK_LIMIT)
+}
+
 struct Catalog {
+    open_limit: usize,
+    recent: std::collections::VecDeque<usize>,
     // Physical offsets are valid only for this catalog generation.
     headers: HashMap<(usize, u64), ResolvedHeader>,
     header_stream: Option<zlib_rs::Inflate>,
@@ -5141,6 +5164,8 @@ impl Catalog {
 
     fn single_pack(anchor: &Anchor, hash: HashKind, index: Arc<Index>, pack: Pack) -> Self {
         Self {
+            open_limit: 1,
+            recent: Default::default(),
             pack_dir: anchor.clone(),
             hash,
             midx: Vec::new(),
@@ -5150,6 +5175,7 @@ impl Catalog {
                 index: Some(index),
                 point: None,
                 bloom: PackBloom::Unbuilt,
+                evicted: false,
                 pack: Some(pack),
             }],
             probe_order: vec![0],
@@ -5212,7 +5238,7 @@ impl Catalog {
         // the base. Keep those positional too, so opening a single tip
         // need not build a reverse map and fault in MiB-sized windows.
         let index_threshold = if large_midx { 256 * 1024 } else { THRESHOLD };
-        for slot in &mut catalog.slots {
+        for slot in catalog.slots.iter_mut().take(catalog.open_limit) {
             if catalog
                 .pack_dir
                 .lstat(&slot.idx_name)?
@@ -5314,6 +5340,7 @@ impl Catalog {
                 index: None,
                 point: None,
                 bloom: PackBloom::Unbuilt,
+                evicted: false,
                 pack: None,
             });
         }
@@ -5323,12 +5350,15 @@ impl Catalog {
             index: None,
             point: None,
             bloom: PackBloom::Unbuilt,
+            evicted: false,
             pack: None,
         }));
         if slots.len() > PACK_LIMIT {
             return Err(Error::Limit("pack count"));
         }
         Ok(Some(Self {
+            open_limit: open_pack_budget(),
+            recent: Default::default(),
             pack_dir,
             hash,
             midx,
@@ -5644,6 +5674,17 @@ impl Catalog {
     }
 
     fn open_pack(&mut self, slot: usize) -> Result<&mut Pack, CatalogError> {
+        if self.slots.len() > self.open_limit && self.recent.back() != Some(&slot) {
+            if let Some(pos) = self.recent.iter().position(|&i| i == slot) {
+                self.recent.remove(pos);
+            } else if self.recent.len() == self.open_limit
+                && let Some(old) = self.recent.pop_front()
+            {
+                self.slots[old].evicted = true;
+                self.slots[old].pack = None;
+            }
+            self.recent.push_back(slot);
+        }
         let slot = self
             .slots
             .get_mut(slot)
@@ -5661,6 +5702,10 @@ impl Catalog {
             );
             slot.pack = Some(match pack {
                 Ok(mut pack) => {
+                    // Catalog verification never vouches for a replacement handle.
+                    if self.verified {
+                        pack.verify()?;
+                    }
                     if self.bulk_transfer {
                         pack.scattered_reads();
                     } else if self.long_walk {
@@ -7581,6 +7626,34 @@ mod tests {
                 assert!(writer.finish()?.0.is_empty());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_density_checks_evicted_packs() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        packed_commit(root, "sha1")?;
+        git(root, &["commit", "--allow-empty", "-qm", "second"])?;
+        git(root, &["repack", "-d"])?;
+        let db = Repository::discover(root)?.object_database()?;
+        let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("missing catalog")?;
+        assert_eq!(catalog.slots.len(), 2);
+        catalog.open_limit = 1;
+        for i in 0..2 {
+            catalog.index(i).map_err(Error::from)?;
+            catalog.open_pack(i).map_err(Error::from)?;
+        }
+        assert!(catalog.slots[0].pack.is_none());
+        let file = String::from_utf8(pack_name(&catalog.slots[0].idx_name)?)?;
+        let path = root.join(".git/objects/pack").join(file);
+        let mut corrupt = std::fs::read(&path)?;
+        corrupt[13] ^= 1;
+        std::fs::rename(&path, root.join("original.pack"))?;
+        std::fs::write(&path, corrupt)?;
+        let mut reader = ReadSession::new(&db);
+        reader.catalog = Some(Some(catalog));
+        assert!(reader.check_batch_density(usize::MAX).is_err());
         Ok(())
     }
 

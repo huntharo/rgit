@@ -77,6 +77,12 @@ pub struct MergeTreeArgs {
 
 #[derive(Args)]
 pub struct RangeDiffArgs {
+    #[arg(short = 's', long = "no-patch", overrides_with = "patch")]
+    no_patch: bool,
+    #[arg(short = 'p', long = "patch", overrides_with = "no_patch")]
+    patch: bool,
+    #[command(flatten)]
+    color: crate::terminal::ColorArgs,
     #[arg(required = true, num_args = 1..=3)]
     ranges: Vec<OsString>,
 }
@@ -395,7 +401,12 @@ pub struct CheckRefFormatArgs {
     name: OsString,
 }
 
-pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+pub fn run(
+    command: &Command,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
     let Command::TreePlumbing(command) = command else {
         return Ok(None);
     };
@@ -424,7 +435,12 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             merge_tree_output(args, &result, out)?
         }
         TreePlumbingCommand::RangeDiff(args) => {
-            let pairs = match repo()?.range_diff(&bytes(&args.ranges)?) {
+            let repo = repo()?;
+            let color = args
+                .color
+                .mode(b"diff", directory, Some(&repo), overrides)?
+                .enabled();
+            let pairs = match repo.range_diff(&bytes(&args.ranges)?) {
                 Err(rgit_core::Error::InvalidRangeDiff) => {
                     diagnostic!("fatal: need two commit ranges");
                     return Ok(Some(129));
@@ -448,15 +464,68 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 .max()
                 .unwrap_or(7);
             for pair in pairs {
-                range_label(out, pair.left.as_ref(), width, abbreviation)?;
-                write!(out, " {} ", char::from(pair.status))?;
-                range_label(out, pair.right.as_ref(), width, abbreviation)?;
-                out.write_all(b" ")?;
-                if let Some(commit) = pair.left.or(pair.right) {
-                    out.write_all(&commit.subject)?;
+                let subject = pair
+                    .left
+                    .as_ref()
+                    .or(pair.right.as_ref())
+                    .map(|commit| commit.subject.as_slice())
+                    .unwrap_or_default();
+                if color {
+                    match pair.status {
+                        b'=' => {
+                            out.write_all(b"\x1b[33m")?;
+                            range_label(out, pair.left.as_ref(), width, abbreviation)?;
+                            out.write_all(b" = ")?;
+                            range_label(out, pair.right.as_ref(), width, abbreviation)?;
+                            out.write_all(b" ")?;
+                            out.write_all(subject)?;
+                            out.write_all(b"\x1b[m\n")?;
+                        }
+                        b'<' => {
+                            out.write_all(b"\x1b[31m")?;
+                            range_label(out, pair.left.as_ref(), width, abbreviation)?;
+                            out.write_all(b" < ")?;
+                            range_label(out, pair.right.as_ref(), width, abbreviation)?;
+                            out.write_all(b" ")?;
+                            out.write_all(subject)?;
+                            out.write_all(b"\x1b[m\n")?;
+                        }
+                        b'>' => {
+                            out.write_all(b"\x1b[32m")?;
+                            range_label(out, pair.left.as_ref(), width, abbreviation)?;
+                            out.write_all(b" > ")?;
+                            range_label(out, pair.right.as_ref(), width, abbreviation)?;
+                            out.write_all(b" ")?;
+                            out.write_all(subject)?;
+                            out.write_all(b"\x1b[m\n")?;
+                        }
+                        _ => {
+                            out.write_all(b"\x1b[31m")?;
+                            range_label(out, pair.left.as_ref(), width, abbreviation)?;
+                            out.write_all(b" \x1b[m\x1b[33m")?;
+                            out.write_all(&[pair.status])?;
+                            out.write_all(b"\x1b[m\x1b[32m ")?;
+                            range_label(out, pair.right.as_ref(), width, abbreviation)?;
+                            out.write_all(b"\x1b[m\x1b[33m ")?;
+                            out.write_all(subject)?;
+                            out.write_all(b"\x1b[m\n")?;
+                        }
+                    }
+                } else {
+                    range_label(out, pair.left.as_ref(), width, abbreviation)?;
+                    write!(out, " {} ", char::from(pair.status))?;
+                    range_label(out, pair.right.as_ref(), width, abbreviation)?;
+                    out.write_all(b" ")?;
+                    out.write_all(subject)?;
+                    out.write_all(b"\n")?;
                 }
-                out.write_all(b"\n")?;
-                out.write_all(&pair.diff)?;
+                if !args.no_patch {
+                    if color {
+                        write_colored_range_diff(out, &pair.diff)?;
+                    } else {
+                        out.write_all(&pair.diff)?;
+                    }
+                }
             }
             0
         }
@@ -728,6 +797,59 @@ fn range_label(
         )?;
     } else {
         write!(out, "{:>width$}:  {}", "-", "-".repeat(abbreviation))?;
+    }
+    Ok(())
+}
+
+fn write_colored_range_diff(out: &mut impl Write, diff: &[u8]) -> Result<()> {
+    for raw in diff.split_inclusive(|&byte| byte == b'\n') {
+        let (line, nl) = match raw.strip_suffix(b"\n") {
+            Some(stripped) => (stripped, true),
+            None => (raw, false),
+        };
+        if let Some(section) = line.strip_prefix(b"    @@ ") {
+            out.write_all(b"    \x1b[7m\x1b[36m@@\x1b[m \x1b[m")?;
+            out.write_all(section)?;
+            out.write_all(b"\x1b[m")?;
+        } else if let Some(rest) = line.strip_prefix(b"    --") {
+            out.write_all(b"    \x1b[7m\x1b[31m-\x1b[m\x1b[2;31m-")?;
+            out.write_all(rest)?;
+            out.write_all(b"\x1b[m")?;
+        } else if let Some(rest) = line.strip_prefix(b"    -+") {
+            out.write_all(b"    \x1b[7m\x1b[31m-\x1b[m\x1b[2;32m+")?;
+            out.write_all(rest)?;
+            out.write_all(b"\x1b[m")?;
+        } else if let Some(rest) = line.strip_prefix(b"    +-") {
+            out.write_all(b"    \x1b[7m\x1b[32m+\x1b[m\x1b[1;31m-")?;
+            out.write_all(rest)?;
+            out.write_all(b"\x1b[m")?;
+        } else if let Some(rest) = line.strip_prefix(b"    ++") {
+            out.write_all(b"    \x1b[7m\x1b[32m+\x1b[m\x1b[1;32m+")?;
+            out.write_all(rest)?;
+            out.write_all(b"\x1b[m")?;
+        } else if let Some(rest) = line.strip_prefix(b"    -") {
+            out.write_all(b"    \x1b[31m-")?;
+            out.write_all(rest)?;
+            out.write_all(b"\x1b[m")?;
+        } else if let Some(rest) = line.strip_prefix(b"    +") {
+            out.write_all(b"    \x1b[32m+")?;
+            out.write_all(rest)?;
+            out.write_all(b"\x1b[m")?;
+        } else if let Some(rest) = line.strip_prefix(b"     -") {
+            out.write_all(b"    \x1b[31m -")?;
+            out.write_all(rest)?;
+            out.write_all(b"\x1b[m")?;
+        } else if let Some(rest) = line.strip_prefix(b"     +") {
+            out.write_all(b"    \x1b[32m +")?;
+            out.write_all(rest)?;
+            out.write_all(b"\x1b[m")?;
+        } else {
+            out.write_all(line)?;
+            out.write_all(b"\x1b[m")?;
+        }
+        if nl {
+            out.write_all(b"\n")?;
+        }
     }
     Ok(())
 }

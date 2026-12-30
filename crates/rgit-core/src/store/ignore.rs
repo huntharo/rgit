@@ -367,6 +367,38 @@ impl Borrow<IgnoreRules> for Source<'_> {
     }
 }
 
+/// A top-down walk already checked the parent. Only match the new entry,
+/// starting at the nearest .gitignore. A negation also ends the search.
+pub(crate) fn from_visible_parent<'a>(
+    path: &[u8],
+    directory: bool,
+    fold: bool,
+    exclude: Option<&'a IgnoreRules>,
+    mut get: impl FnMut(&[u8]) -> Option<&'a IgnoreRules>,
+) -> Result<bool, Error> {
+    let mut budget = glob::budget();
+    for (slash, _) in path.iter().enumerate().rev().filter(|&(_, &b)| b == b'/') {
+        let name = glob::metadata_path(&path[..slash], b".gitignore");
+        if let Some(rules) = get(&name)
+            && let Some(rule) = rules.matching(&path[slash + 1..], directory, fold, &mut budget)?
+        {
+            return Ok(rule.ignored);
+        }
+    }
+    COMMAND.with_borrow(|slot| {
+        let global = slot.as_ref().and_then(|cmd| cmd.snapshot.as_ref());
+        for rules in [get(b".gitignore"), exclude, global.map(|file| &file.rules)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(rule) = rules.matching(path, directory, fold, &mut budget)? {
+                return Ok(rule.ignored);
+            }
+        }
+        Ok(false)
+    })
+}
+
 pub(crate) fn from_snapshot<'a>(
     path: &[u8],
     is_directory: bool,

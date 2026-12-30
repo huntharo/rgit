@@ -99,6 +99,10 @@ pub(crate) fn read_mbox_with(input: &[u8], options: MailOptions) -> Result<Vec<M
         .iter()
         .map(|raw| {
             let info = mail_info(raw, options.scissors)?;
+            // Unlike mailinfo, am needs a dated author for the commit.
+            if info.date.is_empty() {
+                return Err(invalid());
+            }
             let mut message = info.subject;
             if !info.body.is_empty() {
                 message.extend_from_slice(b"\n\n");
@@ -375,8 +379,11 @@ pub fn mail_info(raw: &[u8], scissors: bool) -> Result<MailInfo, Error> {
         Some(_) => return Err(Error::UnsupportedCapability("patch mail transfer encoding")),
     };
     let (body, flowed) = flowed_body(body, header(b"Content-Type").unwrap_or_default());
-    let mut date = header(b"Date").ok_or_else(invalid)?.to_vec();
-    let (seconds, offset_minutes) = rfc_date(&date)?;
+    let mut date = header(b"Date").unwrap_or_default().to_vec();
+    let (seconds, offset_minutes) = header(b"Date")
+        .map(rfc_date)
+        .transpose()?
+        .unwrap_or_default();
     let sender = decode_header(header(b"From").ok_or_else(invalid)?)?;
     let open = sender
         .iter()

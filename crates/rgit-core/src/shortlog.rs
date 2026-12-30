@@ -7,9 +7,11 @@ use std::{
 
 use crate::{
     BStr, Error, ObjectKind, Repository,
+    history_filter::FilterOptions,
     inspection::{InspectionObjects, store_corrupt},
     log_show::Commit,
     mailmap::{Contact, Mailmap},
+    rev_list::RevListOptions,
     trailers,
 };
 
@@ -73,12 +75,30 @@ impl Repository {
         config: &trailers::Config,
         max_count: Option<usize>,
     ) -> Result<Vec<AuthorSummary>, Error> {
-        let revisions = if revisions.is_empty() {
+        let walk = RevListOptions {
+            max_count,
+            ..Default::default()
+        };
+        self.shortlog_with_options(revisions, options, &walk, None, mailmap, config)
+    }
+
+    /// Summarize commits matching `revisions`, `walk` revision selectors/options,
+    /// and optional history `filters`.
+    pub fn shortlog_with_options(
+        &self,
+        revisions: &[&BStr],
+        options: &ShortlogOptions<'_>,
+        walk: &RevListOptions,
+        filters: Option<&FilterOptions>,
+        mailmap: &Mailmap,
+        config: &trailers::Config,
+    ) -> Result<Vec<AuthorSummary>, Error> {
+        let revisions = if revisions.is_empty() && !walk.has_ref_selectors() {
             &[BStr::new(b"HEAD")][..]
         } else {
             revisions
         };
-        let rows = self.shortlog_commits(revisions, max_count)?;
+        let rows = self.shortlog_commits(revisions, walk, filters)?;
         let groups = if options.groups.is_empty() {
             &[Group::Author][..]
         } else {

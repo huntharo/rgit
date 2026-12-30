@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    hash::{BuildHasher, RandomState},
     io::{self, Read, Write},
     sync::{
         Mutex,
@@ -599,7 +600,13 @@ const MAX_CACHED_EDGES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Connectivity {
-    positions: std::collections::HashMap<ObjectId, u32>,
+    // Store each 20/32-byte name once. Slots are stable row numbers, with
+    // no deletions or tombstones. Use a keyed hash for untrusted names.
+    positions: Vec<u32>,
+    hasher: RandomState,
+    // Adjacent tree revisions repeat most children. Cache row numbers,
+    // never identity: collisions still use the full keyed map.
+    recent: Vec<u32>,
     // Hold wide rows until their published counterparts are known. Keep
     // the original edges for any tree we cannot align. Bounded per pack.
     deferred: BTreeMap<Oid, Edges>,
@@ -624,10 +631,57 @@ struct Node {
 }
 
 impl Connectivity {
+    const EMPTY: u32 = u32::MAX;
+
+    // At most 3/4 full, so every probe encounters an empty slot.
+    fn probe(&self, id: Oid) -> usize {
+        let mask = self.positions.len() - 1;
+        let mut at = self.hasher.hash_one(id.as_bytes()) as usize & mask;
+        loop {
+            let row = self.positions[at];
+            if row == Self::EMPTY || self.rows[row as usize].id == id {
+                return at;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn position(&self, id: Oid) -> Option<u32> {
+        if self.positions.is_empty() {
+            return None;
+        }
+        let row = self.positions[self.probe(id)];
+        (row != Self::EMPTY).then_some(row)
+    }
+
+    fn grow_positions(&mut self) {
+        let size = (self.positions.len() * 2).max(16);
+        self.positions = vec![Self::EMPTY; size];
+        for (i, node) in self.rows.iter().enumerate() {
+            let slot = self.probe(node.id);
+            self.positions[slot] = i as u32;
+        }
+    }
+
     fn intern(&mut self, id: Oid, kind: Option<ObjectKind>) -> Result<u32, Error> {
-        let slot = self.positions.entry(ObjectId::from(id));
-        if let std::collections::hash_map::Entry::Occupied(ref occupied) = slot {
-            let row = *occupied.get();
+        const SLOTS: usize = 65536;
+        if self.rows.len() == 4096 && self.recent.is_empty() {
+            self.recent.resize(SLOTS, u32::MAX);
+        }
+        let key = u16::from_le_bytes([id.as_bytes()[0], id.as_bytes()[1]]) as usize;
+        if let Some(&row) = self.recent.get(key)
+            && let Some(node) = self.rows.get(row as usize)
+            && node.id == id
+            && node.kind == kind
+        {
+            return Ok(row);
+        }
+        if self.rows.len() * 4 >= self.positions.len() * 3 {
+            self.grow_positions();
+        }
+        let slot = self.probe(id);
+        let row = self.positions[slot];
+        if row != Self::EMPTY {
             let node = &mut self.rows[row as usize];
             if node.kind.is_some() && kind.is_some() && node.kind != kind {
                 return Err(Error::Protocol(
@@ -635,13 +689,16 @@ impl Connectivity {
                 ));
             }
             node.kind = node.kind.or(kind);
+            if let Some(hit) = self.recent.get_mut(key) {
+                *hit = row;
+            }
             return Ok(row);
         }
         if self.rows.len() >= crate::store::pack::MAX_PACK_OBJECTS {
             return Err(Error::Protocol("pack connectivity exceeds object limit"));
         }
         let row = self.rows.len() as u32;
-        slot.or_insert(row);
+        self.positions[slot] = row;
         self.rows.push(Node {
             id,
             kind,
@@ -714,7 +771,7 @@ impl Connectivity {
     }
 
     fn get(&self, id: &Oid) -> Option<&Node> {
-        let node = &self.rows[*self.positions.get(&ObjectId::from(*id))? as usize];
+        let node = &self.rows[self.position(*id)? as usize];
         node.present.then_some(node)
     }
 
@@ -739,12 +796,11 @@ impl Connectivity {
                 Some(range) => &self.children[range.start as usize..range.end as usize],
                 None => {
                     let mut ids = Vec::new();
+                    let expected = node.kind;
                     for (target, kind) in replay(node)? {
-                        if Some(kind) == node.kind {
+                        if Some(kind) == expected {
                             ids.push(
-                                *self
-                                    .positions
-                                    .get(&target.into())
+                                self.position(target)
                                     .ok_or(Error::Protocol("changed pack links"))?,
                             );
                         }
@@ -1216,7 +1272,7 @@ fn accept_published(
             graph.publish(new, ObjectKind::Tree)?;
             continue;
         }
-        let Some(&row) = graph.positions.get(&ObjectId::from(new)) else {
+        let Some(row) = graph.position(new) else {
             continue;
         };
         let node = &graph.rows[row as usize];
@@ -1265,7 +1321,7 @@ fn accept_published(
         let mut changed = Vec::new();
         compare_trees(hash, &object, &published, |id, kind, old| {
             if old == Some(id) {
-                if graph.positions.contains_key(&ObjectId::from(id)) {
+                if graph.position(id).is_some() {
                     graph.publish(id, kind)?;
                 } else if deferred.is_some() {
                     bump(|work| work.published += 1);
@@ -2518,6 +2574,28 @@ mod boundary_policy_matrix_audit {
                 "pack object points to a missing or mistyped object"
             ))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn connectivity_rehash_and_hot_bucket_collisions_preserve_identity() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let mut graph = Connectivity::default();
+            let mut ids = Vec::new();
+            for i in 0..8192u32 {
+                let mut bytes = [0; 32];
+                bytes[4..8].copy_from_slice(&i.to_be_bytes());
+                let id =
+                    Oid::from_bytes(hash, &bytes[..hash.byte_len()]).map_err(crate::Error::from)?;
+                assert_eq!(graph.intern(id, Some(ObjectKind::Tree))?, i);
+                ids.push(id);
+            }
+            for (row, id) in ids.into_iter().enumerate().rev() {
+                assert_eq!(graph.position(id), Some(row as u32));
+                assert_eq!(graph.intern(id, Some(ObjectKind::Tree))?, row as u32);
+                assert!(graph.intern(id, Some(ObjectKind::Blob)).is_err());
+            }
+        }
         Ok(())
     }
 

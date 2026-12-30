@@ -367,12 +367,17 @@ impl<'a> Walker<'a> {
             }
             walker.settle(oldest)?;
         }
+        let mut seen_heads = BitSet::with_bits(bits);
         for &pos in tips {
-            if !walker.leaves_range(pos)? && !walker.children.contains_key(&pos) {
+            if seen_heads.insert(pos)
+                && !walker.leaves_range(pos)?
+                && !walker.children.contains_key(&pos)
+            {
                 heads.push(pos);
             }
         }
         if walker.options.order == Order::Topo {
+            heads.reverse();
             heads.sort_by_key(|&pos| walker.graph.time(pos));
         }
         for pos in heads {

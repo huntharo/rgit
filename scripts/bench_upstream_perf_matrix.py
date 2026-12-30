@@ -1720,6 +1720,11 @@ def build_mega_repo_cases(
             ]
         )
 
+    cases.append(BenchCase(
+        "mega_p5300_count_objects_verbose", "p5300", "pack_odb",
+        "count-objects -v on the upstream bare repository",
+        lambda b, d: [b, "count-objects", "-v"], wave_tag="W17-P1",
+    ))
     return cases
 
 
@@ -2004,6 +2009,76 @@ def run_synthetic_worktree_group(
         description="reflog show --date=raw HEAD",
         build_args=lambda b, d: [b, "-C", str(d), "reflog", "show", "--date=raw", "HEAD"],
     ))
+    def prep_ignored(tmp: Path) -> Path:
+        trial = _copy_repo(repo, tmp)
+        for i in range(n_files):
+            if i % 64 == 0:
+                directory = trial / "build" / f"package-{i // 64}" / "out"
+                directory.mkdir(parents=True)
+            (directory / f"module-{i}.js").touch()
+        return trial
+
+    def prep_attributes(tmp: Path) -> Path:
+        trial = tmp / "editor"
+        run_setup([git_bin, "clone", "-q", "--no-local", str(repo), str(trial)])
+        # An extension-heavy tree with many file types and nested overrides.
+        rules = ["*.txt text eol=lf", "*.png binary", "*.ts text", "*.svg text"]
+        rules.extend(f"**/generated/*.{i} -diff" for i in range(128))
+        (trial / ".gitattributes").write_text("\n".join(rules) + "\n", encoding="utf-8")
+        for package in trial.glob("p*"):
+            if package.is_dir():
+                (package / ".gitattributes").write_bytes(b"q*/f0.txt text eol=lf\n")
+        run_setup([git_bin, "-C", str(trial), "add", "-A"])
+        run_setup([git_bin, "-C", str(trial), "commit", "-qm", "editor attributes"])
+        # Verified checkout requires a local ODB. Keep setup and packing
+        # outside the timed checkout, including the new attribute blobs.
+        run_setup([git_bin, "-C", str(trial), "repack", "-adq"])
+        objects = trial / ".git" / "objects"
+        if (objects / "info" / "alternates").exists() or not any((objects / "pack").glob("*.pack")):
+            raise RuntimeError("attribute checkout needs self-contained packed objects")
+        # Force checkout to materialize every path, including attributes.
+        run_setup([git_bin, "-C", str(trial), "read-tree", "--empty"])
+        for path in trial.iterdir():
+            if path.name == ".git":
+                continue
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        return trial
+
+    def verify_attributes(trial: Path) -> bool:
+        return (len(list(trial.glob("p*/q*/f*.txt"))) == n_files
+                and run_setup([git_bin, "-C", str(trial), "status", "--porcelain"]).stdout == b"")
+
+    cases.extend([
+        BenchCase(
+            "syn_p0005_status_ignored_dirs", "p0005", "index_worktree",
+            f"status with {n_files} ignored build outputs",
+            lambda b, d: [b, "status", "--porcelain=v1", "-uall"],
+            wave_tag="W17-P2", prepare_trial=prep_ignored,
+        ),
+        BenchCase(
+            "syn_p0006_vscode_attributes_checkout", "p0006", "index_worktree",
+            f"PWR-1197 checkout with nested editor attributes ({n_files} files)",
+            lambda b, d: [b, "checkout", "-q", "-f", "HEAD", "--", "."],
+            wave_tag="W17-P3", mutating=True, prepare_trial=prep_attributes,
+            verify_trial=verify_attributes,
+        ),
+        BenchCase(
+            "syn_p7810_grep_bre_alternation", "p7810", "grep",
+            r"BRE grep with \| across tracked files",
+            lambda b, d: [b, "grep", "-G", r"EXPORT_SYMBOL_SYN_1$\|fn_helper_init_2$"],
+            wave_tag="W17-F1",
+        ),
+        BenchCase(
+            "syn_p4200_log_bre_alternation", "p4200", "history",
+            r"log --grep with BRE \| across branches",
+            lambda b, d: [b, "log", "--all", "--format=%H", r"--grep=base\|branch_b"],
+            wave_tag="W17-F1",
+        ),
+    ])
+
     def prep_incremental(tmp: Path) -> Path:
         remote = tmp / "remote.git"
         run_setup([git_bin, "clone", "-q", "--bare", "--no-hardlinks", str(repo), str(remote)])
@@ -2846,6 +2921,11 @@ def run_synthetic_packs_group(
 
     cases_multi = [
         BenchCase(
+            "syn_p5300_count_objects_verbose", "p5300", "pack_odb",
+            f"count-objects -v across {n_packs} packs with MIDX",
+            lambda b, d: [b, "count-objects", "-v"], wave_tag="W17-P1",
+        ),
+        BenchCase(
             case_id="syn_p5303_many_packs_cat_file",
             upstream="p5303",
             subsystem="pack_odb",
@@ -3101,6 +3181,8 @@ def _matches_filter(case: BenchCase, only_filter: Optional[set[str]]) -> bool:
         tokens.add(wt)
         if "-" in wt:
             tokens.add(wt.split("-", 1)[0])
+    if case.case_id == "syn_p0006_vscode_attributes_checkout":
+        tokens.add("pwr-1197")
     if case.case_id in WAVE15:
         tokens.update(("w15", WAVE15[case.case_id].lower()))
     cid_norm = case.case_id.lower().replace("_", "-")
@@ -3236,6 +3318,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
     wave13_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W13")]
     wave14_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W14")]
     wave16_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W16")]
+    wave17_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W17")]
     wave15_rows = [r for r in rows if r["case_id"] in WAVE15 or (r.get("wave_tag") or "").startswith("W15")]
     errors = [r for r in rows if r["status"] != "ok" or r["parity"] in ("rc_mismatch", "stdout_mismatch")]
     ladders = compute_scaling_ladders(rows)
@@ -3271,6 +3354,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         "wave14": wave14_rows,
         "wave15": wave15_rows,
         "wave16": wave16_rows,
+        "wave17": wave17_rows,
         "scaling_ladders": ladders,
         "rows": rows,
     }
@@ -3294,6 +3378,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         ("Wave 14 Tracker (`W14`)", wave14_rows),
         ("Wave 15 Tracker (`W15`)", wave15_rows),
         ("Wave 16 Tracker (`W16`)", wave16_rows),
+        ("Wave 17 Tracker (`W17`)", wave17_rows),
     ):
         if wrows:
             md += [

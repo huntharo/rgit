@@ -2703,19 +2703,21 @@ impl Repository {
         Ok(())
     }
 
-    /// Shortlog needs only IDs in default walk order. Keep revision parsing,
+    /// Shortlog needs only IDs in walk order. Keep revision parsing,
     /// entry checks and fallback to effective object parents in one place.
     pub(crate) fn shortlog_commits(
         &self,
         revisions: &[&BStr],
-        max_count: Option<usize>,
+        options: &RevListOptions,
+        filters: Option<&FilterOptions>,
     ) -> Result<Vec<ListedCommit>, Error> {
-        let options = RevListOptions {
-            max_count,
-            ..Default::default()
-        };
+        let mut compiled = filters.map(FilterOptions::compile).transpose()?;
+        let filter = compiled
+            .as_mut()
+            .zip(filters)
+            .map(|(compiled, opts)| (compiled, opts.requires_commit()));
         Ok(self
-            .rev_list_impl(revisions, &options, GraphLimits::default(), None, true)?
+            .rev_list_impl(revisions, options, GraphLimits::default(), filter, true)?
             .commits)
     }
 

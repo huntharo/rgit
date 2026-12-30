@@ -287,8 +287,9 @@ while [ "$#" -gt 0 ]; do
         exit 1
       fi
       printf '[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG %s Oracle\n' "$key" >&2
-      printf '[GNUPG:] VALIDSIG %s 2023-11-14 1700000000 0 4 0 22 8 00\n' "$fingerprint" >&2
+      printf '[GNUPG:] VALIDSIG %s 2023-11-14 1700000000 0 4 0 22 8 00 1123456789ABCDEF012345670123456789ABCDEF\n' "$fingerprint" >&2
       printf '[GNUPG:] TRUST_FULLY 0 fixture\n' >&2
+      printf 'actual verifier diagnostics\n' >&2
       exit 0 ;;
   esac
   shift
@@ -307,6 +308,26 @@ exit 2
                 fixture.git(&["config", "tag.gpgSign", "true"])?;
                 fixture.git(&["branch", "unsigned"])?;
                 fixture.rgit(&["commit", "--allow-empty", "-m", "signed"], 0)?;
+                let script = fs::read_to_string(&tool)?;
+                for (level, expected) in [
+                    ("UNDEFINED", "U|undefined"),
+                    ("MARGINAL", "G|marginal"),
+                    ("ULTIMATE", "G|ultimate"),
+                    ("FULLY", "G|fully"),
+                ] {
+                    fs::write(
+                        &tool,
+                        script.replace("TRUST_FULLY", &format!("TRUST_{level}")),
+                    )?;
+                    let pretty =
+                        fixture.rgit(&["log", "-1", "--format=%G?|%GT|%GK|%GF|%GP|%GS|%GG"], 0)?;
+                    assert_eq!(
+                        String::from_utf8(pretty.stdout)?,
+                        format!(
+                            "{expected}|0123456789ABCDEF|0123456789ABCDEF012345670123456789ABCDEF|1123456789ABCDEF012345670123456789ABCDEF|Oracle|actual verifier diagnostics\n\n"
+                        )
+                    );
+                }
                 let diagnostics = fixture.rgit(&["verify-commit", "--raw", "HEAD"], 0)?.stderr;
                 assert!(diagnostics.windows(7).any(|bytes| bytes == b"GOODSIG"));
                 fixture.rgit(&["tag", "-u", "test-id", "-m", "signed", "signed-tag"], 0)?;

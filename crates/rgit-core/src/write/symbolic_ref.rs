@@ -136,6 +136,18 @@ impl Repository {
         target: Option<&[u8]>,
         log: Option<&RefLog>,
     ) -> Result<(), Error> {
+        self.edit_symbolic_ref_checked(name, target, log, None)
+    }
+
+    /// A tracking fetch pins the advertised direct target and may only
+    /// create a missing symref. Never replace these with a fresh snapshot.
+    pub(crate) fn edit_symbolic_ref_checked(
+        &self,
+        name: &[u8],
+        target: Option<&[u8]>,
+        log: Option<&RefLog>,
+        tracking: Option<(ObjectId, bool)>,
+    ) -> Result<(), Error> {
         let _fsync = self.enter_fsync_policy()?;
         let location = self.ref_location(name)?;
         if name == HEAD && target.is_none_or(|target| !target.starts_with(HEADS)) {
@@ -153,6 +165,12 @@ impl Repository {
             .map(|target| self.symbolic_ref_id(target))
             .transpose()?
             .flatten();
+        let create_only = tracking.is_some_and(|(_, create)| create);
+        if let Some((advertised, _)) = tracking
+            && target_id != Some(advertised)
+        {
+            return Err(WorkflowError::Conflict(name.to_vec()).into());
+        }
         if let Some(id) = target_id {
             self.sync_loose_object(&anchors, id)?;
         }
@@ -190,6 +208,19 @@ impl Repository {
 
         if let Some(stack) = self.inner.transport_reftable()? {
             let expected = stack.reference(name).map_err(boxed)?;
+            if create_only && expected.is_some() {
+                return Ok(());
+            }
+            let mut checks = Vec::new();
+            if let (Some(target), Some((advertised, _))) = (target, tracking) {
+                let value = stack.reference(target).map_err(boxed)?;
+                if !matches!(&value, Some(RefValue::Direct(id) | RefValue::Peeled(id, _))
+                    if id.as_slice() == advertised.as_bytes())
+                {
+                    return Err(WorkflowError::Conflict(target.to_vec()).into());
+                }
+                checks.push((target.to_vec(), value));
+            }
             if target.is_none() && !matches!(expected, Some(RefValue::Symbolic(_))) {
                 return Err(WorkflowError::Conflict(name.to_vec()).into());
             }
@@ -222,7 +253,7 @@ impl Repository {
                         value,
                     }],
                     &logs,
-                    &[],
+                    &checks,
                     self.inner.settings().ignore_case,
                     || {
                         failpoint("symbolic-ref.prepared")?;
@@ -237,6 +268,9 @@ impl Repository {
         self.check_directory_conflicts(&anchors, &location)?;
         preflight_path(root, name)?;
         let expected = self.read_ref(&anchors, name)?;
+        if create_only && expected.is_some() {
+            return Ok(());
+        }
         if target.is_none() && !matches!(expected, Some(Loose::Symbolic(_))) {
             return Err(WorkflowError::Conflict(name.to_vec()).into());
         }
@@ -248,6 +282,12 @@ impl Repository {
             create_ref_dirs(root, name)?;
         }
         let mut lock = self.inner.lock_ref(root, name)?;
+        let target_lock = if let (Some(target), Some(_)) = (target, tracking) {
+            create_ref_dirs(&anchors.common, target)?;
+            Some(self.inner.lock_ref(&anchors.common, target)?)
+        } else {
+            None
+        };
         let mut packed = if location.shared || name == HEAD {
             Some(self.inner.lock_ref(&anchors.common, b"packed-refs")?)
         } else {
@@ -286,6 +326,12 @@ impl Repository {
         }
         lock.confirm_ownership()?;
         super::branch::confirm(&packed)?;
+        super::branch::confirm(&target_lock)?;
+        if let (Some(target), Some((advertised, _))) = (target, tracking)
+            && self.read_ref(&anchors, target)? != Some(Loose::Direct(advertised))
+        {
+            return Err(WorkflowError::Conflict(target.to_vec()).into());
+        }
         super::branch::confirm(&log_lock)?;
         if target.is_some() {
             confirm_target()?;

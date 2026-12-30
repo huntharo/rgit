@@ -1173,9 +1173,9 @@ pub(crate) fn branch(
             return Ok(0);
         }
         let default = if args.listing.all {
-            "%(if)%(HEAD)%(then)* %(else)  %(end)%(if:equals=refs/remotes)%(refname:rstrip=-2)%(then)%(refname:lstrip=1)%(else)%(refname:lstrip=2)%(end)%(if)%(symref)%(then) -> %(symref:short)%(end)"
+            "%(if)%(HEAD)%(then)* %(else)%(if)%(worktreepath)%(then)+ %(else)  %(end)%(end)%(if:equals=refs/remotes)%(refname:rstrip=-2)%(then)%(refname:lstrip=1)%(else)%(refname:lstrip=2)%(end)%(if)%(symref)%(then) -> %(symref:short)%(end)"
         } else {
-            "%(if)%(HEAD)%(then)* %(else)  %(end)%(refname:lstrip=2)%(if)%(symref)%(then) -> %(symref:short)%(end)"
+            "%(if)%(HEAD)%(then)* %(else)%(if)%(worktreepath)%(then)+ %(else)  %(end)%(end)%(refname:lstrip=2)%(if)%(symref)%(then) -> %(symref:short)%(end)"
         };
         crate::ref_format::run(
             &repo,
@@ -1279,6 +1279,7 @@ fn print_branches(
     let local = slot(b"local", b"");
     let remote = slot(b"remote", b"\x1b[31m");
     let upstream = slot(b"upstream", b"\x1b[34m");
+    let worktree = slot(b"worktree", b"\x1b[36m");
     let width = items
         .iter()
         .map(|row| display_width(&row.name))
@@ -1286,10 +1287,18 @@ fn print_branches(
         .unwrap_or(0);
     let mut abbreviations = None;
     for row in items {
-        out.write_all(if row.current { b"* " } else { b"  " })?;
+        out.write_all(if row.current {
+            b"* "
+        } else if row.worktree.is_some() {
+            b"+ "
+        } else {
+            b"  "
+        })?;
         if color {
             out.write_all(if row.current {
                 &current
+            } else if row.worktree.is_some() {
+                &worktree
             } else if row.refname.starts_with(b"refs/remotes/") {
                 &remote
             } else {
@@ -1314,6 +1323,14 @@ fn print_branches(
                 None => abbreviations.insert(repo.abbreviations(None)?),
             };
             write!(out, " {} ", view.abbreviate(row.id)?)?;
+            if args.listing.verbose > 1
+                && let Some(path) = &row.worktree
+            {
+                let path = crate::git_path_bytes(dunce::simplified(path))?;
+                out.write_all(b"(")?;
+                crate::terminal::paint(out, color.then_some(worktree.as_slice()), &path)?;
+                out.write_all(b") ")?;
+            }
             if let Some(tracking) = row.tracking {
                 let detail = match tracking.counts {
                     Some((0, 0)) => String::new(),

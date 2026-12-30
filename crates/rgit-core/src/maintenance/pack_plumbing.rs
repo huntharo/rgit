@@ -1,7 +1,7 @@
 //! Pack plumbing over the native object database and anchored publication.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
     io::{self, Read, Write},
     path::Path,
@@ -20,7 +20,7 @@ use crate::{
         pack::{
             MAX_PACK_OBJECTS, MAX_STREAM_PACK, PackStream, StreamIndex, index_stream,
             transfer::{
-                IndexedPack, LocalPack, PackRecord, encode_index_with_limit, index_ids, index_pack,
+                IndexedPack, LocalPack, PackRecord, encode_index_with_limit, index_pack,
                 index_pack_from, reformat_index, verify_pack,
             },
             write::PackWriter,
@@ -309,35 +309,40 @@ impl EncodedPack {
 
 impl Repository {
     pub fn count_objects(&self, verbose: bool) -> Result<ObjectCounts, Error> {
-        let storage = Storage::open(self)?;
+        // Inventory is read-only and local. Reuse the discovery anchor
+        // without opening a write session, per-worktree files or a catalog.
+        let objects = self.inner.shared().sub(b"objects")?;
+        let hash = self.object_hash();
+        if objects.lstat(b"info/alternates")?.is_some() {
+            store::alternates::load(&objects)?;
+        }
         let mut counts = ObjectCounts::default();
-        let mut loose_ids = BTreeSet::new();
-        for (prefix, kind) in storage.objects.read_dir(b"")? {
+        let mut loose_ids = HashSet::new();
+        for (prefix, kind) in objects.read_dir_types(b"")? {
             if kind != Kind::Dir || prefix.len() != 2 || !prefix.iter().copied().all(lower_hex) {
                 continue;
             }
-            let dir = storage.objects.sub(&prefix)?;
-            for (suffix, kind) in dir.read_dir(b"")? {
+            let dir = objects.sub(&prefix)?;
+            for (suffix, kind) in dir.read_dir_types(b"")? {
                 let Some(meta) = dir.lstat(&suffix)? else {
                     continue;
                 };
                 if matches!(kind, Kind::File { .. })
-                    && suffix.len() == storage.hash.byte_len() * 2 - 2
+                    && suffix.len() == hash.byte_len() * 2 - 2
                     && suffix.iter().copied().all(lower_hex)
                 {
                     counts.loose += 1;
                     counts.loose_bytes += meta.disk_bytes;
                     if verbose {
-                        loose_ids
-                            .insert(ObjectId::from_hex(&[&prefix[..], &suffix].concat())?.oid());
+                        loose_ids.insert(ObjectId::from_hex(&[&prefix[..], &suffix].concat())?);
                     }
                 } else if verbose {
                     garbage(&mut counts, &prefix, &suffix, meta.len);
                 }
             }
         }
-        if verbose && storage.objects.lstat(b"pack")?.is_some() {
-            count_packs(&storage, &mut counts, &mut loose_ids)?;
+        if verbose && objects.lstat(b"pack")?.is_some() {
+            count_packs(&objects, hash, &mut counts, &mut loose_ids)?;
         }
         Ok(counts)
     }
@@ -1961,9 +1966,20 @@ impl Repository {
     /// requires every object reachable from the refs to be in the packs;
     /// otherwise only the MIDX is written.
     pub fn write_multi_pack_index_with(&self, options: &MidxWriteOptions) -> Result<bool, Error> {
+        Ok(self
+            .write_multi_pack_index_report(options)?
+            .unwrap_or(false))
+    }
+
+    /// A standalone write reports no input packs separately from a write
+    /// that completed without a bitmap.
+    pub fn write_multi_pack_index_report(
+        &self,
+        options: &MidxWriteOptions,
+    ) -> Result<Option<bool>, Error> {
         let storage = Storage::open(self)?;
         let Some(pack_entries) = preflight_midx(&storage)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let pack = storage.objects.sub(b"pack")?;
         let has_midx = pack_entries.iter().any(|(name, _)| name == MIDX);
@@ -1993,14 +2009,14 @@ impl Repository {
             && let Some(result) =
                 try_reuse_existing_midx(&storage, &pack, &pack_entries, options, want_bitmap)?
         {
-            return Ok(result);
+            return Ok(Some(result));
         }
         let old = if has_midx { pack.lstat(MIDX)? } else { None };
         let files = pack_files(&pack)?;
         let mut known = want_bitmap.then(store::bitmap::Inventory::default);
         let rows = ReadSession::new(&storage.db).physical_inventory(true, known.as_mut())?;
         if rows.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let preferred = match &options.preferred_pack {
             Some(name) => {
@@ -2096,7 +2112,7 @@ impl Repository {
                 midx_dir.sync_component(crate::fsx::FsyncComponent::PackMetadata)?;
             }
         }
-        Ok(bitmap.is_some())
+        Ok(Some(bitmap.is_some()))
     }
 
     /// Append a new incremental MIDX layer under `objects/pack/multi-pack-index.d/`
@@ -3079,12 +3095,19 @@ fn garbage(counts: &mut ObjectCounts, dir: &[u8], name: &[u8], size: u64) {
 }
 
 fn count_packs(
-    storage: &Storage<'_>,
+    objects: &Anchor,
+    hash: HashKind,
     counts: &mut ObjectCounts,
-    loose: &mut BTreeSet<Oid>,
+    loose: &mut HashSet<ObjectId>,
 ) -> Result<(), Error> {
-    let dir = storage.objects.sub(b"pack")?;
-    let files = dir.read_dir(b"")?.into_iter().collect::<BTreeMap<_, _>>();
+    let dir = objects.sub(b"pack")?;
+    let mut files = dir.read_dir_types(b"")?;
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let regular = |name: &[u8]| {
+        files
+            .binary_search_by(|(path, _)| path.as_slice().cmp(name))
+            .is_ok_and(|i| matches!(files[i].1, Kind::File { .. }))
+    };
     for (name, kind) in &files {
         if matches!(name.as_slice(), MIDX | b"multi-pack-index.d")
             || (name.starts_with(b"multi-pack-index-")
@@ -3104,23 +3127,18 @@ fn count_packs(
         };
         let pack = [stem, b".pack"].concat();
         let index = [stem, b".idx"].concat();
-        let valid = matches!(kind, Kind::File { .. })
-            && matches!(files.get(&pack), Some(Kind::File { .. }))
-            && matches!(files.get(&index), Some(Kind::File { .. }));
+        let valid = matches!(kind, Kind::File { .. }) && regular(&pack) && regular(&index);
         if valid && ext == b".idx" {
-            let raw =
-                store::pack::read_index(&dir, &index, storage.hash, store::odb::PACK_INDEX_LIMIT)?
-                    .ok_or_else(|| changed("pack index"))?;
-            let ids = index_ids(storage.hash, raw)?;
+            let (packed, duplicates, index_len) =
+                store::pack::count_index(&dir, &index, hash, loose)?;
             counts.packs += 1;
-            counts.packed += ids.len();
-            for path in [&index, &pack] {
-                counts.pack_bytes += dir
-                    .lstat(path)?
+            counts.packed += packed;
+            counts.pack_bytes += index_len
+                + dir
+                    .lstat(&pack)?
                     .ok_or_else(|| changed("pack inventory"))?
                     .len;
-            }
-            counts.prune_packable += ids.into_iter().filter(|id| loose.remove(id)).count();
+            counts.prune_packable += duplicates;
         } else if !(valid
             && matches!(
                 ext,

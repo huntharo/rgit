@@ -483,7 +483,11 @@ fn native_apfs_binary_apply_merge_and_archive() -> Result {
                 eprintln!("{reason}");
                 continue;
             }
-            assert_eq!(evidence.results[0].0, 128, "{:?}", evidence.results);
+            assert_eq!(evidence.results[0].0, 1, "{:?}", evidence.results);
+            assert_eq!(
+                evidence.results[0].1,
+                "error: mapped: does not match index\n"
+            );
             assert_ne!(evidence.results[1].0, 0, "{:?}", evidence.results);
             assert_eq!(evidence.results[2].0, 0, "{:?}", evidence.results);
             assert_eq!(fs::read(root.join("out"))?, archive);

@@ -2547,6 +2547,10 @@ impl<'a> ContentChecks<'a> {
             work.push((start + lo, chunk));
         }
         let workers = self.workers.min(work.len());
+        // A warm anchored stat on Linux is cheap compared to starting a
+        // thread. Scale this pass separately from CPU-heavy content checks.
+        #[cfg(target_os = "linux")]
+        let workers = workers.min(count.div_ceil(1024).max(2));
         let work = &std::sync::Mutex::new(work.into_iter());
         std::thread::scope(|scope| {
             let run = move |io_scope| {
@@ -3178,6 +3182,10 @@ impl<'a> WorktreeRead<'a> {
 
     pub(crate) fn is_ignored(&self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
         self.snapshot.is_ignored(path, is_dir)
+    }
+
+    pub(crate) fn ignored_child(&self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
+        self.snapshot.ignored_child(path, is_dir)
     }
 
     #[cfg(target_os = "macos")]

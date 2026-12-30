@@ -1,7 +1,7 @@
 //! Linked worktree layout and descriptor-relative publication and removal.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     io::Write,
     path::{Component, Path, PathBuf},
 };
@@ -60,6 +60,12 @@ pub enum WorktreeTarget<'a> {
     Orphan(&'a [u8]),
 }
 
+struct LinkedPath {
+    name: Vec<u8>,
+    admin: Anchor,
+    path: PathBuf,
+}
+
 struct Linked {
     info: Worktree,
     name: Vec<u8>,
@@ -67,16 +73,165 @@ struct Linked {
 }
 
 impl LocalRepository {
-    pub(crate) fn registered_worktrees(
+    /// Map each branch full refname (`refs/heads/...`) checked out in a
+    /// worktree to its worktree path.
+    ///
+    /// When `exclude_current` is `true`, the current worktree is omitted (and a
+    /// single-worktree repository returns an empty map without scanning).
+    /// Non-bare worktrees take precedence over a bare main repository whose
+    /// `HEAD` names the same branch.
+    pub(crate) fn checked_out_worktree_paths(
         store: &crate::store::Repository,
-    ) -> Result<Vec<Worktree>, Error> {
-        Self {
+        exclude_current: bool,
+    ) -> Result<HashMap<Vec<u8>, PathBuf>, Error> {
+        let local = Self {
             store: store.clone(),
             common: store.shared().clone(),
             git: store.git_anchor().clone(),
             wt: store.worktree_anchor().cloned(),
+        };
+        let current_id = local.git.id()?;
+        let main_is_current = local.common.id()? == current_id;
+        if exclude_current && main_is_current && local.common.lstat(WORKTREES)?.is_none() {
+            return Ok(HashMap::new());
         }
-        .worktrees()
+        let (main_path, bare) = local.main_path()?;
+        let main_branch = match local.worktree_head(&local.common) {
+            Ok(Head::Branch(branch)) => {
+                Some(store.symbolic_reference(&branch, true)?.unwrap_or(branch))
+            }
+            Ok(Head::Detached(_)) | Err(Error::InvalidRefName(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let mut linked = local.linked_paths()?;
+        linked.sort_unstable_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+        let mut paths = HashMap::new();
+        if !bare
+            && !(exclude_current && main_is_current)
+            && let Some(branch) = &main_branch
+        {
+            paths
+                .entry(branch.clone())
+                .or_insert_with(|| main_path.clone());
+        }
+        for entry in linked {
+            if exclude_current && entry.admin.id()? == current_id {
+                continue;
+            }
+            if let Head::Branch(branch) = local.worktree_head(&entry.admin)? {
+                let resolved = store.symbolic_reference(&branch, true)?.unwrap_or(branch);
+                paths.entry(resolved).or_insert(entry.path);
+            }
+        }
+        if bare
+            && !(exclude_current && main_is_current)
+            && let Some(branch) = main_branch
+        {
+            paths.entry(branch).or_insert(main_path);
+        }
+        Ok(paths)
+    }
+
+    fn effective_core_abbrev(&self) -> Result<Option<Option<Vec<u8>>>, Error> {
+        if let Some(overrides) = crate::config_overrides()
+            && let Some(entry) = overrides.get(b"core", None, b"abbrev")
+        {
+            return Ok(Some(entry.value.clone()));
+        }
+        let settings = crate::store::config_stack::load(
+            self.git.display_path(),
+            Some(&self.store),
+            None,
+            true,
+            &[],
+        )?;
+        Ok(settings
+            .iter()
+            .rev()
+            .find(|setting| {
+                setting.entry.section.eq_ignore_ascii_case(b"core")
+                    && setting.entry.subsection.is_none()
+                    && setting.entry.name.eq_ignore_ascii_case(b"abbrev")
+            })
+            .map(|setting| setting.entry.value.clone()))
+    }
+
+    /// Resolve `core.abbrev` (including dynamic repository auto-abbreviation)
+    /// and abbreviate each non-bare worktree's HEAD object ID.
+    ///
+    /// Returns `(abbreviated_oids, column_width)` where `abbreviated_oids[i]`
+    /// is `Some(hex)` for non-bare worktrees (including unborn/orphan zeros
+    /// scaled to the repository abbreviation width) and `None` for bare
+    /// worktrees.
+    pub fn abbreviate_worktree_heads(
+        &self,
+        worktrees: &[Worktree],
+    ) -> Result<(Vec<Option<String>>, usize), Error> {
+        const MAX_HEX_WIDTH: usize = 64;
+        let hex_len = self.hash().byte_len() * 2;
+        let (requested_len, base_width) = match self.effective_core_abbrev()? {
+            None => (None, None),
+            Some(None) => {
+                return Err(Error::Other(
+                    "bad numeric config value 'true' for 'core.abbrev'".into(),
+                ));
+            }
+            Some(Some(raw)) if raw.eq_ignore_ascii_case(b"auto") => (None, None),
+            Some(Some(raw))
+                if [b"no".as_slice(), b"false", b"off"]
+                    .iter()
+                    .any(|word| raw.eq_ignore_ascii_case(word)) =>
+            {
+                (Some(hex_len), Some(MAX_HEX_WIDTH))
+            }
+            Some(Some(raw)) => {
+                let parsed = crate::store::config_query::parse_integer(&raw).map_err(|_| {
+                    Error::Other(
+                        format!(
+                            "bad numeric config value '{}' for 'core.abbrev'",
+                            String::from_utf8_lossy(&raw)
+                        )
+                        .into(),
+                    )
+                })?;
+                let length = usize::try_from(parsed)
+                    .ok()
+                    .filter(|&n| n >= 4)
+                    .ok_or_else(|| {
+                        Error::Other(format!("abbrev length out of range: {parsed}").into())
+                    })?;
+                (Some(length.min(hex_len)), Some(length.min(256)))
+            }
+        };
+        let resolved_len = match requested_len {
+            Some(length) => length,
+            None => {
+                let db = self.store.object_database()?;
+                crate::store::odb::ReadSession::new(db).auto_abbrev()?
+            }
+        };
+        let repo = crate::Repository {
+            inner: self.store.clone(),
+        };
+        let mut abbreviations = repo.abbreviations(Some(resolved_len))?;
+        let abbrev_len = resolved_len.clamp(4, hex_len);
+        let base_width = base_width.unwrap_or(abbrev_len);
+        let null_short = "0".repeat(abbrev_len);
+        let mut out = Vec::with_capacity(worktrees.len());
+        let mut max_width = base_width;
+        for entry in worktrees {
+            if entry.bare {
+                out.push(None);
+                continue;
+            }
+            let short = match entry.id {
+                Some(oid) => abbreviations.diff_id(crate::ObjectId::from(oid))?,
+                None => null_short.clone(),
+            };
+            max_width = max_width.max(short.len());
+            out.push(Some(short));
+        }
+        Ok((out, max_width))
     }
 
     pub fn worktrees(&self) -> Result<Vec<Worktree>, Error> {
@@ -180,7 +335,7 @@ impl LocalRepository {
         })
     }
 
-    fn linked_worktrees(&self) -> Result<Vec<Linked>, Error> {
+    fn linked_paths(&self) -> Result<Vec<LinkedPath>, Error> {
         if self.common.lstat(WORKTREES)?.is_none() {
             return Ok(Vec::new());
         }
@@ -208,6 +363,14 @@ impl LocalRepository {
                 .parent()
                 .ok_or(WorkflowError::Malformed("worktree path"))?
                 .to_path_buf();
+            linked.push(LinkedPath { name, admin, path });
+        }
+        Ok(linked)
+    }
+
+    fn linked_worktrees(&self) -> Result<Vec<Linked>, Error> {
+        let mut linked = Vec::new();
+        for LinkedPath { name, admin, path } in self.linked_paths()? {
             let head = self.worktree_head(&admin)?;
             let locked =
                 read(&admin, b"locked", PATH_LIMIT)?.map(|bytes| bytes.trim_ascii().to_vec());

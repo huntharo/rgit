@@ -53,6 +53,7 @@ struct Status<'a> {
     good_key: Option<&'a [u8]>,
     principal: &'a [u8],
     fingerprint: Option<&'a [u8]>,
+    primary: Option<&'a [u8]>,
     trust: Option<Trust>,
     created: Option<&'a [u8]>,
     signatures: u8,
@@ -109,13 +110,19 @@ fn parse(raw: &[u8]) -> Result<Status<'_>, Error> {
             b"VALIDSIG" => {
                 let mut fields = fields.split(|&b| b == b' ');
                 let key = fields.next().filter(|key| fingerprint(key));
-                if fields.take(8).filter(|field| !field.is_empty()).count() != 8
+                if fields
+                    .by_ref()
+                    .take(8)
+                    .filter(|field| !field.is_empty())
+                    .count()
+                    != 8
                     || status.fingerprint.is_some()
                     || key.is_none()
                 {
                     return Err(input("invalid or duplicate GnuPG VALIDSIG record"));
                 }
                 status.fingerprint = key;
+                status.primary = fields.next().filter(|value| fingerprint(value));
             }
             b"SIG_CREATED" => {
                 let mut fields = fields.split(|&b| b == b' ');
@@ -159,7 +166,15 @@ fn fingerprint(bytes: &[u8]) -> bool {
     matches!(bytes.len(), 40 | 64) && bytes.iter().all(u8::is_ascii_hexdigit)
 }
 
-pub(super) fn verified(raw: &[u8], minimum_trust: Trust) -> Result<(&[u8], &[u8]), Error> {
+pub(super) struct Verification<'a> {
+    pub key: &'a [u8],
+    pub fingerprint: &'a [u8],
+    pub primary: &'a [u8],
+    pub principal: &'a [u8],
+    pub trust: Trust,
+}
+
+pub(super) fn verified(raw: &[u8], minimum_trust: Trust) -> Result<Verification<'_>, Error> {
     let status = parse(raw)?;
     let (Some(key), Some(fingerprint)) = (status.good_key, status.fingerprint) else {
         return Err(input("GnuPG did not report a valid detached signature"));
@@ -174,7 +189,13 @@ pub(super) fn verified(raw: &[u8], minimum_trust: Trust) -> Result<(&[u8], &[u8]
     {
         return Err(input("GnuPG signature key or trust check failed"));
     }
-    Ok((fingerprint, status.principal))
+    Ok(Verification {
+        key,
+        fingerprint,
+        primary: status.primary.unwrap_or_default(),
+        principal: status.principal,
+        trust,
+    })
 }
 
 pub(super) fn signed(mut output: Output, format: Format) -> Result<Vec<u8>, Error> {

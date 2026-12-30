@@ -739,7 +739,9 @@ impl PatchPlan {
                 file.mode = index.mode;
             }
             if matches!(target, ApplyTarget::Both) && leaf.as_ref() != staged.get(path) {
-                return Err(changed(path));
+                return Err(Error::Other(Box::new(
+                    crate::patch_exchange::IndexMismatch(path.to_vec()),
+                )));
             }
             if expected.is_some_and(|expected| expected.get(path) != Some(&leaf)) {
                 return Err(changed(path));

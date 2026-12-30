@@ -1863,6 +1863,7 @@ impl Repository {
             let mut heads = tips.iter().map(|tip| tip.0).collect::<Vec<_>>();
             heads.retain(|id| reached.remove(id) && !waiting.contains_key(id));
             if topo {
+                heads.reverse();
                 heads.sort_by_key(|id| nodes[id].time);
             }
             let mut queue = BinaryHeap::new();
@@ -1916,8 +1917,9 @@ impl Repository {
                 }
             }
         }
-        // Start with the most recent independent tip. Parents made ready
-        // during traversal use the stack to keep each branch together.
+        // Start with the most recent independent tip; for equal timestamps,
+        // keep earlier tips higher on the stack so they are emitted first.
+        topological.reverse();
         topological.sort_by_key(|id| nodes[id].time);
         let mut skip = walk.skip;
         let mut decorations = self.history_decorations(options.decorate)?;

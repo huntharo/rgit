@@ -330,14 +330,20 @@ pub fn run(
         }
         PatchCommand::Mailinfo(args) => {
             let info = patch_exchange::mail_info(&sources(directory, &[])?[0], args.scissors)?;
-            publish_interchange_file(&directory.join(&args.message), &info.body)?;
-            publish_interchange_file(&directory.join(&args.patch), &info.patch)?;
+            for (path, data) in [(&args.message, &info.body), (&args.patch, &info.patch)] {
+                if path.as_os_str() != "/dev/null" {
+                    publish_interchange_file(&directory.join(path), data)?;
+                }
+            }
             for (key, value) in [
                 ("Author", info.author.name),
                 ("Email", info.author.email),
                 ("Subject", info.subject),
                 ("Date", info.date),
             ] {
+                if key == "Date" && value.is_empty() {
+                    continue;
+                }
                 write!(out, "{key}: ")?;
                 out.write_all(&value)?;
                 writeln!(out)?;
