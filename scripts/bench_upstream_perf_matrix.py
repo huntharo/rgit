@@ -906,6 +906,10 @@ def discover_mega_repo(
     return {
         "head": head,
         "repo": repo,
+        "pickaxe_range": "HEAD~300..HEAD" if run_setup(
+            [git_bin, "-C", str(repo), "rev-parse", "--verify", "HEAD~300"], check=False
+        ).returncode == 0 else bisect_range,
+        "distant": "v5.4" if "v5.4" in tags else bisect_range.split("..")[0],
         "combined_range": "v3.10..v3.11" if {"v3.10", "v3.11"}.issubset(tags) else bisect_range,
         "linux_rename": "v5.4" in tags and has_tree_path("drivers/hwmon"),
         "merge_oid": merge_oid,
@@ -940,6 +944,73 @@ def build_mega_repo_cases(
     hot_path = info["hot_path"]
     top_dir = info["top_dir"]
     oids_path = info["oids_path"]
+
+    def shared_clone(tmp: Path, bare: bool = True) -> Path:
+        dest = tmp / "source"
+        run_setup([git_bin, "clone", "-q", "--shared", *(["--bare"] if bare else []),
+                   str(info["repo"]), str(dest)])
+        return dest
+
+    cases.extend([
+        BenchCase(
+            "mega_p0001_alternates_walk", "p0001", "history",
+            "rev-list -n 50000 HEAD through objects/info/alternates",
+            lambda b, d: [b, "rev-list", "-n", "50000", "HEAD"],
+            wave_tag="W16-P2", prepare_trial=shared_clone,
+        ),
+        BenchCase(
+            "mega_p4200_pickaxe_literal", "p4200", "history",
+            f"log -S PM_RESUME --oneline {info['pickaxe_range']}",
+            lambda b, d: [b, "log", "-S", "PM_RESUME", "--oneline", info["pickaxe_range"]],
+            wave_tag="W16-P7",
+        ),
+    ])
+
+    def prep_filter(tmp: Path) -> Path:
+        source = shared_clone(tmp)
+        run_setup([git_bin, "-C", str(source), "config", "uploadpack.allowFilter", "true"])
+        return tmp
+
+    def verify_filter(tmp: Path, shallow: bool) -> bool:
+        dest = tmp / "result"
+        git = [git_bin, "-C", str(dest)]
+        if not (dest / ".git").is_dir():
+            return False
+        # Only inspect the tip. A tree-less Linux clone can have over a
+        # million missing trees. Never fetch them during verification.
+        tree = run_setup([git_bin, "-C", str(info["repo"]), "rev-parse", "HEAD^{tree}"]).stdout.strip()
+        objects = run_setup([*git, "rev-list", "-1", "--objects", "--no-object-names",
+                             "--missing=print", "HEAD"], env={"GIT_NO_LAZY_FETCH": "1"}).stdout.splitlines()
+        return (run_setup([*git, "rev-parse", "HEAD"]).stdout.decode().strip() == info["head"]
+                and (dest / ".git/shallow").is_file() == shallow
+                and any((dest / ".git/objects/pack").glob("*.promisor"))
+                and ((tree in objects and any(row.startswith(b"?") for row in objects))
+                     if shallow else b"?" + tree in objects))
+
+    for suffix, filter_name, depth in (("tree", "tree:0", []), ("blob_depth", "blob:none", ["--depth=1"])):
+        cases.append(BenchCase(
+            "mega_p5601_clone_" + suffix, "p5601", "transport",
+            "clone --no-checkout --filter=" + filter_name + " " + " ".join(depth),
+            lambda b, d, f=filter_name, extra=depth: [
+                b, "clone", "-q", "--no-checkout", "--filter=" + f, *extra,
+                (d / "source").absolute().as_uri(), "result"],
+            wave_tag="W16-P3", mutating=True, prepare_trial=prep_filter,
+            verify_trial=lambda d, shallow=bool(depth): verify_filter(d, shallow),
+        ))
+
+    def verify_checkout(d: Path) -> bool:
+        git = [git_bin, "-C", str(d)]
+        return (run_setup([*git, "rev-parse", "HEAD"]).stdout
+                == run_setup([git_bin, "-C", str(info["repo"]), "rev-parse", info["distant"] + "^{commit}"]).stdout
+                and not run_setup([*git, "status", "--porcelain"]).stdout)
+
+    cases.append(BenchCase(
+        "mega_p0006_checkout_distant", "p0006", "worktree",
+        f"checkout --detach {info['distant']} from HEAD",
+        lambda b, d: [b, "checkout", "-q", "--detach", info["distant"]],
+        wave_tag="W16-P6", mutating=True, prepare_trial=lambda tmp: shared_clone(tmp, False),
+        verify_trial=verify_checkout,
+    ))
 
     def prep_merged(tmp: Path) -> Path:
         # Exercise graph lookup through alternates when the source has one.
@@ -1933,6 +2004,29 @@ def run_synthetic_worktree_group(
         description="reflog show --date=raw HEAD",
         build_args=lambda b, d: [b, "-C", str(d), "reflog", "show", "--date=raw", "HEAD"],
     ))
+    def prep_incremental(tmp: Path) -> Path:
+        remote = tmp / "remote.git"
+        run_setup([git_bin, "clone", "-q", "--bare", "--no-hardlinks", str(repo), str(remote)])
+        # The receiver must not already own the delta.
+        sender = tmp / "sender"
+        run_setup([git_bin, "clone", "-q", "--no-hardlinks", str(remote), str(sender)])
+        (sender / "p00/q00/f0.txt").write_bytes(b"incremental push\n")
+        run_setup([git_bin, "-C", str(sender), "commit", "-qam", "one file"])
+        return sender
+
+    def verify_incremental(sender: Path) -> bool:
+        remote = [git_bin, "-C", str(sender.parent / "remote.git")]
+        return (run_setup([*remote, "rev-parse", "main"]).stdout
+                == run_setup([git_bin, "-C", str(sender), "rev-parse", "HEAD"]).stdout
+                and run_setup([*remote, "fsck", "--connectivity-only"], check=False).returncode == 0)
+
+    cases.append(BenchCase(
+        "syn_p5413_push_one_file", "p5413", "transport",
+        f"push one modified file in a {n_files}-file tree",
+        lambda b, d: [b, "push", "-q", "origin", "HEAD:refs/heads/main"],
+        wave_tag="W16-P5", mutating=True, prepare_trial=prep_incremental,
+        verify_trial=verify_incremental,
+    ))
     flat = root / "flat"
     flat_case = BenchCase(
         case_id="syn_p0002_status_flat_10k", upstream="p0002", subsystem="worktree",
@@ -2059,6 +2153,57 @@ def run_synthetic_sparse_group(
     root = scratch / "syn_sparse"
     root.mkdir(parents=True, exist_ok=True)
 
+    # Use a separate, full working tree to measure the initial transition.
+    # Three times the base size is 300 directories x 100 files on mega.
+    directories = 3 * base_cones
+    full = root / "full"
+    def prep_sparse(tmp: Path) -> Path:
+        dest = _copy_repo(full, tmp)
+        # Refresh the copied index before measuring, otherwise Git leaves
+        # apparently dirty files outside the sparse selection in place.
+        run_setup([git_bin, "-C", str(dest), "update-index", "--refresh"])
+        return dest
+
+    sparse_cases = []
+    for cone, wave in ((True, "W16-P4"), (False, "W16-C")):
+        suffix = "sparse_index" if cone else "non_cone"
+        patterns = [f"/cone_{i:04d}/f0000.txt" for i in range(directories)]
+        args = (["--cone", "--sparse-index", "cone_0000"] if cone
+                else ["--no-cone", "--stdin"])
+
+        def verify_sparse(d: Path, cone=cone) -> bool:
+            expected = ({f"cone_0000/f{i:04d}.txt" for i in range(fpc)} if cone else
+                        {f"cone_{i:04d}/f0000.txt" for i in range(directories)})
+            actual = {p.relative_to(d).as_posix() for p in d.glob("cone_*/*.txt")}
+            rows = run_setup([git_bin, "-C", str(d), "ls-files", "-t", "--sparse"]).stdout.splitlines()
+            return (actual == expected
+                    and {os.fsdecode(r[2:]) for r in rows if r.startswith(b"H ")} == expected
+                    and any(r.endswith(b"/") for r in rows) == cone)
+
+        sparse_cases.append(BenchCase(
+            "syn_p2000_set_" + suffix, "p2000", "index_worktree",
+            f"sparse-checkout set {suffix} ({directories * fpc} files, {1 if cone else directories} patterns)",
+            lambda b, d, flags=args: [b, "sparse-checkout", "set", *flags],
+            wave_tag=wave, mutating=True, prepare_trial=prep_sparse,
+            stdin_bytes=None if cone else ("\n".join(patterns) + "\n").encode(),
+            verify_trial=verify_sparse,
+        ))
+    if any(_matches_filter(c, only_filter) for c in sparse_cases):
+        run_setup([git_bin, "init", "-q", "-b", "main", str(full)])
+        stream = [b"commit refs/heads/main\ncommitter Perf <perf@example.invalid> 1700000000 +0000\n",
+                  _fi_data(b"base\n")]
+        for i in range(directories):
+            for j in range(fpc):
+                stream.append(f"M 100644 inline cone_{i:04d}/f{j:04d}.txt\n".encode()
+                              + _fi_data(f"{i} {j}\n".encode()))
+        run_setup([git_bin, "-C", str(full), "fast-import", "--quiet"], stdin_bytes=b"".join(stream))
+        run_setup([git_bin, "-C", str(full), "reset", "--hard", "-q"])
+        _run_filtered_cases(
+            sparse_cases, fixture_name=f"syn-sparse-set-{directories * fpc}", fixture_dir=full,
+            git_bin=git_bin, rgit_bin=rgit_bin, samples=samples, warmup=warmup, timeout=timeout,
+            scratch=scratch, only_filter=only_filter, completed=completed, emit=emit,
+        )
+
     for mult in prof["sparse_ladder"]:
         cones = base_cones * int(mult)
         total_files = cones * fpc
@@ -2161,6 +2306,34 @@ def run_synthetic_sparse_group(
     shutil.rmtree(root, ignore_errors=True)
 
 
+# Keep writers in the timed process group so a timeout stops all descendants.
+# A failed acquisition must not count as a faster successful transaction.
+REF_WRITERS = """
+from concurrent.futures import ThreadPoolExecutor
+import subprocess, sys, threading
+binary, oid = sys.argv[1:]
+barrier = threading.Barrier(8)
+def writer(i):
+    name = f"refs/heads/bench-writer-{i}"
+    barrier.wait()
+    errors = []
+    for step in range(30):
+        # Leave a verifiable change even when the binary silently does nothing.
+        if step == 0:
+            args = ["-d", f"refs/heads/bench-start-{i}", oid]
+        else:
+            args = [name, oid, "0" * len(oid)] if step % 2 else ["-d", name, oid]
+        proc = subprocess.run([binary, "update-ref", *args], capture_output=True)
+        if proc.returncode:
+            errors.append(proc.stderr[:200])
+    return errors
+with ThreadPoolExecutor(8) as pool:
+    errors = sum(pool.map(writer, range(8)), [])
+print(f"{len(errors)}/240 failed", errors[:1], file=sys.stderr)
+sys.exit(bool(errors))
+"""
+
+
 def run_synthetic_refs_group(
     git_bin: str,
     rgit_bin: str,
@@ -2192,6 +2365,64 @@ def run_synthetic_refs_group(
         stdin_bytes="".join(create_lines).encode(),
     )
     run_setup([git_bin, "-C", str(repo), "pack-refs", "--all"])
+
+    for backend in ("files", "reftable"):
+        many = root / ("wave16_" + backend)
+        target = f"refs/heads/b_{n_refs // 2}"
+        def prepare_writers(tmp: Path, src=many) -> Path:
+            dest = _copy_repo(src, tmp)
+            # Self-parity smoke tests may run during a build. Leave the
+            # measured medium/mega profiles on each binary's defaults.
+            if prof == SCALE_PROFILES["smoke"]:
+                for key in ("core.filesRefLockTimeout", "reftable.lockTimeout"):
+                    run_setup([git_bin, "-C", str(dest), "config", key, "1000"])
+            run_setup([git_bin, "-C", str(dest), "update-ref", "--stdin"], stdin_bytes=b"".join(
+                f"create refs/heads/bench-start-{i} {head_oid}\n".encode() for i in range(8)))
+            return dest
+
+        def verify_writers(dest: Path) -> bool:
+            writers = b"".join(f"{head_oid} refs/heads/bench-writer-{i}\n".encode() for i in range(8))
+            return run_setup([git_bin, "-C", str(dest), "show-ref"]).stdout == expected + writers
+
+        ref_cases = [
+            BenchCase(
+                "syn_p6300_count_" + backend, "p6300", "refs",
+                f"for-each-ref --count=100 on {n_refs} {backend} refs",
+                lambda b, d: [b, "for-each-ref", "--count=100"], wave_tag="W16-P1",
+            ),
+            BenchCase(
+                "syn_p1400_contention_" + backend, "p1400", "refs",
+                f"8 writers x 30 CAS creates/deletes on {n_refs} {backend} refs",
+                lambda b, d: [sys.executable, "-c", REF_WRITERS, b, head_oid],
+                wave_tag="W16-P1", mutating=True, prepare_trial=prepare_writers,
+                verify_trial=verify_writers,
+            ),
+        ]
+        if backend == "reftable":
+            ref_cases.append(BenchCase(
+                "syn_p1400_reftable_delete", "p1400", "refs",
+                f"delete {target} with reflog on {n_refs} reftable refs",
+                lambda b, d: [b, "update-ref", "-d", target],
+                wave_tag="W16-P1", mutating=True, prepare_trial=lambda tmp: _copy_repo(many, tmp),
+                verify_trial=lambda d: (
+                    run_setup([git_bin, "-C", str(d), "show-ref"]).stdout
+                    == expected.replace(f"{head_oid} {target}\n".encode(), b"")
+                    and run_setup([git_bin, "-C", str(d), "reflog", "exists", target],
+                                  check=False).returncode == 1),
+            ))
+        if not any(_matches_filter(c, only_filter) for c in ref_cases):
+            continue
+        run_setup([git_bin, "init", "-q", "-b", "main", "--ref-format=" + backend, str(many)])
+        (many / ".git/objects/info/alternates").write_bytes(os.fsencode((repo / "objects").resolve()) + b"\n")
+        run_setup([git_bin, "-C", str(many), "update-ref", "--stdin"], stdin_bytes=b"".join(
+            f"create refs/heads/b_{i} {head_oid}\n".encode() for i in range(n_refs)))
+        run_setup([git_bin, "-C", str(many), "pack-refs", "--all"])
+        expected = run_setup([git_bin, "-C", str(many), "show-ref"]).stdout
+        _run_filtered_cases(
+            ref_cases, fixture_name=f"syn-{backend}-{n_refs}", fixture_dir=many,
+            git_bin=git_bin, rgit_bin=rgit_bin, samples=samples, warmup=warmup, timeout=timeout,
+            scratch=scratch, only_filter=only_filter, completed=completed, emit=emit,
+        )
 
     # Build a batch update payload (update 200 refs).
     batch_n = min(200, n_refs // 4)
@@ -2276,6 +2507,10 @@ def run_synthetic_refs_group(
             case_id="syn_p5413_connectivity_push",
             upstream="p5413",
             subsystem="transport",
+            wave_tag="W16-P5",
+            verify_trial=lambda d: run_setup([git_bin, "-C", str(d.parent / "remote.git"),
+                                              "rev-parse", "refs/heads/new_inc"], check=False).stdout
+            == run_setup([git_bin, "-C", str(d), "rev-parse", "HEAD"]).stdout,
             description=f"push 1 commit to {n_refs}-ref receiver (connectivity check)",
             build_args=lambda b, d: [b, "-C", str(d), "push", "-q", "origin", "HEAD:refs/heads/new_inc"],
             mutating=True,
@@ -3000,6 +3235,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
     wave11_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W11")]
     wave13_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W13")]
     wave14_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W14")]
+    wave16_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W16")]
     wave15_rows = [r for r in rows if r["case_id"] in WAVE15 or (r.get("wave_tag") or "").startswith("W15")]
     errors = [r for r in rows if r["status"] != "ok" or r["parity"] in ("rc_mismatch", "stdout_mismatch")]
     ladders = compute_scaling_ladders(rows)
@@ -3034,6 +3270,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         "wave13": wave13_rows,
         "wave14": wave14_rows,
         "wave15": wave15_rows,
+        "wave16": wave16_rows,
         "scaling_ladders": ladders,
         "rows": rows,
     }
@@ -3056,6 +3293,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         ("Wave 13 Tracker (`W13`)", wave13_rows),
         ("Wave 14 Tracker (`W14`)", wave14_rows),
         ("Wave 15 Tracker (`W15`)", wave15_rows),
+        ("Wave 16 Tracker (`W16`)", wave16_rows),
     ):
         if wrows:
             md += [
