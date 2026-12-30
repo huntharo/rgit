@@ -2020,7 +2020,7 @@ def run_synthetic_worktree_group(
 
     def prep_attributes(tmp: Path) -> Path:
         trial = tmp / "editor"
-        run_setup([git_bin, "clone", "-q", "--shared", str(repo), str(trial)])
+        run_setup([git_bin, "clone", "-q", "--no-local", str(repo), str(trial)])
         # An extension-heavy tree with many file types and nested overrides.
         rules = ["*.txt text eol=lf", "*.png binary", "*.ts text", "*.svg text"]
         rules.extend(f"**/generated/*.{i} -diff" for i in range(128))
@@ -2030,6 +2030,12 @@ def run_synthetic_worktree_group(
                 (package / ".gitattributes").write_bytes(b"q*/f0.txt text eol=lf\n")
         run_setup([git_bin, "-C", str(trial), "add", "-A"])
         run_setup([git_bin, "-C", str(trial), "commit", "-qm", "editor attributes"])
+        # Verified checkout requires a local ODB. Keep setup and packing
+        # outside the timed checkout, including the new attribute blobs.
+        run_setup([git_bin, "-C", str(trial), "repack", "-adq"])
+        objects = trial / ".git" / "objects"
+        if (objects / "info" / "alternates").exists() or not any((objects / "pack").glob("*.pack")):
+            raise RuntimeError("attribute checkout needs self-contained packed objects")
         # Force checkout to materialize every path, including attributes.
         run_setup([git_bin, "-C", str(trial), "read-tree", "--empty"])
         for path in trial.iterdir():

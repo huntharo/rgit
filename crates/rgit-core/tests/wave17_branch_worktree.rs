@@ -20,6 +20,20 @@ fn path_str(p: &Path) -> Result<&str> {
     p.to_str().ok_or_else(|| "non-utf8 path".into())
 }
 
+fn git_spelling(p: &Path) -> Result<String> {
+    let text = path_str(p)?;
+    #[cfg(windows)]
+    {
+        let path = text.strip_prefix(r"\\?\").unwrap_or(text);
+        let path = path
+            .strip_prefix(r"UNC\")
+            .map_or_else(|| path.to_owned(), |p| format!("//{p}"));
+        Ok(path.replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    Ok(text.to_owned())
+}
+
 fn canonical(p: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(p)?)
 }
@@ -113,8 +127,12 @@ fn w17_f2_list_branches_and_worktreepath_across_layouts() -> Result {
             let prunable_row = find(b"feat/prunable").ok_or("missing feat/prunable row")?;
             assert!(!prunable_row.current);
             assert_eq!(
-                prunable_row.worktree.as_deref(),
-                Some(wt_prunable_canon.as_path())
+                prunable_row
+                    .worktree
+                    .as_deref()
+                    .map(git_spelling)
+                    .transpose()?,
+                Some(git_spelling(&wt_prunable_canon)?)
             );
 
             // From linked worktree: feat/beta is current (worktree=None), main has main path.
@@ -197,16 +215,18 @@ fn w17_f2_list_branches_and_worktreepath_across_layouts() -> Result {
                 .into_iter()
                 .map(|row| String::from_utf8(row).map_err(Into::into))
                 .collect::<Result<_>>()?;
+            let beta_path = git_spelling(&wt_beta_canon)?;
+            let main_path = git_spelling(&main_canon)?;
             assert!(
                 lines
                     .iter()
-                    .any(|line| line == &format!("*|feat/beta|{}", wt_beta_canon.display())),
+                    .any(|line| line == &format!("*|feat/beta|{beta_path}")),
                 "{lines:?}"
             );
             assert!(
                 lines
                     .iter()
-                    .any(|line| line == &format!(" |main|{}", main_canon.display())),
+                    .any(|line| line == &format!(" |main|{main_path}")),
                 "{lines:?}"
             );
             assert!(

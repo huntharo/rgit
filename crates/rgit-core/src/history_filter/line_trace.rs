@@ -48,6 +48,32 @@ enum LineEnd {
 }
 
 impl LineTrace {
+    /// Skip complete regex endpoints before interpreting a colon as the
+    /// path separator. Function names can contain escaped colons.
+    pub fn split_argument(input: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+        let mut tail = input;
+        if let Some(function) = input.strip_prefix(b":") {
+            tail = function;
+        } else {
+            if let Some(start) = tail.strip_prefix(b"/") {
+                tail = parse_slash_regex(start)?.1;
+            } else {
+                tail = &tail[tail.iter().take_while(|b| b.is_ascii_digit()).count()..];
+            }
+            if let Some(end) = tail.strip_prefix(b",/") {
+                tail = parse_slash_regex(end)?.1;
+            }
+        }
+        let mut escaped = false;
+        for (i, &byte) in tail.iter().enumerate() {
+            if byte == b':' && !escaped {
+                return Ok((&input[..input.len() - tail.len() + i], &tail[i + 1..]));
+            }
+            escaped = byte == b'\\' && !escaped;
+        }
+        Err(invalid())
+    }
+
     pub fn new(path: Vec<u8>, specification: &[u8]) -> Result<Self, Error> {
         validate_path(&path)?;
         if let Some(name) = specification.strip_prefix(b":") {

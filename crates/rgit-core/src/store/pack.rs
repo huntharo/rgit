@@ -4,7 +4,7 @@ pub(crate) mod repack_plan;
 pub(crate) mod transfer;
 pub(crate) mod write;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{BufRead, BufReader, Read},
     ops::Range,
@@ -624,7 +624,7 @@ pub(crate) fn count_index(
     dir: &Anchor,
     name: &[u8],
     hash: HashKind,
-    loose: &mut Vec<Oid>,
+    loose: &mut HashSet<crate::ObjectId>,
 ) -> Result<(usize, usize, u64), Error> {
     let (mut file, meta) = dir.open_read(name)?;
     let mut header = [0; 8 + FANOUT_SIZE];
@@ -651,10 +651,32 @@ pub(crate) fn count_index(
     // Only probe buckets for actual loose copies. Remove matches so an
     // object duplicated in several packs is counted just once.
     let original = loose.len();
+    // A dense loose set should cost one sequential pass over the names,
+    // not one binary search per loose object in every pack. The v1 stride
+    // includes the following offset, or four bytes of the trailer at EOF.
+    if original >= count.div_ceil(1024).max(32) {
+        let mut buffer = vec![0; STREAM_VERIFY_CHUNK];
+        let mut pos = 0;
+        while pos < count && !loose.is_empty() {
+            let rows = (count - pos).min(buffer.len() / stride);
+            let chunk = &mut buffer[..rows * stride];
+            file_read_exact_at(&mut file, chunk, (start + pos * stride) as u64)?;
+            for row in chunk.chunks_exact(stride) {
+                loose.remove(&crate::ObjectId::from(Oid::from_bytes(
+                    hash,
+                    &row[..width],
+                )?));
+            }
+            pos += rows;
+        }
+        return Ok((count, original - loose.len(), meta.len));
+    }
     let mut key = [0; 32];
-    // Walk backwards so swap_remove only moves already-probed names.
-    for i in (0..original).rev() {
-        let id = loose[i];
+    let mut matches = Vec::new();
+    if loose.capacity() > original.saturating_mul(4) {
+        loose.shrink_to_fit();
+    }
+    for &id in loose.iter() {
         let bucket = usize::from(id.as_bytes()[0]);
         let mut low = if bucket == 0 {
             0
@@ -669,11 +691,14 @@ pub(crate) fn count_index(
                 std::cmp::Ordering::Less => low = mid + 1,
                 std::cmp::Ordering::Greater => high = mid,
                 std::cmp::Ordering::Equal => {
-                    loose.swap_remove(i);
+                    matches.push(id);
                     break;
                 }
             }
         }
+    }
+    for id in matches {
+        loose.remove(&id);
     }
     Ok((count, original - loose.len(), meta.len))
 }

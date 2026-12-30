@@ -395,6 +395,9 @@ pub struct Verified {
     pub principal: String,
     pub key_type: &'static str,
     pub fingerprint: String,
+    pub key_id: String,
+    pub primary_fingerprint: String,
+    pub trust: gpg::Trust,
 }
 
 pub struct SignedObject {
@@ -428,6 +431,17 @@ impl<'a> Verifier<'a> {
         self.gpg = Some(runner);
         self.minimum_trust = minimum_trust;
         self
+    }
+
+    /// Human verifier diagnostics, excluding the machine-readable status
+    /// records multiplexed onto the same descriptor by the launcher.
+    pub fn gpg_diagnostics(&self) -> Vec<u8> {
+        self.diagnostics
+            .split_inclusive(|&byte| byte == b'\n')
+            .filter(|line| !line.starts_with(b"[GNUPG:] "))
+            .flatten()
+            .copied()
+            .collect()
     }
 
     pub fn raw_gpg_records(&self) -> impl Iterator<Item = &[u8]> {
@@ -491,15 +505,18 @@ impl<'a> Verifier<'a> {
                 .ok_or(Error::UnsupportedCapability("external signature verifier"))?;
             let output = runner.run(format, gpg::Operation::Verify { armor: &armor }, &payload)?;
             self.diagnostics = output.stderr;
-            let (fingerprint, principal) = gpg::verified(&self.diagnostics, self.minimum_trust)?;
+            let result = gpg::verified(&self.diagnostics, self.minimum_trust)?;
             if !output.success {
                 return Err(input("GnuPG verification process failed"));
             }
             return Ok(Some(Verified {
                 format: Some(format),
-                principal: String::from_utf8_lossy(principal).into_owned(),
+                principal: String::from_utf8_lossy(result.principal).into_owned(),
                 key_type: format.name(),
-                fingerprint: String::from_utf8_lossy(fingerprint).into_owned(),
+                fingerprint: String::from_utf8_lossy(result.fingerprint).into_owned(),
+                primary_fingerprint: String::from_utf8_lossy(result.primary).into_owned(),
+                key_id: String::from_utf8_lossy(result.key).into_owned(),
+                trust: result.trust,
             }));
         }
         let time = match kind {
@@ -541,11 +558,15 @@ impl<'a> Verifier<'a> {
             .flatten()
             .find(|entry| entry.key == envelope.key && entry.permits(time))
             .ok_or_else(|| input("SSH key is not allowed for Git at the object timestamp"))?;
+        let fingerprint = STANDARD_NO_PAD.encode(Sha256::digest(envelope.key));
         Ok(Some(Verified {
             format: None,
             principal: signer.principal.clone(),
             key_type,
-            fingerprint: STANDARD_NO_PAD.encode(Sha256::digest(envelope.key)),
+            key_id: format!("SHA256:{fingerprint}"),
+            fingerprint,
+            primary_fingerprint: String::new(),
+            trust: gpg::Trust::Fully,
         }))
     }
 }

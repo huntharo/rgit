@@ -60,6 +60,12 @@ pub enum WorktreeTarget<'a> {
     Orphan(&'a [u8]),
 }
 
+struct LinkedPath {
+    name: Vec<u8>,
+    admin: Anchor,
+    path: PathBuf,
+}
+
 struct Linked {
     info: Worktree,
     name: Vec<u8>,
@@ -91,12 +97,14 @@ impl LocalRepository {
         }
         let (main_path, bare) = local.main_path()?;
         let main_branch = match local.worktree_head(&local.common) {
-            Ok(Head::Branch(branch)) => Some(branch),
+            Ok(Head::Branch(branch)) => {
+                Some(store.symbolic_reference(&branch, true)?.unwrap_or(branch))
+            }
             Ok(Head::Detached(_)) | Err(Error::InvalidRefName(_)) => None,
             Err(error) => return Err(error),
         };
-        let mut linked = local.linked_worktrees()?;
-        linked.sort_unstable_by(|a, b| a.info.path.as_os_str().cmp(b.info.path.as_os_str()));
+        let mut linked = local.linked_paths()?;
+        linked.sort_unstable_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
         let mut paths = HashMap::new();
         if !bare
             && !(exclude_current && main_is_current)
@@ -110,8 +118,9 @@ impl LocalRepository {
             if exclude_current && entry.admin.id()? == current_id {
                 continue;
             }
-            if let Some(branch) = entry.info.branch {
-                paths.entry(branch).or_insert(entry.info.path);
+            if let Head::Branch(branch) = local.worktree_head(&entry.admin)? {
+                let resolved = store.symbolic_reference(&branch, true)?.unwrap_or(branch);
+                paths.entry(resolved).or_insert(entry.path);
             }
         }
         if bare
@@ -326,7 +335,7 @@ impl LocalRepository {
         })
     }
 
-    fn linked_worktrees(&self) -> Result<Vec<Linked>, Error> {
+    fn linked_paths(&self) -> Result<Vec<LinkedPath>, Error> {
         if self.common.lstat(WORKTREES)?.is_none() {
             return Ok(Vec::new());
         }
@@ -354,6 +363,14 @@ impl LocalRepository {
                 .parent()
                 .ok_or(WorkflowError::Malformed("worktree path"))?
                 .to_path_buf();
+            linked.push(LinkedPath { name, admin, path });
+        }
+        Ok(linked)
+    }
+
+    fn linked_worktrees(&self) -> Result<Vec<Linked>, Error> {
+        let mut linked = Vec::new();
+        for LinkedPath { name, admin, path } in self.linked_paths()? {
             let head = self.worktree_head(&admin)?;
             let locked =
                 read(&admin, b"locked", PATH_LIMIT)?.map(|bytes| bytes.trim_ascii().to_vec());

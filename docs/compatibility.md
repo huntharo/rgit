@@ -733,8 +733,9 @@ command.
 ## Pack inventory, checkout and history (PWR-1196–PWR-1208)
 
 - With no loose objects, `count-objects -v` reads one fanout per pack
-  index. Loose names require additional membership probes to count
-  duplicates. These inventory reads do not verify pack contents. Standalone
+  index. It probes individual loose names for sparse inventories and
+  scans packed names in blocks for dense ones to count duplicates.
+  These inventory reads do not verify pack contents. Standalone
   `multi-pack-index write` exits 255 when there are no packs.
 - Pack readers evict least recently used handles under descriptor pressure.
   A filtered clone batches ref locks inside the unpublished destination so
@@ -744,7 +745,8 @@ command.
   `fetch.followRemoteHEAD`. The default `create` fills a missing
   `refs/remotes/<name>/HEAD`, `always` also retargets it and `never` skips
   it. The advertised symbolic target must map to the corresponding tracking
-  branch. Dry runs and explicit branch fetches leave the symref alone.
+  branch. Dry runs and explicit branch fetches or pulls leave the symref
+  alone. Its reflog follows the tracking ref policy.
 - Checkout can replay a verified verbatim blob even when other paths need
   private converted images. Status skips excluded directory contents during
   untracked discovery while still checking tracked files there.
@@ -754,6 +756,8 @@ command.
   such as `-A2` after a positional pattern can fail as a revision or path.
   The last of `--oneline` and `--format` wins. `--since=30.days` accepts
   a dotted relative date and `%G?` prints `N` for unsigned commits.
+  Valid GnuPG signatures with undefined trust print `U`. `%GT` reports
+  the verifier's trust level and `%GG` preserves its diagnostic output.
   Topological walks and decoration simplification use Git's tie order for
   the covered equal-time histories. `shortlog --all` selects refs and `range-diff`
   accepts `-s` to suppress patches and `--no-color` to disable color.

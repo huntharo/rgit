@@ -1252,6 +1252,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     None => None,
                 },
                 bloom: PackBloom::Unbuilt,
+                evicted: false,
                 pack: None,
             });
         }
@@ -2443,6 +2444,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         index: slot.index.clone(),
                         point: None,
                         bloom: PackBloom::Unbuilt,
+                        evicted: false,
                         pack,
                     });
                 }
@@ -3850,7 +3852,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if let Some(Some(catalog)) = &mut self.catalog {
             let dense = selected.saturating_mul(SPARSE_REUSE_RATIO) > stored;
             for slot in 0..catalog.slots.len() {
-                if catalog.slots[slot].pack.is_some()
+                if (catalog.slots[slot].evicted || catalog.slots[slot].pack.is_some())
                     && (dense || catalog.slots[slot].point.is_none())
                 {
                     catalog.open_pack(slot).map_err(Error::from)?.verify()?;
@@ -5059,6 +5061,8 @@ struct Slot {
     index: Option<Arc<Index>>,
     point: Option<Box<pack::point::PointIndex>>,
     bloom: PackBloom,
+    // A batch can still owe a checksum after its handle leaves the LRU.
+    evicted: bool,
     pack: Option<Pack>,
 }
 
@@ -5171,6 +5175,7 @@ impl Catalog {
                 index: Some(index),
                 point: None,
                 bloom: PackBloom::Unbuilt,
+                evicted: false,
                 pack: Some(pack),
             }],
             probe_order: vec![0],
@@ -5335,6 +5340,7 @@ impl Catalog {
                 index: None,
                 point: None,
                 bloom: PackBloom::Unbuilt,
+                evicted: false,
                 pack: None,
             });
         }
@@ -5344,6 +5350,7 @@ impl Catalog {
             index: None,
             point: None,
             bloom: PackBloom::Unbuilt,
+            evicted: false,
             pack: None,
         }));
         if slots.len() > PACK_LIMIT {
@@ -5673,6 +5680,7 @@ impl Catalog {
             } else if self.recent.len() == self.open_limit
                 && let Some(old) = self.recent.pop_front()
             {
+                self.slots[old].evicted = true;
                 self.slots[old].pack = None;
             }
             self.recent.push_back(slot);
@@ -7618,6 +7626,34 @@ mod tests {
                 assert!(writer.finish()?.0.is_empty());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_density_checks_evicted_packs() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        packed_commit(root, "sha1")?;
+        git(root, &["commit", "--allow-empty", "-qm", "second"])?;
+        git(root, &["repack", "-d"])?;
+        let db = Repository::discover(root)?.object_database()?;
+        let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("missing catalog")?;
+        assert_eq!(catalog.slots.len(), 2);
+        catalog.open_limit = 1;
+        for i in 0..2 {
+            catalog.index(i).map_err(Error::from)?;
+            catalog.open_pack(i).map_err(Error::from)?;
+        }
+        assert!(catalog.slots[0].pack.is_none());
+        let file = String::from_utf8(pack_name(&catalog.slots[0].idx_name)?)?;
+        let path = root.join(".git/objects/pack").join(file);
+        let mut corrupt = std::fs::read(&path)?;
+        corrupt[13] ^= 1;
+        std::fs::rename(&path, root.join("original.pack"))?;
+        std::fs::write(&path, corrupt)?;
+        let mut reader = ReadSession::new(&db);
+        reader.catalog = Some(Some(catalog));
+        assert!(reader.check_batch_density(usize::MAX).is_err());
         Ok(())
     }
 

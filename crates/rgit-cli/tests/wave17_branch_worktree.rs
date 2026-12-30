@@ -188,6 +188,22 @@ fn w17_f2_branch_linked_worktree_parity_across_layouts() -> Result {
                     same(dir, args)?;
                 }
             }
+            git(&wt_beta, &["symbolic-ref", "HEAD", "refs/heads/sym-beta"])?;
+            git(
+                &main,
+                &["symbolic-ref", "refs/heads/sym-main", "refs/heads/main"],
+            )?;
+            git(&main, &["symbolic-ref", "HEAD", "refs/heads/sym-main"])?;
+            for dir in [&main, &wt_beta] {
+                same(dir, &["branch", "-vv"])?;
+                same(
+                    dir,
+                    &[
+                        "branch",
+                        "--format=%(HEAD)|%(refname:short)|%(worktreepath)",
+                    ],
+                )?;
+            }
         }
     }
     Ok(())

@@ -898,6 +898,7 @@ fn fetch_with_heads(
     // Explicit refspecs do not request HEAD in Git's v2 fetch. Our
     // advertisement is broader, so do not infer a default from those.
     let remote_head = if !prefetch
+        && !explicit
         && !fetch.dry_run
         && requested.is_empty()
         && let Some(name) = remote_name.as_deref()
@@ -1006,11 +1007,21 @@ fn fetch_with_heads(
                     .symbolic_reference_with_mode(&name, false, false)?
                     .is_none()))
     {
-        let log = write::RefLog {
-            committer: log_identity(repo)?,
-            message: b"fetch".to_vec(),
+        write::failpoint("transport.remote-head-planned")?;
+        let log = if repo.tracking_reflog_enabled(&name)? {
+            Some(write::RefLog {
+                committer: log_identity(repo)?,
+                message: b"fetch".to_vec(),
+            })
+        } else {
+            None
         };
-        repo.edit_symbolic_ref(&name, Some(&target), Some(&log))?;
+        repo.edit_symbolic_ref_checked(
+            &name,
+            Some(&target),
+            log.as_ref(),
+            Some((expected, !always)),
+        )?;
     }
     if let Some(head) = upstream_head {
         let source = match sources.as_slice() {

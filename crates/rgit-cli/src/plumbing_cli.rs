@@ -1768,7 +1768,11 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                 || raw_bytes.iter().any(|b| matches!(b, b'*' | b'?' | b'['));
             if !has_magic_or_glob
                 && !raw_bytes.is_empty()
-                && std::fs::symlink_metadata(directory.join(operand)).is_err()
+                && !rgit_core::grep::path_exists(
+                    repo.as_ref(),
+                    directory,
+                    &crate::repo_relative(&prefix, raw)?,
+                )?
             {
                 let display = operand.to_string_lossy();
                 if args.input.no_index {

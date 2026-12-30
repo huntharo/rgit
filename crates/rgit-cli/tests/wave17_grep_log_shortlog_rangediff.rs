@@ -160,6 +160,21 @@ fn w17_f10_grep_missing_pathspec_and_post_pattern_flags() -> Result {
     git(root, &["add", "."])?;
     commit_at(root, "initial", 1_700_000_000)?;
 
+    same(&root.join("src"), &["grep", "alpha", "../src/lib.rs"])?;
+    same(root, &["grep", "--no-index", "alpha", "src/"])?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("src", root.join("alias"))?;
+        for args in [
+            &["grep", "alpha", "alias/lib.rs"][..],
+            &["grep", "--no-index", "alpha", "alias/lib.rs"],
+        ] {
+            let out = rgit(root, args)?;
+            assert_eq!(out.status.code(), Some(128), "{out:?}");
+            let error = String::from_utf8(out.stderr)?;
+            assert!(!error.contains("no such path") && !error.contains("unknown revision"));
+        }
+    }
     // Missing pathspec without `--` fails with rc=128 matching Git.
     same_status(
         root,
@@ -337,18 +352,22 @@ fn w17_f13_log_line_trace_regex_anchors() -> Result {
     fs::create_dir_all(root.join("src"))?;
     fs::write(
         root.join("src/lib.rs"),
-        "line1\npub fn alpha() {\n    let x = 1;\n    let y = 2;\n}\nline6\n",
+        "line1\npub fn alpha() {\n    let x = 1;\n    let y = 2;\n}\nline6\ntype: T\nend: T\n",
     )?;
     git(root, &["add", "."])?;
     commit_at(root, "initial", 1_700_000_000)?;
     fs::write(
         root.join("src/lib.rs"),
-        "line1\npub fn alpha() {\n    let x = 42;\n    let y = 2;\n}\nline6\n",
+        "line1\npub fn alpha() {\n    let x = 42;\n    let y = 2;\n}\nline6\ntype: T\nend: T\n",
     )?;
     git(root, &["add", "."])?;
     commit_at(root, "bump x", 1_700_000_100)?;
 
     for spec in [
+        "/[[:digit:]]/,+1:src/lib.rs",
+        "/^type:/,+2:src/lib.rs",
+        "1,/^end:/:src/lib.rs",
+        "/^type:/,/^end:/:src/lib.rs",
         "/pub fn alpha/,+3:src/lib.rs",
         "/let y/,-2:src/lib.rs",
         "/pub fn alpha/,/}/:src/lib.rs",

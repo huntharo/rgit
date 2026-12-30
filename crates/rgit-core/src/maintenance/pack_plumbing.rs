@@ -1,7 +1,7 @@
 //! Pack plumbing over the native object database and anchored publication.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
     io::{self, Read, Write},
     path::Path,
@@ -317,7 +317,7 @@ impl Repository {
             store::alternates::load(&objects)?;
         }
         let mut counts = ObjectCounts::default();
-        let mut loose_ids = Vec::new();
+        let mut loose_ids = HashSet::new();
         for (prefix, kind) in objects.read_dir_types(b"")? {
             if kind != Kind::Dir || prefix.len() != 2 || !prefix.iter().copied().all(lower_hex) {
                 continue;
@@ -334,7 +334,7 @@ impl Repository {
                     counts.loose += 1;
                     counts.loose_bytes += meta.disk_bytes;
                     if verbose {
-                        loose_ids.push(ObjectId::from_hex(&[&prefix[..], &suffix].concat())?.oid());
+                        loose_ids.insert(ObjectId::from_hex(&[&prefix[..], &suffix].concat())?);
                     }
                 } else if verbose {
                     garbage(&mut counts, &prefix, &suffix, meta.len);
@@ -3098,7 +3098,7 @@ fn count_packs(
     objects: &Anchor,
     hash: HashKind,
     counts: &mut ObjectCounts,
-    loose: &mut Vec<Oid>,
+    loose: &mut HashSet<ObjectId>,
 ) -> Result<(), Error> {
     let dir = objects.sub(b"pack")?;
     let mut files = dir.read_dir_types(b"")?;

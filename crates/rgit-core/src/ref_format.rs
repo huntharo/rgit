@@ -2096,7 +2096,13 @@ impl Context<'_> {
                         &self.repo.inner,
                         false,
                     )? {
-                        paths.insert(branch, crate::write::native_bytes(path.as_os_str())?);
+                        paths.insert(
+                            branch,
+                            crate::fsx::git_path_spelling(
+                                path.into_os_string().into_encoded_bytes(),
+                                cfg!(windows),
+                            ),
+                        );
                     }
                     self.worktrees = Some(paths);
                 }

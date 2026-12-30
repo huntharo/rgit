@@ -1221,23 +1221,14 @@ pub fn run(
                 .as_deref()
                 .map(|input| -> Result<LineTrace> {
                     let input: &[u8] = os_bytes(input)?;
-                    let mut escaped = false;
-                    let colon = input
-                        .iter()
-                        .enumerate()
-                        .find_map(|(index, &byte)| {
-                            let separator = index != 0 && byte == b':' && !escaped;
-                            escaped = byte == b'\\' && !escaped;
-                            separator.then_some(index)
-                        })
-                        .ok_or("-L requires start,end:path or :function:path")?;
+                    let (range, path) = LineTrace::split_argument(input)?;
                     let path = if repo.work_dir().is_some() {
                         let prefix = worktree_prefix(&repo, directory)?;
-                        repo_relative(&prefix, rgit_core::BStr::new(&input[colon + 1..]))?
+                        repo_relative(&prefix, rgit_core::BStr::new(path))?
                     } else {
-                        input[colon + 1..].to_vec()
+                        path.to_vec()
                     };
-                    Ok(LineTrace::new(path, &input[..colon])?)
+                    Ok(LineTrace::new(path, range)?)
                 })
                 .transpose()?;
             let stats = args.mode.stat || args.order.numstat;

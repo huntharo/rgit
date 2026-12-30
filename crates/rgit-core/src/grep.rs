@@ -235,6 +235,33 @@ fn current_stats() -> Option<Arc<AtomicStats>> {
     ACTIVE_STATS.with(|slot| slot.borrow().clone())
 }
 
+/// Disambiguate a normalized literal grep operand against the same
+/// anchored root as the search. Preserve traversal and permission errors.
+pub fn path_exists(
+    repo: Option<&Repository>,
+    directory: &Path,
+    path: &[u8],
+) -> Result<bool, Error> {
+    if path == b"." {
+        return Ok(true);
+    }
+    let opened;
+    let root = if let Some(repo) = repo {
+        let Some(root) = repo.inner.worktree_anchor() else {
+            return Ok(false);
+        };
+        root
+    } else {
+        opened = Anchor::open(directory, Root::Worktree)?;
+        &opened
+    };
+    let name = path.strip_suffix(b"/").unwrap_or(path);
+    crate::inspection::validate_path(name)?;
+    Ok(root
+        .lstat(name)?
+        .is_some_and(|meta| name == path || meta.kind == Kind::Dir))
+}
+
 impl Repository {
     pub fn grep(
         &self,

@@ -694,6 +694,24 @@ impl Repository {
         Ok(paths)
     }
 
+    /// Remote HEAD follows the same create-versus-append rules as a
+    /// direct tracking ref, including existing logs in bare repositories.
+    pub(crate) fn tracking_reflog_enabled(&self, name: &[u8]) -> Result<bool, Error> {
+        if let Some(stack) = self.inner.transport_reftable()? {
+            if self.log_all_ref_updates()?.creates(name) {
+                return Ok(true);
+            }
+            return match stack.snapshot().map_err(super::branch::boxed)? {
+                Some(table) => table_has_log(&table.logs, name),
+                None => Ok(false),
+            };
+        }
+        let anchors = RefAnchors::open(self)?;
+        Ok(!self
+            .reflog_targets(&anchors, &self.ref_location(name)?, false)?
+            .is_empty())
+    }
+
     fn log_all_ref_updates(&self) -> Result<LogMode, Error> {
         match self.config_bool("core.logAllRefUpdates") {
             Ok(Some(true)) => Ok(LogMode::Normal),

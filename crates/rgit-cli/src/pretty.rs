@@ -1032,7 +1032,7 @@ fn describe_atom(token: &[u8]) -> Option<(rgit_core::ref_format::DescribeAtom, u
 
 struct SignatureInfo {
     code: u8,
-    raw: String,
+    raw: Vec<u8>,
     signer: String,
     key: String,
     fingerprint: String,
@@ -1044,7 +1044,7 @@ impl SignatureInfo {
     fn unsigned() -> Self {
         Self {
             code: b'N',
-            raw: String::new(),
+            raw: Vec::new(),
             signer: String::new(),
             key: String::new(),
             fingerprint: String::new(),
@@ -1076,8 +1076,12 @@ fn evaluate_signature(
     if !has_commit_signature_header(&entry.data, entry.id.kind()) {
         return Ok(SignatureInfo::unsigned());
     }
-    let result = if let Some(active) = verifier.as_mut() {
-        active.verify(ObjectKind::Commit, &entry.data)
+    use rgit_core::signing::gpg::Trust;
+    let (result, diagnostics) = if let Some(active) = verifier.as_mut() {
+        (
+            active.verify(ObjectKind::Commit, &entry.data),
+            active.gpg_diagnostics(),
+        )
     } else {
         let settings = match &format.signature_context {
             Some((dir, overrides)) => {
@@ -1094,34 +1098,37 @@ fn evaluate_signature(
             &launcher,
             rgit_core::signing::gpg::Trust::Undefined,
         )?;
-        local.verify(ObjectKind::Commit, &entry.data)
+        (
+            local.verify(ObjectKind::Commit, &entry.data),
+            local.gpg_diagnostics(),
+        )
     };
     match result {
         Ok(None) => Ok(SignatureInfo::unsigned()),
         Ok(Some(verified)) => {
-            let (key, raw, trust) = if let Some(sig_format) = verified.format {
-                let raw = format!(
-                    "Good {} signature for {} with key {}\n",
-                    sig_format.name(),
-                    verified.principal.escape_default(),
-                    verified.fingerprint
-                );
-                (verified.fingerprint.clone(), raw, "fully")
+            let (code, trust) = match verified.trust {
+                Trust::Never => (b'U', "never"),
+                Trust::Undefined => (b'U', "undefined"),
+                Trust::Marginal => (b'G', "marginal"),
+                Trust::Fully => (b'G', "fully"),
+                Trust::Ultimate => (b'G', "ultimate"),
+            };
+            let (fingerprint, raw) = if verified.format.is_some() {
+                (verified.fingerprint, diagnostics)
             } else {
-                let key = format!("SHA256:{}", verified.fingerprint);
                 let raw = format!(
                     "Good \"git\" signature for {} with {} key {}\n",
-                    verified.principal, verified.key_type, key
+                    verified.principal, verified.key_type, verified.key_id
                 );
-                (key, raw, "fully")
+                (verified.key_id.clone(), raw.into_bytes())
             };
             Ok(SignatureInfo {
-                code: b'G',
+                code,
                 raw,
                 signer: verified.principal,
-                fingerprint: key.clone(),
-                key,
-                primary_fingerprint: String::new(),
+                fingerprint,
+                key: verified.key_id,
+                primary_fingerprint: verified.primary_fingerprint,
                 trust,
             })
         }
@@ -1146,7 +1153,11 @@ fn evaluate_signature(
             };
             Ok(SignatureInfo {
                 code,
-                raw: format!("{message}\n"),
+                raw: if diagnostics.is_empty() {
+                    format!("{message}\n").into_bytes()
+                } else {
+                    diagnostics
+                },
                 signer: String::new(),
                 key: String::new(),
                 fingerprint: String::new(),
@@ -1218,7 +1229,7 @@ fn template(
                 };
                 match field {
                     b'?' => out.write_all(&[info.code])?,
-                    b'G' => out.write_all(info.raw.as_bytes())?,
+                    b'G' => out.write_all(&info.raw)?,
                     b'S' => out.write_all(info.signer.as_bytes())?,
                     b'K' => out.write_all(info.key.as_bytes())?,
                     b'F' => out.write_all(info.fingerprint.as_bytes())?,

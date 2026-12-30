@@ -18,6 +18,16 @@ fn count_uses_fanout_and_checks_loose_duplicates() -> Result {
             }
             let out = git(root, &["count-objects", "-v"])?;
             assert!(String::from_utf8(out.stdout)?.contains("prune-packable: 4\n"));
+            // Cross the buffered scan threshold with packed and loose-only names.
+            for i in 0..48 {
+                fs::write(root.join(format!("path-{i}")), format!("content {i}"))?;
+            }
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", "dense"])?;
+            git(root, &["repack", "-a"])?;
+            fs::write(root.join("unique"), b"loose and absent from both packs")?;
+            git(root, &["hash-object", "-w", "unique"])?;
+            same(root, &["count-objects", "-v"])?;
         }
     }
     Ok(())
@@ -81,8 +91,20 @@ fn fetch_follows_advertised_head_only_for_configured_tracking() -> Result {
             root,
             &["config", "--unset", "remote.origin.followRemoteHEAD"],
         )?;
+        git(root, &["reset", "--hard", "origin/main"])?;
+        fetch(&["pull", "--ff-only", "origin", "other"])?;
+        assert!(target()?.is_empty());
+        git(root, &["config", "core.logAllRefUpdates", "false"])?;
         fetch(&["fetch", "origin"])?;
         assert_eq!(target()?, b"refs/remotes/origin/main\n");
+        assert!(
+            !git_command(root)
+                .args(["reflog", "exists", name])
+                .output()?
+                .status
+                .success()
+        );
+        git(root, &["config", "core.logAllRefUpdates", "true"])?;
         git(root, &["symbolic-ref", name, "refs/remotes/origin/other"])?;
         fetch(&["fetch", "origin"])?;
         assert_eq!(target()?, b"refs/remotes/origin/other\n");
@@ -93,6 +115,55 @@ fn fetch_follows_advertised_head_only_for_configured_tracking() -> Result {
         fetch(&["fetch", "origin"])?;
         assert_eq!(target()?, b"refs/remotes/origin/main\n");
         git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn remote_head_plan_does_not_overwrite_a_competing_ref() -> Result {
+    use crate::lifecycle_support::crash::Paused;
+    let upstream = fixture("sha1")?;
+    let head = "refs/remotes/origin/HEAD";
+    for format in ["files", "reftable"] {
+        for change_target in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(
+                root,
+                &["init", "-qb", "main", &format!("--ref-format={format}")],
+            )?;
+            git(
+                root,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    upstream.path().to_str().ok_or("path")?,
+                ],
+            )?;
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+            command.current_dir(root).args(["fetch", "origin"]);
+            let paused = Paused::spawn(&mut command, "transport.remote-head-planned")?;
+            if change_target {
+                git(root, &["update-ref", "-d", "refs/remotes/origin/main"])?;
+                assert!(!paused.release()?.status.success());
+                assert!(
+                    !git_command(root)
+                        .args(["symbolic-ref", "-q", head])
+                        .output()?
+                        .status
+                        .success()
+                );
+            } else {
+                git(root, &["symbolic-ref", head, "refs/remotes/origin/other"])?;
+                assert!(paused.release()?.status.success());
+                assert_eq!(
+                    git(root, &["symbolic-ref", head])?.stdout,
+                    b"refs/remotes/origin/other\n"
+                );
+            }
+        }
     }
     Ok(())
 }
