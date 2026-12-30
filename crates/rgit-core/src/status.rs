@@ -428,9 +428,9 @@ impl Repository {
             &wt,
             &common,
             ignorecase,
-            index
-                .iter()
-                .filter(|entry| entry.path.ends_with(b".gitattributes"))
+            (0..index.len())
+                .filter(|&position| index.path(position).ends_with(b".gitattributes"))
+                .filter_map(|position| index.get(position))
                 .map(|entry| entry.to_index_entry()),
         )?;
         #[cfg(target_os = "macos")]
@@ -468,7 +468,15 @@ impl Repository {
             match cached {
                 Some(untracked) => (untracked, BTreeSet::new()),
                 None => {
-                    let walk = walk_status(&wt, index.len(), &mut worktree)?;
+                    let walk = walk_status(&wt, index.len(), &mut worktree, options.ignored)?;
+                    // A normal walk already tested every directory before dispatch.
+                    let ignored = |path: &[u8], directory| {
+                        if directory && options.ignored == IgnoredMode::No {
+                            Ok(false)
+                        } else {
+                            worktree.is_ignored(path, directory)
+                        }
+                    };
                     if worktree.ignorecase {
                         untracked_paths_of(
                             (0..index.len()).map(|position| index.path(position)),
@@ -476,7 +484,7 @@ impl Repository {
                             options.ignored,
                             &walk,
                             true,
-                            |path, directory| worktree.is_ignored(path, directory),
+                            ignored,
                             filter,
                         )?
                     } else {
@@ -485,7 +493,7 @@ impl Repository {
                             options.untracked,
                             options.ignored,
                             &walk,
-                            |path, directory| worktree.is_ignored(path, directory),
+                            ignored,
                             filter,
                         )?
                     }
@@ -511,6 +519,12 @@ impl Repository {
                 && index.plain(position)
                 && trust.monitor_clean(position, index.path(position))
             {
+                continue;
+            }
+            // Reuse the same ordered, guarded stat window as worktree diff.
+            // A proven plain row needs neither a second decode nor a
+            // content plan. Monitor changes and racy rows still fall through.
+            if parallel_stat && checks.proven(&mut worktree, position) {
                 continue;
             }
             let Some(row) = index.get(position) else {
@@ -935,25 +949,21 @@ const MAX_WALK_ENTRIES: usize = 32 * 1024 * 1024;
 /// Record anchored directory observations once. Ignored directories are
 /// included so their metadata is checked, but nested repositories are opaque.
 pub(crate) fn walk_worktree(anchor: &Anchor) -> Result<Vec<WalkEntry>, Error> {
-    walk_worktree_with(anchor, |_, _, _| Ok(()))
-}
-
-/// `walk_worktree`, showing `visit` each listed non-nested directory with
-/// its held handle and listing before its children are recorded.
-pub(crate) fn walk_worktree_with(
-    anchor: &Anchor,
-    mut visit: impl FnMut(&[u8], &Anchor, &[(Vec<u8>, Kind)]) -> Result<(), Error>,
-) -> Result<Vec<WalkEntry>, Error> {
     let mut entries = Vec::new();
     walk_into(
         anchor,
         anchor.clone(),
         b"",
         &mut entries,
-        &mut visit,
+        Walk::All,
         &|_, _| false,
     )?;
     Ok(entries)
+}
+
+enum Walk<'a, 'repo> {
+    All,
+    Status(&'a mut WorktreeRead<'repo>, IgnoredMode),
 }
 
 /// List `directory` through `handle` and, depth first, each directory below
@@ -961,12 +971,12 @@ pub(crate) fn walk_worktree_with(
 /// is opened without following links from its held parent, or from
 /// the root beyond the descriptor budget, and is opaque when its listing holds `.git`. `skip` drops a
 /// first-level child and everything below it.
-pub(crate) fn walk_into(
+fn walk_into(
     root: &Anchor,
     handle: Anchor,
     directory: &[u8],
     entries: &mut Vec<WalkEntry>,
-    visit: &mut impl FnMut(&[u8], &Anchor, &[(Vec<u8>, Kind)]) -> Result<(), Error>,
+    mut walk: Walk<'_, '_>,
     skip: &impl Fn(&[u8], Kind) -> bool,
 ) -> Result<(), Error> {
     // Clones share a descriptor, but a pending sibling at every level can
@@ -999,7 +1009,7 @@ pub(crate) fn walk_into(
             &held,
             listing,
             entries,
-            visit,
+            &mut walk,
             skip,
             |child| {
                 pending.push((
@@ -1027,11 +1037,13 @@ fn record_listing(
     held: &Anchor,
     listing: Listing,
     entries: &mut Vec<WalkEntry>,
-    visit: &mut impl FnMut(&[u8], &Anchor, &[(Vec<u8>, Kind)]) -> Result<(), Error>,
+    walk: &mut Walk<'_, '_>,
     skip: &impl Fn(&[u8], Kind) -> bool,
     mut descend: impl FnMut(usize),
 ) -> Result<(), Error> {
-    visit(path, held, &listing)?;
+    if let Walk::Status(worktree, _) = walk {
+        worktree.read_listed(held, path, &listing)?;
+    }
     for (name, kind) in listing {
         if entries.len() >= MAX_WALK_ENTRIES {
             return Err(Error::UnsupportedCapability(
@@ -1058,6 +1070,15 @@ fn record_listing(
             continue;
         }
         if kind == Kind::Dir {
+            // Resolve the last matching rule (including negations) with
+            // the parent's metadata in hand. Git cannot re-include a file
+            // below an excluded parent. Tracked rows are checked separately
+            // and load their own attributes lazily, as with -uno.
+            if let Walk::Status(worktree, IgnoredMode::No) = walk
+                && worktree.is_ignored(&child, true)?
+            {
+                continue;
+            }
             crate::write::failpoint("inspect.before-untracked-descend")?;
             descend(entries.len());
         }
@@ -1077,12 +1098,31 @@ fn walk_status(
     root: &Anchor,
     tracked: usize,
     worktree: &mut WorktreeRead<'_>,
+    ignored: IgnoredMode,
 ) -> Result<Vec<WalkEntry>, Error> {
-    let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    if tracked < 512 || lanes <= 1 || crate::diff::failpoint_active() {
-        return walk_worktree_with(root, |directory, handle, listing| {
-            worktree.read_listed(handle, directory, listing)
-        });
+    // On Linux, handing small, cached listings between threads can cost
+    // more than the directory reads. Keep APFS batch prefetch independent.
+    let lane_limit = if cfg!(target_os = "linux") {
+        (tracked / 2048).min(8)
+    } else {
+        8
+    };
+    let lanes = if tracked < 512 || lane_limit < 2 || crate::diff::failpoint_active() {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(lane_limit))
+    };
+    if lanes == 1 {
+        let mut entries = Vec::new();
+        walk_into(
+            root,
+            root.clone(),
+            b"",
+            &mut entries,
+            Walk::Status(worktree, ignored),
+            &|_, _| false,
+        )?;
+        return Ok(entries);
     }
     let mut entries = Vec::new();
     let mut children = Vec::new();
@@ -1092,7 +1132,7 @@ fn walk_status(
         root,
         root.read_dir_types(b"")?,
         &mut entries,
-        &mut |directory, handle, listing| worktree.read_listed(handle, directory, listing),
+        &mut Walk::Status(worktree, ignored),
         &|_, _| false,
         |child| children.push(child),
     )?;
@@ -1125,9 +1165,7 @@ fn walk_status(
                     &held,
                     listing,
                     &mut entries,
-                    &mut |directory, handle, listing| {
-                        worktree.read_listed(handle, directory, listing)
-                    },
+                    &mut Walk::Status(worktree, ignored),
                     &|_, _| false,
                     |grandchild| sub.push(grandchild),
                 )?;
@@ -1213,9 +1251,7 @@ fn walk_status(
                     &held,
                     listing,
                     &mut entries,
-                    &mut |directory, handle, listing| {
-                        worktree.read_listed(handle, directory, listing)
-                    },
+                    &mut Walk::Status(worktree, ignored),
                     &|_, _| false,
                     |child| children.push(child),
                 )?;

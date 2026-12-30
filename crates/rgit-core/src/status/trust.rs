@@ -302,7 +302,7 @@ impl Trust {
             handle,
             directory,
             &mut walk,
-            &mut |path, held, listing| worktree.read_listed(held, path, listing),
+            super::Walk::Status(worktree, super::IgnoredMode::No),
             &|child, kind| kind == Kind::Dir && tracked.contains(&fold(child)),
         )?;
         // Entries directly in `directory`; nothing below an untracked

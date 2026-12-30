@@ -884,9 +884,11 @@ impl LocalRepository {
         let mut index_lock =
             LockFile::acquire_at(&self.git, b"index", crate::fsx::FsyncComponent::Index)?;
         snapshot.confirm(&self.git)?;
-        // The new index equals the new HEAD unless something was carried
-        // over, left out, or merged. Then only the files are in question.
-        let provable = (force || !staged_overlay)
+        // Forced checkout and switch --discard-changes never print carried
+        // edits. Avoid a second index decode and a full anchored stat walk
+        // solely for that optional display proof.
+        let provable = !force
+            && !staged_overlay
             && sparse.is_none()
             && !options.merge
             && receive.is_none()

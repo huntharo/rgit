@@ -1474,6 +1474,9 @@ struct Change {
     leaf: Leaf,
     clean_worktree: Option<(Oid, u64)>,
     smudged: bool,
+    // A preflight-authenticated blob sent directly to publication.
+    // Active LF attributes still constrain merge and reuse decisions.
+    verified_verbatim: bool,
     /// The bytes are a local merge or a kept local edit, not a projection of
     /// `leaf.oid`. Its index row must never look clean.
     diverged: bool,
@@ -1495,6 +1498,7 @@ impl Change {
     fn spool(&mut self, repo: &LocalRepository, images: &mut Images) -> Result<(), Error> {
         let id = super::hash_object(repo.hash(), crate::ObjectKind::Blob, &self.data)?.oid();
         images.save(&repo.git, id, &self.data)?;
+        self.verified_verbatim = false;
         self.clean_worktree = None;
         self.defer(id);
         Ok(())
@@ -1542,6 +1546,7 @@ impl Change {
             leaf,
             clean_worktree: None,
             smudged: false,
+            verified_verbatim: false,
             diverged: false,
             emulate_link: false,
         }
@@ -2506,6 +2511,7 @@ impl Checkout {
                 }
                 change.clean_worktree = Some((leaf.oid, verified.size));
                 change.smudged = rule.is_some_and(ConversionRule::active);
+                change.verified_verbatim = true;
                 change.deferred = true;
                 continue;
             }
@@ -2769,7 +2775,9 @@ impl Checkout {
     pub(super) fn smudged(&self, path: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         self.write
             .get(path)
-            .filter(|c| c.smudged)
+            // A filter rule elsewhere in the tree makes the journal
+            // private. It does not make verbatim blobs private images.
+            .filter(|c| c.smudged && !c.verified_verbatim)
             .map(|change| change.resolve(&mut ReadSession::new(&self.db), &self.images))
             .transpose()
     }
@@ -3357,7 +3365,8 @@ impl Checkout {
             .collect();
         // Directories spanning sorted chunks must be created once.
         // All other new directories belong to a single worker.
-        let parallel = cfg!(any(target_os = "macos", target_os = "linux"))
+        let parallel = (cfg!(any(target_os = "macos", target_os = "linux"))
+            || (cfg!(windows) && pending.len() >= 256))
             && pending.len() >= 4
             && !super::object::failpoint_active()
             && self.case_moves.is_empty()
@@ -3792,10 +3801,19 @@ impl Checkout {
         mut created: BTreeMap<Vec<u8>, Meta>,
     ) -> Result<(), Error> {
         let mut reader = ReadSession::new(&self.db);
+        // The non-batched writer (including Windows) can share the same
+        // bounded ancestor handles as a batch. Revalidate every binding
+        // from the worktree root before publishing each sibling.
+        let mut handles = Vec::new();
         for (path, change) in files {
             failpoint("checkout.before-leaf")?;
-            let (parent, leaf) =
-                publication_parent(wt, path, (&self.observed, &self.held), &mut created)?;
+            let (parent, leaf) = cached_publication_parent(
+                wt,
+                path,
+                (&self.observed, &self.held),
+                &mut created,
+                &mut handles,
+            )?;
             let parent = parent.as_ref().unwrap_or(wt);
             let expected = self
                 .observed

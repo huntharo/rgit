@@ -57,7 +57,7 @@ pub(super) fn save(
             // `checkout.confirm(wt)` already verified under the worktree locks
             // that the file on disk matches this already-durable ODB blob.
             before.insert(path.clone(), leaf);
-        } else if !private_images && checkout.was_missing(path) {
+        } else if checkout.was_missing(path) {
             // `checkout.confirm(wt)` already confirmed the path is absent on disk.
         } else {
             // Consume each physical image immediately. Catalog membership alone

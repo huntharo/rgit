@@ -2547,6 +2547,10 @@ impl<'a> ContentChecks<'a> {
             work.push((start + lo, chunk));
         }
         let workers = self.workers.min(work.len());
+        // A warm anchored stat on Linux is cheap compared to starting a
+        // thread. Scale this pass separately from CPU-heavy content checks.
+        #[cfg(target_os = "linux")]
+        let workers = workers.min(count.div_ceil(1024).max(2));
         let work = &std::sync::Mutex::new(work.into_iter());
         std::thread::scope(|scope| {
             let run = move |io_scope| {
