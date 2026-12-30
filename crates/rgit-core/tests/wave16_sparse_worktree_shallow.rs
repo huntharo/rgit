@@ -646,6 +646,11 @@ fn w16_p7_merge_tree_rename_scaling_n_2n_4n() -> Result {
 
 #[test]
 fn w16_p8_status_directory_range_narrowing_n_2n_4n() -> Result {
+    use std::io::Write;
+
+    // Same-second index rows require content reads instead of lstat. Keep
+    // every size on the same stat path even if setup crosses a second.
+    let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     let mut io_counts = Vec::new();
     for &dirs in &[20usize, 40, 80] {
         let temp = tempfile::tempdir()?;
@@ -655,7 +660,9 @@ fn w16_p8_status_directory_range_narrowing_n_2n_4n() -> Result {
             let sub = root.join(format!("sub{d:03}"));
             fs::create_dir_all(&sub)?;
             for f in 0..5 {
-                fs::write(sub.join(format!("file{f}.txt")), format!("d{d}f{f}\n"))?;
+                let mut file = fs::File::create(sub.join(format!("file{f}.txt")))?;
+                writeln!(file, "d{d}f{f}")?;
+                file.set_modified(modified)?;
             }
         }
         write_and_commit(root, "seed")?;
