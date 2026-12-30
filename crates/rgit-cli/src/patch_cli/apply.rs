@@ -455,7 +455,10 @@ fn publish(repo: &Repository, patches: &[FilePatch], args: &Apply, check: bool) 
                 return Ok(1);
             }
             Ok(_) => {}
-            Err(rgit_core::Error::Other(error)) if error.is::<patch_exchange::PatchMismatch>() => {
+            Err(rgit_core::Error::Other(error))
+                if error.is::<patch_exchange::PatchMismatch>()
+                    || error.is::<patch_exchange::IndexMismatch>() =>
+            {
                 diagnostic!("error: {error}");
                 return Ok(1);
             }

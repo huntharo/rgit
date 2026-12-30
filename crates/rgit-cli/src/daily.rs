@@ -961,7 +961,10 @@ enum StashCommand {
         #[arg(last = true)]
         paths: Vec<OsString>,
     },
-    List,
+    List {
+        #[arg(long, visible_alias = "pretty", require_equals = true)]
+        format: Option<String>,
+    },
     Show {
         #[arg(short = 'p', long)]
         patch: bool,
@@ -2233,8 +2236,25 @@ fn stash(
             description,
             paths,
         }) => push(options, description.as_ref(), paths, out)?,
-        Some(StashCommand::List) => {
-            for (position, entry) in local.stashes()?.iter().enumerate() {
+        Some(StashCommand::List { format }) => {
+            let entries = local.stashes()?;
+            if let Some(template) = format {
+                if entries.is_empty() {
+                    return Ok(0);
+                }
+                let repo = Repository::discover_history(directory)?;
+                let pretty = pretty::PrettyArgs::with_format(template.clone());
+                let format = pretty.format(&repo, directory, overrides, false)?;
+                pretty::reflog(
+                    out,
+                    &format,
+                    rgit_core::BStr::new(b"refs/stash"),
+                    &Default::default(),
+                    None,
+                )?;
+                return Ok(0);
+            }
+            for (position, entry) in entries.iter().enumerate() {
                 write!(out, "stash@{{{position}}}: ")?;
                 out.write_all(&entry.message)?;
                 out.write_all(b"\n")?;

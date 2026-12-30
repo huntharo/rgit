@@ -1398,9 +1398,9 @@ impl LocalRepository {
             .config()
             .boolean(b"core", b"filemode")?
             .unwrap_or(!cfg!(windows));
-        // Every path the entry records must be clean against HEAD, so the
-        // checkout leaves it at the stash base and the indexed application
-        // cannot conflict after the branch has been created.
+        // At the stash base, --keep-index can leave a staged change
+        // already at the requested result. Only carry that change through
+        // checkout if both saved trees agree and the worktree matches it.
         let touched = changed_paths(&base, &saved)
             .into_iter()
             .chain(changed_paths(&base, &staged))
@@ -1408,7 +1408,11 @@ impl LocalRepository {
             .collect::<BTreeSet<_>>();
         for path in &touched {
             let indexed = current.get(path);
-            let clean = indexed == head_tree.get(path)
+            let retained = head_tree.get(path) == base.get(path)
+                && indexed == staged.get(path)
+                && indexed == saved.get(path)
+                && !extra.contains_key(path);
+            let clean = (indexed == head_tree.get(path) || retained)
                 && !(extra.contains_key(path) && base.contains_key(path))
                 && match indexed {
                     Some(&leaf) => {

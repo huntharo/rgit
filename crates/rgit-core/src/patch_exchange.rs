@@ -44,6 +44,17 @@ impl std::fmt::Display for PatchMismatch {
 
 impl std::error::Error for PatchMismatch {}
 
+#[derive(Debug)]
+pub struct IndexMismatch(pub Vec<u8>);
+
+impl std::fmt::Display for IndexMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: does not match index", self.0.as_bstr())
+    }
+}
+
+impl std::error::Error for IndexMismatch {}
+
 pub(crate) fn mismatch(path: &[u8]) -> Error {
     Error::Other(Box::new(PatchMismatch(path.to_vec())))
 }
