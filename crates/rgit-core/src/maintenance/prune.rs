@@ -72,6 +72,7 @@ impl Repository {
         }
         let known = storage.prune_pack_roots(
             &packs,
+            &shallow,
             &mut pending,
             cutoff,
             options.exclude_promisor_objects,
@@ -275,6 +276,7 @@ impl Storage<'_> {
     fn prune_pack_roots(
         &self,
         snapshot: &BTreeMap<Vec<u8>, Meta>,
+        shallow: &BTreeSet<Oid>,
         roots: &mut Roots,
         cutoff: i64,
         exclude_promisor: bool,
@@ -284,7 +286,8 @@ impl Storage<'_> {
             return Ok(known);
         }
         let mut read = ReadSession::new(&self.db);
-        let mut edges = 0usize;
+        let mut promisor_seen = BTreeSet::new();
+        let mut promisor_work = Vec::new();
         for (index, rows) in read.pack_inventory(false)? {
             let stem = index
                 .strip_suffix(b".idx")
@@ -301,21 +304,39 @@ impl Storage<'_> {
             }
             for &id in rows.keys() {
                 push_root(roots, id, None)?;
-                if promisor {
-                    // Only a direct link from a marked pack can justify
-                    // an absent object. Never fetch during maintenance.
-                    let object = read.read_packed_local(id)?;
-                    for (target, kind) in
-                        crate::transport::object_links(self.hash, &object).map_err(boxed)?
-                    {
-                        edges += 1;
-                        if edges > MAX_EDGES {
-                            return Err(crate::store::Error::Limit("promisor links").into());
-                        }
-                        if !read.contains_local(target)? {
-                            known.links.insert(target, (kind, Some(Vec::new())));
-                        }
+                if promisor && promisor_seen.insert(id) {
+                    promisor_work.push(id);
+                }
+            }
+        }
+        let mut edges = 0usize;
+        while let Some(id) = promisor_work.pop() {
+            // Only links transitively reachable from a marked `.promisor` pack
+            // can justify an absent object. Never fetch during maintenance.
+            let (kind, _) = read.read_header(id)?;
+            if kind == ObjectKind::Blob {
+                continue;
+            }
+            let object = read.read(id)?;
+            for (target, target_kind) in
+                crate::transport::object_links(self.hash, &object).map_err(boxed)?
+            {
+                if object.kind == ObjectKind::Commit
+                    && target_kind == ObjectKind::Commit
+                    && shallow.contains(&id)
+                {
+                    continue;
+                }
+                edges += 1;
+                if edges > MAX_EDGES {
+                    return Err(crate::store::Error::Limit("promisor links").into());
+                }
+                if read.contains_local(target)? {
+                    if promisor_seen.insert(target) {
+                        promisor_work.push(target);
                     }
+                } else {
+                    known.links.insert(target, (target_kind, Some(Vec::new())));
                 }
             }
         }
