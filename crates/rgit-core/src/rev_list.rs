@@ -1168,6 +1168,7 @@ impl QueryWalk {
         self.ordered_excluding(root, &HashSet::new())
     }
 
+    #[cfg(test)]
     pub(crate) fn ordered_excluding(
         &mut self,
         root: ObjectId,
