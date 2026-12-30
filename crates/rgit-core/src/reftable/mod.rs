@@ -8,6 +8,8 @@ mod file;
 mod linked;
 mod publication;
 pub(crate) mod scan;
+#[doc(hidden)]
+pub use scan::take_record_visits;
 
 use std::collections::{BTreeMap, BTreeSet, hash_map::RandomState};
 use std::hash::BuildHasher;
@@ -283,14 +285,21 @@ impl Stack {
         debug_assert!(self.local.is_none());
         let scan::Script {
             tables: observed_tables,
+            mut observed,
             list: observed_list,
             lock,
             logs: prior_logs,
         } = script;
         let dir = self.git.sub(DIR)?;
+        let mut actual_value = |name: &[u8]| match observed.remove(name) {
+            Some(value) => Ok(value),
+            None => observed_tables
+                .find(name)
+                .map(|value| value.map(scan::Found::into_ref_value)),
+        };
         for (name, expected) in checks {
             validate_name(name)?;
-            let actual = observed_tables.find(name)?.map(scan::Found::into_ref_value);
+            let actual = actual_value(name)?;
             if actual.as_ref() != expected.as_ref() {
                 return Err(Error::Conflict(name.clone()));
             }
@@ -308,17 +317,17 @@ impl Stack {
                 if let RefValue::Symbolic(target) = &change.value {
                     validate_name(target)?;
                 }
-                if change.expected == Some(RefValue::Deletion) || refs.contains_key(&change.name) {
+                if change.expected == Some(RefValue::Deletion)
+                    || refs.contains_key(change.name.as_slice())
+                {
                     return Err(Error::InvalidBatch);
                 }
-                let actual = observed_tables
-                    .find(&change.name)?
-                    .map(scan::Found::into_ref_value);
+                let actual = actual_value(&change.name)?;
                 if actual.as_ref() != change.expected.as_ref() {
                     return Err(Error::Conflict(change.name.clone()));
                 }
                 refs.insert(
-                    change.name.clone(),
+                    change.name.as_slice(),
                     Entry {
                         key: change.name.clone(),
                         record: Record::Ref {

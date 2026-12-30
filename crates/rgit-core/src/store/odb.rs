@@ -489,7 +489,12 @@ pub struct Object {
 impl Repository {
     pub fn object_database(&self) -> Result<ObjectDatabase, Error> {
         let mut db = self.raw_object_database()?;
-        db.replacements = crate::replace::for_reads(self)?;
+        // A point probe of the replacement namespace avoids a complete
+        // ref listing for each object reader on a large reftable stack.
+        // A possible hit still uses the normal configured snapshot.
+        if !self.format().reftable || !self.head_view()?.no_table_replacements()? {
+            db.replacements = crate::replace::for_reads(self)?;
+        }
         Ok(db)
     }
 
@@ -907,6 +912,7 @@ pub(crate) struct ReadSession<D> {
     connectivity: bool,
     stream_tip: bool,
     cached_tip: Option<(Oid, Object)>,
+    recent_commits: Vec<(Oid, Object)>,
     loose_shards: Option<LooseShards>,
     loose_blooms: Option<LooseShardBloomCache>,
     disable_loose_bloom: bool,
@@ -1354,6 +1360,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             connectivity: false,
             stream_tip: false,
             cached_tip: None,
+            recent_commits: Vec::new(),
             loose_shards: None,
             loose_blooms: None,
             disable_loose_bloom: false,
@@ -4926,6 +4933,17 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         mut oid: Oid,
         expected: Option<ObjectKind>,
     ) -> Result<(Oid, Object), Error> {
+        // Thousands of branches can alternate between just a few tips.
+        // Bound verified direct results to four small commits per session.
+        // Tags, failed reads and verification still take the ordinary path.
+        let reuse = expected.is_none()
+            && !self.verify_packs
+            && !self.disable_loose_bloom
+            && !self.pinned
+            && self.db.borrow().replacements.is_empty();
+        if reuse && let Some((_, object)) = self.recent_commits.iter().find(|(id, _)| *id == oid) {
+            return Ok((oid, object.clone()));
+        }
         let mut declared = None;
         let mut visited = BTreeSet::new();
         for depth in 0..=PEEL_LIMIT {
@@ -4939,6 +4957,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if expected == Some(object.kind)
                 || (expected.is_none() && object.kind != ObjectKind::Tag)
             {
+                if reuse
+                    && depth == 0
+                    && object.kind == ObjectKind::Commit
+                    && object.data.len() <= 4096
+                {
+                    if self.recent_commits.len() == 4 {
+                        self.recent_commits.pop();
+                    }
+                    self.recent_commits.insert(0, (oid, object.clone()));
+                }
                 return Ok((oid, object));
             }
             if depth == PEEL_LIMIT {

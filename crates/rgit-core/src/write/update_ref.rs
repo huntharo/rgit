@@ -421,44 +421,36 @@ impl Repository {
                 .collect::<BTreeSet<_>>();
             let observed = stack.ref_tables_with_list().map_err(boxed)?;
             let mut script = stack.lock_script(observed, &requested).map_err(boxed)?;
-            let tables = &script.tables;
-            let mut ref_cache: HashMap<Vec<u8>, Option<RefValue>> = HashMap::new();
-            let mut lookup_ref = |name: &[u8]| -> Result<Option<RefValue>, Error> {
-                if let Some(cached) = ref_cache.get(name) {
-                    return Ok(cached.clone());
-                }
-                let found = tables
-                    .find(name)
-                    .map_err(boxed)?
-                    .map(crate::reftable::scan::Found::into_ref_value);
-                ref_cache.insert(name.to_vec(), found.clone());
-                Ok(found)
-            };
             let Normalized {
                 edits,
                 head: head_target,
                 links,
                 names,
             } = normalize(edits, |name| {
-                Ok(match lookup_ref(name)? {
+                Ok(match script.lookup(name).map_err(boxed)? {
                     Some(RefValue::Symbolic(target)) => Some(target),
                     _ => None,
                 })
             })?;
             check_name_availability(
                 &names.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-                &mut lookup_ref,
-                |lookup, name| Ok(lookup(name)?.is_some().then_some(false)),
-                |_, dir| {
-                    Ok(tables
+                &mut script,
+                |script, name| {
+                    Ok(script
+                        .lookup(name)
+                        .map_err(boxed)?
+                        .is_some()
+                        .then_some(false))
+                },
+                |script, dir| {
+                    Ok(script
+                        .tables()
                         .first_live_under(dir)
                         .map_err(boxed)?
                         .map(|found| (found, false)))
                 },
             )?;
-            let existing_logs = tables
-                .log_names(&mut script.logs, &names, &requested)
-                .map_err(boxed)?;
+            let existing_logs = script.log_names(&names, &requested).map_err(boxed)?;
             let pinned = expected_head.is_some();
             if expected_head.is_some_and(|name| name != head_target.as_deref().unwrap_or(HEAD)) {
                 return Err(Error::UnsupportedCapability(
@@ -473,7 +465,7 @@ impl Repository {
             let mut logs = Vec::new();
             let mut peel = None;
             for (name, edit) in &edits {
-                let expected = lookup_ref(name)?;
+                let expected = script.lookup(name).map_err(boxed)?;
                 let actual = match &expected {
                     Some(RefValue::Direct(id) | RefValue::Peeled(id, _)) => {
                         Some(rgit_kernel::oid::Oid::from_bytes(self.object_hash(), id)?.into())
@@ -500,7 +492,7 @@ impl Repository {
                                 let reader = match &mut peel {
                                     Some(reader) => reader,
                                     slot => slot.insert(crate::store::odb::ReadSession::new(
-                                        if self.inner.no_table_replacements(tables)? {
+                                        if self.inner.no_table_replacements(script.tables())? {
                                             self.inner.raw_object_database()?
                                         } else {
                                             self.inner.object_database()?
@@ -564,7 +556,7 @@ impl Repository {
             if let Some(target) = head_target
                 && (edits.contains_key(&target) || pinned)
             {
-                checks.push((HEAD.to_vec(), lookup_ref(HEAD)?));
+                checks.push((HEAD.to_vec(), script.lookup(HEAD).map_err(boxed)?));
             }
             let mut decision = None;
             let publish = || {

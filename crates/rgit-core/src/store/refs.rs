@@ -78,8 +78,9 @@ impl Repository {
         let refs = self.enumerate_targets(
             |_| true,
             |name| name.starts_with(b"refs/remotes/") && name.ends_with(b"/HEAD"),
+            |reference, _| reference,
         )?;
-        self.validate_reference_objects(refs.into_iter().map(|(r, _)| r).collect())
+        self.validate_reference_objects(refs)
     }
     fn validate_reference_objects(&self, result: Vec<Reference>) -> Result<Vec<Reference>, Error> {
         self.validate_targets(result.iter().map(|r| (r.oid, r.peeled)))?;
@@ -135,11 +136,7 @@ impl Repository {
         select: impl Fn(&[u8]) -> bool,
         skip_dangling: bool,
     ) -> Result<Vec<Reference>, Error> {
-        Ok(self
-            .query_refs_with_targets(select, skip_dangling)?
-            .into_iter()
-            .map(|(reference, _)| reference)
-            .collect())
+        self.enumerate_targets(select, |_| skip_dangling, |reference, _| reference)
     }
 
     /// Every resolvable reference for fsck, with per-reference defects
@@ -172,13 +169,18 @@ impl Repository {
         select: impl Fn(&[u8]) -> bool,
         skip_dangling: bool,
     ) -> Result<Vec<RefAndSymref>, Error> {
-        self.enumerate_targets(select, |_| skip_dangling)
+        self.enumerate_targets(
+            select,
+            |_| skip_dangling,
+            |reference, target| (reference, target),
+        )
     }
-    fn enumerate_targets(
+    fn enumerate_targets<T>(
         &self,
         select: impl Fn(&[u8]) -> bool,
         skip: impl Fn(&[u8]) -> bool,
-    ) -> Result<Vec<RefAndSymref>, Error> {
+        project: impl Fn(Reference, Option<Vec<u8>>) -> T,
+    ) -> Result<Vec<T>, Error> {
         let refs = RefView::open(self)?;
         let mut result = Vec::new();
         refs.names(false, None, |name, known| {
@@ -198,7 +200,7 @@ impl Repository {
                     Err(error) => return Err(error),
                 },
             };
-            result.push((
+            result.push(project(
                 Reference {
                     name: name.into_owned(),
                     oid: target.oid,
