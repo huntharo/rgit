@@ -827,8 +827,10 @@ impl LocalRepository {
                         &snapshot,
                         Some(&bytes),
                     )?;
+                    checkout.apply_confirmed(wt, donors.as_ref())?;
+                } else {
+                    checkout.apply(wt, donors.as_ref())?;
                 }
-                checkout.apply(wt, donors.as_ref())?;
                 failpoint("switch.after-worktree")?;
                 // The journal pins `bytes`. Recovery accepts this image as its
                 // postimage because only stat fields differ.

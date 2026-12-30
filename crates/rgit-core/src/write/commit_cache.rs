@@ -266,10 +266,12 @@ impl Repository {
             // Smudge before the one output checksum. For commit -a and
             // --include prepare_add already guarded unchanged rows.
             let image = cache.replace_with(&view, |image| {
-                if staged.is_none() {
-                    index::stat::smudge_view(&view, hash, image);
-                }
-                Ok(())
+                let first_dirty = if staged.is_none() {
+                    index::stat::smudge_view(&view, hash, image)
+                } else {
+                    None
+                };
+                Ok(first_dirty)
             })?;
             plan.refresh = Some(Refresh {
                 original: view.into_image(),
@@ -291,6 +293,7 @@ fn check_cache(
     included: &[bool],
 ) -> Result<Vec<bool>, Error> {
     let mut covered = vec![false; cache.dirs.len()];
+    let mut exists = vec![false; cache.dirs.len()];
     let mut has_cached_descendants = vec![false; cache.dirs.len()];
     let mut previous = vec![None; cache.dirs.len()];
     previous[0] = parent;
@@ -302,8 +305,12 @@ fn check_cache(
         let sync = crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject);
         let objects = anchors.objects()?;
         let serial = object::failpoint_active();
+        // Visit the name table in pack-index order in parallel. Checking both
+        // local packs and alternates/loose membership inside worker lanes avoids
+        // falling back to serial alternate scans on `--shared` clones.
+        // Never infer a child's availability from its parent's presence.
         let loose = if !serial {
-            let ids = cache
+            let ids: std::collections::BTreeSet<_> = cache
                 .dirs
                 .iter()
                 .enumerate()
@@ -311,17 +318,18 @@ fn check_cache(
                 .filter_map(|(_, node)| node.cached.map(|(_, id)| id.oid()))
                 .filter(|&oid| session.may_be_loose(oid))
                 .collect();
-            let loose = switch::loose_objects(objects, &ids)?;
-            if sync {
-                object::sync_cached_loose(objects, &loose)?;
+            if ids.is_empty() {
+                Default::default()
+            } else {
+                let loose = switch::loose_objects(objects, &ids)?;
+                if sync {
+                    object::sync_cached_loose(objects, &loose)?;
+                }
+                loose
             }
-            loose
         } else {
             Default::default()
         };
-        // Visit the name table in pack-index order. A small page cache can
-        // then serve adjacent IDs, and equal subtrees share a single probe.
-        // Never infer a child's availability from its parent's presence.
         if !serial {
             let mut pending: Vec<_> = cache
                 .dirs
@@ -332,10 +340,89 @@ fn check_cache(
                 .filter(|(id, _)| !loose.contains(id))
                 .collect();
             pending.sort_unstable_by_key(|&(id, _)| id);
-            for group in pending.chunk_by(|a, b| a.0 == b.0) {
-                if session.is_packed(group[0].0)? {
-                    for &(_, i) in group {
-                        covered[i] = true;
+            let mut unique: Vec<(rgit_kernel::oid::Oid, usize, usize)> = Vec::new();
+            let mut start = 0;
+            while start < pending.len() {
+                let oid = pending[start].0;
+                let mut end = start + 1;
+                while end < pending.len() && pending[end].0 == oid {
+                    end += 1;
+                }
+                unique.push((oid, start, end));
+                start = end;
+            }
+            let lanes = if unique.len() >= 256 {
+                session.reader_lanes(8).min(unique.len() / 128).max(1)
+            } else {
+                1
+            };
+            if lanes <= 1 {
+                for &(oid, lo, hi) in &unique {
+                    let packed = session.is_packed(oid)?;
+                    let found = packed || session.contains_local(oid)?;
+                    if found {
+                        for &(_, i) in &pending[lo..hi] {
+                            exists[i] = true;
+                            if packed {
+                                covered[i] = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Touch the first lookup on the main session so the pack catalog
+                // and alternates are initialized before spawning workers.
+                let (first, rest) = unique.split_at(1);
+                let first_packed = session.is_packed(first[0].0)?;
+                let first_found = first_packed || session.contains_local(first[0].0)?;
+                if first_found {
+                    for &(_, i) in &pending[first[0].1..first[0].2] {
+                        exists[i] = true;
+                        if first_packed {
+                            covered[i] = true;
+                        }
+                    }
+                }
+                let db = session.shared_database();
+                let io = crate::fsx::current_io_scope();
+                let groups: Vec<Vec<(usize, usize, bool)>> = std::thread::scope(|scope| {
+                    let mut workers = Vec::with_capacity(lanes);
+                    for chunk in rest.chunks(rest.len().div_ceil(lanes)) {
+                        let db = db.clone();
+                        let io = io.clone();
+                        workers.push(std::thread::Builder::new().spawn_scoped(
+                            scope,
+                            move || {
+                                let _guard = crate::fsx::enter_io_scope(io);
+                                let mut lane = crate::store::odb::ReadSession::for_writes(db);
+                                let mut hit = Vec::with_capacity(chunk.len());
+                                for &(oid, lo, hi) in chunk {
+                                    if lane.is_packed(oid)? {
+                                        hit.push((lo, hi, true));
+                                    } else if lane.contains_local(oid)? {
+                                        hit.push((lo, hi, false));
+                                    }
+                                }
+                                Ok::<_, Error>(hit)
+                            },
+                        )?);
+                    }
+                    let mut all = Vec::with_capacity(workers.len());
+                    for worker in workers {
+                        all.push(worker.join().map_err(|_| {
+                            Error::UnsupportedCapability("cache-tree lookup worker panicked")
+                        })??);
+                    }
+                    Ok::<_, Error>(all)
+                })?;
+                for group in groups {
+                    for (lo, hi, packed) in group {
+                        for &(_, i) in &pending[lo..hi] {
+                            exists[i] = true;
+                            if packed {
+                                covered[i] = true;
+                            }
+                        }
                     }
                 }
             }
@@ -363,10 +450,10 @@ fn check_cache(
                     continue;
                 }
                 covered[i] = session.is_packed(id.oid())?;
-            } else if loose.contains(&id.oid()) {
-                continue;
-            }
-            if !covered[i] && !session.contains_local(id.oid())? {
+                if !covered[i] && !session.contains_local(id.oid())? {
+                    cache.dirs[i].cached = None;
+                }
+            } else if !exists[i] && !loose.contains(&id.oid()) {
                 cache.dirs[i].cached = None;
             }
         }
