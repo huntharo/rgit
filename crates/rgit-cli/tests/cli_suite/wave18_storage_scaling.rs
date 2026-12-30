@@ -28,6 +28,8 @@ fn packed_batch_check_memory_stays_below_one_blob() -> Result {
     writeln!(pipe, "\n\ndone")?;
     drop(pipe);
     assert!(child.wait()?.success());
+    // Git can unpack a small object count even when one blob is large.
+    git(root, &["repack", "-adq"])?;
     git(root, &["multi-pack-index", "write"])?;
     let id = git(root, &["rev-parse", "HEAD:large"])?.stdout;
     let id = std::str::from_utf8(&id)?.trim();
