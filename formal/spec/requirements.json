@@ -282,7 +282,7 @@
       "notes": "PWR-1194"
     },
     "REQ-PARITY-1626": {
-      "statement": "Blame finds the root ignore list from a subdirectory or bare repository and honors ordered resets.",
+      "statement": "Blame matches Git 2.56.1 by not auto-loading .git-blame-ignore-revs when unset, resolving configured/passed ignore lists from worktree root or bare HEAD, and honoring ordered resets.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave16_refs_alternates_blame.rs::blame_defaults_are_root_relative_and_reset_in_argument_order",
