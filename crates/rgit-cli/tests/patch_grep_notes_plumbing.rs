@@ -580,14 +580,13 @@ fn native_apfs_apply_and_am_refuse_stale_mapped_preimages() -> Result {
                 continue;
             }
             assert!(evidence.contains("STATUS PASS APFS"), "{evidence}");
-            assert_eq!(
-                evidence
-                    .lines()
-                    .filter(|line| line.starts_with("RESULT 128 "))
-                    .count(),
-                2,
-                "{evidence}"
-            );
+            // A dirty preimage is a patch failure for apply --index and fatal for am.
+            let codes = evidence
+                .lines()
+                .filter_map(|line| line.strip_prefix("RESULT "))
+                .map(|result| result.split_once(' ').unwrap().0)
+                .collect::<Vec<_>>();
+            assert_eq!(codes, ["1", "128"], "{evidence}");
             assert_eq!(
                 fs::read(root.join("mapped"))?,
                 old_bytes.iter().map(|byte| byte ^ 1).collect::<Vec<_>>()
