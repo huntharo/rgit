@@ -337,6 +337,21 @@ impl<'a> SparseWorking<'a> {
         };
         let mut trees = BTreeMap::new();
         let collapsed = collapse_entries_preserving(entries, &cone, self.fold, hash, &mut trees)?;
+        // C Git reconstructs the cache tree when expanding a sparse index
+        // without TREE. fsck expects that root and its subtrees to exist
+        // even before a status refresh. Reuse collapsed directories by ID.
+        let files: Vec<_> = collapsed
+            .iter()
+            .filter(|row| !row.intent_to_add)
+            .map(|row| {
+                (
+                    row.path.strip_suffix(b"/").unwrap_or(&row.path),
+                    row.mode,
+                    row.id,
+                )
+            })
+            .collect();
+        trees.extend(Repository::plan_trees(hash, &files)?.objects);
         let rows: Vec<_> = collapsed.iter().map(StoredEntry::kernel_entry).collect();
         let mut bytes = encode_native_index_with_sparse(&rows, version.max(3), hash, true, &[])?;
         bytes.extend_from_slice(hash_bytes(hash, &bytes)?.as_slice());
