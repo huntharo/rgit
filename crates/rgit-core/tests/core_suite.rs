@@ -43,6 +43,7 @@ mod symlinks_false;
 mod transport_have_closure_and_shallow_pull;
 mod transport_have_closure_shallow_audit;
 mod virtual_merge_base_scaling;
+mod w19_clone_transfer_limits_and_perf;
 mod w42_cruft_rev_midx;
 mod w42_history_merge_depth;
 mod w42_inspection_formats;

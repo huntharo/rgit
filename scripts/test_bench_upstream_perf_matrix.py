@@ -720,5 +720,44 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
             self.assertEqual(0, syn_card["errors_or_mismatches"], msg=syn_card["rows"])
 
 
+    def test_wave19_clone_shootout_cases_run_with_exact_parity(self):
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin, "git must be installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "w19_out"
+            rc = matrix.main(
+                [
+                    "--synthetic-suite",
+                    "--scale",
+                    "smoke",
+                    "--quick",
+                    "--only",
+                    "W19",
+                    "--git",
+                    git_bin,
+                    "--rgit",
+                    git_bin,
+                    "--allow-any-git",
+                    "--out-dir",
+                    str(out),
+                ]
+            )
+            self.assertEqual(0, rc)
+            card = json.loads((out / "perf-matrix-scorecard.json").read_text(encoding="utf-8"))
+            ids = {r["case_id"] for r in card["rows"]}
+            for required in (
+                "syn_p5601_clone_reference",
+                "syn_p5600_clone_filter_tree0",
+                "syn_p5600_clone_http_no_checkout",
+                "syn_p5600_clone_http_checkout",
+            ):
+                self.assertIn(required, ids, msg=ids)
+            self.assertGreaterEqual(len(card["wave19"]), 4)
+            self.assertEqual(0, card["errors_or_mismatches"], msg=card["rows"])
+            md = (out / "perf-matrix-scorecard.md").read_text(encoding="utf-8")
+            self.assertIn("Wave 19 Tracker", md)
+
+
 if __name__ == "__main__":
     unittest.main()

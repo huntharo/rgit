@@ -163,28 +163,55 @@ pub(super) fn transfer(
         cancel,
         |visit| {
             if pairs.len() == 1
-            && loose_ids.is_empty()
-            && let Some((id, [pack, index])) = pairs.first_key_value()
-            // Each parallel worker verifies the file digest. Avoid
-            // multiplying that I/O on large packs.
-            && root.sub(b"pack")?.lstat(pack)?.is_some_and(|meta| meta.len <= 512 * 1024 * 1024)
+                && loose_ids.is_empty()
+                && let Some((id, [pack_name, index_name])) = pairs.first_key_value()
             {
+                let pack_dir = root.sub(b"pack")?;
                 let sink = Mutex::new(&mut *visit);
-                ReadSession::<&crate::store::odb::ObjectDatabase>::inspect_local_pack(
-                    &root.sub(b"pack")?,
-                    hash,
-                    pack,
-                    index,
-                    id.oid(),
-                    |id, object| {
+                if pack_dir
+                    .lstat(pack_name)?
+                    .is_some_and(|meta| meta.len >= 64 * 1024)
+                {
+                    let raw_index = crate::store::pack::read_index(
+                        &pack_dir,
+                        index_name,
+                        hash,
+                        crate::store::odb::PACK_INDEX_LIMIT,
+                    )?
+                    .ok_or(Error::Protocol("missing cloned pack index"))?;
+                    let (pack_file, _) = pack_dir.open_read(pack_name)?;
+                    let local_pack =
+                        crate::store::pack::transfer::LocalPack::open(pack_file, raw_index, hash)?;
+                    if local_pack.pack_hash() != id.oid() {
+                        return Err(Error::Store(Box::new(crate::store::Error::Checksum(
+                            "cloned pack index name",
+                        ))));
+                    }
+                    local_pack.visit_all(|oid, kind, data| -> Result<(), Error> {
                         cancel.check()?;
-                        let edges = links(hash, object)?;
+                        let edges = super::quarantine::links_bytes(hash, kind, data)?;
                         let mut insert = sink
                             .lock()
                             .map_err(|_| Error::Protocol("cloned pack worker failed"))?;
-                        insert(id, object.kind, edges)
-                    },
-                )?;
+                        insert(oid, kind, edges)
+                    })?;
+                } else {
+                    ReadSession::<&crate::store::odb::ObjectDatabase>::inspect_local_pack(
+                        &pack_dir,
+                        hash,
+                        pack_name,
+                        index_name,
+                        id.oid(),
+                        |id, object| {
+                            cancel.check()?;
+                            let edges = links(hash, object)?;
+                            let mut insert = sink
+                                .lock()
+                                .map_err(|_| Error::Protocol("cloned pack worker failed"))?;
+                            insert(id, object.kind, edges)
+                        },
+                    )?;
+                }
             } else {
                 ReadSession::new(&db).visit_cloned_packs(|id, object| {
                     cancel.check()?;

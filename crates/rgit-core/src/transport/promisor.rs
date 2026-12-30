@@ -518,12 +518,12 @@ pub(super) fn prepare_checkout(
             }
             result => result?,
         };
-        if seen.len() > 262_144 || tree.kind != ObjectKind::Tree {
+        if seen.len() > store::pack::MAX_PACK_OBJECTS || tree.kind != ObjectKind::Tree {
             return Err(Error::Protocol("invalid or excessive checkout trees"));
         }
         let edges = super::quarantine::links(repo.object_hash(), &tree)?;
         links += edges.len();
-        if links > 4_000_000 {
+        if links > super::push::MAX_TRANSFER_EDGES {
             return Err(Error::Protocol("checkout exceeds object link limit"));
         }
         // A full sparse index still needs all trees, but nested blobs
@@ -534,7 +534,7 @@ pub(super) fn prepare_checkout(
                 trees.push(id);
             } else if include_blobs && !reader.contains_local(id)? {
                 missing.insert(id);
-                if missing.len() > 262_144 {
+                if missing.len() > store::pack::MAX_PACK_OBJECTS {
                     return Err(Error::Protocol("checkout exceeds missing object limit"));
                 }
             }

@@ -24,7 +24,17 @@ pub(super) const PACK_HEADER: u64 = codec::HEADER_LEN;
 pub(super) const LARGE: u32 = 1 << 31;
 /// File-backed streams only. In-memory encoders keep their smaller bound.
 pub(crate) const MAX_STREAM_PACK: u64 = 64 * 1024 * 1024 * 1024;
+/// Cumulative inflated ceiling for streaming pack indexing & transfer
+/// (accommodates Linux-scale histories while still rejecting zip bombs).
+pub(crate) const MAX_INFLATED_STREAM_PACK: u64 = 512 * 1024 * 1024 * 1024;
 pub(crate) const MAX_PACK_OBJECTS: usize = 16_777_216;
+
+#[inline]
+pub(crate) fn inflated_pack_limit(pack_len: u64) -> u64 {
+    MAX_STREAM_PACK
+        .max(pack_len.saturating_mul(256))
+        .min(MAX_INFLATED_STREAM_PACK)
+}
 pub(super) const MAX_ROW_SIDECAR: usize = 12 + MAX_PACK_OBJECTS * 4 + 2 * 32;
 pub(super) const FANOUT_SIZE: usize = 256 * 4;
 const COMPRESSED_LIMIT: usize = OBJECT_LIMIT + 1024 * 1024;
@@ -3151,13 +3161,94 @@ pub(crate) struct StreamIndex {
     pub index: Vec<u8>,
 }
 
-struct Scan {
-    input: BufReader<File>,
+/// Pass-1 scan metadata of a received packfile. Keeps compact 24-byte rows,
+/// base OIDs, and any `REF_DELTA` OIDs so Pass 2 can resolve delta trees in
+/// parallel without re-scanning record boundaries.
+pub(crate) struct ScannedPack {
+    rows: Vec<ScannedRow>,
+    base_oids: Vec<Oid>,
+    ref_deltas: Vec<Oid>,
+    digest: Oid,
+    len: u64,
+    end: u64,
+    hash: HashKind,
+    base_inflated: u64,
+}
+
+/// Output of indexing a received pack (optionally with fused object visiting).
+pub(crate) struct ReceivedPack {
+    pub hash: Oid,
+    pub index: Vec<u8>,
+    /// True when thin-pack external bases were materialized into a replacement
+    /// pack; callers running a fused visitor should re-validate the thickened
+    /// index so appended bases and their dependents are checked uniformly.
+    pub thickened: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ScannedRow {
+    offset: u64,
+    crc: u32,
+    size: u32,
+    /// For full objects (`tag < 4`): index into `base_oids`.
+    /// For `OFS_DELTA` (`tag == 4`): resolved physical row index of base.
+    /// For `REF_DELTA` (`tag == 5`): index into `ref_deltas`.
+    aux: u32,
+    /// 0=Commit, 1=Tree, 2=Blob, 3=Tag, 4=OffsetDelta, 5=RefDelta.
+    tag: u8,
+}
+
+const TAG_COMMIT: u8 = 0;
+const TAG_TREE: u8 = 1;
+const TAG_BLOB: u8 = 2;
+const TAG_TAG: u8 = 3;
+const TAG_OFS_DELTA: u8 = 4;
+const TAG_REF_DELTA: u8 = 5;
+
+#[inline]
+fn kind_to_tag(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Commit => TAG_COMMIT,
+        ObjectKind::Tree => TAG_TREE,
+        ObjectKind::Blob => TAG_BLOB,
+        ObjectKind::Tag => TAG_TAG,
+    }
+}
+
+#[inline]
+fn tag_to_kind(tag: u8) -> Option<ObjectKind> {
+    match tag {
+        TAG_COMMIT => Some(ObjectKind::Commit),
+        TAG_TREE => Some(ObjectKind::Tree),
+        TAG_BLOB => Some(ObjectKind::Blob),
+        TAG_TAG => Some(ObjectKind::Tag),
+        _ => None,
+    }
+}
+
+trait ScanBuffer: BufRead {
+    fn current_buffer(&self) -> &[u8];
+}
+
+impl<R: Read> ScanBuffer for BufReader<R> {
+    fn current_buffer(&self) -> &[u8] {
+        self.buffer()
+    }
+}
+
+impl ScanBuffer for ChannelReader {
+    fn current_buffer(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+}
+
+struct Scan<R> {
+    input: R,
     digest: super::loose::Checksum,
     crc: crc32fast::Hasher,
 }
 
-impl Read for Scan {
+impl<R: ScanBuffer> Read for Scan<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let n = self.fill_buf()?.read(out)?;
         self.consume(n);
@@ -3165,75 +3256,220 @@ impl Read for Scan {
     }
 }
 
-impl BufRead for Scan {
+impl<R: ScanBuffer> BufRead for Scan<R> {
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         self.input.fill_buf()
     }
 
     fn consume(&mut self, n: usize) {
-        let bytes = &self.input.buffer()[..n];
+        let bytes = &self.input.current_buffer()[..n];
         self.digest.update(bytes);
         self.crc.update(bytes);
         self.input.consume(n);
     }
 }
 
-struct ScannedRecord {
-    offset: u64,
-    crc: u32,
-    kind: Kind,
-    resolved: bool,
+/// Bounded-channel `BufRead` consumer for overlapping network download with
+/// Pass-1 pack framing, CRC32, SHA digest, and base-object hashing.
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
 }
 
-pub(crate) fn index_stream(
-    file: File,
-    hash: HashKind,
-    check: impl FnMut() -> std::io::Result<()>,
-) -> Result<StreamIndex, Error> {
-    index_received(file, hash, None, check)
-}
-
-/// A negotiated thin pack can borrow bases from the destination. Resolve
-/// forward references first, then materialize missing bases one at a time
-/// in a private replacement pack. Never patch the received bytes in place.
-pub(crate) fn index_received(
-    file: File,
-    hash: HashKind,
-    local: Option<(&Anchor, &super::odb::ObjectDatabase)>,
-    mut check: impl FnMut() -> std::io::Result<()>,
-) -> Result<StreamIndex, Error> {
-    let len = file.metadata()?.len();
-    if len > MAX_STREAM_PACK {
-        return Err(Error::Limit("pack size"));
+impl ChannelReader {
+    fn new(rx: std::sync::mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+        }
     }
-    let end = len
-        .checked_sub(hash.byte_len() as u64)
-        .filter(|&n| n >= PACK_HEADER)
-        .ok_or(Error::Malformed("pack trailer"))?;
-    super::count_work(|work| {
-        work.pack_verifies += 1;
-        work.pack_verify_bytes += end;
-    });
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.fill_buf()?;
+        let n = available.len().min(out.len());
+        out[..n].copy_from_slice(&available[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for ChannelReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        while self.pos >= self.buf.len() {
+            if self.eof {
+                return Ok(&[]);
+            }
+            match self.rx.recv() {
+                Ok(chunk) if chunk.is_empty() => continue,
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => {
+                    self.eof = true;
+                    return Ok(&[]);
+                }
+            }
+        }
+        Ok(&self.buf[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.buf.len());
+    }
+}
+
+/// Writer that tees received pack bytes to a file and into a bounded channel
+/// (at most 4 × 256 KiB = 1 MiB in flight) for concurrent Pass-1 scanning.
+/// If the scanner fails early, raw bytes continue to the file so downstream
+/// failpoints fire in the exact same order before validation surfaces the error.
+struct PipelineTee<W> {
+    inner: W,
+    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    pending: Vec<u8>,
+}
+
+const PIPELINE_CHUNK: usize = 256 * 1024;
+
+impl<W: std::io::Write> PipelineTee<W> {
+    fn new(inner: W, tx: std::sync::mpsc::SyncSender<Vec<u8>>) -> Self {
+        Self {
+            inner,
+            tx: Some(tx),
+            pending: Vec::with_capacity(PIPELINE_CHUNK),
+        }
+    }
+
+    fn finish_tee(&mut self) {
+        if let Some(tx) = self.tx.take()
+            && !self.pending.is_empty()
+        {
+            let chunk = std::mem::take(&mut self.pending);
+            let _ = tx.send(chunk);
+        }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for PipelineTee<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_all(buf)?;
+        if let Some(tx) = &self.tx {
+            let mut rest = buf;
+            while !rest.is_empty() {
+                let space = PIPELINE_CHUNK.saturating_sub(self.pending.len());
+                let take = rest.len().min(space);
+                self.pending.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                if self.pending.len() >= PIPELINE_CHUNK {
+                    let chunk =
+                        std::mem::replace(&mut self.pending, Vec::with_capacity(PIPELINE_CHUNK));
+                    if tx.send(chunk).is_err() {
+                        self.tx = None;
+                        self.pending.clear();
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Run a producer writing pack bytes into `file` while simultaneously scanning
+/// Pass 1 (record framing, CRCs, pack SHA digest, and base-object OIDs) on a
+/// scoped worker thread with a 1 MiB bounded buffer.
+pub(crate) fn stream_and_scan_pack<T, E>(
+    file: &mut File,
+    hash: HashKind,
+    check: impl Fn() -> std::io::Result<()> + Sync,
+    produce: impl FnOnce(&mut dyn std::io::Write) -> Result<T, E>,
+) -> Result<(T, Result<ScannedPack, Error>), E> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    std::thread::scope(|scope| {
+        let scanner = std::thread::Builder::new().spawn_scoped(scope, || {
+            let reader = ChannelReader::new(rx);
+            scan_pack_reader(reader, hash, None, &check)
+        });
+        let mut tee = PipelineTee::new(file, tx);
+        let produced = produce(&mut tee);
+        tee.finish_tee();
+        drop(tee);
+        let scanned = match scanner {
+            Ok(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(Error::Malformed("pack scanner failed")),
+            },
+            Err(err) => Err(Error::Io(err)),
+        };
+        Ok((produced?, scanned))
+    })
+}
+
+fn scan_pack_reader<R: ScanBuffer>(
+    input: R,
+    hash: HashKind,
+    expected_len: Option<u64>,
+    mut check: impl FnMut() -> std::io::Result<()>,
+) -> Result<ScannedPack, Error> {
+    let width = hash.byte_len() as u64;
+    let max_end = match expected_len {
+        Some(len) => {
+            if len > MAX_STREAM_PACK {
+                return Err(Error::Limit("pack size"));
+            }
+            len.checked_sub(width)
+                .filter(|&n| n >= PACK_HEADER)
+                .ok_or(Error::Malformed("pack trailer"))?
+        }
+        None => MAX_STREAM_PACK - width,
+    };
     let mut scan = Scan {
-        input: BufReader::with_capacity(64 * 1024, file),
+        input,
         digest: super::loose::Checksum::new(hash),
         crc: crc32fast::Hasher::new(),
     };
-    let count = read_pack_header(&mut scan)?;
-    if count > MAX_PACK_OBJECTS || count as u64 > (end - PACK_HEADER) / 9 {
+    let count = match read_pack_header(&mut scan) {
+        Ok(c) => c,
+        Err(Error::Io(e))
+            if expected_len.is_none() && e.kind() == std::io::ErrorKind::UnexpectedEof =>
+        {
+            return Err(Error::Malformed("pack trailer"));
+        }
+        Err(e) => return Err(e),
+    };
+    if count > MAX_PACK_OBJECTS
+        || (expected_len.is_some() && count as u64 > (max_end - PACK_HEADER) / 9)
+    {
         return Err(Error::Limit("pack object count"));
     }
-    let mut rows = Vec::new();
-    let mut entries = write::Entries::new();
-    let mut pending = Vec::new();
+    let mut rows = Vec::with_capacity(count.min(16_384));
+    let mut base_oids = Vec::new();
+    let mut ref_deltas = Vec::new();
     let mut offset = PACK_HEADER;
-    let mut remaining = MAX_STREAM_PACK;
+    let mut base_inflated = 0u64;
     let mut stream = Inflate::new(true, 15);
     let mut scratch = vec![0u8; STREAM_VERIFY_CHUNK];
-    for row in 0..count {
+    for _row in 0..count {
         check()?;
+        if offset >= max_end {
+            return Err(if expected_len.is_some() {
+                Error::Malformed("pack object size")
+            } else {
+                Error::Limit("pack size")
+            });
+        }
         scan.crc.reset();
-        let avail = end - offset;
+        let avail = max_end - offset;
         let hdr_cap = avail.min(48);
         let mut hdr_reader = (&mut scan).take(hdr_cap);
         let (kind, size) = read_header(&mut hdr_reader, offset, hash)?;
@@ -3245,7 +3481,7 @@ pub(crate) fn index_received(
         let body_limit = (avail - hdr_len).min(comp_limit - hdr_len);
         let mut body_reader = (&mut scan).take(body_limit);
         stream.reset(true);
-        let (actual, oid_opt) = match kind {
+        let (actual, row_tag, aux) = match kind {
             Kind::Object(obj_kind) => {
                 let mut hasher = super::loose::Checksum::new(hash);
                 hasher.update(
@@ -3266,9 +3502,19 @@ pub(crate) fn index_received(
                         Ok(())
                     },
                 )?;
-                (actual, Some(hasher.finish()?))
+                let id = hasher.finish()?;
+                let idx = base_oids.len() as u32;
+                base_oids.push(id);
+                base_inflated = base_inflated
+                    .checked_add(size as u64)
+                    .ok_or(Error::Limit("inflated pack size"))?;
+                (actual, kind_to_tag(obj_kind), idx)
             }
-            Kind::Offset(_) | Kind::Reference(_) => {
+            Kind::Offset(base_offset) => {
+                let base_row = rows
+                    .binary_search_by_key(&base_offset, |r: &ScannedRow| r.offset)
+                    .map_err(|_| Error::Malformed("delta base offset"))?
+                    as u32;
                 let actual = super::loose::inflate_chunks(
                     &mut body_reader,
                     size,
@@ -3277,7 +3523,20 @@ pub(crate) fn index_received(
                     |_| {},
                     |_| Ok(()),
                 )?;
-                (actual, None)
+                (actual, TAG_OFS_DELTA, base_row)
+            }
+            Kind::Reference(base_id) => {
+                let ref_idx = ref_deltas.len() as u32;
+                ref_deltas.push(base_id);
+                let actual = super::loose::inflate_chunks(
+                    &mut body_reader,
+                    size,
+                    &mut stream,
+                    &mut scratch,
+                    |_| {},
+                    |_| Ok(()),
+                )?;
+                (actual, TAG_REF_DELTA, ref_idx)
             }
         };
         if actual != size {
@@ -3285,257 +3544,684 @@ pub(crate) fn index_received(
         }
         let next = offset + hdr_len + (body_limit - body_reader.limit());
         let crc = std::mem::take(&mut scan.crc).finalize();
-        if let Some(id) = oid_opt {
-            remaining = remaining
-                .checked_sub(size as u64)
-                .ok_or(Error::Limit("inflated pack size"))?;
-            if entries.insert(id, (offset, crc)).is_some() {
-                return Err(Error::Malformed("duplicate object in pack"));
-            }
-        } else {
-            pending.push(row);
-        }
-        rows.push(ScannedRecord {
+        rows.push(ScannedRow {
             offset,
             crc,
-            kind,
-            resolved: matches!(kind, Kind::Object(_)),
+            size: size as u32,
+            aux,
+            tag: row_tag,
         });
         offset = next;
     }
-    if offset != end {
+    if expected_len.is_some() && offset != max_end {
         return Err(Error::Malformed("unconsumed pack bytes"));
     }
+    let end = offset;
+    let total_len = end + width;
+    if total_len > MAX_STREAM_PACK {
+        return Err(Error::Limit("pack size"));
+    }
+    if count as u64 > (end - PACK_HEADER) / 9 {
+        return Err(Error::Limit("pack object count"));
+    }
+    if base_inflated > inflated_pack_limit(total_len) {
+        return Err(Error::Limit("inflated pack size"));
+    }
     let digest = scan.digest.finish()?;
-    let mut trailer = [0; 32];
-    scan.input.read_exact(&mut trailer[..hash.byte_len()])?;
+    let mut trailer = [0u8; 32];
+    match scan.input.read_exact(&mut trailer[..hash.byte_len()]) {
+        Ok(()) => {}
+        Err(e) if expected_len.is_none() && e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(Error::Malformed("pack trailer"));
+        }
+        Err(e) => return Err(Error::Io(e)),
+    }
     if digest.as_bytes() != &trailer[..hash.byte_len()] || scan.input.read(&mut [0])? != 0 {
         return Err(Error::Checksum("received pack"));
     }
-    let mut pack = Pack::from_verified_file(scan.input.into_inner(), len, end, digest, hash);
-    // Delta parents can be far from their children. A one-MiB sequential
-    // window per miss reads tens of GiB even on a 300 MiB received pack.
-    pack.enable_scattered_reads();
-    let mut decode = DecodeBuffers::default();
-    // Siblings and interleaved chains reuse recent verified deltas. Bound
-    // both the slot count and retained allocations. A collision only costs
-    // a re-decode, and every hit inherits the full chain's limits.
-    struct Base {
-        row: usize,
-        kind: ObjectKind,
-        depth: usize,
-        instructions_left: usize,
-        data: Vec<u8>,
+    super::count_work(|work| {
+        work.pack_verifies += 1;
+        work.pack_verify_bytes += end;
+    });
+    Ok(ScannedPack {
+        rows,
+        base_oids,
+        ref_deltas,
+        digest,
+        len: total_len,
+        end,
+        hash,
+        base_inflated,
+    })
+}
+
+pub(crate) fn index_stream(
+    file: File,
+    hash: HashKind,
+    check: impl FnMut() -> std::io::Result<()>,
+) -> Result<StreamIndex, Error> {
+    index_received(file, hash, None, check)
+}
+
+/// A negotiated thin pack can borrow bases from the destination. Resolve
+/// forward references first, then materialize missing bases one at a time
+/// in a private replacement pack. Never patch the received bytes in place.
+pub(crate) fn index_received(
+    file: File,
+    hash: HashKind,
+    local: Option<(&Anchor, &super::odb::ObjectDatabase)>,
+    mut check: impl FnMut() -> std::io::Result<()>,
+) -> Result<StreamIndex, Error> {
+    let len = file.metadata()?.len();
+    let scan_file = file.try_clone()?;
+    let scanned = scan_pack_reader(
+        BufReader::with_capacity(256 * 1024, scan_file),
+        hash,
+        Some(len),
+        &mut check,
+    )?;
+    check()?;
+    let noop_check = || Ok(());
+    let received = index_scanned_with_visitor::<Error>(
+        file,
+        scanned,
+        local,
+        &noop_check,
+        false,
+        |_, _, _| Ok(()),
+    )?;
+    check()?;
+    Ok(StreamIndex {
+        hash: received.hash,
+        index: received.index,
+    })
+}
+
+/// Scan Pass 1 from `file`, then run parallel delta-tree resolution and
+/// optional fused object visiting (`visit_objects == true`) in one pass.
+pub(crate) fn index_received_with_visitor<E>(
+    file: File,
+    hash: HashKind,
+    local: Option<(&Anchor, &super::odb::ObjectDatabase)>,
+    check: &(dyn Fn() -> std::io::Result<()> + Sync),
+    visit_objects: bool,
+    visit: impl Fn(Oid, ObjectKind, &[u8]) -> Result<(), E> + Sync,
+) -> Result<ReceivedPack, E>
+where
+    E: From<Error> + Send,
+{
+    let len = file.metadata().map_err(Error::from)?.len();
+    let scan_file = file.try_clone().map_err(Error::from)?;
+    let scanned = scan_pack_reader(
+        BufReader::with_capacity(256 * 1024, scan_file),
+        hash,
+        Some(len),
+        check,
+    )?;
+    index_scanned_with_visitor(file, scanned, local, check, visit_objects, visit)
+}
+
+/// Complete Pass 2 (parallel delta-tree resolution, optional fused visiting,
+/// thin-pack thickening, and v2 `.idx` construction) from a Pass-1 `ScannedPack`.
+pub(crate) fn index_scanned_with_visitor<E>(
+    file: File,
+    scanned: ScannedPack,
+    local: Option<(&Anchor, &super::odb::ObjectDatabase)>,
+    check: &(dyn Fn() -> std::io::Result<()> + Sync),
+    visit_objects: bool,
+    visit: impl Fn(Oid, ObjectKind, &[u8]) -> Result<(), E> + Sync,
+) -> Result<ReceivedPack, E>
+where
+    E: From<Error> + Send,
+{
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    let actual_len = file.metadata().map_err(Error::from)?.len();
+    if actual_len != scanned.len {
+        return Err(Error::Checksum("received pack").into());
     }
-    let mut external = std::collections::BTreeSet::new();
-    let mut local = local.map(|(dir, db)| (dir, super::odb::ReadSession::new(db)));
-    let mut stalled = false;
-    const BASE_SLOTS: usize = 512;
-    const BASE_BYTES: usize = 8 * 1024 * 1024;
-    let mut bases: Vec<Option<Base>> = (0..count.min(BASE_SLOTS)).map(|_| None).collect();
-    let mut retained = 0usize;
-    let mut order = std::collections::VecDeque::<usize>::new();
-    let mut chain = Vec::new();
-    for _ in 0..=transfer::MAX_DEPTH {
-        if pending.is_empty() {
-            break;
-        }
-        let before = pending.len();
-        let mut retry = Vec::new();
-        'record: for row in pending {
-            check()?;
-            chain.clear();
-            let mut at = row;
-            let (base_kind, depth, mut instructions, mut object) = loop {
-                if let Some(base) = &bases[at % BASE_SLOTS]
-                    && base.row == at
-                {
-                    break (
-                        base.kind,
-                        base.depth,
-                        base.instructions_left,
-                        std::borrow::Cow::Borrowed(base.data.as_slice()),
-                    );
+    let ScannedPack {
+        rows,
+        base_oids,
+        ref_deltas,
+        digest,
+        len,
+        end,
+        hash,
+        base_inflated,
+    } = scanned;
+    let count = rows.len();
+    let inflated_limit = inflated_pack_limit(len);
+
+    // Map base OIDs to physical row index only when REF_DELTA records exist.
+    let mut base_map: HashMap<crate::ObjectId, u32> = if ref_deltas.is_empty() {
+        HashMap::new()
+    } else {
+        let mut map = HashMap::with_capacity(base_oids.len());
+        for (row_idx, row) in rows.iter().enumerate() {
+            if row.tag < TAG_OFS_DELTA {
+                let oid = crate::ObjectId::from(base_oids[row.aux as usize]);
+                if map.insert(oid, row_idx as u32).is_some() {
+                    return Err(Error::Malformed("duplicate object in pack").into());
                 }
-                chain.push(at);
-                if chain.len() > usize::from(transfer::MAX_DEPTH) + 1 {
-                    return Err(Error::Limit("pack delta depth"));
-                }
-                let base = match rows[at].kind {
-                    Kind::Object(kind) => {
-                        break (kind, 0, OBJECT_LIMIT, std::borrow::Cow::Owned(Vec::new()));
-                    }
-                    Kind::Offset(offset) => offset,
-                    Kind::Reference(id) => match entries.get(&id) {
-                        Some(&(offset, _)) => offset,
-                        None if (stalled || external.contains(&id)) && local.is_some() => {
-                            let Some((_, reader)) = &mut local else {
-                                unreachable!()
-                            };
-                            match reader.read(id) {
-                                Ok(base) => {
-                                    super::loose::verify(id, &base)?;
-                                    external.insert(id);
-                                    break (
-                                        base.kind,
-                                        0,
-                                        OBJECT_LIMIT,
-                                        std::borrow::Cow::Owned(base.data),
-                                    );
-                                }
-                                Err(Error::MissingObject(_)) => {
-                                    retry.push(row);
-                                    continue 'record;
-                                }
-                                Err(err) => return Err(err),
-                            }
-                        }
-                        None => {
-                            retry.push(row);
-                            continue 'record;
-                        }
-                    },
-                };
-                at = rows
-                    .binary_search_by_key(&base, |record| record.offset)
-                    .map_err(|_| Error::Malformed("delta base offset"))?;
-                if !rows[at].resolved {
-                    retry.push(row);
-                    continue 'record;
-                }
-            };
-            // Count only delta instructions, excluding a full base record.
-            let depth = depth + chain.len() - usize::from(matches!(rows[at].kind, Kind::Object(_)));
-            if depth > usize::from(transfer::MAX_DEPTH) {
-                return Err(Error::Limit("pack delta depth"));
             }
-            for &pos in chain.iter().rev() {
-                let frame = &rows[pos];
+        }
+        map
+    };
+
+    const FULL: u32 = u32::MAX;
+    let mut children = vec![FULL; count];
+    let mut siblings = vec![FULL; count];
+    let mut pending_refs: Vec<usize> = Vec::new();
+    let mut resolved_flags = if ref_deltas.is_empty() {
+        Vec::new()
+    } else {
+        vec![false; count]
+    };
+
+    // Link all OFS_DELTA and base-parented REF_DELTA rows into delta trees.
+    // Note: an OFS_DELTA whose ancestor is an unresolved REF_DELTA stays
+    // detached from any base root until the REF_DELTA fallback wave resolves it.
+    for row_idx in (0..count).rev() {
+        let row = rows[row_idx];
+        match row.tag {
+            TAG_OFS_DELTA => {
+                let p = row.aux as usize;
+                siblings[row_idx] = std::mem::replace(&mut children[p], row_idx as u32);
+            }
+            TAG_REF_DELTA => {
+                let target = crate::ObjectId::from(ref_deltas[row.aux as usize]);
+                if let Some(&p) = base_map.get(&target) {
+                    siblings[row_idx] =
+                        std::mem::replace(&mut children[p as usize], row_idx as u32);
+                } else {
+                    pending_refs.push(row_idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    base_map.clear();
+    base_map.shrink_to_fit();
+
+    let mut leaf_entries: Vec<(Oid, u64, u32)> = Vec::new();
+    let mut work_roots: Vec<u32> = Vec::new();
+    // When unresolved REF_DELTA chains or thin-pack external bases are present,
+    // defer delta resolution to the bounded iterative cache pass below so
+    // chained REF_DELTA bases are never decoded twice across waves.
+    let run_parallel_deltas = pending_refs.is_empty();
+    for (row_idx, row) in rows.iter().enumerate() {
+        if row.tag < TAG_OFS_DELTA {
+            let oid = base_oids[row.aux as usize];
+            let has_children = run_parallel_deltas && children[row_idx] != FULL;
+            if !has_children && (!visit_objects || row.tag == TAG_BLOB) {
+                // Already inflated and SHA-verified in Pass 1!
+                leaf_entries.push((oid, row.offset, row.crc));
+                if !resolved_flags.is_empty() {
+                    resolved_flags[row_idx] = true;
+                }
+                if visit_objects {
+                    visit(oid, ObjectKind::Blob, &[])?;
+                }
+            } else {
+                work_roots.push(row_idx as u32);
+            }
+        }
+    }
+
+    let mut pack = Pack::from_verified_file(file, len, end, digest, hash);
+    let next = AtomicUsize::new(0);
+    let inflated_bytes = AtomicU64::new(base_inflated);
+    let failed = AtomicBool::new(false);
+    let batch = 32usize;
+    let workers = if cfg!(unix) && work_roots.len() >= batch * 2 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(8).min(work_roots.len().div_ceil(batch)))
+    } else {
+        1
+    };
+
+    struct WorkerOut {
+        entries: Vec<(Oid, u64, u32)>,
+        resolved_rows: Vec<u32>,
+    }
+
+    let track_resolved = !resolved_flags.is_empty();
+    let work = || -> Result<WorkerOut, E> {
+        let mut reader = pack.concurrent_reader()?;
+        let mut decode = DecodeBuffers::default();
+        let mut stack: Vec<(Vec<u8>, u8, usize, u32)> = Vec::new();
+        let mut out = WorkerOut {
+            entries: Vec::new(),
+            resolved_rows: Vec::new(),
+        };
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                return Ok(out);
+            }
+            let start = next.fetch_add(batch, Ordering::Relaxed);
+            if start >= work_roots.len() {
+                break;
+            }
+            let stop = work_roots.len().min(start + batch);
+            for &root_u32 in &work_roots[start..stop] {
+                if failed.load(Ordering::Relaxed) {
+                    return Ok(out);
+                }
+                check().map_err(Error::from)?;
+                let root = root_u32 as usize;
+                let row = rows[root];
+                let root_kind = tag_to_kind(row.tag).ok_or(Error::Malformed("pack entry kind"))?;
+                let root_oid = base_oids[row.aux as usize];
                 let entry = Entry {
-                    position: pos as u32,
-                    offset: frame.offset,
-                    end: rows.get(pos + 1).map(|next| next.offset),
-                    crc: Some(frame.crc),
+                    position: root as u32,
+                    offset: row.offset,
+                    end: rows.get(root + 1).map(|r| r.offset),
+                    crc: Some(row.crc),
                     stream_crc: None,
                     oid: None,
                 };
-                let (kind, data) = pack.read(entry, &mut decode, None)?;
-                object = std::borrow::Cow::Owned(if matches!(kind, Kind::Object(_)) {
-                    data
+                let (hdr, root_data) = reader.read(entry, &mut decode, None)?;
+                if !matches!(hdr, Kind::Object(k) if k == root_kind)
+                    || root_data.len() != row.size as usize
+                {
+                    return Err(Error::Malformed("pack record changed").into());
+                }
+                out.entries.push((root_oid, row.offset, row.crc));
+                if track_resolved {
+                    out.resolved_rows.push(root_u32);
+                }
+                if visit_objects {
+                    visit(root_oid, root_kind, &root_data)?;
+                }
+                let first_child = if run_parallel_deltas {
+                    children[root]
                 } else {
-                    instructions = instructions
-                        .checked_sub(data.len())
-                        .ok_or(Error::Limit("delta chain instructions"))?;
-                    apply_delta_bounded(&object, &data, object_limit_for_kind(base_kind))?
-                });
-            }
-            let object = object.into_owned();
-            remaining = remaining
-                .checked_sub(object.len() as u64)
-                .ok_or(Error::Limit("inflated pack size"))?;
-            let id = super::loose::object_id(hash, base_kind, &object)?;
-            let frame = &mut rows[row];
-            if entries.insert(id, (frame.offset, frame.crc)).is_some() {
-                return Err(Error::Malformed("duplicate object in pack"));
-            }
-            frame.resolved = true;
-            let key = row % BASE_SLOTS;
-            if let Some(old) = bases[key].take() {
-                retained -= old.data.capacity();
-            }
-            if object.capacity() <= 1024 * 1024 {
-                // Keep room for the next link of a large chain. Expired
-                // entries may already have been displaced by a collision.
-                while retained + object.capacity() > BASE_BYTES || order.len() >= BASE_SLOTS {
-                    let Some(expired) = order.pop_front() else {
-                        break;
-                    };
-                    if let Some(old) = bases[expired % BASE_SLOTS].take_if(|b| b.row == expired) {
-                        retained -= old.data.capacity();
+                    FULL
+                };
+                if first_child != FULL {
+                    stack.clear();
+                    stack.push((root_data, 0u8, OBJECT_LIMIT, first_child));
+                    while let Some(top) = stack.last_mut() {
+                        let child_u32 = top.3;
+                        if child_u32 == FULL {
+                            stack.pop();
+                            continue;
+                        }
+                        let child = child_u32 as usize;
+                        top.3 = siblings[child];
+                        let next_depth = top.1 + 1;
+                        if next_depth > transfer::MAX_DEPTH {
+                            return Err(Error::Limit("pack delta depth").into());
+                        }
+                        check().map_err(Error::from)?;
+                        let child_row = rows[child];
+                        let child_entry = Entry {
+                            position: child as u32,
+                            offset: child_row.offset,
+                            end: rows.get(child + 1).map(|r| r.offset),
+                            crc: Some(child_row.crc),
+                            stream_crc: None,
+                            oid: None,
+                        };
+                        let (_hdr, delta_bytes) = reader.read(child_entry, &mut decode, None)?;
+                        let next_instr = top
+                            .2
+                            .checked_sub(delta_bytes.len())
+                            .ok_or(Error::Limit("delta chain instructions"))?;
+                        let child_data = apply_delta_bounded(
+                            &top.0,
+                            &delta_bytes,
+                            object_limit_for_kind(root_kind),
+                        )?;
+                        let added = child_data.len() as u64;
+                        let prev = inflated_bytes.fetch_add(added, Ordering::Relaxed);
+                        if prev.saturating_add(added) > inflated_limit {
+                            return Err(Error::Limit("inflated pack size").into());
+                        }
+                        let child_oid = super::loose::object_id(hash, root_kind, &child_data)?;
+                        out.entries
+                            .push((child_oid, child_row.offset, child_row.crc));
+                        if track_resolved {
+                            out.resolved_rows.push(child_u32);
+                        }
+                        if visit_objects {
+                            visit(child_oid, root_kind, &child_data)?;
+                        }
+                        let grand = children[child];
+                        if grand != FULL {
+                            stack.push((child_data, next_depth, next_instr, grand));
+                        }
                     }
                 }
-                order.push_back(row);
-                retained += object.capacity();
-                bases[key] = Some(Base {
-                    row,
-                    kind: base_kind,
-                    depth,
-                    instructions_left: instructions,
-                    data: object,
-                });
             }
         }
-        if retry.len() == before {
-            if stalled || local.is_none() {
-                return Err(Error::Malformed("cyclic or missing pack delta base"));
-            }
-            stalled = true;
+        Ok(out)
+    };
+
+    let worker_outs = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 1..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        let res = work();
+                        if res.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        (res, super::hotpath_counters())
+                    })
+                    .map_err(Error::from)?,
+            );
         }
-        pending = retry;
+        let main_res = work();
+        if main_res.is_err() {
+            failed.store(true, Ordering::Relaxed);
+        }
+        let mut results = Vec::with_capacity(workers);
+        let mut first_err = None;
+        match main_res {
+            Ok(out) => results.push(out),
+            Err(err) => first_err = Some(err),
+        }
+        for handle in handles {
+            let (res, counters) = handle
+                .join()
+                .map_err(|_| Error::Malformed("pack reader failed"))?;
+            super::add_scan_work(&counters);
+            match res {
+                Ok(out) => results.push(out),
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(results),
+        }
+    })?;
+
+    drop((children, siblings, work_roots));
+    let mut all_entries = leaf_entries;
+    all_entries.reserve(count.saturating_sub(all_entries.len()));
+    for out in worker_outs {
+        all_entries.extend(out.entries);
+        if track_resolved {
+            for r in out.resolved_rows {
+                resolved_flags[r as usize] = true;
+            }
+        }
     }
-    if !pending.is_empty() {
-        return Err(Error::Limit("pack delta resolution"));
-    }
-    drop(rows);
-    drop(bases);
-    external.retain(|id| !entries.contains_key(id));
+
+    // Collect any remaining unresolved rows (chained REF_DELTA, OFS_DELTA
+    // descending from an unresolved REF_DELTA, or thin-pack external bases).
+    let mut remaining_pending: Vec<usize> = if track_resolved && all_entries.len() < count {
+        resolved_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &done)| (!done).then_some(i))
+            .collect()
+    } else {
+        let _ = pending_refs;
+        Vec::new()
+    };
+
     let mut digest = digest;
-    if !external.is_empty() {
-        use std::io::{Seek, Write};
-        let (dir, mut reader) = local.ok_or(Error::Malformed("thin pack without destination"))?;
-        let total = count + external.len();
-        if total > MAX_PACK_OBJECTS {
-            return Err(Error::Limit("thickened pack count"));
+    let mut thickened = false;
+    let index = if remaining_pending.is_empty() {
+        if all_entries.len() != count {
+            return Err(Error::Malformed("cyclic or missing pack delta base").into());
         }
-        let mut output = dir.create_new(b"thick.lock", 0o600)?;
-        let mut sink = PackStream::start(&mut output, hash, total)?;
-        pack.file.rewind()?;
-        let mut original = super::loose::Checksum::new(hash);
-        let mut header = [0; PACK_HEADER as usize];
-        pack.file.read_exact(&mut header)?;
-        original.update(&header);
-        let mut left = end - PACK_HEADER;
-        while left > 0 {
-            check()?;
-            let len = left.min(scratch.len() as u64) as usize;
-            pack.file.read_exact(&mut scratch[..len])?;
-            original.update(&scratch[..len]);
-            sink.write_all(&scratch[..len])?;
-            left -= len as u64;
+        all_entries.sort_unstable_by_key(|&(oid, _, _)| oid);
+        if all_entries.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::Malformed("duplicate object in pack").into());
         }
-        if original.finish()? != digest {
-            return Err(Error::Checksum("received pack changed"));
-        }
-        for id in external {
-            check()?;
-            let base = reader.read(id)?;
-            super::loose::verify(id, &base)?;
-            remaining = remaining
-                .checked_sub(base.data.len() as u64)
-                .ok_or(Error::Limit("inflated pack size"))?;
-            let mut record = Vec::new();
-            transfer::full_object_header(&mut record, base.kind, base.data.len());
-            crate::write::object::compress_at(&mut record, b"", &base.data, 1)?;
-            entries.insert(id, (offset, crc32fast::hash(&record)));
-            offset += record.len() as u64;
-            if offset + hash.byte_len() as u64 > MAX_STREAM_PACK {
-                return Err(Error::Limit("thickened pack size"));
+        transfer::encode_index_from_sorted(digest, &all_entries, None)?
+    } else {
+        // Rare path: chained/forward REF_DELTA or thin pack with external bases.
+        let mut entries = write::Entries::new();
+        for (oid, off, crc) in all_entries {
+            if entries.insert(oid, (off, crc)).is_some() {
+                return Err(Error::Malformed("duplicate object in pack").into());
             }
-            sink.write_all(&record)?;
         }
-        digest = sink.finish()?;
-        crate::fsx::sync_file(&output, crate::fsx::FsyncComponent::Pack)?;
-        drop(output);
-        drop(pack);
-        dir.replace_worktree(b"thick.lock", b"pack")?;
-    }
-    let index = transfer::encode_index(digest, &entries)?;
+        pack.enable_scattered_reads();
+        let mut decode = DecodeBuffers::default();
+        struct Base {
+            row: usize,
+            kind: ObjectKind,
+            depth: usize,
+            instructions_left: usize,
+            data: Vec<u8>,
+        }
+        let mut external = std::collections::BTreeSet::new();
+        let mut local = local.map(|(dir, db)| (dir, super::odb::ReadSession::new(db)));
+        let mut stalled = false;
+        let mut remaining_bytes =
+            inflated_limit.saturating_sub(inflated_bytes.load(Ordering::Relaxed));
+        const BASE_SLOTS: usize = 512;
+        const BASE_BYTES: usize = 8 * 1024 * 1024;
+        let mut bases: Vec<Option<Base>> = (0..count.min(BASE_SLOTS)).map(|_| None).collect();
+        let mut retained = 0usize;
+        let mut order = std::collections::VecDeque::<usize>::new();
+        let mut chain = Vec::new();
+        for _ in 0..=transfer::MAX_DEPTH {
+            if remaining_pending.is_empty() {
+                break;
+            }
+            let before = remaining_pending.len();
+            let mut retry = Vec::new();
+            'record: for row in remaining_pending {
+                check().map_err(Error::from)?;
+                chain.clear();
+                let mut at = row;
+                let (base_kind, depth, mut instructions, mut object) = loop {
+                    if let Some(base) = &bases[at % BASE_SLOTS]
+                        && base.row == at
+                    {
+                        break (
+                            base.kind,
+                            base.depth,
+                            base.instructions_left,
+                            std::borrow::Cow::Borrowed(base.data.as_slice()),
+                        );
+                    }
+                    chain.push(at);
+                    if chain.len() > usize::from(transfer::MAX_DEPTH) + 1 {
+                        return Err(Error::Limit("pack delta depth").into());
+                    }
+                    let r = rows[at];
+                    let base_row = match r.tag {
+                        TAG_COMMIT | TAG_TREE | TAG_BLOB | TAG_TAG => {
+                            let kind =
+                                tag_to_kind(r.tag).ok_or(Error::Malformed("pack entry kind"))?;
+                            break (kind, 0, OBJECT_LIMIT, std::borrow::Cow::Owned(Vec::new()));
+                        }
+                        TAG_OFS_DELTA => r.aux as usize,
+                        TAG_REF_DELTA => {
+                            let id = ref_deltas[r.aux as usize];
+                            match entries.get(&id) {
+                                Some(&(base_offset, _)) => rows
+                                    .binary_search_by_key(&base_offset, |rec| rec.offset)
+                                    .map_err(|_| Error::Malformed("delta base offset"))?,
+                                None if (stalled || external.contains(&id)) && local.is_some() => {
+                                    let Some((_, reader)) = &mut local else {
+                                        unreachable!()
+                                    };
+                                    match reader.read(id) {
+                                        Ok(base) => {
+                                            super::loose::verify(id, &base)?;
+                                            external.insert(id);
+                                            break (
+                                                base.kind,
+                                                0,
+                                                OBJECT_LIMIT,
+                                                std::borrow::Cow::Owned(base.data),
+                                            );
+                                        }
+                                        Err(Error::MissingObject(_)) => {
+                                            retry.push(row);
+                                            continue 'record;
+                                        }
+                                        Err(err) => return Err(err.into()),
+                                    }
+                                }
+                                None => {
+                                    retry.push(row);
+                                    continue 'record;
+                                }
+                            }
+                        }
+                        _ => return Err(Error::Malformed("pack entry kind").into()),
+                    };
+                    at = base_row;
+                    if !resolved_flags[at] {
+                        retry.push(row);
+                        continue 'record;
+                    }
+                };
+                let depth = depth + chain.len() - usize::from(rows[at].tag < TAG_OFS_DELTA);
+                if depth > usize::from(transfer::MAX_DEPTH) {
+                    return Err(Error::Limit("pack delta depth").into());
+                }
+                for &pos in chain.iter().rev() {
+                    let frame = &rows[pos];
+                    let entry = Entry {
+                        position: pos as u32,
+                        offset: frame.offset,
+                        end: rows.get(pos + 1).map(|next| next.offset),
+                        crc: Some(frame.crc),
+                        stream_crc: None,
+                        oid: None,
+                    };
+                    let (kind, data) = pack.read(entry, &mut decode, None)?;
+                    object = std::borrow::Cow::Owned(if matches!(kind, Kind::Object(_)) {
+                        data
+                    } else {
+                        instructions = instructions
+                            .checked_sub(data.len())
+                            .ok_or(Error::Limit("delta chain instructions"))?;
+                        apply_delta_bounded(&object, &data, object_limit_for_kind(base_kind))?
+                    });
+                }
+                let object = object.into_owned();
+                remaining_bytes = remaining_bytes
+                    .checked_sub(object.len() as u64)
+                    .ok_or(Error::Limit("inflated pack size"))?;
+                let id = super::loose::object_id(hash, base_kind, &object)?;
+                let frame = rows[row];
+                if entries.insert(id, (frame.offset, frame.crc)).is_some() {
+                    return Err(Error::Malformed("duplicate object in pack").into());
+                }
+                resolved_flags[row] = true;
+                if visit_objects && external.is_empty() {
+                    visit(id, base_kind, &object)?;
+                }
+                let key = row % BASE_SLOTS;
+                if let Some(old) = bases[key].take() {
+                    retained -= old.data.capacity();
+                }
+                if object.capacity() <= 1024 * 1024 {
+                    while retained + object.capacity() > BASE_BYTES || order.len() >= BASE_SLOTS {
+                        let Some(expired) = order.pop_front() else {
+                            break;
+                        };
+                        if let Some(old) = bases[expired % BASE_SLOTS].take_if(|b| b.row == expired)
+                        {
+                            retained -= old.data.capacity();
+                        }
+                    }
+                    order.push_back(row);
+                    retained += object.capacity();
+                    bases[key] = Some(Base {
+                        row,
+                        kind: base_kind,
+                        depth,
+                        instructions_left: instructions,
+                        data: object,
+                    });
+                }
+            }
+            if retry.len() == before {
+                if stalled || local.is_none() {
+                    return Err(Error::Malformed("cyclic or missing pack delta base").into());
+                }
+                stalled = true;
+            }
+            remaining_pending = retry;
+        }
+        if !remaining_pending.is_empty() {
+            return Err(Error::Limit("pack delta resolution").into());
+        }
+        drop(bases);
+        external.retain(|id| !entries.contains_key(id));
+        if !external.is_empty() {
+            use std::io::{Seek, Write};
+            thickened = true;
+            let (dir, mut reader) =
+                local.ok_or(Error::Malformed("thin pack without destination"))?;
+            let total = count + external.len();
+            if total > MAX_PACK_OBJECTS {
+                return Err(Error::Limit("thickened pack count").into());
+            }
+            let mut output = dir.create_new(b"thick.lock", 0o600).map_err(Error::from)?;
+            let mut sink = PackStream::start(&mut output, hash, total).map_err(Error::from)?;
+            pack.file.rewind().map_err(Error::from)?;
+            let mut original = super::loose::Checksum::new(hash);
+            let mut header = [0; PACK_HEADER as usize];
+            pack.file.read_exact(&mut header).map_err(Error::from)?;
+            original.update(&header);
+            let mut scratch = vec![0u8; STREAM_VERIFY_CHUNK];
+            let mut left = end - PACK_HEADER;
+            while left > 0 {
+                check().map_err(Error::from)?;
+                let n = left.min(scratch.len() as u64) as usize;
+                pack.file
+                    .read_exact(&mut scratch[..n])
+                    .map_err(Error::from)?;
+                original.update(&scratch[..n]);
+                sink.write_all(&scratch[..n]).map_err(Error::from)?;
+                left -= n as u64;
+            }
+            if original.finish()? != digest {
+                return Err(Error::Checksum("received pack changed").into());
+            }
+            let mut offset = end;
+            for id in external {
+                check().map_err(Error::from)?;
+                let base = reader.read(id)?;
+                super::loose::verify(id, &base)?;
+                remaining_bytes = remaining_bytes
+                    .checked_sub(base.data.len() as u64)
+                    .ok_or(Error::Limit("inflated pack size"))?;
+                let mut record = Vec::new();
+                transfer::full_object_header(&mut record, base.kind, base.data.len());
+                crate::write::object::compress_at(&mut record, b"", &base.data, 1)
+                    .map_err(Error::from)?;
+                entries.insert(id, (offset, crc32fast::hash(&record)));
+                offset += record.len() as u64;
+                if offset + hash.byte_len() as u64 > MAX_STREAM_PACK {
+                    return Err(Error::Limit("thickened pack size").into());
+                }
+                sink.write_all(&record).map_err(Error::from)?;
+            }
+            digest = sink.finish()?;
+            crate::fsx::sync_file(&output, crate::fsx::FsyncComponent::Pack)
+                .map_err(Error::from)?;
+            drop(output);
+            drop(pack);
+            dir.replace_worktree(b"thick.lock", b"pack")
+                .map_err(Error::from)?;
+        }
+        transfer::encode_index(digest, &entries)?
+    };
     if index.len() > super::odb::PACK_INDEX_LIMIT {
-        return Err(Error::Limit("pack index size"));
+        return Err(Error::Limit("pack index size").into());
     }
-    Ok(StreamIndex {
+    Ok(ReceivedPack {
         hash: digest,
         index,
+        thickened,
     })
 }
 

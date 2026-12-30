@@ -526,7 +526,7 @@ fn ancestor(
 ) -> Result<bool, Error> {
     let mut pending = vec![new];
     let mut visited = BTreeSet::new();
-    let mut budget = 4_000_000usize;
+    let mut budget = super::super::push::MAX_TRANSFER_EDGES;
     while let Some(id) = pending.pop() {
         if id == old {
             return Ok(true);

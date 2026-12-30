@@ -900,22 +900,35 @@ fn prepare(
     if request.shallow != boundaries {
         known.clear();
     }
-    if request.filter.is_none()
-        && !crate::transport::promisor::configured(&repo.inner)
-        && let Some(selected) = local::SelectedPack::select(
-            repo,
-            &request.wants,
-            &known,
-            &boundaries,
-            &tags,
-            request.ofs_delta,
-            cancel,
-        )?
-    {
-        return Ok(Pack {
-            data: PackData::Selected(Box::new(selected)),
-            boundaries,
-        });
+    if !crate::transport::promisor::configured(&repo.inner) {
+        let selected = if let Some(filter) = request.filter.as_ref() {
+            Some(local::SelectedPack::select_filtered(
+                repo,
+                &request.wants,
+                &known,
+                &boundaries,
+                &tags,
+                filter,
+                request.ofs_delta,
+                cancel,
+            )?)
+        } else {
+            local::SelectedPack::select(
+                repo,
+                &request.wants,
+                &known,
+                &boundaries,
+                &tags,
+                request.ofs_delta,
+                cancel,
+            )?
+        };
+        if let Some(selected) = selected {
+            return Ok(Pack {
+                data: PackData::Selected(Box::new(selected)),
+                boundaries,
+            });
+        }
     }
     let bytes = push::encode_pack(
         repo,
