@@ -238,6 +238,7 @@ mod wave15_history_dag_grep;
 mod wave15_midx_bitmap_pack;
 mod wave15_ref_merged_structure;
 mod wave15_worktree_renames_myers;
+mod wave16_refs_alternates_blame;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;
