@@ -444,6 +444,10 @@ struct GrepInput {
     no_index: bool,
     #[arg(short = 'e', long = "regexp", allow_hyphen_values = true)]
     patterns: Vec<OsString>,
+    #[arg(long, hide = true)]
+    explicit_separator: bool,
+    #[arg(long, hide = true, allow_hyphen_values = true)]
+    post_pattern_flag: Vec<OsString>,
     operands: Vec<OsString>,
     #[arg(last = true)]
     paths: Vec<OsString>,
@@ -1688,29 +1692,41 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
             "options '--cached', '--untracked' and '--no-index' cannot be used together".into(),
         );
     }
+    if let Some(flag) = args.input.post_pattern_flag.first() {
+        let flag = flag.to_string_lossy();
+        if args.input.explicit_separator || !args.input.paths.is_empty() {
+            return Err(format!("unable to resolve revision: {flag}").into());
+        }
+        return Err(format!("option '{flag}' must come before non-option arguments").into());
+    }
     let repo = if args.input.no_index {
         None
     } else {
         Some(Repository::discover_scripting(directory)?)
     };
     let mut patterns = bytes(&args.input.patterns)?;
-    let (operands, trailing_paths): (&[OsString], &[OsString]) = if patterns.is_empty() {
-        if let Some((pattern, operands)) = args.input.operands.split_first() {
-            patterns.push(os_bytes(pattern)?.to_vec());
-            (operands, &args.input.paths)
-        } else if let Some((pattern, rest)) = args.input.paths.split_first() {
-            patterns.push(os_bytes(pattern)?.to_vec());
-            if let Some(sep) = rest.iter().position(|arg| arg == "--") {
-                (&rest[..sep], &rest[sep + 1..])
+    let (operands, trailing_paths, has_path_separator): (&[OsString], &[OsString], bool) =
+        if patterns.is_empty() {
+            if let Some((pattern, operands)) = args.input.operands.split_first() {
+                patterns.push(os_bytes(pattern)?.to_vec());
+                (operands, &args.input.paths, args.input.explicit_separator)
+            } else if let Some((pattern, rest)) = args.input.paths.split_first() {
+                patterns.push(os_bytes(pattern)?.to_vec());
+                if let Some(sep) = rest.iter().position(|arg| arg == "--") {
+                    (&rest[..sep], &rest[sep + 1..], true)
+                } else {
+                    (rest, &[], false)
+                }
             } else {
-                (rest, &[])
+                return Err("grep requires a pattern".into());
             }
         } else {
-            return Err("grep requires a pattern".into());
-        }
-    } else {
-        (&args.input.operands, &args.input.paths)
-    };
+            (
+                &args.input.operands,
+                &args.input.paths,
+                args.input.explicit_separator,
+            )
+        };
     let (patterns, tokens) = grep_cli::expand(&patterns, &args.terms);
     let prefix = match &repo {
         Some(repo) if repo.work_dir().is_some() => worktree_prefix(repo, directory)?,
@@ -1719,6 +1735,9 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     let mut paths = Vec::new();
     let mut revisions = Vec::new();
     let mut parsing_paths = args.input.no_index;
+    let check_worktree_path = !has_path_separator
+        && trailing_paths.is_empty()
+        && (args.input.no_index || repo.as_ref().is_some_and(|r| r.work_dir().is_some()));
     for operand in operands {
         let raw = os_bytes(operand)?;
         if !parsing_paths {
@@ -1728,7 +1747,9 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                     revisions.push(raw.to_vec());
                     continue;
                 }
-                Err(error) if !trailing_paths.is_empty() => return Err(error.into()),
+                Err(error) if !trailing_paths.is_empty() || has_path_separator => {
+                    return Err(error.into());
+                }
                 Err(Error::Store(error))
                     if matches!(
                         *error,
@@ -1739,6 +1760,27 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                     parsing_paths = true;
                 }
                 Err(error) => return Err(error.into()),
+            }
+        }
+        if check_worktree_path {
+            let raw_bytes: &[u8] = raw.as_ref();
+            let has_magic_or_glob = raw_bytes.starts_with(b":")
+                || raw_bytes.iter().any(|b| matches!(b, b'*' | b'?' | b'['));
+            if !has_magic_or_glob
+                && !raw_bytes.is_empty()
+                && std::fs::symlink_metadata(directory.join(operand)).is_err()
+            {
+                let display = operand.to_string_lossy();
+                if args.input.no_index {
+                    return Err(format!(
+                        "{display}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally."
+                    )
+                    .into());
+                }
+                return Err(format!(
+                    "ambiguous argument '{display}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+                )
+                .into());
             }
         }
         paths.push(operand.clone());

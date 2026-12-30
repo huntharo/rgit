@@ -30,7 +30,21 @@ pub struct LineTrace {
 
 enum Selection {
     Numeric(Range<usize>),
+    Range { start: LineStart, end: LineEnd },
     Function(Vec<u8>),
+}
+
+enum LineStart {
+    Line(usize),
+    Regex(crate::grep::Pattern),
+}
+
+enum LineEnd {
+    Line(usize),
+    Plus(usize),
+    Minus(usize),
+    Regex(crate::grep::Pattern),
+    ToEof,
 }
 
 impl LineTrace {
@@ -52,24 +66,171 @@ impl LineTrace {
                 .ok()
                 .filter(|&n| n != 0)
         };
-        let comma = specification
-            .iter()
-            .position(|&b| b == b',')
-            .ok_or_else(invalid)?;
-        let (start, end) = (&specification[..comma], &specification[comma + 1..]);
-        let start = number(start).ok_or_else(invalid)?;
-        let end = if let Some(count) = end.strip_prefix(b"+") {
-            start
-                .checked_add(number(count).ok_or_else(invalid)? - 1)
-                .ok_or_else(invalid)?
+        let (start, rest) = if let Some(after_slash) = specification.strip_prefix(b"/") {
+            let (pattern, rest) = parse_slash_regex(after_slash)?;
+            let compiled = crate::grep::Pattern::compile(&pattern, false, false)?;
+            (LineStart::Regex(compiled), rest)
         } else {
-            number(end).ok_or_else(invalid)?
+            let comma = specification
+                .iter()
+                .position(|&b| b == b',')
+                .ok_or_else(invalid)?;
+            let start = number(&specification[..comma]).ok_or_else(invalid)?;
+            (LineStart::Line(start), &specification[comma..])
         };
+        if rest.is_empty() {
+            if matches!(start, LineStart::Regex(_)) {
+                return Ok(Self {
+                    path,
+                    selection: Selection::Range {
+                        start,
+                        end: LineEnd::ToEof,
+                    },
+                });
+            }
+            return Err(invalid());
+        }
+        let end_spec = rest.strip_prefix(b",").ok_or_else(invalid)?;
+        let end = if let Some(count) = end_spec.strip_prefix(b"+") {
+            let count = parse_offset(count)?;
+            LineEnd::Plus(count)
+        } else if let Some(count) = end_spec.strip_prefix(b"-") {
+            let count = parse_offset(count)?;
+            LineEnd::Minus(count)
+        } else if let Some(after_slash) = end_spec.strip_prefix(b"/") {
+            let (pattern, tail) = parse_slash_regex(after_slash)?;
+            if !tail.is_empty() {
+                return Err(invalid());
+            }
+            let compiled = crate::grep::Pattern::compile(&pattern, false, false)?;
+            LineEnd::Regex(compiled)
+        } else {
+            LineEnd::Line(number(end_spec).ok_or_else(invalid)?)
+        };
+        if let (LineStart::Line(start_line), LineEnd::Line(end_line)) = (&start, &end) {
+            return Ok(Self {
+                path,
+                selection: Selection::Numeric(
+                    (*start_line).min(*end_line) - 1..(*start_line).max(*end_line),
+                ),
+            });
+        }
+        if let (LineStart::Line(start_line), LineEnd::Plus(count)) = (&start, &end) {
+            let end_line = start_line.checked_add(*count - 1).ok_or_else(invalid)?;
+            return Ok(Self {
+                path,
+                selection: Selection::Numeric(*start_line - 1..end_line),
+            });
+        }
         Ok(Self {
             path,
-            selection: Selection::Numeric(start.min(end) - 1..start.max(end)),
+            selection: Selection::Range { start, end },
         })
     }
+}
+
+fn parse_offset(text: &[u8]) -> Result<usize, Error> {
+    let value = std::str::from_utf8(text)
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(invalid)?;
+    if value == 0 {
+        return Err(Error::UnsupportedCapability("-L invalid empty range"));
+    }
+    Ok(value)
+}
+
+fn parse_slash_regex(input: &[u8]) -> Result<(Vec<u8>, &[u8]), Error> {
+    let mut pattern = Vec::new();
+    let mut in_class = false;
+    let mut i = 0;
+    while i < input.len() {
+        let byte = input[i];
+        if byte == b'\\' && !in_class {
+            let next = *input.get(i + 1).ok_or_else(invalid)?;
+            if next == b'/' {
+                pattern.push(b'/');
+            } else {
+                pattern.push(b'\\');
+                pattern.push(next);
+            }
+            i += 2;
+            continue;
+        }
+        if byte == b'[' && !in_class {
+            in_class = true;
+            pattern.push(byte);
+            i += 1;
+            continue;
+        }
+        if byte == b']' && in_class {
+            in_class = false;
+            pattern.push(byte);
+            i += 1;
+            continue;
+        }
+        if byte == b'/' && !in_class {
+            if pattern.is_empty() {
+                return Err(invalid());
+            }
+            return Ok((pattern, &input[i + 1..]));
+        }
+        pattern.push(byte);
+        i += 1;
+    }
+    Err(invalid())
+}
+
+fn resolve_range(data: &[u8], start: &LineStart, end: &LineEnd) -> Result<Range<usize>, Error> {
+    let all_lines: Vec<&[u8]> = lines(data)
+        .map(|line| line.strip_suffix(b"\n").unwrap_or(line))
+        .collect();
+    let count = all_lines.len();
+    let mut states = Vec::new();
+    let mut work = super::FILTER_WORK_LIMIT;
+    let start_idx = match start {
+        LineStart::Line(line) => line - 1,
+        LineStart::Regex(pattern) => {
+            let mut found = None;
+            for (index, line) in all_lines.iter().enumerate() {
+                if pattern.matches(line, &mut states, &mut work)? {
+                    found = Some(index);
+                    break;
+                }
+            }
+            found.ok_or(Error::UnsupportedCapability(
+                "-L regex did not match any line",
+            ))?
+        }
+    };
+    if start_idx >= count {
+        return Err(Error::UnsupportedCapability(
+            "-L start is past the end of the file",
+        ));
+    }
+    let range = match end {
+        LineEnd::Line(line) => {
+            let end_idx = line - 1;
+            start_idx.min(end_idx)..start_idx.max(end_idx) + 1
+        }
+        LineEnd::Plus(n) => start_idx..start_idx.saturating_add(*n),
+        LineEnd::Minus(n) => start_idx.saturating_sub(*n - 1)..start_idx + 1,
+        LineEnd::ToEof => start_idx..count,
+        LineEnd::Regex(pattern) => {
+            let mut found = None;
+            for (index, line) in all_lines.iter().enumerate().skip(start_idx + 1) {
+                if pattern.matches(line, &mut states, &mut work)? {
+                    found = Some(index);
+                    break;
+                }
+            }
+            let end_idx = found.ok_or(Error::UnsupportedCapability(
+                "-L end regex did not match any line",
+            ))?;
+            start_idx..end_idx + 1
+        }
+    };
+    Ok(range)
 }
 
 /// Match the expression only on function headers. The next header, even
@@ -237,6 +398,7 @@ impl<'a> TraceState<'a> {
         }
         let (range, headings) = match &spec.selection {
             Selection::Numeric(range) => (range.clone(), None),
+            Selection::Range { start, end } => (resolve_range(&root.data, start, end)?, None),
             Selection::Function(expression) => {
                 let mut headings = Headings::new(repo, &[], None, Vec::new(), true);
                 let range = function_range(

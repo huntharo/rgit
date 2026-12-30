@@ -244,6 +244,7 @@ mod wave16_sparse_worktree_shallow;
 mod wave16_transport_partial_push;
 mod wave17_checkout_status_stash;
 mod wave17_count_transport_emfile;
+mod wave17_grep_log_shortlog_rangediff;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

@@ -12,6 +12,10 @@ fn invalid() -> Error {
     Error::UnsupportedCapability("invalid or unsupported extended grep expression")
 }
 
+fn basic_invalid() -> Error {
+    Error::UnsupportedCapability("invalid or unsupported basic grep expression")
+}
+
 enum Expr {
     Atom(Atom),
     Start,
@@ -166,6 +170,156 @@ impl Parser<'_> {
     }
 }
 
+struct BasicParser<'a> {
+    input: &'a [u8],
+    fold: bool,
+}
+
+impl BasicParser<'_> {
+    fn normalize(&self, byte: u8) -> u8 {
+        if self.fold {
+            byte.to_ascii_lowercase()
+        } else {
+            byte
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.input.first() == Some(&byte) {
+            self.input = &self.input[1..];
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_bytes(&mut self, prefix: &[u8]) -> bool {
+        if let Some(rest) = self.input.strip_prefix(prefix) {
+            self.input = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expression(&mut self, depth: usize, in_group: bool) -> Result<Expr, Error> {
+        if depth > MAX_DEPTH {
+            return Err(basic_invalid());
+        }
+        let mut alternatives = vec![self.sequence(depth, in_group)?];
+        while self.eat_bytes(b"\\|") {
+            alternatives.push(self.sequence(depth, in_group)?);
+        }
+        Ok(Expr::Alternatives(alternatives))
+    }
+
+    fn sequence(&mut self, depth: usize, in_group: bool) -> Result<Expr, Error> {
+        let mut sequence = Vec::new();
+        while let Some((&byte, rest)) = self.input.split_first() {
+            if self.input.starts_with(b"\\|") {
+                break;
+            }
+            if self.input.starts_with(b"\\)") {
+                if in_group {
+                    break;
+                }
+                return Err(basic_invalid());
+            }
+            self.input = rest;
+            let at_start = sequence.is_empty();
+            let after_start = at_start || matches!(sequence.as_slice(), [Expr::Start]);
+            let term = match byte {
+                b'^' if at_start => Expr::Start,
+                b'$' if rest.is_empty()
+                    || rest.starts_with(b"\\|")
+                    || (in_group && rest.starts_with(b"\\)")) =>
+                {
+                    Expr::End
+                }
+                b'.' => Expr::Atom(Atom::Any),
+                b'*' if after_start => Expr::Atom(Atom::Byte(b'*')),
+                b'*' => return Err(basic_invalid()),
+                b'[' => {
+                    let fold = self.fold;
+                    let negated = self.input.starts_with(b"^");
+                    let mut atom = parse_class(&mut self.input, |byte| {
+                        if fold {
+                            byte.to_ascii_lowercase()
+                        } else {
+                            byte
+                        }
+                    })?;
+                    if negated && let Atom::Class(members) = &mut atom {
+                        members[usize::from(b'\n')] = false;
+                    }
+                    Expr::Atom(atom)
+                }
+                b'\\' => {
+                    let (&escaped, rest) = self.input.split_first().ok_or_else(basic_invalid)?;
+                    self.input = rest;
+                    match escaped {
+                        b'(' => {
+                            let group = self.expression(depth + 1, true)?;
+                            if !self.eat_bytes(b"\\)") {
+                                return Err(basic_invalid());
+                            }
+                            group
+                        }
+                        b'+' | b'?' if after_start => Expr::Atom(Atom::Byte(escaped)),
+                        b'+' | b'?' | b'{' | b'}' => return Err(basic_invalid()),
+                        _ if platform_escape(escaped) => return Err(basic_invalid()),
+                        _ => Expr::Atom(Atom::Byte(self.normalize(escaped))),
+                    }
+                }
+                _ => Expr::Atom(Atom::Byte(self.normalize(byte))),
+            };
+            if matches!(term, Expr::Start | Expr::End) {
+                sequence.push(term);
+            } else {
+                sequence.push(self.quantified(term)?);
+            }
+        }
+        Ok(Expr::Sequence(sequence))
+    }
+
+    fn quantified(&mut self, term: Expr) -> Result<Expr, Error> {
+        let (min, max) = if self.eat(b'*') {
+            (0, None)
+        } else if self.eat_bytes(b"\\+") {
+            (1, None)
+        } else if self.eat_bytes(b"\\?") {
+            (0, Some(1))
+        } else if self.eat_bytes(b"\\{") {
+            let min = self.number()?.ok_or_else(basic_invalid)?;
+            let max = if self.eat(b',') {
+                self.number()?
+            } else {
+                Some(min)
+            };
+            if !self.eat_bytes(b"\\}") || max.is_some_and(|max| max < min) {
+                return Err(basic_invalid());
+            }
+            (min, max)
+        } else {
+            return Ok(term);
+        };
+        Ok(Expr::Repeat(Box::new(term), min, max))
+    }
+
+    fn number(&mut self) -> Result<Option<usize>, Error> {
+        let mut n = None;
+        while let Some((&digit @ b'0'..=b'9', rest)) = self.input.split_first() {
+            let next = n.unwrap_or(0) * 10 + usize::from(digit - b'0');
+            if next > MAX_STATES {
+                return Err(basic_invalid());
+            }
+            n = Some(next);
+            self.input = rest;
+        }
+        Ok(n)
+    }
+}
+
 pub(super) enum State {
     Accept,
     Byte(Atom, usize),
@@ -298,6 +452,18 @@ impl Expr {
 impl Regex {
     pub(crate) fn compile(raw: &[u8], fold: bool) -> Result<Self, Error> {
         Self::new(&Self::parse(raw, fold)?)
+    }
+
+    pub(crate) fn compile_basic(raw: &[u8], fold: bool) -> Result<Self, Error> {
+        if raw.len() > MAX_PATTERN {
+            return Err(basic_invalid());
+        }
+        let mut parser = BasicParser { input: raw, fold };
+        let expr = parser.expression(0, false)?;
+        if !parser.input.is_empty() {
+            return Err(basic_invalid());
+        }
+        Self::new(&expr)
     }
 
     pub(crate) fn compile_history(

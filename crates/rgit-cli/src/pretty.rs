@@ -43,7 +43,7 @@ pub(crate) struct PrettyArgs {
 #[derive(Args, Default)]
 #[group(skip)]
 struct PrettyFormat {
-    #[arg(long, conflicts_with = "format")]
+    #[arg(long)]
     oneline: bool,
     #[arg(long, visible_alias = "pretty", num_args = 0..=1, require_equals = true, default_missing_value = "medium", action = clap::ArgAction::Append)]
     format: Vec<String>,
@@ -112,6 +112,7 @@ pub(crate) struct Format<'a> {
     short_ids: RefCell<HashMap<ObjectId, String>>,
     abbreviation_view: RefCell<Option<Abbreviations>>,
     notes: Option<NotesDisplay<'a>>,
+    signature_context: Option<(std::path::PathBuf, Vec<OsString>)>,
 }
 
 pub(crate) fn validated_format(values: &[String]) -> Result<Option<&str>> {
@@ -164,12 +165,12 @@ impl PrettyArgs {
             ..Default::default()
         }
     }
-    pub(crate) fn for_reflog(format: Option<String>, date: Option<String>) -> Self {
+    pub(crate) fn for_reflog(formats: Vec<String>, oneline: bool, date: Option<String>) -> Self {
         Self {
             format: PrettyFormat {
                 date,
-                oneline: format.is_none(),
-                format: format.into_iter().collect(),
+                oneline: oneline || formats.is_empty(),
+                format: formats,
                 ..Default::default()
             },
             ..Default::default()
@@ -302,6 +303,16 @@ impl PrettyArgs {
             short_ids: RefCell::new(HashMap::new()),
             abbreviation_view: RefCell::new(None),
             notes: None,
+            signature_context: matches!(
+                layout,
+                Layout::Template { text, .. }
+                    if text.windows(3).any(|w| {
+                        w[0] == b'%'
+                            && w[1] == b'G'
+                            && matches!(w[2], b'?' | b'G' | b'S' | b'K' | b'F' | b'P' | b'T')
+                    })
+            )
+            .then(|| (directory.to_path_buf(), overrides.to_vec())),
         })
     }
 }
@@ -735,6 +746,7 @@ fn metadata(
                 entry,
                 (&commit, &subject),
                 format,
+                verifier,
                 selector,
                 graph_width,
             )?;
@@ -1018,17 +1030,147 @@ fn describe_atom(token: &[u8]) -> Option<(rgit_core::ref_format::DescribeAtom, u
     Some((atom, token.len() - rest.len() + end + 1))
 }
 
+struct SignatureInfo {
+    code: u8,
+    raw: String,
+    signer: String,
+    key: String,
+    fingerprint: String,
+    primary_fingerprint: String,
+    trust: &'static str,
+}
+
+impl SignatureInfo {
+    fn unsigned() -> Self {
+        Self {
+            code: b'N',
+            raw: String::new(),
+            signer: String::new(),
+            key: String::new(),
+            fingerprint: String::new(),
+            primary_fingerprint: String::new(),
+            trust: "undefined",
+        }
+    }
+}
+
+fn has_commit_signature_header(data: &[u8], kind: rgit_core::store::HashKind) -> bool {
+    let header_end = data
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .unwrap_or(data.len());
+    let wanted: &[u8] = match kind {
+        rgit_core::store::HashKind::Sha1 => b"gpgsig ",
+        rgit_core::store::HashKind::Sha256 => b"gpgsig-sha256 ",
+    };
+    data[..header_end]
+        .split(|&b| b == b'\n')
+        .any(|line| line.starts_with(wanted))
+}
+
+fn evaluate_signature(
+    entry: &HistoryEntry,
+    format: &Format<'_>,
+    verifier: &mut Option<Verifier<'_>>,
+) -> Result<SignatureInfo> {
+    if !has_commit_signature_header(&entry.data, entry.id.kind()) {
+        return Ok(SignatureInfo::unsigned());
+    }
+    let result = if let Some(active) = verifier.as_mut() {
+        active.verify(ObjectKind::Commit, &entry.data)
+    } else {
+        let settings = match &format.signature_context {
+            Some((dir, overrides)) => {
+                crate::external_git::settings(dir, Some(format.repo), overrides)?
+            }
+            None => Vec::new(),
+        };
+        let launcher = crate::external_git::GpgLauncher {
+            repo: format.repo,
+            settings: &settings,
+        };
+        let mut local = signing_cli::verifier(
+            format.repo,
+            &launcher,
+            rgit_core::signing::gpg::Trust::Undefined,
+        )?;
+        local.verify(ObjectKind::Commit, &entry.data)
+    };
+    match result {
+        Ok(None) => Ok(SignatureInfo::unsigned()),
+        Ok(Some(verified)) => {
+            let (key, raw, trust) = if let Some(sig_format) = verified.format {
+                let raw = format!(
+                    "Good {} signature for {} with key {}\n",
+                    sig_format.name(),
+                    verified.principal.escape_default(),
+                    verified.fingerprint
+                );
+                (verified.fingerprint.clone(), raw, "fully")
+            } else {
+                let key = format!("SHA256:{}", verified.fingerprint);
+                let raw = format!(
+                    "Good \"git\" signature for {} with {} key {}\n",
+                    verified.principal, verified.key_type, key
+                );
+                (key, raw, "fully")
+            };
+            Ok(SignatureInfo {
+                code: b'G',
+                raw,
+                signer: verified.principal,
+                fingerprint: key.clone(),
+                key,
+                primary_fingerprint: String::new(),
+                trust,
+            })
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let lower = message.to_ascii_lowercase();
+            let code = if lower.contains("revoked") {
+                b'R'
+            } else if lower.contains("key") && lower.contains("expired") {
+                b'Y'
+            } else if lower.contains("expired") {
+                b'X'
+            } else if lower.contains("not allowed")
+                || lower.contains("allowedsignersfile")
+                || lower.contains("external signature verifier")
+                || lower.contains("no_pubkey")
+                || lower.contains("missing")
+            {
+                b'E'
+            } else {
+                b'B'
+            };
+            Ok(SignatureInfo {
+                code,
+                raw: format!("{message}\n"),
+                signer: String::new(),
+                key: String::new(),
+                fingerprint: String::new(),
+                primary_fingerprint: String::new(),
+                trust: "undefined",
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn template(
     destination: &mut impl Write,
     mut text: &[u8],
     entry: &HistoryEntry,
     (commit, subject): (&Commit<'_>, &[u8]),
     format: &Format<'_>,
+    verifier: &mut Option<Verifier<'_>>,
     selector: Option<&Selector<'_>>,
     graph_width: usize,
 ) -> Result<()> {
     let mut automatic = false;
     let mut column = graph_width;
+    let mut sig_cache: Option<SignatureInfo> = None;
     let advance = |column: &mut usize, text: &[u8]| {
         if let Some(last) = text.iter().rposition(|&byte| byte == b'\n') {
             *column = graph_width + columns_of_field(&text[last + 1..]);
@@ -1064,6 +1206,27 @@ fn template(
                 };
                 out.write_all(&cache.pretty(entry.id, &options)?)?;
                 len
+            }
+            [
+                b'G',
+                field @ (b'?' | b'G' | b'S' | b'K' | b'F' | b'P' | b'T'),
+                ..,
+            ] => {
+                let info = match &sig_cache {
+                    Some(info) => info,
+                    None => sig_cache.insert(evaluate_signature(entry, format, verifier)?),
+                };
+                match field {
+                    b'?' => out.write_all(&[info.code])?,
+                    b'G' => out.write_all(info.raw.as_bytes())?,
+                    b'S' => out.write_all(info.signer.as_bytes())?,
+                    b'K' => out.write_all(info.key.as_bytes())?,
+                    b'F' => out.write_all(info.fingerprint.as_bytes())?,
+                    b'P' => out.write_all(info.primary_fingerprint.as_bytes())?,
+                    b'T' => out.write_all(info.trust.as_bytes())?,
+                    _ => unreachable!(),
+                }
+                2
             }
             [b'g', field @ (b'd' | b'D' | b's' | b'n' | b'e'), ..] => {
                 if let Some(selector) = selector {

@@ -1353,6 +1353,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     let mut flags = true;
     let mut ls_remote_short_help = None;
     let mut refreshed = false;
+    let mut grep_positional = false;
     for (position, mut arg) in input.into_iter().enumerate() {
         if position == 0 || !flags {
             args.push(arg);
@@ -1379,13 +1380,22 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             )
             || command.is_none() && arg == "-c"
             || command.as_deref() == Some("grep")
-                && (arg == "--regexp"
-                    || arg
-                        .to_str()
-                        .and_then(|s| s.strip_prefix('-')?.strip_suffix('e'))
-                        .is_some_and(|flags| {
-                            flags.bytes().all(|b| b"hHPaIGnilLcFEvwo".contains(&b))
-                        }))
+                && !grep_positional
+                && (matches!(
+                    arg.to_str(),
+                    Some(
+                        "--regexp"
+                            | "--after-context"
+                            | "--before-context"
+                            | "--context"
+                            | "--binary-files"
+                            | "--threads"
+                    )
+                ) || arg
+                    .to_str()
+                    .and_then(|s| s.strip_prefix('-'))
+                    .and_then(|s| s.strip_suffix(['e', 'A', 'B']))
+                    .is_some_and(|flags| flags.bytes().all(|b| b"hHPaIGnilLcFEvwopW".contains(&b))))
         {
             global_value = true;
         } else if arg == "--" {
@@ -1396,10 +1406,22 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             {
                 args.push("--".into());
             }
-            if command.as_deref() == Some("checkout") {
+            if command.as_deref() == Some("checkout") || command.as_deref() == Some("grep") {
                 args.push("--explicit-separator".into());
             }
             flags = false;
+        } else if command.as_deref() == Some("grep") && grep_positional {
+            let bytes = arg.as_encoded_bytes();
+            if bytes.starts_with(b"-") && bytes.len() > 1 {
+                args.push("--post-pattern-flag".into());
+                args.push(arg);
+                continue;
+            }
+        } else if command.as_deref() == Some("grep")
+            && arg.to_str().is_none()
+            && !arg.as_encoded_bytes().starts_with(b"-")
+        {
+            grep_positional = true;
         } else if let Some(text) = arg.to_str() {
             // A -C after commit reuses a commit, before it changes directory.
             if command.as_deref() == Some("commit")
@@ -1458,8 +1480,24 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                 Some("log" | "show" | "rev-list" | "diff" | "reflog")
             ) {
                 // A signed option value is not a new shorthand limit.
-                if matches!(text, "-n" | "--max-count" | "--skip") {
+                if matches!(text, "-n" | "--max-count" | "--skip")
+                    || command.as_deref() == Some("reflog")
+                        && matches!(
+                            text,
+                            "--format"
+                                | "--pretty"
+                                | "--date"
+                                | "--expire"
+                                | "--expire-unreachable"
+                        )
+                {
                     global_value = true;
+                } else if matches!(command.as_deref(), Some("log" | "show" | "reflog"))
+                    && text == "--oneline"
+                {
+                    args.push("--oneline".into());
+                    args.push("--format=oneline".into());
+                    continue;
                 } else if let Some(n) = text.strip_prefix('-')
                     && !n.is_empty()
                     && n.bytes().all(|b| b.is_ascii_digit())
@@ -1520,7 +1558,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         .and_then(|short| short.split_once('C'))
                         && flags
                             .bytes()
-                            .all(|flag| b"nliLcvFEwGoPaIhH".contains(&flag))
+                            .all(|flag| b"nliLcvFEwGoPaIhHpW".contains(&flag))
                     {
                         if !flags.is_empty() {
                             args.push(format!("-{flags}").into());
@@ -1532,6 +1570,8 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                             arg = format!("--context={}", count.strip_prefix('=').unwrap_or(count))
                                 .into();
                         }
+                    } else if !text.starts_with('-') || text == "-" {
+                        grep_positional = true;
                     }
                 }
                 Some(ref name)
@@ -2636,7 +2676,7 @@ fn run_command(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = tree_plumbing_cli::run(&cli.command, &directory, out)? {
+    if let Some(code) = tree_plumbing_cli::run(&cli.command, &directory, overrides, out)? {
         out.flush()?;
         return Ok(code);
     }

@@ -48,10 +48,10 @@ pub struct ReflogArgs {
     date: Option<String>,
     #[arg(short = 'n', long = "max-count", default_value_t = usize::MAX)]
     count: usize,
-    #[arg(long, conflicts_with = "format")]
+    #[arg(long)]
     oneline: bool,
-    #[arg(long, visible_alias = "pretty")]
-    format: Option<String>,
+    #[arg(long, visible_alias = "pretty", action = clap::ArgAction::Append)]
+    format: Vec<String>,
     #[arg(long)]
     expire: Option<String>,
     #[arg(long)]
@@ -72,6 +72,37 @@ pub struct ReflogArgs {
 }
 
 #[derive(Args)]
+#[group(skip)]
+struct ShortlogRevArgs {
+    #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    branches: bool,
+    #[arg(long)]
+    tags: bool,
+    #[arg(long)]
+    remotes: bool,
+    #[arg(long)]
+    first_parent: bool,
+    #[arg(long, overrides_with = "no_merges")]
+    merges: bool,
+    #[arg(long, overrides_with = "merges")]
+    no_merges: bool,
+    #[arg(long, default_value_t = 0)]
+    skip: usize,
+    #[arg(long)]
+    reverse: bool,
+    #[arg(long, visible_alias = "after", value_name = "DATE")]
+    since: Option<String>,
+    #[arg(long, visible_alias = "before", value_name = "DATE")]
+    until: Option<String>,
+    #[arg(long, value_name = "PATTERN")]
+    author: Vec<OsString>,
+    #[arg(long, value_name = "PATTERN")]
+    grep: Vec<OsString>,
+}
+
+#[derive(Args)]
 pub struct ShortlogArgs {
     #[arg(long)]
     max_count: Option<usize>,
@@ -89,7 +120,11 @@ pub struct ShortlogArgs {
     mailmap: bool,
     #[arg(long, overrides_with = "mailmap")]
     no_mailmap: bool,
+    #[command(flatten)]
+    walk: Box<ShortlogRevArgs>,
     revisions: Vec<OsString>,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
 }
 
 #[derive(Subcommand)]
@@ -320,7 +355,8 @@ fn reflog(
         _ => return Err("reflog accepts show and at most one ref".into()),
     };
     let repo = Repository::discover_history(directory)?;
-    let pretty = crate::pretty::PrettyArgs::for_reflog(args.format.clone(), args.date.clone());
+    let pretty =
+        crate::pretty::PrettyArgs::for_reflog(args.format.clone(), args.oneline, args.date.clone());
     let format = pretty.format(&repo, directory, overrides, false)?;
     let options = rgit_core::rev_list::RevListOptions {
         max_count: Some(args.count),
@@ -350,7 +386,7 @@ fn expire_reflogs(
 ) -> Result<u8> {
     use rgit_core::write::reflog_expire::{ExpireOptions, Expiry, Retention};
 
-    if args.count != usize::MAX || args.oneline || args.format.is_some() {
+    if args.count != usize::MAX || args.oneline || !args.format.is_empty() {
         return Err("reflog show options cannot be used with expire".into());
     }
     let repo = Repository::discover_history(directory)?;
@@ -500,12 +536,63 @@ fn shortlog(
     for _ in 0..2 {
         crate::metadata_cli::report_mailmap_link(&mailmap);
     }
-    for summary in repo.shortlog_grouped_limited(
+    let paths = pathspecs(&repo, directory, &args.paths)?;
+    let walk = rgit_core::rev_list::RevListOptions {
+        all: args.walk.all,
+        branches: args.walk.branches,
+        tags: args.walk.tags,
+        remotes: args.walk.remotes,
+        first_parent: args.walk.first_parent,
+        merges: args.walk.merges,
+        no_merges: args.walk.no_merges,
+        max_count: args.max_count,
+        skip: args.walk.skip,
+        reverse: args.walk.reverse,
+        paths,
+        ..Default::default()
+    };
+    let filters = if args.walk.since.is_some()
+        || args.walk.until.is_some()
+        || !args.walk.author.is_empty()
+        || !args.walk.grep.is_empty()
+    {
+        Some(rgit_core::history_filter::FilterOptions {
+            author: args
+                .walk
+                .author
+                .iter()
+                .map(|a| Ok(os_bytes(a)?.to_vec()))
+                .collect::<Result<Vec<_>>>()?,
+            grep: args
+                .walk
+                .grep
+                .iter()
+                .map(|g| Ok(os_bytes(g)?.to_vec()))
+                .collect::<Result<Vec<_>>>()?,
+            since: args
+                .walk
+                .since
+                .as_deref()
+                .map(crate::history_cli::history_date)
+                .transpose()?,
+            until: args
+                .walk
+                .until
+                .as_deref()
+                .map(crate::history_cli::history_date)
+                .transpose()?,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+    for summary in repo.shortlog_with_options(
         &crate::metadata_cli::bytes(&args.revisions)?,
         &options,
+        &walk,
+        filters.as_ref(),
         &mailmap,
         &config,
-        args.max_count,
     )? {
         if args.summary {
             write!(out, "{:6}\t", summary.count)?;

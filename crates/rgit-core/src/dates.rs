@@ -27,7 +27,7 @@ pub fn parse_date(date: &str) -> Option<(i64, i32)> {
 /// Accepts raw Unix seconds (`[@]<seconds>`), strict Git internal / ISO 8601 /
 /// RFC 2822 dates, relaxed `YYYY-MM-DD` / `YYYY/MM/DD` / `YYYY-MM-DD HH:MM[:SS]`
 /// forms, and natural/relative phrases (`now`, `today`, `yesterday`,
-/// `last week|month|year`, `N <unit> [... <unit>] ago`, `N.days.ago`).
+/// `last week|month|year`, `N <unit> [... <unit>] [ago]`, `N.days[.ago]`).
 /// Never reads the system wall clock.
 pub fn parse_approxidate_at(value: &str, now: i64) -> Option<i64> {
     let value = value.trim();
@@ -408,8 +408,12 @@ fn parse_relative_at(value: &str, now: i64) -> Option<i64> {
         }
         _ => {}
     }
-    let (&last, prefix) = tokens.split_last()?;
-    if last != "ago" || prefix.is_empty() {
+    let prefix = if tokens.last() == Some(&"ago") {
+        &tokens[..tokens.len() - 1]
+    } else {
+        tokens.as_slice()
+    };
+    if prefix.is_empty() {
         return None;
     }
     let mut current = now;

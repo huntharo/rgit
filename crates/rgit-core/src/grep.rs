@@ -1593,14 +1593,16 @@ impl Pattern {
                 }
                 b'\\' => {
                     let (&escaped, tail) = rest.split_first().ok_or_else(invalid)?;
-                    if matches!(escaped, b'(' | b')' | b'{' | b'}' | b'+' | b'?' | b'|')
-                        || platform_escape(escaped)
-                    {
+                    if matches!(escaped, b'(' | b')' | b'{' | b'}' | b'+' | b'?' | b'|') {
+                        return Ok(Self::Extended(extended::Regex::compile_basic(raw, fold)?));
+                    }
+                    if platform_escape(escaped) {
                         return Err(invalid());
                     }
                     rest = tail;
                     Atom::Byte(normalize(escaped))
                 }
+                b'*' if !atoms.is_empty() => return Err(invalid()),
                 b'[' => parse_class(&mut rest, normalize)?,
                 byte => Atom::Byte(normalize(byte)),
             };
