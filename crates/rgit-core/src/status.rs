@@ -474,7 +474,7 @@ impl Repository {
                         if directory && options.ignored == IgnoredMode::No {
                             Ok(false)
                         } else {
-                            worktree.is_ignored(path, directory)
+                            worktree.ignored_child(path, directory)
                         }
                     };
                     if worktree.ignorecase {
@@ -1075,7 +1075,7 @@ fn record_listing(
             // below an excluded parent. Tracked rows are checked separately
             // and load their own attributes lazily, as with -uno.
             if let Walk::Status(worktree, IgnoredMode::No) = walk
-                && worktree.is_ignored(&child, true)?
+                && worktree.ignored_child(&child, true)?
             {
                 continue;
             }
@@ -1103,7 +1103,7 @@ fn walk_status(
     // On Linux, handing small, cached listings between threads can cost
     // more than the directory reads. Keep APFS batch prefetch independent.
     let lane_limit = if cfg!(target_os = "linux") {
-        (tracked / 2048).min(8)
+        (tracked / 2048).min(2)
     } else {
         8
     };
@@ -1205,10 +1205,14 @@ fn walk_status(
         // Share one parent per sibling group, retaining at most 64 groups.
         // Deeper paths descend from the root with the same no-follow policy.
         let mut pending = vec![(Some(root.clone()), children)];
-        let mut active = Vec::with_capacity(lanes);
+        // Pipeline cached Linux reads instead of synchronizing all readers
+        // after each pair. Replies remain in dispatch order and the number
+        // of in-flight directory handles stays bounded.
+        let window = if cfg!(target_os = "linux") { 16 } else { lanes };
+        let mut active = Vec::with_capacity(window);
         while !pending.is_empty() {
             active.clear();
-            while active.len() < lanes
+            while active.len() < window
                 && let Some((parent, children)) = pending.last_mut()
             {
                 let Some(child) = children.pop() else {
@@ -1226,13 +1230,13 @@ fn walk_status(
                     ),
                     None => (root.clone(), path.clone()),
                 };
-                readers[active.len()]
+                readers[active.len() % lanes]
                     .0
                     .send((held, name))
                     .map_err(|_| failed())?;
                 active.push(child);
             }
-            for (&child, (_, receive)) in active.iter().zip(&readers) {
+            for (&child, (_, receive)) in active.iter().zip(readers.iter().cycle()) {
                 let (held, listing, batch) = receive.recv().map_err(|_| failed())??;
                 #[cfg(target_os = "macos")]
                 if let (Some(apfs), Some(batch)) = (&mut worktree.apfs, batch) {

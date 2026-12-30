@@ -152,6 +152,15 @@ fn status_prunes_only_excluded_parents_and_keeps_tracked_edits() -> Result {
         b"sub/\n!sub/b.txt\nbuild/*\n!build/keep/\n",
     )?;
     fs::create_dir_all(root.join("build/keep"))?;
+    fs::write(root.join(".git/info/exclude"), b"*.tmp\n")?;
+    fs::write(
+        root.join("build/keep/.gitignore"),
+        b"!visible.tmp\nhidden/\n",
+    )?;
+    fs::create_dir(root.join("build/keep/hidden"))?;
+    fs::write(root.join("build/keep/hidden/child"), b"x")?;
+    fs::write(root.join("build/keep/visible.tmp"), b"x")?;
+    fs::write(root.join("build/keep/ignored.tmp"), b"x")?;
     fs::write(root.join("build/keep/visible"), b"x")?;
     fs::write(root.join("sub/b.txt"), b"tracked edit\n")?;
     fs::write(root.join("sub/hidden"), b"y")?;

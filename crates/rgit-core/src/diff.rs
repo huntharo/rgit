@@ -3184,6 +3184,10 @@ impl<'a> WorktreeRead<'a> {
         self.snapshot.is_ignored(path, is_dir)
     }
 
+    pub(crate) fn ignored_child(&self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
+        self.snapshot.ignored_child(path, is_dir)
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn enable_apfs_cache(&mut self, git: &Anchor, modified: std::time::SystemTime) {
         self.apfs = Some(crate::status::apfs::Inspection::new(

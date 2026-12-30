@@ -284,15 +284,13 @@ impl Trust {
                 Err(_) => return Ok(None),
             }
         };
-        let mut ignored = false;
         for (offset, &byte) in directory
             .iter()
             .enumerate()
             .chain([(directory.len(), &b'/')])
         {
             if byte == b'/' && offset != 0 && worktree.is_ignored(&directory[..offset], true)? {
-                ignored = true;
-                break;
+                return Ok(Some(BTreeSet::new()));
             }
         }
         let fold = |path: &[u8]| untracked_key(path, self.ignorecase).into_owned();
@@ -332,10 +330,10 @@ impl Trust {
             false,
             &walk,
             self.ignorecase,
-            ignored,
+            false,
             |key| direct.contains(key),
             |below| tracked.contains(below.strip_suffix(b"/").unwrap_or(below)),
-            |path, is_dir| worktree.is_ignored(path, is_dir),
+            |path, is_dir| worktree.ignored_child(path, is_dir),
         )?;
         Ok(Some(found))
     }
