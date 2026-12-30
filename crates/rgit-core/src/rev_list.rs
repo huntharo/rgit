@@ -2620,7 +2620,7 @@ impl Repository {
             // The count path admitted this walk only after checking that
             // replacements are empty. Coverage tests physical IDs only.
             let db = self.inner.raw_object_database()?;
-            if !db.covers_graph_positions(graph, &visited.set_positions())? {
+            if !graph.covered(&db, &visited.set_positions())? {
                 return Ok(None);
             }
         }
@@ -2848,10 +2848,14 @@ impl Repository {
                 None
             };
             let bloom_keys = specs.as_ref().and_then(bloom_path_keys);
-            let loaded = WalkGraph::open_query(
+            let loaded = WalkGraph::open_listing(
                 &objects,
                 self.object_hash(),
                 bloom_keys.as_deref().unwrap_or_default(),
+                options.paths.is_empty()
+                    && options.max_count.is_some_and(|n| n >= 32_768)
+                    && !options.no_walk
+                    && filter.is_none(),
             );
             let graph = match loaded {
                 Ok(Some(graph)) => graph,
@@ -3027,7 +3031,7 @@ impl Repository {
                 // The walk enters the file at its two ends. A row that
                 // disagrees with its commit leaves the answer to the walk
                 // below, which reports it.
-                let mut entered = db.covers_graph_positions(&walk.graph, &named)?;
+                let mut entered = walk.graph.covered(&db, &named)?;
                 for pos in [left, right] {
                     if entered {
                         let (kind, data) = walk.objects.read(walk.graph.id(pos).into())?;
@@ -3696,9 +3700,7 @@ impl Repository {
                 }
                 walk.check_row(pos, &data)?;
             }
-        } else if walk.rows != 0
-            && !db.covers_graph_positions(&walk.graph, &walk.visited.set_positions())?
-        {
+        } else if walk.rows != 0 && !walk.graph.covered(&db, &walk.visited.set_positions())? {
             return Err(Error::Other(Box::new(StaleGraph)));
         }
         if !options.include_parents {
@@ -3905,6 +3907,64 @@ mod tests {
         eprintln!("MIDX bitmap words combined at n, 2n and 4n commits: {work:?}");
         for pair in work.windows(2) {
             assert!(pair[1] * 2 <= pair[0] * 5, "{work:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn alternate_walk_checks_coverage_without_decoding_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::maintenance::{CommitGraphOptions, SplitStrategy};
+        for size in [32, 320] {
+            let dir = tempfile::tempdir()?;
+            let (source, ids) = merge_chain(dir.path(), size)?;
+            let run = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+                let output = Command::new("git")
+                    .current_dir(dir.path())
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env("GIT_CONFIG_GLOBAL", dir.path().join("no-global-config"))
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(args)
+                    .output()?;
+                assert!(output.status.success(), "{output:?}");
+                Ok(())
+            };
+            run(&["repack", "-ad"])?;
+            run(&["clone", "-q", "--shared", "--bare", ".", "borrow.git"])?;
+            let repo = Repository::discover(dir.path().join("borrow.git"))?;
+            let walk = || -> Result<usize, Box<dyn std::error::Error>> {
+                COMMITS_DECODED.set(0);
+                let list = repo.rev_list(
+                    &[BStr::new(b"main")],
+                    &RevListOptions {
+                        max_count: Some(size / 2),
+                        ..Default::default()
+                    },
+                    GraphLimits::default(),
+                )?;
+                assert!(
+                    list.commits
+                        .iter()
+                        .map(|c| c.id)
+                        .eq(ids.iter().rev().copied().take(size / 2))
+                );
+                Ok(COMMITS_DECODED.get())
+            };
+            assert!(walk()? >= size / 2);
+            source.write_commit_graph()?;
+            assert_eq!(walk()?, 0);
+            let path = dir.path().join(".git/objects/info/commit-graph");
+            let local = dir.path().join("borrow.git/objects/info/commit-graph");
+            std::fs::write(&local, b"broken")?;
+            assert!(walk()? >= size / 2, "corrupt local graph was bypassed");
+            std::fs::remove_file(local)?;
+            std::fs::remove_file(path)?;
+            source.write_commit_graph_with(&CommitGraphOptions {
+                split: Some(SplitStrategy::NoMerge),
+                ..Default::default()
+            })?;
+            assert_eq!(walk()?, 0);
         }
         Ok(())
     }

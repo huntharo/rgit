@@ -805,11 +805,7 @@ impl crate::Repository {
                 }
             }
         }
-        if !self
-            .inner
-            .object_database()?
-            .covers_graph_positions(rows, &named)?
-        {
+        if !rows.covered(&self.inner.object_database()?, &named)? {
             return Ok(None);
         }
         if options.reverse {

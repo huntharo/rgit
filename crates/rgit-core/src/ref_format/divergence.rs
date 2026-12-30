@@ -181,11 +181,7 @@ impl crate::Repository {
             }
             if valid {
                 let (result, visited) = walk(&graph, &starts, rows.len())?;
-                if self
-                    .inner
-                    .object_database()?
-                    .covers_graph_positions(&rows, &visited)?
-                {
+                if rows.covered(&self.inner.object_database()?, &visited)? {
                     return Ok(result);
                 }
             }

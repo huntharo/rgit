@@ -386,10 +386,7 @@ impl crate::Repository {
             // Checked the entry and every shown commit against its row.
             // Passed line-history rows require no object probe (ADR 0002).
             if line.is_none()
-                && !self
-                    .inner
-                    .object_database()?
-                    .covers_graph_positions(&rows, &walker.visited_rows())?
+                && !rows.covered(&self.inner.object_database()?, &walker.visited_rows())?
             {
                 return Ok(None);
             }

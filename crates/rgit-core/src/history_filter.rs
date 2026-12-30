@@ -2878,7 +2878,7 @@ impl Repository {
             }
         } else if !starts.is_empty() {
             let db = self.inner.object_database()?;
-            if !db.covers_graph_positions(rows, &starts)? {
+            if !rows.covered(&db, &starts)? {
                 return Ok(None);
             }
         }

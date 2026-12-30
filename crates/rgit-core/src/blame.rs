@@ -829,11 +829,7 @@ impl<'a> ReverseChildren<'a> {
         }
         let mut visited = seen.set_positions();
         visited.truncate(visited.partition_point(|&p| (p as usize) < rows.len()));
-        if !repo
-            .inner
-            .object_database()?
-            .covers_graph_positions(rows, &visited)?
-        {
+        if !rows.covered(&repo.inner.object_database()?, &visited)? {
             return Ok(None);
         }
         if !seen.contains(bottom) {
