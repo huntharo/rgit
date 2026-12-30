@@ -446,3 +446,53 @@ fn pwr1174_cli_checkout_progress_and_no_progress() -> Result {
     assert_eq!(head.trim(), "main");
     Ok(())
 }
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn checkout_recovery_matches_physical_bytes_and_mode() -> Result {
+    use crate::checkout_index_refs_geometric::native;
+    use std::os::unix::fs::PermissionsExt;
+
+    for hash in ["sha1", "sha256"] {
+        for crlf in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            git(root, &["init", "-qb", "main", "--object-format", hash])?;
+            git(root, &["config", "core.filemode", "false"])?;
+            let file = root.join("file");
+            if crlf {
+                fs::write(root.join(".gitattributes"), b"file text eol=crlf\n")?;
+            }
+            fs::write(&file, b"base\n")?;
+            commit(root, "base")?;
+            git(root, &["checkout", "-qb", "side"])?;
+            fs::write(&file, b"side\n")?;
+            commit(root, "side")?;
+            git(root, &["checkout", "-q", "main"])?;
+            if !crlf {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+            }
+            let before = fs::read(&file)?;
+            assert_eq!(before, if crlf { &b"base\r\n"[..] } else { b"base\n" });
+            let interrupted = native(root)
+                .args(["checkout", "side"])
+                .env("RGIT_FAILPOINT", "checkout.journal-published:error")
+                .output()?;
+            assert_eq!(interrupted.status.code(), Some(128), "{interrupted:?}");
+            let journal = root.join(".git/checkout-projection.rgit");
+            assert!(journal.exists());
+            assert_eq!(fs::read(&file)?, before);
+
+            let retry = native(root).args(["checkout", "side"]).output()?;
+            assert!(retry.status.success(), "{hash} crlf={crlf}: {retry:?}");
+            assert!(!journal.exists());
+            assert_eq!(
+                fs::read(file)?,
+                if crlf { &b"side\r\n"[..] } else { b"side\n" }
+            );
+            assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}

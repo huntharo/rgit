@@ -211,6 +211,13 @@
       "rust_symbol": "crates/rgit-cli/tests/wave16_sparse_worktree_shallow.rs::pwr1174_cli_checkout_progress_and_no_progress",
       "notes": "PWR-1174"
     },
+    "REQ-PARITY-1631": {
+      "statement": "An interrupted checkout can retry from the original physical worktree image despite line-ending conversion or an ignored executable bit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_sparse_worktree_shallow.rs::checkout_recovery_matches_physical_bytes_and_mode",
+      "notes": "PWR-1186"
+    },
     "REQ-PARITY-1301": {
       "statement": "A bounded topological page visits only the necessary prefix and limits tree reads across growing gaps.",
       "tier": "os_oracle",

@@ -2766,24 +2766,19 @@ impl Checkout {
         self.filter_attributes
     }
 
-    /// If `confirm(wt)` already proved `path` on disk equals an unmodified
-    /// regular ODB blob (not smudged, not diverged, not missing), return that
-    /// verified `Leaf` so the recovery journal does not re-read, re-hash, and
-    /// re-install thousands of already-durable packed blobs.
+    /// Reuse a blob only when the journal's physical preimage matches it.
+    /// A clean comparison can normalize line endings or ignore mode changes.
     pub(super) fn clean_verified_regular(&self, path: &[u8]) -> Option<Leaf> {
         let expected = self.clean.get(path)?;
-        if expected.smudged
-            || expected.diverged
-            || expected.is_symlink()
-            || expected.clean_worktree.is_none()
-        {
+        let (raw, _) = expected.clean_worktree?;
+        if expected.smudged || expected.diverged || raw != expected.leaf.oid {
             return None;
         }
-        let observed = self.observed.get(path)?.as_ref()?;
-        if !matches!(observed.kind, Kind::File { .. }) {
+        let Kind::File { executable } = self.observed.get(path)?.as_ref()?.kind else {
             return None;
-        }
-        Some(expected.leaf)
+        };
+        let mode = if executable { 0o100755 } else { 0o100644 };
+        (mode == expected.leaf.mode).then_some(expected.leaf)
     }
 
     pub(super) fn smudged(&self, path: &[u8]) -> Result<Option<Vec<u8>>, Error> {
