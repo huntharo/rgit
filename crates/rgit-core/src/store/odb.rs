@@ -1256,6 +1256,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             });
         }
         Some(Catalog {
+            open_limit: c.open_limit,
+            recent: Default::default(),
             pack_dir: c.pack_dir.clone(),
             hash: c.hash,
             midx: Vec::new(),
@@ -2450,6 +2452,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     ..Default::default()
                 };
                 session.catalog = Some(Some(Catalog {
+                    open_limit: c.open_limit,
+                    recent: c.recent.clone(),
                     pack_dir: c.pack_dir.clone(),
                     hash: c.hash,
                     midx: Vec::new(),
@@ -2991,6 +2995,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             rows: std::ops::Range<usize>,
         }
         let slots = catalog.slots.len();
+        // The parallel checksum queue borrows every pack simultaneously.
+        if slots > catalog.open_limit {
+            return Ok((0..slots).collect());
+        }
         let mut bytes = 0;
         let mut count = 0;
         for slot in 0..slots {
@@ -5076,7 +5084,15 @@ fn reader_budget(limit: usize, slots: usize) -> usize {
         .max(1)
 }
 
+// Allow multiple simultaneous catalogs, positional indexes, workers and
+// transient file/ref locks even at a low RLIMIT_NOFILE.
+fn open_pack_budget() -> usize {
+    (crate::fsx::descriptor_limit() / 8).clamp(1, PACK_LIMIT)
+}
+
 struct Catalog {
+    open_limit: usize,
+    recent: std::collections::VecDeque<usize>,
     // Physical offsets are valid only for this catalog generation.
     headers: HashMap<(usize, u64), ResolvedHeader>,
     header_stream: Option<zlib_rs::Inflate>,
@@ -5141,6 +5157,8 @@ impl Catalog {
 
     fn single_pack(anchor: &Anchor, hash: HashKind, index: Arc<Index>, pack: Pack) -> Self {
         Self {
+            open_limit: 1,
+            recent: Default::default(),
             pack_dir: anchor.clone(),
             hash,
             midx: Vec::new(),
@@ -5212,7 +5230,7 @@ impl Catalog {
         // the base. Keep those positional too, so opening a single tip
         // need not build a reverse map and fault in MiB-sized windows.
         let index_threshold = if large_midx { 256 * 1024 } else { THRESHOLD };
-        for slot in &mut catalog.slots {
+        for slot in catalog.slots.iter_mut().take(catalog.open_limit) {
             if catalog
                 .pack_dir
                 .lstat(&slot.idx_name)?
@@ -5329,6 +5347,8 @@ impl Catalog {
             return Err(Error::Limit("pack count"));
         }
         Ok(Some(Self {
+            open_limit: open_pack_budget(),
+            recent: Default::default(),
             pack_dir,
             hash,
             midx,
@@ -5644,6 +5664,16 @@ impl Catalog {
     }
 
     fn open_pack(&mut self, slot: usize) -> Result<&mut Pack, CatalogError> {
+        if self.slots.len() > self.open_limit && self.recent.back() != Some(&slot) {
+            if let Some(pos) = self.recent.iter().position(|&i| i == slot) {
+                self.recent.remove(pos);
+            } else if self.recent.len() == self.open_limit
+                && let Some(old) = self.recent.pop_front()
+            {
+                self.slots[old].pack = None;
+            }
+            self.recent.push_back(slot);
+        }
         let slot = self
             .slots
             .get_mut(slot)
@@ -5661,6 +5691,10 @@ impl Catalog {
             );
             slot.pack = Some(match pack {
                 Ok(mut pack) => {
+                    // Catalog verification never vouches for a replacement handle.
+                    if self.verified {
+                        pack.verify()?;
+                    }
                     if self.bulk_transfer {
                         pack.scattered_reads();
                     } else if self.long_walk {

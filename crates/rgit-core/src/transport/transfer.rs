@@ -926,6 +926,7 @@ fn fetch_with_heads(
         &mut peer,
         &root,
         Receive {
+            private_clone: false,
             refs,
             optional_tags,
             updates,
@@ -2503,6 +2504,7 @@ pub fn clone_with_mode(
         &mut peer,
         &root,
         Receive {
+            private_clone: true,
             refs,
             optional_tags,
             updates,
@@ -2603,7 +2605,9 @@ pub fn clone_with_mode(
         let fresh = Repository::discover_history(&path)?;
         let populated = if mode.sparse {
             false
-        } else if filter.is_none() && matches!(clone.ref_format, RefFormat::Files) {
+        } else if matches!(clone.ref_format, RefFormat::Files) {
+            // prepare_checkout has materialized the complete tip for
+            // filtered clones too. Use the descriptor-bounded fresh checkout.
             LocalRepository::discover(&path)?.checkout_fresh_clone(&fresh, head)?
         } else {
             write::checkout_gitlink_clone(&fresh, head)?
@@ -2628,6 +2632,7 @@ pub fn clone_with_mode(
 }
 
 struct Receive<'a> {
+    private_clone: bool,
     refs: Vec<&'a RemoteRef>,
     optional_tags: Vec<&'a RemoteRef>,
     updates: BTreeMap<Vec<u8>, RefEdit>,
@@ -2646,6 +2651,44 @@ enum CopyPack {
     Wanted,
 }
 
+struct Publication<'a> {
+    repo: &'a Repository,
+    protect_head: bool,
+    private_files: bool,
+    cancel: &'a super::Cancellation,
+}
+
+impl Publication<'_> {
+    // A private clone is published by one final directory rename. Keep
+    // ref locks bounded inside it, installing the pack exactly once under
+    // the first locks. Never split an existing repository's transaction.
+    fn publish(
+        &self,
+        updates: &[RefEdit],
+        log: Option<&write::TransportLog>,
+        install: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let Self {
+            repo,
+            protect_head,
+            private_files,
+            cancel,
+        } = *self;
+        let limit = (crate::fsx::descriptor_limit() / 4).clamp(1, 256);
+        let split = if private_files {
+            updates.len().min(limit)
+        } else {
+            updates.len()
+        };
+        let (first, rest) = updates.split_at(split);
+        repo.publish_transport_refs_logged(first, protect_head, log, install)?;
+        for batch in rest.chunks(limit) {
+            repo.publish_transport_refs(batch, false, || cancel.check())?;
+        }
+        Ok(())
+    }
+}
+
 fn receive(
     repo: &Repository,
     peer: &mut Peer<'_>,
@@ -2660,6 +2703,12 @@ fn receive(
             .updates
             .keys()
             .any(|name| name.starts_with(b"refs/heads/"));
+    let publication = Publication {
+        repo,
+        protect_head,
+        cancel,
+        private_files: plan.private_clone && !repo.inner.format().reftable,
+    };
     let common = repo.inner.shared();
     let previous = shallow::read(repo, common)?;
     if let Peer::Bundle(_, header, _) = &*peer {
@@ -2816,7 +2865,7 @@ fn receive(
             return Ok(changes);
         }
         let updates: Vec<_> = plan.updates.into_values().collect();
-        repo.publish_transport_refs_logged(&updates, protect_head, log.as_ref(), || {
+        publication.publish(&updates, log.as_ref(), || {
             cancel.check()?;
             if let Some((filter, remote)) = plan.filter {
                 promisor::install_config(repo, remote, filter)?;
@@ -3012,7 +3061,7 @@ fn receive(
     }
     let staged = shallow::Change::stage(repo, common, &previous, first)?;
     let updates: Vec<_> = plan.updates.into_values().collect();
-    repo.publish_transport_refs_logged(&updates, protect_head, log.as_ref(), || {
+    publication.publish(&updates, log.as_ref(), || {
         cancel.check()?;
         if let Some((filter, remote)) = plan.filter {
             promisor::install_config(repo, remote, filter)?;
@@ -3253,6 +3302,7 @@ pub(crate) fn clone_submodule(
         &mut peer,
         &root,
         Receive {
+            private_clone: false,
             refs: required,
             optional_tags: Vec::new(),
             updates,
@@ -3352,6 +3402,7 @@ pub(crate) fn fetch_submodule(
         &mut peer,
         &root,
         Receive {
+            private_clone: false,
             refs: vec![selected],
             optional_tags: Vec::new(),
             updates,
