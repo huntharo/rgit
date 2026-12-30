@@ -339,13 +339,17 @@ impl TreeChanges {
     pub(crate) fn new(repo: &Repository) -> Result<Self, Error> {
         let mut objects = InspectionObjects::new(repo, &repo.common_anchor()?)?;
         objects.expect_long_walk();
-        Ok(Self {
+        Ok(Self::with_reader(objects))
+    }
+
+    pub(crate) fn with_reader(objects: InspectionObjects) -> Self {
+        Self {
             objects,
             tree_rows: 0,
             memo: PathMemo::default(),
             origins: OriginMemo::default(),
             recent: RecentTrees::default(),
-        })
+        }
     }
 
     #[cfg(test)]

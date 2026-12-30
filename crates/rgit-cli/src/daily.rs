@@ -200,54 +200,72 @@ impl Log {
         let mut combined = CombinedHistory::new(repo);
         let mut ids = repo.abbreviations(self.pretty.abbrev())?;
         let null = ObjectId::null(repo.object_hash());
-        for entry in history {
-            let merge = entry.display_parents.len() > 1;
-            let mut raw = Vec::new();
-            if merge && (self.search_display.cc || self.search_display.full_combined) {
-                let rows = combined.rows(entry, selection)?;
-                entry.diff.combined = Some(Vec::new());
-                for row in rows {
-                    raw.extend(std::iter::repeat_n(b':', entry.display_parents.len()));
-                    let versions = row.parents.iter().chain([&row.result]);
-                    for version in versions.clone() {
-                        write!(raw, "{:06o} ", version.as_ref().map_or(0, |v| v.mode))?;
+        // Keep octopus merges on their general path without forcing all
+        // neighboring two-parent merges through it too.
+        for page in history
+            .chunk_by_mut(|a, b| a.display_parents.len() == b.display_parents.len())
+            .flat_map(|run| run.chunks_mut(256))
+        {
+            let mut pairs = if self.search_display.cc || self.search_display.full_combined {
+                combined
+                    .pairs(page, selection)?
+                    .unwrap_or_default()
+                    .into_iter()
+            } else {
+                Vec::new().into_iter()
+            };
+            for entry in page {
+                let merge = entry.display_parents.len() > 1;
+                let mut raw = Vec::new();
+                if merge && (self.search_display.cc || self.search_display.full_combined) {
+                    let rows = match pairs.next() {
+                        Some(rows) => rows,
+                        None => combined.rows(entry, selection)?,
+                    };
+                    entry.diff.combined = Some(Vec::new());
+                    for row in rows {
+                        raw.extend(std::iter::repeat_n(b':', entry.display_parents.len()));
+                        let versions = row.parents.iter().chain([&row.result]);
+                        for version in versions.clone() {
+                            write!(raw, "{:06o} ", version.as_ref().map_or(0, |v| v.mode))?;
+                        }
+                        for version in versions {
+                            let id = version.as_ref().map_or(null, |v| v.id);
+                            write!(raw, "{} ", ids.diff_id(id)?)?;
+                        }
+                        raw.extend(row.statuses());
+                        raw.push(b'\t');
+                        crate::write_entry_path(&mut raw, row.path(), false, false)?;
                     }
-                    for version in versions {
-                        let id = version.as_ref().map_or(null, |v| v.id);
-                        write!(raw, "{} ", ids.diff_id(id)?)?;
+                } else if !merge || first_parent || self.search_display.split_merges {
+                    let reports = repo.show_diff_sections(
+                        entry,
+                        selection,
+                        first_parent || !merge,
+                        Default::default(),
+                        true,
+                    )?;
+                    for report in reports {
+                        if report.diff.from_parent == entry.diff.from_parent {
+                            crate::diff_cli::write_raw(
+                                &mut raw,
+                                &report.raw,
+                                (repo.object_hash(), self.pretty.abbrev()),
+                                Some(repo),
+                                true,
+                                false,
+                                false,
+                            )?;
+                        }
                     }
-                    raw.extend(row.statuses());
-                    raw.push(b'\t');
-                    crate::write_entry_path(&mut raw, row.path(), false, false)?;
                 }
-            } else if !merge || first_parent || self.search_display.split_merges {
-                let reports = repo.show_diff_sections(
-                    entry,
-                    selection,
-                    first_parent || !merge,
-                    Default::default(),
-                    true,
-                )?;
-                for report in reports {
-                    if report.diff.from_parent == entry.diff.from_parent {
-                        crate::diff_cli::write_raw(
-                            &mut raw,
-                            &report.raw,
-                            (repo.object_hash(), self.pretty.abbrev()),
-                            Some(repo),
-                            true,
-                            false,
-                            false,
-                        )?;
-                    }
+                entry.files.clear();
+                if !entry.diff.patch.is_empty() && !raw.is_empty() {
+                    raw.push(b'\n');
                 }
+                raw.append(&mut entry.diff.patch);
+                entry.diff.patch = raw;
             }
-            entry.files.clear();
-            if !entry.diff.patch.is_empty() && !raw.is_empty() {
-                raw.push(b'\n');
-            }
-            raw.append(&mut entry.diff.patch);
-            entry.diff.patch = raw;
         }
         Ok(())
     }
