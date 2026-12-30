@@ -294,6 +294,17 @@ impl<W: Write> PackWriter<W> {
         Ok((start, self.emit_parts(&[], &record)?, 0))
     }
 
+    pub(crate) fn emit_full_object(
+        &mut self,
+        id: Oid,
+        object: &Object,
+    ) -> Result<(u64, u32, u8), Error> {
+        crate::store::count_work(|work| work.packed_objects += 1);
+        let (start, crc, depth) = self.emit_base(object)?;
+        self.planned_entries.push((id, start, crc));
+        Ok((start, crc, depth))
+    }
+
     /// Emit a checked record. Dense repacks can collect the resulting index
     /// in OID order instead of updating a tree in random physical order.
     pub(in crate::store) fn emit_reused(
@@ -357,6 +368,52 @@ impl<W: Write> PackWriter<W> {
         let crc = self.emit_parts(&header, zlib_payload)?;
         self.planned_entries.push((id, start, crc));
         Ok(start)
+    }
+
+    /// Emit a pre-verified raw pack record (full base or delta) directly,
+    /// rewriting the delta header when `offset_deltas` or relative distance
+    /// differs from the source pack. Returns `(offset, crc, depth)` when
+    /// emitted, or `None` if a delta base exceeded `max_depth`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_raw_verified(
+        &mut self,
+        id: Oid,
+        kind: Kind,
+        raw_size: usize,
+        source_offset: u64,
+        raw_bytes: &[u8],
+        data_offset: usize,
+        base: Option<(Oid, u64, u8)>,
+    ) -> Result<Option<(u64, u32, u8)>, Error> {
+        crate::store::count_work(|work| work.packed_objects += 1);
+        let start = self.offset;
+        if matches!(kind, Kind::Object(_)) {
+            let crc = self.emit_parts(&[], raw_bytes)?;
+            self.planned_entries.push((id, start, crc));
+            return Ok(Some((start, crc, 0)));
+        }
+        let Some((base_id, base_offset, depth)) = base.filter(|&(_, _, d)| d < self.max_depth)
+        else {
+            return Ok(None);
+        };
+        let crc = if matches!(kind, Kind::Reference(_))
+            || self.offset_deltas
+                && matches!(kind, Kind::Offset(source) if source_offset - source == self.offset - base_offset)
+        {
+            self.emit_parts(&[], raw_bytes)?
+        } else {
+            let mut header = Vec::with_capacity(48);
+            if self.offset_deltas {
+                object_header(&mut header, 6, raw_size);
+                offset_bytes(&mut header, self.offset - base_offset);
+            } else {
+                object_header(&mut header, 7, raw_size);
+                header.extend_from_slice(base_id.as_bytes());
+            }
+            self.emit_parts(&header, &raw_bytes[data_offset..])?
+        };
+        self.planned_entries.push((id, start, crc));
+        Ok(Some((start, crc, depth + 1)))
     }
 
     /// Emit a pre-compressed non-delta base record by streaming its verified zlib

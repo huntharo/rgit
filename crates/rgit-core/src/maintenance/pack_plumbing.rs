@@ -130,6 +130,7 @@ type PathGroups = BTreeMap<Oid, (u32, u32)>;
 enum Selection {
     Ids(BTreeSet<Oid>, PathGroups),
     Indexed(Box<LocalPack>, Vec<u8>),
+    SparseRange(PackRoots),
 }
 
 /// Listed objects whose path is kept to group delta candidates. Later
@@ -148,6 +149,7 @@ pub(crate) struct Spool<'a> {
     file: Option<Box<StagedFile<'a>>>,
     bytes: Vec<u8>,
     len: u64,
+    memory_limit: usize,
 }
 
 struct StagedFile<'a> {
@@ -174,11 +176,19 @@ impl<'a> StagedFile<'a> {
 
 impl<'a> Spool<'a> {
     pub(crate) fn new(temp: &'a std::cell::OnceCell<Anchor>) -> Self {
+        Self::with_memory_limit(temp, 4 * 1024 * 1024)
+    }
+
+    pub(crate) fn with_memory_limit(
+        temp: &'a std::cell::OnceCell<Anchor>,
+        memory_limit: usize,
+    ) -> Self {
         Self {
             temp,
             file: None,
             bytes: Vec::new(),
             len: 0,
+            memory_limit,
         }
     }
 
@@ -211,7 +221,7 @@ impl<'a> Spool<'a> {
 
 impl Write for Spool<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.file.is_none() && data.len() > 4 * 1024 * 1024 - self.bytes.len() {
+        if self.file.is_none() && data.len() > self.memory_limit.saturating_sub(self.bytes.len()) {
             let root = Anchor::open(&std::env::temp_dir(), Root::ExplicitDiff)
                 .map_err(io::Error::other)?;
             let mut file =
@@ -733,7 +743,7 @@ impl Repository {
             // REQ-PERF-965: no bytes of a failed source verification may
             // escape to a caller, including when a later pack is corrupt.
             let temp = std::cell::OnceCell::new();
-            let mut stream = Spool::new(&temp);
+            let mut stream = Spool::with_memory_limit(&temp, 24 * 1024 * 1024);
             self.encode_pack(
                 input,
                 options,
@@ -832,6 +842,28 @@ impl Repository {
                         mtimes: None,
                         reverse: result.reverse,
                     }));
+                }
+                Selection::SparseRange(roots) => {
+                    if let Some(encoded) = self.pack_sparse_range(
+                        &roots,
+                        &options,
+                        non_empty,
+                        output,
+                        records_end,
+                        compression,
+                        build_index,
+                    )? {
+                        return Ok(encoded);
+                    }
+                    match self.list_pack_ids(&revisions, &options)? {
+                        Selection::Ids(ids, listed) => {
+                            groups = listed;
+                            (ids, None)
+                        }
+                        Selection::Indexed(..) | Selection::SparseRange(..) => {
+                            return Err(store::Error::Malformed("unexpected pack selection").into());
+                        }
+                    }
                 }
             }
         } else {
@@ -993,6 +1025,15 @@ impl Repository {
         }
         let (stream, _, entries) = writer.finish()?;
         let id = stream.finish()?;
+        if !build_index {
+            return Ok(Some(EncodedPack {
+                id: id.into(),
+                data: Vec::new(),
+                index: Vec::new(),
+                mtimes: None,
+                reverse: None,
+            }));
+        }
         let index = encode_index_with_limit(id, &entries, options.offset_limit)?;
         let mtimes = cruft_mtimes
             .as_ref()
@@ -1148,10 +1189,10 @@ impl Repository {
         if (options.filter.is_none() || omit_blobs)
             && options.missing == MissingAction::Error
             && let Some(roots) = self.pack_roots(revisions, options.all)?
-            && (!omit_blobs || roots.negative.is_empty())
         {
             let db = self.inner.object_database()?;
             let bitmap = if !options.no_bitmap
+                && (!omit_blobs || roots.negative.is_empty())
                 && let Some(files) =
                     store::bitmap::BitmapFiles::open(&self.common_anchor()?.sub(b"objects")?)?
                 && let Some(store::bitmap::Answer::Objects(objects)) = files.query(
@@ -1166,8 +1207,12 @@ impl Repository {
                 None
             };
             // A complete indexed pack can keep both the walk and the output
-            // index in ordinal space. Respect every option that changes reuse.
-            if !options.incremental
+            // index in ordinal space when packing full history or bitmap output.
+            // Negative ranges (`HEAD ^HEAD~50`) avoid scanning every record
+            // header of a multi-million-object pack and instead use the unified
+            // single-session sparse range packer below.
+            if (roots.negative.is_empty() || bitmap.is_some())
+                && !options.incremental
                 && !options.delta_islands
                 && !options.include_tag
                 && !options.thin
@@ -1192,8 +1237,14 @@ impl Repository {
                 ));
             }
             if !roots.negative.is_empty() {
-                // Without an ordinal index the revision walker already tracks
-                // boundary parents and explicit negative tree/blob roots.
+                if !options.incremental
+                    && !options.delta_islands
+                    && !options.include_tag
+                    && !options.thin
+                    && !options.no_reuse_object
+                {
+                    return Ok(Selection::SparseRange(roots));
+                }
                 return self.list_pack_ids(revisions, options);
             }
             // The listing API materializes paths and reads blob contents.
@@ -1231,6 +1282,681 @@ impl Repository {
             return Ok(Selection::Ids(selected, PathGroups::new()));
         }
         self.list_pack_ids(revisions, options)
+    }
+
+    /// Unified single-session sparse range packer for `pack-objects --revs`
+    /// with negative roots (both unfiltered and `--filter=blob:none`).
+    ///
+    /// Returns `Ok(None)` to fall back to `list_pack_ids` when commit
+    /// timestamps are non-monotonic without a commit-graph.
+    #[allow(clippy::too_many_arguments)]
+    fn pack_sparse_range(
+        &self,
+        roots: &PackRoots,
+        options: &PackOptions,
+        non_empty: bool,
+        output: &mut dyn Write,
+        records_end: u64,
+        compression: u8,
+        build_index: bool,
+    ) -> Result<Option<Option<EncodedPack>>, Error> {
+        use std::collections::{BinaryHeap, HashSet};
+
+        let hash = self.object_hash();
+        let omit_blobs = matches!(options.filter, Some(ObjectFilter::BlobNone));
+        let db = self.inner.object_database()?;
+        let mut read = ReadSession::new(&db);
+        let mut batch_ctx = store::odb::BatchPackContext::new();
+        let objects_anchor = self.common_anchor()?.sub(b"objects")?;
+        let graph = store::commit_graph::WalkGraph::open_query(&objects_anchor, hash, &[])?;
+
+        let mut pos_tags: HashSet<ObjectId> = HashSet::new();
+        let mut neg_tags: HashSet<ObjectId> = HashSet::new();
+        let mut pos_trees: Vec<Oid> = Vec::new();
+        let mut neg_trees: Vec<Oid> = Vec::new();
+        let mut pos_blobs: HashSet<ObjectId> = HashSet::new();
+        let mut neg_blobs: HashSet<ObjectId> = HashSet::new();
+        let mut pos_commit_roots: Vec<Oid> = Vec::new();
+        let mut neg_commit_roots: Vec<Oid> = Vec::new();
+
+        // Classify roots (peeling annotated tags while retaining tag OIDs).
+        for (list, is_neg) in [(&roots.negative, true), (&roots.positive, false)] {
+            for &root in list {
+                let mut cur = root;
+                let mut depth = 0usize;
+                loop {
+                    if let Some(g) = &graph
+                        && g.position(cur).is_some()
+                    {
+                        if is_neg {
+                            neg_commit_roots.push(cur);
+                        } else {
+                            pos_commit_roots.push(cur);
+                        }
+                        break;
+                    }
+                    let obj = read.read_arc(cur)?;
+                    store::count_work(|w| match obj.kind {
+                        ObjectKind::Commit | ObjectKind::Tag => w.odb_frontier_visits += 1,
+                        _ => {}
+                    });
+                    match obj.kind {
+                        ObjectKind::Commit => {
+                            if is_neg {
+                                neg_commit_roots.push(cur);
+                            } else {
+                                pos_commit_roots.push(cur);
+                            }
+                            break;
+                        }
+                        ObjectKind::Tree => {
+                            if is_neg {
+                                neg_trees.push(cur);
+                            } else {
+                                pos_trees.push(cur);
+                            }
+                            break;
+                        }
+                        ObjectKind::Blob => {
+                            if is_neg {
+                                neg_blobs.insert(cur.into());
+                            } else {
+                                pos_blobs.insert(cur.into());
+                            }
+                            break;
+                        }
+                        ObjectKind::Tag => {
+                            if is_neg {
+                                neg_tags.insert(cur.into());
+                            } else if !neg_tags.contains(&cur.into()) {
+                                pos_tags.insert(cur.into());
+                            }
+                            depth += 1;
+                            if depth > 64 {
+                                return Err(store::Error::Limit("tag peel depth").into());
+                            }
+                            let target = links(hash, &obj)
+                                .map_err(boxed)?
+                                .first()
+                                .ok_or(store::Error::Malformed("missing tag target"))?
+                                .0;
+                            cur = target;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(g) = &graph {
+            g.check_query()?;
+        }
+
+        // Priority-queue commit range walk. When `WalkGraph` covers all commit
+        // roots, walk directly in commit-graph ordinal space (`pos: usize`) to
+        // avoid re-searching the OID table for every parent commit; otherwise
+        // walk ODB commits and fall back to `list_pack_ids` on timestamp
+        // inversions.
+        let graph_roots = graph.as_ref().and_then(|g| {
+            let mut neg_pos = Vec::with_capacity(neg_commit_roots.len());
+            for &oid in &neg_commit_roots {
+                neg_pos.push(g.position(oid)?);
+            }
+            let mut pos_pos = Vec::with_capacity(pos_commit_roots.len());
+            for &oid in &pos_commit_roots {
+                pos_pos.push(g.position(oid)?);
+            }
+            Some((g, neg_pos, pos_pos))
+        });
+
+        let mut positive_commits: Vec<Oid> = Vec::new();
+        if let Some((g, neg_pos, pos_pos)) = graph_roots {
+            let mut state: HashMap<u32, u8> = HashMap::new();
+            let mut heap: BinaryHeap<(u64, bool, u32)> = BinaryHeap::new();
+            let mut pos_in_heap = 0usize;
+            for &p in &neg_pos {
+                let key = g.rank(p)?;
+                if state.insert(p, 2).is_none() {
+                    heap.push((key, true, p));
+                }
+            }
+            for &p in &pos_pos {
+                if state.contains_key(&p) {
+                    continue;
+                }
+                let key = g.rank(p)?;
+                state.insert(p, 1);
+                pos_in_heap += 1;
+                heap.push((key, false, p));
+            }
+            let mut expanded_pos: Vec<u32> = Vec::new();
+            while pos_in_heap > 0
+                && let Some((_, is_neg_entry, pos)) = heap.pop()
+            {
+                let cur = state.get(&pos).copied().unwrap_or(0);
+                if !is_neg_entry {
+                    if cur != 1 {
+                        continue;
+                    }
+                    pos_in_heap -= 1;
+                    expanded_pos.push(pos);
+                } else if cur != 2 {
+                    continue;
+                }
+                for &parent in &*g.parents(pos) {
+                    if cur == 2 {
+                        match state.get(&parent).copied() {
+                            Some(2) => {}
+                            Some(1) => {
+                                let p_key = g.rank(parent)?;
+                                state.insert(parent, 2);
+                                pos_in_heap -= 1;
+                                heap.push((p_key, true, parent));
+                            }
+                            _ => {
+                                let p_key = g.rank(parent)?;
+                                state.insert(parent, 2);
+                                heap.push((p_key, true, parent));
+                            }
+                        }
+                    } else if let std::collections::hash_map::Entry::Vacant(entry) =
+                        state.entry(parent)
+                    {
+                        let p_key = g.rank(parent)?;
+                        entry.insert(1);
+                        pos_in_heap += 1;
+                        heap.push((p_key, false, parent));
+                    }
+                }
+            }
+            positive_commits.reserve(expanded_pos.len());
+            for pos in expanded_pos {
+                if state.get(&pos) == Some(&1) {
+                    positive_commits.push(g.id(pos));
+                    pos_trees.push(g.tree(pos)?);
+                    for &parent in &*g.parents(pos) {
+                        if state.get(&parent) == Some(&2) {
+                            neg_trees.push(g.tree(parent)?);
+                        }
+                    }
+                }
+            }
+            for p in neg_pos {
+                neg_trees.push(g.tree(p)?);
+            }
+            g.check_query()?;
+        } else {
+            struct CommitMeta {
+                tree: Oid,
+                parents: Vec<Oid>,
+                key: u64,
+            }
+            let mut nodes: HashMap<ObjectId, CommitMeta> = HashMap::new();
+            let load_commit = |oid: Oid,
+                               nodes: &mut HashMap<ObjectId, CommitMeta>,
+                               read: &mut ReadSession<&ObjectDatabase>|
+             -> Result<u64, Error> {
+                let id_key: ObjectId = oid.into();
+                if let Some(m) = nodes.get(&id_key) {
+                    return Ok(m.key);
+                }
+                let obj = read.read_arc(oid)?;
+                if obj.kind != ObjectKind::Commit {
+                    return Err(store::Error::UnexpectedKind {
+                        expected: ObjectKind::Commit,
+                        actual: obj.kind,
+                    }
+                    .into());
+                }
+                store::count_work(|w| w.odb_frontier_visits += 1);
+                let commit = crate::log_show::Commit::parse(&obj.data, hash)?;
+                let key = commit.committer.seconds.max(0) as u64;
+                let tree = commit.tree.oid();
+                let parents: Vec<Oid> = commit.parents.into_iter().map(|p| p.oid()).collect();
+                nodes.insert(id_key, CommitMeta { tree, parents, key });
+                Ok(key)
+            };
+
+            let mut commit_state: HashMap<ObjectId, u8> = HashMap::new();
+            let mut heap: BinaryHeap<(u64, bool, Oid)> = BinaryHeap::new();
+            let mut pos_in_heap = 0usize;
+
+            for &oid in &neg_commit_roots {
+                let key = load_commit(oid, &mut nodes, &mut read)?;
+                if commit_state.insert(oid.into(), 2).is_none() {
+                    heap.push((key, true, oid));
+                }
+            }
+            for &oid in &pos_commit_roots {
+                if commit_state.contains_key(&oid.into()) {
+                    continue;
+                }
+                let key = load_commit(oid, &mut nodes, &mut read)?;
+                commit_state.insert(oid.into(), 1);
+                pos_in_heap += 1;
+                heap.push((key, false, oid));
+            }
+
+            let mut expanded_pos: Vec<Oid> = Vec::new();
+            while pos_in_heap > 0
+                && let Some((key, is_neg_entry, oid)) = heap.pop()
+            {
+                let cur = commit_state.get(&oid.into()).copied().unwrap_or(0);
+                if !is_neg_entry {
+                    if cur != 1 {
+                        continue;
+                    }
+                    pos_in_heap -= 1;
+                    expanded_pos.push(oid);
+                } else if cur != 2 {
+                    continue;
+                }
+                let parents = nodes[&ObjectId::from(oid)].parents.clone();
+                for p in parents {
+                    let p_key = load_commit(p, &mut nodes, &mut read)?;
+                    if p_key >= key {
+                        // Non-strictly-decreasing timestamps without commit-graph:
+                        // fall back to full rev_list semantics.
+                        return Ok(None);
+                    }
+                    let pk: ObjectId = p.into();
+                    if cur == 2 {
+                        match commit_state.get(&pk).copied() {
+                            Some(2) => {}
+                            Some(1) => {
+                                commit_state.insert(pk, 2);
+                                pos_in_heap -= 1;
+                                heap.push((p_key, true, p));
+                            }
+                            _ => {
+                                commit_state.insert(pk, 2);
+                                heap.push((p_key, true, p));
+                            }
+                        }
+                    } else if let std::collections::hash_map::Entry::Vacant(entry) =
+                        commit_state.entry(pk)
+                    {
+                        entry.insert(1);
+                        pos_in_heap += 1;
+                        heap.push((p_key, false, p));
+                    }
+                }
+            }
+
+            positive_commits.reserve(expanded_pos.len());
+            for oid in expanded_pos {
+                if commit_state.get(&oid.into()) == Some(&1) {
+                    let meta = &nodes[&ObjectId::from(oid)];
+                    positive_commits.push(oid);
+                    pos_trees.push(meta.tree);
+                    for &p in &meta.parents {
+                        let pk: ObjectId = p.into();
+                        if commit_state.get(&pk) == Some(&2)
+                            && let Some(pm) = nodes.get(&pk)
+                        {
+                            neg_trees.push(pm.tree);
+                        }
+                    }
+                }
+            }
+            for &oid in &neg_commit_roots {
+                if let Some(meta) = nodes.get(&oid.into()) {
+                    neg_trees.push(meta.tree);
+                }
+            }
+        }
+
+        // Step B: Walk excluded (boundary + negative) trees level-by-level.
+        let mut excluded_oids: HashSet<ObjectId> = neg_blobs;
+        let mut excluded_offsets: HashSet<(usize, u64)> = HashSet::new();
+        let collect_neg_blobs = !omit_blobs || !pos_blobs.is_empty();
+        let mut frontier: Vec<Oid> = Vec::new();
+        for tree in neg_trees {
+            if excluded_oids.insert(tree.into()) {
+                frontier.push(tree);
+            }
+        }
+        while !frontier.is_empty() {
+            frontier.sort_unstable();
+            let hits = read.batch_lookup_packed(&mut batch_ctx, &frontier, false)?;
+            let mut packed_batch = Vec::with_capacity(frontier.len());
+            let mut next_frontier = Vec::new();
+            for (oid, hit) in frontier.into_iter().zip(hits) {
+                if let Some((slot, entry)) = hit {
+                    excluded_offsets.insert((slot, entry.offset));
+                    packed_batch.push((oid, slot, entry));
+                } else {
+                    let obj = read.read_arc(oid)?;
+                    if obj.kind != ObjectKind::Tree {
+                        return Err(store::Error::UnexpectedKind {
+                            expected: ObjectKind::Tree,
+                            actual: obj.kind,
+                        }
+                        .into());
+                    }
+                    store::count_work(|w| w.rev_list_tree_reads += 1);
+                    for (child, kind) in links(hash, &obj).map_err(boxed)? {
+                        if kind == ObjectKind::Tree {
+                            if excluded_oids.insert(child.into()) {
+                                next_frontier.push(child);
+                            }
+                        } else if collect_neg_blobs
+                            && kind == ObjectKind::Blob
+                            && (!omit_blobs || pos_blobs.contains(&child.into()))
+                        {
+                            excluded_oids.insert(child.into());
+                        }
+                    }
+                }
+            }
+            if !packed_batch.is_empty() {
+                packed_batch.sort_unstable_by_key(|&(_, slot, entry)| (slot, entry.offset));
+                store::count_work(|w| w.rev_list_tree_reads += packed_batch.len());
+                let res = read.batch_resolve_packed(
+                    &mut batch_ctx,
+                    &packed_batch,
+                    true,
+                    collect_neg_blobs,
+                    None,
+                )?;
+                for child in res.child_trees {
+                    if excluded_oids.insert(child.into()) {
+                        next_frontier.push(child);
+                    }
+                }
+                if collect_neg_blobs {
+                    for blob in res.child_blobs {
+                        if !omit_blobs || pos_blobs.contains(&blob.into()) {
+                            excluded_oids.insert(blob.into());
+                        }
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+
+        let excluded_offsets = std::sync::Arc::new(excluded_offsets);
+        // Step C: Walk included positive trees level-by-level, capturing
+        // verified compressed (or parallel-recompressed) records in one pass.
+        let reuse_deltas = !options.no_reuse_delta
+            && !options.delta_islands
+            && options.depth != Some(0)
+            && options.window != Some(0);
+        let capture_budget = 64 * 1024 * 1024usize;
+        let mut included_trees: HashSet<ObjectId> = HashSet::new();
+        let mut included_blobs: HashSet<ObjectId> = pos_blobs
+            .into_iter()
+            .filter(|id| !excluded_oids.contains(id))
+            .collect();
+        let mut captured: Vec<store::odb::CapturedPacked> = Vec::new();
+        let mut loose_ids: Vec<Oid> = Vec::new();
+        let mut total_selected = positive_commits.len() + pos_tags.len() + included_blobs.len();
+
+        let mut pos_frontier = Vec::new();
+        for tree in pos_trees {
+            let tk: ObjectId = tree.into();
+            if !excluded_oids.contains(&tk) && included_trees.insert(tk) {
+                pos_frontier.push(tree);
+                total_selected += 1;
+            }
+        }
+        if total_selected > MAX_PACK_OBJECTS {
+            return Err(store::Error::Limit("pack object count").into());
+        }
+        while !pos_frontier.is_empty() {
+            pos_frontier.sort_unstable();
+            let hits = read.batch_lookup_packed(&mut batch_ctx, &pos_frontier, reuse_deltas)?;
+            let mut packed_batch = Vec::with_capacity(pos_frontier.len());
+            let mut next_frontier = Vec::new();
+            for (oid, hit) in pos_frontier.into_iter().zip(hits) {
+                if let Some((slot, entry)) = hit {
+                    packed_batch.push((oid, slot, entry));
+                } else {
+                    let obj = read.read_arc(oid)?;
+                    if obj.kind != ObjectKind::Tree {
+                        return Err(store::Error::UnexpectedKind {
+                            expected: ObjectKind::Tree,
+                            actual: obj.kind,
+                        }
+                        .into());
+                    }
+                    store::count_work(|w| w.rev_list_tree_reads += 1);
+                    loose_ids.push(oid);
+                    for (child, kind) in links(hash, &obj).map_err(boxed)? {
+                        let ck: ObjectId = child.into();
+                        if kind == ObjectKind::Tree {
+                            if !excluded_oids.contains(&ck) && included_trees.insert(ck) {
+                                next_frontier.push(child);
+                                total_selected += 1;
+                            }
+                        } else if !omit_blobs
+                            && kind == ObjectKind::Blob
+                            && !excluded_oids.contains(&ck)
+                            && included_blobs.insert(ck)
+                        {
+                            total_selected += 1;
+                        }
+                    }
+                }
+            }
+            if !packed_batch.is_empty() {
+                packed_batch.sort_unstable_by_key(|&(_, slot, entry)| (slot, entry.offset));
+                store::count_work(|w| w.rev_list_tree_reads += packed_batch.len());
+                let cfg = store::odb::CaptureConfig {
+                    compression,
+                    reuse_deltas,
+                    excluded_offsets: std::sync::Arc::clone(&excluded_offsets),
+                    budget_bytes: capture_budget,
+                };
+                let res = read.batch_resolve_packed(
+                    &mut batch_ctx,
+                    &packed_batch,
+                    true,
+                    !omit_blobs,
+                    Some(cfg),
+                )?;
+                captured.extend(res.captured);
+                for child in res.child_trees {
+                    let ck: ObjectId = child.into();
+                    if !excluded_oids.contains(&ck) && included_trees.insert(ck) {
+                        next_frontier.push(child);
+                        total_selected += 1;
+                    }
+                }
+                if !omit_blobs {
+                    for blob in res.child_blobs {
+                        let bk: ObjectId = blob.into();
+                        if !excluded_oids.contains(&bk) && included_blobs.insert(bk) {
+                            total_selected += 1;
+                        }
+                    }
+                }
+            }
+            if total_selected > MAX_PACK_OBJECTS {
+                return Err(store::Error::Limit("pack object count").into());
+            }
+            pos_frontier = next_frontier;
+        }
+        drop(included_trees);
+
+        // Step D: Batch-lookup, verify, and capture positive commits, tags,
+        // and any included blobs in one parallel pass.
+        let mut other_oids: Vec<Oid> =
+            Vec::with_capacity(positive_commits.len() + pos_tags.len() + included_blobs.len());
+        other_oids.extend(positive_commits);
+        other_oids.extend(pos_tags.into_iter().map(ObjectId::oid));
+        other_oids.extend(included_blobs.into_iter().map(ObjectId::oid));
+        other_oids.sort_unstable();
+        other_oids.dedup();
+        if !other_oids.is_empty() {
+            let hits = read.batch_lookup_packed(&mut batch_ctx, &other_oids, reuse_deltas)?;
+            let mut packed_batch = Vec::with_capacity(other_oids.len());
+            for (oid, hit) in other_oids.into_iter().zip(hits) {
+                if let Some((slot, entry)) = hit {
+                    packed_batch.push((oid, slot, entry));
+                } else {
+                    loose_ids.push(oid);
+                }
+            }
+            if !packed_batch.is_empty() {
+                packed_batch.sort_unstable_by_key(|&(_, slot, entry)| (slot, entry.offset));
+                let cfg = store::odb::CaptureConfig {
+                    compression,
+                    reuse_deltas,
+                    excluded_offsets: std::sync::Arc::clone(&excluded_offsets),
+                    budget_bytes: capture_budget,
+                };
+                let res = read.batch_resolve_packed(
+                    &mut batch_ctx,
+                    &packed_batch,
+                    false,
+                    false,
+                    Some(cfg),
+                )?;
+                captured.extend(res.captured);
+            }
+        }
+
+        let total_count = captured.len() + loose_ids.len();
+        if total_count > MAX_PACK_OBJECTS {
+            return Err(store::Error::Limit("pack object count").into());
+        }
+        if non_empty && total_count == 0 {
+            return Ok(Some(None));
+        }
+
+        // Step E: Re-compress any cut deltas (whose base lies outside the
+        // selected set or at a later offset) in parallel using already-located
+        // entries before emitting in physical (slot, offset) order.
+        captured.sort_unstable_by_key(|rec| (rec.slot, rec.entry.offset));
+        let selected_offsets: HashSet<(usize, u64)> = captured
+            .iter()
+            .map(|rec| (rec.slot, rec.entry.offset))
+            .collect();
+        let mut cut_indices: Vec<usize> = Vec::new();
+        let mut cut_items: Vec<(Oid, usize, store::pack::Entry)> = Vec::new();
+        for (i, rec) in captured.iter().enumerate() {
+            if let store::odb::CapturedPayload::Raw {
+                kind: store::pack::Kind::Offset(base_off),
+                ..
+            } = rec.payload
+                && (base_off >= rec.entry.offset
+                    || !selected_offsets.contains(&(rec.slot, base_off)))
+            {
+                cut_indices.push(i);
+                cut_items.push((rec.oid, rec.slot, rec.entry));
+            }
+        }
+        drop(selected_offsets);
+        if !cut_items.is_empty() {
+            let cfg = store::odb::CaptureConfig {
+                compression,
+                reuse_deltas: false,
+                excluded_offsets: std::sync::Arc::clone(&excluded_offsets),
+                budget_bytes: capture_budget,
+            };
+            let res =
+                read.batch_resolve_packed(&mut batch_ctx, &cut_items, false, false, Some(cfg))?;
+            if res.captured.len() == cut_indices.len() {
+                let mut by_key: HashMap<(usize, u64), store::odb::CapturedPayload> = res
+                    .captured
+                    .into_iter()
+                    .map(|c| ((c.slot, c.entry.offset), c.payload))
+                    .collect();
+                for idx in cut_indices {
+                    let key = (captured[idx].slot, captured[idx].entry.offset);
+                    if let Some(payload) = by_key.remove(&key) {
+                        captured[idx].payload = payload;
+                    }
+                }
+            }
+        }
+        let stream = PackStream::start(output, hash, total_count)?;
+        let mut writer = PackWriter::new(stream, records_end).with_compression(compression);
+        if !options.delta_base_offset {
+            writer = writer.without_offset_deltas();
+        }
+        writer = writer.with_limits(options.depth, options.window);
+
+        let mut copied: HashMap<(usize, u64), (Oid, u64, u8)> =
+            HashMap::with_capacity(captured.len());
+        for rec in captured {
+            let emitted = match rec.payload {
+                store::odb::CapturedPayload::Raw {
+                    kind,
+                    raw_size,
+                    source_offset,
+                    raw_bytes,
+                    data_offset,
+                } => {
+                    let dep = match kind {
+                        store::pack::Kind::Object(_) => None,
+                        store::pack::Kind::Offset(base_off) => {
+                            copied.get(&(rec.slot, base_off)).copied()
+                        }
+                        store::pack::Kind::Reference(_) => None,
+                    };
+                    if matches!(kind, store::pack::Kind::Object(_)) || dep.is_some() {
+                        writer.emit_raw_verified(
+                            rec.oid,
+                            kind,
+                            raw_size,
+                            source_offset,
+                            &raw_bytes,
+                            data_offset,
+                            dep,
+                        )?
+                    } else {
+                        None
+                    }
+                }
+                store::odb::CapturedPayload::Precompressed {
+                    kind,
+                    raw_size,
+                    zlib_bytes,
+                } => {
+                    let start =
+                        writer.emit_precompressed(rec.oid, kind, raw_size, None, &zlib_bytes)?;
+                    Some((start, 0, 0))
+                }
+                store::odb::CapturedPayload::Fallback => None,
+            };
+            let (dst_offset, _, depth) = match emitted {
+                Some(info) => info,
+                None => {
+                    let obj = read.read(rec.oid)?;
+                    writer.emit_full_object(rec.oid, &obj)?
+                }
+            };
+            copied.insert((rec.slot, rec.entry.offset), (rec.oid, dst_offset, depth));
+        }
+        for id in loose_ids {
+            writer.add(id, read.read(id)?)?;
+        }
+        let (stream, _, entries) = writer.finish()?;
+        let id = stream.finish()?;
+        if !build_index {
+            return Ok(Some(Some(EncodedPack {
+                id: id.into(),
+                data: Vec::new(),
+                index: Vec::new(),
+                mtimes: None,
+                reverse: None,
+            })));
+        }
+        let index = encode_index_with_limit(id, &entries, options.offset_limit)?;
+        let write_rev = match options.write_rev_index {
+            Some(flag) => flag,
+            None => write_rev_index_configured(Some(self))?,
+        };
+        let reverse = write_rev
+            .then(|| store::pack::encode_reverse(id, &entries))
+            .transpose()?;
+        Ok(Some(Some(EncodedPack {
+            id: id.into(),
+            data: Vec::new(),
+            index,
+            mtimes: None,
+            reverse,
+        })))
     }
 
     fn list_pack_ids(
@@ -1344,17 +2070,40 @@ impl Repository {
     /// otherwise only the MIDX is written.
     pub fn write_multi_pack_index_with(&self, options: &MidxWriteOptions) -> Result<bool, Error> {
         let storage = Storage::open(self)?;
-        preflight_midx(&storage)?;
-        if storage.objects.lstat(b"pack")?.is_none() {
+        let Some(pack_entries) = preflight_midx(&storage)? else {
             return Ok(false);
-        }
+        };
         let pack = storage.objects.sub(b"pack")?;
-        let old = pack.lstat(MIDX)?;
-        let files = pack_files(&pack)?;
-        let mut known = (options.bitmap
+        let has_midx = pack_entries.iter().any(|(name, _)| name == MIDX);
+        let has_midx_dir = pack_entries.iter().any(|(name, _)| name == MIDX_DIR);
+        let want_bitmap = options.bitmap
             && storage.db.alternate_count() == 0
-            && storage.graph_policy()?.is_empty())
-        .then(store::bitmap::Inventory::default);
+            && storage.graph_policy()?.is_empty();
+        // When an existing standalone MIDX already covers the exact on-disk
+        // pack inventory (with matching preferred pack and fresh bitmap when
+        // requested) and no incremental chain awaits retirement, skip
+        // re-scanning all packs and rewriting identical metadata.
+        let failpoint_active = {
+            #[cfg(feature = "failpoints")]
+            {
+                std::env::var_os("RGIT_FAILPOINT").is_some()
+            }
+            #[cfg(not(feature = "failpoints"))]
+            {
+                false
+            }
+        };
+        if !failpoint_active
+            && has_midx
+            && (!has_midx_dir || !has_midx_chain(&pack)?)
+            && let Some(result) =
+                try_reuse_existing_midx(&storage, &pack, &pack_entries, options, want_bitmap)?
+        {
+            return Ok(result);
+        }
+        let old = if has_midx { pack.lstat(MIDX)? } else { None };
+        let files = pack_files(&pack)?;
+        let mut known = want_bitmap.then(store::bitmap::Inventory::default);
         let rows = ReadSession::new(&storage.db).physical_inventory(true, known.as_mut())?;
         if rows.is_empty() {
             return Ok(false);
@@ -1382,28 +2131,29 @@ impl Repository {
                 .cloned(),
             None => None,
         };
-        let data = match &preferred {
-            Some(name) => midx::encode_bitmapped(storage.hash, &rows, name)?,
-            None => midx::encode_v2(storage.hash, &rows)?,
+        let (data, midx_bitmap_inputs) = match &preferred {
+            Some(name) => {
+                let (bytes, id, layout) =
+                    midx::encode_bitmapped_with_layout(storage.hash, &rows, name)?;
+                (bytes, Some((id, layout)))
+            }
+            None => (midx::encode_v2(storage.hash, &rows)?, None),
         };
         let mut bitmap = None;
         // A bitmap needs a closed object set, which packs that borrow from
         // alternates cannot provide.
-        if let Some(known) = known {
-            let width = storage.hash.byte_len();
-            let id = Oid::from_bytes(storage.hash, &data[data.len() - width..])?;
-            let parsed = midx::Midx::parse(storage.hash, data.clone(), 96)?;
+        if let Some(known) = known
+            && let Some((id, layout)) = midx_bitmap_inputs
+        {
             let roots: Vec<_> = storage.refs()?.into_iter().map(|(id, _)| id).collect();
-            if let Some(layout) = parsed.bitmap_layout(storage.hash, &pack, id)?
-                && let Some(bytes) = store::bitmap::encode(
-                    &storage.db,
-                    id,
-                    &layout,
-                    &roots,
-                    true,
-                    Some(store::bitmap::Known::Packed(known)),
-                )?
-            {
+            if let Some(bytes) = store::bitmap::encode(
+                &storage.db,
+                id,
+                &layout,
+                &roots,
+                true,
+                Some(store::bitmap::Known::Packed(known)),
+            )? {
                 let name = format!("multi-pack-index-{}.bitmap", ObjectId::from(id));
                 bitmap = Some((name.into_bytes(), bytes));
             }
@@ -1958,17 +2708,20 @@ fn preflight(storage: &Storage<'_>) -> Result<(), Error> {
     check_object_store(&storage.common)
 }
 
-fn preflight_midx(storage: &Storage<'_>) -> Result<(), Error> {
+type PackDirEntries = Vec<(Vec<u8>, Kind)>;
+
+fn preflight_midx(storage: &Storage<'_>) -> Result<Option<PackDirEntries>, Error> {
     let special = || Error::UnsupportedCapability("symlink or special pack or alternates file");
-    match storage.objects.lstat(b"pack")? {
-        None => {}
+    let pack_entries = match storage.objects.lstat(b"pack")? {
+        None => None,
         Some(meta) if meta.kind == Kind::Dir => {
-            for (name, kind) in storage.objects.read_dir_types(b"pack")? {
+            let entries = storage.objects.read_dir_types(b"pack")?;
+            for (name, kind) in &entries {
                 if name.ends_with(b".promisor") {
                     return Err(Error::UnsupportedCapability("promisor packs"));
                 }
                 if name == MIDX_DIR {
-                    if kind != Kind::Dir {
+                    if *kind != Kind::Dir {
                         return Err(special());
                     }
                     let midx_dir = storage.objects.sub(b"pack/multi-pack-index.d")?;
@@ -1987,14 +2740,15 @@ fn preflight_midx(storage: &Storage<'_>) -> Result<(), Error> {
                     return Err(special());
                 }
             }
+            Some(entries)
         }
         Some(_) => return Err(special()),
-    }
+    };
     match storage.objects.lstat(b"info/alternates")? {
-        None => Ok(()),
+        None => Ok(pack_entries),
         Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
             store::alternates::load(&storage.objects)
-                .map(drop)
+                .map(|_| pack_entries)
                 .map_err(|error| match error {
                     store::Error::Unsupported(_) => special(),
                     error => error.into(),
@@ -2305,6 +3059,114 @@ fn pack_files(pack: &Anchor) -> Result<BTreeMap<Vec<u8>, crate::fsx::Meta>, Erro
         }
     }
     Ok(files)
+}
+
+fn has_midx_chain(pack: &Anchor) -> Result<bool, Error> {
+    if pack.lstat(MIDX_DIR)?.is_none() {
+        return Ok(false);
+    }
+    let midx_dir = pack.sub(MIDX_DIR)?;
+    Ok(midx_dir.lstat(MIDX_CHAIN)?.is_some())
+}
+
+fn try_reuse_existing_midx(
+    storage: &Storage<'_>,
+    pack: &Anchor,
+    entries: &[(Vec<u8>, Kind)],
+    options: &MidxWriteOptions,
+    want_bitmap: bool,
+) -> Result<Option<bool>, Error> {
+    let mut regular_packs = BTreeSet::new();
+    let mut on_disk_idxs = Vec::new();
+    let mut pack_oids = Vec::new();
+    for (name, kind) in entries {
+        if name.ends_with(b".pack") && matches!(kind, Kind::File { .. }) {
+            regular_packs.insert(name.as_slice());
+        }
+    }
+    for (name, kind) in entries {
+        if !name.ends_with(b".idx") {
+            continue;
+        }
+        if !matches!(kind, Kind::File { .. }) {
+            return Ok(None);
+        }
+        let Some(hex) = name
+            .strip_prefix(b"pack-")
+            .and_then(|rest| rest.strip_suffix(b".idx"))
+        else {
+            continue;
+        };
+        let Ok(oid) = ObjectId::from_hex(hex) else {
+            continue;
+        };
+        if oid.kind() != storage.hash {
+            continue;
+        }
+        let pack_name = [b"pack-".as_slice(), hex, b".pack"].concat();
+        if !regular_packs.contains(pack_name.as_slice()) {
+            return Ok(None);
+        }
+        on_disk_idxs.push(name.clone());
+        pack_oids.push((pack_name, oid.oid()));
+    }
+    if on_disk_idxs.is_empty() {
+        return Ok(None);
+    }
+    on_disk_idxs.sort_unstable();
+    let requested_preferred = match &options.preferred_pack {
+        Some(name) => {
+            let index = normalize_pack_name(name);
+            if on_disk_idxs.binary_search(&index).is_err() {
+                return Err(Error::UnsupportedCapability(
+                    "preferred pack is not an indexed pack in this repository",
+                ));
+            }
+            Some(index)
+        }
+        None => None,
+    };
+    let raw = match midx::read(pack, MIDX, storage.hash, store::odb::PACK_INDEX_LIMIT) {
+        Ok(Some(raw)) => raw,
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let Ok(existing) = midx::Midx::parse(storage.hash, raw, 96) else {
+        return Ok(None);
+    };
+    let mut midx_packs = existing.pack_names().to_vec();
+    midx_packs.sort_unstable();
+    if midx_packs != on_disk_idxs {
+        return Ok(None);
+    }
+    for (pack_name, oid) in &pack_oids {
+        if store::pack::check_pack_trailer(pack, pack_name, *oid).is_err() {
+            return Ok(None);
+        }
+    }
+    if let Some(ref preferred) = requested_preferred
+        && existing.preferred_pack_name().ok().flatten() != Some(preferred.as_slice())
+    {
+        return Ok(None);
+    }
+    if want_bitmap {
+        let Ok(id) = existing.checksum(storage.hash) else {
+            return Ok(None);
+        };
+        let roots: Vec<_> = storage.refs()?.into_iter().map(|(id, _)| id).collect();
+        match store::bitmap::midx_bitmap_is_fresh(
+            pack,
+            &storage.db,
+            storage.hash,
+            &existing,
+            id,
+            &roots,
+        ) {
+            Ok(true) => Ok(Some(true)),
+            Ok(false) | Err(_) => Ok(None),
+        }
+    } else {
+        Ok(Some(false))
+    }
 }
 
 fn garbage(counts: &mut ObjectCounts, dir: &[u8], name: &[u8], size: u64) {

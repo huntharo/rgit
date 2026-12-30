@@ -541,12 +541,12 @@ pub(super) struct Index {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     /// Physical ordinal in a complete index. Point and MIDX-only reads
     /// never participate in compressed record reuse.
     pub(super) position: u32,
     pub(super) oid: Option<Oid>,
-    pub(super) offset: u64,
+    pub(crate) offset: u64,
     end: Option<u64>,
     crc: Option<u32>,
     stream_crc: Option<u32>,
@@ -557,6 +557,10 @@ impl Entry {
     /// pack index rather than a bare MIDX offset.
     pub(super) fn end(&self) -> Option<u64> {
         self.end
+    }
+
+    pub(super) fn has_crc(&self) -> bool {
+        self.crc.or(self.stream_crc).is_some()
     }
 
     /// A multi-pack index provides an offset and, when directly selected by
@@ -1676,7 +1680,7 @@ pub(crate) struct CompressedRecord<'a> {
     pub(super) kind: Kind,
     pub(super) size: usize,
     bytes: &'a [u8],
-    data_offset: usize,
+    pub(super) data_offset: usize,
 }
 
 /// Stream-verify a non-delta pack object's zlib payload using a bounded
@@ -2022,6 +2026,23 @@ impl Pack {
         &self,
         shared: Option<Arc<SharedPackWindows>>,
     ) -> Result<Self, Error> {
+        self.concurrent_window_reader(shared, SCATTERED_WINDOW_SIZE, 128)
+    }
+
+    pub(super) fn private_window_reader(
+        &self,
+        window_size: usize,
+        max_windows: usize,
+    ) -> Result<Self, Error> {
+        self.concurrent_window_reader(None, window_size, max_windows)
+    }
+
+    fn concurrent_window_reader(
+        &self,
+        shared: Option<Arc<SharedPackWindows>>,
+        window_size: usize,
+        max_windows: usize,
+    ) -> Result<Self, Error> {
         let mut reader = Self::from_verified_file(
             self.file.try_clone()?,
             self.windows.file_len,
@@ -2030,12 +2051,12 @@ impl Pack {
             self.hash,
         );
         reader.windows.whole_pack_threshold = 0;
-        reader.windows.window_size = SCATTERED_WINDOW_SIZE;
+        reader.windows.window_size = window_size.max(4096);
         if let Some(pool) = shared {
-            reader.windows.max_windows = 128;
+            reader.windows.max_windows = max_windows;
             reader.windows.shared = Some(pool);
         } else {
-            reader.windows.max_windows = 64;
+            reader.windows.max_windows = max_windows.min(64);
         }
         Ok(reader)
     }
@@ -2486,6 +2507,34 @@ impl Pack {
             },
             bytes,
         )
+    }
+
+    /// Like [`Self::read_located`], but returns the decoded payload from the
+    /// single zlib pass alongside the CRC-checked compressed record bytes so
+    /// callers do not inflate the same stream twice.
+    pub(super) fn read_located_with_data<'a>(
+        &mut self,
+        entry: Entry,
+        decode: &mut DecodeBuffers,
+        bytes: &'a mut Vec<u8>,
+    ) -> Result<(CompressedRecord<'a>, Vec<u8>), Error> {
+        let crc = entry
+            .crc
+            .or(entry.stream_crc)
+            .ok_or(Error::Malformed("missing pack entry CRC"))?;
+        let (kind, data, end) = self.read_stream(entry, decode, None)?;
+        let record = self.read_compressed(
+            Entry {
+                end: Some(end),
+                crc: Some(crc),
+                ..entry
+            },
+            bytes,
+        )?;
+        if record.kind != kind {
+            return Err(Error::Malformed("pack record changed"));
+        }
+        Ok((record, data))
     }
 
     pub(super) fn read_compressed<'a>(
@@ -3454,8 +3503,8 @@ fn read_header(input: &mut impl Read, offset: u64, hash: HashKind) -> Result<(Ki
     Ok((kind, size as usize))
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Kind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
     Object(ObjectKind),
     Offset(u64),
     Reference(Oid),

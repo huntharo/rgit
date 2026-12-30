@@ -3248,7 +3248,13 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     )?;
                 }
             } else if verify {
-                Self::verify_inventory(db, &mut catalog, false, ScanMode::Full, |_, _| Ok(()))?;
+                Self::verify_inventory(
+                    db,
+                    &mut catalog,
+                    true,
+                    ScanMode::VerifyOnly,
+                    |_, _| Ok(()),
+                )?;
             }
             for slot in catalog.slots {
                 let index = slot
@@ -3683,6 +3689,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 return Ok(None);
             }
             let mut plan = Vec::new();
+            let mut candidates: Vec<(Oid, usize)> = Vec::new();
             for (row, &id) in selected.iter().enumerate() {
                 // A read prefers a loose copy. Leave it to the writer.
                 if shards.contains(id) {
@@ -3697,8 +3704,44 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         continue;
                     }
                 }
-                if let Some((slot, entry)) = catalog.lookup(id)? {
-                    plan.push((slot, entry, row));
+                candidates.push((id, row));
+            }
+            if catalog.midx.is_empty() && candidates.len() >= 32 {
+                // `selected` is a BTreeSet, so `candidates` is already sorted by Oid.
+                let mut remaining = candidates;
+                for slot in catalog.probe_order.clone() {
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    let mut next_remaining = Vec::new();
+                    if let Some(point) = &mut catalog.slots[slot].point {
+                        let ids_only: Vec<Oid> = remaining.iter().map(|&(id, _)| id).collect();
+                        let hits = point.find_sorted(&ids_only, true)?;
+                        for ((id, row), hit) in remaining.into_iter().zip(hits) {
+                            if let Some(entry) = hit {
+                                plan.push((slot, entry, row));
+                            } else {
+                                next_remaining.push((id, row));
+                            }
+                        }
+                    } else {
+                        for (id, row) in remaining {
+                            if let Some(index) = catalog.index(slot)?
+                                && let Some(entry) = index.find(id)?
+                            {
+                                plan.push((slot, entry, row));
+                            } else {
+                                next_remaining.push((id, row));
+                            }
+                        }
+                    }
+                    remaining = next_remaining;
+                }
+            } else {
+                for (id, row) in candidates {
+                    if let Some((slot, entry)) = catalog.lookup(id)? {
+                        plan.push((slot, entry, row));
+                    }
                 }
             }
             // Physical order emits a base before the deltas made from it.
@@ -3784,6 +3827,378 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         let reused = entries.keys().copied().collect();
         writer.install_reused(entries);
         Ok(Some(reused))
+    }
+
+    /// Look up a sorted slice of OIDs against the local pack catalog without
+    /// verifying whole packs. OIDs that also exist as loose objects are
+    /// returned as `None` so callers prefer the loose copy.
+    pub(crate) fn batch_lookup_packed(
+        &mut self,
+        ctx: &mut BatchPackContext,
+        sorted_ids: &[Oid],
+        need_crc: bool,
+    ) -> Result<Vec<Option<(usize, pack::Entry)>>, Error> {
+        if sorted_ids.is_empty() || !self.db.borrow().replacements.is_empty() {
+            return Ok(vec![None; sorted_ids.len()]);
+        }
+        let shards = self.shards();
+        let loose = &mut ctx.loose;
+        #[cfg(unix)]
+        let pool = &mut ctx.pool;
+        self.with_points(|db, catalog| {
+            let mut out = vec![None; sorted_ids.len()];
+            let Some(catalog) = catalog else {
+                return Ok(out);
+            };
+            let mut remaining: Vec<(Oid, usize)> = Vec::with_capacity(sorted_ids.len());
+            for (idx, &id) in sorted_ids.iter().enumerate() {
+                if shards.contains(id) {
+                    loose.populate_on_miss(&db.objects, id);
+                    if loose.may_contain(id)
+                        && db
+                            .objects
+                            .lstat(&loose_path(id)?)
+                            .map_err(Error::from)?
+                            .is_some()
+                    {
+                        continue;
+                    }
+                }
+                remaining.push((id, idx));
+            }
+            let mut touched_slots = BTreeSet::new();
+            if !catalog.midx.is_empty() {
+                for (id, idx) in remaining {
+                    if let Some((slot, entry)) = catalog.lookup(id)? {
+                        out[idx] = Some((slot, entry));
+                        touched_slots.insert(slot);
+                    }
+                }
+            } else {
+                for slot in catalog.probe_order.clone() {
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    let mut next = Vec::new();
+                    if let Some(point) = &mut catalog.slots[slot].point {
+                        let ids_only: Vec<Oid> = remaining.iter().map(|&(id, _)| id).collect();
+                        #[cfg(unix)]
+                        let hits = if !point.is_resident()
+                            && ids_only.len() >= 256
+                            && point.count() >= 16_384
+                        {
+                            let workers = std::thread::available_parallelism()
+                                .map_or(1, |n| n.get().min(8))
+                                .min(ids_only.len() / 128);
+                            if workers >= 2 {
+                                pool.ensure_workers(workers - 1);
+                                let actual = (pool.senders.len() + 1).min(workers);
+                                if actual >= 2 {
+                                    let chunk = ids_only.len().div_ceil(actual);
+                                    let slices: Vec<&[Oid]> = ids_only.chunks(chunk).collect();
+                                    let bg_count = slices.len().saturating_sub(1);
+                                    let mut receivers = Vec::with_capacity(bg_count);
+                                    for (i, slice) in slices[..bg_count].iter().enumerate() {
+                                        let (file, fanout, count, width, large_rows) =
+                                            point.clone_for_batch()?;
+                                        let (reply, rx) = std::sync::mpsc::channel();
+                                        pool.senders[i]
+                                            .send(BatchJob::Lookup {
+                                                file,
+                                                fanout: Box::new(fanout),
+                                                count,
+                                                width,
+                                                large_rows,
+                                                ids: slice.to_vec(),
+                                                need_crc,
+                                                reply,
+                                            })
+                                            .map_err(|_| {
+                                                Error::Malformed("pack index batch worker failed")
+                                            })?;
+                                        receivers.push(rx);
+                                    }
+                                    let (mut local_file, fanout, count, width, large_rows) =
+                                        point.clone_for_batch()?;
+                                    let last = slices.last().copied().unwrap_or(&[]);
+                                    let tail = pack::point::PointIndex::find_sorted_slice(
+                                        &mut local_file,
+                                        &fanout,
+                                        count,
+                                        width,
+                                        large_rows,
+                                        last,
+                                        need_crc,
+                                    )?;
+                                    let mut merged = Vec::with_capacity(ids_only.len());
+                                    for rx in receivers {
+                                        let part = rx.recv().map_err(|_| {
+                                            Error::Malformed("pack index batch worker failed")
+                                        })??;
+                                        merged.extend(part);
+                                    }
+                                    merged.extend(tail);
+                                    merged
+                                } else {
+                                    point.find_sorted(&ids_only, need_crc)?
+                                }
+                            } else {
+                                point.find_sorted(&ids_only, need_crc)?
+                            }
+                        } else {
+                            point.find_sorted(&ids_only, need_crc)?
+                        };
+                        #[cfg(not(unix))]
+                        let hits = point.find_sorted(&ids_only, need_crc)?;
+                        for ((id, idx), hit) in remaining.into_iter().zip(hits) {
+                            if let Some(entry) = hit {
+                                out[idx] = Some((slot, entry));
+                                touched_slots.insert(slot);
+                            } else {
+                                next.push((id, idx));
+                            }
+                        }
+                    } else {
+                        for (id, idx) in remaining {
+                            if let Some(index) = catalog.index(slot)?
+                                && let Some(entry) = index.find(id)?
+                            {
+                                out[idx] = Some((slot, entry));
+                                touched_slots.insert(slot);
+                            } else {
+                                next.push((id, idx));
+                            }
+                        }
+                    }
+                    remaining = next;
+                }
+            }
+            for slot in touched_slots {
+                catalog.open_pack(slot)?;
+            }
+            Ok(out)
+        })
+    }
+
+    /// Resolve, CRC32+OID authenticate, optionally parse tree children, and
+    /// optionally capture ready-to-emit compressed records for a batch of
+    /// packed objects sorted by `(slot, entry.offset)`.
+    pub(crate) fn batch_resolve_packed(
+        &mut self,
+        ctx: &mut BatchPackContext,
+        items: &[(Oid, usize, pack::Entry)],
+        want_trees: bool,
+        collect_blobs: bool,
+        capture: Option<CaptureConfig>,
+    ) -> Result<BatchResolveResult, Error> {
+        let mut total = BatchResolveResult::default();
+        if items.is_empty() {
+            return Ok(total);
+        }
+        let hash = self.db.borrow().kind;
+        let object_limit = self.object_limit;
+        let Some(Some(catalog)) = self.catalog.as_mut() else {
+            return Err(Error::Malformed("missing pack catalog"));
+        };
+        let mut fallback_items: Vec<(Oid, usize, pack::Entry)> = Vec::new();
+        let mut start = 0usize;
+        while start < items.len() {
+            let slot = items[start].1;
+            let mut end = start + 1;
+            while end < items.len() && items[end].1 == slot {
+                end += 1;
+            }
+            let slice = &items[start..end];
+            start = end;
+            let slot_idx_name = catalog.slots[slot].idx_name.clone();
+            if ctx
+                .slot_names
+                .get(&slot)
+                .is_some_and(|name| name != &slot_idx_name)
+            {
+                ctx.reset_caches();
+            }
+            ctx.slot_names.insert(slot, slot_idx_name);
+            let pack = catalog.open_pack(slot).map_err(Error::from)?;
+            #[cfg(unix)]
+            let parallel = slice.len() >= 192 && self.db.borrow().replacements.is_empty();
+            #[cfg(not(unix))]
+            let parallel = false;
+            #[cfg(unix)]
+            if parallel {
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get().min(8))
+                    .min(slice.len() / 96);
+                if workers >= 2 {
+                    ctx.pool.ensure_workers(workers - 1);
+                    let actual = (ctx.pool.senders.len() + 1).min(workers);
+                    if actual >= 2 {
+                        const BATCH_WINDOW_SIZE: usize = 16 * 1024;
+                        const BATCH_MAX_WINDOWS: usize = 64;
+                        let chunk_len = slice.len().div_ceil(actual);
+                        let chunks: Vec<&[(Oid, usize, pack::Entry)]> =
+                            slice.chunks(chunk_len).collect();
+                        let bg_count = chunks.len().saturating_sub(1);
+                        let per_worker_budget = capture
+                            .as_ref()
+                            .map_or(0, |c| (c.budget_bytes / chunks.len()).max(1024 * 1024));
+                        let mut receivers = Vec::with_capacity(bg_count);
+                        for (i, chunk) in chunks[..bg_count].iter().enumerate() {
+                            let need_pack = ctx.pool.worker_slots[i] != Some(slot);
+                            let reader =
+                                if need_pack {
+                                    ctx.pool.worker_slots[i] = Some(slot);
+                                    Some(pack.private_window_reader(
+                                        BATCH_WINDOW_SIZE,
+                                        BATCH_MAX_WINDOWS,
+                                    )?)
+                                } else {
+                                    None
+                                };
+                            let cap = capture.as_ref().map(|c| CaptureConfig {
+                                compression: c.compression,
+                                reuse_deltas: c.reuse_deltas,
+                                excluded_offsets: Arc::clone(&c.excluded_offsets),
+                                budget_bytes: per_worker_budget,
+                            });
+                            let (reply, rx) = std::sync::mpsc::channel();
+                            ctx.pool.senders[i]
+                                .send(BatchJob::Resolve {
+                                    pack: reader,
+                                    slot,
+                                    hash,
+                                    object_limit,
+                                    items: chunk.to_vec(),
+                                    want_trees,
+                                    collect_blobs,
+                                    capture: cap,
+                                    reply,
+                                })
+                                .map_err(|_| Error::Malformed("pack resolve worker failed"))?;
+                            receivers.push(rx);
+                        }
+                        if ctx
+                            .main_pack
+                            .as_ref()
+                            .is_none_or(|(cached_slot, _)| *cached_slot != slot)
+                        {
+                            let reader =
+                                pack.private_window_reader(BATCH_WINDOW_SIZE, BATCH_MAX_WINDOWS)?;
+                            ctx.main_pack = Some((slot, reader));
+                        }
+                        let local_cap = capture.as_ref().map(|c| CaptureConfig {
+                            compression: c.compression,
+                            reuse_deltas: c.reuse_deltas,
+                            excluded_offsets: Arc::clone(&c.excluded_offsets),
+                            budget_bytes: per_worker_budget,
+                        });
+                        let last = chunks.last().copied().unwrap_or(&[]);
+                        let local_res = match ctx.main_pack.as_mut() {
+                            Some((_, local_reader)) => resolve_pack_chunk(
+                                local_reader,
+                                slot,
+                                hash,
+                                object_limit,
+                                last,
+                                want_trees,
+                                collect_blobs,
+                                local_cap.as_ref(),
+                                &mut ctx.main_state,
+                            ),
+                            None => Err(Error::Malformed("missing worker pack reader")),
+                        };
+                        let mut parts = Vec::with_capacity(chunks.len());
+                        let mut first_err: Option<Error> = None;
+                        for rx in receivers {
+                            match rx.recv() {
+                                Ok((res, work, perf)) => {
+                                    super::add_scan_work(&work);
+                                    add_scan_perf(&perf);
+                                    match res {
+                                        Ok(part) => parts.push(part),
+                                        Err(err) if first_err.is_none() => first_err = Some(err),
+                                        Err(_) => {}
+                                    }
+                                }
+                                Err(_) if first_err.is_none() => {
+                                    first_err =
+                                        Some(Error::Malformed("pack resolve worker failed"));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if let Some(err) = first_err {
+                            return Err(err);
+                        }
+                        parts.push(local_res?);
+                        for (part, fb) in parts {
+                            total.child_trees.extend(part.child_trees);
+                            total.child_blobs.extend(part.child_blobs);
+                            total.captured.extend(part.captured);
+                            fallback_items.extend(fb);
+                        }
+                        continue;
+                    }
+                }
+            }
+            let (part, fb) = resolve_pack_chunk(
+                pack,
+                slot,
+                hash,
+                object_limit,
+                slice,
+                want_trees,
+                collect_blobs,
+                capture.as_ref(),
+                &mut ctx.main_state,
+            )?;
+            total.child_trees.extend(part.child_trees);
+            total.child_blobs.extend(part.child_blobs);
+            total.captured.extend(part.captured);
+            fallback_items.extend(fb);
+        }
+
+        // Resolve any REF_DELTA / external-base items on the main thread with
+        // full catalog access.
+        for (oid, slot, entry) in fallback_items {
+            let checked = Self::resolve_entry(
+                Some(self.db.borrow()),
+                catalog,
+                slot,
+                entry,
+                BaseCache::Session,
+                None,
+                object_limit,
+            )
+            .map_err(Error::from)?;
+            if checked.verified_oid != Some(oid) {
+                loose::verify(oid, &checked.object)?;
+            }
+            if want_trees {
+                if checked.object.kind != ObjectKind::Tree {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Tree,
+                        actual: checked.object.kind,
+                    });
+                }
+                extract_tree_children(
+                    &checked.object.data,
+                    hash,
+                    collect_blobs,
+                    &mut total.child_trees,
+                    &mut total.child_blobs,
+                )?;
+            }
+            if capture.is_some() {
+                total.captured.push(CapturedPacked {
+                    oid,
+                    slot,
+                    entry,
+                    payload: CapturedPayload::Fallback,
+                });
+            }
+        }
+        Ok(total)
     }
 
     /// Only for private staging. The receiver must resolve every indexed
@@ -5394,6 +5809,515 @@ fn allocate_shared_window_budgets(pack_lens: &[u64], total_budget: usize) -> Vec
     }
 
     out
+}
+
+struct BatchWorkerState {
+    decode: pack::DecodeBuffers,
+    delta_cache: DeltaBaseCache,
+    compressor: Option<(u8, zlib_rs::Deflate)>,
+    comp_scratch: Vec<u8>,
+}
+
+impl BatchWorkerState {
+    fn new(cache_bytes: usize, cache_entries: usize) -> Self {
+        Self {
+            decode: pack::DecodeBuffers::default(),
+            delta_cache: DeltaBaseCache {
+                max_bytes: cache_bytes,
+                max_entries: cache_entries,
+                ..DeltaBaseCache::default()
+            },
+            compressor: None,
+            comp_scratch: Vec::new(),
+        }
+    }
+
+    fn compressor(&mut self, level: u8) -> (&mut zlib_rs::Deflate, &mut Vec<u8>) {
+        if self.comp_scratch.is_empty() {
+            self.comp_scratch.resize(64 * 1024, 0);
+        }
+        if self
+            .compressor
+            .as_ref()
+            .is_some_and(|(lvl, _)| *lvl != level)
+        {
+            self.compressor = None;
+        }
+        let (_, comp) = self
+            .compressor
+            .get_or_insert_with(|| (level, zlib_rs::Deflate::new(i32::from(level), true, 15)));
+        comp.reset();
+        (comp, &mut self.comp_scratch)
+    }
+}
+
+type PackedItem = (Oid, usize, pack::Entry);
+type ResolveChunkOutput = (BatchResolveResult, Vec<PackedItem>);
+
+#[cfg(unix)]
+type ResolveJobReply = (
+    Result<ResolveChunkOutput, Error>,
+    super::HotpathCounters,
+    OdbPerfCounters,
+);
+
+#[cfg(unix)]
+enum BatchJob {
+    Lookup {
+        file: File,
+        fanout: Box<[usize; 257]>,
+        count: usize,
+        width: usize,
+        large_rows: usize,
+        ids: Vec<Oid>,
+        need_crc: bool,
+        reply: std::sync::mpsc::Sender<Result<Vec<Option<pack::Entry>>, Error>>,
+    },
+    Resolve {
+        pack: Option<Pack>,
+        slot: usize,
+        hash: HashKind,
+        object_limit: Option<usize>,
+        items: Vec<PackedItem>,
+        want_trees: bool,
+        collect_blobs: bool,
+        capture: Option<CaptureConfig>,
+        reply: std::sync::mpsc::Sender<ResolveJobReply>,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct BatchPool {
+    senders: Vec<std::sync::mpsc::Sender<BatchJob>>,
+    worker_slots: Vec<Option<usize>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl BatchPool {
+    fn ensure_workers(&mut self, needed_bg: usize) {
+        while self.senders.len() < needed_bg {
+            let (tx, rx) = std::sync::mpsc::channel::<BatchJob>();
+            let Ok(handle) = std::thread::Builder::new().spawn(move || {
+                let mut state = BatchWorkerState::new(16 * 1024 * 1024, 4096);
+                let mut cached_pack: Option<(usize, Pack)> = None;
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        BatchJob::Lookup {
+                            mut file,
+                            fanout,
+                            count,
+                            width,
+                            large_rows,
+                            ids,
+                            need_crc,
+                            reply,
+                        } => {
+                            let res = pack::point::PointIndex::find_sorted_slice(
+                                &mut file, &fanout, count, width, large_rows, &ids, need_crc,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        BatchJob::Resolve {
+                            pack,
+                            slot,
+                            hash,
+                            object_limit,
+                            items,
+                            want_trees,
+                            collect_blobs,
+                            capture,
+                            reply,
+                        } => {
+                            super::reset_hotpath_counters();
+                            reset_odb_perf_counters();
+                            if let Some(new_pack) = pack {
+                                cached_pack = Some((slot, new_pack));
+                            }
+                            let res = match cached_pack.as_mut() {
+                                Some((cached_slot, worker_pack)) if *cached_slot == slot => {
+                                    resolve_pack_chunk(
+                                        worker_pack,
+                                        slot,
+                                        hash,
+                                        object_limit,
+                                        &items,
+                                        want_trees,
+                                        collect_blobs,
+                                        capture.as_ref(),
+                                        &mut state,
+                                    )
+                                }
+                                _ => Err(Error::Malformed("missing worker pack reader")),
+                            };
+                            let _ =
+                                reply.send((res, super::hotpath_counters(), odb_perf_counters()));
+                        }
+                    }
+                }
+            }) else {
+                break;
+            };
+            self.senders.push(tx);
+            self.worker_slots.push(None);
+            self.handles.push(handle);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BatchPool {
+    fn drop(&mut self) {
+        self.senders.clear();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(crate) struct BatchPackContext {
+    loose: LooseShardBloomCache,
+    slot_names: HashMap<usize, Vec<u8>>,
+    main_state: BatchWorkerState,
+    #[cfg(unix)]
+    main_pack: Option<(usize, Pack)>,
+    #[cfg(unix)]
+    pool: BatchPool,
+}
+
+impl BatchPackContext {
+    pub(crate) fn new() -> Self {
+        Self {
+            loose: LooseShardBloomCache::new(),
+            slot_names: HashMap::new(),
+            main_state: BatchWorkerState::new(32 * 1024 * 1024, 16_384),
+            #[cfg(unix)]
+            main_pack: None,
+            #[cfg(unix)]
+            pool: BatchPool::default(),
+        }
+    }
+
+    fn reset_caches(&mut self) {
+        self.slot_names.clear();
+        self.main_state = BatchWorkerState::new(32 * 1024 * 1024, 16_384);
+        #[cfg(unix)]
+        {
+            self.main_pack = None;
+            self.pool = BatchPool::default();
+        }
+    }
+}
+
+pub(crate) struct CaptureConfig {
+    pub(crate) compression: u8,
+    pub(crate) reuse_deltas: bool,
+    pub(crate) excluded_offsets: Arc<std::collections::HashSet<(usize, u64)>>,
+    pub(crate) budget_bytes: usize,
+}
+
+pub(crate) enum CapturedPayload {
+    Raw {
+        kind: pack::Kind,
+        raw_size: usize,
+        source_offset: u64,
+        raw_bytes: Vec<u8>,
+        data_offset: usize,
+    },
+    Precompressed {
+        kind: ObjectKind,
+        raw_size: usize,
+        zlib_bytes: Vec<u8>,
+    },
+    Fallback,
+}
+
+pub(crate) struct CapturedPacked {
+    pub(crate) oid: Oid,
+    pub(crate) slot: usize,
+    pub(crate) entry: pack::Entry,
+    pub(crate) payload: CapturedPayload,
+}
+
+#[derive(Default)]
+pub(crate) struct BatchResolveResult {
+    pub(crate) child_trees: Vec<Oid>,
+    pub(crate) child_blobs: Vec<Oid>,
+    pub(crate) captured: Vec<CapturedPacked>,
+}
+
+fn extract_tree_children(
+    data: &[u8],
+    hash: HashKind,
+    collect_blobs: bool,
+    child_trees: &mut Vec<Oid>,
+    child_blobs: &mut Vec<Oid>,
+) -> Result<(), Error> {
+    use rgit_kernel::tree::TreeMode;
+    let entries = crate::inspection::decode_tree(data, hash).map_err(Error::Filesystem)?;
+    for entry in entries {
+        match entry.mode {
+            TreeMode::Gitlink => {}
+            TreeMode::Tree => child_trees.push(entry.oid),
+            TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
+                if collect_blobs {
+                    child_blobs.push(entry.oid);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_local_offset_chain(
+    pack: &mut Pack,
+    slot: usize,
+    base_offset: u64,
+    leaf_offset: u64,
+    leaf_delta: Vec<u8>,
+    decode: &mut pack::DecodeBuffers,
+    cache: &mut DeltaBaseCache,
+    object_limit: Option<usize>,
+) -> Result<Option<(Arc<Object>, usize, usize)>, Error> {
+    let mut chain: Vec<(u64, Vec<u8>)> = vec![(leaf_offset, leaf_delta)];
+    let mut visited = BTreeSet::new();
+    visited.insert(leaf_offset);
+    let mut delta_bytes = chain[0].1.len();
+    let mut cur = base_offset;
+    let (mut base, mut depth, mut base_delta_bytes) = loop {
+        if let Some(hit) = cache.get((slot, cur)) {
+            break (hit.object, hit.depth, hit.delta_bytes);
+        }
+        if !visited.insert(cur) {
+            return Err(Error::DeltaCycle);
+        }
+        if chain.len() >= DELTA_LIMIT {
+            return Err(Error::Limit("delta depth"));
+        }
+        let (kind, data) = pack.read(pack::Entry::from_offset(cur, None), decode, object_limit)?;
+        match kind {
+            pack::Kind::Object(obj_kind) => {
+                let obj = Arc::new(Object {
+                    kind: obj_kind,
+                    data,
+                });
+                cache.insert(
+                    (slot, cur),
+                    &Resolved {
+                        object: obj.clone(),
+                        depth: 0,
+                        delta_bytes: 0,
+                        verified_oid: None,
+                    },
+                );
+                break (obj, 0usize, 0usize);
+            }
+            pack::Kind::Offset(next) => {
+                delta_bytes = delta_bytes.saturating_add(data.len());
+                if delta_bytes > DELTA_BUDGET {
+                    return Err(Error::Limit("delta chain instructions"));
+                }
+                chain.push((cur, data));
+                cur = next;
+            }
+            pack::Kind::Reference(_) => return Ok(None),
+        }
+    };
+    let limit = object_limit.unwrap_or_else(|| object_limit_for_kind(base.kind));
+    for (at_offset, delta) in chain.into_iter().rev() {
+        depth += 1;
+        base_delta_bytes = base_delta_bytes.saturating_add(delta.len());
+        if depth > DELTA_LIMIT {
+            return Err(Error::Limit("delta depth"));
+        }
+        if base_delta_bytes > DELTA_BUDGET {
+            return Err(Error::Limit("delta chain instructions"));
+        }
+        bump_delta_apply();
+        let data = pack::apply_delta_bounded(&base.data, &delta, limit)?;
+        base = Arc::new(Object {
+            kind: base.kind,
+            data,
+        });
+        if at_offset != leaf_offset {
+            cache.insert(
+                (slot, at_offset),
+                &Resolved {
+                    object: base.clone(),
+                    depth,
+                    delta_bytes: base_delta_bytes,
+                    verified_oid: None,
+                },
+            );
+        }
+    }
+    Ok(Some((base, depth, base_delta_bytes)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_pack_chunk(
+    pack: &mut Pack,
+    slot: usize,
+    hash: HashKind,
+    object_limit: Option<usize>,
+    items: &[PackedItem],
+    want_trees: bool,
+    collect_blobs: bool,
+    capture: Option<&CaptureConfig>,
+    state: &mut BatchWorkerState,
+) -> Result<ResolveChunkOutput, Error> {
+    let mut out = BatchResolveResult::default();
+    let mut fallback = Vec::new();
+    let mut raw_buf = Vec::new();
+    let mut used_bytes = 0usize;
+
+    for &(oid, _, entry) in items {
+        let can_capture_raw = capture.is_some_and(|c| c.reuse_deltas) && entry.has_crc();
+        let (kind, raw_size, data_offset, data) = if can_capture_raw {
+            let (rec, decoded) =
+                pack.read_located_with_data(entry, &mut state.decode, &mut raw_buf)?;
+            (rec.kind, rec.size, rec.data_offset, decoded)
+        } else {
+            let (kind, decoded) = pack.read(entry, &mut state.decode, object_limit)?;
+            (kind, decoded.len(), 0, decoded)
+        };
+        let (object, depth, delta_bytes) = match kind {
+            pack::Kind::Object(obj_kind) => (
+                Arc::new(Object {
+                    kind: obj_kind,
+                    data,
+                }),
+                0usize,
+                0usize,
+            ),
+            pack::Kind::Offset(base_offset) => {
+                let Some(resolved) = resolve_local_offset_chain(
+                    pack,
+                    slot,
+                    base_offset,
+                    entry.offset,
+                    data,
+                    &mut state.decode,
+                    &mut state.delta_cache,
+                    object_limit,
+                )?
+                else {
+                    fallback.push((oid, slot, entry));
+                    continue;
+                };
+                resolved
+            }
+            pack::Kind::Reference(_) => {
+                fallback.push((oid, slot, entry));
+                continue;
+            }
+        };
+        loose::verify(oid, &object)?;
+        super::bump_odb_object_read(object.kind);
+        if want_trees {
+            if object.kind != ObjectKind::Tree {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Tree,
+                    actual: object.kind,
+                });
+            }
+            extract_tree_children(
+                &object.data,
+                hash,
+                collect_blobs,
+                &mut out.child_trees,
+                &mut out.child_blobs,
+            )?;
+        }
+        state.delta_cache.insert(
+            (slot, entry.offset),
+            &Resolved {
+                object: object.clone(),
+                depth,
+                delta_bytes,
+                verified_oid: Some(oid),
+            },
+        );
+        if let Some(cfg) = capture {
+            let payload = if used_bytes >= cfg.budget_bytes {
+                CapturedPayload::Fallback
+            } else if !cfg.reuse_deltas {
+                let (comp, comp_scratch) = state.compressor(cfg.compression);
+                let mut zlib_bytes = Vec::with_capacity(object.data.len() / 2 + 16);
+                crate::write::object::compress_with(
+                    &mut zlib_bytes,
+                    b"",
+                    &object.data,
+                    comp,
+                    comp_scratch,
+                )
+                .map_err(Error::Filesystem)?;
+                used_bytes = used_bytes.saturating_add(zlib_bytes.len());
+                CapturedPayload::Precompressed {
+                    kind: object.kind,
+                    raw_size: object.data.len(),
+                    zlib_bytes,
+                }
+            } else if !can_capture_raw {
+                CapturedPayload::Fallback
+            } else {
+                match kind {
+                    pack::Kind::Object(_) => {
+                        used_bytes = used_bytes.saturating_add(raw_buf.len());
+                        CapturedPayload::Raw {
+                            kind,
+                            raw_size,
+                            source_offset: entry.offset,
+                            raw_bytes: raw_buf.clone(),
+                            data_offset,
+                        }
+                    }
+                    pack::Kind::Offset(base_off) => {
+                        if cfg.excluded_offsets.contains(&(slot, base_off)) {
+                            let (comp, comp_scratch) = state.compressor(cfg.compression);
+                            let mut zlib_bytes = Vec::with_capacity(object.data.len() / 2 + 16);
+                            crate::write::object::compress_with(
+                                &mut zlib_bytes,
+                                b"",
+                                &object.data,
+                                comp,
+                                comp_scratch,
+                            )
+                            .map_err(Error::Filesystem)?;
+                            used_bytes = used_bytes.saturating_add(zlib_bytes.len());
+                            CapturedPayload::Precompressed {
+                                kind: object.kind,
+                                raw_size: object.data.len(),
+                                zlib_bytes,
+                            }
+                        } else {
+                            used_bytes = used_bytes.saturating_add(raw_buf.len());
+                            CapturedPayload::Raw {
+                                kind,
+                                raw_size,
+                                source_offset: entry.offset,
+                                raw_bytes: raw_buf.clone(),
+                                data_offset,
+                            }
+                        }
+                    }
+                    pack::Kind::Reference(_) => CapturedPayload::Fallback,
+                }
+            };
+            out.captured.push(CapturedPacked {
+                oid,
+                slot,
+                entry,
+                payload,
+            });
+            if raw_buf.capacity() > 1024 * 1024 {
+                raw_buf = Vec::new();
+            }
+        }
+    }
+    Ok((out, fallback))
 }
 
 #[cfg(test)]

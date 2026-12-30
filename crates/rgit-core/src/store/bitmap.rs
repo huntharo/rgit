@@ -152,7 +152,17 @@ impl Default for Inventory {
 
 impl Inventory {
     pub(super) fn new(packs: &super::odb::PackInventory) -> Result<Self, Error> {
-        let mut cache = Self::default();
+        let total: usize = packs
+            .values()
+            .map(BTreeMap::len)
+            .sum::<usize>()
+            .min(MAX_OBJECTS);
+        let mut cache = Self {
+            ids: HashMap::with_capacity(total),
+            rows: Vec::with_capacity(total),
+            links: std::sync::atomic::AtomicUsize::new(0),
+            limit: link_budget(),
+        };
         for &id in packs.values().flat_map(|pack| pack.keys()) {
             if let std::collections::hash_map::Entry::Vacant(slot) = cache.ids.entry(Key(id)) {
                 if cache.rows.len() == MAX_OBJECTS {
@@ -368,14 +378,17 @@ pub(crate) fn encode(
     if visited != count {
         return Err(Error::Malformed("cyclic bitmap graph").into());
     }
-    let mut previous: Option<Bits> = None;
-    for (bit, row) in selected.into_iter().enumerate() {
-        let mut reached = Bits::new(count);
-        for (i, &mask) in masks.iter().enumerate() {
-            if mask & (1 << bit) != 0 {
-                reached.set(inverse[i]);
-            }
+    let mut reached_all: Vec<Bits> = (0..selected.len()).map(|_| Bits::new(count)).collect();
+    for (pos, &row) in layout.order.iter().enumerate() {
+        let mut m = masks[row];
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            m &= m - 1;
+            reached_all[bit].set(pos);
         }
+    }
+    let mut previous: Option<Bits> = None;
+    for (row, reached) in selected.into_iter().zip(reached_all) {
         let mut full = Vec::new();
         reached.encode(&mut full);
         let mut delta = Vec::new();
@@ -876,6 +889,92 @@ pub(crate) fn read(dir: &Anchor, name: &[u8]) -> Result<Option<Vec<u8>>, Error> 
         }
         Ok(())
     })
+}
+
+/// Validate that an existing standalone MIDX bitmap parses cleanly, matches
+/// `midx`'s checksum and reverse order, and covers every commit reachable from
+/// `roots` (all of which must already reside in `midx`).
+pub(crate) fn midx_bitmap_is_fresh(
+    pack: &Anchor,
+    db: &ObjectDatabase,
+    hash: HashKind,
+    midx: &Midx,
+    checksum: Oid,
+    roots: &[Oid],
+) -> Result<bool, Error> {
+    if roots.is_empty() {
+        return Ok(false);
+    }
+    let name = format!(
+        "multi-pack-index-{}.bitmap",
+        crate::ObjectId::from(checksum)
+    );
+    let Some(bytes) = read(pack, name.as_bytes())? else {
+        return Ok(false);
+    };
+    let Some(order) = midx.bitmap_order(hash, pack, checksum)? else {
+        return Ok(false);
+    };
+    let bitmap = Bitmap::parse(checksum, &bytes, &order)?;
+    if bitmap.entries.is_empty() {
+        return Ok(false);
+    }
+    let objects = order.len();
+    let inverse = Layout::invert(&order);
+    let mut reader = None;
+    let mut covered: Option<Bits> = None;
+    let mut checked_commits = 0usize;
+    for &root in roots {
+        let Some(row) = midx.find_row(root)? else {
+            return Ok(false);
+        };
+        let pos = inverse[row];
+        let commit_row = if bitmap.types[0].has(pos) {
+            row
+        } else if bitmap.types[3].has(pos) {
+            let read = reader.get_or_insert_with(|| ReadSession::new(db));
+            let (target, _) = read.peel(root, None)?;
+            let Some(target_row) = midx.find_row(target)? else {
+                return Ok(false);
+            };
+            if !bitmap.types[0].has(inverse[target_row]) {
+                continue;
+            }
+            target_row
+        } else {
+            continue;
+        };
+        checked_commits += 1;
+        if bitmap.rows.contains_key(&commit_row) {
+            continue;
+        }
+        let all = match &mut covered {
+            Some(bits) => bits,
+            None => {
+                let mut union = Bits::new(objects);
+                let mut work = 0usize;
+                for i in 0..bitmap.entries.len() {
+                    let mut reach = Bits::new(objects);
+                    let mut pending = Some(i);
+                    while let Some(idx) = pending {
+                        work += objects.div_ceil(64);
+                        if work > 32 * 1024 * 1024 {
+                            return Ok(false);
+                        }
+                        let entry = &bitmap.entries[idx];
+                        entry.bits.xor_into(objects, &mut reach)?;
+                        pending = entry.xor;
+                    }
+                    union.or(&reach);
+                }
+                covered.insert(union)
+            }
+        };
+        if !all.has(inverse[commit_row]) {
+            return Ok(false);
+        }
+    }
+    Ok(checked_commits > 0)
 }
 
 /// Parse and checksum every bitmap a reader could use: each pack bitmap with
