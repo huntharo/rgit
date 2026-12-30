@@ -254,6 +254,9 @@ mod wave18_history_plumbing;
 mod wave18_repo_mode_matrix;
 #[path = "cli_suite/wave18_scaling_gate.rs"]
 mod wave18_scaling_gate;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "cli_suite/wave18_storage_scaling.rs"]
+mod wave18_storage_scaling;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;
