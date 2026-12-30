@@ -95,6 +95,8 @@ pub(crate) struct WalkGraph {
     fault: Mutex<Option<Error>>,
     damaged: AtomicBool,
     checked: Vec<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    rank_count: AtomicU64,
 }
 
 struct WalkLayer {
@@ -1068,6 +1070,19 @@ impl WalkGraph {
             return Err(Error::GenerationMismatch(
                 "commit-graph corrected commit date",
             ));
+        }
+        // Sparse histories never reach the threshold. On a large single
+        // layer wait for several distinct pages per parent-array group
+        // before copying active groups in parallel.
+        #[cfg(target_os = "linux")]
+        if self.layers.len() == 1
+            && (250_000..=2_000_000).contains(&layer.end)
+            && self.rank_count.fetch_add(1, Ordering::Relaxed) == (layer.end / 768) as u64
+            && let Storage::Paged(pages) = &layer.raw
+        {
+            pages.promote_active(
+                layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
+            )?;
         }
         self.checked[pos / 64].fetch_or(1 << (pos % 64), Ordering::Relaxed);
         Ok(if self.uses_v2 {
