@@ -32,9 +32,12 @@ use crate::{
 };
 
 const MAX_HEADER: u64 = 8 * 1024 * 1024;
-const MAX_PACK: u64 = 512 * 1024 * 1024;
-const MAX_OBJECTS: usize = 262_144;
+pub(crate) const MAX_PACK: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_OBJECTS: usize = 262_144;
 const MAX_LINKS: usize = 4_000_000;
+// The streaming verifier discards each adjacency list before the next
+// object. Bound cumulative work independently of buffered graph storage.
+const MAX_STREAMED_LINKS: usize = 16 * 1024 * 1024;
 
 pub struct BundleHeader {
     pub prerequisites: Vec<ObjectId>,
@@ -305,34 +308,6 @@ impl Repository {
         if heads.is_empty() {
             return Err(store_corrupt("Refusing to create empty bundle."));
         }
-        let excluded = closure(
-            hash,
-            &mut reader,
-            boundary.clone(),
-            &mut WalkChecks {
-                boundary_only: true,
-                ..WalkChecks::default()
-            },
-        )?;
-        // A tag can outlive the exclusion of its peeled commit. Only a
-        // declared boundary guarantees that a receiver has that target.
-        // Otherwise walk the tag's links, even on a disjoint history.
-        let pending = tips.into_iter().map(|id| (id, None)).collect();
-        let mut pack = Pack::new();
-        let mut done = BTreeMap::new();
-        walk(
-            hash,
-            &mut reader,
-            pending,
-            &mut done,
-            |id, object| pack.add(id, object),
-            &excluded,
-            &mut WalkChecks {
-                filter: filter.as_ref(),
-                omit_present: true,
-                ..WalkChecks::default()
-            },
-        )?;
         let mut output = if version == 2 {
             b"# v2 git bundle\n".to_vec()
         } else {
@@ -341,10 +316,10 @@ impl Repository {
                 HashKind::Sha256 => b"# v3 git bundle\n@object-format=sha256\n".to_vec(),
             }
         };
-        if let Some(filter) = filter {
+        if let Some(filter) = &filter {
             writeln!(output, "@filter={filter}")?;
         }
-        for id in boundary {
+        for &id in &boundary {
             // Git comments each prerequisite with its commit subject.
             let object = reader.read(id)?;
             let message = object
@@ -369,6 +344,37 @@ impl Repository {
             output.push(b'\n');
         }
         output.push(b'\n');
+        if filter.is_none() && self.bundle_range_pack(&tips, &boundary, &mut output)? {
+            return Ok(output);
+        }
+        let excluded = closure(
+            hash,
+            &mut reader,
+            boundary,
+            &mut WalkChecks {
+                boundary_only: true,
+                ..WalkChecks::default()
+            },
+        )?;
+        // A tag can outlive the exclusion of its peeled commit. Only a
+        // declared boundary guarantees that a receiver has that target.
+        // Otherwise walk the tag's links, even on a disjoint history.
+        let pending = tips.into_iter().map(|id| (id, None)).collect();
+        let mut pack = Pack::new();
+        let mut done = BTreeMap::new();
+        walk(
+            hash,
+            &mut reader,
+            pending,
+            &mut done,
+            |id, object| pack.add(id, object),
+            &excluded,
+            &mut WalkChecks {
+                filter: filter.as_ref(),
+                omit_present: true,
+                ..WalkChecks::default()
+            },
+        )?;
         let (bytes, _, _) = pack.finish(hash)?;
         output.extend_from_slice(&bytes);
         Ok(output)
@@ -430,34 +436,57 @@ impl Repository {
         let objects = common.sub(b"objects")?;
         objects.sub(b"pack")?;
         let header = BundleHeader::read(&mut file)?;
-        if header.filter.is_some() && transfer_filter.is_some_and(|filter| header.filter != filter)
+        if header.filter.is_some()
+            && transfer_filter
+                .as_ref()
+                .is_some_and(|filter| &header.filter != filter)
         {
             return Err(Error::UnsupportedCapability(
                 "bundle filter differs from the requested transfer",
             ));
         }
-        let (indexed, input) = self.decode_bundle(&header, file, cancellation)?;
-        let thin = indexed.records.iter().any(|record| {
-            record
-                .delta
-                .is_some_and(|(base, _)| !indexed.objects.contains_key(&base))
-        });
-        let (bytes, hash, index) = if thin {
-            drop(input);
-            let mut full = Pack::new();
-            for (id, object) in indexed.objects {
-                check_cancel(cancellation)?;
-                full.0.add(id, object)?;
-            }
-            full.finish(header.hash)?
+        let start = file.stream_position()?;
+        let decoded = self.decode_bundle(&header, file.try_clone()?, cancellation);
+        let stream = matches!(
+            decoded,
+            Err(Error::GraphLimit {
+                resource: "bundle prerequisite graph",
+                ..
+            })
+        ) && header.filter.is_none()
+            && transfer_filter.is_none()
+            && !header.prerequisites.is_empty();
+        let (staging, hash, index) = if stream {
+            file.seek(SeekFrom::Start(start))?;
+            let staging = Quarantine::new(&objects).map_err(boxed)?;
+            let (hash, index) = self.stage_incremental(&header, file, &staging)?;
+            (staging, hash, index)
         } else {
-            (input, indexed.hash, indexed.index)
+            let (indexed, input) = decoded?;
+            let staging = Quarantine::new(&objects).map_err(boxed)?;
+            let thin = indexed.records.iter().any(|record| {
+                record
+                    .delta
+                    .is_some_and(|(base, _)| !indexed.objects.contains_key(&base))
+            });
+            let (bytes, hash, index) = if thin {
+                drop(input);
+                let mut full = Pack::new();
+                for (id, object) in indexed.objects {
+                    check_cancel(cancellation)?;
+                    full.0.add(id, object)?;
+                }
+                full.finish(header.hash)?
+            } else {
+                (input, indexed.hash, indexed.index)
+            };
+
+            let mut destination = staging.create_pack().map_err(boxed)?;
+            destination.write_all(&bytes)?;
+            crate::fsx::sync_file(&destination, crate::fsx::FsyncComponent::Pack)?;
+            drop(destination);
+            (staging, hash, index)
         };
-        let staging = Quarantine::new(&objects).map_err(boxed)?;
-        let mut destination = staging.create_pack().map_err(boxed)?;
-        destination.write_all(&bytes)?;
-        crate::fsx::sync_file(&destination, crate::fsx::FsyncComponent::Pack)?;
-        drop(destination);
         staging.stage_index(&index).map_err(boxed)?;
         failpoint("bundle.before-pack-install")?;
         check_cancel(cancellation)?;
@@ -468,6 +497,112 @@ impl Repository {
             .install_with(hash, header.filter.is_some(), || Ok(()))
             .map_err(boxed)?;
         Ok(header)
+    }
+
+    /// A prerequisite can have more history than the buffered decoder can
+    /// hold. For standalone increments accept only links and external bases
+    /// proven by the advertised snapshots themselves. Authenticate those
+    /// snapshots and every received record before the regular install step.
+    fn stage_incremental(
+        &self,
+        header: &BundleHeader,
+        file: File,
+        staging: &Quarantine<'_>,
+    ) -> Result<(Oid, Vec<u8>), Error> {
+        use crate::store::{
+            odb::ObjectDatabase,
+            pack::{index_received, transfer::LocalPack},
+        };
+        let hash = header.hash;
+        let db = self.inner.local_object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let boundary = closure(
+            hash,
+            &mut reader,
+            header.prerequisites.iter().map(|id| id.oid()).collect(),
+            &mut WalkChecks {
+                boundary_only: true,
+                ..Default::default()
+            },
+        )?;
+        for (&id, &kind) in &boundary {
+            if kind == ObjectKind::Blob {
+                reader.checkout_blob(id, &mut std::io::sink())?;
+            }
+        }
+        drop(reader);
+        let mut output = staging.create_pack().map_err(boxed)?;
+        let len = std::io::copy(&mut file.take(MAX_PACK + 1), &mut output)?;
+        crate::fsx::sync_file(&output, crate::fsx::FsyncComponent::Pack)?;
+        drop(output);
+        verify_pack_envelope(&mut staging.open_pack().map_err(boxed)?, hash)?;
+        let anchor = staging.anchor().map_err(boxed)?;
+        let indexed = index_received(
+            staging.open_pack().map_err(boxed)?,
+            hash,
+            Some((&anchor, &db)),
+            || Ok(()),
+        )?;
+        let local = LocalPack::open(
+            staging.open_pack().map_err(boxed)?,
+            indexed.index.clone(),
+            hash,
+        )?;
+        let mut provided = boundary;
+        let end = len - hash.byte_len() as u64;
+        for record in local.records() {
+            let row = record?;
+            // index_received appends borrowed bases after the received
+            // records. Never let an unrelated local object serve as one.
+            if row.offset >= end && provided.get(&row.id) != Some(&row.kind) {
+                return Err(store_corrupt("Bundle delta base outside prerequisites"));
+            }
+            if provided
+                .insert(row.id, row.kind)
+                .is_some_and(|kind| kind != row.kind)
+            {
+                return Err(store_corrupt("Bundle object link type mismatch"));
+            }
+        }
+        drop(local);
+        for head in &header.heads {
+            let kind = provided
+                .get(&head.id.oid())
+                .ok_or(Error::MissingObject(head.id))?;
+            if (head.name == b"HEAD" || head.name.starts_with(b"refs/heads/"))
+                && *kind != ObjectKind::Commit
+            {
+                return Err(store_corrupt("Bundle branch does not name a commit"));
+            }
+        }
+        // Check each edge while its source is inflated. No adjacency lists
+        // or reconstructed blobs survive the visitor.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let edges = AtomicUsize::new(0);
+        let verified = ReadSession::<&ObjectDatabase>::inspect_indexed_pack(
+            &anchor,
+            hash,
+            indexed.index,
+            |id, object| -> Result<(), Error> {
+                if provided.get(&id) != Some(&object.kind) {
+                    return Err(store_corrupt("Bundle object link type mismatch"));
+                }
+                let links = links(hash, object).map_err(boxed)?;
+                let prior = edges.fetch_add(links.len(), Ordering::Relaxed);
+                if prior.saturating_add(links.len()) > MAX_STREAMED_LINKS {
+                    return Err(store_corrupt("Bundle exceeds link limit"));
+                }
+                for (target, expected) in links {
+                    if provided.get(&target) != Some(&expected) {
+                        return Err(store_corrupt(
+                            "Bundle references missing or mistyped objects",
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(verified.into_index()?)
     }
 
     fn decode_bundle(
@@ -760,8 +895,8 @@ fn check_cancel(cancellation: Option<&Cancellation>) -> Result<(), Error> {
 struct WalkChecks<'a> {
     filter: Option<&'a Filter>,
     omit_present: bool,
-    // When planning a range, mark just the boundary snapshots. Installation
-    // retains the full closure check before any object enters quarantine.
+    // A positive range can use only the advertised snapshots. When using
+    // these for installation, stage_incremental also authenticates blobs.
     boundary_only: bool,
     cancellation: Option<&'a Cancellation>,
     omitted: BTreeMap<Oid, ObjectKind>,
@@ -865,6 +1000,18 @@ fn walk(
         count += edges.len();
         bytes = bytes.saturating_add(object.data.len() as u64);
         if count > MAX_LINKS || seen.len() >= MAX_OBJECTS || bytes > MAX_PACK {
+            if !checks.boundary_only && !checks.omit_present {
+                return Err(Error::GraphLimit {
+                    resource: "bundle prerequisite graph",
+                    limit: if count > MAX_LINKS {
+                        MAX_LINKS
+                    } else if seen.len() >= MAX_OBJECTS {
+                        MAX_OBJECTS
+                    } else {
+                        MAX_PACK as usize
+                    },
+                });
+            }
             return Err(store_corrupt("Bundle graph exceeds resource limits"));
         }
         seen.insert(id, object.kind);
@@ -915,6 +1062,108 @@ fn boxed(error: crate::transport::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_incremental_accepts_only_declared_bases_and_links() -> Result<(), Error> {
+        use crate::write::{CommitRequest, InitOptions, Signature};
+        let root = tempfile::tempdir()?;
+        let repo = crate::write::init(root.path(), &InitOptions::default())?;
+        let hash = repo.object_hash();
+        let objects = repo.common_anchor()?.sub(b"objects")?;
+        let data: Vec<u8> = (0u32..4096).flat_map(u32::to_le_bytes).collect();
+        let base = repo.write_blob(&data)?;
+        let other = repo.write_blob(b"unrelated")?;
+        let who = Signature {
+            name: b"A".to_vec(),
+            email: b"a@a".to_vec(),
+            seconds: 1700000000,
+            offset_minutes: 0,
+        };
+        let mut changed = data.clone();
+        changed.push(b'x');
+        let target = crate::write::hash_object(hash, crate::ObjectKind::Blob, &changed)?;
+        for included in [true, false] {
+            let id = if included { base } else { other };
+            let tree = repo.mktree(format!("100644 blob {id}\tf\n").as_bytes(), false, false)?;
+            let parent = repo.commit_tree(
+                tree,
+                &[],
+                &CommitRequest {
+                    message: b"base\n".to_vec(),
+                    author: who.clone(),
+                    committer: who.clone(),
+                    allow_empty: true,
+                },
+            )?;
+            for delta in [true, false] {
+                let mut pack = Pack::new();
+                let head = if delta {
+                    pack.0 = pack.0.with_thin_bases(
+                        [(
+                            base.oid(),
+                            Object {
+                                kind: ObjectKind::Blob,
+                                data: data.clone(),
+                            },
+                        )],
+                        false,
+                    );
+                    pack.0.add(
+                        target.oid(),
+                        Object {
+                            kind: ObjectKind::Blob,
+                            data: changed.clone(),
+                        },
+                    )?;
+                    target
+                } else {
+                    let bytes = [b"100644 file\0".as_slice(), base.as_slice()].concat();
+                    let tree = crate::write::hash_object(hash, crate::ObjectKind::Tree, &bytes)?;
+                    pack.0.add(
+                        tree.oid(),
+                        Object {
+                            kind: ObjectKind::Tree,
+                            data: bytes,
+                        },
+                    )?;
+                    tree
+                };
+                let (bytes, _, _) = pack.finish(hash)?;
+                if delta {
+                    assert_eq!((bytes[12] >> 4) & 7, 7);
+                }
+                let mut file = tempfile::tempfile()?;
+                file.write_all(&bytes)?;
+                file.rewind()?;
+                let header = BundleHeader {
+                    prerequisites: vec![parent],
+                    heads: vec![Reference {
+                        name: b"refs/tags/t".to_vec(),
+                        id: head,
+                    }],
+                    hash,
+                    filter: None,
+                };
+                let stage = Quarantine::new(&objects).map_err(boxed)?;
+                let result = repo.stage_incremental(&header, file, &stage);
+                if included {
+                    result?;
+                } else {
+                    let message = if delta {
+                        "outside prerequisites"
+                    } else {
+                        "missing or mistyped"
+                    };
+                    assert!(result.is_err_and(|err| err.to_string().contains(message)));
+                }
+            }
+        }
+        assert_eq!(
+            std::fs::read_dir(repo.git_dir().join("objects/pack"))?.count(),
+            0
+        );
+        Ok(())
+    }
 
     #[test]
     fn incompatible_omitted_links_are_rejected_before_bundle_installation() -> Result<(), Error> {
