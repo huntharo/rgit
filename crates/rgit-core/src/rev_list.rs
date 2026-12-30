@@ -1768,6 +1768,7 @@ impl QueryWalk {
         options: &RevListOptions,
         absent: &mut Vec<ObjectId>,
         mut omitted_out: Option<&mut Vec<ObjectId>>,
+        mut batch: Option<&mut dyn FnMut(ObjectId) -> Result<(), Error>>,
     ) -> Result<Vec<ListedObject>, Error> {
         let mut result = Vec::new();
         let mut depths = HashMap::<ObjectId, u64>::new();
@@ -1790,18 +1791,28 @@ impl QueryWalk {
         // Tree rows supply both path and ID. For a bounded listing the
         // presence check is enough even if paths will be printed.
         let check_blobs = (options.object_ids_only
-            || options.read_grafts && options.max_count.is_some())
+            || options.read_grafts && (options.max_count.is_some() || batch.is_some()))
             && !options.disk_usage
             && filter.is_none()
             && paths.is_empty()
             && missing == MissingAction::Error;
+        let batch_blobs = check_blobs && batch.is_some() && !self.objects.has_replacements();
         for (root, provided) in pending {
             stack.push((root, 0u64, provided && !options.filter_provided_objects));
             while let Some((mut item, depth, explicit)) = stack.pop() {
                 if options.unpacked && self.omitted.contains(&item.id) {
                     continue;
                 }
-                let revisit = seen.contains(&item.id);
+                // With no filter or missing-object reporting, a leaf's
+                // first visit is final. Claim it with a single table probe.
+                let leaf = batch
+                    .as_mut()
+                    .filter(|_| batch_blobs && item.kind == ObjectKind::Blob && !explicit);
+                let revisit = if leaf.is_some() {
+                    !seen.insert(item.id)
+                } else {
+                    seen.contains(&item.id)
+                };
                 if revisit {
                     // Only a tree reached nearer the root is expanded again.
                     match (max_depth, depths.get(&item.id)) {
@@ -1814,6 +1825,16 @@ impl QueryWalk {
                         resource: "reachable objects",
                         limit: self.limits.max_parent_links,
                     });
+                }
+                if let Some(check) = leaf {
+                    check(item.id)?;
+                    if options
+                        .object_type
+                        .is_none_or(|kind| kind == ObjectKind::Blob)
+                    {
+                        result.push(item);
+                    }
+                    continue;
                 }
                 if missing != MissingAction::Error && !self.present(item.id)? {
                     if seen.insert(item.id) && missing != MissingAction::AllowAny {
@@ -2050,6 +2071,34 @@ impl QueryWalk {
         }
         Ok(result)
     }
+
+    fn check_blob(&mut self, id: ObjectId) -> Result<(), Error> {
+        if !self.objects.contains_local(id)? {
+            crate::store::count_work(|w| w.rev_list_blob_reads += 1);
+            self.objects.read(id)?;
+        }
+        Ok(())
+    }
+}
+
+/// Probe packed leaves in sorted batches while DFS continues through the
+/// next directories. Keep a single outstanding batch. Loose, alternate and
+/// promised objects still use the walk's regular presence and retry rules.
+fn packed_leaves(
+    db: crate::store::odb::ObjectDatabase,
+    mut ids: Vec<ObjectId>,
+) -> Result<Vec<ObjectId>, Error> {
+    use crate::store::odb::{BatchPackContext, ReadSession};
+    let mut reader = ReadSession::new(db);
+    let mut context = BatchPackContext::new();
+    ids.sort_unstable();
+    let keys: Vec<_> = ids.iter().map(|id| id.oid()).collect();
+    let hits = reader.batch_lookup_packed(&mut context, &keys, false)?;
+    Ok(ids
+        .into_iter()
+        .zip(hits)
+        .filter_map(|(id, hit)| hit.is_none().then_some(id))
+        .collect())
 }
 
 impl Repository {
@@ -3660,17 +3709,69 @@ impl Repository {
                     },
                     &mut Vec::new(),
                     None,
+                    None,
                 )?;
             }
-            walk.list_objects(
-                positive,
-                &mut seen,
-                compiled.as_ref(),
-                &paths,
-                options,
-                &mut missing,
-                collect_omitted.then_some(&mut omitted),
-            )?
+            std::thread::scope(|scope| {
+                let mut job: Option<
+                    std::thread::ScopedJoinHandle<'_, Result<Vec<ObjectId>, Error>>,
+                > = None;
+                let mut leaves = Vec::new();
+                let mut remaining = Vec::new();
+                let join =
+                    |handle: std::thread::ScopedJoinHandle<'_, Result<Vec<ObjectId>, Error>>| {
+                        handle
+                            .join()
+                            .map_err(|_| store_corrupt("object listing worker failed"))?
+                    };
+                let mut queue = |id| {
+                    leaves.push(id);
+                    if leaves.len() == 32_768 {
+                        if let Some(previous) = job.take() {
+                            remaining.extend(join(previous)?);
+                        }
+                        let db = self.inner.local_object_database()?;
+                        let batch = std::mem::take(&mut leaves);
+                        let io = crate::fsx::current_io_scope();
+                        job = Some(std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let _guard = crate::fsx::enter_io_scope(io);
+                            packed_leaves(db, batch)
+                        })?);
+                    }
+                    Ok(())
+                };
+                let listed = walk.list_objects(
+                    positive,
+                    &mut seen,
+                    compiled.as_ref(),
+                    &paths,
+                    options,
+                    &mut missing,
+                    collect_omitted.then_some(&mut omitted),
+                    if simple
+                        && (options.object_ids_only
+                            || options.max_count.is_some()
+                            || !edges.is_empty())
+                    {
+                        Some(&mut queue)
+                    } else {
+                        None
+                    },
+                );
+                if let Some(previous) = job {
+                    remaining.extend(join(previous)?);
+                }
+                let listed = listed?;
+                if leaves.len() >= 256 {
+                    remaining.extend(packed_leaves(self.inner.local_object_database()?, leaves)?);
+                } else {
+                    remaining.extend(leaves);
+                }
+                for id in remaining {
+                    walk.check_blob(id)?;
+                }
+                Ok::<_, Error>(listed)
+            })?
         } else {
             Vec::new()
         };
