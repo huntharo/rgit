@@ -246,6 +246,8 @@ mod wave17_branch_worktree;
 mod wave17_checkout_status_stash;
 mod wave17_count_transport_emfile;
 mod wave17_grep_log_shortlog_rangediff;
+#[path = "cli_suite/wave18_history_plumbing.rs"]
+mod wave18_history_plumbing;
 #[path = "cli_suite/wave18_repo_mode_matrix.rs"]
 mod wave18_repo_mode_matrix;
 mod wave20b_audit;
