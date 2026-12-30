@@ -30,8 +30,10 @@ struct InputMeta {
     reset_author: bool,
     #[arg(long)]
     date: Option<String>,
-    #[arg(short = 's', long)]
+    #[arg(short = 's', long, overrides_with = "no_signoff")]
     signoff: bool,
+    #[arg(long, overrides_with = "signoff")]
+    no_signoff: bool,
     #[arg(long)]
     trailer: Vec<OsString>,
     #[arg(short='v',long,action=clap::ArgAction::Count, overrides_with="no_verbose")]
@@ -40,8 +42,10 @@ struct InputMeta {
     no_verbose: bool,
     #[arg(long)]
     cleanup: Option<String>,
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_allow_empty_message")]
     allow_empty_message: bool,
+    #[arg(long, overrides_with = "allow_empty_message")]
+    no_allow_empty_message: bool,
 }
 
 #[derive(Args)]
@@ -192,7 +196,7 @@ impl Context<'_> {
         } else if implicit {
             if self.amend {
                 if !edit
-                    && !meta.signoff
+                    && !(meta.signoff && !meta.no_signoff)
                     && meta.trailer.is_empty()
                     && meta.cleanup.is_none()
                     && value(b"cleanup").is_none()
@@ -252,7 +256,7 @@ impl Context<'_> {
             }
             stripspace(&kept)
         };
-        if meta.signoff {
+        if meta.signoff && !meta.no_signoff {
             raw = trailers::signoff(&raw, self.committer);
         }
         if !meta.trailer.is_empty() {
@@ -334,7 +338,7 @@ impl Context<'_> {
             }
         }
         let message = clean(&raw);
-        if !meta.allow_empty_message {
+        if !(meta.allow_empty_message && !meta.no_allow_empty_message) {
             let empty = if mode == b"verbatim" {
                 message.is_empty()
             } else {

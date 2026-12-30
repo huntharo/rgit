@@ -237,7 +237,8 @@ pub(crate) fn run(
                     whitespace: None,
                     combined: Default::default(),
                 };
-                let staged = repo.diff_report(rgit_core::DiffSource::HeadToIndex, &paths, &request)?;
+                let staged =
+                    repo.diff_report(rgit_core::DiffSource::HeadToIndex, &paths, &request)?;
                 if !staged.diff.patch.is_empty() {
                     writeln!(out, "Changes to be committed:")?;
                     if color {

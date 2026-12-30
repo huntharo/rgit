@@ -384,7 +384,30 @@ pub struct Grep {
     #[command(flatten)]
     output: GrepOutput,
     #[command(flatten)]
+    extra: Box<GrepExtra>,
+    #[command(flatten)]
     input: GrepInput,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct GrepExtra {
+    #[arg(long, overrides_with = "no_full_name")]
+    full_name: bool,
+    #[arg(long, overrides_with = "full_name")]
+    no_full_name: bool,
+    #[arg(short = 'm', long = "max-count", value_name = "NUM")]
+    max_count: Option<usize>,
+    #[arg(long, overrides_with = "no_exclude_standard")]
+    _exclude_standard: bool,
+    #[arg(long = "no-exclude-standard", overrides_with = "_exclude_standard")]
+    no_exclude_standard: bool,
+    #[arg(long, overrides_with = "line_number")]
+    no_line_number: bool,
+    #[arg(long, overrides_with = "heading")]
+    no_heading: bool,
+    #[arg(long, overrides_with = "file_break")]
+    no_break: bool,
 }
 
 #[derive(Args)]
@@ -1934,6 +1957,11 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     };
     let quiet = args.output.quiet.is_quiet();
     let nul = args.output.nul.nul;
+    let full_name = args.extra.full_name && !args.extra.no_full_name;
+    let max_count = args.extra.max_count;
+    let show_line_number = args.matching.line_number && !args.extra.no_line_number;
+    let show_heading = args.output.heading && !args.extra.no_heading;
+    let show_break = args.input.file_break && !args.extra.no_break;
     let use_color = !quiet
         && args
             .output
@@ -1947,8 +1975,12 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         if quiet {
             return Ok(());
         }
-        // Paths outside the current directory print as `../`, as in C Git.
-        let path = crate::ergonomics_cli::relative(&prefix, &matches.path);
+        // Paths outside the current directory print as `../`, unless --full-name.
+        let path = if full_name {
+            matches.path.clone()
+        } else {
+            crate::ergonomics_cli::relative(&prefix, &matches.path)
+        };
         let name = if matches.revision.is_empty() {
             path
         } else {
@@ -1981,7 +2013,16 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
             let mut shown = 0;
             let mut attempted = 0;
             let mut trailing_end = 0;
+            let mut matched_in_file = 0usize;
             for line in matches.lines {
+                if let Some(limit) = max_count
+                    && matched_in_file >= limit
+                {
+                    break;
+                }
+                if line.selected {
+                    matched_in_file += 1;
+                }
                 if line.number != attempted {
                     // Git emits separators before testing for a printable
                     // span. Leading context can revisit earlier silent rows.
@@ -1996,7 +2037,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                         .chain(line.revisited.then_some(line.number))
                     {
                         if printed {
-                            if shown == 0 && args.input.file_break {
+                            if shown == 0 && show_break {
                                 writeln!(out)?;
                             } else if context && (shown == 0 || number > shown + 1) {
                                 writeln!(out, "--")?;
@@ -2012,7 +2053,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                 if options.only_matching && !query.invert && line.bytes.is_empty() {
                     continue;
                 }
-                if shown == 0 && args.output.heading {
+                if shown == 0 && show_heading {
                     crate::terminal::paint(
                         &mut out,
                         use_color.then_some(b"\x1b[35m".as_slice()),
@@ -2030,7 +2071,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                 } else {
                     b"-"
                 };
-                if !args.output.heading && !args.scan.no_filename {
+                if !show_heading && !args.scan.no_filename {
                     crate::terminal::paint(
                         &mut out,
                         use_color.then_some(b"\x1b[35m".as_slice()),
@@ -2042,7 +2083,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                         separator,
                     )?;
                 }
-                if args.matching.line_number {
+                if show_line_number {
                     let num = line.number.to_string();
                     crate::terminal::paint(
                         &mut out,

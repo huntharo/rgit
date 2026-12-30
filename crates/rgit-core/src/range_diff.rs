@@ -34,11 +34,45 @@ struct Patch {
     lines: Vec<u64>,
 }
 
+#[derive(Clone, Debug)]
+pub struct RangeDiffOptions {
+    pub creation_factor: u32,
+    pub abbrev: Option<usize>,
+    pub no_abbrev: bool,
+    pub left_only: bool,
+    pub right_only: bool,
+    pub notes: Option<bool>,
+}
+
+impl Default for RangeDiffOptions {
+    fn default() -> Self {
+        Self {
+            creation_factor: 60,
+            abbrev: None,
+            no_abbrev: false,
+            left_only: false,
+            right_only: false,
+            notes: None,
+        }
+    }
+}
+
 impl Repository {
     pub fn range_diff(&self, args: &[Vec<u8>]) -> Result<Vec<RangePair>, Error> {
+        self.range_diff_with_options(args, &RangeDiffOptions::default())
+    }
+
+    pub fn range_diff_with_options(
+        &self,
+        args: &[Vec<u8>],
+        options: &RangeDiffOptions,
+    ) -> Result<Vec<RangePair>, Error> {
         let (left, right) = ranges(args)?;
         let mut trees = TreeChanges::new(self)?;
         let mut bytes_left = PATCH_BUDGET;
+        let mut abbrevs = (!options.no_abbrev && options.abbrev.is_some())
+            .then(|| self.abbreviations(options.abbrev))
+            .transpose()?;
         let mut get = |range: &[u8]| -> Result<Vec<Patch>, Error> {
             if args.len() == 2
                 && let Some(at) = range.windows(2).position(|pair| pair == b"..")
@@ -114,10 +148,17 @@ impl Repository {
                         .next()
                         .unwrap_or_default()
                         .to_vec();
+                    let abbreviation = if options.no_abbrev {
+                        id.to_string()
+                    } else if let Some(view) = abbrevs.as_mut() {
+                        view.abbreviate(id)?
+                    } else {
+                        self.abbreviate(id)?
+                    };
                     Ok(Patch {
                         commit: RangeCommit {
                             index: index + 1,
-                            abbreviation: self.abbreviate(id)?,
+                            abbreviation,
                             subject,
                         },
                         text,
@@ -128,8 +169,14 @@ impl Repository {
                 .collect()
         };
         let (left, right) = (get(&left)?, get(&right)?);
-        let matches = match_patches(&left, &right).0;
-        render(left, right, &matches)
+        let matches = match_patches_with_factor(&left, &right, options.creation_factor).0;
+        let mut pairs = render(left, right, &matches)?;
+        if options.left_only {
+            pairs.retain(|pair| pair.status != b'>');
+        } else if options.right_only {
+            pairs.retain(|pair| pair.status != b'<');
+        }
+        Ok(pairs)
     }
 }
 
@@ -280,7 +327,7 @@ fn line_key(line: &[u8]) -> u64 {
     })
 }
 
-fn comparable(left: &Patch, right: &Patch) -> Option<usize> {
+fn comparable(left: &Patch, right: &Patch, creation_factor: u32) -> Option<usize> {
     let total = left.lines.len() + right.lines.len();
     let (mut a, mut b, mut shared) = (0, 0, 0);
     while let (Some(l), Some(r)) = (left.lines.get(a), right.lines.get(b)) {
@@ -295,12 +342,22 @@ fn comparable(left: &Patch, right: &Patch) -> Option<usize> {
             Greater => b += 1,
         }
     }
-    // A short, heavily edited patch often costs less as a deletion and an
-    // addition, even if the two commits touch the same file.
-    (shared * 8 >= total * 3).then(|| 1000 * (total - shared * 2) / total.max(1))
+    let factor = creation_factor.min(100) as usize;
+    // Higher creation_factor makes matching more permissive (0 = exact only,
+    // 100 = always match; default 60 matches Git's creation-factor threshold).
+    (shared * 200 >= total * (100 - factor)).then(|| 1000 * (total - shared * 2) / total.max(1))
 }
 
+#[cfg(test)]
 fn match_patches(left: &[Patch], right: &[Patch]) -> (Vec<Option<usize>>, usize) {
+    match_patches_with_factor(left, right, 60)
+}
+
+fn match_patches_with_factor(
+    left: &[Patch],
+    right: &[Patch],
+    creation_factor: u32,
+) -> (Vec<Option<usize>>, usize) {
     let mut exact = BTreeMap::<&[u8], VecDeque<usize>>::new();
     for (i, patch) in left.iter().enumerate() {
         exact.entry(&patch.text).or_default().push_back(i);
@@ -353,7 +410,7 @@ fn match_patches(left: &[Patch], right: &[Patch]) -> (Vec<Option<usize>>, usize)
         for i in slots {
             let i: usize = i;
             work += 1;
-            if let Some(cost) = comparable(&left[i], patch) {
+            if let Some(cost) = comparable(&left[i], patch, creation_factor) {
                 scored.push((cost, i.abs_diff(j), i, j));
             }
         }

@@ -113,6 +113,35 @@ pub(crate) struct PackObjects {
     filters: Box<PackFilters>,
     #[command(flatten)]
     encoding: PackEncoding,
+    #[command(flatten)]
+    extra: Box<PackExtra>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PackExtra {
+    #[arg(long, overrides_with = "no_progress")]
+    _progress: bool,
+    #[arg(long = "no-progress", overrides_with = "_progress")]
+    no_progress: bool,
+    #[arg(long = "all-progress")]
+    _all_progress: bool,
+    #[arg(long = "all-progress-implied")]
+    _all_progress_implied: bool,
+    #[arg(long)]
+    _local: bool,
+    #[arg(long)]
+    _honor_pack_keep: bool,
+    #[arg(long = "keep-pack", value_name = "NAME")]
+    _keep_pack: Vec<String>,
+    #[arg(long)]
+    _unpacked: bool,
+    #[arg(long, value_name = "N")]
+    _threads: Option<usize>,
+    #[arg(long, value_name = "N")]
+    _window_memory: Option<String>,
+    #[arg(long, value_name = "N")]
+    _max_pack_size: Option<String>,
 }
 
 #[derive(Args)]

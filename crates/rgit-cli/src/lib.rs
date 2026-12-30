@@ -329,6 +329,7 @@ fn rerere_autoupdate(command: &Command) -> Option<bool> {
             args.recovery.autoupdate.choice()
         }
         Command::Workflow(WorkflowCommand::Rebase(args)) => args.recovery.autoupdate.choice(),
+        Command::Transport(TransportCommand::Pull(args)) => args.merge.autoupdate.choice(),
         _ => None,
     }
 }
@@ -404,29 +405,119 @@ enum TransportCommand {
     },
 }
 
-// Keep argument construction out of the top-level parser frame.
+// Keep argument construction out of the top-level parser frame using boxed sibling groups.
 #[derive(Args)]
-#[command(group(ArgGroup::new("pull_policy").required(true).multiple(true).args(["ff_only", "no_rebase", "rebase"])))]
 struct PullArgs {
+    #[command(flatten)]
+    policy: Box<PullPolicyArgs>,
+    #[command(flatten)]
+    fetch: Box<PullFetchArgs>,
+    #[command(flatten)]
+    merge: Box<PullMergeArgs>,
+    remote: Option<OsString>,
+    #[arg(requires = "remote")]
+    branch: Option<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PullPolicyArgs {
+    #[command(flatten)]
+    quiet: shared_args::QuietArg,
+    #[command(flatten)]
+    verbose: shared_args::VerboseArg,
     #[arg(long)]
     set_upstream: bool,
-    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="20")]
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="20", overrides_with = "no_log")]
     log: Option<usize>,
+    #[arg(long, overrides_with = "log")]
+    no_log: bool,
     #[command(flatten)]
     recursion: submodule_cli::Recursion,
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["ff", "no_ff"])]
     ff_only: bool,
+    #[arg(long, overrides_with_all = ["ff_only", "no_ff"])]
+    ff: bool,
+    #[arg(long, overrides_with_all = ["ff_only", "ff"])]
+    no_ff: bool,
     #[arg(long, overrides_with = "rebase")]
     no_rebase: bool,
     #[arg(long, overrides_with = "no_rebase")]
     rebase: bool,
+    #[arg(long, overrides_with = "no_autostash")]
+    autostash: bool,
+    #[arg(long, overrides_with = "autostash")]
+    no_autostash: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PullFetchArgs {
+    #[arg(long)]
+    all: bool,
+    #[arg(short = 'a', long)]
+    append: bool,
+    #[arg(short = 'f', long)]
+    force: bool,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, conflicts_with = "unshallow")]
+    depth: Option<NonZeroU32>,
+    #[arg(long)]
+    deepen: Option<u32>,
+    #[arg(long)]
+    unshallow: bool,
+    #[arg(long)]
+    update_shallow: bool,
+    #[arg(short = 't', long, overrides_with = "no_tags")]
+    tags: bool,
+    #[arg(long, overrides_with = "tags")]
+    no_tags: bool,
+    #[arg(short = 'p', long, overrides_with = "no_prune")]
+    prune: bool,
+    #[arg(long, overrides_with = "prune")]
+    no_prune: bool,
+    #[arg(long, overrides_with = "no_progress")]
+    progress: bool,
+    #[arg(long, overrides_with = "progress")]
+    no_progress: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PullMergeArgs {
+    #[command(flatten)]
+    stat: shared_args::StatToggleArgs,
+    #[arg(long)]
+    allow_unrelated_histories: bool,
+    #[arg(long, overrides_with = "no_commit")]
+    commit: bool,
+    #[arg(long, overrides_with = "commit")]
+    no_commit: bool,
+    #[arg(short = 'e', long, overrides_with = "no_edit")]
+    edit: bool,
+    #[arg(long, overrides_with = "edit")]
+    no_edit: bool,
+    #[arg(long, overrides_with = "no_squash")]
+    squash: bool,
+    #[arg(long, overrides_with = "squash")]
+    no_squash: bool,
+    #[arg(long, overrides_with = "no_signoff")]
+    signoff: bool,
+    #[arg(long, overrides_with = "signoff")]
+    no_signoff: bool,
+    #[arg(long, overrides_with = "verify")]
+    no_verify: bool,
+    #[arg(long, overrides_with = "no_verify")]
+    verify: bool,
     #[arg(long, overrides_with = "no_verify_signatures")]
     verify_signatures: bool,
     #[arg(long, overrides_with = "verify_signatures")]
     no_verify_signatures: bool,
-    remote: Option<OsString>,
-    #[arg(requires = "remote")]
-    branch: Option<OsString>,
+    #[command(flatten)]
+    autoupdate: RerereAutoupdate,
+    #[command(flatten)]
+    strategy: StrategyArgs,
 }
 
 #[derive(Args)]
@@ -647,7 +738,12 @@ struct ResetArgs {
     file: PathspecFile,
     #[command(flatten)]
     recursion: submodule_cli::Recursion,
-    #[arg(short, long, overrides_with = "no_patch", conflicts_with = "reset_mode")]
+    #[arg(
+        short,
+        long,
+        overrides_with = "no_patch",
+        conflicts_with = "reset_mode"
+    )]
     patch: bool,
     #[command(flatten)]
     no_patch: shared_args::NoPatchToggleArg,
@@ -1044,6 +1140,27 @@ struct CloneArgs {
     submodules: CloneSubmoduleArgs,
     #[command(flatten)]
     references: Box<CloneReferenceArgs>,
+    #[command(flatten)]
+    extra: Box<CloneExtraArgs>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CloneExtraArgs {
+    #[arg(long, overrides_with = "no_progress")]
+    _progress: bool,
+    #[arg(long, overrides_with = "_progress")]
+    no_progress: bool,
+    #[arg(long)]
+    _no_tags: bool,
+    #[arg(long, overrides_with = "bare")]
+    no_bare: bool,
+    #[arg(long, overrides_with = "mirror")]
+    no_mirror: bool,
+    #[arg(short = 'j', long, value_name = "N")]
+    _jobs: Option<usize>,
+    #[arg(long, value_name = "FORMAT")]
+    _object_format: Option<String>,
 }
 
 #[derive(Args)]
@@ -1133,6 +1250,37 @@ struct FetchArgs {
     policy: FetchPolicyArgs,
     #[command(flatten)]
     updates: FetchUpdateArgs,
+    #[command(flatten)]
+    extra: Box<FetchExtraArgs>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FetchExtraArgs {
+    #[arg(long, overrides_with = "progress")]
+    no_progress: bool,
+    #[arg(long, overrides_with = "all")]
+    no_all: bool,
+    #[arg(long, overrides_with = "force")]
+    no_force: bool,
+    #[arg(short = 'P', long, overrides_with = "no_prune_tags")]
+    _prune_tags: bool,
+    #[arg(long, overrides_with = "no_auto_gc")]
+    _auto_gc: bool,
+    #[arg(long, overrides_with = "_auto_gc")]
+    no_auto_gc: bool,
+    #[arg(long, overrides_with = "no_auto_maintenance")]
+    _auto_maintenance: bool,
+    #[arg(long, overrides_with = "_auto_maintenance")]
+    no_auto_maintenance: bool,
+    #[arg(long, overrides_with = "no_show_forced_updates")]
+    _show_forced_updates: bool,
+    #[arg(long, overrides_with = "_show_forced_updates")]
+    no_show_forced_updates: bool,
+    #[arg(short = '4', long, conflicts_with = "_ipv6")]
+    _ipv4: bool,
+    #[arg(short = '6', long, conflicts_with = "_ipv4")]
+    _ipv6: bool,
 }
 
 #[derive(Args)]
@@ -5225,6 +5373,7 @@ fn run_transport(
                         ..
                     },
                 references,
+                extra,
             } = args.as_ref();
             let CloneReferenceArgs {
                 reference,
@@ -5234,7 +5383,7 @@ fn run_transport(
             let quiet = quiet.is_quiet();
             let _verbose = verbose.is_verbose();
             let sparse = *sparse && !*no_sparse;
-            let bare = *bare || *mirror;
+            let bare = (*bare && !extra.no_bare) || (*mirror && !extra.no_mirror);
             if *recurse_submodules && (bare || *no_checkout) {
                 return Err("--recurse-submodules requires a checked-out worktree".into());
             }
@@ -5423,7 +5572,9 @@ fn run_transport(
                 .map(AsRef::as_ref);
             let mut names = Vec::new();
             let selected;
-            let selection = if *all {
+            let all = *all && !args.extra.no_all;
+            let force = *force && !args.extra.no_force;
+            let selection = if all {
                 if remote.is_some() {
                     return Err("fetch --all does not take a repository argument".into());
                 }
@@ -5442,7 +5593,7 @@ fn run_transport(
             let fetch = FetchOptions {
                 append: *append,
                 refspecs: if *multiple { &[] } else { &refspecs },
-                force: *force,
+                force,
                 prune: *prune,
                 tags: *tags,
                 no_tags: *no_tags,
@@ -5592,97 +5743,7 @@ fn run_transport(
             _ => return Ok(None),
         },
         Command::Transport(TransportCommand::Pull(args)) => {
-            let PullArgs {
-                ff_only,
-                rebase,
-                remote,
-                branch,
-                ..
-            } = args.as_ref();
-            let integration = Repository::discover_integration(dir)?;
-            let repo = transport::TransportRepository::discover(dir)?;
-            let request = if *ff_only {
-                let identity = repo.reflog_identity()?;
-                let committer = identity_from_values(
-                    "COMMITTER",
-                    identity.seconds,
-                    Some(identity.name),
-                    Some(identity.email),
-                )?;
-                CommitRequest {
-                    message: Vec::new(),
-                    author: committer.clone(),
-                    committer,
-                    allow_empty: false,
-                }
-            } else {
-                integration_request(&integration, &[])?
-            };
-            let policy = if *ff_only {
-                PullPolicy::FastForwardOnly
-            } else if *rebase {
-                PullPolicy::Rebase
-            } else {
-                PullPolicy::Merge
-            };
-            let names: &[rgit_core::write::Hook] = if *rebase && !*ff_only {
-                &[rgit_core::write::Hook::PostRewrite]
-            } else {
-                &MERGE_HOOKS
-            };
-            let runner = external_git::Hooks::new(&integration, dir, overrides, names)?;
-            let hooks = runner.any().then_some(rgit_core::write::CommitHooks {
-                runner: &runner,
-                no_verify: false,
-            });
-            let settings = external_git::settings(dir, Some(&integration), overrides)?;
-            let verify = args.verify_signatures
-                || (!args.no_verify_signatures
-                    && external_git::setting(&settings, b"merge", None, b"verifysignatures")
-                        .map(|s| s.entry.boolean())
-                        .transpose()?
-                        .unwrap_or(false));
-            let launcher = external_git::GpgLauncher {
-                repo: &integration,
-                settings: &settings,
-            };
-            let mut verifier = verify
-                .then(|| {
-                    signing_cli::verifier(
-                        &integration,
-                        &launcher,
-                        rgit_core::signing::gpg::Trust::Marginal,
-                    )
-                })
-                .transpose()?;
-            let result = transport::pull_checked(
-                &repo,
-                remote
-                    .as_deref()
-                    .map(os_bytes)
-                    .transpose()?
-                    .map(AsRef::as_ref),
-                branch
-                    .as_deref()
-                    .map(os_bytes)
-                    .transpose()?
-                    .map(AsRef::as_ref),
-                policy,
-                &request,
-                &{
-                    let mut options = transport_options(dir, Some(overrides))?;
-                    options.pull_log = args.log;
-                    options.set_upstream = args.set_upstream;
-                    options.recurse_submodules = args.recursion.recurse_submodules;
-                    options.reflog_action = reflog_action("pull");
-                    options
-                },
-                transport::PullChecks {
-                    hooks,
-                    verifier: verifier.as_mut(),
-                },
-            )?;
-            return print_history(out, result, "pull").map(Some);
+            return run_pull(args, dir, overrides, out).map(Some);
         }
         Command::Transport(TransportCommand::UpdateServerInfo { force }) => {
             transport::update_server_info(&transport::TransportRepository::discover(dir)?, *force)?;
@@ -6309,6 +6370,378 @@ fn reflog_action(command: &str) -> Option<Vec<u8>> {
         action.extend_from_slice(arg.to_string_lossy().as_bytes());
     }
     Some(action)
+}
+
+fn run_pull(
+    args: &PullArgs,
+    dir: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<u8> {
+    let pol = &args.policy;
+    let ft = &args.fetch;
+    let mg = &args.merge;
+    let quiet = pol.quiet.is_quiet();
+    let _verbose = pol.verbose.is_verbose();
+    let _edit = (mg.edit || mg.no_edit).then_some(mg.edit);
+    let integration = Repository::discover_integration(dir)?;
+    let repo = transport::TransportRepository::discover(dir)?;
+    let settings = external_git::settings(dir, Some(&integration), overrides)?;
+
+    let cfg_pull_rebase = external_git::setting(&settings, b"pull", None, b"rebase")
+        .map(|s| s.entry.boolean())
+        .transpose()?;
+    let cfg_pull_ff = external_git::setting(&settings, b"pull", None, b"ff")
+        .and_then(|s| s.entry.value.as_deref())
+        .map(|v| v.to_ascii_lowercase());
+
+    let use_rebase = if pol.rebase {
+        true
+    } else if pol.no_rebase {
+        false
+    } else {
+        cfg_pull_rebase.unwrap_or(false) && !pol.ff_only && !pol.no_ff && !pol.ff
+    };
+    let merge_policy = if pol.ff_only {
+        rgit_core::write::MergePolicy::FastForwardOnly
+    } else if pol.no_ff {
+        rgit_core::write::MergePolicy::NoFastForward
+    } else if pol.ff {
+        rgit_core::write::MergePolicy::FastForward
+    } else if cfg_pull_ff.as_deref() == Some(b"only") {
+        rgit_core::write::MergePolicy::FastForwardOnly
+    } else if cfg_pull_ff.as_deref() == Some(b"false") {
+        rgit_core::write::MergePolicy::NoFastForward
+    } else {
+        rgit_core::write::MergePolicy::FastForward
+    };
+
+    let no_verify = mg.no_verify && !mg.verify;
+    let no_commit = mg.no_commit && !mg.commit;
+    let squash = mg.squash && !mg.no_squash;
+    let signoff = mg.signoff && !mg.no_signoff;
+    let autostash = pol.autostash
+        || (!pol.no_autostash
+            && external_git::setting(&settings, b"rebase", None, b"autostash")
+                .map(|s| s.entry.boolean())
+                .transpose()?
+                .unwrap_or(false));
+    let pull_log = if pol.no_log { Some(0) } else { pol.log };
+
+    let needs_extended = ft.all
+        || ft.append
+        || ft.force
+        || ft.dry_run
+        || ft.depth.is_some()
+        || ft.deepen.is_some()
+        || ft.unshallow
+        || ft.update_shallow
+        || ft.tags
+        || ft.no_tags
+        || ft.prune
+        || ft.no_prune
+        || mg.allow_unrelated_histories
+        || no_commit
+        || squash
+        || signoff
+        || no_verify
+        || pol.no_ff
+        || autostash
+        || mg.strategy.name.is_some()
+        || !mg.strategy.options.values.is_empty();
+
+    let request = if merge_policy == rgit_core::write::MergePolicy::FastForwardOnly && !use_rebase {
+        let identity = repo.reflog_identity()?;
+        let committer = identity_from_values(
+            "COMMITTER",
+            identity.seconds,
+            Some(identity.name),
+            Some(identity.email),
+        )?;
+        CommitRequest {
+            message: Vec::new(),
+            author: committer.clone(),
+            committer,
+            allow_empty: false,
+        }
+    } else {
+        integration_request(&integration, &[])?
+    };
+
+    let names: &[rgit_core::write::Hook] = if use_rebase {
+        &[rgit_core::write::Hook::PostRewrite]
+    } else {
+        &MERGE_HOOKS
+    };
+    let runner = external_git::Hooks::new(&integration, dir, overrides, names)?;
+    let hooks = runner.any().then_some(rgit_core::write::CommitHooks {
+        runner: &runner,
+        no_verify,
+    });
+    let verify = mg.verify_signatures
+        || (!mg.no_verify_signatures
+            && external_git::setting(&settings, b"merge", None, b"verifysignatures")
+                .map(|s| s.entry.boolean())
+                .transpose()?
+                .unwrap_or(false));
+    let launcher = external_git::GpgLauncher {
+        repo: &integration,
+        settings: &settings,
+    };
+    let mut verifier = verify
+        .then(|| {
+            signing_cli::verifier(
+                &integration,
+                &launcher,
+                rgit_core::signing::gpg::Trust::Marginal,
+            )
+        })
+        .transpose()?;
+
+    let old_head = integration.resolve(BStr::new(b"HEAD")).ok();
+
+    let result = if !needs_extended {
+        let pull_policy =
+            if pol.ff_only || merge_policy == rgit_core::write::MergePolicy::FastForwardOnly {
+                PullPolicy::FastForwardOnly
+            } else if use_rebase {
+                PullPolicy::Rebase
+            } else {
+                PullPolicy::Merge
+            };
+        transport::pull_checked(
+            &repo,
+            args.remote
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map(AsRef::as_ref),
+            args.branch
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map(AsRef::as_ref),
+            pull_policy,
+            &request,
+            &{
+                let mut options = transport_options(dir, Some(overrides))?;
+                options.pull_log = pull_log;
+                options.set_upstream = pol.set_upstream;
+                options.recurse_submodules = pol.recursion.recurse_submodules;
+                options.reflog_action = reflog_action("pull");
+                options
+            },
+            transport::PullChecks {
+                hooks,
+                verifier: verifier.as_mut(),
+            },
+        )?
+    } else {
+        let mut options = transport_options(dir, Some(overrides))?;
+        options.pull_log = pull_log;
+        options.set_upstream = pol.set_upstream;
+        options.recurse_submodules = pol.recursion.recurse_submodules;
+        options.reflog_action = reflog_action("pull");
+
+        let current_branch = integration.current_branch()?;
+        let branch_setting = |key: &[u8]| -> Option<Vec<u8>> {
+            current_branch.as_deref().and_then(|name| {
+                external_git::setting(&settings, b"branch", Some(name), key)
+                    .and_then(|s| s.entry.value.clone())
+            })
+        };
+        let remote_owned = match &args.remote {
+            Some(r) => os_bytes(r)?.to_vec(),
+            None => branch_setting(b"remote").unwrap_or_else(|| b"origin".to_vec()),
+        };
+        let branch_owned = match &args.branch {
+            Some(b) => Some(os_bytes(b)?.to_vec()),
+            None => branch_setting(b"merge").or_else(|| current_branch.clone()),
+        };
+        let explicit_refspecs: Vec<&[u8]> = if ft.all {
+            Vec::new()
+        } else if let Some(b) = args.branch.as_deref() {
+            vec![os_bytes(b)?.as_ref()]
+        } else {
+            Vec::new()
+        };
+        let selection = if ft.all {
+            transport::FetchSelection::All
+        } else {
+            transport::FetchSelection::Single(&remote_owned)
+        };
+        let fetch_opts = FetchOptions {
+            append: ft.append,
+            refspecs: &explicit_refspecs,
+            force: ft.force,
+            prune: ft.prune && !ft.no_prune,
+            tags: ft.tags && !ft.no_tags,
+            no_tags: ft.no_tags && !ft.tags,
+            depth: ft.depth,
+            deepen: ft.deepen.and_then(NonZeroU32::new),
+            unshallow: ft.unshallow,
+            update_shallow: ft.update_shallow,
+            dry_run: ft.dry_run,
+            ..Default::default()
+        };
+        fetch_selected(&repo, selection, fetch_opts, &options, false, quiet, out)?;
+        if ft.dry_run {
+            return Ok(0);
+        }
+        // Resolve the fetched target commit from FETCH_HEAD or remote-tracking ref.
+        let target_id = if let Ok(id) = integration.resolve(BStr::new(b"FETCH_HEAD")) {
+            id.to_string().into_bytes()
+        } else if let Some(branch_name) = &branch_owned {
+            let short = branch_name
+                .strip_prefix(b"refs/heads/")
+                .unwrap_or(branch_name);
+            let tracking = [b"refs/remotes/".as_slice(), &remote_owned, b"/", short].concat();
+            integration
+                .resolve(BStr::new(&tracking))?
+                .to_string()
+                .into_bytes()
+        } else {
+            return Err("pull could not determine remote branch to merge".into());
+        };
+
+        let mut stashed = false;
+        if autostash && !use_rebase {
+            let status = integration.status_report(rgit_core::StatusOptions::default())?;
+            let dirty = status
+                .tracked
+                .iter()
+                .any(|t| t.entry.index != b' ' || t.entry.worktree != b' ');
+            if dirty {
+                let local_repo = LocalRepository::discover_tags(dir)?;
+                let _ = local_repo.push_stash(
+                    Some(b"autostash"),
+                    false,
+                    false,
+                    &request.author,
+                    &request.committer,
+                )?;
+                stashed = true;
+            }
+        }
+
+        let outcome = if use_rebase {
+            if verifier.is_some() {
+                return Err("signature verification requires a merge-based pull".into());
+            }
+            let mut trailers = Vec::new();
+            if signoff {
+                let who = &request.committer;
+                trailers.push(
+                    [
+                        b"Signed-off-by: ".as_slice(),
+                        &who.name,
+                        b" <",
+                        &who.email,
+                        b">",
+                    ]
+                    .concat(),
+                );
+            }
+            integration.rebase_with_hooks(
+                RebaseOptions {
+                    upstream: Some(&target_id),
+                    autostash,
+                    trailers,
+                    strategy: mg.strategy.options.parse()?,
+                    ..Default::default()
+                },
+                &request,
+                hooks,
+            )?
+        } else {
+            let mut req = request.clone();
+            if req.message.is_empty() {
+                let branch_label = branch_owned.as_deref().unwrap_or(&target_id);
+                let short = branch_label
+                    .strip_prefix(b"refs/heads/")
+                    .unwrap_or(branch_label);
+                req.message = [b"Merge branch '", short, b"'\n"].concat();
+            }
+            let merge_settings = rgit_core::write::MergeSettings {
+                reflog_action: reflog_action("pull"),
+                signoff,
+                strategy: mg
+                    .strategy
+                    .name
+                    .as_deref()
+                    .map(|name| -> Result<_> {
+                        Ok(rgit_core::write::MergeStrategy::parse(os_bytes(name)?)?)
+                    })
+                    .transpose()?
+                    .unwrap_or_default(),
+                options: mg.strategy.options.parse()?,
+                squash: squash.then(|| b"Squashed pull\n".to_vec()),
+                no_commit,
+                allow_unrelated_histories: mg.allow_unrelated_histories,
+                ..Default::default()
+            };
+            integration.merge_heads_with_settings(
+                &[&target_id],
+                merge_policy,
+                &req,
+                hooks,
+                verifier.as_mut(),
+                &merge_settings,
+            )?
+        };
+
+        if stashed {
+            let local_repo = LocalRepository::discover_tags(dir)?;
+            let _ = local_repo.apply_stash(0, true, false);
+        }
+        if pol.recursion.recurse_submodules {
+            integration.submodule_update(
+                &[],
+                rgit_core::write::SubmoduleUpdate {
+                    recursive: true,
+                    mode: Some(rgit_core::submodule::ModuleUpdate::Checkout),
+                    ..Default::default()
+                },
+                &options,
+            )?;
+        }
+        outcome
+    };
+
+    if !quiet
+        && mg.stat.choice() == Some(true)
+        && let Some(old) = old_head
+        && let Ok(new) = integration.resolve(BStr::new(b"HEAD"))
+        && old != new
+    {
+        let filter = rgit_core::diff_options::DiffFilter::default();
+        let diff_req = rgit_core::DiffRequest {
+            dirstat_changes: false,
+            relative: b"",
+            pickaxe: Default::default(),
+            style: rgit_core::log_show::HistoryDiff::Stat,
+            renames: None,
+            similarity: Default::default(),
+            filter: &filter,
+            order: Default::default(),
+            content: rgit_core::diff_options::ContentDiff::default(),
+            raw: false,
+            check: false,
+            submodule: rgit_core::submodule::SubmoduleFormat::Short,
+            ignore_submodules: None,
+            whitespace: None,
+            combined: Default::default(),
+        };
+        if let Ok(report) =
+            integration.diff_report(rgit_core::DiffSource::TreesById(old, new), &[], &diff_req)
+        {
+            let _ = pretty::diff(out, &report.diff);
+        }
+    }
+    if quiet && matches!(result, HistoryOutcome::UpToDate | HistoryOutcome::Complete) {
+        return Ok(0);
+    }
+    print_history(out, result, "pull")
 }
 
 fn fetch_selected(

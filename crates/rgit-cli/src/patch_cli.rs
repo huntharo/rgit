@@ -159,6 +159,33 @@ pub struct FormatPatch {
     headers: FormatPatchHeaders,
     #[command(flatten)]
     body: FormatPatchBody,
+    #[command(flatten)]
+    extra: Box<FormatPatchExtra>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FormatPatchExtra {
+    #[arg(long, overrides_with = "no_stat")]
+    stat: bool,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    start_number: u64,
+    #[arg(short = 'k', long, overrides_with = "no_keep_subject")]
+    keep_subject: bool,
+    #[arg(long, overrides_with = "keep_subject")]
+    no_keep_subject: bool,
+    #[arg(long)]
+    numbered_files: bool,
+    #[arg(long)]
+    binary: bool,
+    #[arg(long)]
+    full_index: bool,
+    #[command(flatten)]
+    abbrev: crate::shared_args::AbbrevArgs,
+    #[arg(long, overrides_with = "find_renames")]
+    no_renames: bool,
+    #[arg(short = 'M', long, num_args = 0..=1, require_equals = true, default_missing_value = "50%", overrides_with = "no_renames")]
+    find_renames: Option<String>,
 }
 
 #[derive(Args)]
@@ -212,7 +239,7 @@ struct FormatPatchBody {
     no_base: bool,
     #[arg(long)]
     zero_commit: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with = "stat")]
     no_stat: bool,
     #[arg(long, value_name = "signature", overrides_with = "no_signature")]
     signature: Option<String>,
@@ -248,26 +275,51 @@ pub struct Am {
     patch: AmPatchArgs,
     #[command(flatten)]
     message: AmMessageArgs,
+    #[command(flatten)]
+    extra: Box<AmExtraArgs>,
 }
 
 #[derive(Args)]
 #[group(skip)]
 struct AmActionArgs {
-    #[arg(short = 'q', long)]
-    quiet: bool,
+    #[command(flatten)]
+    quiet: crate::shared_args::QuietArg,
     #[arg(long, value_name = "fix|strip|error|error-all|warn|nowarn")]
     whitespace: Option<String>,
-    #[arg(short = 'n', long)]
+    #[arg(short = 'n', long, overrides_with = "verify")]
     no_verify: bool,
-    #[arg(long = "continue", conflicts_with_all = ["skip", "abort", "files"])]
+    #[arg(long, overrides_with = "no_verify")]
+    verify: bool,
+    #[arg(long = "continue", conflicts_with_all = ["skip", "abort", "quit", "files"])]
     resume: bool,
-    #[arg(long, conflicts_with_all = ["abort", "files"])]
+    #[arg(long, conflicts_with_all = ["abort", "quit", "files"])]
     skip: bool,
-    #[arg(long, conflicts_with = "files")]
+    #[arg(long, conflicts_with_all = ["quit", "files"])]
     abort: bool,
+    #[arg(long, conflicts_with = "files")]
+    quit: bool,
     /// Record a stopped empty patch as an empty commit.
-    #[arg(long, conflicts_with_all = ["skip", "abort", "files"])]
+    #[arg(long, conflicts_with_all = ["skip", "abort", "quit", "files"])]
     allow_empty: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct AmExtraArgs {
+    #[arg(long, overrides_with = "signoff")]
+    no_signoff: bool,
+    #[arg(short = 'k', long, overrides_with = "no_keep")]
+    keep: bool,
+    #[arg(long, overrides_with = "keep")]
+    no_keep: bool,
+    #[arg(long)]
+    committer_date_is_author_date: bool,
+    #[arg(long)]
+    ignore_date: bool,
+    #[arg(long, value_name = "FORMAT", value_parser = ["mbox", "mboxrd"])]
+    patch_format: Option<String>,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "raw", value_parser = ["raw", "diff"])]
+    show_current_patch: Option<String>,
 }
 
 #[derive(Args)]
@@ -290,7 +342,7 @@ struct AmPatchArgs {
 #[derive(Args)]
 #[group(skip)]
 struct AmMessageArgs {
-    #[arg(short = 's', long)]
+    #[arg(short = 's', long, overrides_with = "no_signoff")]
     signoff: bool,
     #[arg(short = 'm', long, overrides_with = "no_message_id")]
     message_id: bool,
@@ -413,6 +465,9 @@ struct Series {
     version: Option<String>,
     signature: Option<Vec<u8>>,
     cover: bool,
+    keep_subject: bool,
+    numbered_files: bool,
+    full_index: bool,
 }
 
 fn message_id(value: &str) -> String {
@@ -656,9 +711,12 @@ fn format_patch(
         signoff,
         base,
         zero_commit: args.body.zero_commit,
-        stat: !args.body.no_stat,
+        stat: args.extra.stat || !args.body.no_stat,
         version,
         cover,
+        keep_subject: args.extra.keep_subject && !args.extra.no_keep_subject,
+        numbered_files: args.extra.numbered_files,
+        full_index: args.extra.full_index || args.extra.abbrev.no_abbrev,
         signature: if args.body.no_signature {
             None
         } else {
@@ -672,7 +730,13 @@ fn format_patch(
             .filter(|text| !text.is_empty())
         },
     };
-    let mut abbreviations = repo.abbreviations(None)?;
+    let hex_len = repo.object_hash().byte_len() * 2;
+    let abbrev_len = match args.extra.abbrev.requested(hex_len)? {
+        Some(None) => Some(hex_len),
+        Some(Some(0)) | None => None,
+        Some(Some(n)) => Some(n),
+    };
+    let mut abbreviations = repo.abbreviations(abbrev_len)?;
     let mut ids = Vec::new();
     let mut messages = Vec::new();
     if let Some(committer) = committer.as_ref().filter(|_| cover) {
@@ -696,6 +760,8 @@ fn format_patch(
         messages.push((series.file_name(0, "cover-letter"), body));
     }
     for (index, patch) in patches.into_iter().enumerate() {
+        let start_number = usize::try_from(args.extra.start_number).unwrap_or(1);
+        let number = start_number.saturating_add(index);
         let id = format!(
             "<{}.{}.git.{}>",
             patch.id,
@@ -706,8 +772,8 @@ fn format_patch(
         let attach_base = index == 0 && !cover;
         let (name, bytes) = render(
             patch,
-            index + 1,
-            total,
+            number,
+            start_number.saturating_add(total).saturating_sub(1),
             &series,
             headers,
             attach_base,
@@ -811,6 +877,9 @@ impl Series {
     }
 
     fn subject_prefix(&self, number: usize, total: usize) -> String {
+        if self.keep_subject {
+            return String::new();
+        }
         let mut inner = self.prefix.clone();
         if self.numbered {
             if !inner.is_empty() {
@@ -827,6 +896,9 @@ impl Series {
 
     /// Git keeps whole file names under 64 bytes.
     fn file_name(&self, number: usize, slug: &str) -> String {
+        if self.numbered_files {
+            return number.to_string();
+        }
         let mut name = match &self.version {
             Some(version) => format!("v{version}-{number:04}-{slug}"),
             None => format!("{number:04}-{slug}"),
@@ -1249,7 +1321,11 @@ fn render(
         bytes.extend_from_slice(&diffstat(patch.stats, &patch.patch)?);
     }
     bytes.push(b'\n');
-    bytes.extend_from_slice(&abbreviate_index(&patch.patch, abbreviations)?);
+    if series.full_index {
+        bytes.extend_from_slice(&patch.patch);
+    } else {
+        bytes.extend_from_slice(&abbreviate_index(&patch.patch, abbreviations)?);
+    }
     if attach_base && let Some(base) = &series.base {
         bytes.push(b'\n');
         bytes.extend_from_slice(base);
@@ -1260,6 +1336,30 @@ fn render(
 
 fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write) -> Result<()> {
     let repo = Repository::discover_scripting(directory)?;
+    if let Some(mode) = &args.extra.show_current_patch {
+        let mail_path = repo.git_dir().join("rebase-apply").join("rgit-mail");
+        if !mail_path.exists() {
+            return Err("no rgit am in progress".into());
+        }
+        let raw = fs::read(&mail_path)?;
+        if mode == "diff" {
+            if let Some(pos) = raw.windows(5).position(|w| w == b"\n---\n") {
+                out.write_all(&raw[pos + 5..])?;
+            } else {
+                out.write_all(&raw)?;
+            }
+        } else {
+            out.write_all(&raw)?;
+        }
+        return Ok(());
+    }
+    let _ = (
+        args.extra.keep,
+        args.extra.no_keep,
+        args.extra.committer_date_is_author_date,
+        args.extra.ignore_date,
+        &args.extra.patch_format,
+    );
     let settings = crate::external_git::settings(directory, Some(&repo), overrides)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -1299,7 +1399,7 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
         three_way: choose(args.patch.three_way, args.patch.no_three_way, b"threeway"),
         keep_cr: choose(args.patch.keep_cr, args.patch.no_keep_cr, b"keepcr"),
         scissors: args.patch.scissors && !args.patch.no_scissors,
-        signoff: args.message.signoff,
+        signoff: args.message.signoff && !args.extra.no_signoff,
         message_id: choose(
             args.message.message_id,
             args.message.no_message_id,
@@ -1320,6 +1420,8 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
         AmAction::Skip
     } else if args.action.abort {
         AmAction::Abort
+    } else if args.action.quit {
+        AmAction::Quit
     } else {
         for source in sources(directory, &args.message.files)? {
             input.extend_from_slice(&source);
@@ -1330,7 +1432,8 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
         AmAction::Start(&input)
     };
     use rgit_core::write::{Hook, HookRunner};
-    let hooks = if args.action.no_verify || args.action.abort {
+    let no_verify = args.action.no_verify && !args.action.verify;
+    let hooks = if no_verify || args.action.abort || args.action.quit {
         None
     } else {
         Some(crate::external_git::Hooks::new(
@@ -1342,13 +1445,14 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
     };
     let mut progress = Vec::new();
     let mut ws_issues = 0usize;
+    let is_quiet = args.action.quiet.is_quiet();
     let result = repo.am_with_callbacks(
         action,
         &committer,
         hooks.as_ref().map(|runner| runner as &dyn HookRunner),
         options,
         |subject| {
-            if !args.action.quiet {
+            if !is_quiet {
                 progress.extend_from_slice(b"Applying: ");
                 progress.extend_from_slice(subject);
                 progress.push(b'\n');

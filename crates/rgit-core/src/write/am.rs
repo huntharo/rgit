@@ -35,6 +35,7 @@ pub enum AmAction<'a> {
     Continue,
     Skip,
     Abort,
+    Quit,
 }
 
 /// What `am` does with a mail that carries no diff (`--empty`).
@@ -306,6 +307,9 @@ impl Repository {
         session.current()?;
         guard.confirm_ownership()?;
         recover(&local)?;
+        if matches!(action, AmAction::Quit) {
+            return session.finish();
+        }
         if matches!(action, AmAction::Abort) || session.state.phase == Phase::Aborting {
             return session.rollback(true);
         }

@@ -333,7 +333,11 @@ pub fn var(
         .duration_since(UNIX_EPOCH)?
         .as_secs()
         .try_into()?;
-    let end = if args.nul.nul { b"\0".as_slice() } else { b"\n" };
+    let end = if args.nul.nul {
+        b"\0".as_slice()
+    } else {
+        b"\n"
+    };
     if args.list {
         for setting in &settings {
             let entry = &setting.entry;
