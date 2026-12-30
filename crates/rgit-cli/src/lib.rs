@@ -1008,6 +1008,9 @@ struct CloneBehaviorArgs {
     mirror: bool,
     #[arg(short = 'n', long)]
     no_checkout: bool,
+    /// Check out only files in the root directory.
+    #[arg(long)]
+    sparse: bool,
     /// Copy local objects without sharing source inodes.
     #[arg(long = "no-hardlinks")]
     no_hardlinks: bool,
@@ -4954,6 +4957,7 @@ fn run_transport(
                         bare,
                         mirror,
                         no_checkout,
+                        sparse,
                         no_hardlinks,
                         depth,
                         single_branch,
@@ -5034,6 +5038,7 @@ fn run_transport(
                 },
                 transport::CloneMode {
                     shared: source.shared,
+                    sparse: *sparse,
                     origin: source
                         .origin
                         .as_deref()

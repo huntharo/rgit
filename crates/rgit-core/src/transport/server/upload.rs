@@ -361,7 +361,35 @@ fn serve_v2(
         }
         // A fetch can follow ls-refs on a long-lived connection. Resolve all
         // visible names and authorize the pack from one fresh fetch snapshot.
-        let (refs, hidden_tips) = hidden.filter(local::list(repo, cancel)?);
+        // A direct lazy fetch on an allow-any server consumes no refs.
+        // Otherwise keep one fresh snapshot, peeling only if an argument
+        // or hidden-tip policy actually needs the peeled IDs.
+        let fetch = command == b"fetch";
+        let tags = args
+            .iter()
+            .any(|arg| arg == b"include-tag" || arg == b"peel");
+        let direct = fetch
+            && !tags
+            && args
+                .iter()
+                .all(|arg| !arg.starts_with(b"want-ref ") && !arg.starts_with(b"deepen-not "))
+            && repo.config_bool("uploadpack.allowanysha1inwant")? == Some(true);
+        let snapshot = if direct {
+            RemoteRefs {
+                object_format: hash,
+                refs: Vec::new(),
+            }
+        } else {
+            let peels = if tags
+                || (fetch && repo.config_bool("uploadpack.allowtipsha1inwant")? == Some(true))
+            {
+                local::Peels::Verify
+            } else {
+                local::Peels::Omit
+            };
+            local::list_with_peels(repo, cancel, peels)?
+        };
+        let (refs, hidden_tips) = hidden.filter(snapshot);
         let refs = &refs;
         if command == b"ls-refs" {
             ls_refs(refs, &args, output)?;
@@ -693,22 +721,39 @@ fn authorize(
         let mut reader = ReadSession::new(&db);
         let shallow = crate::transport::shallow::read(repo, repo.inner.shared())?;
         let mut pending: Vec<_> = advertised.iter().copied().collect();
+        // A promisor read commonly targets HEAD's tree or one of its
+        // leaves. Start there, and check each link before descending.
+        // Only the visible ref snapshot can supply the starting points.
+        if let Some(head) = refs
+            .refs
+            .first()
+            .filter(|r| r.name == b"HEAD")
+            .and_then(|r| r.id)
+            && let Ok(index) = pending.binary_search(&head.oid())
+        {
+            let last = pending.len() - 1;
+            pending.swap(index, last);
+        }
         let mut seen = advertised;
-        while let Some(id) = pending.pop() {
+        'walk: while let Some(id) = pending.pop() {
             cancel.check()?;
-            if unadvertised.remove(&id) && unadvertised.is_empty() {
-                break;
-            }
             let object = reader.read(id)?;
             let links = local::scoped_links(repo.object_hash(), id, &object, &shallow)?;
-            for (target, _) in links {
+            // Commit links put the root tree before parents. Reverse the
+            // stack insertion order so history follows the snapshot.
+            for (target, kind) in links.into_iter().rev() {
                 if seen.insert(target) {
                     if seen.len() > store::pack::MAX_PACK_OBJECTS {
                         return Err(Error::Protocol(
                             "fetch want reachability exceeds object limit",
                         ));
                     }
-                    pending.push(target);
+                    if unadvertised.remove(&target) && unadvertised.is_empty() {
+                        break 'walk;
+                    }
+                    if kind != ObjectKind::Blob {
+                        pending.push(target);
+                    }
                 }
             }
         }

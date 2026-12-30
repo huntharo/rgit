@@ -510,6 +510,23 @@ impl SelectedPack {
 }
 
 pub(super) fn list(repo: &Repository, cancel: &Cancellation) -> Result<RemoteRefs, Error> {
+    list_with_peels(repo, cancel, Peels::Verify)
+}
+
+pub(super) enum Peels {
+    Verify,
+    Omit,
+    CloneHints,
+}
+
+/// Packed peels are selection hints only for a clone. The receiving
+/// quarantine checks every selected peel against the received tag chain.
+/// Never use these hints to authorize wants or pin a published snapshot.
+pub(super) fn list_with_peels(
+    repo: &Repository,
+    cancel: &Cancellation,
+    peels: Peels,
+) -> Result<RemoteRefs, Error> {
     let (branch, head) = repo.inner.head_reference()?;
     let db = repo.inner.local_object_database()?;
     let mut reader = ReadSession::new(&db);
@@ -527,8 +544,17 @@ pub(super) fn list(repo: &Repository, cancel: &Cancellation) -> Result<RemoteRef
             ));
         }
         let peeled = if reference.name.starts_with(b"refs/tags/") {
-            let (id, _) = reader.peel(reference.oid, None)?;
-            (id != reference.oid).then(|| id.into())
+            if matches!(peels, Peels::Omit) {
+                None
+            } else if matches!(peels, Peels::CloneHints)
+                && let Some(id) = reference.peeled
+            {
+                Some(id.into())
+            } else {
+                super::fetch_pack::bump_tag_peels();
+                let (id, _) = reader.peel(reference.oid, None)?;
+                (id != reference.oid).then(|| id.into())
+            }
         } else {
             None
         };

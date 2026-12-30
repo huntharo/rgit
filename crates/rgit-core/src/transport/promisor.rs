@@ -100,16 +100,19 @@ impl Filter {
             b"blob:none" => Ok(Self::BlobNone),
             b"tree:0" => Ok(Self::TreeZero),
             _ => {
-                let limit = input
+                // The transport grammar requires an unsigned decimal
+                // prefix even though u64::from_str accepts a leading '+'.
+                if !input
                     .strip_prefix(b"blob:limit=")
-                    .ok_or(Error::InvalidFilter)?;
-                if limit.is_empty() || !limit.iter().all(u8::is_ascii_digit) {
+                    .and_then(|n| n.first())
+                    .is_some_and(u8::is_ascii_digit)
+                {
                     return Err(Error::InvalidFilter);
                 }
-                let limit = std::str::from_utf8(limit)
-                    .ok()
-                    .and_then(|text| text.parse().ok())
-                    .ok_or(Error::InvalidFilter)?;
+                let Ok(ObjectFilter::BlobLimit(limit)) = ObjectFilter::parse_nested(input, 0)
+                else {
+                    return Err(Error::InvalidFilter);
+                };
                 Ok(Self::BlobLimit(limit))
             }
         }
@@ -437,7 +440,7 @@ fn fetch_from_remotes(
             let mut failure = None;
             for remote in &remotes {
                 options.cancellation.check()?;
-                match retrieve(repo, remote, &batch, options) {
+                match retrieve(repo, remote, &batch, options, &Filter::TreeZero) {
                     Ok(()) => {
                         batch.clear();
                         break;
@@ -479,6 +482,8 @@ fn fetch_from_remotes(
 pub(super) fn prepare_checkout(
     repo: &Repository,
     tip: ObjectId,
+    origin: &[u8],
+    root_only: bool,
     options: &Options,
 ) -> Result<(), Error> {
     let db = repo.inner.local_object_database()?;
@@ -491,6 +496,7 @@ pub(super) fn prepare_checkout(
         .into_iter()
         .find_map(|(id, kind)| (kind == ObjectKind::Tree).then_some(id))
         .ok_or(Error::Protocol("checkout commit has no tree"))?;
+    let root_tree = tree;
     trees.push(tree);
     let mut links = 0;
     while let Some(id) = trees.pop() {
@@ -500,7 +506,13 @@ pub(super) fn prepare_checkout(
         }
         let tree = match reader.read(id) {
             Err(store::Error::MissingObject(missing)) if missing == id => {
-                retrieve(repo, b"origin", &BTreeSet::from([id]), options)?;
+                retrieve(
+                    repo,
+                    origin,
+                    &BTreeSet::from([id]),
+                    options,
+                    &Filter::BlobNone,
+                )?;
                 reader = store::odb::ReadSession::new(&db);
                 reader.read(id)?
             }
@@ -514,10 +526,13 @@ pub(super) fn prepare_checkout(
         if links > 4_000_000 {
             return Err(Error::Protocol("checkout exceeds object link limit"));
         }
+        // A full sparse index still needs all trees, but nested blobs
+        // must remain promised until the cone expands.
+        let include_blobs = !root_only || id == root_tree;
         for (id, kind) in edges {
             if kind == ObjectKind::Tree {
                 trees.push(id);
-            } else if !reader.contains_local(id)? {
+            } else if include_blobs && !reader.contains_local(id)? {
                 missing.insert(id);
                 if missing.len() > 262_144 {
                     return Err(Error::Protocol("checkout exceeds missing object limit"));
@@ -526,7 +541,7 @@ pub(super) fn prepare_checkout(
         }
     }
     if !missing.is_empty() {
-        retrieve(repo, b"origin", &missing, options)?;
+        retrieve(repo, origin, &missing, options, &Filter::BlobNone)?;
     }
     Ok(())
 }
@@ -536,6 +551,7 @@ fn retrieve(
     name: &[u8],
     missing: &BTreeSet<Oid>,
     options: &Options,
+    requested: &Filter,
 ) -> Result<(), Error> {
     let _fsync = repo.enter_fsync_policy()?;
     let super::Approved {
@@ -547,7 +563,9 @@ fn retrieve(
     let destination = repo.inner.local_object_database()?;
     // Bound the pkt-line request even when the caller batches a large checkout.
     let mut ids = missing.iter().copied().peekable();
-    let mut filter = Some(&Filter::BlobNone);
+    // Explicit wants survive tree:0. A point lookup needs just the
+    // requested tree, while initial checkout needs the tree closure.
+    let mut filter = Some(requested);
     while ids.peek().is_some() {
         let wants = ids.by_ref().take(4096).collect();
         let quarantine = Quarantine::new(&root)?;

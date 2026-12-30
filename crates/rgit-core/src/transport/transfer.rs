@@ -577,7 +577,7 @@ fn fetch_with_heads(
                 return Err(Error::Protocol("invalid fetch destination"));
             }
             if name.starts_with(b"refs/heads/") {
-                if !reference.name.starts_with(b"refs/heads/") {
+                if reference.name != b"HEAD" && !reference.name.starts_with(b"refs/heads/") {
                     return Err(Error::Protocol(
                         "local branches require a remote branch source",
                     ));
@@ -1929,6 +1929,8 @@ pub fn clone_with(
 /// Explicit overrides for clone defaults inferred from the source and depth.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CloneMode<'a> {
+    /// Initialize root-only cone mode before checking out files.
+    pub sparse: bool,
     pub shared: bool,
     pub origin: Option<&'a [u8]>,
     pub revision: Option<&'a [u8]>,
@@ -2004,6 +2006,9 @@ pub fn clone_with_mode(
     mode: CloneMode<'_>,
     options: &Options,
 ) -> Result<Repository, Error> {
+    if mode.sparse && (clone.bare || mode.mirror) {
+        return Err(Error::Protocol("sparse checkout requires a worktree"));
+    }
     if mode.revision.is_some() && (clone.branch.is_some() || mode.mirror) {
         return Err(Error::Protocol("revision conflicts with branch or mirror"));
     }
@@ -2089,7 +2094,12 @@ pub fn clone_with_mode(
     }
 
     let mut peer = Peer::open(&url, executable, options, None)?;
-    let announced = peer.list_for_fetch(filter.is_some())?;
+    let announced = match &peer {
+        Peer::Local(source, cancel) if filter.is_some() && single && mode.revision.is_none() => {
+            super::local::list_with_peels(source, cancel, super::local::Peels::CloneHints)?
+        }
+        _ => peer.list_for_fetch(filter.is_some())?,
+    };
     if peer.legacy() && depth != Depth::Keep {
         return Err(Error::Protocol("shallow clone requires Git protocol v2"));
     }
@@ -2474,6 +2484,10 @@ pub fn clone_with_mode(
         info.unlink(b"alternates")?;
         info.sync_component(crate::fsx::FsyncComponent::Reference)?;
     }
+    if mode.sparse {
+        Repository::discover_history(&path)?
+            .sparse_checkout(write::SparseAction::Init(Some(true)))?;
+    }
     if clone.checkout
         && !clone.bare
         && let Some(head) = checkout_id
@@ -2481,11 +2495,19 @@ pub fn clone_with_mode(
         // Finish filter processes before publishing or discarding the staging directory.
         let _filters = crate::filter::TemporaryCheckout(repo.git_dir());
         if filter.is_some() {
-            promisor::prepare_checkout(&Repository::discover_history(&path)?, head, options)?;
+            promisor::prepare_checkout(
+                &Repository::discover_history(&path)?,
+                head,
+                origin,
+                mode.sparse,
+                options,
+            )?;
         }
         let revision = head.to_string().into_bytes();
         let fresh = Repository::discover_history(&path)?;
-        let populated = if filter.is_none() && matches!(clone.ref_format, RefFormat::Files) {
+        let populated = if mode.sparse {
+            false
+        } else if filter.is_none() && matches!(clone.ref_format, RefFormat::Files) {
             LocalRepository::discover(&path)?.checkout_fresh_clone(&fresh, head)?
         } else {
             write::checkout_gitlink_clone(&fresh, head)?

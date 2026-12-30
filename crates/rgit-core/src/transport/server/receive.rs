@@ -393,6 +393,23 @@ fn unpack(
         })
         .collect();
     let boundaries = shallow::read(repo, repo.inner.shared())?;
+    // Only a single update has one CAS that gates the entire publication.
+    // Never accept an unverified client old-id or borrow a sibling update
+    // that may be rejected independently.
+    let mut tips = BTreeSet::new();
+    if let [update] = updates
+        && !update.old.is_null()
+        && update.edit.name.starts_with(b"refs/heads/")
+        && boundaries.is_empty()
+        && !crate::transport::promisor::configured(&repo.inner)
+        && repo
+            .inner
+            .symbolic_reference(&update.edit.name, false)?
+            .is_none()
+        && repo.inner.exact_ref_id(&update.edit.name)? == Some(update.old.oid())
+    {
+        tips.insert(update.old.oid());
+    }
     validate_objects(
         repo.object_hash(),
         &Validation {
@@ -403,7 +420,7 @@ fn unpack(
             destination: Some(&db),
             filter: None,
             follow_seed_tags: false,
-            common_tips: None,
+            common_tips: (!tips.is_empty()).then_some(&tips),
             wants: &BTreeSet::new(),
             ancestry: None,
         },
