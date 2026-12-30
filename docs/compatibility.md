@@ -730,6 +730,59 @@ command.
   pairs without reading blob contents for the statistic. Inexact similarity,
   pickaxe and additional patch output can still require blob reads.
 
+## Repository modes, command options and scaling (PWR-1210–PWR-1221)
+
+The repository-mode tests compare 32 commands in each of 14 configurations
+with Git. The following boundaries matter when combining these commands.
+
+- At a shallow boundary, `cherry-pick` and `revert` compare the commit with
+  the empty tree, even when its stored object names parents.
+- In a cone-mode sparse index, `update-index`, stat refresh and
+  `checkout-index -u` preserve unrelated collapsed directories. In a
+  superproject, `restore` and `stash push -- <file>` carry unrelated
+  gitlinks through the index without changing populated checkouts.
+  Unrestricted `stash push` still refuses populated submodules.
+- `commit-graph write --reachable` and `commit-graph verify` can use local
+  commit history in promisor packs without materializing every promised
+  tree and blob. In partial clones, `fsck` still reports missing objects
+  outside the promise. `repack -ad` and `gc --no-detach` keep promisor
+  packs separate from ordinary local objects.
+
+`stage` aliases `add`, bringing the CLI to 135 subcommands. `tag -v` selects
+`--verify`. `am --quit` discards the stopped session and keeps the current
+HEAD. `pull` accepts additional fetch and integration options, including
+`--depth`, `--deepen` and `--no-edit`. `range-diff` accepts side selection
+and creation factors. `diff-pairs` supports patch suppression and short
+statistics, `format-patch` supports numbered files and a starting number,
+`pack-objects` accepts local and thread options, and `grep` supports
+full names and per-file match limits. The CLI shares option definitions
+in `shared_args.rs` for verbosity, abbreviation, NUL output, patch and
+stat toggles, sparse selection and dry runs.
+
+- CLI `rev-list --objects` ranges check blob presence without requiring
+  payload reads for every packed blob. Header-only `cat-file --batch-check`
+  skips unused pack-index CRC entries. Payload reads retain their integrity
+  checks.
+- `fast-export` streams blob data and preserves each selected root snapshot.
+  The exporter caps work at 128 million units and caches up to 32 MiB of
+  snapshot commands. `cherry` and `patch-id` normalize patch lines as they
+  feed the hash.
+- For local unfiltered ranges covered by a commit-graph, `bundle create`
+  can reuse verified packed records and deltas against prerequisites.
+  When the prerequisite history exceeds the ordinary walk limit, standalone
+  unfiltered `bundle unbundle` authenticates the boundary snapshots, object
+  links and borrowed bases in quarantine before publication. This path
+  allows at most 16,777,216 streamed links.
+- Ordinary `clean -nd` can skip ignored directories with indexed children.
+  Tracked paths stay protected. `-x` includes ignored files and `-X` selects
+  only ignored files. Traversal respects nested ignore rules where applicable.
+  Reftable batches reuse a small set of verified tips and observations made
+  under the publication lock, retaining compare-and-swap and durability checks.
+
+Use `scripts/bench_upstream_perf_matrix.py --only W18` with
+`--synthetic-suite --scale wave18` for worktree, index and reftable cases
+or with `--linux-repo <path-to-linux.git>` for history and packed objects.
+
 ## Pack inventory, checkout and history (PWR-1196–PWR-1208)
 
 - With no loose objects, `count-objects -v` reads one fanout per pack
