@@ -235,6 +235,7 @@ mod wave14_history_bloom_log;
 mod wave14_mega_renames;
 mod wave14_odb_packed_refs;
 mod wave15_history_dag_grep;
+mod wave15_ref_merged_structure;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

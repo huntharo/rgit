@@ -943,11 +943,15 @@ def build_mega_repo_cases(
     oids_path = info["oids_path"]
 
     def prep_merged(tmp: Path) -> Path:
-        # Local clone retains pack indexes and commit graphs, but owns its refs.
+        # Exercise graph lookup through alternates when the source has one.
         d = tmp / "merged.git"
-        run_setup([git_bin, "clone", "--bare", "--local", "-q", str(info["repo"]), str(d)])
+        run_setup([git_bin, "clone", "--bare", "--shared", "-q", str(info["repo"]), str(d)])
         git = [git_bin, "-C", str(d)]
-        run_setup([*git, "commit-graph", "write", "--reachable"])
+        source = run_setup([git_bin, "-C", str(info["repo"]), "rev-parse",
+                            "--path-format=absolute", "--git-path", "objects/info"]).stdout
+        graph_dir = Path(os.fsdecode(source.rstrip(b"\n")))
+        if not any((graph_dir / name).is_file() for name in ("commit-graph", "commit-graphs/commit-graph-chain")):
+            run_setup([*git, "commit-graph", "write", "--reachable"])
         root = run_setup([*git, "rev-list", "--max-parents=0", "HEAD"]).stdout.splitlines()[0]
         run_setup([*git, "update-ref", "--stdin"], stdin_bytes=b"".join(
             f"create refs/heads/bench-{i} ".encode() + root + b"\n" for i in range(1, 10001)
