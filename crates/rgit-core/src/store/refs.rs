@@ -69,11 +69,6 @@ impl Repository {
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
         self.validate_reference_objects(self.reference_names_and_ids()?)
     }
-    /// List names first. The format engine validates targets after filtering.
-    /// Skip dangling symrefs as Git does in branch and tag listings.
-    pub(crate) fn listed_references(&self) -> Result<Vec<Reference>, Error> {
-        self.query_refs(|_| true, true)
-    }
     pub(crate) fn transport_references(&self) -> Result<Vec<Reference>, Error> {
         let refs = self.enumerate_targets(
             |_| true,
@@ -175,6 +170,7 @@ impl Repository {
             |reference, target| (reference, target),
         )
     }
+
     fn enumerate_targets<T>(
         &self,
         select: impl Fn(&[u8]) -> bool,
@@ -182,35 +178,7 @@ impl Repository {
         project: impl Fn(Reference, Option<Vec<u8>>) -> T,
     ) -> Result<Vec<T>, Error> {
         let refs = RefView::open(self)?;
-        let mut result = Vec::new();
-        refs.names(false, None, |name, known| {
-            if !select(&name) {
-                return Ok(());
-            }
-            let mut symbolic = None;
-            let target = match known {
-                Some(target) => target,
-                None => match refs.follow_recording(&name, &mut symbolic) {
-                    Ok(Some(target)) => target,
-                    // Another process deleted the reference after its name
-                    // was collected.
-                    Ok(None) => return Ok(()),
-                    // Git lists neither a dangling nor a cyclic symbolic ref.
-                    Err(Error::MissingRef(_) | Error::RefCycle) if skip(&name) => return Ok(()),
-                    Err(error) => return Err(error),
-                },
-            };
-            result.push(project(
-                Reference {
-                    name: name.into_owned(),
-                    oid: target.oid,
-                    peeled: target.peeled,
-                },
-                symbolic,
-            ));
-            Ok(())
-        })?;
-        Ok(result)
+        refs.enumerate_targets(select, skip, project)
     }
 
     pub(crate) fn symbolic_reference(
@@ -1029,23 +997,25 @@ impl<'a> RefView<'a> {
         }
         let git = &self.repo.git;
         let linked = self.repo.common.is_some();
-        let mut loose = BTreeSet::new();
+        let mut loose: BTreeMap<Vec<u8>, Option<PackedRef>> = BTreeMap::new();
         if include_root {
             for (name, _) in git.read_dir_types(b"")? {
                 if root(&name) && self.lists(&name) {
-                    loose.insert(name);
+                    loose.insert(name, None);
                 }
             }
         }
         for prefix in self.listed_prefixes() {
             if let Some(directory) = loose_directory(self.repo.shared(), prefix)? {
-                collect_checked(
+                collect_checked_values(
                     self.repo.shared(),
                     &directory,
+                    self.kind,
                     &mut loose,
                     false,
                     linked,
                     invalid.as_deref_mut(),
+                    |name| self.lists(name),
                 )?;
             }
         }
@@ -1055,11 +1025,20 @@ impl<'a> RefView<'a> {
                 b"refs/worktree",
                 b"refs/rewritten",
             ] {
-                collect_checked(git, prefix, &mut loose, true, false, invalid.as_deref_mut())?;
+                collect_checked_values(
+                    git,
+                    prefix,
+                    self.kind,
+                    &mut loose,
+                    true,
+                    false,
+                    invalid.as_deref_mut(),
+                    |name| self.lists(name),
+                )?;
             }
         }
         if self.prefixes.is_some() {
-            loose.retain(|name| self.lists(name));
+            loose.retain(|name, _| self.lists(name));
             if let Some(invalid) = &mut invalid {
                 invalid.retain(|name| self.lists(name));
             }
@@ -1079,20 +1058,19 @@ impl<'a> RefView<'a> {
             let latest = rows.as_ref().unwrap_or(latest);
             for prefix in self.listed_prefixes() {
                 for (name, _) in latest.range(prefix) {
-                    if loose.len() >= REF_COUNT_LIMIT && !loose.contains(name) {
+                    if loose.len() >= REF_COUNT_LIMIT && !loose.contains_key(name) {
                         return Err(Error::Limit("reference count"));
                     }
-                    loose.insert(name.to_vec());
+                    loose.entry(name.to_vec()).or_insert(None);
                 }
             }
             return loose
-                .into_iter()
+                .into_keys()
                 .try_for_each(|name| emit(Cow::Owned(name), None));
         }
         // Directory enumeration already tells which names can have loose
-        // overrides. Only those names need filesystem resolution.
-        // Even if every loose name hides a packed row and cannot
-        // resolve, enough unshadowed rows remain for the requested page.
+        // overrides. Direct regular files were read while their parent
+        // directory anchor was open; symrefs and unusual leaves resolve below.
         if let Some(limit) = self.limit
             && let Some(rows) = self.packed.first_rows(limit.saturating_add(loose.len()))?
         {
@@ -1102,17 +1080,18 @@ impl<'a> RefView<'a> {
         let mut loose = loose.into_iter().peekable();
         for prefix in self.listed_prefixes() {
             for (name, value) in packed.range(prefix) {
-                while let Some(first) = loose.next_if(|first| first.as_slice() < name) {
-                    emit(Cow::Owned(first), None)?;
+                while let Some((first, known)) = loose.next_if(|(first, _)| first.as_slice() < name)
+                {
+                    emit(Cow::Owned(first), known)?;
                 }
-                if let Some(same) = loose.next_if(|first| first == name) {
-                    emit(Cow::Owned(same), None)?;
+                if let Some((same, known)) = loose.next_if(|(first, _)| first == name) {
+                    emit(Cow::Owned(same), known)?;
                 } else {
                     emit(Cow::Borrowed(name), Some(value))?;
                 }
             }
         }
-        loose.try_for_each(|name| emit(Cow::Owned(name), None))
+        loose.try_for_each(|(name, known)| emit(Cow::Owned(name), known))
     }
 
     /// List readable references in name order, with their defects beside
@@ -1126,7 +1105,7 @@ impl<'a> RefView<'a> {
         let mut defects = Vec::new();
         let mut result = Vec::with_capacity(match self.limit {
             Some(n) => n.min(4096),
-            None => self.listed_packed()?.len(),
+            None => self.estimated_len(),
         });
         self.names(include_root, Some(&mut invalid), |name, known| {
             if self.limit == Some(result.len()) {
@@ -1158,6 +1137,86 @@ impl<'a> RefView<'a> {
         defects.extend(invalid.into_iter().map(|name| (name, RefDefect::BadName)));
         defects.sort_by(|left, right| left.0.cmp(&right.0));
         Ok((result, defects))
+    }
+
+    fn estimated_len(&self) -> usize {
+        if let Some(table) = &self.table {
+            return table.rows.get().map_or(0, |rows| rows.len());
+        }
+        self.listed.get().map_or(self.packed.len(), PackedRefs::len)
+    }
+
+    /// Strict ref listing over this already-opened (optionally prefix-bounded) view.
+    /// Skips dangling and cyclic symrefs like `listed_references`, borrows packed names,
+    /// and optionally records immediate symbolic targets without re-opening the store.
+    pub(crate) fn list_strict(
+        &self,
+        include_root: bool,
+        mut symbolic: Option<&mut BTreeMap<Vec<u8>, Vec<u8>>>,
+    ) -> Result<Vec<Listed<'_>>, Error> {
+        let mut result = Vec::with_capacity(match self.limit {
+            Some(n) => n.min(4096),
+            None => self.estimated_len(),
+        });
+        self.names(include_root, None, |name, known| {
+            let target = match known {
+                Some(target) => target,
+                None => {
+                    let mut symref = None;
+                    match self.follow_recording(&name, &mut symref) {
+                        Ok(Some(target)) => {
+                            if let (Some(map), Some(dest)) = (symbolic.as_deref_mut(), symref) {
+                                map.insert(name.to_vec(), dest);
+                            }
+                            target
+                        }
+                        Ok(None) | Err(Error::MissingRef(_) | Error::RefCycle) => return Ok(()),
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            result.push(Listed {
+                name,
+                oid: target.oid,
+                peeled: target.peeled,
+            });
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    pub(crate) fn enumerate_targets<T>(
+        &self,
+        select: impl Fn(&[u8]) -> bool,
+        skip: impl Fn(&[u8]) -> bool,
+        project: impl Fn(Reference, Option<Vec<u8>>) -> T,
+    ) -> Result<Vec<T>, Error> {
+        let mut result = Vec::with_capacity(self.estimated_len());
+        self.names(false, None, |name, known| {
+            if !select(&name) {
+                return Ok(());
+            }
+            let mut symbolic = None;
+            let target = match known {
+                Some(target) => target,
+                None => match self.follow_recording(&name, &mut symbolic) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => return Ok(()),
+                    Err(Error::MissingRef(_) | Error::RefCycle) if skip(&name) => return Ok(()),
+                    Err(error) => return Err(error),
+                },
+            };
+            result.push(project(
+                Reference {
+                    name: name.into_owned(),
+                    oid: target.oid,
+                    peeled: target.peeled,
+                },
+                symbolic,
+            ));
+            Ok(())
+        })?;
+        Ok(result)
     }
 
     fn value(&self, name: &[u8]) -> Result<Option<Value>, Error> {
@@ -1225,7 +1284,13 @@ impl<'a> RefView<'a> {
         let local = is_per_worktree(name);
         // Descending through a leaf or looking up a directory does not name a ref.
         let packed = || -> Result<Option<Value>, Error> {
-            let captured = self.packed.get(name)?;
+            let captured = if self.lists(name)
+                && let Some(listed) = self.listed.get()
+            {
+                listed.get(name)?
+            } else {
+                self.packed.get(name)?
+            };
             if local || !name.starts_with(b"refs/") {
                 return Ok(captured.map(Value::Direct));
             }
@@ -1259,21 +1324,6 @@ impl<'a> RefView<'a> {
             let oid = oid_from_hex(self.kind, bytes)?;
             Ok(Some(Value::Direct(PackedRef { oid, peeled: None })))
         }
-    }
-
-    /// Immediate symbolic targets of the named refs, read from one ref view.
-    /// Direct and absent refs are omitted.
-    pub(crate) fn symbolic_targets<'n>(
-        &self,
-        names: impl IntoIterator<Item = &'n [u8]>,
-    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
-        let mut targets = BTreeMap::new();
-        for name in names {
-            if let Some(Value::Symbolic(target)) = self.value(name)? {
-                targets.insert(name.to_vec(), target);
-            }
-        }
-        Ok(targets)
     }
 
     /// The name a symbolic chain from `name` ends at: the reference that
@@ -1574,6 +1624,113 @@ fn collect_checked(
                 pending.push(name);
             } else {
                 names.insert(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect loose references and read direct regular files directly through
+/// each already-open directory anchor, avoiding per-ref `lstat` + directory
+/// re-open overhead. Symrefs, non-regular entries, and malformed files stay
+/// `None` so callers resolve and report them through the ordinary `value_at` path.
+#[allow(clippy::too_many_arguments)]
+fn collect_checked_values(
+    anchor: &Anchor,
+    prefix: &[u8],
+    hash: HashKind,
+    out: &mut BTreeMap<Vec<u8>, Option<PackedRef>>,
+    optional: bool,
+    skip_per_worktree: bool,
+    mut invalid: Option<&mut Vec<Vec<u8>>>,
+    want: impl Fn(&[u8]) -> bool,
+) -> Result<(), Error> {
+    if optional && anchor.lstat(prefix)?.is_none() {
+        return Ok(());
+    }
+    let hex_len = hash.byte_len() * 2;
+    let mut pending = vec![prefix.to_vec()];
+    let mut count = 0;
+    let mut buf = [0u8; 80];
+    while let Some(parent) = pending.pop() {
+        let dir_anchor = match anchor.sub(&parent) {
+            Ok(dir) => dir,
+            Err(crate::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound && parent != b"refs" =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let entries = match dir_anchor.read_dir_types(b"") {
+            Ok(entries) => entries,
+            Err(crate::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound && parent != b"refs" =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for (leaf, kind) in entries {
+            count += 1;
+            if out.len() >= REF_COUNT_LIMIT || count > REF_COUNT_LIMIT {
+                return Err(Error::Limit("reference count"));
+            }
+            if leaf.ends_with(b".lock") {
+                continue;
+            }
+            let name = [parent.as_slice(), b"/", &leaf].concat();
+            if leaf.starts_with(b".") {
+                if let Some(invalid) = invalid.as_deref_mut() {
+                    invalid.push(name);
+                }
+                continue;
+            }
+            if skip_per_worktree
+                && (is_per_worktree(&name)
+                    || matches!(
+                        name.as_slice(),
+                        b"refs/bisect" | b"refs/worktree" | b"refs/rewritten"
+                    ))
+            {
+                continue;
+            }
+            match (validate_name(&name), invalid.as_deref_mut()) {
+                (Ok(()), _) => {}
+                (Err(_), Some(invalid)) => {
+                    invalid.push(name);
+                    continue;
+                }
+                (Err(error), None) => return Err(error),
+            }
+            if kind == Kind::Dir {
+                pending.push(name);
+            } else {
+                let known = if matches!(kind, Kind::File { .. }) && want(&name) {
+                    if let Ok((mut file, meta)) = dir_anchor.open_read(&leaf)
+                        && meta.len as usize >= hex_len
+                        && (meta.len as usize) <= buf.len()
+                    {
+                        let len = meta.len as usize;
+                        if std::io::Read::read_exact(&mut file, &mut buf[..len]).is_ok() {
+                            let trimmed = buf[..len].trim_ascii_end();
+                            if trimmed.len() == hex_len
+                                && let Ok(oid) = oid_from_hex(hash, trimmed)
+                            {
+                                Some(PackedRef { oid, peeled: None })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                out.insert(name, known);
             }
         }
     }

@@ -3129,27 +3129,6 @@ fn try_reuse_existing_midx(
         return Ok(None);
     }
     on_disk_idxs.sort_unstable();
-    let requested_preferred = match &options.preferred_pack {
-        Some(name) => {
-            let index = normalize_pack_name(name);
-            if on_disk_idxs.binary_search(&index).is_err() {
-                return Err(Error::UnsupportedCapability(
-                    "preferred pack is not an indexed pack in this repository",
-                ));
-            }
-            Some(index)
-        }
-        None => {
-            let files = pack_files(pack)?;
-            on_disk_idxs
-                .iter()
-                .min_by_key(|name| {
-                    let data = [&name[..name.len() - 4], b".pack"].concat();
-                    (files.get(&data).map(|meta| meta.mtime), *name)
-                })
-                .cloned()
-        }
-    };
     let raw = match midx::read(pack, MIDX, storage.hash, store::odb::PACK_INDEX_LIMIT) {
         Ok(Some(raw)) => raw,
         Ok(None) | Err(_) => return Ok(None),
@@ -3165,35 +3144,138 @@ fn try_reuse_existing_midx(
     if midx_packs != on_disk_idxs {
         return Ok(None);
     }
-    if let Some(ref preferred) = requested_preferred
-        && existing.preferred_pack_name().ok().flatten() != Some(preferred.as_slice())
-    {
-        return Ok(None);
-    }
+    let existing_pref = existing.preferred_pack_name().ok().flatten();
+    // When `--preferred-pack` is specified, require exact match. When omitted,
+    // accept either rgit's exact `(mtime, name)` oldest pack OR (for C Git-written
+    // bitmaps carrying a commit lookup table) any pack tied for the oldest
+    // whole-second `mtime`, matching C Git's own whole-second tie-break.
+    let require_lookup_table = match &options.preferred_pack {
+        Some(name) => {
+            let index = normalize_pack_name(name);
+            if on_disk_idxs.binary_search(&index).is_err() {
+                return Err(Error::UnsupportedCapability(
+                    "preferred pack is not an indexed pack in this repository",
+                ));
+            }
+            if existing_pref != Some(index.as_slice()) {
+                return Ok(None);
+            }
+            false
+        }
+        None => {
+            let Some(pref) = existing_pref else {
+                return Ok(None);
+            };
+            let mut pack_mtimes = Vec::with_capacity(on_disk_idxs.len());
+            for name in &on_disk_idxs {
+                let data = [&name[..name.len() - 4], b".pack"].concat();
+                let mtime = pack.lstat(&data)?.map(|meta| meta.mtime);
+                pack_mtimes.push((name.as_slice(), mtime));
+            }
+            let exact_default = pack_mtimes
+                .iter()
+                .min_by_key(|&&(name, mtime)| (mtime, name))
+                .map(|&(name, _)| name);
+            if exact_default == Some(pref) {
+                false
+            } else {
+                let min_sec = pack_mtimes
+                    .iter()
+                    .filter_map(|&(_, mtime)| mtime.map(|(sec, _)| sec))
+                    .min();
+                let pref_sec = pack_mtimes
+                    .iter()
+                    .find_map(|&(name, mtime)| (name == pref).then(|| mtime.map(|(sec, _)| sec)))
+                    .flatten();
+                if min_sec.is_some() && pref_sec == min_sec {
+                    true
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+    };
     if want_bitmap {
         let Ok(id) = existing.checksum(storage.hash) else {
             return Ok(None);
         };
         let roots: Vec<_> = storage.refs()?.into_iter().map(|(id, _)| id).collect();
-        match store::bitmap::midx_bitmap_is_fresh(
-            pack,
-            &storage.db,
-            storage.hash,
-            &existing,
-            id,
-            &roots,
-        ) {
-            Ok(true) => {
-                for (name, expected) in pack_oids {
-                    store::pack::verify_pair(pack, &name, expected)?;
-                }
-                Ok(Some(true))
-            }
-            Ok(false) | Err(_) => Ok(None),
+        // Overlap bitmap freshness check with parallel pack/idx checksum verification.
+        let (verify_res, fresh_res) = std::thread::scope(|scope| {
+            let db = &storage.db;
+            let hash = storage.hash;
+            let existing_ref = &existing;
+            let roots_ref = &roots;
+            let fresh_handle = scope.spawn(move || {
+                store::bitmap::midx_bitmap_is_fresh(pack, db, hash, existing_ref, id, roots_ref)
+            });
+            let verify_res = verify_pack_pairs(pack, &pack_oids);
+            let fresh_res = fresh_handle
+                .join()
+                .map_err(|_| store::Error::Malformed("bitmap freshness worker failed"))
+                .and_then(|inner| inner);
+            (verify_res, fresh_res)
+        });
+        verify_res?;
+        match fresh_res {
+            Ok(Some(cgit_style)) if !require_lookup_table || cgit_style => Ok(Some(true)),
+            Ok(_) | Err(_) => Ok(None),
         }
+    } else if require_lookup_table {
+        Ok(None)
     } else {
         Ok(Some(false))
     }
+}
+
+fn verify_pack_pairs(pack: &Anchor, pack_oids: &[(Vec<u8>, Oid)]) -> Result<(), Error> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .saturating_sub(1)
+        .clamp(1, 7)
+        .min(pack_oids.len() / 2);
+    if workers <= 1 {
+        for (name, expected) in pack_oids {
+            store::pack::verify_pair(pack, name, *expected)?;
+        }
+        return Ok(());
+    }
+    let chunk_size = pack_oids.len().div_ceil(workers);
+    let results: Vec<Result<(usize, u64), store::Error>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = pack_oids
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    store::reset_hotpath_counters();
+                    for (name, expected) in chunk {
+                        store::pack::verify_pair(pack, name, *expected)?;
+                    }
+                    let counters = store::hotpath_counters();
+                    Ok::<_, store::Error>((counters.pack_verifies, counters.pack_verify_bytes))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| store::Error::Malformed("pack verification worker failed"))?
+            })
+            .collect()
+    });
+    let mut total_verifies = 0usize;
+    let mut total_bytes = 0u64;
+    for res in results {
+        let (verifies, bytes) = res?;
+        total_verifies += verifies;
+        total_bytes += bytes;
+    }
+    store::count_work(|work| {
+        work.pack_verifies += total_verifies;
+        work.pack_verify_bytes += total_bytes;
+    });
+    Ok(())
 }
 
 fn garbage(counts: &mut ObjectCounts, dir: &[u8], name: &[u8], size: u64) {

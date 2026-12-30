@@ -92,24 +92,29 @@ impl Repository {
         &self,
         options: &BranchSelection<'_>,
     ) -> Result<Vec<BranchListing>, Error> {
-        let (head, head_id) = self.inner.head_reference()?;
-        let refs = self.inner.query_refs_with_targets(
+        let mut prefixes = Vec::with_capacity(2);
+        if options.locals {
+            prefixes.push(b"refs/heads/".to_vec());
+        }
+        if options.remotes {
+            prefixes.push(b"refs/remotes/".to_vec());
+        }
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let view = crate::store::refs::RefView::open_for(&self.inner, Some(prefixes))?;
+        let (head, head_id) = self.inner.head_in(&view)?;
+        let refs = view.enumerate_targets(
             |name| {
                 options.locals && name.starts_with(b"refs/heads/")
                     || options.remotes && name.starts_with(b"refs/remotes/")
             },
-            true,
+            |_| true,
+            |reference, target| (reference, target),
         )?;
         // Git reports the end of a symbolic chain as the current branch and
-        // as a symbolic branch's target. Open a view only for such a chain.
-        let mut view = None;
-        let mut referent = |name: &[u8]| -> Result<Vec<u8>, Error> {
-            let view = match &mut view {
-                Some(view) => view,
-                None => view.insert(crate::store::refs::RefView::open(&self.inner)?),
-            };
-            Ok(view.referent(name))
-        };
+        // as a symbolic branch's target. Reuse the same prefix-bounded view.
+        let referent = |name: &[u8]| -> Result<Vec<u8>, Error> { Ok(view.referent(name)) };
         let head = match head {
             Some(branch)
                 if refs.iter().any(|(reference, symbolic)| {
@@ -199,10 +204,13 @@ impl Repository {
         } else {
             HashMap::new()
         };
-        let db = self.inner.object_database()?;
-        let mut reader = ReadSession::new(&db);
+        let db = options
+            .verbose
+            .then(|| self.inner.object_database())
+            .transpose()?;
+        let mut reader = db.as_ref().map(ReadSession::new);
         let mut stats = HashMap::new();
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(candidates.len());
         for (name, full, id, current, symbolic) in candidates {
             let worktree = if current {
                 None
@@ -210,7 +218,11 @@ impl Repository {
                 worktree_paths.get(&full).cloned()
             };
             let (subject, tracking) = if options.verbose && symbolic.is_none() {
-                let object = reader.peel(id.oid(), Some(ObjectKind::Commit.kernel()))?.1;
+                let object = reader
+                    .as_mut()
+                    .ok_or(Error::PeelLimit)?
+                    .peel(id.oid(), Some(ObjectKind::Commit.kernel()))?
+                    .1;
                 let subject = commit_subject(split_message(&object.data)?.1);
                 let mut tracking = None;
                 if let Some(short) = full.strip_prefix(b"refs/heads/")

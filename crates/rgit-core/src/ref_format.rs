@@ -201,6 +201,24 @@ impl Node {
             Self::Align { body, .. } => body.iter().any(|node| node.uses(needs)),
         }
     }
+
+    fn uses_atom(&self, needs: fn(&Atom) -> bool) -> bool {
+        match self {
+            Self::Literal(_) => false,
+            Self::Atom(atom) => needs(atom),
+            Self::If {
+                test,
+                then,
+                otherwise,
+                ..
+            } => test
+                .iter()
+                .chain(then)
+                .chain(otherwise)
+                .any(|node| node.uses_atom(needs)),
+            Self::Align { body, .. } => body.iter().any(|node| node.uses_atom(needs)),
+        }
+    }
 }
 
 /// A parsed `--format` string.
@@ -905,7 +923,8 @@ impl RefRows {
 /// Per-listing state reused across rows.
 struct Context<'r> {
     repo: &'r Repository,
-    objects: InspectionObjects,
+    objects: Option<InspectionObjects>,
+    no_table_replacements: bool,
     headers: IdMap<(ObjectKind, u64)>,
     peels: IdMap<ObjectId>,
     /// Every listed name in order, for shortening.
@@ -969,6 +988,22 @@ fn shorten_among(full: &[u8], listed: impl Fn(&[u8]) -> bool, strict: bool) -> V
         }
     }
     full.to_vec()
+}
+
+fn lstrip_slice(name: &[u8], count: usize) -> &[u8] {
+    if count == 0 {
+        return name;
+    }
+    let mut slashes = 0;
+    for (index, &byte) in name.iter().enumerate() {
+        if byte == b'/' {
+            slashes += 1;
+            if slashes == count {
+                return &name[index + 1..];
+            }
+        }
+    }
+    b""
 }
 
 fn strip_components(name: &[u8], style: Name) -> Vec<u8> {
@@ -1055,7 +1090,14 @@ fn header<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 /// run which starts with a zero compares as a fraction: 000, 00, 01, 010,
 /// 09, 0, 1, 9, 10.
 pub fn version_compare(left: &[u8], right: &[u8]) -> Ordering {
-    let same = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+    let (lw, rw) = (left.as_chunks::<8>().0, right.as_chunks::<8>().0);
+    let prefix = 8 * lw.iter().zip(rw).take_while(|(a, b)| a == b).count();
+    let same = prefix
+        + left[prefix..]
+            .iter()
+            .zip(&right[prefix..])
+            .take_while(|(a, b)| a == b)
+            .count();
     let run = |text: &[u8]| {
         text[same..]
             .iter()
@@ -1140,7 +1182,8 @@ impl Repository {
             headers: IdMap::from_iter([(candidate.id, header)]),
             peels: IdMap::default(),
             repo: self,
-            objects: InspectionObjects::new(self, &self.common_anchor()?)?,
+            objects: Some(InspectionObjects::new(self, &self.common_anchor()?)?),
+            no_table_replacements: false,
             names: Vec::new(),
             strict: true,
             head: None,
@@ -1297,6 +1340,10 @@ impl Repository {
             query.sort.iter().any(|key| needs(&key.atom.field))
                 || query.format.nodes.iter().any(|node| node.uses(needs))
         };
+        let uses_atom = |needs: fn(&Atom) -> bool| {
+            query.sort.iter().any(|key| needs(&key.atom))
+                || query.format.nodes.iter().any(|node| node.uses_atom(needs))
+        };
         let tracking = uses(|f| matches!(f, Field::Upstream(_) | Field::Push(_)));
         let shortens = uses(|f| {
             matches!(
@@ -1307,16 +1354,84 @@ impl Repository {
                     | Field::Push(Tracking::Name(Name::Short))
             )
         });
-        // Patterns bound the names worth reading. Git also reports damaged
-        // references only below them.
-        let prefixes = (matches!(query.source, RefSource::All)
-            && !query.patterns.is_empty()
-            && !query.ignore_case
-            && !shortens)
-            .then(|| {
-                let literal = |pattern: &Vec<u8>| literal_prefix(pattern).to_vec();
-                query.patterns.iter().map(literal).collect()
+        let uses_symref = uses(|f| matches!(f, Field::Symref(_)));
+        let uses_head = uses(|f| matches!(f, Field::Head));
+        let uses_trailers = uses(|f| matches!(f, Field::Trailers(_)));
+        let uses_mailmap = uses(|f| {
+            matches!(
+                f,
+                Field::Person(
+                    _,
+                    PersonPart::Name { mailmap: true } | PersonPart::Email { mailmap: true, .. }
+                )
+            )
+        });
+        let needs_config = shortens || tracking || uses_mailmap;
+        let filtering = !(query.merged.is_empty()
+            && query.no_merged.is_empty()
+            && query.contains.is_empty()
+            && query.no_contains.is_empty());
+        let needs_objects = !query.points_at.is_empty()
+            || filtering
+            || uses_atom(|atom| {
+                atom.deref
+                    || !matches!(
+                        atom.field,
+                        Field::RefName(_)
+                            | Field::Symref(_)
+                            | Field::Head
+                            | Field::WorktreePath
+                            | Field::Color
+                            | Field::ObjectName(Abbrev::Full)
+                            | Field::Upstream(
+                                Tracking::Name(_) | Tracking::RemoteName | Tracking::RemoteRef
+                            )
+                            | Field::Push(
+                                Tracking::Name(_) | Tracking::RemoteName | Tracking::RemoteRef
+                            )
+                    )
             });
+        // Patterns and ref source bound the names worth reading from sorted
+        // packed-refs or reftable storage.
+        let prefixes = if shortens {
+            None
+        } else {
+            match query.source {
+                RefSource::All => (!query.patterns.is_empty() && !query.ignore_case).then(|| {
+                    query
+                        .patterns
+                        .iter()
+                        .map(|pattern| literal_prefix(pattern).to_vec())
+                        .collect()
+                }),
+                RefSource::Tags => Some(if !query.patterns.is_empty() && !query.ignore_case {
+                    query
+                        .patterns
+                        .iter()
+                        .map(|pattern| [b"refs/tags/".as_slice(), literal_prefix(pattern)].concat())
+                        .collect()
+                } else {
+                    vec![b"refs/tags/".to_vec()]
+                }),
+                RefSource::Branches { locals, remotes } => {
+                    let mut list = Vec::new();
+                    let bases: [&[u8]; 2] = [b"refs/heads/", b"refs/remotes/"];
+                    for (enabled, base) in [(locals, bases[0]), (remotes, bases[1])] {
+                        if !enabled {
+                            continue;
+                        }
+                        if !query.patterns.is_empty() && !query.ignore_case {
+                            for pattern in query.patterns {
+                                list.push([base, literal_prefix(pattern)].concat());
+                            }
+                        } else {
+                            list.push(base.to_vec());
+                        }
+                    }
+                    Some(list)
+                }
+            }
+        };
         let ordered = matches!(
             query.sort,
             [] | [SortKey {
@@ -1363,15 +1478,7 @@ impl Repository {
             }
             listed
         } else {
-            self.inner
-                .listed_references()?
-                .into_iter()
-                .map(|reference| Listed {
-                    name: Cow::Owned(reference.name),
-                    oid: reference.oid,
-                    peeled: reference.peeled,
-                })
-                .collect()
+            refs.list_strict(false, uses_symref.then_some(&mut symrefs))?
         };
         let names = if shortens {
             references.iter().map(|row| row.name.clone()).collect()
@@ -1379,27 +1486,29 @@ impl Repository {
             Vec::new()
         };
         let mut candidates = self.ref_candidates(query, references)?;
-        // Shortening needs the other names, but never the contents of
-        // unrelated tag objects. Preserve peel checks on every candidate.
-        if !matches!(query.source, RefSource::All) {
-            self.inner.validate_targets(
-                candidates
-                    .iter()
-                    .filter(|c| c.label.is_none())
-                    .map(|c| (c.id.oid(), c.peeled.map(ObjectId::oid))),
-            )?;
-        }
-        let common = self.common_anchor()?;
-        let open = || InspectionObjects::new(self, &common);
-        let mut objects = if refs.no_table_replacements()? {
-            crate::replace::without_objects(open)?
+        let no_table_replacements = if needs_objects {
+            refs.no_table_replacements()?
         } else {
-            open()?
+            false
+        };
+        let mut objects = if needs_objects {
+            let common = self.common_anchor()?;
+            let open = || InspectionObjects::new(self, &common);
+            Some(if no_table_replacements {
+                crate::replace::without_objects(open)?
+            } else {
+                open()?
+            })
+        } else {
+            None
         };
         let mut headers = IdMap::default();
         let hash = self.object_hash();
 
         if !query.points_at.is_empty() {
+            let objs = objects
+                .as_mut()
+                .ok_or_else(|| Error::Other("object store unavailable".into()))?;
             let targets = query
                 .points_at
                 .iter()
@@ -1413,11 +1522,11 @@ impl Repository {
                     if hit {
                         break;
                     }
-                    if cached_header(&mut objects, &mut headers, id)?.0 != ObjectKind::Tag {
+                    if cached_header(objs, &mut headers, id)?.0 != ObjectKind::Tag {
                         break;
                     }
                     // --points-at also matches intermediate tags.
-                    let (_, data) = objects.read(id)?;
+                    let (_, data) = objs.read(id)?;
                     id = object_link(&data, b"object ", hash)?;
                     hit = targets.contains(&id);
                 }
@@ -1428,11 +1537,10 @@ impl Repository {
             candidates = kept;
         }
 
-        let filtering = !(query.merged.is_empty()
-            && query.no_merged.is_empty()
-            && query.contains.is_empty()
-            && query.no_contains.is_empty());
         if filtering {
+            let objs = objects
+                .as_mut()
+                .ok_or_else(|| Error::Other("object store unavailable".into()))?;
             // Two names of the same annotated tag share the whole peel,
             // including the non-commit result. Keep names in listing order.
             let mut commits = IdMap::default();
@@ -1441,7 +1549,7 @@ impl Repository {
                 let commit = match commits.entry(candidate.id) {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        *entry.insert(candidate.commit(&mut objects, &mut headers)?)
+                        *entry.insert(candidate.commit(objs, &mut headers)?)
                     }
                 };
                 if let Some(commit) = commit {
@@ -1451,7 +1559,7 @@ impl Repository {
             let tips: Vec<_> = peeled.iter().map(|(_, commit)| *commit).collect();
             let matching = self.matching_ref_tips(
                 &tips,
-                &mut objects,
+                objs,
                 [
                     query.merged,
                     query.no_merged,
@@ -1466,9 +1574,9 @@ impl Repository {
                 .collect();
         }
 
-        let (config, trailer_config) = match query.config_directory {
-            Some(directory) => (
-                Config::from_entries(
+        let config = if needs_config {
+            match query.config_directory {
+                Some(directory) => Config::from_entries(
                     crate::store::config_stack::load(
                         directory,
                         Some(&self.inner),
@@ -1480,38 +1588,51 @@ impl Repository {
                     .map(|setting| setting.entry)
                     .collect(),
                 ),
-                trailers::Config::load(Some(self), directory, query.config_overrides)?,
-            ),
-            None => (
-                Config::from_entries(self.inner.config().entries().to_vec()),
-                trailers::Config::default(),
-            ),
+                None => Config::from_entries(self.inner.config().entries().to_vec()),
+            }
+        } else {
+            Config::from_entries(Vec::new())
         };
-        let strict = config
-            .boolean(b"core", b"warnambiguousrefs")
-            .ok()
-            .flatten()
-            .unwrap_or(true);
-        // Keep the same packed-refs or reftable snapshot for every
-        // tracking atom, including sort keys and rendered rows.
-        if !matches!(query.source, RefSource::All) {
-            symrefs = refs.symbolic_targets(candidates.iter().map(|c| c.name.as_ref()))?;
-        }
+        let trailer_config = if uses_trailers {
+            match query.config_directory {
+                Some(directory) => {
+                    trailers::Config::load(Some(self), directory, query.config_overrides)?
+                }
+                None => trailers::Config::default(),
+            }
+        } else {
+            trailers::Config::default()
+        };
+        let strict = if shortens {
+            config
+                .boolean(b"core", b"warnambiguousrefs")
+                .ok()
+                .flatten()
+                .unwrap_or(true)
+        } else {
+            true
+        };
         // Git names the end of a symbolic chain, for a listed reference
         // and for the current branch alike.
-        for target in symrefs.values_mut() {
-            *target = refs.referent(target);
+        if uses_symref {
+            for target in symrefs.values_mut() {
+                *target = refs.referent(target);
+            }
         }
-        let head = self
-            .inner
-            .head_in(&refs)?
-            .0
-            .map(|branch| refs.referent(&branch));
+        let head = if uses_head {
+            self.inner
+                .head_in(&refs)?
+                .0
+                .map(|branch| refs.referent(&branch))
+        } else {
+            None
+        };
         let mut context = Context {
             headers,
             peels: IdMap::default(),
             repo: self,
             objects,
+            no_table_replacements,
             names,
             strict,
             head,
@@ -1543,41 +1664,12 @@ impl Repository {
             context.prepare_counts(query, &candidates, candidates.len(), warnings)?;
         }
 
-        // The comparator already uses the full reference name as its
-        // final tie-breaker. Avoid a duplicate key allocation per row.
-        // Ascending full names sort by the name itself, so they need no
-        // stored key either.
-        let by_name = |key: &SortKey| {
-            !key.version && !key.atom.deref && matches!(key.atom.field, Field::RefName(Name::Full))
-        };
-        let sort = match query.sort {
-            [key] if by_name(key) && !key.descending => &[],
-            sort => sort,
-        };
-        let keyed = if sort.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut candidates)
-        };
-        let mut rows = Vec::with_capacity(keyed.len());
-        for candidate in keyed {
-            let mut loaded = RowObjects::default();
-            let mut keys = Vec::with_capacity(sort.len());
-            for key in sort {
-                let value = context.value(&key.atom, &candidate, &mut loaded)?;
-                let number = if key.atom.numeric() {
-                    Some(context.number(&key.atom, &candidate, &mut loaded, &value)?)
-                } else {
-                    None
-                };
-                keys.push((value, number));
-            }
-            rows.push(Row { candidate, keys });
-        }
         let fold = query.ignore_case;
         let compare_text = |left: &[u8], right: &[u8]| {
             if fold {
-                left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase())
+                left.iter()
+                    .map(u8::to_ascii_lowercase)
+                    .cmp(right.iter().map(u8::to_ascii_lowercase))
             } else {
                 left.cmp(right)
             }
@@ -1589,35 +1681,88 @@ impl Repository {
         let compare_name = |left: &Candidate<'_>, right: &Candidate<'_>| {
             compare_text(&left.name, &right.name).then_with(|| left.name.cmp(&right.name))
         };
-        rows.sort_by(|left: &Row<'_>, right: &Row<'_>| {
-            let head = compare_head(&left.candidate, &right.candidate);
-            if head != Ordering::Equal {
-                return head;
-            }
-            // The last key given is the primary one.
-            for (index, key) in sort.iter().enumerate().rev() {
-                let (a, an) = &left.keys[index];
-                let (b, bn) = &right.keys[index];
-                let order = match (an, bn) {
-                    (Some(a), Some(b)) => a.cmp(b),
-                    _ if key.version => version_compare(a, b),
-                    _ => compare_text(a, b),
-                };
-                if order != Ordering::Equal {
-                    return if key.descending {
-                        order.reverse()
-                    } else {
-                        order
-                    };
+
+        // Single RefName sort keys (such as `--sort=-v:refname` or `--sort=-refname`)
+        // compare candidate name slices directly in place with zero per-row allocations.
+        let direct_name_sort = match query.sort {
+            [key] if !key.atom.deref => match key.atom.field {
+                Field::RefName(Name::Full) => Some((0usize, key.version, key.descending)),
+                Field::RefName(Name::Lstrip(n)) if n >= 0 => {
+                    Some((n as usize, key.version, key.descending))
                 }
-            }
-            compare_name(&left.candidate, &right.candidate)
-        });
-        if sort.is_empty() {
+                _ => None,
+            },
+            _ => None,
+        };
+        if query.sort.is_empty() {
             candidates.sort_by(|left, right| {
                 compare_head(left, right).then_with(|| compare_name(left, right))
             });
+        } else if let Some((strip, version, descending)) = direct_name_sort {
+            fn candidate_slice<'a>(c: &'a Candidate<'_>, strip: usize) -> &'a [u8] {
+                match &c.label {
+                    Some(label) => label.as_ref(),
+                    None => lstrip_slice(&c.name, strip),
+                }
+            }
+            candidates.sort_by(|left, right| {
+                let head = compare_head(left, right);
+                if head != Ordering::Equal {
+                    return head;
+                }
+                let (a, b) = (candidate_slice(left, strip), candidate_slice(right, strip));
+                let order = if version {
+                    version_compare(a, b)
+                } else {
+                    compare_text(a, b)
+                };
+                if order != Ordering::Equal {
+                    return if descending { order.reverse() } else { order };
+                }
+                compare_name(left, right)
+            });
         } else {
+            let sort = query.sort;
+            let keyed = std::mem::take(&mut candidates);
+            let mut rows = Vec::with_capacity(keyed.len());
+            for candidate in keyed {
+                let mut loaded = RowObjects::default();
+                let mut keys = Vec::with_capacity(sort.len());
+                for key in sort {
+                    let value = context.value(&key.atom, &candidate, &mut loaded)?;
+                    let number = if key.atom.numeric() {
+                        Some(context.number(&key.atom, &candidate, &mut loaded, &value)?)
+                    } else {
+                        None
+                    };
+                    keys.push((value, number));
+                }
+                rows.push(Row { candidate, keys });
+            }
+            rows.sort_by(|left: &Row<'_>, right: &Row<'_>| {
+                let head = compare_head(&left.candidate, &right.candidate);
+                if head != Ordering::Equal {
+                    return head;
+                }
+                // The last key given is the primary one.
+                for (index, key) in sort.iter().enumerate().rev() {
+                    let (a, an) = &left.keys[index];
+                    let (b, bn) = &right.keys[index];
+                    let order = match (an, bn) {
+                        (Some(a), Some(b)) => a.cmp(b),
+                        _ if key.version => version_compare(a, b),
+                        _ => compare_text(a, b),
+                    };
+                    if order != Ordering::Equal {
+                        return if key.descending {
+                            order.reverse()
+                        } else {
+                            order
+                        };
+                    }
+                }
+                compare_name(&left.candidate, &right.candidate)
+            });
             candidates = rows.into_iter().map(|row| row.candidate).collect();
         }
         let limit = query.count.filter(|&n| n != 0).unwrap_or(usize::MAX);
@@ -1642,7 +1787,7 @@ impl Repository {
                 .headers
                 .reserve(ids.len().saturating_sub(context.headers.len()));
             ids.retain(|id| !context.headers.contains_key(id));
-            context.objects.batch_headers(&ids, &mut context.headers)?;
+            context.batch_headers(&ids)?;
         }
         let count = candidates.len().min(limit);
         if !sort_counts {
@@ -1709,8 +1854,38 @@ fn cached_header(
 }
 
 impl Context<'_> {
+    pub(super) fn objects(&mut self) -> Result<&mut InspectionObjects, Error> {
+        if self.objects.is_none() {
+            let common = self.repo.common_anchor()?;
+            let open = || InspectionObjects::new(self.repo, &common);
+            let objs = if self.no_table_replacements {
+                crate::replace::without_objects(open)?
+            } else {
+                open()?
+            };
+            self.objects = Some(objs);
+        }
+        self.objects
+            .as_mut()
+            .ok_or_else(|| Error::Other("object store unavailable".into()))
+    }
+
+    fn batch_headers(&mut self, ids: &[ObjectId]) -> Result<(), Error> {
+        let _ = self.objects()?;
+        let objects = self
+            .objects
+            .as_mut()
+            .ok_or_else(|| Error::Other("object store unavailable".into()))?;
+        objects.batch_headers(ids, &mut self.headers)
+    }
+
     fn metadata(&mut self, id: ObjectId) -> Result<(ObjectKind, u64), Error> {
-        cached_header(&mut self.objects, &mut self.headers, id)
+        if let Some(&meta) = self.headers.get(&id) {
+            return Ok(meta);
+        }
+        let meta = self.objects()?.header(id)?;
+        self.headers.insert(id, meta);
+        Ok(meta)
     }
 
     fn peeled_id(
@@ -1726,7 +1901,7 @@ impl Context<'_> {
         }
         // A replacement at any intermediate tag invalidates the stored peel.
         if let Some(id) = candidate.peeled
-            && !self.objects.has_replacements()
+            && !self.objects()?.has_replacements()
         {
             return Ok(Some(id));
         }
@@ -1737,7 +1912,7 @@ impl Context<'_> {
                 self.peels.insert(candidate.id, id);
                 return Ok(Some(id));
             }
-            let (_, data) = self.objects.read(id)?;
+            let (_, data) = self.objects()?.read(id)?;
             id = object_link(&data, b"object ", hash)?;
         }
         Err(Error::PeelLimit)
@@ -1749,7 +1924,7 @@ impl Context<'_> {
         row: &'a mut RowObjects,
     ) -> Result<&'a Loaded, Error> {
         if row.direct.is_none() {
-            let (kind, data) = self.objects.read(candidate.id)?;
+            let (kind, data) = self.objects()?.read(candidate.id)?;
             self.headers.insert(candidate.id, (kind, data.len() as u64));
             row.direct = Some(Loaded { kind, data });
         }
@@ -1765,7 +1940,7 @@ impl Context<'_> {
     ) -> Result<Option<(&'a Loaded, ObjectId)>, Error> {
         if row.peeled.is_none() {
             row.peeled = Some(if let Some(id) = self.peeled_id(candidate, row)? {
-                let (kind, data) = self.objects.read(id)?;
+                let (kind, data) = self.objects()?.read(id)?;
                 Some((id, Loaded { kind, data }))
             } else {
                 None
@@ -2062,7 +2237,7 @@ impl Context<'_> {
                 return Ok(match atom.field {
                     Field::ObjectType => kind.as_str().as_bytes().to_vec(),
                     Field::ObjectSize { disk: true } => self
-                        .objects
+                        .objects()?
                         .disk_size(id)?
                         .unwrap_or_default()
                         .to_string()
@@ -2391,6 +2566,12 @@ impl Context<'_> {
                         deref: false,
                         field: Field::RefName(Name::Full),
                     } if candidate.label.is_none() => out.extend_from_slice(&candidate.name),
+                    Atom {
+                        deref: false,
+                        field: Field::RefName(Name::Lstrip(count)),
+                    } if candidate.label.is_none() && *count >= 0 => {
+                        out.extend_from_slice(lstrip_slice(&candidate.name, *count as usize));
+                    }
                     Atom {
                         deref: false,
                         field: Field::ObjectType,

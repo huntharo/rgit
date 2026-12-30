@@ -98,7 +98,21 @@ impl Repository {
         &self,
         options: &CommitGraphOptions,
     ) -> Result<CommitGraphOutcome, Error> {
-        write(&Storage::open(self)?, CommitCache::new(), options)
+        self.write_commit_graph_with_config(options, None)
+    }
+
+    pub fn write_commit_graph_with_config(
+        &self,
+        options: &CommitGraphOptions,
+        changed_paths_version: Option<&[u8]>,
+    ) -> Result<CommitGraphOutcome, Error> {
+        write_with_source(
+            &Storage::open(self)?,
+            CommitCache::new(),
+            CommitSource::Reachable,
+            options,
+            changed_paths_version,
+        )
     }
 
     /// Write a commit-graph indexing commits from all local packfiles.
@@ -106,11 +120,20 @@ impl Repository {
         &self,
         options: &CommitGraphOptions,
     ) -> Result<CommitGraphOutcome, Error> {
+        self.write_commit_graph_all_packs_with_config(options, None)
+    }
+
+    pub fn write_commit_graph_all_packs_with_config(
+        &self,
+        options: &CommitGraphOptions,
+        changed_paths_version: Option<&[u8]>,
+    ) -> Result<CommitGraphOutcome, Error> {
         write_with_source(
             &Storage::open(self)?,
             CommitCache::new(),
             CommitSource::AllPacks,
             options,
+            changed_paths_version,
         )
     }
 
@@ -121,11 +144,21 @@ impl Repository {
         pack_names: &[Vec<u8>],
         options: &CommitGraphOptions,
     ) -> Result<CommitGraphOutcome, Error> {
+        self.write_commit_graph_from_packs_with_config(pack_names, options, None)
+    }
+
+    pub fn write_commit_graph_from_packs_with_config(
+        &self,
+        pack_names: &[Vec<u8>],
+        options: &CommitGraphOptions,
+        changed_paths_version: Option<&[u8]>,
+    ) -> Result<CommitGraphOutcome, Error> {
         write_with_source(
             &Storage::open(self)?,
             CommitCache::new(),
             CommitSource::StdinPacks(pack_names),
             options,
+            changed_paths_version,
         )
     }
 
@@ -136,11 +169,21 @@ impl Repository {
         commit_lines: &[Vec<u8>],
         options: &CommitGraphOptions,
     ) -> Result<CommitGraphOutcome, Error> {
+        self.write_commit_graph_from_commits_with_config(commit_lines, options, None)
+    }
+
+    pub fn write_commit_graph_from_commits_with_config(
+        &self,
+        commit_lines: &[Vec<u8>],
+        options: &CommitGraphOptions,
+        changed_paths_version: Option<&[u8]>,
+    ) -> Result<CommitGraphOutcome, Error> {
         write_with_source(
             &Storage::open(self)?,
             CommitCache::new(),
             CommitSource::StdinCommits(commit_lines),
             options,
+            changed_paths_version,
         )
     }
 
@@ -160,6 +203,40 @@ fn generation_data(storage: &Storage<'_>) -> Result<bool, Error> {
         Some(b"1") => Ok(false),
         Some(_) => Err(Error::UnsupportedCapability(
             "commitGraph.generationVersion other than 1 or 2",
+        )),
+    }
+}
+
+fn bdat_version_in(raw: &[u8]) -> Option<u32> {
+    if raw.get(..4) != Some(b"CGPH") {
+        return None;
+    }
+    let chunks = usize::from(*raw.get(6)?);
+    let table = raw.get(8..8 + chunks.checked_mul(12)?)?;
+    for row in table.as_chunks::<12>().0 {
+        if &row[..4] == b"BDAT" {
+            let offset = usize::try_from(u64::from_be_bytes(row[4..12].try_into().ok()?)).ok()?;
+            let head: [u8; 4] = raw.get(offset..offset + 4)?.try_into().ok()?;
+            let version = u32::from_be_bytes(head);
+            return matches!(version, 1 | 2).then_some(version);
+        }
+    }
+    None
+}
+
+fn changed_paths_version(
+    storage: &Storage<'_>,
+    override_value: Option<&[u8]>,
+    prior_version: Option<u32>,
+) -> Result<u32, Error> {
+    let configured =
+        override_value.or_else(|| storage.repo.config_value("commitGraph.changedPathsVersion"));
+    match configured {
+        None | Some(b"-1") => Ok(prior_version.unwrap_or(1)),
+        Some(b"1") => Ok(1),
+        Some(b"2") => Ok(2),
+        Some(_) => Err(Error::UnsupportedCapability(
+            "commitGraph.changedPathsVersion other than -1, 1 or 2",
         )),
     }
 }
@@ -378,7 +455,7 @@ pub(super) fn write(
     cached: CommitCache,
     options: &CommitGraphOptions,
 ) -> Result<CommitGraphOutcome, Error> {
-    write_with_source(storage, cached, CommitSource::Reachable, options)
+    write_with_source(storage, cached, CommitSource::Reachable, options, None)
 }
 
 fn write_with_source(
@@ -386,6 +463,7 @@ fn write_with_source(
     mut cached: CommitCache,
     source: CommitSource<'_>,
     options: &CommitGraphOptions,
+    changed_paths_override: Option<&[u8]>,
 ) -> Result<CommitGraphOutcome, Error> {
     // A graph names trees by ID and never rewrites packs. Promised trees
     // and blobs need not be present to collect commit edges.
@@ -433,11 +511,18 @@ fn write_with_source(
         let commits = commits.into_values().collect::<Vec<_>>();
         let base = Graph::default();
         let filters = if options.changed_paths {
+            let prior_ver = prior.and_then(|(_, data)| {
+                let head: [u8; 4] = data.get(0..4)?.try_into().ok()?;
+                let v = u32::from_be_bytes(head);
+                matches!(v, 1 | 2).then_some(v)
+            });
+            let bloom_version = changed_paths_version(storage, changed_paths_override, prior_ver)?;
             Some(bloom::build(
                 storage.repo,
                 &base,
                 &commits,
                 prior.map(|(index, data)| (&known, index, data)),
+                bloom_version,
             )?)
         } else {
             None
@@ -569,10 +654,32 @@ fn write_with_source(
         let commits = tip.into_values().collect::<Vec<_>>();
         // A layer above a v1-only base would not make v2 usable.
         let layer_v2 = v2 && base.layers.iter().all(|layer| layer.generation_data);
-        let filters = options
-            .changed_paths
-            .then(|| bloom::build(storage.repo, &base, &commits, None))
-            .transpose()?;
+        let filters = if options.changed_paths {
+            let prior_ver = if strategy != SplitStrategy::Replace {
+                if let Some(raw) = &converted {
+                    bdat_version_in(raw)
+                } else {
+                    old_ids.iter().rev().find_map(|&id| {
+                        read_optional(&storage.objects, &layer_path(id), MAX_FILE)
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| bdat_version_in(&raw))
+                    })
+                }
+            } else {
+                None
+            };
+            let bloom_version = changed_paths_version(storage, changed_paths_override, prior_ver)?;
+            Some(bloom::build(
+                storage.repo,
+                &base,
+                &commits,
+                None,
+                bloom_version,
+            )?)
+        } else {
+            None
+        };
         let bytes = base.encode_layer(storage.hash, &commits, layer_v2, filters.as_ref())?;
         let id = Oid::from_bytes(
             storage.hash,

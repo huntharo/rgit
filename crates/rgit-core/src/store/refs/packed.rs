@@ -386,9 +386,38 @@ impl PackedRefs {
         };
         let file = &mut file.borrow_mut();
         let digits = self.kind.byte_len() * 2;
-        let Some(start) = seek(file, digits, *first..*len, from)? else {
+        let Some((start, buf, at)) = seek_with_tail(file, digits, *first..*len, from)? else {
             return Ok(None);
         };
+        if start == *len {
+            return Ok(Some(Vec::new()));
+        }
+        // If the upper bound `to` already lies inside the final seek window `buf`
+        // (or the window reaches EOF), return the slice directly without re-reading disk.
+        let window_end = start + (buf.len() - at);
+        if let Some(to) = to {
+            let mut pos = at;
+            while pos < buf.len() {
+                let line_stop = line_end(&buf, pos);
+                if line_stop == buf.len() && window_end < *len {
+                    break;
+                }
+                if buf[pos] != b'^' {
+                    let Some((found, _)) = line_name(&buf, pos, digits) else {
+                        return Ok(None);
+                    };
+                    if found >= to {
+                        return Ok(Some(buf[at..pos].to_vec()));
+                    }
+                }
+                pos = (line_stop + 1).min(buf.len());
+            }
+            if window_end == *len {
+                return Ok(Some(buf[at..].to_vec()));
+            }
+        } else if window_end == *len {
+            return Ok(Some(buf[at..].to_vec()));
+        }
         let end = match to {
             Some(to) => seek(file, digits, start..*len, to)?,
             None => Some(*len),
@@ -433,19 +462,39 @@ fn seek_with_tail(
     lines: Range<usize>,
     name: &[u8],
 ) -> Result<Option<(usize, Vec<u8>, usize)>, Error> {
+    const STEP: usize = 2048;
     let (mut low, mut high) = (lines.start, lines.end);
-    // Halve the range on disk, then finish within one small read. Every
-    // probe finds a line start before `high`.
-    while high - low > 4 * PROBE {
+    // Halve the range on disk using compact 2 KiB probes (falling back to
+    // 2 * PROBE only if a line exceeds 2 KiB), then finish within one small read.
+    while high - low > 4 * STEP {
         let middle = low + (high - low) / 2;
-        let bytes = read_range(file, middle..middle + 2 * PROBE)?;
+        let small = read_range(file, middle..(middle + 2 * STEP).min(high))?;
+        let wide_buf;
+        let bytes = match small.find_byte(b'\n') {
+            Some(first_nl) if line_end(&small, first_nl + 1) < small.len() => small.as_slice(),
+            _ if high - low > 4 * PROBE => {
+                wide_buf = read_range(file, middle..(middle + 2 * PROBE).min(high))?;
+                wide_buf.as_slice()
+            }
+            _ => break,
+        };
         let Some(mut at) = bytes.find_byte(b'\n').map(|end| end + 1) else {
             return Ok(None);
         };
         if bytes.get(at) == Some(&b'^') {
-            at = line_end(&bytes, at) + 1;
+            let peel_end = line_end(bytes, at);
+            if peel_end == bytes.len() {
+                if high - low > 4 * PROBE {
+                    return Ok(None);
+                }
+                break;
+            }
+            at = peel_end + 1;
         }
-        let Some((found, _)) = line_name(&bytes, at, digits) else {
+        if at >= bytes.len() {
+            break;
+        }
+        let Some((found, _)) = line_name(bytes, at, digits) else {
             return Ok(None);
         };
         if found < name {
@@ -504,7 +553,12 @@ fn checked_len(len: u64) -> Result<usize, Error> {
 /// Where the reference lines start in a file whose header declares name
 /// order.
 fn sorted_lines(file: &mut File, len: usize) -> Result<Option<usize>, Error> {
-    let head = read_range(file, 0..len.min(PROBE))?;
+    let small = read_range(file, 0..len.min(256))?;
+    let head = if small.find_byte(b'\n').is_some() || small.len() == len {
+        small
+    } else {
+        read_range(file, 0..len.min(PROBE))?
+    };
     let end = line_end(&head, 0);
     let sorted = head[..end]
         .strip_prefix(b"# pack-refs with:")

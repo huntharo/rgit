@@ -63,6 +63,20 @@ impl Layout {
         Self { ids, order }
     }
 
+    pub(super) fn from_index(hash: HashKind, index: &Index) -> Result<Self, Error> {
+        let count = index.object_count();
+        let ids = index
+            .raw_oids()
+            .chunks_exact(hash.byte_len())
+            .map(|id| Oid::from_bytes(hash, id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut order = Vec::with_capacity(count);
+        for pos in 0..count {
+            order.push(index.row_at_order(pos));
+        }
+        Ok(Self { ids, order })
+    }
+
     pub(super) fn midx(ids: Vec<Oid>, order: Vec<usize>) -> Self {
         Self { ids, order }
     }
@@ -519,11 +533,22 @@ struct Entry<'a> {
 
 struct Bitmap<'a> {
     entries: Vec<Entry<'a>>,
-    rows: BTreeMap<usize, usize>,
+    /// Sorted by `(row, entry_index)` for fast lookup and lookup-table validation.
+    rows: Vec<(usize, usize)>,
     types: [Bits; 4],
+    inverse: Vec<usize>,
+    has_lookup_table: bool,
+    has_nonzero_name_hash: bool,
 }
 
 impl<'a> Bitmap<'a> {
+    fn entry_for_row(&self, row: usize) -> Option<usize> {
+        self.rows
+            .binary_search_by_key(&row, |&(r, _)| r)
+            .ok()
+            .map(|idx| self.rows[idx].1)
+    }
+
     fn parse(checksum: Oid, raw: &'a [u8], order: &[usize]) -> Result<Self, Error> {
         let body = verify_index(checksum.kind(), raw).map_err(|error| match error {
             Error::Checksum(_) => Error::Checksum("bitmap"),
@@ -551,11 +576,15 @@ impl<'a> Bitmap<'a> {
         if take(&mut input, checksum.kind().byte_len())? != checksum.as_bytes() {
             return Err(Error::Checksum("bitmap source"));
         }
+        let mut has_nonzero_name_hash = false;
         if flags & HASH_CACHE != 0 {
-            input = input
-                .get(..input.len().saturating_sub(objects * 4))
-                .filter(|_| input.len() >= objects * 4)
+            let split = input
+                .len()
+                .checked_sub(objects * 4)
                 .ok_or(Error::Malformed("bitmap name-hash cache"))?;
+            let (head, cache) = input.split_at(split);
+            has_nonzero_name_hash = cache.iter().any(|&b| b != 0);
+            input = head;
         }
         let mut lookup = &[][..];
         if flags & LOOKUP_TABLE != 0 {
@@ -576,9 +605,7 @@ impl<'a> Bitmap<'a> {
         let mut union = Bits::new(objects);
         for mask in &mut types {
             Ewah::parse(&mut input, objects)?.xor_into(objects, mask)?;
-            let mut overlap = union.clone();
-            overlap.and(mask);
-            if overlap.count() != 0 {
+            if union.overlaps(mask) {
                 return Err(Error::Malformed("overlapping bitmap object types"));
             }
             union.or(mask);
@@ -587,7 +614,7 @@ impl<'a> Bitmap<'a> {
             return Err(Error::Malformed("incomplete bitmap object types"));
         }
         let mut entries = Vec::with_capacity(length);
-        let mut rows = BTreeMap::new();
+        let mut rows = Vec::with_capacity(length);
         let inverse = Layout::invert(order);
         for i in 0..length {
             let offset = entries_end - input.len();
@@ -597,18 +624,22 @@ impl<'a> Bitmap<'a> {
             if !inverse
                 .get(row)
                 .is_some_and(|&position| types[0].has(position))
-                || rows.insert(row, i).is_some()
                 || distance > i
                 || distance > 160
                 || fields[1] & !1 != 0
             {
                 return Err(Error::Malformed("bitmap commit entry"));
             }
+            rows.push((row, i));
             entries.push(Entry {
                 offset,
                 xor: (distance != 0).then(|| i - distance),
                 bits: Ewah::parse(&mut input, objects)?,
             });
+        }
+        rows.sort_unstable_by_key(|&(row, _)| row);
+        if rows.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(Error::Malformed("bitmap commit entry"));
         }
         if flags & PSEUDO_MERGES != 0 {
             check_pseudo_merges(input, entries_end - input.len(), objects, &types[0])?;
@@ -616,15 +647,14 @@ impl<'a> Bitmap<'a> {
             return Err(Error::Malformed("trailing bitmap data"));
         }
         if flags & LOOKUP_TABLE != 0 {
-            let positions: BTreeMap<_, _> = rows
-                .values()
-                .enumerate()
-                .map(|(i, &entry)| (entry, i))
-                .collect();
-            for ((&row, &entry), record) in rows.iter().zip(lookup.as_chunks::<16>().0) {
+            let mut entry_to_pos = vec![0u32; length];
+            for (pos, &(_, entry)) in rows.iter().enumerate() {
+                entry_to_pos[entry] = pos as u32;
+            }
+            for (&(row, entry), record) in rows.iter().zip(lookup.as_chunks::<16>().0) {
                 let xor = entries[entry]
                     .xor
-                    .map_or(u32::MAX, |base| positions[&base] as u32);
+                    .map_or(u32::MAX, |base| entry_to_pos[base]);
                 if word(record, 0)? as usize != row
                     || wide(record, 4)? != entries[entry].offset as u64
                     || word(record, 12)? != xor
@@ -637,6 +667,9 @@ impl<'a> Bitmap<'a> {
             entries,
             rows,
             types,
+            inverse,
+            has_lookup_table: flags & LOOKUP_TABLE != 0,
+            has_nonzero_name_hash,
         })
     }
 
@@ -648,17 +681,38 @@ impl<'a> Bitmap<'a> {
         set: &mut Bits,
         omit_blobs: bool,
     ) -> Result<bool, Error> {
+        self.add_roots_with(
+            db,
+            roots,
+            layout.ids.len(),
+            |oid| Ok(layout.ids.binary_search(&oid).ok()),
+            set,
+            omit_blobs,
+        )
+    }
+
+    fn add_roots_with(
+        &self,
+        db: &ObjectDatabase,
+        roots: &[Oid],
+        objects: usize,
+        mut find_row: impl FnMut(Oid) -> Result<Option<usize>, Error>,
+        set: &mut Bits,
+        omit_blobs: bool,
+    ) -> Result<bool, Error> {
         if roots.is_empty() {
             return Ok(true);
         }
-        let objects = layout.ids.len();
-        let inverse = layout.inverse();
+        let inverse = &self.inverse;
         let mut work = 0;
-        let mut pending_roots = roots.to_vec();
+        // Process roots in caller order (branches like refs/heads/main first)
+        // so ancestor tags already covered by a branch bitmap short-circuit.
+        let mut pending_roots: Vec<Oid> = roots.iter().rev().copied().collect();
         let mut deferred = Vec::new();
         let mut read = ReadSession::new(db);
+        let mut reach = Bits::new(objects);
         while let Some(root) = pending_roots.pop() {
-            let Ok(row) = layout.ids.binary_search(&root) else {
+            let Some(row) = find_row(root)? else {
                 return Ok(false);
             };
             let position = inverse[row];
@@ -684,12 +738,12 @@ impl<'a> Bitmap<'a> {
                 set.set(position);
                 continue;
             }
-            let Some(&entry) = self.rows.get(&row) else {
+            let Some(entry) = self.entry_for_row(row) else {
                 deferred.push(position);
                 continue;
             };
             let mut pending = Some(entry);
-            let mut reach = Bits::new(objects);
+            reach.clear();
             while let Some(i) = pending {
                 work += objects.div_ceil(64);
                 #[cfg(test)]
@@ -712,6 +766,29 @@ impl<'a> Bitmap<'a> {
             set.or(&reach);
         }
         Ok(deferred.into_iter().all(|position| set.has(position)))
+    }
+
+    fn answer_count(
+        &self,
+        db: &ObjectDatabase,
+        objects: usize,
+        mut find_row: impl FnMut(Oid) -> Result<Option<usize>, Error>,
+        positive: &[Oid],
+        negative: &[Oid],
+        commits_only: bool,
+    ) -> Result<Option<Answer>, Error> {
+        let mut included = Bits::new(objects);
+        let mut excluded = Bits::new(objects);
+        if !(self.add_roots_with(db, positive, objects, &mut find_row, &mut included, false)?
+            && self.add_roots_with(db, negative, objects, &mut find_row, &mut excluded, false)?)
+        {
+            return Ok(None);
+        }
+        included.and_not(&excluded);
+        if commits_only {
+            included.and(&self.types[0]);
+        }
+        Ok(Some(Answer::Count(included.count())))
     }
 
     fn answer(
@@ -776,7 +853,7 @@ impl<'a> Bitmap<'a> {
         mut selected: Bits,
         excluded: &Bits,
     ) -> Result<Vec<(ObjectKind, Oid)>, Error> {
-        let inverse = layout.inverse();
+        let inverse = &self.inverse;
         let mut reader = ReadSession::new(db);
         let mut output = Vec::new();
         let mut pending = positive.to_vec();
@@ -909,32 +986,32 @@ pub(crate) fn midx_bitmap_is_fresh(
     midx: &Midx,
     checksum: Oid,
     roots: &[Oid],
-) -> Result<bool, Error> {
+) -> Result<Option<bool>, Error> {
     if roots.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let name = format!(
         "multi-pack-index-{}.bitmap",
         crate::ObjectId::from(checksum)
     );
     let Some(bytes) = read(pack, name.as_bytes())? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(order) = midx.bitmap_order(hash, pack, checksum)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let bitmap = Bitmap::parse(checksum, &bytes, &order)?;
     if bitmap.entries.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let objects = order.len();
-    let inverse = Layout::invert(&order);
+    let inverse = &bitmap.inverse;
     let mut reader = None;
     let mut covered: Option<Bits> = None;
     let mut checked_commits = 0usize;
     for &root in roots {
         let Some(row) = midx.find_row(root)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let pos = inverse[row];
         let commit_row = if bitmap.types[0].has(pos) {
@@ -943,7 +1020,7 @@ pub(crate) fn midx_bitmap_is_fresh(
             let read = reader.get_or_insert_with(|| ReadSession::new(db));
             let (target, _) = read.peel(root, None)?;
             let Some(target_row) = midx.find_row(target)? else {
-                return Ok(false);
+                return Ok(None);
             };
             if !bitmap.types[0].has(inverse[target_row]) {
                 continue;
@@ -953,21 +1030,22 @@ pub(crate) fn midx_bitmap_is_fresh(
             continue;
         };
         checked_commits += 1;
-        if bitmap.rows.contains_key(&commit_row) {
+        if bitmap.entry_for_row(commit_row).is_some() {
             continue;
         }
         let all = match &mut covered {
             Some(bits) => bits,
             None => {
                 let mut union = Bits::new(objects);
+                let mut reach = Bits::new(objects);
                 let mut work = 0usize;
                 for i in 0..bitmap.entries.len() {
-                    let mut reach = Bits::new(objects);
+                    reach.clear();
                     let mut pending = Some(i);
                     while let Some(idx) = pending {
                         work += objects.div_ceil(64);
                         if work > 32 * 1024 * 1024 {
-                            return Ok(false);
+                            return Ok(None);
                         }
                         let entry = &bitmap.entries[idx];
                         entry.bits.xor_into(objects, &mut reach)?;
@@ -979,10 +1057,14 @@ pub(crate) fn midx_bitmap_is_fresh(
             }
         };
         if !all.has(inverse[commit_row]) {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(checked_commits > 0)
+    Ok((checked_commits > 0).then_some(
+        bitmap.has_lookup_table
+            || bitmap.has_nonzero_name_hash
+            || bitmap.entries.len() > roots.len(),
+    ))
 }
 
 /// Parse and checksum every bitmap a reader could use: each pack bitmap with
@@ -1033,7 +1115,7 @@ pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Erro
         if index.pack_hash() != id {
             return Err(Error::Checksum("bitmap pack index"));
         }
-        let layout = Layout::pack(index.rows().collect::<Result<Vec<_>, _>>()?);
+        let layout = Layout::from_index(kind, &index)?;
         Bitmap::parse(id, &bytes, &layout.order)?;
         checked += 1;
     }
@@ -1115,10 +1197,21 @@ impl BitmapFiles {
                             None => true,
                         }
                     {
-                        let layout = midx.layout_for_order(kind, order)?;
-                        if let Some(answer) =
-                            bitmap.answer(db, &layout, positive, negative, query)?
-                        {
+                        let answer = match query {
+                            Query::Count { commits_only } => bitmap.answer_count(
+                                db,
+                                order.len(),
+                                |oid| midx.find_row(oid),
+                                positive,
+                                negative,
+                                commits_only,
+                            )?,
+                            _ => {
+                                let layout = midx.layout_for_order(kind, order)?;
+                                bitmap.answer(db, &layout, positive, negative, query)?
+                            }
+                        };
+                        if let Some(answer) = answer {
                             return Ok(Some(answer));
                         }
                     }
@@ -1158,11 +1251,29 @@ impl BitmapFiles {
             if index.pack_hash() != id {
                 return Err(Error::Checksum("bitmap pack index"));
             }
-            let layout = Layout::pack(index.rows().collect::<Result<Vec<_>, _>>()?);
-            if let Some(answer) = Bitmap::parse(id, &bytes, &layout.order)?
-                .answer(db, &layout, positive, negative, query)?
-            {
-                return Ok(Some(answer));
+            if let Query::Count { commits_only } = query {
+                let count = index.object_count();
+                let mut order = Vec::with_capacity(count);
+                for pos in 0..count {
+                    order.push(index.row_at_order(pos));
+                }
+                if let Some(answer) = Bitmap::parse(id, &bytes, &order)?.answer_count(
+                    db,
+                    count,
+                    |oid| index.row_of(oid),
+                    positive,
+                    negative,
+                    commits_only,
+                )? {
+                    return Ok(Some(answer));
+                }
+            } else {
+                let layout = Layout::from_index(kind, &index)?;
+                if let Some(answer) = Bitmap::parse(id, &bytes, &layout.order)?
+                    .answer(db, &layout, positive, negative, query)?
+                {
+                    return Ok(Some(answer));
+                }
             }
         }
         Ok(None)

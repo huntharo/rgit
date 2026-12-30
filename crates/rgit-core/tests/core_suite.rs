@@ -82,6 +82,7 @@ mod wave17_checkout_status_stash;
 mod wave17_grep_log_shortlog_rangediff;
 mod wave18_history_plumbing_scaling;
 mod wave19_checkout_worktree_perf;
+mod wave19_refs_midx_bloom;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;

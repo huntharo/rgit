@@ -1,6 +1,6 @@
 //! Git's network-order 64-bit EWAH representation.
 
-use super::{Error, take, take_u32, wide};
+use super::{Error, take, take_u32};
 
 const RUN_MASK: u64 = (1 << 32) - 1;
 
@@ -10,6 +10,14 @@ pub(crate) struct Bits(Vec<u64>);
 impl Bits {
     pub(crate) fn new(count: usize) -> Self {
         Self(vec![0; count.div_ceil(64)])
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.fill(0);
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).any(|(&a, &b)| (a & b) != 0)
     }
 
     pub(crate) fn set(&mut self, index: usize) {
@@ -118,8 +126,66 @@ impl<'a> Ewah<'a> {
         )?;
         let tail = take_u32(input)? as usize;
         let bitmap = Self { data, bits, tail };
-        bitmap.visit(max, |_, _, _| {})?;
+        bitmap.validate(max)?;
         Ok(bitmap)
+    }
+
+    fn validate(&self, max: usize) -> Result<(), Error> {
+        let mut remaining = self.data;
+        let mut offset = 0;
+        let mut last = 0;
+        let mut cursor = 0usize;
+        let mut final_word = 0u64;
+        let max_words = self.bits.div_ceil(64);
+        while !remaining.is_empty() {
+            last = offset;
+            let Some((head, rest)) = remaining.split_first_chunk::<8>() else {
+                return Err(Error::Malformed("truncated bitmap"));
+            };
+            remaining = rest;
+            let rlw = u64::from_be_bytes(*head);
+            let repeat = ((rlw >> 1) & RUN_MASK) as usize;
+            let literals = (rlw >> 33) as usize;
+            let end = cursor
+                .checked_add(repeat)
+                .and_then(|n| n.checked_add(literals))
+                .ok_or(Error::Malformed("bitmap EWAH run length"))?;
+            if end > max_words {
+                return Err(Error::Malformed("bitmap EWAH run length"));
+            }
+            if repeat != 0 {
+                final_word = 0u64.wrapping_sub(rlw & 1);
+            }
+            cursor += repeat;
+            if literals != 0 {
+                let lit_bytes = literals
+                    .checked_mul(8)
+                    .ok_or(Error::Malformed("truncated bitmap"))?;
+                let (lit_slice, rest) = remaining
+                    .split_at_checked(lit_bytes)
+                    .ok_or(Error::Malformed("truncated bitmap"))?;
+                remaining = rest;
+                let last_chunk = &lit_slice[lit_bytes - 8..];
+                final_word = u64::from_be_bytes([
+                    last_chunk[0],
+                    last_chunk[1],
+                    last_chunk[2],
+                    last_chunk[3],
+                    last_chunk[4],
+                    last_chunk[5],
+                    last_chunk[6],
+                    last_chunk[7],
+                ]);
+                cursor += literals;
+            }
+            offset += 1 + literals;
+        }
+        let padding = self.bits.min(max) % 64;
+        if cursor != max_words || last != self.tail || (padding != 0 && final_word >> padding != 0)
+        {
+            return Err(Error::Malformed("bitmap EWAH extent or RLW position"));
+        }
+        Ok(())
     }
 
     fn visit(&self, max: usize, mut run: impl FnMut(usize, usize, u64)) -> Result<(), Error> {
@@ -128,16 +194,21 @@ impl<'a> Ewah<'a> {
         let mut last = 0;
         let mut cursor = 0usize;
         let mut final_word = 0;
+        let max_words = self.bits.div_ceil(64);
         while !remaining.is_empty() {
             last = offset;
-            let rlw = wide(take(&mut remaining, 8)?, 0)?;
+            let Some((head, rest)) = remaining.split_first_chunk::<8>() else {
+                return Err(Error::Malformed("truncated bitmap"));
+            };
+            remaining = rest;
+            let rlw = u64::from_be_bytes(*head);
             let repeat = ((rlw >> 1) & RUN_MASK) as usize;
             let literals = (rlw >> 33) as usize;
             let end = cursor
                 .checked_add(repeat)
                 .and_then(|n| n.checked_add(literals))
                 .ok_or(Error::Malformed("bitmap EWAH run length"))?;
-            if end > self.bits.div_ceil(64) {
+            if end > max_words {
                 return Err(Error::Malformed("bitmap EWAH run length"));
             }
             if repeat != 0 {
@@ -145,17 +216,22 @@ impl<'a> Ewah<'a> {
                 run(cursor, repeat, final_word);
             }
             cursor += repeat;
-            for _ in 0..literals {
-                final_word = wide(take(&mut remaining, 8)?, 0)?;
+            let lit_bytes = literals
+                .checked_mul(8)
+                .ok_or(Error::Malformed("truncated bitmap"))?;
+            let (lit_slice, rest) = remaining
+                .split_at_checked(lit_bytes)
+                .ok_or(Error::Malformed("truncated bitmap"))?;
+            remaining = rest;
+            for chunk in lit_slice.as_chunks::<8>().0 {
+                final_word = u64::from_be_bytes(*chunk);
                 run(cursor, 1, final_word);
                 cursor += 1;
             }
             offset += 1 + literals;
         }
         let padding = self.bits.min(max) % 64;
-        if cursor != self.bits.div_ceil(64)
-            || last != self.tail
-            || (padding != 0 && final_word >> padding != 0)
+        if cursor != max_words || last != self.tail || (padding != 0 && final_word >> padding != 0)
         {
             return Err(Error::Malformed("bitmap EWAH extent or RLW position"));
         }
