@@ -681,35 +681,16 @@ fn archive(
     } else {
         let repo = Repository::discover_history(directory)?;
         let paths = paths(&repo, directory, &args.paths)?;
+        fn print_member(path: &[u8]) -> std::io::Result<()> {
+            let mut stderr = crate::runner::Stderr;
+            stderr.write_all(path)?;
+            stderr.write_all(b"\n")
+        }
         let options = ArchiveOptions {
+            on_member: args.verbose.is_verbose().then_some(print_member),
             worktree_attributes: args.worktree_attributes,
             user_umask: crate::STARTUP_UMASK.get().copied(),
         };
-        if args.verbose.is_verbose() {
-            let walk = repo.list_tree(
-                revision,
-                &rgit_core::TreeSelection {
-                    recursive: true,
-                    directories_only: false,
-                    include_directories: true,
-                    long: false,
-                },
-                &paths,
-            )?;
-            let mut stderr = crate::runner::Stderr;
-            if !prefix.is_empty() {
-                stderr.write_all(prefix.as_ref())?;
-                stderr.write_all(b"\n")?;
-            }
-            for row in &walk {
-                stderr.write_all(prefix.as_ref())?;
-                stderr.write_all(&row.path)?;
-                if row.kind == rgit_core::ObjectKind::Tree {
-                    stderr.write_all(b"/")?;
-                }
-                stderr.write_all(b"\n")?;
-            }
-        }
         if let Some(path) = &args.output {
             repo.archive_to_file(
                 revision,

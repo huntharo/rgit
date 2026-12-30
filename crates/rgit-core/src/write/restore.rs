@@ -33,8 +33,19 @@ impl LocalRepository {
         worktree: bool,
         revision: Option<&[u8]>,
     ) -> Result<(), Error> {
+        self.restore_with_recursion(paths, staged, worktree, revision, false)
+    }
+
+    pub fn restore_with_recursion(
+        &self,
+        paths: &[Vec<u8>],
+        staged: bool,
+        worktree: bool,
+        revision: Option<&[u8]>,
+        recurse: bool,
+    ) -> Result<(), Error> {
         let _fsync = self.store.enter_fsync_policy()?;
-        self.restore_selected(paths, staged, worktree, revision, None)
+        self.restore_selected(paths, staged, worktree, revision, None, recurse)
     }
 
     /// A path reset only replaces matching index rows. HEAD, ORIG_HEAD
@@ -50,7 +61,7 @@ impl LocalRepository {
         intent: bool,
     ) -> Result<(), Error> {
         let _fsync = self.store.enter_fsync_policy()?;
-        self.restore_selected(paths, true, false, Some(revision), Some(intent))
+        self.restore_selected(paths, true, false, Some(revision), Some(intent), false)
     }
 
     fn publish_reset_rows(
@@ -98,6 +109,7 @@ impl LocalRepository {
         worktree: bool,
         revision: Option<&[u8]>,
         reset: Option<bool>,
+        recurse: bool,
     ) -> Result<(), Error> {
         self.preflight()?;
         let worktree = worktree || !staged;
@@ -147,6 +159,19 @@ impl LocalRepository {
             .map(|s| s.rules())
             .transpose()?;
         let paths = select_paths_inner(self, paths, &source, &target, reset.is_some(), sparse)?;
+        if recurse
+            && worktree
+            && paths.iter().any(|p| {
+                [source.get(p), target.get(p)]
+                    .into_iter()
+                    .flatten()
+                    .any(|leaf| leaf.mode == 0o160000)
+            })
+        {
+            return Err(Error::UnsupportedCapability(
+                "recursive restore of a selected submodule",
+            ));
+        }
         if let Some(intent) = reset {
             let visibility = SparsePaths::classify(projection.as_ref(), wt, &paths)?;
             // Keep unrelated stages, extended flags and stat data intact.

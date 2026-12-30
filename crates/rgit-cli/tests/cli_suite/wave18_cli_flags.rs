@@ -650,6 +650,7 @@ fn w18_f2_pull_surface_parity() -> Result {
         &r_clone,
         &[
             "pull",
+            "--no-rebase",
             "--allow-unrelated-histories",
             "--no-edit",
             "origin",
@@ -931,17 +932,29 @@ fn w18_f2_thin_subcommands_and_unknown_option_exit_129() -> Result {
     assert!(r_dp_color.status.success());
     assert!(r_dp_color.stdout.windows(2).any(|w| w == b"\x1b["));
 
-    // 5. pack-objects: -q, --all-progress, --local, --threads=1
+    // No pack is produced for an unsupported membership or resource promise.
+    for flag in [
+        "--local",
+        "--honor-pack-keep",
+        "--keep-pack=pack-1.pack",
+        "--unpacked",
+        "--threads=1",
+        "--window-memory=1m",
+        "--max-pack-size=1m",
+    ] {
+        let result = rgit_with_stdin(root, &["pack-objects", flag, "--stdout"], b"HEAD\n")?;
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{flag}"
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("unsupported"),
+            "{result:?}"
+        );
+    }
     let oids = git(root, &["rev-list", "--objects", "HEAD"])?.stdout;
-    let pack_out = rgit_with_stdin(
-        root,
-        &["pack-objects", "-q", "--local", "--threads=1", "--stdout"],
-        &oids,
-    )?;
-    assert!(
-        pack_out.status.success(),
-        "pack-objects -q --local --threads=1 failed"
-    );
+    let pack_out = rgit_with_stdin(root, &["pack-objects", "-q", "--stdout"], &oids)?;
+    assert!(pack_out.status.success(), "pack-objects -q failed");
     assert!(
         pack_out.stdout.starts_with(b"PACK"),
         "pack-objects must emit PACK header"
@@ -949,6 +962,35 @@ fn w18_f2_thin_subcommands_and_unknown_option_exit_129() -> Result {
     assert!(
         pack_out.stderr.is_empty(),
         "pack-objects -q must not write stderr"
+    );
+
+    let packed = tempdir()?;
+    git(packed.path(), &["init", "-q"])?;
+    assert!(
+        git_with_stdin(packed.path(), &["index-pack", "--stdin"], &pack_out.stdout)?
+            .status
+            .success()
+    );
+    let ids = git(
+        packed.path(),
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ],
+    )?
+    .stdout;
+    let mut expected: Vec<_> = oids
+        .split(|&b| b == b'\n')
+        .filter(|r| !r.is_empty())
+        .map(|r| &r[..40])
+        .collect();
+    expected.sort();
+    assert_eq!(
+        ids.split(|&b| b == b'\n')
+            .filter(|r| !r.is_empty())
+            .collect::<Vec<_>>(),
+        expected
     );
 
     // 6. commit: --no-signoff, --no-allow-empty-message
@@ -1076,5 +1118,488 @@ fn pull_reports_an_interrupted_autostash_pop_and_retains_the_entry() -> Result {
         git(&client, &["show", "stash@{0}:a.txt"])?.stdout,
         b"local edit"
     );
+    Ok(())
+}
+
+#[test]
+fn nonpublishing_options_leave_refs_config_and_operation_state_untouched() -> Result {
+    let repo = make_basic_repo()?;
+    let root = repo.path();
+    git(root, &["branch", "other", "HEAD~"])?;
+    git(root, &["branch", "--set-upstream-to=other", "main"])?;
+    let config = fs::read(root.join(".git/config"))?;
+    let refs = git(root, &["show-ref"])?.stdout;
+    for args in [
+        &["branch", "--dry-run", "-M", "other", "main"][..],
+        &["branch", "--dry-run", "--unset-upstream"],
+        &["branch", "--dry-run", "-c", "main", "new"],
+        &["clone", "--no-tags", ".", "destination"],
+        &["clone", "--object-format=invalid", ".", "destination"],
+        &["fetch", "--prune", "--prune-tags", "."],
+        &["pull", "--edit", ".", "other"],
+        &["pull", "--rebase", "--squash", ".", "other"],
+        &["pull", "--rebase", "--strategy=ours", ".", "other"],
+        &["range-diff", "--notes=review", "HEAD~..HEAD", "HEAD~..HEAD"],
+    ] {
+        let result = rgit(root, args)?;
+        assert!(!result.status.success(), "{args:?}: {result:?}");
+        assert_eq!(config, fs::read(root.join(".git/config"))?);
+        assert_eq!(refs, git(root, &["show-ref"])?.stdout);
+        assert!(
+            !root.join("destination").exists() && !root.join(".git/FETCH_HEAD").exists(),
+            "{args:?}"
+        );
+    }
+    let patch = git(root, &["format-patch", "--stdout", "-1"])?.stdout;
+    for flag in [
+        "--keep",
+        "--ignore-date",
+        "--committer-date-is-author-date",
+        "--patch-format=mboxrd",
+    ] {
+        let output = rgit_with_stdin(root, &["am", flag], &patch)?;
+        assert!(
+            !output.status.success() && !root.join(".git/rebase-apply").exists(),
+            "{flag}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn preview_renders_the_commit_selection_without_writing() -> Result {
+    let repo = make_basic_repo()?;
+    let root = repo.path();
+    fs::write(root.join("a.txt"), "staged\n")?;
+    git(root, &["add", "a.txt"])?;
+    let index = fs::read(root.join(".git/index"))?;
+    let args = ["commit", "--short", "--dry-run", "--", "sub/b.txt"];
+    let unchanged = rgit(root, &args)?;
+    assert_eq!(unchanged.status.code(), Some(1));
+    fs::write(root.join("sub/b.txt"), "new\n")?;
+    let selected = rgit_ok(root, &args)?;
+    assert!(String::from_utf8_lossy(&selected.stdout).contains("M  sub/b.txt"));
+    assert!(!String::from_utf8_lossy(&selected.stdout).contains("M  a.txt"));
+    fs::write(root.join("paths"), "sub/b.txt\n")?;
+    let file = rgit_ok(root, &["commit", "--short", "--pathspec-from-file=paths"])?;
+    assert!(String::from_utf8_lossy(&file.stdout).contains("M  sub/b.txt"));
+    let all = rgit_ok(root, &["commit", "--short", "-a"])?;
+    assert!(String::from_utf8_lossy(&all.stdout).contains("M  sub/b.txt"));
+    assert_eq!(index, fs::read(root.join(".git/index"))?);
+    let blob = String::from_utf8(git(root, &["hash-object", "sub/b.txt"])?.stdout)?;
+    assert!(
+        !git_command(root)
+            .args(["cat-file", "-e", blob.trim()])
+            .output()?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
+fn grep_limits_spans_and_exclusions_and_diff_suppression() -> Result {
+    let repo = make_basic_repo()?;
+    let root = repo.path();
+    fs::write(root.join("a.txt"), "apple\napple\napple\npineapple\n")?;
+    fs::write(root.join(".gitignore"), "hidden\n")?;
+    fs::write(root.join("hidden"), "fruit\n")?;
+    for args in [
+        &["grep", "-m0", "apple"][..],
+        &["grep", "-m1", "-c", "apple"],
+        &["grep", "-m1", "-A2", "apple"],
+        &["grep", "-m1", "-o", "p"],
+        &["grep", "--color=always", "-E", "a[p]+le"],
+        &["grep", "--color=always", "-w", "apple"],
+        &["grep", "--untracked", "--no-exclude-standard", "fruit"],
+        &["diff-files", "--no-patch"],
+        &["diff-index", "-s", "--exit-code", "HEAD"],
+        &["rev-list", "--sparse", "HEAD", "--", "sub/b.txt"],
+    ] {
+        same(root, args)?;
+    }
+    fs::write(root.join("a.txt"), vec![b'a'; 65536])?;
+    let long = rgit_ok(
+        root,
+        &[
+            "grep",
+            "--color=always",
+            "-F",
+            "-e",
+            "a",
+            "-e",
+            "z",
+            "--",
+            "a.txt",
+        ],
+    )?;
+    assert_eq!(
+        long.stdout
+            .windows(7)
+            .filter(|b| *b == b"\x1b[1;31m")
+            .count(),
+        65536
+    );
+    Ok(())
+}
+
+#[test]
+fn archive_and_mail_reflect_the_selected_members_and_series() -> Result {
+    let repo = make_basic_repo()?;
+    let root = repo.path();
+    fs::write(root.join(".gitattributes"), "a.txt export-ignore\n")?;
+    git(root, &["add", ".gitattributes"])?;
+    commit_at(root, "attributes", 1_700_000_300)?;
+    let actual = rgit_sub_ok(root, &["archive", "--prefix=p/", "-v", "HEAD"])?;
+    assert_eq!(
+        actual.stderr,
+        git(root, &["archive", "--prefix=p/", "-v", "HEAD"])?.stderr
+    );
+    git(root, &["mv", "a.txt", "renamed"])?;
+    commit_at(root, "rename", 1_700_000_400)?;
+    for (flag, rename) in [("--no-renames", false), ("--find-renames=100%", true)] {
+        let mail = rgit_ok(root, &["format-patch", "--stdout", flag, "-1"])?;
+        assert_eq!(
+            String::from_utf8_lossy(&mail.stdout).contains("rename from a.txt"),
+            rename
+        );
+    }
+    let bad = rgit(
+        root,
+        &[
+            "format-patch",
+            "--start-number=18446744073709551615",
+            "--numbered-files",
+            "-o",
+            "bad",
+            "-2",
+        ],
+    )?;
+    assert!(!bad.status.success() && !root.join("bad").exists());
+    let mail = rgit_ok(
+        root,
+        &[
+            "format-patch",
+            "--stdout",
+            "--start-number=5",
+            "--cover-letter",
+            "-2",
+        ],
+    )?;
+    let text = String::from_utf8(mail.stdout)?;
+    for number in 4..=6 {
+        assert!(text.contains(&format!("[PATCH {number}/6]")), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn am_current_patch_is_the_second_stopped_message() -> Result {
+    let repo = make_basic_repo()?;
+    let root = repo.path();
+    fs::write(root.join("new"), "first\n")?;
+    git(root, &["add", "new"])?;
+    commit_at(root, "first unique", 1_700_000_300)?;
+    fs::write(root.join("a.txt"), "second\n")?;
+    git(root, &["add", "a.txt"])?;
+    commit_at(root, "second unique", 1_700_000_400)?;
+    let mailbox = git(root, &["format-patch", "--stdout", "HEAD~2..HEAD"])?.stdout;
+    git(root, &["reset", "--hard", "HEAD~2"])?;
+    fs::write(root.join("a.txt"), "conflict\n")?;
+    git(root, &["add", "a.txt"])?;
+    commit_at(root, "conflict", 1_700_000_500)?;
+    assert!(!rgit_with_stdin(root, &["am"], &mailbox)?.status.success());
+    assert_eq!(fs::read(root.join("new"))?, b"first\n");
+    for flag in ["--show-current-patch", "--show-current-patch=diff"] {
+        let text = String::from_utf8(rgit_ok(root, &["am", flag])?.stdout)?;
+        assert!(
+            text.contains("diff --git a/a.txt") && !text.contains("a/new"),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("second unique"),
+            flag == "--show-current-patch"
+        );
+    }
+    Ok(())
+}
+
+fn clone_for_pull(root: &Path, base: &Path) -> Result<std::path::PathBuf> {
+    git(
+        base,
+        &["clone", "-q", root.to_str().ok_or("utf8")?, "client"],
+    )?;
+    let client = base.join("client");
+    git(&client, &["config", "user.name", "Test"])?;
+    git(&client, &["config", "user.email", "test@example.invalid"])?;
+    Ok(client)
+}
+
+fn advance(root: &Path, path: &str) -> Result {
+    fs::write(root.join(path), path)?;
+    git(root, &["add", path])?;
+    commit_at(root, path, 1_700_000_800)
+}
+
+#[test]
+fn pull_policy_and_autostash_preserve_staged_only_content() -> Result {
+    for divergent in [false, true] {
+        let repo = make_basic_repo()?;
+        let clients = tempdir()?;
+        let client = clone_for_pull(repo.path(), clients.path())?;
+        if divergent {
+            advance(repo.path(), "remote")?;
+            advance(&client, "local")?;
+        }
+        let old = git(&client, &["rev-parse", "HEAD"])?.stdout;
+        let work = fs::read(client.join("a.txt"))?;
+        fs::write(client.join("a.txt"), "index only")?;
+        git(&client, &["add", "a.txt"])?;
+        fs::write(client.join("a.txt"), &work)?;
+        let result = rgit_subprocess(&client, &["pull", "--autostash", "origin", "main"])?;
+        assert_eq!(result.status.success(), !divergent, "{result:?}");
+        assert_eq!(git(&client, &["rev-parse", "HEAD"])?.stdout, old);
+        assert_eq!(git(&client, &["show", ":a.txt"])?.stdout, b"index only");
+        assert_eq!(fs::read(client.join("a.txt"))?, work);
+        assert!(git(&client, &["stash", "list"])?.stdout.is_empty());
+        git(&client, &["reset", "--hard", "HEAD"])?;
+        git(&client, &["config", "pull.rebase", "merges"])?;
+        if divergent {
+            git(&client, &["config", "pull.ff", "only"])?;
+            rgit_sub_ok(&client, &["pull", "--rebase"])?;
+            assert!(client.join("remote").exists() && client.join("local").exists());
+            assert_eq!(
+                git(&client, &["rev-list", "--count", "origin/main..HEAD"])?.stdout,
+                b"1\n"
+            );
+        } else {
+            rgit_sub_ok(&client, &["pull", "--ff-only"])?;
+            rgit_sub_ok(&client, &["pull", "--no-rebase"])?;
+            git(&client, &["config", "branch.main.rebase", "false"])?;
+            rgit_sub_ok(&client, &["pull"])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pull_autostash_cut_points_recover_with_the_saved_index_and_foreign_lock() -> Result {
+    use crate::lifecycle_support::{crash::crash, observe};
+    for (cut, integrated, dirty) in [
+        ("stash.after-save", false, true),
+        ("stash.after-worktree", false, false),
+        ("pull.autostash-saved", false, false),
+        ("pull.before-autostash-restore", true, false),
+        ("stash.pop-before-drop", true, true),
+    ] {
+        let repo = make_basic_repo()?;
+        let clients = tempdir()?;
+        let client = clone_for_pull(repo.path(), clients.path())?;
+        let old = observe::resolve(&client, "HEAD")?;
+        advance(repo.path(), "upstream")?;
+        let new = observe::resolve(repo.path(), "HEAD")?;
+        let before = fs::read(client.join("a.txt"))?;
+        fs::write(client.join("a.txt"), "saved work")?;
+        crash(&client, &["pull", "--autostash", "--ff-only"], cut)?;
+        assert_eq!(
+            observe::resolve(&client, "HEAD")?,
+            if integrated { new } else { old },
+            "{cut}"
+        );
+        assert_eq!(
+            observe::index(&client)?,
+            observe::tree(&client, "HEAD")?,
+            "{cut}"
+        );
+        assert_eq!(
+            fs::read(client.join("a.txt"))?,
+            if dirty {
+                b"saved work".to_vec()
+            } else {
+                before
+            },
+            "{cut}"
+        );
+        assert_eq!(
+            git(&client, &["show", "stash@{0}:a.txt"])?.stdout,
+            b"saved work"
+        );
+        if dirty {
+            rgit_sub_ok(&client, &["stash", "drop"])?;
+        } else {
+            rgit_sub_ok(&client, &["stash", "pop", "--index"])?;
+        }
+        if !integrated {
+            rgit_sub_ok(&client, &["pull", "--autostash", "--ff-only"])?;
+        }
+        assert_eq!(fs::read(client.join("a.txt"))?, b"saved work");
+        assert_eq!(fs::read(client.join("upstream"))?, b"upstream");
+        assert_eq!(fs::read(client.join(".git/audit.lock"))?, b"another writer");
+        assert!(observe::resolve(&client, "refs/stash")?.is_none());
+        observe::fsck(&client)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn pull_rechecks_roots_before_saving_autostash() -> Result {
+    use crate::lifecycle_support::crash::Paused;
+    let repo = make_basic_repo()?;
+    let clients = tempdir()?;
+    let client = clone_for_pull(repo.path(), clients.path())?;
+    advance(repo.path(), "upstream")?;
+    let mut cmd = crate::checkout_index_refs_geometric::native(clients.path());
+    cmd.arg("-C")
+        .arg(&client)
+        .args(["pull", "--autostash", "--ff-only"]);
+    let pause = Paused::spawn(&mut cmd, "pull.before-autostash")?;
+    fs::rename(&client, clients.path().join("old"))?;
+    clone_for_pull(repo.path(), clients.path())?;
+    fs::write(client.join("a.txt"), "replacement")?;
+    let index = fs::read(client.join(".git/index"))?;
+    assert!(!pause.release()?.status.success());
+    assert_eq!(fs::read(client.join(".git/index"))?, index);
+    assert_eq!(fs::read(client.join("a.txt"))?, b"replacement");
+    assert!(git(&client, &["stash", "list"])?.stdout.is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_apfs_pull_autostash_preserves_live_and_final_unmap_edits() -> Result {
+    use crate::lifecycle_support::{model::Hash, observe};
+    use crate::lifecycle_write_gates::apfs::{changed_bytes, map_and_run, mapped_fixture};
+    for hash in Hash::ALL {
+        for phase in ["live", "final-unmap"] {
+            let mut scenario = mapped_fixture(hash)?;
+            let root = scenario.root();
+            let upstream = tempdir()?;
+            let client = clone_for_pull(&root, upstream.path())?;
+            advance(&client, "other")?;
+            git(
+                &root,
+                &["remote", "add", "origin", client.to_str().ok_or("utf8")?],
+            )?;
+            let cmd = vec![
+                env!("CARGO_BIN_EXE_rgit").into(),
+                "-C".into(),
+                root.display().to_string(),
+                "pull".into(),
+                "--autostash".into(),
+                "--ff-only".into(),
+                "origin".into(),
+                "main".into(),
+            ];
+            let evidence = map_and_run(&root, phase, scenario.model.tick(), &[cmd])?;
+            if let Some(why) = evidence.skipped {
+                eprintln!("SKIP {phase} {why}");
+                continue;
+            }
+            assert_eq!(evidence.results.len(), 1);
+            assert_eq!(evidence.results[0].0, 0, "{:?}", evidence.results);
+            assert_eq!(
+                observe::resolve(&root, "HEAD")?,
+                observe::resolve(&client, "HEAD")?
+            );
+            assert_eq!(observe::index(&root)?, observe::tree(&root, "HEAD")?);
+            assert_eq!(fs::read(root.join("mapped"))?, changed_bytes());
+            assert!(observe::resolve(&root, "refs/stash")?.is_none());
+            observe::fsck(&root)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_file_restore_leaves_other_children_attached_and_dirty() -> Result {
+    let repo = make_basic_repo()?;
+    let child = make_basic_repo()?;
+    let root = repo.path();
+    git(
+        root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            child.path().to_str().ok_or("utf8")?,
+            "child",
+        ],
+    )?;
+    commit_at(root, "module", 1_700_000_300)?;
+    let sub = root.join("child");
+    git(&sub, &["checkout", "-qb", "other", "HEAD~"])?;
+    fs::write(sub.join("a.txt"), "child dirty")?;
+    fs::write(root.join("a.txt"), "parent dirty")?;
+    rgit_ok(root, &["restore", "--recurse-submodules", "--", "a.txt"])?;
+    assert_eq!(
+        fs::read(root.join("a.txt"))?,
+        git(root, &["show", "HEAD:a.txt"])?.stdout
+    );
+    fs::write(root.join("a.txt"), "parent dirty")?;
+    let index = fs::read(root.join(".git/index"))?;
+    for args in [
+        &["restore", "--recurse-submodules", "--", "a.txt", "child"][..],
+        &["reset", "--hard", "--recurse-submodules", "HEAD"],
+    ] {
+        assert!(!rgit(root, args)?.status.success(), "{args:?}");
+        assert_eq!(fs::read(root.join("a.txt"))?, b"parent dirty");
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        assert_eq!(fs::read(sub.join("a.txt"))?, b"child dirty");
+        assert_eq!(
+            git(&sub, &["symbolic-ref", "--short", "HEAD"])?.stdout,
+            b"other\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_move_and_extension_preflight() -> Result {
+    for flag in ["--sparse-index", "--no-sparse-index"] {
+        let repo = make_basic_repo()?;
+        let root = repo.path();
+        fs::create_dir(root.join("outside"))?;
+        advance(root, "outside/b")?;
+        git(root, &["sparse-checkout", "set", "--cone", flag, "sub"])?;
+        let index = fs::read(root.join(".git/index"))?;
+        if flag == "--sparse-index" {
+            assert!(
+                !rgit(root, &["update-index", "--split-index"])?
+                    .status
+                    .success()
+            );
+            assert_eq!(index, fs::read(root.join(".git/index"))?);
+            let before = git(root, &["count-objects", "-v"])?.stdout;
+            fs::write(root.join("a.txt"), fs::read(root.join("a.txt"))?)?;
+            git(root, &["config", "index.skipHash", "invalid"])?;
+            assert!(!rgit(root, &["update-index", "--refresh"])?.status.success());
+            git(root, &["config", "--unset", "index.skipHash"])?;
+            assert_eq!(index, fs::read(root.join(".git/index"))?);
+            assert_eq!(before, git(root, &["count-objects", "-v"])?.stdout);
+        }
+        assert!(
+            !rgit(root, &["mv", "sub/b.txt", "outside/a"])?
+                .status
+                .success()
+        );
+        rgit_ok(root, &["mv", "-n", "--sparse", "sub/b.txt", "outside/a"])?;
+        assert_eq!(index, fs::read(root.join(".git/index"))?);
+        assert!(root.join("sub/b.txt").exists());
+        rgit_ok(root, &["mv", "--sparse", "sub/b.txt", "outside/a"])?;
+        assert!(!root.join("sub/b.txt").exists() && !root.join("outside/a").exists());
+        assert_eq!(
+            git(root, &["ls-files", "-t", "outside/a"])?.stdout,
+            b"S outside/a\n"
+        );
+        assert_eq!(
+            git(root, &["show", ":outside/a"])?.stdout,
+            b"one\ntwo\nthree\n"
+        );
+        git(root, &["fsck", "--strict"])?;
+    }
     Ok(())
 }

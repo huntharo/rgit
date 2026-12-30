@@ -155,7 +155,7 @@ pub(super) struct SparseWorking<'a> {
     _guard: crate::write::Advisory<'a>,
 }
 
-type SparseIndexPlan = (Vec<u8>, BTreeMap<ObjectId, Vec<u8>>);
+pub(super) type SparseIndexPlan = (Vec<u8>, BTreeMap<ObjectId, Vec<u8>>);
 pub(super) fn install_sparse_trees(
     common: &Anchor,
     hash: rgit_kernel::oid::HashKind,

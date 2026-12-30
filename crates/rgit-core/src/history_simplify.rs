@@ -233,7 +233,7 @@ pub(crate) fn simplify_history(
         }
         // Retain a pull before rewriting its children. Delaying this until
         // rendering would bypass earlier pulls in a chain of merges.
-        show |= mode.show_pulls && pulls;
+        show |= walk.sparse_history || mode.show_pulls && pulls;
         lines.insert(id, edges.clone());
         decisions.insert(
             id,

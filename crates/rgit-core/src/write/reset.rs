@@ -84,6 +84,15 @@ impl ResetCheckout {
 impl LocalRepository {
     /// Reset HEAD; a finished `merge --squash` leaves no message behind.
     pub fn reset(&self, mode: ResetMode, revision: &[u8]) -> Result<(), Error> {
+        self.reset_with_recursion(mode, revision, false)
+    }
+
+    pub fn reset_with_recursion(
+        &self,
+        mode: ResetMode,
+        revision: &[u8],
+        recurse: bool,
+    ) -> Result<(), Error> {
         let _fsync = self.store.enter_fsync_policy()?;
         if matches!(mode, ResetMode::Soft | ResetMode::Keep) {
             self.preflight()?;
@@ -96,9 +105,9 @@ impl LocalRepository {
             {
                 return Err(Error::UnmergedIndex);
             }
-            self.reset_published(mode, revision)?;
+            self.reset_published(mode, revision, recurse)?;
         } else {
-            super::merge::reset_stopped(self, || self.reset_published(mode, revision))?;
+            super::merge::reset_stopped(self, || self.reset_published(mode, revision, recurse))?;
         }
         super::merge::clear_squash_messages(&self.git)
     }
@@ -281,7 +290,12 @@ impl LocalRepository {
         })
     }
 
-    fn reset_published(&self, mode: ResetMode, revision: &[u8]) -> Result<(), Error> {
+    fn reset_published(
+        &self,
+        mode: ResetMode,
+        revision: &[u8],
+        recurse: bool,
+    ) -> Result<(), Error> {
         let head = self.head()?;
         let old = self.head_oid(&head)?;
         // Like Git, resetting an unborn HEAD targets the empty tree and
@@ -341,6 +355,15 @@ impl LocalRepository {
             };
             let (target, directories) = target_snapshot.into_parts();
             let input = snapshot.decode_for_projection(self, sparse.is_some())?;
+            if recurse
+                && !mixed
+                && (target.values().any(|leaf| leaf.mode == GITLINK)
+                    || input.entries.iter().any(|row| row.mode == GITLINK))
+            {
+                return Err(Error::UnsupportedCapability(
+                    "recursive reset of submodule worktrees",
+                ));
+            }
             let entries = input.entries;
             let mut source = std::collections::BTreeMap::new();
             let mut assumed = BTreeSet::new();

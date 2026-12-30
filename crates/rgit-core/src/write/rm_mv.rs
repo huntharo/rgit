@@ -291,12 +291,26 @@ impl LocalRepository {
 
     pub fn move_path(&self, from: &[u8], to: &[u8], force: bool) -> Result<(), Error> {
         let _fsync = self.store.enter_fsync_policy()?;
-        self.move_inner(from, to, force, None)
+        self.move_inner(from, to, force, false, None)
     }
 
     pub fn preview_move(&self, from: &[u8], to: &[u8], force: bool) -> Result<MovePreview, Error> {
         let mut preview = Vec::new();
-        self.move_inner(from, to, force, Some(&mut preview))?;
+        self.move_inner(from, to, force, false, Some(&mut preview))?;
+        Ok(preview)
+    }
+
+    pub fn move_selected(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        force: bool,
+        sparse: bool,
+        dry_run: bool,
+    ) -> Result<MovePreview, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
+        let mut preview = Vec::new();
+        self.move_inner(from, to, force, sparse, dry_run.then_some(&mut preview))?;
         Ok(preview)
     }
 
@@ -305,6 +319,7 @@ impl LocalRepository {
         from: &[u8],
         to: &[u8],
         force: bool,
+        sparse: bool,
         mut preview: Option<&mut MovePreview>,
     ) -> Result<(), Error> {
         self.preflight()?;
@@ -395,15 +410,42 @@ impl LocalRepository {
             list.push((from.to_vec(), to.clone()));
         }
         let mut rules = projection.as_ref().map(|s| s.rules()).transpose()?;
+        let mut removal = None;
         for path in moved {
-            let leaf = index
+            let mut leaf = index
                 .remove(&path)
                 .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
             let dest = [to.as_slice(), &path[from.len()..]].concat();
-            if let Some(rules) = rules.as_mut()
-                && (!rules.includes(&path)? || !rules.includes(&dest)?)
-            {
-                return Err(Error::UnsupportedCapability("mv outside sparse checkout"));
+            if let Some(rules) = rules.as_mut() {
+                let outside = !rules.includes(&dest)?;
+                if !sparse && (!rules.includes(&path)? || outside) {
+                    return Err(Error::UnsupportedCapability("mv outside sparse checkout"));
+                }
+                if outside {
+                    if path != from || gitlink || target.is_some() || leaf.intent_to_add {
+                        return Err(Error::UnsupportedCapability(
+                            "mv --sparse requires a clean file and absent destination",
+                        ));
+                    }
+                    let source_tree = Tree::from([(
+                        path.clone(),
+                        super::switch::Leaf {
+                            oid: leaf.id.oid(),
+                            mode: leaf.mode,
+                        },
+                    )]);
+                    removal = Some(Checkout::new(
+                        self,
+                        Some(wt),
+                        &source_tree,
+                        &Tree::new(),
+                        &BTreeSet::from([path.clone()]),
+                        true,
+                        &self.store.object_database()?,
+                    )?);
+                    leaf.stat = Default::default();
+                }
+                leaf.skip_worktree = outside;
             }
             if path != from
                 && let Some(list) = preview.as_mut()
@@ -421,11 +463,9 @@ impl LocalRepository {
             .transpose()?;
         let dest_parent = parents(&to)
             .next_back()
+            .filter(|_| removal.is_none())
             .map(|name| wt.sub(name))
             .transpose()?;
-        if preview.is_some() {
-            return Ok(());
-        }
         state.entries = index
             .into_iter()
             .map(|(path, mut row)| {
@@ -433,17 +473,17 @@ impl LocalRepository {
                 row
             })
             .collect();
-        let encoded = if let Some(projection) = &projection
+        let (encoded, trees) = if let Some(projection) = &projection
             && projection.is_sparse_index()
         {
-            projection.encode_stored_index(
-                self,
-                snapshot.bytes(),
+            projection.plan_stored_index(
+                self.hash(),
+                self.index_version(snapshot.bytes())?,
                 state.entries,
                 &state.resolve_undo.records,
             )?
         } else {
-            super::index::encode_index(&state)?
+            (super::index::encode_index(&state)?, BTreeMap::new())
         };
         let bytes = crate::index_ext::policy::finish_with(
             &self.store,
@@ -453,12 +493,23 @@ impl LocalRepository {
             crate::SplitRequest::Config,
             crate::UntrackedRequest::Config,
         )?;
+        if !trees.is_empty() {
+            super::object::check_object_store(&self.common)?;
+        }
+        if preview.is_some() {
+            return Ok(());
+        }
         let lock = prepare_index_bytes(self, &snapshot, Some(&bytes))?;
+        super::sparse_checkout::install_sparse_trees(&self.common, self.hash(), trees)?;
         failpoint("mv.before-worktree")?;
         snapshot.confirm(&self.git)?;
         lock.confirm_ownership()?;
         require_identity(wt, from, Some(source))?;
         require_identity(wt, &to, target)?;
+        if let Some(plan) = removal {
+            plan.apply(wt, None)?;
+            return finish_index(lock, "mv.after-worktree", "mv publication began");
+        }
         if target.is_some() {
             wt.replace_worktree(from, &to)?;
         } else {

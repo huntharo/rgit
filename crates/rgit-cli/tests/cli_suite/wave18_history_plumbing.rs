@@ -144,6 +144,16 @@ fn history_ranges_match_git_across_formats() -> Result {
         assert_eq!(oracle.status.code(), Some(128));
         assert_eq!(actual.status.code(), oracle.status.code());
         assert!(String::from_utf8_lossy(&actual.stderr).contains(id.trim()));
+        let quiet = ["rev-list", "--objects", "--quiet", tip.trim()];
+        let result = rgit(root, &quiet)?;
+        assert_eq!(
+            result.status.code(),
+            git_command(root).args(quiet).output()?.status.code()
+        );
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
     }
     Ok(())
 }

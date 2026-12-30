@@ -88,6 +88,18 @@ pub(crate) fn run(
     no_advice: bool,
     out: &mut impl Write,
 ) -> Result<()> {
+    run_selected(args, repo, directory, overrides, no_advice, out, None).map(|_| ())
+}
+
+pub(crate) fn run_selected(
+    args: StatusArgs,
+    repo: &Repository,
+    directory: &Path,
+    overrides: &[OsString],
+    no_advice: bool,
+    out: &mut impl Write,
+    selection: Option<rgit_core::write::CommitSelection<'_>>,
+) -> Result<bool> {
     let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
     crate::configure_quoting(&settings)?;
     let config_value = |key: &str| -> Option<Vec<u8>> {
@@ -178,23 +190,29 @@ pub(crate) fn run(
         Vec::new()
     };
     let paths = crate::pathspec_arguments(repo, &prefix, &args.pathspec)?;
-    let report = repo.status_report_paths(
-        rgit_core::StatusOptions {
-            ignore_case: crate::external_git::setting(&settings, b"core", None, b"ignorecase")
-                .map(|setting| setting.entry.boolean())
-                .transpose()?,
-            untracked,
-            ignored,
-            branch: branch || format == Format::Long,
-            rename_threshold,
-            ignore_submodules: changes
-                .ignore_submodules
-                .as_deref()
-                .map(|value| rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes()))
-                .transpose()?,
-        },
-        &paths,
-    )?;
+    let options = rgit_core::StatusOptions {
+        ignore_case: crate::external_git::setting(&settings, b"core", None, b"ignorecase")
+            .map(|setting| setting.entry.boolean())
+            .transpose()?,
+        untracked,
+        ignored,
+        branch: branch || format == Format::Long,
+        rename_threshold,
+        ignore_submodules: changes
+            .ignore_submodules
+            .as_deref()
+            .map(|value| rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes()))
+            .transpose()?,
+    };
+    let report = if let Some(selection) = selection {
+        repo.commit_preview(options, selection)?
+    } else {
+        repo.status_report_paths(options, &paths)?
+    };
+    let staged = report
+        .tracked
+        .iter()
+        .any(|row| row.stages.is_none() && row.entry.index != b' ');
     let color = matches!(format, Format::Long | Format::Short)
         && args
             .color
@@ -287,7 +305,8 @@ pub(crate) fn run(
                 short: false,
             },
         ),
-    }
+    }?;
+    Ok(staged)
 }
 
 /// Git's `relative_path`: a path relative to the current directory, with

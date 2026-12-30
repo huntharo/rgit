@@ -741,7 +741,12 @@ with Git. The following boundaries matter when combining these commands.
   `checkout-index -u` preserve unrelated collapsed directories. In a
   superproject, `restore` and `stash push -- <file>` carry unrelated
   gitlinks through the index without changing populated checkouts.
-  Unrestricted `stash push` still refuses populated submodules.
+  Unrestricted `stash push` still refuses populated submodules. Recursive
+  worktree restore refuses selected gitlinks, and recursive hard, merge
+  and keep resets refuse submodule checkouts before changing the parent.
+  `mv --sparse` can move a clean file to an absent destination outside
+  the cone and mark the destination skipped. Sparse indexes cannot be
+  explicitly combined with `update-index --split-index`.
 - `commit-graph write --reachable` and `commit-graph verify` can use local
   commit history in promisor packs without materializing every promised
   tree and blob. In partial clones, `fsck` still reports missing objects
@@ -753,11 +758,25 @@ with Git. The following boundaries matter when combining these commands.
 HEAD. `pull` accepts additional fetch and integration options, including
 `--depth`, `--deepen` and `--no-edit`. `range-diff` accepts side selection
 and creation factors. `diff-pairs` supports patch suppression and short
-statistics, `format-patch` supports numbered files and a starting number,
-`pack-objects` accepts local and thread options, and `grep` supports
-full names and per-file match limits. The CLI shares option definitions
+statistics, `format-patch` applies rename thresholds and checks the full
+numbering range, and `grep` limits selected lines per file before rendering
+context. `commit` previews use the prospective index, including pathspec
+files and `-a`. The CLI shares option definitions
 in `shared_args.rs` for verbosity, abbreviation, NUL output, patch and
 stat toggles, sparse selection and dry runs.
+
+Without an integration policy, `pull` allows only fast-forwards. Explicit
+policy options take priority over configuration. The current branch's
+rebase setting takes priority over `pull.rebase`. Merge autostash restores
+both staged and worktree changes and retains the stash if recovery fails.
+`pull --edit` and incompatible rebase options are refused before fetch.
+
+The CLI rejects unsupported `pack-objects` selection and resource controls,
+`clone --no-tags`, `clone --object-format`, `fetch --prune-tags` and
+`range-diff --notes`. `am --show-current-patch` selects the stopped message.
+`am` refuses `--keep`, committer and author date overrides and explicit
+`mboxrd` input. Branch dry runs refuse rename, copy, upstream and
+description changes.
 
 - CLI `rev-list --objects` ranges check blob presence without requiring
   payload reads for every packed blob. Header-only `cat-file --batch-check`
@@ -769,7 +788,8 @@ stat toggles, sparse selection and dry runs.
   feed the hash.
 - For local unfiltered ranges covered by a commit-graph, `bundle create`
   can reuse verified packed records and deltas against prerequisites.
-  When the prerequisite history exceeds the ordinary walk limit, standalone
+  When prerequisite history, payload links or inflated bytes exceed the
+  ordinary in-memory limits, standalone
   unfiltered `bundle unbundle` authenticates the boundary snapshots, object
   links and borrowed bases in quarantine before publication. This path
   allows at most 16,777,216 streamed links.

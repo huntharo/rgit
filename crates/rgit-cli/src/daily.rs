@@ -1868,6 +1868,11 @@ pub fn run(
         }
         Command::Daily(DailyCommand::Restore(args)) => {
             use rgit_core::write::CheckoutStage;
+            if args.recursion.recurse_submodules && (args.patch || args.ours || args.theirs) {
+                return Err(
+                    "recursive restore with patch or stage selection is unsupported".into(),
+                );
+            }
             let side = if args.ours {
                 Some(CheckoutStage::Ours)
             } else if args.theirs {
@@ -1934,22 +1939,15 @@ pub fn run(
                     .checkout_paths_with_overlay(&paths, None, stage, false, false)
                     .map(|_| ())
             } else {
-                local.restore(&paths, args.staged, args.worktree, revision)
+                local.restore_with_recursion(
+                    &paths,
+                    args.staged,
+                    args.worktree,
+                    revision,
+                    args.recursion.recurse_submodules,
+                )
             };
             result.map_err(|error| crate::pathspec_no_match(error, &paths, &raw, false))?;
-            if args.recursion.recurse_submodules && (!args.staged || args.worktree) {
-                let repo = Repository::discover_history(directory)?;
-                let options = crate::transport_options(directory, Some(overrides))?;
-                repo.submodule_update(
-                    &[],
-                    rgit_core::write::SubmoduleUpdate {
-                        recursive: true,
-                        mode: Some(rgit_core::submodule::ModuleUpdate::Checkout),
-                        ..Default::default()
-                    },
-                    &options,
-                )?;
-            }
             let _ = args.quiet.is_quiet();
             let _ = args.no_patch.no_patch;
         }
@@ -2001,11 +1999,11 @@ pub fn run(
             }
         }
         Command::Daily(DailyCommand::Mv(args)) => {
-            let _ = args.sparse;
             let paths = relative(&[args.source.clone(), args.destination.clone()])?;
             let repo = LocalRepository::discover_tags(directory)?;
             if args.dry_run {
-                let moves = repo.preview_move(&paths[0], &paths[1], args.force)?;
+                let moves =
+                    repo.move_selected(&paths[0], &paths[1], args.force, args.sparse, true)?;
                 for (from, to) in &moves {
                     out.write_all(b"Checking rename of '")?;
                     out.write_all(from)?;
@@ -2022,11 +2020,11 @@ pub fn run(
                 }
             } else {
                 let moves = if args.verbose.is_verbose() {
-                    repo.preview_move(&paths[0], &paths[1], args.force)?
+                    repo.move_selected(&paths[0], &paths[1], args.force, args.sparse, true)?
                 } else {
                     Vec::new()
                 };
-                repo.move_path(&paths[0], &paths[1], args.force)?;
+                repo.move_selected(&paths[0], &paths[1], args.force, args.sparse, false)?;
                 for (from, to) in moves {
                     out.write_all(b"Renaming ")?;
                     out.write_all(&from)?;

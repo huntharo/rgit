@@ -399,8 +399,8 @@ struct GrepExtra {
     #[arg(short = 'm', long = "max-count", value_name = "NUM")]
     max_count: Option<usize>,
     #[arg(long, overrides_with = "no_exclude_standard")]
-    _exclude_standard: bool,
-    #[arg(long = "no-exclude-standard", overrides_with = "_exclude_standard")]
+    exclude_standard: bool,
+    #[arg(long = "no-exclude-standard", overrides_with = "exclude_standard")]
     no_exclude_standard: bool,
     #[arg(long, overrides_with = "line_number")]
     no_line_number: bool,
@@ -1906,7 +1906,19 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
             _ => return Err("unsupported grep.patternType".into()),
         }
     };
+    let use_color = !args.output.quiet.is_quiet()
+        && args
+            .output
+            .color
+            .mode_from_settings(b"grep", &settings)?
+            .enabled();
+    if (args.extra.exclude_standard || args.extra.no_exclude_standard) && !args.input.untracked {
+        return Err("grep exclusion options require --untracked".into());
+    }
     let options = rgit_core::grep::Options {
+        max_count: args.extra.max_count,
+        include_ignored: args.extra.no_exclude_standard,
+        highlight: use_color,
         tokens: &tokens,
         all_match: args.expression.all_match,
         column: args.expression.column,
@@ -1958,16 +1970,9 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     let quiet = args.output.quiet.is_quiet();
     let nul = args.output.nul.nul;
     let full_name = args.extra.full_name && !args.extra.no_full_name;
-    let max_count = args.extra.max_count;
     let show_line_number = args.matching.line_number && !args.extra.no_line_number;
     let show_heading = args.output.heading && !args.extra.no_heading;
     let show_break = args.input.file_break && !args.extra.no_break;
-    let use_color = !quiet
-        && args
-            .output
-            .color
-            .mode_from_settings(b"grep", &settings)?
-            .enabled();
     let context = options.function_context || query.before != 0 || query.after != 0;
     let mut printed = false;
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
@@ -2013,16 +2018,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
             let mut shown = 0;
             let mut attempted = 0;
             let mut trailing_end = 0;
-            let mut matched_in_file = 0usize;
             for line in matches.lines {
-                if let Some(limit) = max_count
-                    && matched_in_file >= limit
-                {
-                    break;
-                }
-                if line.selected {
-                    matched_in_file += 1;
-                }
                 if line.number != attempted {
                     // Git emits separators before testing for a printable
                     // span. Leading context can revisit earlier silent rows.
@@ -2105,13 +2101,21 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                     )?;
                 }
                 if use_color && line.selected && !args.output.invert_match {
-                    write_highlighted_grep_line(
-                        &mut out,
-                        &line.bytes,
-                        &patterns,
-                        fixed,
-                        args.matching.ignore_case,
-                    )?;
+                    if options.only_matching {
+                        crate::terminal::paint(&mut out, Some(b"\x1b[1;31m"), &line.bytes)?;
+                    } else {
+                        let mut start = 0;
+                        for span in line.highlights {
+                            out.write_all(&line.bytes[start..span.start])?;
+                            start = span.end;
+                            crate::terminal::paint(
+                                &mut out,
+                                Some(b"\x1b[1;31m"),
+                                &line.bytes[span],
+                            )?;
+                        }
+                        out.write_all(&line.bytes[start..])?;
+                    }
                 } else {
                     out.write_all(&line.bytes)?;
                 }
@@ -2144,84 +2148,6 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     };
     out.flush()?;
     Ok(u8::from(!found))
-}
-
-fn write_highlighted_grep_line(
-    out: &mut impl Write,
-    line: &[u8],
-    patterns: &[Vec<u8>],
-    fixed: bool,
-    ignore_case: bool,
-) -> std::io::Result<()> {
-    let is_plain = |p: &[u8]| {
-        !p.is_empty()
-            && (fixed
-                || !p.iter().any(|&b| {
-                    matches!(
-                        b,
-                        b'\\'
-                            | b'.'
-                            | b'*'
-                            | b'+'
-                            | b'?'
-                            | b'['
-                            | b']'
-                            | b'('
-                            | b')'
-                            | b'{'
-                            | b'}'
-                            | b'^'
-                            | b'$'
-                            | b'|'
-                    )
-                }))
-    };
-    let needles: Vec<&[u8]> = patterns
-        .iter()
-        .map(Vec::as_slice)
-        .filter(|p| is_plain(p))
-        .collect();
-    if needles.is_empty() {
-        return out.write_all(line);
-    }
-    let mut pos = 0;
-    while pos < line.len() {
-        let mut best: Option<(usize, usize)> = None;
-        for &needle in &needles {
-            if needle.len() > line.len() - pos {
-                continue;
-            }
-            for start in pos..=(line.len() - needle.len()) {
-                let slice = &line[start..start + needle.len()];
-                let matched = if ignore_case {
-                    slice.eq_ignore_ascii_case(needle)
-                } else {
-                    slice == needle
-                };
-                if matched {
-                    best = match best {
-                        Some((bs, bl)) if bs < start || (bs == start && bl >= needle.len()) => {
-                            Some((bs, bl))
-                        }
-                        _ => Some((start, needle.len())),
-                    };
-                    break;
-                }
-            }
-        }
-        let Some((start, len)) = best else {
-            out.write_all(&line[pos..])?;
-            break;
-        };
-        if start > pos {
-            out.write_all(&line[pos..start])?;
-        }
-        out.write_all(b"\x1b[1;31m")?;
-        out.write_all(&line[start..start + len])?;
-        out.write_all(b"\x1b[m")?;
-        pos = start + len;
-    }
-    Ok(())
 }
 
 pub(crate) fn selected_notes_ref(

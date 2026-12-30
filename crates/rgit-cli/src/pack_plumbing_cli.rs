@@ -129,19 +129,19 @@ struct PackExtra {
     #[arg(long = "all-progress-implied")]
     _all_progress_implied: bool,
     #[arg(long)]
-    _local: bool,
+    local: bool,
     #[arg(long)]
-    _honor_pack_keep: bool,
+    honor_pack_keep: bool,
     #[arg(long = "keep-pack", value_name = "NAME")]
-    _keep_pack: Vec<String>,
+    keep_pack: Vec<String>,
     #[arg(long)]
-    _unpacked: bool,
+    unpacked: bool,
     #[arg(long, value_name = "N")]
-    _threads: Option<usize>,
+    threads: Option<usize>,
     #[arg(long, value_name = "N")]
-    _window_memory: Option<String>,
+    window_memory: Option<String>,
     #[arg(long, value_name = "N")]
-    _max_pack_size: Option<String>,
+    max_pack_size: Option<String>,
 }
 
 #[derive(Args)]
@@ -374,6 +374,17 @@ pub(crate) fn run(
             )?;
         }
         PackPlumbing::PackObjects(args) => {
+            let extra = &args.extra;
+            if extra.local || extra.honor_pack_keep || !extra.keep_pack.is_empty() || extra.unpacked
+            {
+                return Err("pack-objects selection option is unsupported".into());
+            }
+            if extra.threads.is_some()
+                || extra.window_memory.is_some()
+                || extra.max_pack_size.is_some()
+            {
+                return Err("pack-objects resource option is unsupported".into());
+            }
             let repo = repository()?;
             let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
             let configured =

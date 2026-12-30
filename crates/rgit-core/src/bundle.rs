@@ -37,7 +37,7 @@ pub(crate) const MAX_OBJECTS: usize = 262_144;
 const MAX_LINKS: usize = 4_000_000;
 // The streaming verifier discards each adjacency list before the next
 // object. Bound cumulative work independently of buffered graph storage.
-const MAX_STREAMED_LINKS: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_STREAMED_LINKS: usize = 16 * 1024 * 1024;
 
 pub struct BundleHeader {
     pub prerequisites: Vec<ObjectId>,
@@ -447,13 +447,8 @@ impl Repository {
         }
         let start = file.stream_position()?;
         let decoded = self.decode_bundle(&header, file.try_clone()?, cancellation);
-        let stream = matches!(
-            decoded,
-            Err(Error::GraphLimit {
-                resource: "bundle prerequisite graph",
-                ..
-            })
-        ) && header.filter.is_none()
+        let stream = decoded.as_ref().is_err_and(streamable_limit)
+            && header.filter.is_none()
             && transfer_filter.is_none()
             && !header.prerequisites.is_empty();
         let (staging, hash, index) = if stream {
@@ -685,7 +680,10 @@ impl Repository {
             let edges = links(hash, object).map_err(boxed)?;
             edge_count = edge_count.saturating_add(edges.len());
             if edge_count > MAX_LINKS {
-                return Err(store_corrupt("Bundle exceeds link limit"));
+                return Err(Error::GraphLimit {
+                    resource: "bundle payload links",
+                    limit: MAX_LINKS,
+                });
             }
             for (target, expected) in edges {
                 match kind(target) {
@@ -708,6 +706,24 @@ impl Repository {
             }
         }
         Ok((indexed, input))
+    }
+}
+
+// Retry capacity failures only. A malformed pack, cancellation or missing
+// prerequisite must never be reinterpreted as permission to skip validation.
+fn streamable_limit(error: &Error) -> bool {
+    match error {
+        Error::GraphLimit {
+            resource: "bundle prerequisite graph" | "bundle payload links",
+            ..
+        } => true,
+        Error::Store(error) => matches!(
+            error.as_ref(),
+            crate::store::Error::Limit(
+                "inflated pack size" | "inflated delta size" | "external pack delta bases"
+            )
+        ),
+        _ => false,
     }
 }
 
@@ -1062,6 +1078,29 @@ fn boxed(error: crate::transport::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_payload_limits_use_quarantine_but_corruption_does_not() {
+        for resource in [
+            "inflated pack size",
+            "inflated delta size",
+            "external pack delta bases",
+        ] {
+            assert!(streamable_limit(
+                &crate::store::Error::Limit(resource).into()
+            ));
+        }
+        assert!(streamable_limit(&Error::GraphLimit {
+            resource: "bundle payload links",
+            limit: MAX_LINKS
+        }));
+        assert!(!streamable_limit(
+            &crate::store::Error::Malformed("pack object size").into()
+        ));
+        assert!(!streamable_limit(
+            &crate::store::Error::Limit("compressed pack entry size").into()
+        ));
+    }
 
     #[test]
     fn streamed_incremental_accepts_only_declared_bases_and_links() -> Result<(), Error> {

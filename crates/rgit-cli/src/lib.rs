@@ -1151,7 +1151,7 @@ struct CloneExtraArgs {
     _progress: bool,
     #[arg(long, overrides_with = "_progress")]
     no_progress: bool,
-    #[arg(long)]
+    #[arg(long = "no-tags")]
     _no_tags: bool,
     #[arg(long, overrides_with = "bare")]
     no_bare: bool,
@@ -1159,7 +1159,7 @@ struct CloneExtraArgs {
     no_mirror: bool,
     #[arg(short = 'j', long, value_name = "N")]
     _jobs: Option<usize>,
-    #[arg(long, value_name = "FORMAT")]
+    #[arg(long = "object-format", value_name = "FORMAT")]
     _object_format: Option<String>,
 }
 
@@ -1263,7 +1263,7 @@ struct FetchExtraArgs {
     no_all: bool,
     #[arg(long, overrides_with = "force")]
     no_force: bool,
-    #[arg(short = 'P', long, overrides_with = "no_prune_tags")]
+    #[arg(short = 'P', long = "prune-tags", overrides_with = "no_prune_tags")]
     _prune_tags: bool,
     #[arg(long, overrides_with = "no_auto_gc")]
     _auto_gc: bool,
@@ -3836,65 +3836,6 @@ fn run_command(
             let patch = patch && !no_patch.no_patch;
             let allow_empty = allow_empty && !preview.no_allow_empty;
             let no_verify = no_verify && !preview.verify;
-            if preview.dry_run
-                || preview.short
-                || preview.porcelain.is_some()
-                || preview.long
-                || preview.nul.nul
-            {
-                let mut status_argv = vec![OsString::from("rgit"), OsString::from("status")];
-                if let Some(p) = &preview.porcelain {
-                    status_argv.push(OsString::from(format!("--porcelain={p}")));
-                } else if preview.short {
-                    status_argv.push(OsString::from("--short"));
-                } else if preview.long {
-                    status_argv.push(OsString::from("--long"));
-                }
-                if preview.branch {
-                    status_argv.push(OsString::from("--branch"));
-                }
-                if preview.no_branch {
-                    status_argv.push(OsString::from("--no-branch"));
-                }
-                if preview.nul.nul {
-                    status_argv.push(OsString::from("-z"));
-                }
-                if let Some(u) = &preview.untracked_files {
-                    status_argv.push(OsString::from(format!("--untracked-files={u}")));
-                }
-                if preview.ahead_behind {
-                    status_argv.push(OsString::from("--ahead-behind"));
-                }
-                if preview.no_ahead_behind {
-                    status_argv.push(OsString::from("--no-ahead-behind"));
-                }
-                if !paths.is_empty() {
-                    status_argv.push(OsString::from("--"));
-                    status_argv.extend(paths.iter().cloned());
-                }
-                let parsed = Cli::try_parse_from(status_argv)?;
-                if let Command::Core(CoreCommand::Status(status_args)) = parsed.command {
-                    status_cli::run(
-                        *status_args,
-                        &repo,
-                        &directory,
-                        overrides,
-                        cli.options.no_advice,
-                        out,
-                    )?;
-                }
-                let report = repo.status_report(rgit_core::StatusOptions::default())?;
-                let has_staged = report
-                    .tracked
-                    .iter()
-                    .any(|t| t.stages.is_none() && t.entry.index != b' ');
-                let has_unstaged = report
-                    .tracked
-                    .iter()
-                    .any(|t| t.stages.is_none() && t.entry.worktree != b' ');
-                let has_changes = has_staged || (all && has_unstaged) || allow_empty || amend;
-                return Ok(u8::from(!has_changes));
-            }
             let conflict = if all {
                 Some("-a")
             } else if patch || interactive {
@@ -3935,6 +3876,61 @@ fn run_command(
             } else {
                 pathspec_arguments(&repo, &worktree_prefix(&repo, &directory)?, &paths)?
             };
+            if preview.dry_run
+                || preview.short
+                || preview.porcelain.is_some()
+                || preview.long
+                || preview.nul.nul
+            {
+                let mut status_argv = vec![OsString::from("rgit"), OsString::from("status")];
+                if let Some(p) = &preview.porcelain {
+                    status_argv.push(OsString::from(format!("--porcelain={p}")));
+                } else if preview.short {
+                    status_argv.push(OsString::from("--short"));
+                } else if preview.long {
+                    status_argv.push(OsString::from("--long"));
+                }
+                if preview.branch {
+                    status_argv.push(OsString::from("--branch"));
+                }
+                if preview.no_branch {
+                    status_argv.push(OsString::from("--no-branch"));
+                }
+                if preview.nul.nul {
+                    status_argv.push(OsString::from("-z"));
+                }
+                if let Some(u) = &preview.untracked_files {
+                    status_argv.push(OsString::from(format!("--untracked-files={u}")));
+                }
+                if preview.ahead_behind {
+                    status_argv.push(OsString::from("--ahead-behind"));
+                }
+                if preview.no_ahead_behind {
+                    status_argv.push(OsString::from("--no-ahead-behind"));
+                }
+                if patch {
+                    return Err("interactive commit preview is unsupported".into());
+                }
+                let parsed = Cli::try_parse_from(status_argv)?;
+                if let Command::Core(CoreCommand::Status(status_args)) = parsed.command {
+                    let changed = status_cli::run_selected(
+                        *status_args,
+                        &repo,
+                        &directory,
+                        overrides,
+                        cli.options.no_advice,
+                        out,
+                        Some(rgit_core::write::CommitSelection {
+                            all,
+                            paths: &specs,
+                            include,
+                            ..Default::default()
+                        }),
+                    )?;
+                    return Ok(u8::from(!(changed || allow_empty || amend)));
+                }
+                return Err("invalid status preview".into());
+            }
             if (all || !specs.is_empty()) && repo.recover_commit_all()? {
                 return Ok(0);
             }
@@ -4618,20 +4614,11 @@ fn run_local(
             } else {
                 ResetMode::Mixed
             };
-            repo.reset(mode, os_bytes(revision)?)?;
-            if args.recursion.recurse_submodules && !matches!(mode, ResetMode::Soft) {
-                let discovered = Repository::discover_history(directory)?;
-                let options = transport_options(directory, Some(overrides))?;
-                discovered.submodule_update(
-                    &[],
-                    rgit_core::write::SubmoduleUpdate {
-                        recursive: true,
-                        mode: Some(rgit_core::submodule::ModuleUpdate::Checkout),
-                        ..Default::default()
-                    },
-                    &options,
-                )?;
-            }
+            repo.reset_with_recursion(
+                mode,
+                os_bytes(revision)?,
+                args.recursion.recurse_submodules,
+            )?;
             if *hard && !args.quiet {
                 let repo = Repository::discover_history(directory)?;
                 let head = repo.hook_head()?;
@@ -5348,6 +5335,9 @@ fn run_transport(
             return ls_remote(args, repo.as_ref(), dir, overrides, out).map(Some);
         }
         Command::Transport(TransportCommand::Clone(args)) => {
+            if args.extra._no_tags || args.extra._object_format.is_some() {
+                return Err("clone --no-tags and --object-format are unsupported".into());
+            }
             let CloneArgs {
                 source,
                 server,
@@ -5497,6 +5487,9 @@ fn run_transport(
             0
         }
         Command::Transport(TransportCommand::Fetch(args)) => {
+            if args.extra._prune_tags {
+                return Err("fetch --prune-tags is unsupported".into());
+            }
             let FetchPolicyArgs {
                 atomic,
                 no_prune_tags: _,
@@ -6395,38 +6388,60 @@ fn run_pull(
     let mg = &args.merge;
     let quiet = pol.quiet.is_quiet();
     let _verbose = pol.verbose.is_verbose();
-    let _edit = (mg.edit || mg.no_edit).then_some(mg.edit);
+    if mg.edit {
+        return Err("pull --edit is unsupported".into());
+    }
     let integration = Repository::discover_integration(dir)?;
     let repo = transport::TransportRepository::discover(dir)?;
     let settings = external_git::settings(dir, Some(&integration), overrides)?;
-
-    let cfg_pull_rebase = external_git::setting(&settings, b"pull", None, b"rebase")
-        .map(|s| s.entry.boolean())
-        .transpose()?;
-    let cfg_pull_ff = external_git::setting(&settings, b"pull", None, b"ff")
-        .and_then(|s| s.entry.value.as_deref())
-        .map(|v| v.to_ascii_lowercase());
-
-    let use_rebase = if pol.rebase {
-        true
-    } else if pol.no_rebase {
-        false
+    // Only consult a configuration choice when the command line did not
+    // already select the policy. A missing policy permits fast-forwards only.
+    let explicit = pol.rebase || pol.no_rebase || pol.ff_only || pol.ff || pol.no_ff;
+    let rebase = if explicit {
+        Some(pol.rebase && !pol.ff_only)
     } else {
-        cfg_pull_rebase.unwrap_or(false) && !pol.ff_only && !pol.no_ff && !pol.ff
+        let branch = integration.current_branch()?;
+        branch
+            .as_deref()
+            .and_then(|name| external_git::setting(&settings, b"branch", Some(name), b"rebase"))
+            .or_else(|| external_git::setting(&settings, b"pull", None, b"rebase"))
+            .map(|s| s.entry.boolean())
+            .transpose()?
     };
+    let use_rebase = rebase == Some(true);
     let merge_policy = if pol.ff_only {
         rgit_core::write::MergePolicy::FastForwardOnly
     } else if pol.no_ff {
         rgit_core::write::MergePolicy::NoFastForward
-    } else if pol.ff {
+    } else if explicit {
         rgit_core::write::MergePolicy::FastForward
-    } else if cfg_pull_ff.as_deref() == Some(b"only") {
+    } else if let Some(value) = external_git::setting(&settings, b"pull", None, b"ff") {
+        if value
+            .entry
+            .value
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case(b"only"))
+        {
+            rgit_core::write::MergePolicy::FastForwardOnly
+        } else if value.entry.boolean()? {
+            rgit_core::write::MergePolicy::FastForward
+        } else {
+            rgit_core::write::MergePolicy::NoFastForward
+        }
+    } else if rebase.is_none() {
         rgit_core::write::MergePolicy::FastForwardOnly
-    } else if cfg_pull_ff.as_deref() == Some(b"false") {
-        rgit_core::write::MergePolicy::NoFastForward
     } else {
         rgit_core::write::MergePolicy::FastForward
     };
+    if use_rebase
+        && (mg.squash
+            || mg.strategy.name.is_some()
+            || mg.no_commit
+            || mg.allow_unrelated_histories
+            || pol.no_ff)
+    {
+        return Err("merge options are unsupported with pull --rebase".into());
+    }
 
     let no_verify = mg.no_verify && !mg.verify;
     let no_commit = mg.no_commit && !mg.commit;

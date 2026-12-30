@@ -997,6 +997,20 @@ pub(crate) fn branch(
         BranchSelection,
         write::{BranchUpstreamOutcome, LocalRepository},
     };
+    if args.actions.dry_run.dry_run
+        && (args.actions.move_branch
+            || args.actions.force_move
+            || args.actions.copy
+            || args.actions.force_copy
+            || args.actions.edit_description
+            || args.upstream.set_upstream_to.is_some()
+            || args.upstream.unset_upstream)
+    {
+        return Err(
+            "branch --dry-run does not support rename, copy, description or upstream changes"
+                .into(),
+        );
+    }
     let names = args
         .upstream
         .names

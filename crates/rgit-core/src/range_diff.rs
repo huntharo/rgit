@@ -41,7 +41,6 @@ pub struct RangeDiffOptions {
     pub no_abbrev: bool,
     pub left_only: bool,
     pub right_only: bool,
-    pub notes: Option<bool>,
 }
 
 impl Default for RangeDiffOptions {
@@ -52,7 +51,6 @@ impl Default for RangeDiffOptions {
             no_abbrev: false,
             left_only: false,
             right_only: false,
-            notes: None,
         }
     }
 }

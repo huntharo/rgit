@@ -61,6 +61,7 @@ pub struct RevListOptions {
     /// the ancestry contract that rejects rewritten history.
     pub read_grafts: bool,
     pub full_history: bool,
+    pub sparse_history: bool,
     pub simplify_merges: bool,
     pub simplify_by_decoration: bool,
     pub paths: Vec<Vec<u8>>,

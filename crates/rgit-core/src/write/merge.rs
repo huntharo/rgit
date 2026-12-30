@@ -534,10 +534,8 @@ impl Repository {
         request: &CommitRequest,
         merge: impl FnOnce() -> Result<HistoryOutcome, Error>,
     ) -> Result<HistoryOutcome, Error> {
-        let local = LocalRepository::from_store(crate::store::Repository::discover_transport(
-            self.work_dir()
-                .ok_or(Error::UnsupportedCapability("pull requires a worktree"))?,
-        )?)?;
+        failpoint("pull.before-autostash")?;
+        let local = History::open_local(self)?;
         let head = local.head()?;
         let before = local.head_oid(&head)?;
         let saved = local.save_stash(
@@ -549,13 +547,19 @@ impl Repository {
             &[],
         )?;
         local.check_head(&head, before)?;
+        if saved.is_some() {
+            failpoint("pull.autostash-saved")?;
+        }
         let result = merge();
         // A stopped integration owns the worktree. Keep the stash for manual
         // recovery. Otherwise restore only our entry, never a concurrent push.
         if let Some((id, _)) = saved
             && local.git.lstat(JOURNAL)?.is_none()
         {
-            local.apply_checked_stash(0, true, false, Some(id))?;
+            failpoint("pull.before-autostash-restore")?;
+            // The saved index may differ from both HEAD and a worktree
+            // edited back to HEAD. Never drop it on a failed restoration.
+            local.apply_checked_stash(0, true, true, Some(id))?;
         }
         result
     }
@@ -2340,9 +2344,16 @@ impl<'a> History<'a> {
         };
         let local = LocalRepository::from_store(store)?;
         for (selected, held) in [
-            (repo.git_dir_anchor()?, &local.git),
-            (repo.common_anchor()?, &local.common),
-            (repo.worktree_anchor()?, local.workdir()?),
+            // Compare against the discovery handles. Reopening both sides
+            // by pathname would accept a replacement checkout after fetch.
+            (repo.inner.git_anchor(), &local.git),
+            (repo.inner.shared(), &local.common),
+            (
+                repo.inner
+                    .worktree_anchor()
+                    .ok_or(Error::UnsupportedCapability("worktree required"))?,
+                local.workdir()?,
+            ),
         ] {
             if selected.id()? != held.id()? {
                 return Err(WorkflowError::Conflict(b"repository roots".to_vec()).into());

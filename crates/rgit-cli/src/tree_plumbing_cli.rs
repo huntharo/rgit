@@ -509,6 +509,9 @@ pub fn run(
             merge_tree_output(args, &result, out)?
         }
         TreePlumbingCommand::RangeDiff(args) => {
+            if args.extra.notes.is_some() {
+                return Err("range-diff --notes is unsupported".into());
+            }
             let repo = repo()?;
             let color = args
                 .color
@@ -528,13 +531,6 @@ pub fn run(
                 no_abbrev,
                 left_only: args.extra.left_only,
                 right_only: args.extra.right_only,
-                notes: if args.extra.no_notes {
-                    Some(false)
-                } else if args.extra.notes.is_some() {
-                    Some(true)
-                } else {
-                    None
-                },
             };
             let pairs = match repo.range_diff_with_options(&bytes(&args.ranges)?, &rd_opts) {
                 Err(rgit_core::Error::InvalidRangeDiff) => {
@@ -2046,7 +2042,7 @@ fn print_diff_output(
     output: &DiffOutput,
     out: &mut impl Write,
 ) -> Result<()> {
-    if !output.stats()
+    if (!output.stats() && !output.format.patch_toggle.no_patch)
         || output.summary.raw
         || output.summary.name_only
         || output.summary.name_status

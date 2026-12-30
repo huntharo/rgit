@@ -907,6 +907,7 @@ fn rev_list(
         read_grafts: true,
         maximal_only: order.maximal_only,
         no_walk: order.no_walk,
+        sparse_history: order.sparse,
         ignore_missing: order.ignore_missing,
         object_type,
         filter_provided_objects: scope.filter_provided_objects,
@@ -987,6 +988,14 @@ fn rev_list(
     }
     let revisions: Vec<_> = roots.iter().map(BStr::new).collect();
     let limits = GraphLimits::default();
+    if display.quiet.is_quiet() {
+        if let Some(filters) = filters {
+            repo.rev_list_filtered(&revisions, &options, limits, filters)?;
+        } else {
+            repo.rev_list(&revisions, &options, limits)?;
+        }
+        return Ok(0);
+    }
     if display.count
         && filter_args.disk_usage.is_none()
         && (objects || display.use_bitmap_index)
@@ -1010,9 +1019,7 @@ fn rev_list(
         writeln!(out, "{count}")?;
         return Ok(0);
     }
-    if display.quiet.is_quiet() {
-        return Ok(0);
-    }
+
     let end = if scope.nul { b"\0" } else { b"\n" };
     if !display.count
         && !display.timestamp

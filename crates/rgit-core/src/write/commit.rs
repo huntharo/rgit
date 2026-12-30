@@ -674,6 +674,56 @@ impl Repository {
         Signer::new(&self.inner, signing, enabled)
     }
 
+    fn project_commit(
+        filter: &crate::pathspec::Pathspecs<'_>,
+        parent_entries: Vec<crate::IndexEntry>,
+        entries: &[StoredEntry],
+    ) -> Result<Vec<StoredEntry>, Error> {
+        let mut rows = Vec::new();
+        for row in parent_entries {
+            if !filter.is_match(&row.path)? {
+                rows.push(StoredEntry::from(super::switch::entry(
+                    &row.path,
+                    super::switch::Leaf {
+                        mode: row.mode,
+                        oid: row.id.oid(),
+                    },
+                )));
+            }
+        }
+        for row in entries {
+            if filter.is_match(&row.path)? {
+                rows.push(row.clone());
+            }
+        }
+        rows.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(rows)
+    }
+
+    pub(crate) fn preview_index(
+        &self,
+        selection: CommitSelection<'_>,
+    ) -> Result<crate::store::index::IndexView, Error> {
+        let anchors = RefAnchors::open(self)?;
+        let filter = (!selection.paths.is_empty())
+            .then(|| crate::pathspec::Pathspecs::with_attributes(&self.inner, selection.paths))
+            .transpose()?;
+        let parent = if filter.is_some() && !selection.include {
+            self.head_entries(&anchors.git, &anchors.common)?
+        } else {
+            Vec::new()
+        };
+        let staged =
+            self.prepare_commit_all(&anchors, &self.worktree_anchor()?, filter.as_ref(), &parent)?;
+        let mut state = staged.state;
+        if let Some(filter) = &filter
+            && !selection.include
+        {
+            state.entries = Self::project_commit(filter, parent, &state.entries)?;
+        }
+        crate::store::index::IndexView::from_state(state)
+    }
+
     fn commit_index(
         &self,
         message: Option<&[u8]>,
@@ -831,25 +881,11 @@ impl Repository {
         let projected = if let (Some(filter), Some(staged)) = (&filter, &staged)
             && !selection.include
         {
-            let mut rows = Vec::new();
-            for row in parent_entries {
-                if !filter.is_match(&row.path)? {
-                    rows.push(StoredEntry::from(super::switch::entry(
-                        &row.path,
-                        super::switch::Leaf {
-                            mode: row.mode,
-                            oid: row.id.oid(),
-                        },
-                    )));
-                }
-            }
-            for row in &staged.state.entries {
-                if filter.is_match(&row.path)? {
-                    rows.push(row.clone());
-                }
-            }
-            rows.sort_by(|left, right| left.path.cmp(&right.path));
-            Some(rows)
+            Some(Self::project_commit(
+                filter,
+                parent_entries,
+                &staged.state.entries,
+            )?)
         } else {
             None
         };

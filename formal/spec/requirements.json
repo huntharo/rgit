@@ -36,6 +36,27 @@
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_cli_flags.rs::pull_reports_an_interrupted_autostash_pop_and_retains_the_entry",
       "notes": "PWR-1213"
     },
+    "REQ-PARITY-1815": {
+      "statement": "A checkout replaced after fetch must not be modified by pull autostash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_cli_flags.rs::pull_rechecks_roots_before_saving_autostash",
+      "notes": "PWR-1213"
+    },
+    "REQ-PARITY-1814": {
+      "statement": "Pull autostash preserves same-size shared-mapping edits during live mapping and after final unmap on APFS.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_cli_flags.rs::native_apfs_pull_autostash_preserves_live_and_final_unmap_edits",
+      "notes": "PWR-1213"
+    },
+    "REQ-PARITY-1813": {
+      "statement": "Autostash recovery preserves edits, index state and foreign locks across pull interruption points.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_cli_flags.rs::pull_autostash_cut_points_recover_with_the_saved_index_and_foreign_lock",
+      "notes": "PWR-1213"
+    },
     "REQ-PARITY-1806": {
       "statement": "Exported ranges round-trip through Git and range queries interoperate in both object formats.",
       "tier": "os_oracle",

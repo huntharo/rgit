@@ -509,8 +509,9 @@ impl Spans {
         mut emit: impl FnMut(Range<usize>, Option<usize>),
     ) -> Result<(), Error> {
         let query = scan.query;
+        let color = scan.options.highlight && selected && !query.invert;
         let only = scan.options.only_matching && !query.invert;
-        if !only && !scan.options.column {
+        if !only && !color && !scan.options.column {
             emit(0..bytes.len(), None);
             return Ok(());
         }
@@ -561,7 +562,7 @@ impl Spans {
                 .iter()
                 .flatten()
                 .min_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
-            if !only {
+            if !only && !color {
                 let column = best.map(|r| r.start + 1).or(selected.then_some(1));
                 emit(0..line.len(), column);
                 break;

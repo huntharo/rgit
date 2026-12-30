@@ -160,7 +160,51 @@ struct Session<'a> {
     whitespace_warn: &'a mut dyn FnMut(&crate::patch_exchange::WhitespaceIssue),
 }
 
+impl State {
+    fn current(&self, local: &LocalRepository) -> Result<Option<ObjectId>, Error> {
+        let head = local.head()?;
+        let name = match &head {
+            Head::Branch(name) => name.as_slice(),
+            Head::Detached(_) => b"HEAD",
+        };
+        if name != self.branch {
+            return Err(changed(b"HEAD"));
+        }
+        let tip = local.head_oid(&head)?.map(Into::into);
+        let extra = match self.phase {
+            Phase::Prepared(id) => Some(id),
+            Phase::Aborting => self.base,
+            Phase::Ready | Phase::Stopped | Phase::Skipping => self.tip,
+        };
+        if tip != self.tip && tip != extra {
+            return Err(changed(b"HEAD"));
+        }
+        Ok(tip)
+    }
+}
+
 impl Repository {
+    pub fn am_current_patch(&self, diff: bool) -> Result<Vec<u8>, Error> {
+        use crate::patch_exchange::mail::{mail_info, split_mailbox};
+        let local = self.patch_repository()?;
+        let directory = local.git.sub(DIR)?;
+        let bytes = read(&directory, STATE, 4096)?
+            .ok_or(Error::UnsupportedCapability("no rgit am in progress"))?;
+        let state = State::decode(&bytes, local.hash())?;
+        state.current(&local)?;
+        let input = read(&directory, MAIL, LIMIT)?
+            .ok_or_else(|| store_corrupt("Missing patch mailbox in am state"))?;
+        let raw = split_mailbox(&input, state.options.keep_cr, true)?
+            .into_iter()
+            .nth(state.position)
+            .ok_or_else(|| store_corrupt("Invalid am patch position"))?;
+        if diff {
+            Ok(mail_info(&raw, state.options.scissors)?.patch)
+        } else {
+            Ok(raw)
+        }
+    }
+
     pub fn am(&self, action: AmAction<'_>, committer: &Signature) -> Result<(), Error> {
         self.am_with_hooks(action, committer, None)
     }
@@ -335,24 +379,7 @@ impl Repository {
 
 impl Session<'_> {
     fn current(&self) -> Result<Option<ObjectId>, Error> {
-        let head = self.local.head()?;
-        let name = match &head {
-            Head::Branch(name) => name.as_slice(),
-            Head::Detached(_) => b"HEAD",
-        };
-        if name != self.state.branch {
-            return Err(changed(b"HEAD"));
-        }
-        let tip = self.local.head_oid(&head)?.map(Into::into);
-        let extra = match self.state.phase {
-            Phase::Prepared(id) => Some(id),
-            Phase::Aborting => self.state.base,
-            Phase::Ready | Phase::Stopped | Phase::Skipping => self.state.tip,
-        };
-        if tip != self.state.tip && tip != extra {
-            return Err(changed(b"HEAD"));
-        }
-        Ok(tip)
+        self.state.current(self.local)
     }
 
     fn log(&self, message: &[u8]) -> RefLog {

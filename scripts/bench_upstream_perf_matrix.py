@@ -766,8 +766,71 @@ def _fast_import_dag(
 # Suite A: Mega-repo (`--linux-repo`, e.g. Boat linux.git snapshot bx_4pqtkghy)
 # ---------------------------------------------------------------------------
 
+def _sample_mixed_objects(git_bin: str, repo: Path, limit: int = 10000) -> bytes:
+    argv = [git_bin, "-C", str(repo), "rev-list", "--objects",
+            "--no-object-names", "-n", "500", "HEAD"]
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          env=isolated_env()) as proc:
+        assert proc.stdout is not None
+        sample = bytearray()
+        for _ in range(limit):
+            row = proc.stdout.readline(66)
+            if not row:
+                break
+            if not row.endswith(b"\n"):
+                raise ValueError("unexpected rev-list object ID")
+            sample.extend(row)
+        else:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.terminate()
+            return bytes(sample)
+        if proc.wait():
+            raise subprocess.CalledProcessError(proc.returncode, argv)
+        return bytes(sample)
+
+
+def _batch_case(sample: bytes) -> BenchCase:
+    return BenchCase(
+        "mega_p0003_cat_file_batch_check_10k", "p0003", "pack_odb",
+        "cat-file --batch-check over up to 10,000 commits, trees and blobs",
+        lambda b, d: [b, "cat-file", "--batch-check"], stdin_bytes=sample,
+        wave_tag="W18-P4",
+    )
+
+
+def _verify_range_bundle(git_bin: str, info: Dict[str, Any], trial: Path) -> bool:
+    # Build the prerequisite closure once, outside timing. Only this seed can
+    # serve as an alternate, never the source with the expected tip.
+    bundle = str((trial / "range.bundle").resolve())
+    source = [git_bin, "-C", str(info["repo"])]
+    base = info["export_range"].split("..")[0]
+    oid = run_setup([*source, "rev-parse", base + "^{commit}"]).stdout.decode().strip()
+    seed = info["bundle_cache"] / oid
+    if not seed.exists():
+        fmt = run_setup([*source, "rev-parse", "--show-object-format"]).stdout.decode().strip()
+        run_setup([git_bin, "init", "--bare", "--object-format=" + fmt, str(seed)])
+        run_setup([git_bin, "-C", str(seed), "fetch", "--no-tags", "--no-auto-maintenance",
+                   str(info["repo"].resolve()), oid + ":refs/heads/base"], timeout=1800)
+    receiver = trial / "receiver.git"
+    run_setup([git_bin, "clone", "-q", "--bare", "--shared", str(seed), str(receiver)])
+    git = [git_bin, "-C", str(receiver)]
+    tip = info["head"]
+    expected = (tip + " HEAD").encode()
+    heads = run_setup([*git, "bundle", "list-heads", bundle], check=False)
+    if heads.returncode or heads.stdout.splitlines() != [expected]:
+        return False
+    if run_setup([*git, "cat-file", "-e", tip], check=False).returncode == 0:
+        return False
+    for action in ("verify", "unbundle"):
+        if run_setup([*git, "bundle", action, bundle], check=False, timeout=600).returncode:
+            return False
+    return run_setup([*git, "rev-list", "--objects", "--quiet", "--missing=error",
+                      tip, "^" + oid], check=False, timeout=600).returncode == 0
+
+
 def discover_mega_repo(
-    git_bin: str, repo: Path, scratch: Path
+    git_bin: str, repo: Path, scratch: Path, only_filter: Optional[set[str]] = None
 ) -> Dict[str, Any]:
     """Probe a real mega-repo (like linux.git) for clean-room benchmark targets."""
     head = (
@@ -842,11 +905,8 @@ def discover_mega_repo(
     ).stdout
     oids_path.write_bytes(oids_raw)
 
-    # Include tree and blob deltas as well as recent commits. Limit the
-    # history outside measurement so the probe never walks all Linux history.
-    mixed = run_setup([
-        git_bin, "-C", str(repo), "rev-list", "--objects", "--no-object-names", "-n", "500", "HEAD",
-    ]).stdout
+    mixed = (_sample_mixed_objects(git_bin, repo)
+             if _matches_filter(_batch_case(b""), only_filter) else b"")
 
     # Locate largest pack `.idx` and check for `.bitmap`.
     pack_dir = repo / "objects" / "pack"
@@ -929,7 +989,8 @@ def discover_mega_repo(
         "hot_path": hot_path,
         "top_dir": top_dir,
         "oids_path": oids_path,
-        "batch_10k": b"".join(mixed.splitlines(keepends=True)[:10000]),
+        "batch_10k": mixed,
+        "bundle_cache": scratch / "bundle-prerequisites",
         "export_range": "HEAD~100..HEAD" if run_setup(
             [git_bin, "-C", str(repo), "rev-parse", "--verify", "HEAD~100"], check=False
         ).returncode == 0 else bisect_range,
@@ -976,17 +1037,9 @@ def build_mega_repo_cases(
             lambda b, d: [b, "-C", str(info["repo"]), "bundle", "create", str(d / "range.bundle"),
                           export_range],
             wave_tag="W18-P3", mutating=True, prepare_trial=lambda tmp: tmp,
-            verify_trial=lambda d: run_setup(
-                [git_bin, "-C", str(info["repo"]), "bundle", "verify", str(d / "range.bundle")],
-                check=False,
-            ).returncode == 0,
+            verify_trial=lambda d: _verify_range_bundle(git_bin, info, d),
         ),
-        BenchCase(
-            "mega_p0003_cat_file_batch_check_10k", "p0003", "pack_odb",
-            "cat-file --batch-check over up to 10,000 commits, trees and blobs",
-            lambda b, d: [b, "cat-file", "--batch-check"], stdin_bytes=info["batch_10k"],
-            wave_tag="W18-P4",
-        ),
+        _batch_case(info["batch_10k"]),
         BenchCase(
             "mega_p4200_cherry", "p4200", "history", f"cherry {upstream} {tip}",
             lambda b, d: [b, "cherry", upstream, tip], wave_tag="W18-P5",
@@ -3695,7 +3748,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.linux_repo is not None:
             linux_repo = args.linux_repo.resolve()
-            info = discover_mega_repo(git_bin, linux_repo, scratch)
+            info = discover_mega_repo(git_bin, linux_repo, scratch, only_filter)
             wt_dir = args.worktree_dir.resolve() if args.worktree_dir else None
             if wt_dir is None and args.materialize_worktree:
                 wt_dir = scratch / "mega_worktree"

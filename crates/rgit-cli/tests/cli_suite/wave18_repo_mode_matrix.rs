@@ -175,6 +175,8 @@ impl Pair {
     }
 
     fn observe(&self, args: &[&str]) -> Result {
+        let argv = [&["--no-optional-locks"][..], args].concat();
+        let args = &argv;
         assert_eq!(
             git(&self.reference, args)?.stdout,
             git(&self.candidate, args)?.stdout,
@@ -209,6 +211,34 @@ impl Pair {
 
     fn write(&mut self, args: &[&str]) -> Result {
         self.check(args, false)?;
+        if matches!(
+            args,
+            ["update-index", "file"]
+                | ["update-index", "--refresh"]
+                | ["checkout-index", "-u", "file"]
+        ) {
+            let index = self.candidate.join(".git/index");
+            let published = fs::read(&index)?;
+            self.observe(&["ls-files", "--sparse", "-sv"])?;
+            for root in self.both() {
+                let debug = git(
+                    root,
+                    &["--no-optional-locks", "ls-files", "--debug", "--", "file"],
+                )?;
+                let stat = String::from_utf8(debug.stdout)?;
+                let meta = fs::metadata(root.join("file"))?;
+                let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+                assert!(
+                    stat.contains(&format!("size: {}\t", meta.len())),
+                    "{args:?}: {stat}"
+                );
+                assert!(
+                    stat.contains(&format!("mtime: {}:", modified.as_secs())),
+                    "{args:?}: {stat}"
+                );
+            }
+            assert_eq!(published, fs::read(index)?);
+        }
         self.observe(&["rev-parse", "HEAD"])?;
         self.observe(&["status", "--porcelain=v2", "--branch"])?;
         self.observe(&["ls-files", "-sv"])

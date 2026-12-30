@@ -1450,6 +1450,18 @@ impl Repository {
                 .map(|&id| g.position(id))
                 .collect::<Option<Vec<_>>>()
         };
+        // A thin range bundle must fit the streaming receiver's edge budget,
+        // including duplicate tree entries and edges to prerequisite objects.
+        let mut remaining_links = crate::bundle::MAX_STREAMED_LINKS;
+        let mut charge_links = |count: usize| -> Result<(), Error> {
+            if options.thin {
+                remaining_links = remaining_links
+                    .checked_sub(count)
+                    .ok_or(store::Error::Limit("bundle payload links"))?;
+            }
+            Ok(())
+        };
+        charge_links(pos_tags.len())?;
         let mut positive_commits: Vec<Oid> = Vec::new();
         if let (Some(neg_pos), Some(pos_pos)) =
             (positions(&neg_commit_roots), positions(&pos_commit_roots))
@@ -1531,6 +1543,7 @@ impl Repository {
             positive_commits.reserve(expanded_pos.len());
             for pos in expanded_pos {
                 if state.get(&pos) == Some(&1) {
+                    charge_links(1 + g.parents(pos).len())?;
                     positive_commits.push(g.id(pos));
                     pos_trees.push(g.tree(pos)?);
                     for &parent in &*g.parents(pos) {
@@ -1671,7 +1684,9 @@ impl Repository {
                     }
                     store::count_work(|w| w.rev_list_tree_reads += 1);
                     loose_ids.push(oid);
-                    for (child, kind) in links(hash, &obj).map_err(boxed)? {
+                    let children = links(hash, &obj).map_err(boxed)?;
+                    charge_links(children.len())?;
+                    for (child, kind) in children {
                         let ck: ObjectId = child.into();
                         if kind == ObjectKind::Tree {
                             if !excluded_oids.contains(&ck) && included_trees.insert(ck) {
@@ -1704,6 +1719,7 @@ impl Repository {
                     !omit_blobs,
                     Some(cfg),
                 )?;
+                charge_links(res.child_trees.len() + res.child_blobs.len())?;
                 captured.extend(res.captured);
                 for child in res.child_trees {
                     let ck: ObjectId = child.into();

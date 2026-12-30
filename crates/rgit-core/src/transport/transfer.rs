@@ -1734,6 +1734,15 @@ pub fn pull_with_settings(
 ) -> Result<write::HistoryOutcome, Error> {
     let _fsync = repo.0.enter_fsync_policy()?;
     let policy = settings.policy;
+    if policy == PullPolicy::Rebase
+        && (settings.merge.squash.is_some()
+            || settings.merge.strategy != write::MergeStrategy::Default
+            || settings.merge.no_commit
+            || settings.merge.allow_unrelated_histories
+            || settings.no_ff)
+    {
+        return Err(Error::Protocol("incompatible merge options on rebase pull"));
+    }
     if settings.all && (remote.is_some() || branch.is_some() || options.set_upstream) {
         return Err(Error::Protocol(
             "pull --all cannot specify a remote, branch or --set-upstream",

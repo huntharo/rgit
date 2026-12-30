@@ -452,6 +452,9 @@ enum Thread {
 /// Everything a series needs beyond each commit: numbering, threading and
 /// the extra lines `--signoff` and `--base` add.
 struct Series {
+    first: usize,
+    last: usize,
+    renames: Option<Option<u8>>,
     prefix: String,
     numbered: bool,
     thread: Thread,
@@ -558,10 +561,21 @@ fn format_patch(
         )
     };
     let revision = args.body.revision.as_deref().map(os_bytes).transpose()?;
-    let patches = repo.format_patches_with_settings(
+    let renames = if args.extra.no_renames {
+        Some(None)
+    } else {
+        args.extra
+            .find_renames
+            .as_deref()
+            .map(crate::rename_threshold)
+            .transpose()?
+            .map(Some)
+    };
+    let patches = repo.format_patches_with_renames(
         revision.map(BStr::new),
         args.output.count,
         Some(&settings),
+        renames,
     )?;
     if patches.is_empty() {
         return Ok(());
@@ -591,6 +605,10 @@ fn format_patch(
         || !args.output.no_cover_letter
             && config(b"coverletter").is_some_and(|value| truthy(&value));
     let total = patches.len();
+    let first = usize::try_from(args.extra.start_number)?;
+    let last = first
+        .checked_add(total - 1)
+        .ok_or("patch series numbering overflow")?;
     let numbered = if args.output.no_numbered {
         false
     } else if args.output.numbered {
@@ -651,8 +669,8 @@ fn format_patch(
         line.push(b'>');
         line
     });
-    let first = Commit::parse(&patches[0].commit, patches[0].id.kind())?;
-    let first_parent = first.parents.first().copied();
+    let first_commit = Commit::parse(&patches[0].commit, patches[0].id.kind())?;
+    let first_parent = first_commit.parents.first().copied();
     // `--base=auto` and `format.useAutoBase` infer the base from the
     // upstream of the current branch; `whenAble` drops the trailers instead
     // of failing when no base can be inferred.
@@ -699,6 +717,9 @@ fn format_patch(
         text
     });
     let series = Series {
+        first,
+        last,
+        renames,
         prefix,
         numbered,
         thread,
@@ -757,11 +778,10 @@ fn format_patch(
             headers,
         )?;
         ids.push(id);
-        messages.push((series.file_name(0, "cover-letter"), body));
+        messages.push((series.file_name(first - 1, "cover-letter"), body));
     }
     for (index, patch) in patches.into_iter().enumerate() {
-        let start_number = usize::try_from(args.extra.start_number).unwrap_or(1);
-        let number = start_number.saturating_add(index);
+        let number = first + index;
         let id = format!(
             "<{}.{}.git.{}>",
             patch.id,
@@ -773,7 +793,7 @@ fn format_patch(
         let (name, bytes) = render(
             patch,
             number,
-            start_number.saturating_add(total).saturating_sub(1),
+            last,
             &series,
             headers,
             attach_base,
@@ -1175,7 +1195,7 @@ fn cover_letter(
             committer.offset_minutes
         )?
     )?;
-    let prefix = series.subject_prefix(0, patches.len());
+    let prefix = series.subject_prefix(series.first - 1, series.last);
     bytes.write_all(&subject_header(prefix.as_bytes(), b"*** SUBJECT HERE ***")?)?;
     bytes.push(b'\n');
     let headers = bytes;
@@ -1200,7 +1220,8 @@ fn cover_letter(
         }
     }
     bytes.push(b'\n');
-    let (stats, patch) = repo.series_diff_with_settings(first_parent, tip, Some(settings))?;
+    let (stats, patch) =
+        repo.series_diff_with_renames(first_parent, tip, Some(settings), series.renames)?;
     bytes.extend_from_slice(&diffstat(stats, &patch)?);
     bytes.push(b'\n');
     if let Some(base) = &series.base {
@@ -1337,29 +1358,20 @@ fn render(
 fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write) -> Result<()> {
     let repo = Repository::discover_scripting(directory)?;
     if let Some(mode) = &args.extra.show_current_patch {
-        let mail_path = repo.git_dir().join("rebase-apply").join("rgit-mail");
-        if !mail_path.exists() {
-            return Err("no rgit am in progress".into());
-        }
-        let raw = fs::read(&mail_path)?;
-        if mode == "diff" {
-            if let Some(pos) = raw.windows(5).position(|w| w == b"\n---\n") {
-                out.write_all(&raw[pos + 5..])?;
-            } else {
-                out.write_all(&raw)?;
-            }
-        } else {
-            out.write_all(&raw)?;
-        }
+        out.write_all(&repo.am_current_patch(mode == "diff")?)?;
         return Ok(());
     }
-    let _ = (
-        args.extra.keep,
-        args.extra.no_keep,
-        args.extra.committer_date_is_author_date,
-        args.extra.ignore_date,
-        &args.extra.patch_format,
-    );
+    if args.extra.keep
+        || args.extra.committer_date_is_author_date
+        || args.extra.ignore_date
+        || args
+            .extra
+            .patch_format
+            .as_deref()
+            .is_some_and(|format| format != "mbox")
+    {
+        return Err("unsupported am metadata or mailbox format option".into());
+    }
     let settings = crate::external_git::settings(directory, Some(&repo), overrides)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
