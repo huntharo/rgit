@@ -100,6 +100,27 @@ impl Trust {
             && matches!(dirs.lstat(entry.path), Ok(Some(meta)) if self.policy.unchanged(entry, &meta))
     }
 
+    /// Same as [`Self::unchanged`], reusing an already-fetched anchored `Meta`
+    /// from an open directory handle (avoids re-opening parent directories).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unchanged_meta(
+        &self,
+        position: usize,
+        entry: &EntryRef<'_>,
+        meta: &crate::fsx::Meta,
+    ) -> bool {
+        if entry.assume_valid || entry.skip_worktree || entry.intent_to_add {
+            return false;
+        }
+        if let Some(monitor) = &self.monitor
+            && !monitor.dirty_entries.has(position)
+            && !self.reported(entry.path)
+        {
+            return true;
+        }
+        self.policy.candidate(entry) && self.policy.unchanged(entry, meta)
+    }
+
     /// Normal-mode untracked paths reconstructed from the untracked cache,
     /// or `None` when the cache cannot be proven current.
     pub(crate) fn untracked_from_cache(

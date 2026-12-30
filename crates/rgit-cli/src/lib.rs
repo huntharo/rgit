@@ -2017,7 +2017,13 @@ fn dispatch(
     args: impl IntoIterator<Item = OsString>,
     out: &mut impl Write,
 ) -> Result<u8> {
-    let (mut selection, mut argv) = global::prepare(cwd, args)?;
+    let raw_args: Vec<OsString> = args.into_iter().collect();
+    if raw_args.len() == 2 && matches!(raw_args[1].to_str(), Some("-V" | "--version")) {
+        writeln!(out, "rgit {}", env!("CARGO_PKG_VERSION"))?;
+        out.flush()?;
+        return Ok(0);
+    }
+    let (mut selection, mut argv) = global::prepare(cwd, raw_args)?;
     if let Some(index) = subcommand_index(&argv) {
         let name = argv[index].to_str().unwrap_or_default();
         selection.query_layout = matches!(name, "rev-parse" | "repo");
@@ -2049,9 +2055,143 @@ fn dispatch(
     result
 }
 
+/// Zero-Clap direct parser for the hottest everyday read/worktree/checkout
+/// invocations. Avoids instantiating `clap::Command` (and faulting in Clap
+/// builder `.text` pages) on clean invocations while falling back to Clap for
+/// any unrecognized option, help text, or error diagnostic.
+enum FastParsed {
+    Cli(Cli, bool, &'static str),
+    Diff(CliOptions, Box<diff_cli::FastDiffArgs>, bool),
+}
+
+#[inline(never)]
+fn fast_parse_cli(argv: &[OsString]) -> Option<FastParsed> {
+    let mut options = CliOptions {
+        directory: PathBuf::from(".").into_boxed_path(),
+        config_overrides: Vec::new(),
+        paginate: false,
+        no_pager: false,
+        no_advice: false,
+        no_replace_objects: false,
+        glob_pathspecs: false,
+        noglob_pathspecs: false,
+        literal_pathspecs: false,
+        icase_pathspecs: false,
+    };
+    let mut i = 1usize;
+    while i < argv.len() {
+        let s = argv[i].to_str()?;
+        if !s.starts_with('-') || s == "-" {
+            break;
+        }
+        match s {
+            "-C" => {
+                let dir = argv.get(i + 1)?;
+                options.directory = PathBuf::from(dir).into_boxed_path();
+                i += 2;
+            }
+            "-c" => {
+                let val = argv.get(i + 1)?;
+                options.config_overrides.push(val.clone());
+                i += 2;
+            }
+            "-p" | "--paginate" => {
+                options.paginate = true;
+                options.no_pager = false;
+                i += 1;
+            }
+            "-P" | "--no-pager" => {
+                options.no_pager = true;
+                options.paginate = false;
+                i += 1;
+            }
+            "--no-advice" => {
+                options.no_advice = true;
+                i += 1;
+            }
+            "--no-replace-objects" => {
+                options.no_replace_objects = true;
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    let name = argv.get(i)?.to_str()?;
+    let rest = &argv[i + 1..];
+    match name {
+        "ls-files" => {
+            let args = ergonomics_cli::LsFilesArgs::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Listing(ergonomics_cli::ListingCommand::LsFiles(Box::new(
+                        args,
+                    ))),
+                },
+                false,
+                "ls-files",
+            ))
+        }
+        "status" => {
+            let args = status_cli::StatusArgs::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Core(CoreCommand::Status(Box::new(args))),
+                },
+                false,
+                "status",
+            ))
+        }
+        "diff" => {
+            let (args, sep) = diff_cli::FastDiffArgs::fast_parse(rest)?;
+            Some(FastParsed::Diff(options, Box::new(args), sep))
+        }
+        "add" => {
+            let args = ergonomics_cli::AddArgs::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Workflow(WorkflowCommand::Add(Box::new(args))),
+                },
+                false,
+                "add",
+            ))
+        }
+        "stage" => {
+            let args = ergonomics_cli::AddArgs::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Workflow(WorkflowCommand::Stage(Box::new(args))),
+                },
+                false,
+                "stage",
+            ))
+        }
+        "checkout" => {
+            let (quiet, args) = ergonomics_cli::CheckoutArgs::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Workflow(WorkflowCommand::Checkout(Box::new(QuietArgs {
+                        quiet,
+                        args,
+                    }))),
+                },
+                false,
+                "checkout",
+            ))
+        }
+        _ => None,
+    }
+}
+
 // Build only the selected command for ordinary read queries. Use the
 // same derived argument definitions and extraction as the full parser.
 // Help, diagnostics and all other invocations need the complete command.
+#[cold]
+#[inline(never)]
 fn query_matches(argv: &[OsString]) -> Option<clap::ArgMatches> {
     let name = argv.get(subcommand_index(argv)?)?.to_str()?;
     let command = match name {
@@ -2068,22 +2208,20 @@ fn query_matches(argv: &[OsString]) -> Option<clap::ArgMatches> {
         .ok()
 }
 
-fn dispatch_args(
-    mut argv: Vec<OsString>,
-    start: &Path,
-    cwd: &Path,
-    mut settings: Option<Vec<rgit_core::store::config_stack::Setting>>,
-    out: &mut impl Write,
-) -> Result<u8> {
-    let mut visited = std::collections::HashSet::new();
-    loop {
-        let mut matches = match query_matches(&argv)
-            .map_or_else(|| Cli::command().try_get_matches_from(&argv), Ok)
-        {
+enum ClapFallback {
+    Parsed(Cli, bool, String, bool),
+    Exit(u8),
+}
+
+#[cold]
+#[inline(never)]
+fn parse_clap_fallback(argv: &[OsString], out: &mut impl Write) -> Result<ClapFallback> {
+    let mut matches =
+        match query_matches(argv).map_or_else(|| Cli::command().try_get_matches_from(argv), Ok) {
             Ok(matches) => matches,
             Err(error)
                 if error.use_stderr()
-                    && subcommand_index(&argv).is_none_or(|i| {
+                    && subcommand_index(argv).is_none_or(|i| {
                         global::unknown_option(&argv[..i])
                             || (error.kind() == clap::error::ErrorKind::UnknownArgument
                                 && matches!(argv[i].to_str(), Some("diff" | "stash" | "restore")))
@@ -2121,61 +2259,129 @@ fn dispatch_args(
                     }) =>
             {
                 runner::print_error(&error, out)?;
-                return Ok(129);
+                return Ok(ClapFallback::Exit(129));
             }
             Err(error) => {
                 // Revision commands diagnose unknown switches as fatal.
                 let fatal = error.kind() == clap::error::ErrorKind::UnknownArgument
-                    && subcommand_index(&argv)
+                    && subcommand_index(argv)
                         .is_some_and(|i| matches!(argv[i].to_str(), Some("show" | "log")));
                 runner::print_error(&error, out)?;
-                return Ok(if fatal { 128 } else { error.exit_code() as u8 });
+                return Ok(ClapFallback::Exit(if fatal {
+                    128
+                } else {
+                    error.exit_code() as u8
+                }));
             }
         };
-        let separator = argv.iter().any(|arg| arg == "--");
-        if let Some((name, args)) = matches.subcommand()
-            && let Some(code) = query_cli::check_revision_operands(name, args, separator)?
+    let separator = argv.iter().any(|arg| arg == "--");
+    if let Some((name, args)) = matches.subcommand()
+        && let Some(code) = query_cli::check_revision_operands(name, args, separator)?
+    {
+        return Ok(ClapFallback::Exit(code));
+    }
+    let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
+    // --show-current, like a branch listing, is requested output.
+    let show_current = matches
+        .subcommand()
+        .is_some_and(|(name, args)| name == "branch" && args.get_flag("show_current"));
+    let mut show_order = None;
+    if let Some(("show", args)) = matches.subcommand() {
+        // -s clears previous output flags. A subsequent name selector
+        // conflicts with -s instead of re-enabling the diff.
+        let order = daily::ShowOrder::from_matches(args);
+        if order.no_patch
+            && ["name_only", "name_status"]
+                .iter()
+                .any(|name| args.get_flag(name) && args.index_of(name) > args.index_of("no_patch"))
         {
-            return Ok(code);
+            diagnostic!(
+                "fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together"
+            );
+            return Ok(ClapFallback::Exit(128));
         }
-        let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
-        // --show-current, like a branch listing, is requested output.
-        let show_current = matches
-            .subcommand()
-            .is_some_and(|(name, args)| name == "branch" && args.get_flag("show_current"));
-        let mut show_order = None;
-        if let Some(("show", args)) = matches.subcommand() {
-            // -s clears previous output flags. A subsequent name selector
-            // conflicts with -s instead of re-enabling the diff.
-            let order = daily::ShowOrder::from_matches(args);
-            if order.no_patch
-                && ["name_only", "name_status"].iter().any(|name| {
-                    args.get_flag(name) && args.index_of(name) > args.index_of("no_patch")
-                })
-            {
-                diagnostic!(
-                    "fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together"
-                );
-                return Ok(128);
-            }
-            show_order = Some(order);
+        show_order = Some(order);
+    }
+    let inputs = matches
+        .subcommand()
+        .and_then(|(name, args)| (name == "rev-list").then_some(args))
+        .map(query_cli::ordered_inputs)
+        .transpose()?;
+    let grep_terms = matches
+        .subcommand()
+        .and_then(|(name, args)| (name == "grep").then_some(args))
+        .map(plumbing_cli::grep_cli::ordered_terms);
+    let mut cli = match Cli::from_arg_matches_mut(&mut matches) {
+        Ok(cli) => cli,
+        Err(error) => {
+            runner::print_error(&error, out)?;
+            return Ok(ClapFallback::Exit(error.exit_code() as u8));
         }
-        let inputs = matches
-            .subcommand()
-            .and_then(|(name, args)| (name == "rev-list").then_some(args))
-            .map(query_cli::ordered_inputs)
-            .transpose()?;
-        let grep_terms = matches
-            .subcommand()
-            .and_then(|(name, args)| (name == "grep").then_some(args))
-            .map(plumbing_cli::grep_cli::ordered_terms);
-        let mut cli = match Cli::from_arg_matches_mut(&mut matches) {
-            Ok(cli) => cli,
-            Err(error) => {
-                runner::print_error(&error, out)?;
-                return Ok(error.exit_code() as u8);
-            }
-        };
+    };
+    if let (Command::Daily(daily::DailyCommand::Show(args)), Some(order)) =
+        (&mut cli.command, show_order)
+    {
+        args.apply_order(order);
+    }
+    if let (Command::Object(plumbing_cli::ObjectCommand::Grep(args)), Some(terms)) =
+        (&mut cli.command, grep_terms)
+    {
+        args.terms = terms;
+    }
+    if let (Command::Core(CoreCommand::RevList(args)), Some(inputs)) = (&mut cli.command, inputs) {
+        args.inputs = inputs;
+    }
+    Ok(ClapFallback::Parsed(
+        cli,
+        separator,
+        subcommand,
+        show_current,
+    ))
+}
+
+fn dispatch_args(
+    mut argv: Vec<OsString>,
+    start: &Path,
+    cwd: &Path,
+    mut settings: Option<Vec<rgit_core::store::config_stack::Setting>>,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        let (mut cli, separator, subcommand, show_current) =
+            if let Some(parsed) = fast_parse_cli(&argv) {
+                match parsed {
+                    FastParsed::Cli(cli, sep, name) => (cli, sep, name.to_owned(), false),
+                    FastParsed::Diff(mut options, mut diff_args, sep) => {
+                        if options.directory.as_ref() == Path::new(".") {
+                            options.directory = start.into();
+                        } else if options.directory.as_ref() != start {
+                            options.directory = dunce::canonicalize(cwd.join(&options.directory))?
+                                .into_boxed_path();
+                        }
+                        if let Some(initial) = settings.take()
+                            && options.config_overrides.is_empty()
+                            && options.directory.as_ref() == start
+                        {
+                            external_git::admit_with_settings(start, &initial)?;
+                        } else {
+                            external_git::admit_repository(
+                                &options.directory,
+                                &options.config_overrides,
+                            )?;
+                        }
+                        diff_args.path_separator = sep;
+                        return run_fast_diff(options, diff_args, out);
+                    }
+                }
+            } else {
+                match parse_clap_fallback(&argv, out)? {
+                    ClapFallback::Parsed(cli, separator, subcommand, show_current) => {
+                        (cli, separator, subcommand, show_current)
+                    }
+                    ClapFallback::Exit(code) => return Ok(code),
+                }
+            };
         // prepare already resolved the invocation directory and every leading -C.
         // A subcommand can also supply clap's global -C.
         if cli.options.directory.as_ref() == Path::new(".") {
@@ -2183,21 +2389,6 @@ fn dispatch_args(
         } else if cli.options.directory.as_ref() != start {
             cli.options.directory =
                 dunce::canonicalize(cwd.join(&cli.options.directory))?.into_boxed_path();
-        }
-        if let (Command::Daily(daily::DailyCommand::Show(args)), Some(order)) =
-            (&mut cli.command, show_order)
-        {
-            args.apply_order(order);
-        }
-        if let (Command::Object(plumbing_cli::ObjectCommand::Grep(args)), Some(terms)) =
-            (&mut cli.command, grep_terms)
-        {
-            args.terms = terms;
-        }
-        if let (Command::Core(CoreCommand::RevList(args)), Some(inputs)) =
-            (&mut cli.command, inputs)
-        {
-            args.inputs = inputs;
         }
         if let Command::Daily(daily::DailyCommand::Config(args)) = &cli.command
             && args.standalone()
@@ -2427,6 +2618,102 @@ fn extract_external_fsync(
     (pre_repo, env_command, has_conditional_include)
 }
 
+fn run_fast_diff(
+    options: CliOptions,
+    args: Box<diff_cli::FastDiffArgs>,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let directory = options.directory.to_path_buf();
+    let run_it = |out: &mut dyn Write| -> Result<u8> {
+        let mut out_wrap = out;
+        struct Restore(rgit_core::pathspec::Defaults, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PATH_FLAGS.set(self.0);
+                QUOTE_HIGH.set(self.1);
+            }
+        }
+        let previous = PATH_FLAGS.replace(rgit_core::pathspec::Defaults {
+            glob: options.glob_pathspecs,
+            noglob: options.noglob_pathspecs,
+            literal: options.literal_pathspecs,
+            icase: options.icase_pathspecs,
+        });
+        let _restore = Restore(previous, QUOTE_HIGH.replace(true));
+        let overrides = options.config_overrides.clone();
+        let dir_for_promisor = directory.clone();
+        let overrides_for_promisor = overrides.clone();
+        let invoke = || {
+            transport::with_promisor_options(
+                move || {
+                    transport_options(&dir_for_promisor, Some(&overrides_for_promisor))
+                        .map_err(|error| std::io::Error::other(error.to_string()).into())
+                },
+                || {
+                    let overrides_launcher = overrides.clone();
+                    rgit_core::filter::with_launcher(
+                        directory.clone(),
+                        overrides.clone(),
+                        external_git::FilterLauncher {
+                            overrides: overrides_launcher,
+                        },
+                        || {
+                            rgit_core::fsmonitor::with_hook(
+                                directory.clone(),
+                                overrides.clone(),
+                                external_git::FsmonitorHook,
+                                || {
+                                    let code = args.run(&directory, &overrides, &mut out_wrap)?;
+                                    out_wrap.flush()?;
+                                    Ok(code)
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        };
+        let invoke_replace = || {
+            if options.no_replace_objects {
+                rgit_core::without_replace_objects(invoke)
+            } else {
+                invoke()
+            }
+        };
+        if options.config_overrides.is_empty() {
+            invoke_replace()
+        } else {
+            match rgit_core::with_config_overrides(&options.config_overrides, invoke_replace) {
+                Ok(result) => result,
+                Err(error) => Err(error.into()),
+            }
+        }
+    };
+    if options.no_pager || !terminal::is_terminal() {
+        return run_it(out);
+    }
+    let Some(mut pager) = external_git::pager(
+        &directory,
+        "diff",
+        true,
+        options.paginate,
+        &options.config_overrides,
+    )?
+    else {
+        return run_it(out);
+    };
+    let result = if let Some(mut input) = pager.stdin.take() {
+        run_it(&mut input)
+    } else {
+        Err(io::Error::other("pager input unavailable").into())
+    };
+    let status = pager.wait()?;
+    if !status.success() && result.is_ok() {
+        return Err(io::Error::other(format!("pager exited with {status}")).into());
+    }
+    result
+}
+
 fn run_with_pager(
     cli: Cli,
     name: &str,
@@ -2589,8 +2876,7 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
     let directory = cli.options.directory.to_path_buf();
     if matches!(
         cli.command,
-        Command::Listing(_)
-            | Command::Core(CoreCommand::Reset(_))
+        Command::Core(CoreCommand::Reset(_))
             | Command::TreePlumbing(_)
             | Command::Daily(daily::DailyCommand::Show(_))
     ) && let Ok(repo) = Repository::discover_history(&directory)
@@ -2711,6 +2997,94 @@ fn run_in_directory(
             run_command(cli, directory, out, err)
         }
     })
+}
+
+#[cold]
+#[inline(never)]
+fn dispatch_other_commands(
+    command: &Command,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<Option<u8>> {
+    if let Some(code) = server_cli::run(command, directory, overrides, out)? {
+        return Ok(Some(code));
+    }
+    if let Some(code) = credential_cli::run(command, directory, overrides, out)? {
+        return Ok(Some(code));
+    }
+    if let Some(code) = power_cli::run(command, directory, overrides, out)? {
+        return Ok(Some(code));
+    }
+    if let Some(code) = history_cli::run(command, directory, out)? {
+        out.flush()?;
+        return Ok(Some(code));
+    }
+    if let Some(code) = query_cli::run(command, directory, overrides, out, err)? {
+        out.flush()?;
+        return Ok(Some(code));
+    }
+    if let Command::Worktrees(cmd) = command {
+        return worktree_cli::run(cmd, directory, out).map(Some);
+    }
+    match run_local(command, directory, overrides, out, err) {
+        Err(error)
+            if matches!(
+                command,
+                Command::Core(CoreCommand::Switch(_))
+                    | Command::Workflow(WorkflowCommand::Checkout(_))
+            ) && error
+                .downcast_ref::<rgit_core::Error>()
+                .is_some_and(rgit_core::Error::is_checkout_conflict) =>
+        {
+            diagnostic!("error: {error}");
+            return Ok(Some(1));
+        }
+        result => {
+            if let Some(code) = result? {
+                return Ok(Some(code));
+            }
+        }
+    }
+    if let Some(code) = run_transport(command, directory, overrides, out)? {
+        return Ok(Some(code));
+    }
+    if let Some(code) = daily::run(command, directory, overrides, out)? {
+        out.flush()?;
+        return Ok(Some(code));
+    }
+    if let Some(code) = investigation::run(command, directory, overrides, out)? {
+        out.flush()?;
+        return Ok(Some(code));
+    }
+    if let Some(code) = tree_plumbing_cli::run(command, directory, overrides, out)? {
+        out.flush()?;
+        return Ok(Some(code));
+    }
+    if let Some(code) = plumbing_cli::run(command, directory, overrides, out, err)? {
+        out.flush()?;
+        return Ok(Some(code));
+    }
+    if let Some(code) = pack_plumbing_cli::run(command, directory, overrides, out)? {
+        out.flush()?;
+        return Ok(Some(code));
+    }
+    if let Some(code) = patch_cli::run(command, directory, overrides, out)? {
+        out.flush()?;
+        return Ok(Some(code));
+    }
+    if let Some(code) = ergonomics_cli::run(command, directory, overrides, out)? {
+        out.flush()?;
+        return Ok(Some(code));
+    }
+    if let Some(code) = signing_cli::run(command, directory, overrides, out)? {
+        return Ok(Some(code));
+    }
+    if let Some(code) = fast_io::run(command, directory, out, err)? {
+        return Ok(Some(code));
+    }
+    Ok(None)
 }
 
 fn run_command(
@@ -2834,81 +3208,44 @@ fn run_command(
             }
         };
     }
-    if let Some(code) = server_cli::run(&cli.command, &directory, overrides, out)? {
-        return Ok(code);
-    }
-    if let Some(code) = credential_cli::run(&cli.command, &directory, overrides, out)? {
-        return Ok(code);
-    }
-    if let Some(code) = power_cli::run(&cli.command, &directory, overrides, out)? {
-        return Ok(code);
-    }
-    if let Some(code) = history_cli::run(&cli.command, &directory, out)? {
-        out.flush()?;
-        return Ok(code);
-    }
-    if let Some(code) = query_cli::run(&cli.command, &directory, overrides, out, err)? {
-        out.flush()?;
-        return Ok(code);
-    }
-    if let Command::Worktrees(command) = &cli.command {
-        return worktree_cli::run(command, &directory, out);
-    }
-    match run_local(&cli.command, &directory, overrides, out, err) {
-        Err(error)
-            if matches!(
-                &cli.command,
-                Command::Core(CoreCommand::Switch(_))
-                    | Command::Workflow(WorkflowCommand::Checkout(_))
-            ) && error
-                .downcast_ref::<rgit_core::Error>()
-                .is_some_and(rgit_core::Error::is_checkout_conflict) =>
-        {
-            diagnostic!("error: {error}");
-            return Ok(1);
-        }
-        result => {
-            if let Some(code) = result? {
+    // Fast-path hot worktree/listing/checkout variants directly so they do not
+    // fault in `.text` pages from unrelated command families, while preserving
+    // the exact original dispatch order for every other subcommand.
+    match &cli.command {
+        Command::Listing(_) => {
+            if let Some(code) = ergonomics_cli::run(&cli.command, &directory, overrides, out)? {
+                out.flush()?;
                 return Ok(code);
             }
         }
-    }
-    if let Some(code) = run_transport(&cli.command, &directory, overrides, out)? {
-        return Ok(code);
-    }
-    if let Some(code) = daily::run(&cli.command, &directory, overrides, out)? {
-        out.flush()?;
-        return Ok(code);
-    }
-    if let Some(code) = investigation::run(&cli.command, &directory, overrides, out)? {
-        out.flush()?;
-        return Ok(code);
-    }
-    if let Some(code) = tree_plumbing_cli::run(&cli.command, &directory, overrides, out)? {
-        out.flush()?;
-        return Ok(code);
-    }
-    if let Some(code) = plumbing_cli::run(&cli.command, &directory, overrides, out, err)? {
-        out.flush()?;
-        return Ok(code);
-    }
-    if let Some(code) = pack_plumbing_cli::run(&cli.command, &directory, overrides, out)? {
-        out.flush()?;
-        return Ok(code);
-    }
-    if let Some(code) = patch_cli::run(&cli.command, &directory, overrides, out)? {
-        out.flush()?;
-        return Ok(code);
-    }
-    if let Some(code) = ergonomics_cli::run(&cli.command, &directory, overrides, out)? {
-        out.flush()?;
-        return Ok(code);
-    }
-    if let Some(code) = signing_cli::run(&cli.command, &directory, overrides, out)? {
-        return Ok(code);
-    }
-    if let Some(code) = fast_io::run(&cli.command, &directory, out, err)? {
-        return Ok(code);
+        Command::Core(CoreCommand::Status(_) | CoreCommand::Diff(_)) => {}
+        Command::Workflow(WorkflowCommand::Add(_) | WorkflowCommand::Checkout(_)) => {
+            match run_local(&cli.command, &directory, overrides, out, err) {
+                Err(error)
+                    if matches!(
+                        &cli.command,
+                        Command::Workflow(WorkflowCommand::Checkout(_))
+                    ) && error
+                        .downcast_ref::<rgit_core::Error>()
+                        .is_some_and(rgit_core::Error::is_checkout_conflict) =>
+                {
+                    diagnostic!("error: {error}");
+                    return Ok(1);
+                }
+                result => {
+                    if let Some(code) = result? {
+                        return Ok(code);
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(code) =
+                dispatch_other_commands(&cli.command, &directory, overrides, out, err)?
+            {
+                return Ok(code);
+            }
+        }
     }
     if let Command::Core(CoreCommand::Diff(args)) = &cli.command {
         return args.run(&directory, overrides, out);
@@ -4492,6 +4829,7 @@ fn run_local(
             let mut options = selection.options(*discard_changes, *merge, true);
             options.ignore_other_worktrees = *ignore_other_worktrees;
             options.recurse_submodules = recursion.recurse_submodules;
+            options.quiet = *quiet;
             let inferred;
             let request = if let Some(branch) = bytes(orphan)? {
                 if target.is_some() {
@@ -5147,9 +5485,10 @@ fn write_quoted_path(
             || byte == b'\\'
             || (quote_space && byte == b' ')
     });
-    if quote {
-        out.write_all(b"\"")?;
+    if !quote {
+        return out.write_all(path);
     }
+    out.write_all(b"\"")?;
     for &byte in path {
         match byte {
             b'\n' => out.write_all(b"\\n")?,
@@ -5174,7 +5513,7 @@ fn write_quoted_path(
     Ok(())
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct PathspecFile {
     /// Read one pathspec per line from a file or standard input (-).

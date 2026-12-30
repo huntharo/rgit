@@ -852,7 +852,6 @@ impl Repository {
                         return Ok((Vec::new(), None));
                     };
                     let mut objects = InspectionObjects::new(self, &common)?;
-                    objects.expect_long_walk();
                     let root = objects.tree_id(id, hash)?;
                     Ok((Vec::new(), Some((objects, root))))
                 })?
@@ -1200,7 +1199,9 @@ impl Repository {
             Some(objects) => objects,
             None => {
                 let mut objects = InspectionObjects::new(self, &common)?;
-                objects.expect_long_walk();
+                if changes.len() >= 32 {
+                    objects.expect_long_walk();
+                }
                 objects
             }
         };
@@ -2288,7 +2289,7 @@ fn parent_dir(path: &[u8]) -> &[u8] {
 /// Partition `0..len` (corresponding to sorted `index` rows `start..start + len`)
 /// into up to `workers` contiguous ranges, snapping each split to the nearest
 /// parent-directory transition so workers do not duplicate directory opens.
-fn partition_index_by_dir(
+pub(crate) fn partition_index_by_dir(
     index: &IndexView,
     start: usize,
     len: usize,
@@ -2510,33 +2511,66 @@ impl<'a> ContentChecks<'a> {
         self.workers > 1
     }
 
-    fn stat_candidates(
+    /// Seed the parallel stat cache from a single-pass directory walk that
+    /// already statted regular tracked files through open directory handles.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn seed_prefetched_states(
+        &mut self,
+        states: &[std::sync::atomic::AtomicU8],
+        wt: &Anchor,
+    ) {
+        use std::sync::atomic::Ordering;
+        self.stat_start = 0;
+        let mut dirs: Option<crate::status::DirCache> = None;
+        self.stats = states
+            .iter()
+            .enumerate()
+            .map(|(pos, state)| match state.load(Ordering::Relaxed) {
+                1 => StatCheck::Match,
+                2 => StatCheck::Read,
+                _ => {
+                    // Tracked entries not visited by the directory walk (e.g.
+                    // inside ignored/nested directories or deleted files) still
+                    // get an anchored stat check so clean files inside ignored
+                    // directories are never needlessly opened and hashed.
+                    if self.index.plain(pos)
+                        && matches!(self.index.mode(pos), 0o100644 | 0o100755)
+                        && let Some(entry) = self.index.get(pos)
+                    {
+                        let dirs = dirs.get_or_insert_with(|| crate::status::DirCache::new(wt));
+                        if self.trust.unchanged(pos, &entry, dirs) {
+                            return StatCheck::Match;
+                        }
+                    }
+                    StatCheck::Read
+                }
+            })
+            .collect();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn prefetch_stats_detached(&mut self, anchor: &Anchor, start: usize) -> bool {
+        if self.workers > 1 && start >= self.stat_start + self.stats.len() {
+            self.stat_start = start;
+            let count = (self.index.len() - start).min(Self::WINDOW * 8);
+            let (stats, parallel) = self.stat_candidates_at(anchor, start, count);
+            self.stats = stats;
+            return parallel;
+        }
+        false
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn stat_candidates_at(
         &self,
-        reader: &mut WorktreeRead<'_>,
+        anchor: &Anchor,
         start: usize,
         count: usize,
-    ) -> Vec<StatCheck> {
+    ) -> (Vec<StatCheck>, bool) {
         let trust = self.trust;
-        let anchor = reader.anchor;
         let index = self.index;
-        #[cfg(target_os = "macos")]
-        let apfs = reader.apfs.as_mut().map(|apfs| {
-            apfs.preload(
-                (start..index.len().min(start.saturating_add(count)))
-                    .filter(|&pos| {
-                        index.plain(pos) && matches!(index.mode(pos), 0o100644 | 0o100755)
-                    })
-                    .map(|pos| parent_dir(index.path(pos))),
-                std::thread::available_parallelism().map_or(self.workers, |n| n.get().min(18)),
-            );
-            &*apfs
-        });
-        // Directories cost very different amounts, so workers take small
-        // ranges as they finish.
         let ranges = partition_index_by_dir(index, start, count, self.workers * 8);
-        if ranges.len() > 1 {
-            crate::status::record_parallel_stat_batch();
-        }
+        let parallel_batch = ranges.len() > 1;
         let mut result = vec![StatCheck::Read; count];
         let io_scope = crate::fsx::current_io_scope();
         let mut tail = result.as_mut_slice();
@@ -2547,8 +2581,6 @@ impl<'a> ContentChecks<'a> {
             work.push((start + lo, chunk));
         }
         let workers = self.workers.min(work.len());
-        // A warm anchored stat on Linux is cheap compared to starting a
-        // thread. Scale this pass separately from CPU-heavy content checks.
         #[cfg(target_os = "linux")]
         let workers = workers.min(count.div_ceil(1024).max(2));
         let work = &std::sync::Mutex::new(work.into_iter());
@@ -2563,31 +2595,111 @@ impl<'a> ContentChecks<'a> {
                         if index.plain(pos)
                             && matches!(index.mode(pos), 0o100644 | 0o100755)
                             && let Some(entry) = index.get(pos)
+                            && trust.unchanged(pos, &entry, &mut dirs)
                         {
-                            #[cfg(target_os = "macos")]
-                            if let Some(matches) =
-                                apfs.and_then(|a| a.stat_match(trust, pos, &entry))
-                            {
-                                if matches {
-                                    *clean = StatCheck::Guarded;
-                                }
-                                continue;
-                            }
-                            if trust.unchanged(pos, &entry, &mut dirs) {
-                                *clean = StatCheck::Match;
-                            }
+                            *clean = StatCheck::Match;
                         }
                     }
                 }
             };
             for _ in 1..workers {
                 let io_scope = io_scope.clone();
-                // This thread does the work of a thread that cannot start.
                 let _ = std::thread::Builder::new().spawn_scoped(scope, move || run(io_scope));
             }
             run(io_scope);
         });
-        result
+        (result, parallel_batch)
+    }
+
+    fn stat_candidates(
+        &self,
+        reader: &mut WorktreeRead<'_>,
+        start: usize,
+        count: usize,
+    ) -> Vec<StatCheck> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (stats, parallel) = self.stat_candidates_at(reader.anchor, start, count);
+            if parallel {
+                crate::status::record_parallel_stat_batch();
+            }
+            stats
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let trust = self.trust;
+            let anchor = reader.anchor;
+            let index = self.index;
+            #[cfg(target_os = "macos")]
+            let apfs = reader.apfs.as_mut().map(|apfs| {
+                apfs.preload(
+                    (start..index.len().min(start.saturating_add(count)))
+                        .filter(|&pos| {
+                            index.plain(pos) && matches!(index.mode(pos), 0o100644 | 0o100755)
+                        })
+                        .map(|pos| parent_dir(index.path(pos))),
+                    std::thread::available_parallelism().map_or(self.workers, |n| n.get().min(18)),
+                );
+                &*apfs
+            });
+            // Directories cost very different amounts, so workers take small
+            // ranges as they finish.
+            let ranges = partition_index_by_dir(index, start, count, self.workers * 8);
+            if ranges.len() > 1 {
+                crate::status::record_parallel_stat_batch();
+            }
+            let mut result = vec![StatCheck::Read; count];
+            let io_scope = crate::fsx::current_io_scope();
+            let mut tail = result.as_mut_slice();
+            let mut work = Vec::with_capacity(ranges.len());
+            for (lo, hi) in ranges {
+                let (chunk, rest) = tail.split_at_mut(hi - lo);
+                tail = rest;
+                work.push((start + lo, chunk));
+            }
+            let workers = self.workers.min(work.len());
+            // A warm anchored stat on Linux is cheap compared to starting a
+            // thread. Scale this pass separately from CPU-heavy content checks.
+            #[cfg(target_os = "linux")]
+            let workers = workers.min(count.div_ceil(1024).max(2));
+            let work = &std::sync::Mutex::new(work.into_iter());
+            std::thread::scope(|scope| {
+                let run = move |io_scope| {
+                    let _guard = crate::fsx::enter_io_scope(io_scope);
+                    let mut dirs = crate::status::DirCache::new(anchor);
+                    loop {
+                        let next = work.lock().ok().and_then(|mut work| work.next());
+                        let Some((first, chunk)) = next else { break };
+                        for (pos, clean) in (first..).zip(chunk) {
+                            if index.plain(pos)
+                                && matches!(index.mode(pos), 0o100644 | 0o100755)
+                                && let Some(entry) = index.get(pos)
+                            {
+                                #[cfg(target_os = "macos")]
+                                if let Some(matches) =
+                                    apfs.and_then(|a| a.stat_match(trust, pos, &entry))
+                                {
+                                    if matches {
+                                        *clean = StatCheck::Guarded;
+                                    }
+                                    continue;
+                                }
+                                if trust.unchanged(pos, &entry, &mut dirs) {
+                                    *clean = StatCheck::Match;
+                                }
+                            }
+                        }
+                    }
+                };
+                for _ in 1..workers {
+                    let io_scope = io_scope.clone();
+                    // This thread does the work of a thread that cannot start.
+                    let _ = std::thread::Builder::new().spawn_scoped(scope, move || run(io_scope));
+                }
+                run(io_scope);
+            });
+            result
+        }
     }
 
     fn prefetch_stats(&mut self, reader: &mut WorktreeRead<'_>, start: usize) {

@@ -23,7 +23,7 @@ use crate::{
 };
 use rgit_core::diff_options::{WordDriver, WordSegment, word_segments_for};
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub(crate) struct SimilarityArgs {
     /// Limit exhaustive rename detection (0 for unlimited).
@@ -166,7 +166,7 @@ pub(crate) struct DiffArgs {
     pub(crate) path_separator: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct DiffSearch {
     #[arg(short = 'S', conflicts_with = "pickaxe_lines")]
@@ -189,7 +189,7 @@ struct DiffSearch {
     function_context: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct DiffPresentation {
     #[arg(short = 'O')]
@@ -302,7 +302,7 @@ pub(crate) fn merge_base(repo: &Repository, left: &BStr, right: &BStr) -> Result
 
 /// Repeated --diff-filter options accumulate. An empty argument alone
 /// leaves history selection (including empty commits) unchanged.
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub(crate) struct DiffFilterArgs {
     #[arg(long, value_name = "FILTER")]
@@ -335,7 +335,7 @@ impl DiffFilterArgs {
 }
 
 /// What to compare and which renames, filters and submodules apply.
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct DiffSelection {
     #[arg(long, alias = "staged", conflicts_with = "no_index")]
@@ -357,7 +357,7 @@ struct DiffSelection {
 // Flattened groups keep each generated clap builder frame small: x86_64
 // debug frames grow by several KiB per argument, and the parser stack tests
 // run on 256 KiB threads.
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct DiffDrivers {
     #[arg(long)]
@@ -372,7 +372,7 @@ struct DiffDrivers {
     ignore_submodules: Option<String>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct CombinedArgs {
     /// Dense combined diff (`--cc`), the default for unmerged paths.
@@ -384,7 +384,7 @@ struct CombinedArgs {
 }
 
 /// Statistics and summaries, which replace the patch unless `-p` is given.
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct DiffSummaries {
     #[arg(long, conflicts_with="diff_exclusive",num_args=0..=1,require_equals=true,default_missing_value="")]
@@ -441,7 +441,7 @@ struct DiffHistory {
     format: Vec<String>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct DiffOutput {
     #[command(flatten)]
@@ -479,7 +479,7 @@ struct DiffOutput {
     no_color_moved_ws: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct DiffContent {
     #[arg(long)]
@@ -523,6 +523,7 @@ struct WordArgs {
 
 /// Both color word modes enable color at their position in argv. A later
 /// --color or --no-color changes the palette without changing word grouping.
+#[derive(Default)]
 struct DiffColors {
     color: crate::terminal::ColorArgs,
     mode: Option<WordDiff>,
@@ -585,6 +586,160 @@ enum WordDiff {
     Porcelain,
 }
 
+/// Zero-Clap fast-path mirror of `DiffArgs` (omits only the unused
+/// `history: DiffHistory` field whose `WalkLimits` lives in `history_cli`).
+#[derive(Default)]
+pub(crate) struct FastDiffArgs {
+    output: DiffOutput,
+    search: DiffSearch,
+    summaries: DiffSummaries,
+    content: DiffContent,
+    similarity: SimilarityArgs,
+    selection: DiffSelection,
+    extra: DiffPresentation,
+    prefixes: PatchPrefixes,
+    drivers: DiffDrivers,
+    merges: CombinedArgs,
+    pub(crate) path_separator: bool,
+}
+
+impl FastDiffArgs {
+    pub(crate) fn run(
+        &self,
+        directory: &Path,
+        overrides: &[OsString],
+        out: &mut impl Write,
+    ) -> Result<u8> {
+        DiffView {
+            output: &self.output,
+            history: None,
+            search: &self.search,
+            summaries: &self.summaries,
+            content: &self.content,
+            similarity: &self.similarity,
+            selection: &self.selection,
+            extra: &self.extra,
+            prefixes: &self.prefixes,
+            drivers: &self.drivers,
+            merges: &self.merges,
+            path_separator: self.path_separator,
+        }
+        .run(directory, overrides, out)
+    }
+
+    /// Zero-Clap fast parser for common `diff` invocations.
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<(Self, bool)> {
+        let mut args = Self::default();
+        let mut separator = false;
+        let mut exclusive_used = false;
+        for arg in rest {
+            if separator {
+                args.selection.paths.push(arg.clone());
+                continue;
+            }
+            let s = arg.to_str()?;
+            if s == "--" {
+                separator = true;
+                continue;
+            }
+            if !s.starts_with('-') || s == "-" {
+                if args.selection.revisions.len() >= 33 {
+                    return None;
+                }
+                args.selection.revisions.push(arg.clone());
+                continue;
+            }
+            match s {
+                "--cached" | "--staged" => args.selection.cached = true,
+                "--stat" => {
+                    if exclusive_used {
+                        return None;
+                    }
+                    args.summaries.stat = Some(String::new());
+                }
+                "--numstat" => {
+                    if exclusive_used {
+                        return None;
+                    }
+                    args.summaries.numstat = true;
+                }
+                "--shortstat" => {
+                    if exclusive_used {
+                        return None;
+                    }
+                    args.summaries.shortstat = true;
+                }
+                "--summary" => {
+                    if exclusive_used {
+                        return None;
+                    }
+                    args.summaries.summary = true;
+                }
+                "--name-only" => {
+                    if exclusive_used
+                        || args.summaries.stat.is_some()
+                        || args.summaries.numstat
+                        || args.summaries.shortstat
+                        || args.summaries.summary
+                        || args.output.raw
+                        || args.summaries.patch
+                        || args.summaries.no_patch
+                    {
+                        return None;
+                    }
+                    exclusive_used = true;
+                    args.output.name_only = true;
+                }
+                "--name-status" => {
+                    if exclusive_used
+                        || args.summaries.stat.is_some()
+                        || args.summaries.numstat
+                        || args.summaries.shortstat
+                        || args.summaries.summary
+                        || args.output.raw
+                        || args.summaries.patch
+                        || args.summaries.no_patch
+                    {
+                        return None;
+                    }
+                    exclusive_used = true;
+                    args.output.name_status = true;
+                }
+                "--raw" => {
+                    if exclusive_used {
+                        return None;
+                    }
+                    args.output.raw = true;
+                }
+                "-p" | "-u" | "--patch" => {
+                    if exclusive_used {
+                        return None;
+                    }
+                    args.summaries.patch = true;
+                    args.summaries.no_patch = false;
+                }
+                "-s" | "--no-patch" => {
+                    if exclusive_used {
+                        return None;
+                    }
+                    args.summaries.no_patch = true;
+                    args.summaries.patch = false;
+                }
+                "--no-renames" => {
+                    args.selection.no_renames = true;
+                    args.selection.find_renames = None;
+                }
+                "--quiet" => args.output.quiet = true,
+                "--exit-code" => args.output.exit_code = true,
+                "-z" => args.output.nul = true,
+                "--no-ext-diff" => args.drivers.no_ext_diff = true,
+                _ => return None,
+            }
+        }
+        Some((args, separator))
+    }
+}
+
 impl DiffArgs {
     pub(crate) fn run(
         &self,
@@ -592,7 +747,44 @@ impl DiffArgs {
         overrides: &[OsString],
         out: &mut impl Write,
     ) -> Result<u8> {
-        crate::pretty::validated_format(&self.history.format)?;
+        DiffView {
+            output: &self.output,
+            history: Some(&self.history),
+            search: &self.search,
+            summaries: &self.summaries,
+            content: &self.content,
+            similarity: &self.similarity,
+            selection: &self.selection,
+            extra: &self.extra,
+            prefixes: &self.prefixes,
+            drivers: &self.drivers,
+            merges: &self.merges,
+            path_separator: self.path_separator,
+        }
+        .run(directory, overrides, out)
+    }
+}
+
+struct DiffView<'a> {
+    output: &'a DiffOutput,
+    history: Option<&'a DiffHistory>,
+    search: &'a DiffSearch,
+    summaries: &'a DiffSummaries,
+    content: &'a DiffContent,
+    similarity: &'a SimilarityArgs,
+    selection: &'a DiffSelection,
+    extra: &'a DiffPresentation,
+    prefixes: &'a PatchPrefixes,
+    drivers: &'a DiffDrivers,
+    merges: &'a CombinedArgs,
+    path_separator: bool,
+}
+
+impl DiffView<'_> {
+    fn run(&self, directory: &Path, overrides: &[OsString], out: &mut impl Write) -> Result<u8> {
+        if let Some(history) = self.history {
+            crate::pretty::validated_format(&history.format)?;
+        }
         let filter = self.selection.filter.parse()?.unwrap_or_default();
         let colors = &self.output.colors;
         let word_diff = colors.mode;
@@ -1110,7 +1302,10 @@ impl DiffArgs {
             };
             // A single tree (including implicit HEAD for --cached) uses
             // diff-index, which rejects a count other than its -1 sentinel.
-            if self.history.limits.max_count.is_some_and(|n| n != -1)
+            if self
+                .history
+                .and_then(|h| h.limits.max_count)
+                .is_some_and(|n| n != -1)
                 && matches!(
                     source,
                     DiffSource::HeadToIndex

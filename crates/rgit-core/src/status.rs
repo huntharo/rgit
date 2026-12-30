@@ -463,6 +463,7 @@ impl Repository {
         // Reported paths always recheck metadata while reading content.
         worktree.set_monitor(monitor.clone().unwrap_or_default());
         let trust = Trust::new(self, index, monitor.as_ref(), worktree.ignorecase)?;
+        let mut checks = ContentChecks::new(index, &trust, filter.is_none());
         // Classify untracked paths before opening any tracked file, so the
         // listing reflects the worktree as it stood when status began.
         let (untracked, ignored) = if matches!(options.untracked, UntrackedMode::None) {
@@ -488,6 +489,67 @@ impl Repository {
             match cached {
                 Some(untracked) => (untracked, BTreeSet::new()),
                 None => {
+                    // On Linux, tracked stat checks only read immutable index/trust
+                    // state and never open file contents; overlap them with the
+                    // untracked directory walk so both phases finish together.
+                    #[cfg(target_os = "linux")]
+                    let walk = if checks.parallel_stat()
+                        && !checkout
+                        && !worktree.ignorecase
+                        && options.ignored == IgnoredMode::No
+                        && filter.is_none()
+                        && index.len() >= 8192
+                        && !crate::diff::failpoint_active()
+                    {
+                        walk_status_single_pass(&wt, index, &trust, &mut checks, &mut worktree)?
+                    } else if checks.parallel_stat() && !checkout {
+                        let io = crate::fsx::current_io_scope();
+                        let wt_ref = &wt;
+                        let checks_ref = &mut checks;
+                        std::thread::scope(|scope| {
+                            let stat_job = std::thread::Builder::new()
+                                .spawn_scoped(scope, move || {
+                                    let _guard = crate::fsx::enter_io_scope(io);
+                                    checks_ref.prefetch_stats_detached(wt_ref, 0)
+                                })
+                                .ok();
+                            let walk =
+                                walk_status(&wt, index.len(), &mut worktree, options.ignored);
+                            if let Some(handle) = stat_job
+                                && matches!(handle.join(), Ok(true))
+                            {
+                                record_parallel_stat_batch();
+                            }
+                            walk
+                        })?
+                    } else {
+                        walk_status(&wt, index.len(), &mut worktree, options.ignored)?
+                    };
+                    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+                    let walk = if checks.parallel_stat() && !checkout {
+                        let io = crate::fsx::current_io_scope();
+                        let wt_ref = &wt;
+                        let checks_ref = &mut checks;
+                        std::thread::scope(|scope| {
+                            let stat_job = std::thread::Builder::new()
+                                .spawn_scoped(scope, move || {
+                                    let _guard = crate::fsx::enter_io_scope(io);
+                                    checks_ref.prefetch_stats_detached(wt_ref, 0)
+                                })
+                                .ok();
+                            let walk =
+                                walk_status(&wt, index.len(), &mut worktree, options.ignored);
+                            if let Some(handle) = stat_job
+                                && matches!(handle.join(), Ok(true))
+                            {
+                                record_parallel_stat_batch();
+                            }
+                            walk
+                        })?
+                    } else {
+                        walk_status(&wt, index.len(), &mut worktree, options.ignored)?
+                    };
+                    #[cfg(target_os = "macos")]
                     let walk = walk_status(&wt, index.len(), &mut worktree, options.ignored)?;
                     // A normal walk already tested every directory before dispatch.
                     let ignored = |path: &[u8], directory| {
@@ -530,7 +592,6 @@ impl Repository {
             mode: 0,
             id: ObjectId::null(hash),
         };
-        let mut checks = ContentChecks::new(index, &trust, filter.is_none());
         let parallel_stat = checks.parallel_stat();
         for position in 0..index.len() {
             // Most rows of a monitored worktree need no more than this.
@@ -1114,6 +1175,367 @@ fn record_listing(
 
 /// Only directory reads run off-thread. Consume them in dispatch order,
 /// keeping metadata, parent links, limits and path validation on the caller.
+#[cfg(target_os = "linux")]
+fn index_find_child(
+    index: &IndexView,
+    lo: usize,
+    hi: usize,
+    dir: &[u8],
+    name: &[u8],
+) -> Option<usize> {
+    let mut left = lo;
+    let mut right = hi;
+    let prefix_len = if dir.is_empty() { 0 } else { dir.len() + 1 };
+    while left < right {
+        let mid = left + (right - left) / 2;
+        let p = index.path(mid);
+        let tail = &p[prefix_len..];
+        match tail.cmp(name) {
+            std::cmp::Ordering::Less => left = mid + 1,
+            std::cmp::Ordering::Greater => right = mid,
+            std::cmp::Ordering::Equal => return Some(mid),
+        }
+    }
+    None
+}
+
+/// Linux single-pass parallel work-stealing directory walk that reuses each
+/// open directory handle to `lstat` plain regular tracked files directly and
+/// prunes tracked leaves before `WalkEntry` construction and `PathBloom`.
+#[cfg(target_os = "linux")]
+fn walk_status_single_pass(
+    root: &Anchor,
+    index: &IndexView,
+    trust: &Trust,
+    checks: &mut ContentChecks<'_>,
+    worktree: &mut WorktreeRead<'_>,
+) -> Result<Vec<WalkEntry>, Error> {
+    use std::collections::VecDeque;
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    };
+
+    struct DirScan {
+        held: Anchor,
+        nested: bool,
+        meta_files: Listing,
+        remaining: Listing,
+        skipped_tracked: usize,
+    }
+
+    let scan_listing = |held: &Anchor,
+                        dir_path: &[u8],
+                        listing: Listing,
+                        matched: &[AtomicU8]|
+     -> Result<DirScan, Error> {
+        let (lo, hi) = if dir_path.is_empty() {
+            (0, index.len())
+        } else {
+            index.directory_range(dir_path)
+        };
+        let mut meta_files = Vec::new();
+        let mut remaining = Vec::new();
+        let mut skipped_tracked = 0usize;
+        for (name, kind) in listing {
+            if name.eq_ignore_ascii_case(b".git") {
+                continue;
+            }
+            if !crate::inspection::native_component_ok(&name) {
+                return Err(Error::InvalidPath(if dir_path.is_empty() {
+                    name
+                } else {
+                    join(dir_path, &name)
+                }));
+            }
+            if name.eq_ignore_ascii_case(b".gitignore")
+                || name.eq_ignore_ascii_case(b".gitattributes")
+            {
+                meta_files.push((name.clone(), kind));
+            }
+            if kind != Kind::Dir
+                && lo < hi
+                && let Some(pos) = index_find_child(index, lo, hi, dir_path, &name)
+            {
+                if matches!(kind, Kind::File { .. })
+                    && index.plain(pos)
+                    && matches!(index.mode(pos), 0o100644 | 0o100755)
+                    && let Some(entry) = index.get(pos)
+                {
+                    let state = if matches!(held.lstat(&name), Ok(Some(meta)) if trust.unchanged_meta(pos, &entry, &meta))
+                    {
+                        1
+                    } else {
+                        2
+                    };
+                    matched[pos].store(state, Ordering::Relaxed);
+                }
+                skipped_tracked += 1;
+                continue;
+            }
+            remaining.push((name, kind));
+        }
+        Ok(DirScan {
+            held: held.clone(),
+            nested: false,
+            meta_files,
+            remaining,
+            skipped_tracked,
+        })
+    };
+
+    let matched: Vec<AtomicU8> = (0..index.len()).map(|_| AtomicU8::new(0)).collect();
+    let mut entries = Vec::with_capacity(index.len() / 4);
+    let mut seen = 0usize;
+
+    let root_listing = root.read_dir_types(b"")?;
+    let root_scan = scan_listing(root, b"", root_listing, &matched)?;
+    seen += root_scan.skipped_tracked;
+    if seen > MAX_WALK_ENTRIES {
+        return Err(Error::UnsupportedCapability(
+            "worktree inspection entry limit",
+        ));
+    }
+    worktree.read_listed(root, b"", &root_scan.meta_files)?;
+    let mut initial_jobs: Vec<(Anchor, Vec<u8>, usize)> = Vec::new();
+    for (name, kind) in root_scan.remaining {
+        seen += 1;
+        if seen > MAX_WALK_ENTRIES {
+            return Err(Error::UnsupportedCapability(
+                "worktree inspection entry limit",
+            ));
+        }
+        if kind == Kind::Dir {
+            if worktree.ignored_child(&name, true)? {
+                continue;
+            }
+            let idx = entries.len();
+            entries.push(WalkEntry {
+                path: name.clone(),
+                parent: None,
+                kind,
+                nested: false,
+            });
+            initial_jobs.push((root.clone(), name, idx));
+        } else {
+            entries.push(WalkEntry {
+                path: name,
+                parent: None,
+                kind,
+                nested: false,
+            });
+        }
+    }
+
+    if initial_jobs.is_empty() {
+        checks.seed_prefetched_states(&matched, root);
+        return Ok(entries);
+    }
+
+    let lanes = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min((index.len() / 2048).clamp(2, 6))
+        .min(initial_jobs.len().max(2));
+    record_parallel_stat_batch();
+
+    struct Queue {
+        items: VecDeque<(Anchor, Vec<u8>, usize)>,
+        closed: bool,
+    }
+    let queue = Mutex::new(Queue {
+        items: initial_jobs.into_iter().collect(),
+        closed: false,
+    });
+    let cond = Condvar::new();
+    let (done_tx, done_rx) = mpsc::channel::<(usize, Result<DirScan, Error>)>();
+    let mut in_flight = queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .items
+        .len();
+
+    let failed = || Error::UnsupportedCapability("directory listing worker failed");
+    let io = crate::fsx::current_io_scope();
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let mut workers = Vec::with_capacity(lanes);
+        for _ in 0..lanes {
+            let io = io.clone();
+            let done_tx = done_tx.clone();
+            let queue = &queue;
+            let cond = &cond;
+            let matched = &matched;
+            let scan_listing = &scan_listing;
+            workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                loop {
+                    let job = {
+                        let mut q = queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        loop {
+                            if let Some(job) = q.items.pop_front() {
+                                break Some(job);
+                            }
+                            if q.closed {
+                                break None;
+                            }
+                            q = cond
+                                .wait(q)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    };
+                    let Some((parent, dir_path, child_idx)) = job else {
+                        break;
+                    };
+                    let leaf = dir_path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+                    let res = parent.sub(leaf).and_then(|held| {
+                        let listing = held.read_dir_types(b"")?;
+                        if nested(&held, &listing)? {
+                            return Ok(DirScan {
+                                held,
+                                nested: true,
+                                meta_files: Vec::new(),
+                                remaining: Vec::new(),
+                                skipped_tracked: 0,
+                            });
+                        }
+                        scan_listing(&held, &dir_path, listing, matched)
+                    });
+                    if done_tx.send((child_idx, res)).is_err() {
+                        break;
+                    }
+                }
+            })?);
+        }
+        drop(done_tx);
+
+        let mut error: Option<Error> = None;
+        let mut batch = Vec::new();
+        while in_flight > 0 {
+            let Ok((child_idx, res)) = done_rx.recv() else {
+                error = Some(failed());
+                break;
+            };
+            in_flight -= 1;
+            if error.is_some() {
+                continue;
+            }
+            let scan = match res {
+                Ok(scan) => scan,
+                Err(e) => {
+                    error = Some(e);
+                    let mut q = queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q.items.clear();
+                    q.closed = true;
+                    cond.notify_all();
+                    break;
+                }
+            };
+            if scan.nested {
+                entries[child_idx].nested = true;
+                continue;
+            }
+            seen += scan.skipped_tracked;
+            if seen > MAX_WALK_ENTRIES {
+                error = Some(Error::UnsupportedCapability(
+                    "worktree inspection entry limit",
+                ));
+                let mut q = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.items.clear();
+                q.closed = true;
+                cond.notify_all();
+                break;
+            }
+            let dir_path = entries[child_idx].path.clone();
+            if let Err(e) = worktree.read_listed(&scan.held, &dir_path, &scan.meta_files) {
+                error = Some(e);
+                let mut q = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.items.clear();
+                q.closed = true;
+                cond.notify_all();
+                break;
+            }
+            batch.clear();
+            for (name, kind) in scan.remaining {
+                seen += 1;
+                if seen > MAX_WALK_ENTRIES {
+                    error = Some(Error::UnsupportedCapability(
+                        "worktree inspection entry limit",
+                    ));
+                    break;
+                }
+                let child = join(&dir_path, &name);
+                if kind == Kind::Dir {
+                    match worktree.ignored_child(&child, true) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => {
+                            error = Some(e);
+                            break;
+                        }
+                    }
+                    let idx = entries.len();
+                    entries.push(WalkEntry {
+                        path: child.clone(),
+                        parent: Some(child_idx),
+                        kind,
+                        nested: false,
+                    });
+                    batch.push((scan.held.clone(), child, idx));
+                } else {
+                    entries.push(WalkEntry {
+                        path: child,
+                        parent: Some(child_idx),
+                        kind,
+                        nested: false,
+                    });
+                }
+            }
+            if error.is_some() {
+                let mut q = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.items.clear();
+                q.closed = true;
+                cond.notify_all();
+                break;
+            }
+            if !batch.is_empty() {
+                let mut q = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                in_flight += batch.len();
+                q.items.extend(batch.drain(..));
+                cond.notify_all();
+            }
+        }
+        {
+            let mut q = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.closed = true;
+            cond.notify_all();
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+        if let Some(e) = error {
+            return Err(e);
+        }
+        Ok(())
+    })?;
+
+    checks.seed_prefetched_states(&matched, root);
+    Ok(entries)
+}
+
 fn walk_status(
     root: &Anchor,
     tracked: usize,
@@ -1222,12 +1644,7 @@ fn walk_status(
             })?;
             readers.push((send, receive));
         }
-        // Share one parent per sibling group, retaining at most 64 groups.
-        // Deeper paths descend from the root with the same no-follow policy.
         let mut pending = vec![(Some(root.clone()), children)];
-        // Pipeline cached Linux reads instead of synchronizing all readers
-        // after each pair. Replies remain in dispatch order and the number
-        // of in-flight directory handles stays bounded.
         let window = if cfg!(target_os = "linux") { 16 } else { lanes };
         let mut active = Vec::with_capacity(window);
         while !pending.is_empty() {

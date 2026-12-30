@@ -138,6 +138,7 @@ pub(crate) struct IndexView {
     v4_paths: Vec<u8>,
     rows: Vec<Row>,
     fully_staged: bool,
+    has_skip_worktree: bool,
     /// Range of `data` holding the framed optional extensions.
     extensions: (usize, usize),
     fsmonitor: Option<crate::fsmonitor::Token>,
@@ -414,6 +415,7 @@ impl IndexView {
             v4_paths: Vec::new(),
             rows: Vec::new(),
             fully_staged: true,
+            has_skip_worktree: false,
             extensions: (0, 0),
             fsmonitor: None,
         }
@@ -557,7 +559,11 @@ impl IndexView {
 
     /// Compare actual bytes, including stat smudges, before continuing a
     /// collision-detecting checksum. A stored trailer alone cannot seed one.
-    fn updated_checksum_from(&self, body: &[u8], first_dirty: usize) -> Result<ObjectId, Error> {
+    pub(crate) fn updated_checksum_from(
+        &self,
+        body: &[u8],
+        first_dirty: usize,
+    ) -> Result<ObjectId, Error> {
         if self.prefixes.is_empty() {
             return crate::inspection::hash_bytes(self.hash, body);
         }
@@ -637,6 +643,7 @@ impl IndexView {
         let mut cursor = HEADER;
         let mut sparse_rows = false;
         let mut fully_staged = true;
+        let mut has_skip_worktree = false;
         for _ in 0..count {
             let record = cursor;
             let fixed = record
@@ -652,6 +659,7 @@ impl IndexView {
                 }
                 let extra = halfword(body, cursor);
                 fully_staged &= extra & INTENT_TO_ADD == 0;
+                has_skip_worktree |= extra & SKIP_WORKTREE != 0;
                 cursor += 2;
                 if version == 2 || extra & !(SKIP_WORKTREE | INTENT_TO_ADD) != 0 {
                     return Err(KernelError::InvalidIndexEntry.into());
@@ -747,6 +755,7 @@ impl IndexView {
         let parts = Parts {
             version,
             fully_staged,
+            has_skip_worktree,
             rows,
             v4_paths,
             extensions,
@@ -811,6 +820,60 @@ impl IndexView {
 
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    pub(crate) fn has_skip_worktree(&self) -> bool {
+        self.has_skip_worktree
+    }
+
+    /// Decode and verify without spawning an idle overlap thread.
+    pub(crate) fn read_inline(
+        data: Vec<u8>,
+        hash: HashKind,
+        modified: SystemTime,
+    ) -> Result<Decoded, Error> {
+        let parallel = data.len() >= 2 * 1024 * 1024;
+        let parts = std::thread::scope(|scope| {
+            let checksum = if parallel {
+                std::thread::Builder::new()
+                    .name("rgit-index-checksum".into())
+                    .spawn_scoped(scope, || verify_checksum(&data, hash))
+                    .ok()
+            } else {
+                None
+            };
+            let parts = Self::decode_parts(&data, hash, usize::MAX);
+            match checksum {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(store_corrupt("index checksum thread failed")))?,
+                None => verify_checksum(&data, hash)?,
+            }
+            parts
+        })?;
+        Ok(parts.finish(Arc::new(data), hash, modified))
+    }
+
+    pub(crate) fn visit_rows(
+        &self,
+        mut visit: impl FnMut(&[u8], u32, ObjectId, u8, bool, bool) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let width = self.hash.byte_len();
+        for &row in &self.rows {
+            let record = row.record as usize;
+            let (flags, extra) = self.flags(row);
+            let at = record + STAT_LEN;
+            let id = object_id(self.hash, &self.data[at..at + width]);
+            visit(
+                self.path_of(row),
+                word(&self.data, record + 24),
+                id,
+                ((flags >> 12) & 3) as u8,
+                flags & ASSUME_VALID != 0,
+                extra & SKIP_WORKTREE != 0,
+            )?;
+        }
+        Ok(())
     }
 
     /// Heap bytes held by the view (file bytes, path slab and rows).
@@ -1017,6 +1080,7 @@ struct Parts {
     version: u8,
     rows: Vec<Row>,
     fully_staged: bool,
+    has_skip_worktree: bool,
     v4_paths: Vec<u8>,
     extensions: (usize, usize),
     sparse: bool,
@@ -1054,6 +1118,7 @@ impl Parts {
             v4_paths: self.v4_paths,
             rows: self.rows,
             fully_staged: self.fully_staged,
+            has_skip_worktree: self.has_skip_worktree,
             extensions: self.extensions,
             fsmonitor,
         }
