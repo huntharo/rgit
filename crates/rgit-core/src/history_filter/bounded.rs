@@ -281,6 +281,7 @@ impl crate::Repository {
                     first_parent: walk.first_parent,
                     since: options.filters.since,
                     use_bloom: !keys.is_empty(),
+                    max_count: walk.max_count,
                     specs: None,
                     hash,
                     limits,

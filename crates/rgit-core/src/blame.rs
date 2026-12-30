@@ -1046,14 +1046,13 @@ impl Repository {
         };
         let commit_graph = if use_graph && !prepared.as_ref().is_some_and(|tip| tip.new_link) {
             // Only the requested path has filter keys. Each row it answers
-            // for skips reading that commit's trees.
+            // for skips reading that commit's trees. Paged query loading
+            // validates visited rows lazily instead of hashing the entire graph.
             let keys = if use_bloom { &[path][..] } else { &[] };
-            WalkGraph::load_deferred_for_paths(&common.sub(b"objects")?, hash, keys)?
+            WalkGraph::open_blame_query(&common.sub(b"objects")?, hash, keys)?
         } else {
             None
         };
-        // Checksums and generation data are checked beside a long walk, and
-        // nothing is returned unless they pass.
         let walk = |damaged: &AtomicBool| {
             self.blame_walk(BlameWalk {
                 prepared,
@@ -1070,7 +1069,7 @@ impl Repository {
             })
         };
         match &commit_graph {
-            Some(graph) => graph.verified_beside(walk)?,
+            Some(graph) => graph.run_query(walk)?,
             None => walk(&AtomicBool::new(false)),
         }
     }
@@ -1224,9 +1223,9 @@ impl Repository {
             None => (None, TreeEntryCache::new(), false),
         };
         #[cfg(unix)]
-        let mut next_batch = 2048;
+        let mut next_batch = 256;
         #[cfg(unix)]
-        let mut batch = 4096;
+        let mut batch = 512;
         let mut byte_count = 0usize;
         let mut link_count = 0usize;
         let mut parents = vec![tip];
@@ -1882,13 +1881,17 @@ fn batch_tree_entries(
 ) -> Result<(), Error> {
     let root = path.split(|&b| b == b'/').next().unwrap_or(path);
     let mut trees = Vec::new();
-    while trees.len() < batch {
+    let max_steps = batch.saturating_mul(16);
+    let mut steps = 0usize;
+    while trees.len() < batch && steps < max_steps {
         let Some((parent, unchanged)) = step(pos) else {
             break;
         };
+        steps += 1;
         if filtered && unchanged {
-            break;
-        };
+            pos = parent;
+            continue;
+        }
         let tree = graph.tree(parent)?.into();
         // A root tree whose first component is known was already walked.
         if cache.get(root).is_some_and(|rows| rows.contains_key(&tree)) {
@@ -1897,7 +1900,7 @@ fn batch_tree_entries(
         trees.push(tree);
         pos = parent;
     }
-    if trees.len() < 1024 {
+    if trees.len() < 128 {
         return Ok(());
     }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(BATCH_WORKERS));

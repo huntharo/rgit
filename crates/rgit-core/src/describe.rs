@@ -483,8 +483,7 @@ impl Repository {
             }
             found
         } else {
-            let mut walk = QueryWalk::new(self, GraphLimits::default())?;
-            self.describe_distance(&mut walk, &mut reader, id, &tags, limit)?
+            self.describe_distance(&mut reader, id, &tags, limit)?
         };
 
         let mut result = match candidate {
@@ -535,14 +534,17 @@ impl Repository {
     /// can still avoid admitting a long suffix above a stale graph.
     fn describe_distance(
         &self,
-        walk: &mut QueryWalk,
         reader: &mut ReadSession<ObjectDatabase>,
         id: ObjectId,
         tags: &HashMap<ObjectId, Tag>,
         limit: usize,
     ) -> Result<Option<(ObjectId, usize)>, Error> {
-        if walk.uses_stored_edges() && self.config_bool("core.commitgraph")? != Some(false) {
-            let common = self.common_anchor()?;
+        let mut walk: Option<QueryWalk> = None;
+        let common = self.common_anchor()?;
+        let can_use_graph = self.config_bool("core.commitgraph")? != Some(false)
+            && !self.has_history_overrides(&common, GraphLimits::default())?
+            && !reader.database().has_replacements();
+        if can_use_graph {
             let objects = common.sub(b"objects")?;
             if let Some(result) = WalkGraph::with_query(
                 &objects,
@@ -551,10 +553,14 @@ impl Repository {
                 |rows, _| -> Result<_, Error> {
                     // Even a tiny graph can have a long unindexed suffix.
                     // Try the same bounded search before admitting that suffix.
-                    if rows.position(id.oid()).is_none()
-                        && let Some(found) = nearest_objects(walk, id, tags, limit, 256)?
-                    {
-                        return Ok(Some(Some(found)));
+                    if rows.position(id.oid()).is_none() {
+                        let w = match &mut walk {
+                            Some(w) => w,
+                            None => walk.insert(QueryWalk::new(self, GraphLimits::default())?),
+                        };
+                        if let Some(found) = nearest_objects(w, id, tags, limit, 256)? {
+                            return Ok(Some(Some(found)));
+                        }
                     }
                     let (graph, tip) = if let Some(pos) = rows.position(id.oid()) {
                         let object = reader.read(id.oid())?;
@@ -632,7 +638,11 @@ impl Repository {
                 return Ok(result);
             }
         }
-        nearest_tag(walk, id, tags, limit)
+        let w = match &mut walk {
+            Some(w) => w,
+            None => walk.insert(QueryWalk::new(self, GraphLimits::default())?),
+        };
+        nearest_tag(w, id, tags, limit)
     }
 
     fn describe_dirty(&self, id: ObjectId) -> Result<bool, Error> {

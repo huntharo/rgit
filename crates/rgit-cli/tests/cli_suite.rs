@@ -259,6 +259,7 @@ mod wave18_scaling_gate;
 mod wave18_storage_scaling;
 mod wave19_cli_fast_dispatch_perf;
 mod wave19_cli_parity;
+mod wave19_blame_parity_and_dag_perf;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

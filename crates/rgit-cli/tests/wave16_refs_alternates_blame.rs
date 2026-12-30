@@ -39,11 +39,21 @@ fn blame_defaults_are_root_relative_and_reset_in_argument_order() -> Result {
             assert!(result.status.success(), "{result:?}");
             Ok(result.stdout)
         };
-        assert_eq!(blame(&root.join("sub"), &[], "f")?, ignored);
+        // Match Git 2.56: `.git-blame-ignore-revs` is not loaded implicitly
+        // unless `blame.ignoreRevsFile` or `--ignore-revs-file` selects it.
+        assert_eq!(blame(&root.join("sub"), &[], "f")?, raw);
         git(root, &["add", ".git-blame-ignore-revs"])?;
         git(root, &["commit", "-qm", "default list"])?;
         git(root, &["clone", "--bare", "-q", ".", "bare.git"])?;
-        assert_eq!(blame(&root.join("bare.git"), &[], "sub/f")?, ignored);
+        assert_eq!(blame(&root.join("bare.git"), &[], "sub/f")?, raw);
+        // Once configured via `blame.ignoreRevsFile`, the path resolves
+        // relative to the worktree root even from a subdirectory, and
+        // `--no-ignore-revs-file` clears it.
+        git(
+            root,
+            &["config", "blame.ignoreRevsFile", ".git-blame-ignore-revs"],
+        )?;
+        assert_eq!(blame(&root.join("sub"), &[], "f")?, ignored);
         fs::write(root.join(".git-blame-ignore-revs"), "not an oid\n")?;
         assert!(!rgit(root, &["blame", "sub/f"])?.status.success());
         assert_eq!(blame(root, &["--no-ignore-revs-file"], "sub/f")?, raw);
