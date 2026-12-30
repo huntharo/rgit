@@ -433,6 +433,35 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                     self.assertEqual([], row[label]["isolation_violations"], msg=row)
             self.assertEqual("exact", by_id["mega_p0090_write_tree_after_apply"]["parity"])
 
+    def test_wave15_commit_targets_and_private_merged_refs(self):
+        git = shutil.which("git")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _one_file_repository(git, root)
+            _git(git, repo, "tag", "light")
+            _git(git, repo, "tag", "-am", "good", "good")
+            _git(git, repo, "tag", "-am", "tree", "v2.6.11", "HEAD^{tree}")
+            _git(git, repo, "tag", "blob", "HEAD:f.txt")
+            info = matrix.discover_mega_repo(git, repo, root)
+            cases = {c.case_id: c for c in matrix.build_mega_repo_cases(info, git_bin=git)}
+            for suffix in ("all_tags", "merge_base_independent"):
+                case = cases["mega_p6011_" + suffix]
+                argv = case.build_args(git, repo)
+                self.assertIn(_git(git, repo, "rev-parse", "good").decode().strip(), argv)
+                matrix.run_setup(argv)
+            self.assertEqual(len(info["all_tags"]), 2)
+            self.assertTrue(cases["mega_p6030_cold_bisect"].cold)
+            self.assertTrue(matrix._matches_filter(cases["mega_p1450_repo_structure"], {"w15-p6"}))
+            before = _git(git, repo, "show-ref")
+            merged = cases["mega_p1400_for_each_ref_merged"]
+            private = merged.prepare_trial(root)
+            for prefix, count in (("", 10000), ("no_", 0)):
+                case = cases[f"mega_p1400_for_each_ref_{prefix}merged"]
+                self.assertTrue(matrix._matches_filter(case, {"w15-p1"}))
+                out = matrix.run_setup(case.build_args(git, private)).stdout
+                self.assertEqual(count, out.count(b"refs/heads/bench-"))
+            self.assertEqual(before, _git(git, repo, "show-ref"))
+
     def test_wave13_and_wave14_cases_filter_and_run_with_only(self):
         git_bin = shutil.which("git")
         self.assertIsNotNone(git_bin, "git must be installed")
@@ -513,6 +542,7 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
             )
             self.assertGreaterEqual(len(mega_card["wave13"]), 5)
             self.assertGreaterEqual(len(mega_card["wave14"]), 10)
+            self.assertIn("mega_p4211_line_full", {r["case_id"] for r in mega_card["wave15"]})
             self.assertEqual(0, mega_card["errors_or_mismatches"], msg=mega_card["rows"])
             md = (mega_out / "perf-matrix-scorecard.md").read_text(encoding="utf-8")
             self.assertIn("Wave 13 Tracker", md)
@@ -528,7 +558,7 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                     "smoke",
                     "--quick",
                     "--only",
-                    "cat-sorted,packed-delete,alternate-batch,mega-renames,go-two,mac-ere",
+                    "cat-sorted,packed-delete,alternate-batch,mega-renames,go-two,mac-ere,reflog-raw,status-flat",
                     "--git",
                     git_bin,
                     "--rgit",
@@ -549,6 +579,8 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                 "syn_p1006_alternate_batch",
                 "syn_p3400_mega_renames",
                 "syn_p7820_mac_ere",
+                "syn_p1400_reflog_raw",
+                "syn_p0002_status_flat_10k",
             ):
                 self.assertIn(required, syn_ids, msg=syn_ids)
             self.assertTrue(any(cid.startswith("syn_p8020_go_two_") for cid in syn_ids))

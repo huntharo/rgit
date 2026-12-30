@@ -417,6 +417,7 @@ class BenchCase:
     hash_stdout: bool = True
     mutating: bool = False
     wave_tag: Optional[str] = None
+    cold: bool = False
     scale_group: Optional[str] = None
     scale_n: Optional[int] = None
     env_extra: Optional[Dict[str, str]] = None
@@ -450,6 +451,10 @@ def run_bench_case(
     try:
         for label, binary in (("git", git_bin), ("rgit", rgit_bin)):
             trial_results: List[Dict[str, Any]] = []
+            # First invocation only. Never flush the host's shared page cache.
+            if case.cold:
+                warmup = 0
+                samples = 1
             total_iters = (0 if case.mutating else warmup) + samples
             for idx in range(total_iters):
                 trial_dir = fixture_dir
@@ -793,23 +798,20 @@ def discover_mega_repo(
             merge_oid, p1, p2 = parts[0], parts[1], parts[2]
             break
 
-    # Pick a tag ~500-5000 commits back (or HEAD~200 fallback).
-    tags = (
-        run_setup(
-            [
-                git_bin,
-                "-C",
-                str(repo),
-                "for-each-ref",
-                "--sort=-creatordate",
-                "--count=30",
-                "--format=%(refname:short)",
-                "refs/tags/",
-            ]
-        )
-        .stdout.decode()
-        .splitlines()
-    )
+    # Filter before sampling: e.g. Linux v2.6.11 peels to a tree.
+    rows = run_setup([
+        git_bin, "-C", str(repo), "for-each-ref", "--sort=-creatordate",
+        "--format=%(objecttype)%09%(*objecttype)%09%(objectname)%09%(refname)%09%(refname:short)",
+        "refs/heads/", "refs/tags/",
+    ]).stdout.splitlines()
+    commits = []
+    for row in rows:
+        kind, peeled, oid, name, short = row.split(b"\t")
+        if b"commit" in (kind, peeled):
+            commits.append((oid.decode(), name.startswith(b"refs/tags/"), os.fsdecode(short)))
+    tags = [short for _, tag, short in commits if tag]
+    all_tags = [oid for oid, tag, _ in commits if tag]
+    tips = [oid for oid, _, _ in commits[:16]]
     base_ref = tags[min(5, len(tags) - 1)] if tags else "HEAD~50"
 
     # Pick a known active file (`init/main.c` on Linux, else first tracked text file).
@@ -849,24 +851,6 @@ def discover_mega_repo(
     largest_idx = idxs[0] if idxs else None
     has_bitmap = bool(list(pack_dir.glob("*.bitmap")))
 
-    # Collect up to 16 recent tips for `merge-base --independent`.
-    tips = (
-        run_setup(
-            [
-                git_bin,
-                "-C",
-                str(repo),
-                "for-each-ref",
-                "--sort=-committerdate",
-                "--count=16",
-                "--format=%(objectname)",
-                "refs/heads/",
-                "refs/tags/",
-            ]
-        )
-        .stdout.decode()
-        .splitlines()
-    )
     if len(tips) < 2 and p1 and p2:
         tips = [p1, p2]
 
@@ -890,20 +874,6 @@ def discover_mega_repo(
     gpu_dir = "drivers/gpu/" if has_tree_path("drivers/gpu") else f"{top_dir}/" if top_dir != "." else "."
     tools_dir = "tools" if has_tree_path("tools") else top_dir
 
-    all_tags = (
-        run_setup(
-            [
-                git_bin,
-                "-C",
-                str(repo),
-                "for-each-ref",
-                "--format=%(objectname)",
-                "refs/tags/",
-            ]
-        )
-        .stdout.decode()
-        .splitlines()
-    )
     if len(all_tags) < 2:
         all_tags = list(tips)
 
@@ -936,6 +906,9 @@ def discover_mega_repo(
 
     return {
         "head": head,
+        "repo": repo,
+        "combined_range": "v3.10..v3.11" if {"v3.10", "v3.11"}.issubset(tags) else bisect_range,
+        "linux_rename": "v5.4" in tags and has_tree_path("drivers/hwmon"),
         "merge_oid": merge_oid,
         "p1": p1,
         "p2": p2,
@@ -968,6 +941,79 @@ def build_mega_repo_cases(
     hot_path = info["hot_path"]
     top_dir = info["top_dir"]
     oids_path = info["oids_path"]
+
+    def prep_merged(tmp: Path) -> Path:
+        # Local clone retains pack indexes and commit graphs, but owns its refs.
+        d = tmp / "merged.git"
+        run_setup([git_bin, "clone", "--bare", "--local", "-q", str(info["repo"]), str(d)])
+        git = [git_bin, "-C", str(d)]
+        run_setup([*git, "commit-graph", "write", "--reachable"])
+        root = run_setup([*git, "rev-list", "--max-parents=0", "HEAD"]).stdout.splitlines()[0]
+        run_setup([*git, "update-ref", "--stdin"], stdin_bytes=b"".join(
+            f"create refs/heads/bench-{i} ".encode() + root + b"\n" for i in range(1, 10001)
+        ))
+        return d
+
+    for flag in ("merged", "no-merged"):
+        cases.append(BenchCase(
+            case_id="mega_p1400_for_each_ref_" + flag.replace("-", "_"),
+            upstream="p1400", subsystem="refs", wave_tag="W15-P1",
+            description=f"for-each-ref --{flag} HEAD (10k root refs)",
+            build_args=lambda b, d, f=flag: [b, "-C", str(d), "for-each-ref", "--" + f, "HEAD"],
+            prepare_trial=prep_merged,
+        ))
+
+    cases.extend([
+        BenchCase(
+            case_id="mega_p6030_cold_bisect", upstream="p6030", subsystem="dag",
+            wave_tag="W15-P7", cold=True,
+            description=f"rev-list --bisect {info['bisect_range']} (first call, no warmup)",
+            build_args=lambda b, d: [b, "-C", str(d), "rev-list", "--bisect", info["bisect_range"]],
+        ),
+        BenchCase(
+            case_id="mega_p4205_combined_range", upstream="p4205", subsystem="log_grep",
+            wave_tag="W15-P7", description=f"log -c --merges {info['combined_range']}",
+            build_args=lambda b, d: [b, "-C", str(d), "log", "--raw", "--no-abbrev",
+                                     "--no-renames", "-c", "--merges", info["combined_range"]],
+        ),
+        BenchCase(
+            case_id="mega_p7820_mac_ere_aws", upstream="p7820", subsystem="log_grep",
+            wave_tag="W15-A", description="grep -E with AWS-style escaped punctuation",
+            build_args=lambda b, d: [b, "-C", str(d), "grep", "-E",
+                r"""(AWS[_\-]ACCESS_KEY_ID\s*=\s*['"]?[A-Z0-9]{16}|aws\-secret\-key\s*[:=]\s*['"]?[A-Za-z0-9/\+=]{40})""",
+                "HEAD"],
+            expected_rcs=(0, 1),
+        ),
+    ])
+
+    if info["linux_rename"]:
+        def prep_rename(tmp: Path) -> Path:
+            d = tmp / "linux"
+            run_setup([git_bin, "clone", "-q", "--shared", "--no-checkout", str(info["repo"]), str(d)])
+            git = [git_bin, "-C", str(d)]
+            run_setup([*git, "checkout", "-q", "-b", "hwmon-updates", "v5.4"])
+            for name in ("Kconfig", "Makefile"):
+                path = "drivers/hwmon/" + name
+                with (d / path).open("ab") as f:
+                    f.write(b"\n# Wave 15 update\n")
+                run_setup([*git, "commit", "-qm", "update " + name, "--", path])
+            run_setup([*git, "checkout", "-q", "-b", "rename-upstream", "v5.4"])
+            run_setup([*git, "mv", "drivers", "pilots"])
+            run_setup([*git, "commit", "-qm", "rename drivers"])
+            return d
+
+        cases.append(BenchCase(
+            case_id="mega_p3400_mega_renames", upstream="p3400", subsystem="merge_diff",
+            wave_tag="W15-P4", description="Linux v5.4 rebase across drivers to pilots rename",
+            build_args=lambda b, d: [b, "-C", str(d), "rebase", "--merge", "--onto",
+                                     "HEAD", "v5.4", "hwmon-updates"],
+            mutating=True, prepare_trial=prep_rename, check_stdout_parity=False,
+            verify_trial=lambda d: not (d / "drivers").exists() and all(
+                run_setup([git_bin, "-C", str(d), "show", "HEAD:pilots/hwmon/" + name],
+                          check=False).stdout.endswith(b"# Wave 15 update\n")
+                for name in ("Kconfig", "Makefile")
+            ),
+        ))
 
     # 1. DAG / rev-list / merge-base / commit-graph
     cases.extend(
@@ -1872,6 +1918,25 @@ def run_synthetic_worktree_group(
             prepare_trial=lambda tmp, s=repo: _prep_bulk_new(_copy_repo(s, tmp), 200),
         ),
     ]
+    cases.append(BenchCase(
+        case_id="syn_p1400_reflog_raw", upstream="p1400", subsystem="refs", wave_tag="W15-B",
+        description="reflog show --date=raw HEAD",
+        build_args=lambda b, d: [b, "-C", str(d), "reflog", "show", "--date=raw", "HEAD"],
+    ))
+    flat = root / "flat"
+    flat_case = BenchCase(
+        case_id="syn_p0002_status_flat_10k", upstream="p0002", subsystem="worktree",
+        wave_tag="W15-P7", description="status --porcelain=v1 (10k files in one directory)",
+        build_args=lambda b, d: [b, "-C", str(flat), "status", "--porcelain=v1"],
+    )
+    if _matches_filter(flat_case, only_filter):
+        run_setup([git_bin, "init", "-q", "-b", "main", str(flat)])
+        for i in range(10000):
+            (flat / f"f{i:05d}").write_bytes(b"flat\n")
+        run_setup([git_bin, "-C", str(flat), "add", "."])
+        run_setup([git_bin, "-C", str(flat), "commit", "-qm", "flat"])
+        cases.append(flat_case)
+
     _run_filtered_cases(
         cases,
         fixture_name="syn-worktree",
@@ -2772,6 +2837,16 @@ def run_synthetic_dag_ladder(
     shutil.rmtree(root, ignore_errors=True)
 
 
+# Reuse older fixtures without changing historical tracker membership.
+WAVE15 = {
+    "mega_p4211_line_full": "W15-P2",
+    "syn_p5326_midx_write_bitmap": "W15-P3",
+    "mega_p1450_repo_structure": "W15-P6",
+    "mega_p6011_all_tags": "W15-E",
+    "mega_p6011_merge_base_independent": "W15-E",
+}
+
+
 def _matches_filter(case: BenchCase, only_filter: Optional[set[str]]) -> bool:
     if not only_filter:
         return True
@@ -2781,6 +2856,8 @@ def _matches_filter(case: BenchCase, only_filter: Optional[set[str]]) -> bool:
         tokens.add(wt)
         if "-" in wt:
             tokens.add(wt.split("-", 1)[0])
+    if case.case_id in WAVE15:
+        tokens.update(("w15", WAVE15[case.case_id].lower()))
     cid_norm = case.case_id.lower().replace("_", "-")
     for want in only_filter:
         want_norm = want.replace("_", "-")
@@ -2913,6 +2990,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
     wave11_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W11")]
     wave13_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W13")]
     wave14_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W14")]
+    wave15_rows = [r for r in rows if r["case_id"] in WAVE15 or (r.get("wave_tag") or "").startswith("W15")]
     errors = [r for r in rows if r["status"] != "ok" or r["parity"] in ("rc_mismatch", "stdout_mismatch")]
     ladders = compute_scaling_ladders(rows)
 
@@ -2945,6 +3023,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         "wave11": wave11_rows,
         "wave13": wave13_rows,
         "wave14": wave14_rows,
+        "wave15": wave15_rows,
         "scaling_ladders": ladders,
         "rows": rows,
     }
@@ -2966,6 +3045,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         ("Wave 11 Tracker (`W11-P1`–`W11-P4`)", wave11_rows),
         ("Wave 13 Tracker (`W13`)", wave13_rows),
         ("Wave 14 Tracker (`W14`)", wave14_rows),
+        ("Wave 15 Tracker (`W15`)", wave15_rows),
     ):
         if wrows:
             md += [
