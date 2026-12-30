@@ -688,6 +688,33 @@ fn git_preserves_paused_rgit_locks() -> Result {
 }
 
 #[test]
+fn symbolic_ref_observes_reftable_timeout() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    if !git_command(root)
+        .args(["init", "-q", "--ref-format=reftable"])
+        .output()?
+        .status
+        .success()
+    {
+        eprintln!("SKIP: Git lacks reftable");
+        return Ok(());
+    }
+    c(root, &["config", "reftable.lockTimeout", "1400"])?;
+    let holder = Holder::start(root, TABLE)?;
+    let start = Instant::now();
+    refused(
+        &root.join(".git").join(TABLE),
+        &mut command(root, &["symbolic-ref", "HEAD", "refs/heads/topic"]),
+    )?;
+    assert!(start.elapsed() >= Duration::from_millis(1400));
+    holder.release()?;
+    rust(root, &["symbolic-ref", "HEAD", "refs/heads/topic"])?;
+    assert_eq!(c(root, &["symbolic-ref", "HEAD"])?, b"refs/heads/topic\n");
+    Ok(())
+}
+
+#[test]
 fn files_and_packed_ref_timeouts() -> Result {
     for (name, key) in [
         (MAIN, "core.filesRefLockTimeout"),

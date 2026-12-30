@@ -76,12 +76,21 @@ pub struct FetchPackOutcome {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ServerTransferWorkCounters {
+    /// Tags peeled from object data during local advertisement.
+    pub tag_peels: usize,
+    /// Objects read by the filtered pack walk, including explicit wants.
+    pub filtered_reads: usize,
+    /// Receiver membership checks on the incremental sender path.
+    pub delta_probes: usize,
     pub fetch_pack_ref_scans: usize,
     pub upload_advertised_refs: usize,
     pub upload_ls_refs_steps: usize,
 }
 
 thread_local! {
+    static TAG_PEELS: Cell<usize> = const { Cell::new(0) };
+    static FILTERED_READS: Cell<usize> = const { Cell::new(0) };
+    static DELTA_PROBES: Cell<usize> = const { Cell::new(0) };
     static FETCH_PACK_REF_SCANS: Cell<usize> = const { Cell::new(0) };
     static UPLOAD_ADVERTISED_REFS: Cell<usize> = const { Cell::new(0) };
     static UPLOAD_LS_REFS_STEPS: Cell<usize> = const { Cell::new(0) };
@@ -89,6 +98,9 @@ thread_local! {
 
 #[doc(hidden)]
 pub fn reset_server_transfer_work_counters() {
+    TAG_PEELS.set(0);
+    FILTERED_READS.set(0);
+    DELTA_PROBES.set(0);
     FETCH_PACK_REF_SCANS.set(0);
     UPLOAD_ADVERTISED_REFS.set(0);
     UPLOAD_LS_REFS_STEPS.set(0);
@@ -97,10 +109,25 @@ pub fn reset_server_transfer_work_counters() {
 #[doc(hidden)]
 pub fn server_transfer_work_counters() -> ServerTransferWorkCounters {
     ServerTransferWorkCounters {
+        tag_peels: TAG_PEELS.get(),
+        filtered_reads: FILTERED_READS.get(),
+        delta_probes: DELTA_PROBES.get(),
         fetch_pack_ref_scans: FETCH_PACK_REF_SCANS.get(),
         upload_advertised_refs: UPLOAD_ADVERTISED_REFS.get(),
         upload_ls_refs_steps: UPLOAD_LS_REFS_STEPS.get(),
     }
+}
+
+pub(super) fn bump_tag_peels() {
+    TAG_PEELS.set(TAG_PEELS.get() + 1);
+}
+
+pub(super) fn bump_filtered_reads() {
+    FILTERED_READS.set(FILTERED_READS.get() + 1);
+}
+
+pub(super) fn bump_delta_probes() {
+    DELTA_PROBES.set(DELTA_PROBES.get() + 1);
 }
 
 pub(super) fn bump_upload_advertised_refs(n: usize) {

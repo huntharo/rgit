@@ -1068,7 +1068,11 @@ pub(crate) fn encode_incremental_bitmap(
     let mut links_cache: BTreeMap<Oid, Vec<Oid>> = BTreeMap::new();
     let mut edges = 0usize;
     for &id in &layer.oids {
-        let object = read.read(id)?;
+        let object = match read.read(id) {
+            Ok(object) => object,
+            Err(Error::MissingObject(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         let kind_slot = match object.kind {
             ObjectKind::Commit => 0,
             ObjectKind::Tree => 1,
@@ -1094,7 +1098,11 @@ pub(crate) fn encode_incremental_bitmap(
 
     let mut selected = BTreeSet::new();
     for root in roots {
-        let (commit, _) = read.peel(*root, None)?;
+        let (commit, _) = match read.peel(*root, None) {
+            Ok(peeled) => peeled,
+            Err(Error::MissingObject(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         if let Ok(local_row) = layer.oids.binary_search(&commit) {
             let bit = oid_to_bit[&commit];
             if types[0].has(bit) {
@@ -1133,7 +1141,11 @@ pub(crate) fn encode_incremental_bitmap(
             if let Some(children) = links_cache.get(&oid) {
                 pending.extend(children.iter().copied());
             } else {
-                let object = read.read(oid)?;
+                let object = match read.read(oid) {
+                    Ok(object) => object,
+                    Err(Error::MissingObject(_)) => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
                 let children = crate::transport::object_links(hash, &object)
                     .map_err(|err| crate::Error::Other(Box::new(err)))?;
                 let mut child_ids = Vec::with_capacity(children.len());

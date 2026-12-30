@@ -497,12 +497,40 @@ impl Repository {
         Ok(Some(full))
     }
 
+    pub(crate) fn no_table_replacements(
+        &self,
+        tables: &crate::reftable::scan::RefTables,
+    ) -> Result<bool, Error> {
+        // Defer to the ordinary path for custom non-directory prefixes,
+        // disabled replacement processing or malformed configuration.
+        if !matches!(
+            self.config().boolean(b"core", b"usereplacerefs"),
+            Ok(None | Some(true))
+        ) {
+            return Ok(false);
+        }
+        let Ok(base) = crate::replace::base() else {
+            return Ok(false);
+        };
+        Ok(base.ends_with(b"/")
+            && tables
+                .first_live_under(&base)
+                .map_err(table_error)?
+                .is_none())
+    }
+
     /// For a single HEAD lookup, defer loading packed refs until a
     /// symbolic target is missing from loose storage. With no initial
     /// packed metadata, replaced_packed loads even an existing snapshot.
     pub(crate) fn head_view(&self) -> Result<RefView<'_>, Error> {
-        if self.format().reftable {
-            return self.open_ref_view();
+        if let Some(stack) = self.transport_reftable()? {
+            return Ok(RefView {
+                table: Some(TableRefs {
+                    tables: stack.ref_tables().map_err(table_error)?,
+                    rows: OnceCell::new(),
+                }),
+                ..self.unread_view()
+            });
         }
         crate::write::failpoint("inspect.refs-snapshot")?;
         Ok(self.unread_view())
@@ -511,6 +539,7 @@ impl Repository {
     fn unread_view(&self) -> RefView<'_> {
         RefView {
             repo: self,
+            limit: None,
             prefixes: None,
             packed: PackedRefs::empty(self.format().hash),
             listed: OnceCell::new(),
@@ -530,7 +559,7 @@ impl Repository {
     /// reads the whole file only if something lists its names.
     pub(crate) fn lookup_view(&self) -> Result<RefView<'_>, Error> {
         if self.format().reftable {
-            return self.open_ref_view();
+            return self.head_view();
         }
         let packed_meta = self.shared().lstat(b"packed-refs")?;
         let packed = PackedRefs::open_in(self.shared(), self.format().hash)?;
@@ -576,6 +605,15 @@ impl Repository {
 
     /// Resolve object IDs and refs, with bounded ancestry and peeling suffixes.
     pub fn resolve(&self, revision: &[u8]) -> Result<Oid, Error> {
+        if self.format().reftable {
+            let refs = self.lookup_view()?;
+            let db = if refs.no_table_replacements()? {
+                self.raw_object_database()?
+            } else {
+                self.object_database()?
+            };
+            return self.resolve_with_refs(revision, &refs, &mut ReadSession::new(&db));
+        }
         let db = self.object_database()?;
         self.resolve_with(revision, &mut ReadSession::new(&db))
     }
@@ -789,6 +827,7 @@ struct TableRefs {
 
 pub(crate) struct RefView<'a> {
     repo: &'a Repository,
+    limit: Option<usize>,
     /// Names the view lists: every name, or those starting with one of
     /// these. Lookups by full name are never limited.
     prefixes: Option<Vec<Vec<u8>>>,
@@ -818,6 +857,14 @@ impl<'a> RefView<'a> {
         repo: &'a Repository,
         prefixes: Option<Vec<Vec<u8>>>,
     ) -> Result<Self, Error> {
+        Self::open_limited(repo, prefixes, None)
+    }
+
+    pub(crate) fn open_limited(
+        repo: &'a Repository,
+        prefixes: Option<Vec<Vec<u8>>>,
+        limit: Option<usize>,
+    ) -> Result<Self, Error> {
         let kind = repo.format().hash;
         // Drop repeats and names already covered by a shorter prefix.
         let prefixes = prefixes.map(|mut prefixes| {
@@ -828,6 +875,7 @@ impl<'a> RefView<'a> {
         if let Some(stack) = repo.transport_reftable()? {
             let view = Self {
                 repo,
+                limit,
                 packed: PackedRefs::empty(kind),
                 listed: OnceCell::new(),
                 packed_meta: None,
@@ -843,7 +891,7 @@ impl<'a> RefView<'a> {
             return Ok(view);
         }
         let packed_meta = repo.shared().lstat(b"packed-refs")?;
-        let packed = if prefixes.is_some() {
+        let packed = if prefixes.is_some() || limit.is_some() {
             PackedRefs::open_in(repo.shared(), kind)?
         } else {
             match read_optional(repo.shared(), b"packed-refs", PACKED_REFS_LIMIT)? {
@@ -853,6 +901,7 @@ impl<'a> RefView<'a> {
         };
         let view = Self {
             repo,
+            limit,
             packed,
             listed: OnceCell::new(),
             packed_meta,
@@ -861,7 +910,9 @@ impl<'a> RefView<'a> {
             table: None,
             prefixes,
         };
-        view.listed_packed()?;
+        if limit.is_none() {
+            view.listed_packed()?;
+        }
         crate::write::failpoint("inspect.refs-snapshot")?;
         Ok(view)
     }
@@ -875,6 +926,15 @@ impl<'a> RefView<'a> {
             }
         }
         Ok(self.listed.get().unwrap_or(&self.packed))
+    }
+
+    /// Point lookup for the replacement namespace on this same immutable
+    /// snapshot. An independent full listing would defeat a bounded query.
+    pub(crate) fn no_table_replacements(&self) -> Result<bool, Error> {
+        let Some(table) = &self.table else {
+            return Ok(false);
+        };
+        self.repo.no_table_replacements(&table.tables)
     }
 
     fn owned_prefixes(&self) -> Vec<Vec<u8>> {
@@ -901,10 +961,12 @@ impl<'a> RefView<'a> {
             return Ok(None);
         };
         if table.rows.get().is_none() {
-            let rows = table
-                .tables
-                .rows(&self.listed_prefixes())
-                .map_err(table_error)?;
+            let rows = if let Some(limit) = self.limit {
+                table.tables.first_rows(limit)
+            } else {
+                table.tables.rows(&self.listed_prefixes())
+            }
+            .map_err(table_error)?;
             for (name, value) in rows.iter() {
                 if packed::check_name(name).is_err() {
                     validate_stored_name(name)?;
@@ -1027,6 +1089,13 @@ impl<'a> RefView<'a> {
         }
         // Directory enumeration already tells which names can have loose
         // overrides. Only those names need filesystem resolution.
+        // Even if every loose name hides a packed row and cannot
+        // resolve, enough unshadowed rows remain for the requested page.
+        if let Some(limit) = self.limit
+            && let Some(rows) = self.packed.first_rows(limit.saturating_add(loose.len()))?
+        {
+            let _ = self.listed.set(rows);
+        }
         let packed = self.listed_packed()?;
         let mut loose = loose.into_iter().peekable();
         for prefix in self.listed_prefixes() {
@@ -1053,9 +1122,14 @@ impl<'a> RefView<'a> {
     ) -> Result<(Vec<Listed<'_>>, RefDefects), Error> {
         let mut invalid = Vec::new();
         let mut defects = Vec::new();
-        let packed = self.listed_packed()?;
-        let mut result = Vec::with_capacity(packed.len());
+        let mut result = Vec::with_capacity(match self.limit {
+            Some(n) => n.min(4096),
+            None => self.listed_packed()?.len(),
+        });
         self.names(include_root, Some(&mut invalid), |name, known| {
+            if self.limit == Some(result.len()) {
+                return Ok(());
+            }
             let resolved = match known {
                 Some(target) => Ok(Some(target)),
                 None => {
@@ -1660,6 +1734,13 @@ mod prefix_tests {
         for count in [1_000, 4_000, 16_000] {
             write(count, "a")?;
             let repo = Repository::discover(work.path())?;
+            packed::VISITED.set(0);
+            let page = RefView::open_limited(&repo, None, Some(100))?;
+            let (listed, defects) = page.list(false, &mut BTreeMap::new())?;
+            assert!(defects.is_empty());
+            assert_eq!(listed.len(), 100);
+            assert_eq!(listed[99].name.as_ref(), b"refs/heads/b000099");
+            assert_eq!(packed::VISITED.get(), 60 * 100);
             let view = repo.lookup_view()?;
             packed::VISITED.set(0);
             assert!(view.value(b"refs/heads/b000500")?.is_some());

@@ -85,7 +85,7 @@ pub(super) fn gc(
     guard: GcGuards<'_>,
 ) -> Result<(), Error> {
     let repo = storage.repo;
-    storage.mutation_policy()?;
+    storage.pack_policy(true)?;
     storage.deletion_policy(true)?;
     let _ = resolve_repack_planner_policy(repo)?;
     let _ = resolve_planner_config(repo)?;
@@ -170,6 +170,15 @@ pub(super) fn gc(
         .retain(|id| input.is_packed(&id.oid()));
     // Check the original roots before expiring anything, including linked
     // worktrees and entries that may need to be opened from a sparse index.
+    let promisor_present = if input.has_promisor_packs() {
+        let closure = input.promisor_closure(storage, &shallow)?;
+        for (oid, kind) in closure.absent {
+            packed.links.entry(oid).or_insert((kind, Some(Vec::new())));
+        }
+        Some(closure.present)
+    } else {
+        None
+    };
     let reachable = storage.closure(
         storage.roots()?,
         &shallow,
@@ -214,6 +223,7 @@ pub(super) fn gc(
                 keep: keep.as_deref(),
                 aggressive: options.aggressive,
                 known_links: Some(crate::store::bitmap::Known::Reachable(&reachable.links)),
+                promisor_present: promisor_present.as_ref(),
                 ..PackStrategy::default()
             },
             true,
@@ -250,6 +260,7 @@ pub(super) fn gc(
                 keep: keep.as_deref(),
                 aggressive: options.aggressive,
                 known_links: Some(crate::store::bitmap::Known::Reachable(&reachable.links)),
+                promisor_present: promisor_present.as_ref(),
                 ..PackStrategy::default()
             },
             |id| reachable.links.contains_key(&id) || expired.contains(&id),
@@ -268,9 +279,117 @@ pub(super) fn gc(
     }
     if graph {
         guard.confirm_ownership()?;
-        super::commit_graph::write(storage, reachable.commits, &Default::default())?;
+        if promisor_present.is_some() {
+            write_promisor_commit_graph(storage, &shallow, reachable.commits)?;
+        } else {
+            super::commit_graph::write(storage, reachable.commits, &Default::default())?;
+        }
     }
     Ok(())
+}
+
+/// Write a single commit-graph covering all locally present reachable commits
+/// in a repository with `.promisor` packs, without triggering any lazy fetch.
+fn write_promisor_commit_graph(
+    storage: &Storage<'_>,
+    shallow: &BTreeSet<rgit_kernel::oid::Oid>,
+    mut cached: super::commit_graph::CommitCache,
+) -> Result<(), Error> {
+    if !shallow.is_empty() || !crate::replace::for_reads(&storage.repo.inner)?.is_empty() {
+        return Ok(());
+    }
+    let v2 = match storage.repo.config_value("commitGraph.generationVersion") {
+        None | Some(b"2") => true,
+        Some(b"1") => false,
+        Some(_) => {
+            return Err(Error::UnsupportedCapability(
+                "commitGraph.generationVersion other than 1 or 2",
+            ));
+        }
+    };
+    let single = crate::store::read_optional(
+        &storage.objects,
+        crate::store::commit_graph::GRAPH,
+        crate::store::commit_graph::MAX_FILE,
+    )?;
+    if crate::store::read_optional(
+        &storage.objects,
+        crate::store::commit_graph::CHAIN,
+        128 * crate::store::commit_graph::MAX_LAYERS,
+    )?
+    .is_some()
+    {
+        return Ok(());
+    }
+    let mut read = ReadSession::new(&storage.db);
+    read.long_walk = true;
+    let mut pending = Vec::new();
+    for (tip, expected) in storage.refs()? {
+        let (id, object) = match read.peel(tip, None) {
+            Ok(peeled) => peeled,
+            Err(crate::store::Error::MissingObject(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        super::expect_kind(expected, object.kind)?;
+        if object.kind == rgit_kernel::oid::ObjectKind::Commit {
+            cached
+                .entry(id)
+                .or_insert_with(|| super::commit_graph::decode_commit(id, &object));
+            pending.push(id);
+        }
+    }
+    let mut commits = std::collections::BTreeMap::new();
+    while let Some(id) = pending.pop() {
+        if commits.contains_key(&id) {
+            continue;
+        }
+        let commit = match cached.remove(&id) {
+            Some(result) => result?,
+            None => match read.read(id) {
+                Ok(object) => {
+                    if object.kind != rgit_kernel::oid::ObjectKind::Commit {
+                        return Err(Error::UnexpectedKind {
+                            expected: crate::ObjectKind::Commit,
+                            actual: object.kind.into(),
+                        });
+                    }
+                    super::commit_graph::decode_commit(id, &object)?
+                }
+                Err(crate::store::Error::MissingObject(_)) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            },
+        };
+        for &parent in &commit.parents {
+            if !commits.contains_key(&parent) {
+                pending.push(parent);
+            }
+        }
+        commits.insert(id, commit);
+        if commits.len() > super::MAX_OBJECTS {
+            return Err(crate::store::Error::Limit("commit-graph size").into());
+        }
+    }
+    if commits.is_empty() {
+        return Ok(());
+    }
+    let commits: Vec<_> = commits.into_values().collect();
+    let bytes = crate::store::commit_graph::Graph::default().encode_layer(
+        storage.hash,
+        &commits,
+        v2,
+        None,
+    )?;
+    storage.objects.mkdir(b"info")?;
+    storage
+        .objects
+        .sync_component(crate::fsx::FsyncComponent::CommitGraph)?;
+    super::publish(
+        &storage.objects,
+        crate::store::commit_graph::GRAPH,
+        single.as_deref(),
+        &bytes,
+        "maintenance.graph-before-publish",
+    )
 }
 
 /// Detect stale commit-graph entries referenced by unexpired unreachable

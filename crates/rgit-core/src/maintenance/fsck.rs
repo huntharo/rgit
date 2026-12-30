@@ -900,6 +900,31 @@ impl Repository {
                 }
             }
         }
+        // Compute the transitive closure of objects promised by `.promisor`
+        // packs before checking peeled refs or reachability: a lazily-fetched
+        // loose tree (e.g. in a `--filter=tree:0` clone) whose ancestor lives
+        // in a `.promisor` pack may legitimately reference absent subtrees or
+        // blobs, while a non-promised local object referencing an unrelated
+        // absent object must still fail fsck.
+        if !absent.is_empty() {
+            let mut promisor_pending = VecDeque::new();
+            for (id, state) in scan.select(|state| state.has(State::PROMISOR))? {
+                if !scan.set(id, State::PROMISED)?.has(State::PROMISED)
+                    && state.has(State::WALKABLE)
+                {
+                    promisor_pending.push_back(id);
+                }
+            }
+            while let Some(id) = promisor_pending.pop_front() {
+                let (_, links) = reload_links(&mut reader, id, &shallow)?;
+                for (target, _) in links {
+                    let old = scan.set(target, State::PROMISED)?;
+                    if !old.has(State::PROMISED) && old.has(State::WALKABLE) {
+                        promisor_pending.push_back(target);
+                    }
+                }
+            }
+        }
         // Verify cached peeled IDs independently of connectivity.
         if !options.connectivity_only && report.status & 1 == 0 {
             for reference in self.inner.reference_names_and_ids().unwrap_or_default() {
@@ -907,7 +932,11 @@ impl Repository {
                     match reader.peel(reference.oid, None) {
                         Ok((actual, _)) if actual == peeled && actual != reference.oid => {}
                         Ok(_) => report.error(8, store_corrupt("incorrect peeled reference ID")),
-                        Err(store::Error::MissingObject(oid)) => report.missing(None, oid),
+                        Err(store::Error::MissingObject(oid)) => {
+                            if !scan.get(oid).has(State::PROMISED) {
+                                report.missing(None, oid);
+                            }
+                        }
                         Err(error) => report.error(8, error.into()),
                     }
                 }
@@ -959,9 +988,7 @@ impl Repository {
                 if !discover(scan, target, &mut pending)? || !absent.contains(&target) {
                     continue;
                 }
-                if scan.get(id).has(State::PROMISOR) {
-                    scan.set(target, State::PROMISED)?;
-                } else {
+                if !scan.get(target).has(State::PROMISED) {
                     report.broken.push(BrokenLink {
                         from: (kind.into(), key),
                         to: (Some(expected.into()), target.into()),

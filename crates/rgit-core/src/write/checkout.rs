@@ -506,11 +506,13 @@ impl LocalRepository {
         let orphan = request.is_orphan();
         let journaled = allow_revision || orphan || options.merge;
         let destination = self.destination(request, allow_revision, options)?;
+        let snapshot = IndexSnapshot::read(&self.git)?;
+        let missing_index = snapshot.bytes().is_none();
         let detached_same = matches!(
             (&old, &destination.head),
             (Head::Detached(old), Head::Detached(new)) if old == new
         );
-        if detached_same && !force {
+        if detached_same && !force && !missing_index {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if receive.is_none()
                 && let Ok(Some(donors)) = super::cow::Donors::discover(self, wt, true)
@@ -532,39 +534,55 @@ impl LocalRepository {
                 self.require_unused(name, old == destination.head)?;
             }
         }
-        let snapshot = IndexSnapshot::read(&self.git)?;
         let mut input = snapshot.decode_for_projection(self, sparse.is_some())?;
         let db = self.store.object_database()?;
-        // Look at the files while this thread reads trees.
-        let io = crate::fsx::current_io_scope();
-        let judge = || super::index::stale_entries(&input, (wt, &self.store));
-        let (stale, trees) = std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
-                let _guard = crate::fsx::enter_io_scope(io);
-                judge()
-            });
-            let trees = (|| {
-                let mut source = Tree::new();
-                for entry in input
-                    .entries
-                    .iter()
-                    .map(crate::inspection::StoredEntry::kernel_entry)
-                {
-                    // Ordinary branch changes carry unchanged index rows
-                    // verbatim. The other projections have stricter rules.
-                    if receive.is_some() || options.merge || orphan || force || sparse.is_some() {
-                        check_checkout_entry(&entry, sparse.is_some(), true)?;
-                    }
-                    if entry.stage != 0 && !force {
-                        return Err(Error::UnmergedIndex);
-                    }
-                    source
-                        .entry(entry.path.to_vec())
-                        .or_insert_with(|| index_leaf(&entry));
+        // Fast initial checkout into a cone sparse-index repository (e.g.
+        // `clone --no-checkout` -> `sparse-checkout init --cone --sparse-index`
+        // -> `sparse-checkout set <dir>` -> `checkout HEAD`): walk only the
+        // selected cone and its parents without expanding untouched subtrees.
+        let mut initial_sparse_entries = None;
+        let (source, old_tree, target, directories) = if missing_index
+            && !options.merge
+            && let Some(sparse_ref) = sparse.as_ref().filter(|s| s.is_sparse_index())
+        {
+            let mut reader = crate::store::odb::ReadSession::new(&db);
+            let (visible_target, sparse_entries) = if let Some(commit_id) = destination.tree {
+                let (tree_id, _) = db.peel(commit_id, ObjectKind::Tree)?;
+                sparse_ref.walk_sparse_tree(self, &mut reader, wt, tree_id, self.hash())?
+            } else {
+                (Tree::new(), Vec::new())
+            };
+            initial_sparse_entries = Some(sparse_entries);
+            (Tree::new(), Tree::new(), visible_target, BTreeMap::new())
+        } else {
+            let mut source = Tree::new();
+            for entry in input
+                .entries
+                .iter()
+                .map(crate::inspection::StoredEntry::kernel_entry)
+            {
+                // Ordinary branch changes carry unchanged index rows
+                // verbatim. The other projections have stricter rules.
+                if receive.is_some() || options.merge || orphan || force || sparse.is_some() {
+                    check_checkout_entry(&entry, sparse.is_some(), true)?;
                 }
+                if entry.stage != 0 && !force {
+                    return Err(Error::UnmergedIndex);
+                }
+                source
+                    .entry(entry.path.to_vec())
+                    .or_insert_with(|| index_leaf(&entry));
+            }
 
-                let mut reader = crate::store::odb::ReadSession::new(&db);
-                let previous = old_id
+            let mut reader = crate::store::odb::ReadSession::new(&db);
+            // When no index file exists yet (e.g. after `clone --no-checkout`),
+            // there is no prior index tree to diff against: treat `old_tree` as
+            // empty so `checkout HEAD` / `checkout <current-branch>` populates
+            // the index and materializes the worktree.
+            let previous = if missing_index {
+                None
+            } else {
+                let res = old_id
                     .map(|id| {
                         if force {
                             self.snapshot_tree(&mut reader, id, None)
@@ -575,7 +593,7 @@ impl LocalRepository {
                     .transpose();
                 // A missing detached HEAD has no base tree. Keep the actual old
                 // object name for the HEAD compare-and-swap and reflog.
-                let previous = match previous {
+                match res {
                     Err(Error::Other(error))
                         if allow_revision
                             && matches!(old, Head::Detached(_))
@@ -584,21 +602,17 @@ impl LocalRepository {
                         None
                     }
                     result => result?,
-                };
-                let destination_tree = destination
-                    .tree
-                    .map(|id| self.snapshot_tree(&mut reader, id, previous.as_ref()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let (target, directories) = destination_tree.into_parts();
-                let old_tree = previous.map(|snapshot| snapshot.leaves).unwrap_or_default();
-                Ok::<_, Error>((source, old_tree, target, directories))
-            })();
-            let stale = worker.ok().and_then(|worker| worker.join().ok());
-            (stale.unwrap_or_else(judge), trees)
-        });
-        let (source, old_tree, target, directories) = trees?;
-        super::index::apply_stats(&mut input, stale);
+                }
+            };
+            let destination_tree = destination
+                .tree
+                .map(|id| self.snapshot_tree(&mut reader, id, previous.as_ref()))
+                .transpose()?
+                .unwrap_or_default();
+            let (target, directories) = destination_tree.into_parts();
+            let old_tree = previous.map(|snapshot| snapshot.leaves).unwrap_or_default();
+            (source, old_tree, target, directories)
+        };
         let staged_overlay = source != old_tree;
         if receive.is_some() && staged_overlay {
             return Err(Error::UnsupportedCapability(
@@ -639,6 +653,21 @@ impl LocalRepository {
                 updates.retain(|path| source.get(path) != target.get(path));
             }
             updates
+        };
+        // Only carried-over index rows keep their stat data. In a forced
+        // checkout every entry is replaced; in a normal checkout only rows
+        // outside `updates` survive, so never stat or hash replaced files.
+        if !force && !missing_index {
+            let stale = super::index::stale_entries_except(&input, (wt, &self.store), |path| {
+                updates.contains(path)
+            });
+            super::index::apply_stats(&mut input, stale);
+        }
+        let old_tree = if options.merge {
+            old_tree
+        } else {
+            drop(old_tree);
+            Tree::new()
         };
         let mut next = input
             .entries
@@ -742,7 +771,50 @@ impl LocalRepository {
             &self.store,
             &self.git,
             snapshot.bytes(),
+            if let Some(mut sparse_entries) = initial_sparse_entries {
+                if !options.merge {
+                    let mut projected = checkout.projected_files().peekable();
+                    for row in &mut sparse_entries {
+                        while projected
+                            .peek()
+                            .is_some_and(|(path, _, _)| *path < row.path.as_slice())
+                        {
+                            projected.next();
+                        }
+                        if let Some((path, leaf, len)) = projected.peek()
+                            && *path == row.path.as_slice()
+                            && row.id.oid() == leaf.oid
+                            && !row.skip_worktree
+                        {
+                            row.stat.size = *len as u32;
+                        }
+                    }
+                }
+                let rows: Vec<_> = sparse_entries
+                    .iter()
+                    .map(crate::inspection::StoredEntry::kernel_entry)
+                    .collect();
+                let mut image = crate::inspection::encode_native_index_with_sparse(
+                    &rows,
+                    input.version.max(3),
+                    self.hash(),
+                    true,
+                    &[],
+                )?;
+                image.extend_from_slice(
+                    crate::inspection::hash_bytes(self.hash(), &image)?.as_slice(),
+                );
+                image
+            } else if let Some(sparse_ref) = sparse.as_ref().filter(|s| s.is_sparse_index())
+                && !next.iter().any(|row| row.stage != 0)
             {
+                let stored: Vec<_> = next
+                    .iter()
+                    .copied()
+                    .map(crate::inspection::StoredEntry::from)
+                    .collect();
+                sparse_ref.encode_stored_index(self, snapshot.bytes(), stored, &[])?
+            } else {
                 let image = encode_index_with(self.hash(), input.version, &next, &[])?;
                 if next.len() == target.len()
                     && next.iter().zip(&target).all(|(row, (path, leaf))| {
@@ -760,6 +832,7 @@ impl LocalRepository {
         if receive.is_some() {
             checkout.require_clean_tree(self, wt, &source, &db)?;
         }
+        drop(directories);
         let recursive = if options.recurse_submodules {
             Some(Repository {
                 inner: crate::store::Repository::open_submodule(self.git.clone(), wt.clone())?,
@@ -773,6 +846,21 @@ impl LocalRepository {
         } else {
             super::cow::Donors::discover(self, wt, true)?
         };
+        // Release the 25k+ decoded index entries and `next` rows before peak
+        // journal/worktree apply unless post-commit CoW donor repair needs them.
+        let keep_next_for_donors = cfg!(any(target_os = "macos", target_os = "linux"))
+            && receive.is_none()
+            && (options.merge || donors.is_some());
+        let next = if keep_next_for_donors {
+            next
+        } else {
+            drop(next);
+            input.entries.clear();
+            input.entries.shrink_to_fit();
+            Vec::new()
+        };
+        drop(source);
+        drop(old_tree);
         if let Some(id) = destination.tree {
             self.sync_object(id)?;
         }

@@ -600,6 +600,9 @@ const MAX_CACHED_EDGES: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 pub(super) struct Connectivity {
     positions: std::collections::HashMap<ObjectId, u32>,
+    // Hold wide rows until their published counterparts are known. Keep
+    // the original edges for any tree we cannot align. Bounded per pack.
+    deferred: BTreeMap<Oid, Edges>,
     rows: Vec<Node>,
     children: Vec<u32>,
     // Root tree rows of the commits inserted with their edges.
@@ -689,6 +692,12 @@ impl Connectivity {
         self.rows[row].present = true;
         self.rows[row].children = cache.then_some(start as u32..self.children.len() as u32);
         Ok(())
+    }
+
+    fn expand_tree(&mut self, tree: Oid, edges: Edges) -> Result<(), Error> {
+        let row = self.intern(tree, Some(ObjectKind::Tree))?;
+        self.rows[row as usize].present = false;
+        self.insert(tree, ObjectKind::Tree, edges)
     }
 
     /// Accept an object that a protected, already published snapshot holds
@@ -788,8 +797,18 @@ fn validate_with_links_inner<'r, T>(
 ) -> Result<(T, Connectivity), Error> {
     let mut graph = Connectivity::default();
     let mut parents = validation.ancestry.map(|_| Ancestry::new());
+    let mut budget = 262_144usize;
+    let defer = validation.common_tips.is_some()
+        && validation.destination.is_some()
+        && validation.filter.is_none()
+        && !lenient_trees;
     let mut result = read_pack(&mut |oid, kind, edges| {
         cancel.check()?;
+        if defer && kind == ObjectKind::Tree && (64..=budget).contains(&edges.len()) {
+            budget -= edges.len();
+            graph.deferred.insert(oid, edges);
+            return graph.insert(oid, kind, Vec::new());
+        }
         if kind == ObjectKind::Commit
             && let Some(parents) = &mut parents
         {
@@ -1098,6 +1117,33 @@ impl PublishedTrees {
     }
 }
 
+/// Both trees have checked Git ordering. The implicit slash in the
+/// comparator also keeps directory/file replacements out of the match.
+pub(super) fn compare_trees(
+    hash: HashKind,
+    current: &Object,
+    base: &Object,
+    mut visit: impl FnMut(Oid, ObjectKind, Option<Oid>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    use rgit_kernel::tree::compare;
+    let previous = decode_tree(&base.data, hash)?;
+    let mut prior = previous.iter().peekable();
+    for entry in decode_tree(&current.data, hash)? {
+        let kind = match entry.mode {
+            TreeMode::Tree => ObjectKind::Tree,
+            TreeMode::Gitlink => continue,
+            TreeMode::File | TreeMode::Executable | TreeMode::Symlink => ObjectKind::Blob,
+        };
+        while prior.next_if(|old| compare(old, &entry).is_lt()).is_some() {}
+        let matched = prior
+            .next_if(|old| compare(old, &entry).is_eq())
+            .filter(|old| old.mode != TreeMode::Gitlink)
+            .map(|old| old.oid);
+        visit(entry.oid, kind, matched)?;
+    }
+    Ok(())
+}
+
 /// Accept what a new snapshot shares with a published one.
 ///
 /// A protected common tip was complete when its ref was published, and the
@@ -1215,27 +1261,44 @@ fn accept_published(
             )?;
         }
         bump(|counters| counters.aligned_trees += 1);
-        let kind_of = |mode| match mode {
-            TreeMode::Tree => Some(ObjectKind::Tree),
-            TreeMode::Gitlink => None,
-            TreeMode::File | TreeMode::Executable | TreeMode::Symlink => Some(ObjectKind::Blob),
-        };
-        let earlier: std::collections::HashMap<_, _> = decode_tree(&published.data, hash)?
-            .into_iter()
-            .filter_map(|entry| Some((entry.name, (entry.oid, kind_of(entry.mode)?))))
-            .collect();
-        for entry in decode_tree(&object.data, hash)? {
-            let Some(kind) = kind_of(entry.mode) else {
-                continue;
-            };
-            match earlier.get(entry.name) {
-                Some(&(id, same)) if same == kind && id == entry.oid => {
+        let deferred = graph.deferred.remove(&new);
+        let mut changed = Vec::new();
+        compare_trees(hash, &object, &published, |id, kind, old| {
+            if old == Some(id) {
+                if graph.positions.contains_key(&ObjectId::from(id)) {
                     graph.publish(id, kind)?;
+                } else if deferred.is_some() {
+                    bump(|work| work.published += 1);
                 }
-                Some(&(id, ObjectKind::Tree)) if kind == ObjectKind::Tree => {
-                    todo.push((entry.oid, id));
+            } else {
+                if deferred.is_some() {
+                    changed.push((id, kind));
                 }
-                _ => {}
+                if kind == ObjectKind::Tree
+                    && let Some(base) = old
+                {
+                    todo.push((id, base));
+                }
+            }
+            Ok(())
+        })?;
+        if let Some(all) = deferred {
+            // Replay for the cycle check decodes the whole tree, so trim
+            // only when all changed directory edges fit in its cache.
+            let dirs = changed
+                .iter()
+                .filter(|(_, k)| *k == ObjectKind::Tree)
+                .count();
+            if dirs <= CACHE_CHILDREN && graph.children.len() + dirs <= MAX_CACHED_EDGES {
+                graph.expand_tree(new, changed)?;
+            } else {
+                graph.expand_tree(new, all)?;
+                compare_trees(hash, &object, &published, |id, kind, old| {
+                    if old == Some(id) {
+                        graph.publish(id, kind)?;
+                    }
+                    Ok(())
+                })?;
             }
         }
     }
@@ -1302,6 +1365,10 @@ fn validate_graph<'r>(
             cancel,
             &mut reload,
         )?;
+    }
+    for (tree, edges) in std::mem::take(&mut graph.deferred) {
+        cancel.check()?;
+        graph.expand_tree(tree, edges)?;
     }
     let mut leaves = Vec::new();
     // Reading a seed can append further rows, each visited exactly once.

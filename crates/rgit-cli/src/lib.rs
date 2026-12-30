@@ -1008,6 +1008,9 @@ struct CloneBehaviorArgs {
     mirror: bool,
     #[arg(short = 'n', long)]
     no_checkout: bool,
+    /// Check out only files in the root directory.
+    #[arg(long)]
+    sparse: bool,
     /// Copy local objects without sharing source inodes.
     #[arg(long = "no-hardlinks")]
     no_hardlinks: bool,
@@ -3342,6 +3345,7 @@ fn run_command(
                 verbose,
                 ignore_errors,
                 no_ignore_errors,
+                sparse,
             } = *options;
             let paths = file.read(
                 &directory,
@@ -3400,6 +3404,7 @@ fn run_command(
                 chmod: chmod.map(|mode| mode == "+x"),
                 ignore_errors: ignore_errors
                     || !no_ignore_errors && repo.config_bool("add.ignoreErrors")?.unwrap_or(false),
+                sparse,
             };
             let root = repo
                 .work_dir()
@@ -3442,6 +3447,18 @@ fn run_command(
                             "The following paths are ignored by one of your .gitignore files:"
                         );
                         diagnostic!("{}", BStr::new(path));
+                        return Ok(1);
+                    }
+                    AddRefusal::SkipWorktree(path) => {
+                        diagnostic!(
+                            "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:"
+                        );
+                        diagnostic!("{}", BStr::new(path));
+                        diagnostic!(
+                            "hint: If you intend to update such entries, try one of the following:"
+                        );
+                        diagnostic!("hint: * Use the --sparse option.");
+                        diagnostic!("hint: * Disable or modify the sparsity rules.");
                         return Ok(1);
                     }
                     AddRefusal::PathspecNoMatch(path) if magic => {
@@ -4954,6 +4971,7 @@ fn run_transport(
                         bare,
                         mirror,
                         no_checkout,
+                        sparse,
                         no_hardlinks,
                         depth,
                         single_branch,
@@ -5034,6 +5052,7 @@ fn run_transport(
                 },
                 transport::CloneMode {
                     shared: source.shared,
+                    sparse: *sparse,
                     origin: source
                         .origin
                         .as_deref()

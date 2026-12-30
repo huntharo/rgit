@@ -933,6 +933,55 @@ As in Linux Git, `\d` and `\D` match literal letters (PWR-1160).
   can reuse packed records and omit blob inflation for
   `--filter=blob:none`.
 
+## References, partial clones and sparse worktrees (Wave 16, PWR-1174, PWR-1181–PWR-1195)
+
+- Deleting a reftable ref appends a ref tombstone and tombstones for its
+  live reflog keys. The stack can be compacted later. Writers retry lock
+  contention under the [ref lock timeouts](#local-writes-experimental)
+  and check the expected value under lock. An unfiltered, case-sensitive
+  `for-each-ref --count=N` in ascending full refname order can stop after
+  N live refs. Queries that need the complete set, including shortened
+  names, other sort orders and reachability filters, retain the full scan.
+- History walks can use a commit-graph from an alternate object directory.
+  Reads stay anchored to that store and check pack coverage for borrowed
+  rows. Literal `log -S<string>` batches content comparisons and limits
+  rename analysis to candidate changes.
+- As in Git 2.98, blame reads the default `.git-blame-ignore-revs` at the
+  worktree root (from HEAD in a bare repository). An empty ignore file
+  argument or `--no-ignore-revs-file` clears earlier lists, including the
+  default. A subsequent file starts a fresh list. An
+  `[includeIf "hostname:<glob>"]` condition matches the OS hostname without
+  consulting DNS or the `HOSTNAME` environment variable.
+- `clone --sparse` starts with root files in cone mode. After
+  `clone --no-checkout`, `sparse-checkout set` followed by `checkout HEAD`
+  materializes the selection. An explicit out-of-cone path to `add`
+  returns status 1 with a hint. Use `add --sparse` to stage it.
+  `mv`, `cherry-pick` and `restore` accept a cone-mode sparse index and
+  preserve unaffected sparse directory entries. `checkout` accepts
+  `--progress` and `--no-progress`. `stash pop`, `apply` and `drop`
+  accept `-q` to suppress routine output.
+- `fetch <remote> HEAD:refs/heads/<name>` maps the advertised HEAD to a
+  local branch subject to the normal update checks. Filtered clones can
+  omit trees or blobs without walking their omitted contents. Incremental
+  pushes check connectivity against the receiver's existing objects before
+  publishing refs.
+- Smart HTTP accepts `http.<url>.extraHeader` for HTTPS, including
+  settings from matching `includeIf "gitdir:…"` files. Matching considers
+  scheme, host, effective port and whole path components. The most specific
+  URL scope applies alongside global values in config order. An empty
+  value resets earlier headers. The client rejects
+  reserved transport headers, line breaks, sending extra headers over
+  plaintext HTTP and redirects to another origin.
+- `fsck --full` and `prune` follow promises transitively from marked packs
+  through locally present objects, including lazily fetched loose trees.
+  An unrelated missing reachable object still fails connectivity checks.
+  `repack -ad` and `gc --no-detach` keep promised objects separate from
+  local objects and publish the `.promisor` marker before its pack and
+  index. Multi-pack indexes and reachability bitmaps can coexist with
+  promisor packs. Geometric repacking preserves marked packs.
+  The CLI refuses `repack -A` because unpacking unreachable objects
+  from retired packs is unsupported.
+
 ## Log, tag verification and status boundaries (PWR-664)
 
 Without `--`, `log` and `rev-list` treat an existing worktree path that
@@ -1102,7 +1151,8 @@ again. Runs that reached a version separately stay separate. `-C` also searches 
 including by mode alone (default 40), and takes the best block of any file. Given twice, it searches every parent file when the commit
 creates the blamed file. Given three times, it always searches every parent
 file. Copy detection does not apply to the uncommitted revision.
-Ignored revisions come from `blame.ignoreRevsFile`, `--ignore-revs-file` and
+Ignored revisions come from the default `.git-blame-ignore-revs` list,
+`blame.ignoreRevsFile`, `--ignore-revs-file` and
 `--ignore-rev`. Files list full object names with `#` comments. An empty
 file name forgets the files named before it. Lines that an ignored commit
 changed move to the most similar line of the same first-parent hunk, by
@@ -1758,8 +1808,10 @@ Files ref writers retry contended HEAD and loose ref locks for
 `core.packedRefsTimeout` (default 1000 ms). Repository and worktree
 configuration values are in milliseconds. Zero means one attempt and
 -1 waits indefinitely. Only an existing lock triggers a retry. Ref values
-are still checked under the acquired lock. These settings do not apply to
-index, config, reflog or reftable list locks.
+are still checked under the acquired lock. Reftable list locks use
+`reftable.lockTimeout`, falling back to `core.packedRefsTimeout` when unset.
+Explicit reflog writes retry their log lock under `core.filesRefLockTimeout`.
+Index and config locks are outside these settings.
 
 `init`, `add` and `commit` follow decision 0003: objects are written before any
 index or reference names them; the index, `HEAD` and loose refs are replaced
@@ -2754,7 +2806,8 @@ before a transfer publishes refs. See [decision 0006](decisions/0006-transport-e
 for publication order and interruption behavior.
 
 Clone, fetch, and upload-pack accept `blob:none`, `tree:0`,
-`blob:limit=<decimal-bytes>`, `sparse:oid=<blob-ish>`, and
+`blob:limit=<n>[kmg]` (bytes, or binary units such as `4k`, `4m` and `4g`),
+`sparse:oid=<blob-ish>`, and
 `combine:<filter>+<filter>[+...]`. The server resolves sparse rules through
 its local object database with an 8 MiB cap. Combined filters can include
 `tree:<depth>` and one sparse expression. Network peers must advertise the
@@ -2854,7 +2907,9 @@ fast-forward tips in the visible history. A two-head merge, including
 If the cut hides every base, the merge refuses before checkout. Recovery
 with `merge --continue` or `merge --abort` rechecks the visible ancestry
 and the parents of a pending merge commit. Shallow octopus merges, squash,
-the ours strategy, explicit unrelated histories and rebase remain unsupported.
+the ours strategy and explicit unrelated histories remain unsupported.
+Rebase walks the visible history and treats commits at the shallow
+boundary as roots without reading their hidden parents.
 Integration still refuses grafts and replacements.
 
 Push prefers the configured push remote.
@@ -3397,7 +3452,7 @@ another worktree's private refs; rgit retains them.
   `commitGraph.changedPathsVersion=2` in C Git. The maintenance commit-graph task
   writes a split chain; GC writes a single file. Verification checks every
   layer's layout, chain checksums and commit objects, including corrected
-  dates and Bloom filter bounds. MIDX chains and promisor packs are outside
+  dates and Bloom filter bounds. MIDX chains remain outside
   the maintenance write boundary. Maintenance reads borrowed objects through
   alternates but never writes into an alternate store. Reachability bitmaps
   are not written while a pack borrows from alternates. Commit-graph

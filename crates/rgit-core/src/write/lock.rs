@@ -237,17 +237,48 @@ impl crate::store::Repository {
         anchor: &'a Anchor,
         name: &[u8],
     ) -> Result<LockFile<'a>, Error> {
-        use std::time::Duration;
-
-        let (key, default_ms): (&[u8], i32) = match name {
-            b"packed-refs" => (b"packedrefstimeout", 1000),
-            _ if name == b"HEAD" || name.starts_with(b"refs/") => (b"filesreflocktimeout", 100),
+        let limit = match name {
+            b"packed-refs" => self.packed_refs_timeout()?,
+            _ if name == b"HEAD" || name.starts_with(b"refs/") => self.files_ref_timeout()?,
             _ => return LockFile::acquire_at(anchor, name, FsyncComponent::Reference),
         };
+        LockFile::acquire_ref(anchor, name, limit)
+    }
+
+    pub(crate) fn packed_refs_timeout(&self) -> Result<std::time::Duration, Error> {
+        self.ref_timeout(b"core", b"packedrefstimeout", 1000)
+    }
+
+    pub(crate) fn reftable_timeout(&self) -> Result<std::time::Duration, Error> {
+        let table = b"reftable";
+        let key = b"locktimeout";
+        if self
+            .worktree_config()
+            .and_then(|config| config.get(table, None, key))
+            .or_else(|| self.config().get(table, None, key))
+            .is_some()
+        {
+            self.ref_timeout(table, key, 1000)
+        } else {
+            self.packed_refs_timeout()
+        }
+    }
+
+    pub(crate) fn files_ref_timeout(&self) -> Result<std::time::Duration, Error> {
+        self.ref_timeout(b"core", b"filesreflocktimeout", 100)
+    }
+
+    fn ref_timeout(
+        &self,
+        section: &[u8],
+        key: &[u8],
+        default_ms: i32,
+    ) -> Result<std::time::Duration, Error> {
+        use std::time::Duration;
         let timeout = match self
             .worktree_config()
-            .and_then(|config| config.get(b"core", None, key))
-            .or_else(|| self.config().get(b"core", None, key))
+            .and_then(|config| config.get(section, None, key))
+            .or_else(|| self.config().get(section, None, key))
         {
             Some(entry) => entry
                 .value
@@ -258,13 +289,10 @@ impl crate::store::Repository {
                 .ok_or(crate::store::Error::Malformed("ref lock timeout"))?,
             None => default_ms,
         };
-        let limit = if timeout == -1 {
+        Ok(if timeout == -1 {
             Duration::MAX
         } else {
             Duration::from_millis(timeout as u64)
-        };
-        retry_on_lock_contention(limit, || {
-            LockFile::acquire_at(anchor, name, FsyncComponent::Reference)
         })
     }
 }
@@ -306,14 +334,14 @@ fn classify_lock_create_error(error: Error, lock_path: impl FnOnce() -> PathBuf)
     classify_lock_create_error_for_platform(error, lock_path, cfg!(windows))
 }
 
-fn retry_on_lock_contention<T>(
+pub(super) fn retry_on_lock_contention<T>(
     limit: std::time::Duration,
     mut attempt: impl FnMut() -> Result<T, Error>,
 ) -> Result<T, Error> {
     use std::time::{Duration, Instant};
 
     let start = Instant::now();
-    let mut delay = Duration::from_millis(1);
+    let mut delay = Duration::from_micros(250);
     loop {
         match attempt() {
             Err(error @ Error::Locked(_)) => {
@@ -321,8 +349,11 @@ fn retry_on_lock_contention<T>(
                 if remaining.is_zero() {
                     return Err(error);
                 }
-                std::thread::sleep(delay.min(remaining));
-                delay = (delay * 2).min(Duration::from_millis(32));
+                // Stagger competing processes and keep short critical
+                // sections from disappearing into a 32 ms sleep.
+                let jitter = Duration::from_micros(u64::from(std::process::id() % 251));
+                std::thread::sleep((delay + jitter).min(remaining));
+                delay = (delay * 2).min(Duration::from_millis(4));
             }
             result => return result,
         }
@@ -330,6 +361,16 @@ fn retry_on_lock_contention<T>(
 }
 
 impl<'a> LockFile<'a> {
+    pub(crate) fn acquire_ref(
+        anchor: &'a Anchor,
+        name: &[u8],
+        limit: std::time::Duration,
+    ) -> Result<Self, Error> {
+        retry_on_lock_contention(limit, || {
+            Self::acquire_at(anchor, name, FsyncComponent::Reference)
+        })
+    }
+
     /// Anchored form (decision 0004): exclusively create
     /// `<rel>.lock` inside `anchor` without following symlinks (an existing
     /// entry of any kind yields [`Error::Locked`]); commit renames it over
@@ -2240,6 +2281,32 @@ mod tests {
 
         let absent = error(ObservedTarget::Absent).to_string();
         assert!(absent.contains("no longer has our identity"), "{absent}");
+    }
+
+    #[test]
+    fn bounded_retries_only_repeat_contention() -> Result<(), Error> {
+        use std::time::Duration;
+        for limit in [Duration::ZERO, Duration::from_secs(1)] {
+            let mut tries = 0;
+            let result = retry_on_lock_contention(limit, || {
+                tries += 1;
+                if tries < 4 {
+                    Err(Error::Locked("tables.list.lock".into()))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(tries, if limit.is_zero() { 1 } else { 4 });
+            assert_eq!(result.is_ok(), !limit.is_zero());
+        }
+        let mut calls = 0;
+        let result: Result<(), Error> = retry_on_lock_contention(Duration::MAX, || {
+            calls += 1;
+            Err(Error::Injected("not contention"))
+        });
+        assert!(matches!(result, Err(Error::Injected(_))));
+        assert_eq!(calls, 1);
+        Ok(())
     }
 
     /// Windows NTFS `ERROR_DELETE_PENDING` (303) and `ERROR_SHARING_VIOLATION`

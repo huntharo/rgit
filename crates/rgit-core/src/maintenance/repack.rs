@@ -220,7 +220,7 @@ impl Repository {
             ));
         }
         let storage = Storage::open(self)?;
-        storage.mutation_policy()?;
+        storage.pack_policy(true)?;
         storage.deletion_policy(options.delete)?;
         let _ = resolve_repack_planner_policy(self)?;
         let _ = resolve_planner_config(self)?;
@@ -388,13 +388,25 @@ impl Repository {
                             .filter(|id| !kept_excluded_ids.contains(id)),
                     );
                 } else {
-                    let reachable = storage.closure(roots, &shallow, false, Default::default())?;
+                    let mut known_closure = super::Reachable::default();
+                    let mut absent = BTreeSet::new();
+                    if input.has_promisor_packs() {
+                        let closure = input.promisor_closure(&storage, &shallow)?;
+                        for (oid, kind) in closure.absent {
+                            absent.insert(oid);
+                            known_closure
+                                .links
+                                .entry(oid)
+                                .or_insert((kind, Some(Vec::new())));
+                        }
+                    }
+                    let reachable = storage.closure(roots, &shallow, false, known_closure)?;
                     selected.extend(
                         reachable
                             .links
                             .keys()
                             .copied()
-                            .filter(|id| !kept_excluded_ids.contains(id)),
+                            .filter(|id| !absent.contains(id) && !kept_excluded_ids.contains(id)),
                     );
                 }
             } else {
@@ -442,7 +454,7 @@ impl Repository {
             .transpose()?
             .flatten();
         let storage = Storage::open(self)?;
-        storage.mutation_policy()?;
+        storage.pack_policy(true)?;
         storage.deletion_policy(options.delete)?;
         options.all = true;
         options.write_bitmap |= self.config_bool("repack.writebitmaps")? == Some(true);
@@ -457,10 +469,26 @@ impl Repository {
             Inputs::read(&storage)?
         };
         input.scan_keeps(&storage, options, |name| kept_cli.contains(name))?;
-        let reachable = storage.closure(storage.roots()?, &shallow, false, Default::default())?;
+        let mut known_closure = super::Reachable::default();
+        let mut absent = BTreeSet::new();
+        let promisor_present = if input.has_promisor_packs() {
+            let closure = input.promisor_closure(&storage, &shallow)?;
+            for (oid, kind) in closure.absent {
+                absent.insert(oid);
+                known_closure
+                    .links
+                    .entry(oid)
+                    .or_insert((kind, Some(Vec::new())));
+            }
+            Some(closure.present)
+        } else {
+            None
+        };
+        let reachable = storage.closure(storage.roots()?, &shallow, false, known_closure)?;
         let mut reachable_ids: BTreeSet<Oid> = reachable
             .links
             .keys()
+            .filter(|id| !absent.contains(id))
             .filter(|id| !options.local || input.is_packed(id) || input.loose.contains_key(id))
             .copied()
             .collect();
@@ -500,6 +528,7 @@ impl Repository {
             PackStrategy {
                 known_links: Some(crate::store::bitmap::Known::Reachable(&reachable.links)),
                 keep_packs: &kept_cli,
+                promisor_present: promisor_present.as_ref(),
                 ..Default::default()
             },
             false,
@@ -517,6 +546,7 @@ pub(super) struct PackStrategy<'a> {
     pub retire_only: Option<&'a BTreeSet<Vec<u8>>>,
     pub prefer_largest: bool,
     pub known_links: Option<bitmap::Known<'a>>,
+    pub promisor_present: Option<&'a BTreeSet<Oid>>,
 }
 
 impl Default for PackStrategy<'_> {
@@ -529,8 +559,15 @@ impl Default for PackStrategy<'_> {
             retire_only: None,
             prefer_largest: false,
             known_links: None,
+            promisor_present: None,
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct PromisorClosure {
+    pub(super) present: BTreeSet<Oid>,
+    pub(super) absent: BTreeMap<Oid, rgit_kernel::oid::ObjectKind>,
 }
 
 pub(super) struct Inputs<'a> {
@@ -546,6 +583,81 @@ pub(super) struct Inputs<'a> {
 impl<'a> Inputs<'a> {
     pub(super) fn is_packed(&self, id: &Oid) -> bool {
         self.packs.values().any(|rows| rows.contains_key(id))
+    }
+
+    pub(super) fn is_promisor(&self, index: &[u8]) -> bool {
+        self.pack_files.contains_key(&sibling(index, b".promisor"))
+    }
+
+    pub(super) fn has_promisor_packs(&self) -> bool {
+        self.packs.keys().any(|name| self.is_promisor(name))
+    }
+
+    /// Compute the local objects transitively reachable from `.promisor` packs
+    /// (preserving promisor provenance across lazily-fetched loose trees/blobs)
+    /// and the absent objects they validly promise, without ever triggering a
+    /// lazy network fetch.
+    pub(super) fn promisor_closure(
+        &mut self,
+        storage: &Storage<'_>,
+        shallow: &BTreeSet<Oid>,
+    ) -> Result<PromisorClosure, Error> {
+        let mut closure = PromisorClosure::default();
+        if !self.has_promisor_packs() {
+            return Ok(closure);
+        }
+        let mut queue = Vec::new();
+        for (name, rows) in &self.packs {
+            if !self.is_promisor(name) {
+                continue;
+            }
+            for &id in rows.keys() {
+                if closure.present.insert(id) {
+                    queue.push(id);
+                }
+            }
+        }
+        let mut edges = 0usize;
+        while let Some(id) = queue.pop() {
+            let (kind, _) = self.reader.read_header(id)?;
+            if kind == rgit_kernel::oid::ObjectKind::Blob {
+                continue;
+            }
+            let object = self.reader.read(id)?;
+            for (target, target_kind) in
+                crate::transport::object_links(storage.hash, &object).map_err(super::boxed)?
+            {
+                if object.kind == rgit_kernel::oid::ObjectKind::Commit
+                    && target_kind == rgit_kernel::oid::ObjectKind::Commit
+                    && shallow.contains(&id)
+                {
+                    continue;
+                }
+                edges += 1;
+                if edges > super::MAX_WALK_EDGES {
+                    return Err(crate::store::Error::Limit("promisor links").into());
+                }
+                if self.is_packed(&target)
+                    || self.loose.contains_key(&target)
+                    || self.reader.contains_local(target)?
+                {
+                    if closure.present.insert(target) {
+                        if closure.present.len() + closure.absent.len() > MAX_OBJECTS {
+                            return Err(crate::store::Error::Limit("promisor objects").into());
+                        }
+                        queue.push(target);
+                    }
+                } else {
+                    if !closure.absent.contains_key(&target)
+                        && closure.present.len() + closure.absent.len() >= MAX_OBJECTS
+                    {
+                        return Err(crate::store::Error::Limit("promisor objects").into());
+                    }
+                    closure.absent.entry(target).or_insert(target_kind);
+                }
+            }
+        }
+        Ok(closure)
     }
 
     pub(super) fn read(storage: &'a Storage<'_>) -> Result<Self, Error> {
@@ -622,6 +734,7 @@ impl<'a> Inputs<'a> {
                     b".rev",
                     b".bitmap",
                     b".mtimes",
+                    b".promisor",
                 ] {
                     let name = sibling(index, ext);
                     if let Some(meta) = pack.lstat(&name)? {
@@ -707,7 +820,36 @@ impl<'a> Inputs<'a> {
         if !force_recompute && options.max_pack_size.is_none() {
             self.reader.ensure_inventory_verified()?;
         }
-        let roots = if options.write_bitmap && storage.graph_policy()?.is_empty() {
+        let shallow = storage.graph_policy()?;
+        let computed_promisor = if self.has_promisor_packs() && strategy.promisor_present.is_none()
+        {
+            Some(self.promisor_closure(storage, &shallow)?.present)
+        } else {
+            None
+        };
+        let promisor_present = strategy.promisor_present.or(computed_promisor.as_ref());
+        let (mut promisor_selected, local_selected): (BTreeSet<Oid>, BTreeSet<Oid>) =
+            if let Some(promisor_present) = promisor_present {
+                selected
+                    .iter()
+                    .copied()
+                    .partition(|id| promisor_present.contains(id))
+            } else {
+                (BTreeSet::new(), selected.clone())
+            };
+        // An ordinary kept duplicate cannot carry a promise when a marked
+        // input retires. Preserve all roots from eligible marked packs.
+        if full_repack && options.delete {
+            for name in &eligible_packs {
+                if self.is_promisor(name) {
+                    promisor_selected.extend(self.packs[name].keys().copied());
+                }
+            }
+            if promisor_selected.len() + local_selected.len() > MAX_OBJECTS {
+                return Err(crate::store::Error::Limit("repack object count").into());
+            }
+        }
+        let roots = if options.write_bitmap && shallow.is_empty() {
             storage
                 .refs()?
                 .into_iter()
@@ -730,60 +872,93 @@ impl<'a> Inputs<'a> {
         let pack = storage.objects.sub(b"pack")?;
         self.confirm_packs(&pack)?;
 
-        let retained = if force_recompute
-            || strategy.keep.is_some()
-            || !strategy.keep_packs.is_empty()
-            || options.max_pack_size.is_some()
-            || selected.is_empty()
-            || !self.loose.is_empty()
-        {
-            None
-        } else {
-            self.packs.first_key_value().and_then(|(name, rows)| {
-                let (hash, _) = self.reader.verified_single_pack(name)?;
-                (rows.keys().eq(selected)
-                    && !self.pack_files.contains_key(&sibling(name, b".keep"))
-                    && !self.pack_files.contains_key(&sibling(name, b".mtimes")))
-                .then(|| (name.clone(), hash))
-            })
-        };
+        let find_retained =
+            |subset: &BTreeSet<Oid>, want_promisor: bool| -> Option<(Vec<u8>, Oid)> {
+                if force_recompute
+                    || strategy.keep.is_some()
+                    || !strategy.keep_packs.is_empty()
+                    || options.max_pack_size.is_some()
+                    || subset.is_empty()
+                    || !self.loose.is_empty()
+                {
+                    return None;
+                }
+                self.packs.iter().find_map(|(name, rows)| {
+                    if self.is_promisor(name) != want_promisor
+                        || self.pack_files.contains_key(&sibling(name, b".keep"))
+                        || self.pack_files.contains_key(&sibling(name, b".mtimes"))
+                    {
+                        return None;
+                    }
+                    let (hash, _) = self.reader.verified_single_pack(name)?;
+                    rows.keys().eq(subset).then(|| (name.clone(), hash))
+                })
+            };
+        let retained_promisor = find_retained(&promisor_selected, true);
+        let retained_local = find_retained(&local_selected, false);
         let write_rev = match options.write_rev_index {
             Some(flag) => flag,
             None => write_rev_index_configured(Some(storage.repo))?,
         };
-        let staged: Vec<StagedPack<'_>> = if selected.is_empty() || retained.is_some() {
-            Vec::new()
-        } else if let Some(limit) = options.max_pack_size {
-            StagedPack::encode_split(
-                storage,
-                &pack,
-                selected,
-                write_rev,
-                limit,
-                planner_config,
-                &mut self.reader,
-            )?
-        } else {
-            vec![StagedPack::encode(
-                storage,
-                &pack,
-                selected,
-                force_recompute,
-                write_rev,
-                None,
-                planner_config,
-                &mut self.reader,
-            )?]
-        };
-        let output = if staged.len() == 1 {
-            Some((staged[0].idx_name(), staged[0].hash))
-        } else if staged.is_empty() {
-            retained
+        // Stage promisor packs first so `.promisor` metadata and promisor packs
+        // are always published before non-promisor packs or any retirement.
+        let mut staged: Vec<StagedPack<'_>> = Vec::new();
+        for (subset, retained_one, promisor) in [
+            (&promisor_selected, &retained_promisor, true),
+            (&local_selected, &retained_local, false),
+        ] {
+            if subset.is_empty() || retained_one.is_some() {
+                continue;
+            }
+            if let Some(limit) = options.max_pack_size {
+                staged.extend(StagedPack::encode_split(
+                    storage,
+                    &pack,
+                    subset,
+                    write_rev,
+                    promisor,
+                    limit,
+                    planner_config,
+                    &mut self.reader,
+                )?);
+            } else {
+                staged.push(StagedPack::encode(
+                    storage,
+                    &pack,
+                    subset,
+                    force_recompute,
+                    write_rev,
+                    promisor,
+                    None,
+                    planner_config,
+                    &mut self.reader,
+                )?);
+            }
+        }
+        let retained_packs: Vec<(Vec<u8>, Oid)> = retained_promisor
+            .into_iter()
+            .chain(retained_local)
+            .collect();
+        let total_outputs = staged.len() + retained_packs.len();
+        let output = if total_outputs == 1 {
+            if let Some(item) = staged.first() {
+                Some((item.idx_name(), item.hash))
+            } else {
+                retained_packs.first().cloned()
+            }
         } else {
             staged
                 .iter()
-                .max_by_key(|s| s.entries.len())
-                .map(|s| (s.idx_name(), s.hash))
+                .map(|s| (s.idx_name(), s.hash, s.entries.len()))
+                .chain(retained_packs.iter().map(|(name, hash)| {
+                    (
+                        name.clone(),
+                        *hash,
+                        self.packs.get(name).map_or(0, BTreeMap::len),
+                    )
+                }))
+                .max_by_key(|(_, _, len)| *len)
+                .map(|(name, hash, _)| (name, hash))
         };
         let write_midx = options.write_midx || self.midx.is_some();
         let has_kept = !self.stale.is_empty()
@@ -792,7 +967,9 @@ impl<'a> Inputs<'a> {
             || self.packs.keys().any(|name| self.pinned(name));
         let replace = options.delete
             && (options.all || strategy.retire_only.is_some())
-            && (!staged.is_empty() || (selected.is_empty() && has_kept));
+            && (!staged.is_empty()
+                || !retained_packs.is_empty()
+                || (selected.is_empty() && has_kept));
         // Compute the post-repack pack set and enforce MAX_PACKS before
         // publishing any staged split pack on disk (ADR-0003 fail-closed).
         let mut final_packs = PackInventory::new();
@@ -804,6 +981,11 @@ impl<'a> Inputs<'a> {
                     .map(|(&id, &(offset, _))| (id, offset))
                     .collect(),
             );
+        }
+        for (name, _) in &retained_packs {
+            if let Some(rows) = self.packs.get(name) {
+                final_packs.insert(name.clone(), rows.clone());
+            }
         }
         let mut retire = Vec::new();
         for (name, rows) in &self.packs {
@@ -848,11 +1030,7 @@ impl<'a> Inputs<'a> {
             return Err(changed("multi-pack-index"));
         }
         self.confirm_packs(&pack)?;
-        if !staged.is_empty() {
-            for item in &staged {
-                item.publish()?;
-            }
-        } else if let Some((name, hash)) = &output {
+        for (name, hash) in &retained_packs {
             let (_, index) = self
                 .reader
                 .verified_single_pack(name)
@@ -869,10 +1047,13 @@ impl<'a> Inputs<'a> {
                 publish_sidecar_at(&pack, &sibling(name, b".rev"), &rev)?;
             }
         }
+        for item in &staged {
+            item.publish()?;
+        }
         let mut bitmap = None;
         let midx = if write_midx {
             let bytes;
-            let preferred = if strategy.prefer_largest || staged.len() > 1 {
+            let preferred = if strategy.prefer_largest || total_outputs > 1 {
                 final_packs
                     .iter()
                     .max_by_key(|(_, rows)| rows.len())
@@ -895,7 +1076,8 @@ impl<'a> Inputs<'a> {
             }
             Some(bytes)
         } else {
-            if staged.len() <= 1
+            if total_outputs <= 1
+                && final_packs.len() == 1
                 && options.max_pack_size.is_none()
                 && let Some((name, hash)) = output.as_ref().filter(|_| !roots.is_empty())
             {
@@ -1062,12 +1244,50 @@ impl<'a> Inputs<'a> {
                 kept_pack_ids.extend(rows.keys().copied());
             }
         }
+        let shallow = storage.graph_policy()?;
+        let computed_promisor = if self.has_promisor_packs() && strategy.promisor_present.is_none()
+        {
+            Some(self.promisor_closure(storage, &shallow)?.present)
+        } else {
+            None
+        };
+        let promisor_present = strategy.promisor_present.or(computed_promisor.as_ref());
+        // Keep eligible `.promisor` pack objects and reachable lazily-fetched
+        // promisor descendants in the repacked `.promisor` pack, never in the
+        // non-promisor or `.mtimes` cruft pack.
+        let mut promisor_selected: BTreeSet<Oid> = BTreeSet::new();
+        if let Some(promisor_present) = promisor_present {
+            for (name, rows) in &self.packs {
+                if self.is_promisor(name)
+                    && !self.pinned(name)
+                    && Some(name.as_slice()) != strategy.keep
+                    && !strategy.keep_packs.contains(name)
+                    && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+                {
+                    promisor_selected.extend(rows.keys().copied());
+                }
+            }
+            for &id in reachable_selected {
+                if promisor_present.contains(&id) && !kept_pack_ids.contains(&id) {
+                    promisor_selected.insert(id);
+                }
+            }
+        }
+        let main_selected: BTreeSet<Oid> = reachable_selected
+            .iter()
+            .copied()
+            .filter(|id| !promisor_selected.contains(id))
+            .collect();
 
-        // Gather all local unreachable candidates and their newest mtime from
-        // loose files, existing cruft `.mtimes`, and retiring `.pack` files.
+        // Gather all local unreachable non-promisor candidates and their newest
+        // mtime from loose files, existing cruft `.mtimes`, and retiring `.pack`
+        // files.
         let mut cruft_mtimes: BTreeMap<Oid, u32> = BTreeMap::new();
         for (&oid, meta) in &self.loose {
-            if !reachable_selected.contains(&oid) && !kept_pack_ids.contains(&oid) {
+            if !reachable_selected.contains(&oid)
+                && !promisor_selected.contains(&oid)
+                && !kept_pack_ids.contains(&oid)
+            {
                 let ts = mtime_u32(meta.mtime.0);
                 cruft_mtimes
                     .entry(oid)
@@ -1082,6 +1302,7 @@ impl<'a> Inputs<'a> {
         };
         for (name, rows) in &self.packs {
             if self.pinned(name)
+                || self.is_promisor(name)
                 || Some(name.as_slice()) == strategy.keep
                 || strategy.keep_packs.contains(name)
             {
@@ -1097,7 +1318,10 @@ impl<'a> Inputs<'a> {
                 .get(&sibling(name, b".pack"))
                 .map_or(0, |meta| mtime_u32(meta.mtime.0));
             for &oid in rows.keys() {
-                if reachable_selected.contains(&oid) || kept_pack_ids.contains(&oid) {
+                if reachable_selected.contains(&oid)
+                    || promisor_selected.contains(&oid)
+                    || kept_pack_ids.contains(&oid)
+                {
                     continue;
                 }
                 let ts = existing_mtimes
@@ -1120,7 +1344,7 @@ impl<'a> Inputs<'a> {
                 .stale
                 .keys()
                 .flat_map(|name| self.packs[name].keys().copied())
-                .filter(|id| !reachable_selected.contains(id))
+                .filter(|id| !reachable_selected.contains(id) && !promisor_selected.contains(id))
                 .chain(kept_pack_ids.iter().copied());
             filter_cruft_by_expiration(
                 storage.hash,
@@ -1136,10 +1360,14 @@ impl<'a> Inputs<'a> {
         }
         let cruft_selected: BTreeSet<Oid> = cruft_mtimes.keys().copied().collect();
 
-        if reachable_selected.len() + cruft_selected.len() > MAX_OBJECTS {
+        if main_selected.len() + promisor_selected.len() + cruft_selected.len() > MAX_OBJECTS {
             return Err(crate::store::Error::Limit("repack object count").into());
         }
-        if reachable_selected.is_empty() && cruft_selected.is_empty() && self.packs.is_empty() {
+        if main_selected.is_empty()
+            && promisor_selected.is_empty()
+            && cruft_selected.is_empty()
+            && self.packs.is_empty()
+        {
             if options.delete && prune_expired_loose && !expired_ids.is_empty() {
                 let transaction =
                     crate::write::Advisory::acquire(&storage.objects, b"rgit-maintenance")?;
@@ -1169,7 +1397,10 @@ impl<'a> Inputs<'a> {
         let planned_packs = load_planned_packs(&storage.objects, storage.hash);
         let planned_ids: BTreeSet<Oid> = planned_packs.keys().copied().collect();
         let explicit_recompute = strategy.aggressive || options.no_reuse_delta;
-        let auto_promote = if explicit_recompute || !full_repack || reachable_selected.is_empty() {
+        let auto_promote = if explicit_recompute
+            || !full_repack
+            || (main_selected.is_empty() && promisor_selected.is_empty())
+        {
             record_bloat_telemetry(crate::store::pack::PackBloatReport::default(), false);
             false
         } else {
@@ -1199,7 +1430,7 @@ impl<'a> Inputs<'a> {
         if !force_recompute && (options.max_pack_size.is_none() || !cruft_selected.is_empty()) {
             self.reader.ensure_inventory_verified()?;
         }
-        let roots = if options.write_bitmap && storage.graph_policy()?.is_empty() {
+        let roots = if options.write_bitmap && shallow.is_empty() {
             storage
                 .refs()?
                 .into_iter()
@@ -1226,30 +1457,36 @@ impl<'a> Inputs<'a> {
         let pack = storage.objects.sub(b"pack")?;
         self.confirm_packs(&pack)?;
 
-        let staged_main: Vec<StagedPack<'_>> = if reachable_selected.is_empty() {
-            Vec::new()
-        } else if let Some(limit) = options.max_pack_size {
-            StagedPack::encode_split(
-                storage,
-                &pack,
-                reachable_selected,
-                write_rev,
-                limit,
-                planner_config,
-                &mut self.reader,
-            )?
-        } else {
-            vec![StagedPack::encode(
-                storage,
-                &pack,
-                reachable_selected,
-                force_recompute,
-                write_rev,
-                None,
-                planner_config,
-                &mut self.reader,
-            )?]
-        };
+        let mut staged_main: Vec<StagedPack<'_>> = Vec::new();
+        for (subset, promisor) in [(&promisor_selected, true), (&main_selected, false)] {
+            if subset.is_empty() {
+                continue;
+            }
+            if let Some(limit) = options.max_pack_size {
+                staged_main.extend(StagedPack::encode_split(
+                    storage,
+                    &pack,
+                    subset,
+                    write_rev,
+                    promisor,
+                    limit,
+                    planner_config,
+                    &mut self.reader,
+                )?);
+            } else {
+                staged_main.push(StagedPack::encode(
+                    storage,
+                    &pack,
+                    subset,
+                    force_recompute,
+                    write_rev,
+                    promisor,
+                    None,
+                    planner_config,
+                    &mut self.reader,
+                )?);
+            }
+        }
         let staged_cruft = if cruft_selected.is_empty() {
             None
         } else {
@@ -1259,6 +1496,7 @@ impl<'a> Inputs<'a> {
                 &cruft_selected,
                 force_recompute,
                 write_rev,
+                false,
                 Some(&cruft_mtimes),
                 planner_config,
                 &mut self.reader,
@@ -1329,6 +1567,7 @@ impl<'a> Inputs<'a> {
             Some(bytes)
         } else {
             if staged_main.len() <= 1
+                && final_packs.len() == 1
                 && options.max_pack_size.is_none()
                 && let Some((name, hash)) = main_output.as_ref().filter(|_| !roots.is_empty())
             {
@@ -1458,6 +1697,7 @@ impl<'a> Inputs<'a> {
                     .map(|(&id, &meta)| (id, meta))
                     .filter(|(id, _)| {
                         reachable_selected.contains(id)
+                            || promisor_selected.contains(id)
                             || cruft_selected.contains(id)
                             || kept_pack_ids.contains(id)
                     }),
@@ -1572,6 +1812,7 @@ impl<'a> Inputs<'a> {
             .filter(|(name, _)| {
                 !keep_packs.contains(*name)
                     && !self.pinned(name)
+                    && !self.is_promisor(name)
                     && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
             })
             .collect();
@@ -1610,7 +1851,9 @@ impl<'a> Inputs<'a> {
             .packs
             .iter()
             .filter(|(name, _)| {
-                !self.pinned(name) && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+                !self.pinned(name)
+                    && !self.is_promisor(name)
+                    && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
             })
             .collect();
         if candidates.len() < 2 {
@@ -1676,9 +1919,9 @@ impl<'a> Inputs<'a> {
         check_file(pack, &data, self.pack_files.get(&data).copied())?;
         unlink_in(pack, b"pack", &data)?;
         let sidecars: &[&[u8]] = if include_cruft {
-            &[b".rev", b".bitmap", b".mtimes"]
+            &[b".rev", b".bitmap", b".mtimes", b".promisor"]
         } else {
-            &[b".rev", b".bitmap"]
+            &[b".rev", b".bitmap", b".promisor"]
         };
         for ext in sidecars {
             let sidecar = sibling(name, ext);
@@ -1693,14 +1936,7 @@ impl<'a> Inputs<'a> {
 
 fn repack_policy(storage: &Storage<'_>, allow_incremental_midx: bool) -> Result<(), Error> {
     if !allow_incremental_midx {
-        return storage.mutation_policy();
-    }
-    if storage.objects.lstat(b"pack")?.is_some() {
-        for (name, _) in storage.objects.read_dir(b"pack")? {
-            if name.ends_with(b".promisor") {
-                return Err(Error::UnsupportedCapability("promisor packs"));
-            }
-        }
+        return storage.pack_policy(true);
     }
     Ok(())
 }
@@ -1785,6 +2021,7 @@ struct StagedPack<'a> {
     index: Vec<u8>,
     reverse: Option<Vec<u8>>,
     mtimes: Option<Vec<u8>>,
+    promisor: bool,
 }
 
 impl<'a> StagedPack<'a> {
@@ -1795,6 +2032,7 @@ impl<'a> StagedPack<'a> {
         selected: &BTreeSet<Oid>,
         force_recompute: bool,
         write_rev: bool,
+        promisor: bool,
         cruft_mtimes: Option<&BTreeMap<Oid, u32>>,
         planner_config: PlannerConfig,
         read: &mut ReadSession<&ObjectDatabase>,
@@ -1867,6 +2105,7 @@ impl<'a> StagedPack<'a> {
                 index,
                 reverse,
                 mtimes,
+                promisor,
             });
         }
         for oid in remaining {
@@ -1896,6 +2135,7 @@ impl<'a> StagedPack<'a> {
             index,
             reverse,
             mtimes,
+            promisor,
         })
     }
 
@@ -1905,6 +2145,7 @@ impl<'a> StagedPack<'a> {
         pack: &'a Anchor,
         selected: &BTreeSet<Oid>,
         write_rev: bool,
+        promisor: bool,
         max_pack_size: u64,
         planner_config: PlannerConfig,
         read: &mut ReadSession<&ObjectDatabase>,
@@ -1945,6 +2186,7 @@ impl<'a> StagedPack<'a> {
                 self,
                 storage: &Storage<'_>,
                 write_rev: bool,
+                promisor: bool,
             ) -> Result<StagedPack<'a>, Error> {
                 let count = u32::try_from(self.entries.len())
                     .map_err(|_| crate::store::Error::Limit("repack object count"))?;
@@ -1981,6 +2223,7 @@ impl<'a> StagedPack<'a> {
                     index,
                     reverse,
                     mtimes: None,
+                    promisor,
                 })
             }
         }
@@ -2091,7 +2334,7 @@ impl<'a> StagedPack<'a> {
                 Ok(start)
             },
             |open| {
-                let item = open.finish(storage, write_rev)?;
+                let item = open.finish(storage, write_rev, promisor)?;
                 staged.push(item);
                 staged_count.set(staged.len());
                 failpoint("maintenance.split-pack-staged")?;
@@ -2113,6 +2356,20 @@ impl<'a> StagedPack<'a> {
         let pack = sibling(&idx, b".pack");
         let mut index_lock =
             LockFile::acquire_at(dir, &idx, crate::fsx::FsyncComponent::PackMetadata)?;
+        let mark_promisor = || -> Result<(), Error> {
+            if !self.promisor {
+                return Ok(());
+            }
+            let marker = sibling(&idx, b".promisor");
+            if dir.lstat(&marker)?.is_none() {
+                LockFile::acquire_at(dir, &marker, crate::fsx::FsyncComponent::PackMetadata)?
+                    .commit_new()?;
+            } else {
+                dir.open_read(&marker)?;
+            }
+            failpoint("maintenance.pack-before-promisor-pack")?;
+            Ok(())
+        };
         let old = dir.lstat(&idx)?;
         let old_pack = dir.lstat(&pack)?;
         if let Some(old) = old {
@@ -2123,6 +2380,7 @@ impl<'a> StagedPack<'a> {
                 && matches!(old.kind, Kind::File { .. })
             {
                 verify_pack_checksum(dir, &pack, self.hash)?;
+                mark_promisor()?;
                 if let Some(mtimes) = &self.mtimes {
                     failpoint("maintenance.pack-before-mtimes")?;
                     publish_sidecar_at(dir, &sibling(&idx, b".mtimes"), mtimes)?;
@@ -2136,6 +2394,10 @@ impl<'a> StagedPack<'a> {
                 Err(changed("existing pack index"))
             };
         }
+        // Under the pack index lock, publish `.promisor` metadata before
+        // installing `.pack` and `.idx` so an indexed pack never appears
+        // without its promisor provenance (ADR-0003).
+        mark_promisor()?;
         if old_pack.is_some() {
             verify_pack_checksum(dir, &pack, self.hash)?;
             #[cfg(unix)]
@@ -2201,7 +2463,11 @@ impl<'a> StagedPack<'a> {
         index_lock.sync_content()?;
         failpoint("maintenance.pack-before-index")?;
         check_file(dir, &idx, None)?;
-        index_lock.publish_synced()
+        index_lock.publish_synced()?;
+        if self.promisor {
+            failpoint("maintenance.promisor-index-published")?;
+        }
+        Ok(())
     }
 }
 

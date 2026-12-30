@@ -41,8 +41,10 @@ impl Repository {
     }
 
     /// Configured `merge.renameLimit`, falling back to `diff.renameLimit`.
-    /// Zero means unlimited.
+    /// Matches C Git's `merge-ort` default (`7000`) when neither is set;
+    /// zero means unlimited.
     pub(super) fn merge_rename_limit(&self) -> Result<usize, Error> {
+        const DEFAULT_MERGE_RENAME_LIMIT: usize = 7000;
         for (key, label) in [
             ("merge.renamelimit", "merge.renameLimit"),
             ("diff.renamelimit", "diff.renameLimit"),
@@ -57,7 +59,7 @@ impl Repository {
                 });
             }
         }
-        Ok(0)
+        Ok(DEFAULT_MERGE_RENAME_LIMIT)
     }
 }
 
@@ -314,14 +316,14 @@ fn detect(
         |_| true,
         &mut read,
     )?;
-    if threshold < 100 {
+    if threshold < 100 && pairs.len() < removed.len() && pairs.len() < added.len() {
         let used = pairs
             .values()
-            .map(|pair| &pair.from)
-            .collect::<BTreeSet<_>>();
+            .map(|pair| pair.from.as_slice())
+            .collect::<std::collections::HashSet<_>>();
         let sources = removed
             .iter()
-            .filter(|e| !used.contains(&e.path) && relevant(&e.path))
+            .filter(|e| !used.contains(e.path.as_slice()) && relevant(&e.path))
             .collect::<Vec<_>>();
         let targets = added
             .iter()

@@ -38,6 +38,64 @@ pub struct BlameArgs {
     targets: BlameTargets,
 }
 
+struct IgnoreFiles(Vec<OsString>);
+
+impl clap::Args for IgnoreFiles {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.arg(
+            clap::Arg::new("ignore-revs-file")
+                .long("ignore-revs-file")
+                .value_name("FILE")
+                .value_parser(clap::value_parser!(OsString))
+                .action(clap::ArgAction::Append),
+        )
+        .arg(
+            clap::Arg::new("no-ignore-revs-file")
+                .long("no-ignore-revs-file")
+                .action(clap::ArgAction::SetTrue)
+                .overrides_with("no-ignore-revs-file"),
+        )
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl clap::FromArgMatches for IgnoreFiles {
+    fn from_arg_matches(args: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
+        // A negation clears earlier files, including defaults, but files
+        // named after the last negation still apply.
+        let mut files = Vec::new();
+        let reset = if args.get_flag("no-ignore-revs-file") {
+            files.push(OsString::new());
+            args.index_of("no-ignore-revs-file").unwrap_or_default()
+        } else {
+            0
+        };
+        if let (Some(indices), Some(values)) = (
+            args.indices_of("ignore-revs-file"),
+            args.get_raw("ignore-revs-file"),
+        ) {
+            files.extend(
+                indices
+                    .zip(values)
+                    .filter(|(i, _)| *i > reset)
+                    .map(|(_, v)| v.to_owned()),
+            );
+        }
+        Ok(Self(files))
+    }
+
+    fn update_from_arg_matches(
+        &mut self,
+        args: &clap::ArgMatches,
+    ) -> std::result::Result<(), clap::Error> {
+        *self = Self::from_arg_matches(args)?;
+        Ok(())
+    }
+}
+
 #[derive(Args)]
 #[group(skip)]
 struct BlameTraversal {
@@ -49,8 +107,8 @@ struct BlameTraversal {
     range: Option<RangeInclusive<usize>>,
     #[arg(long = "ignore-rev", value_name = "REV")]
     ignore_revs: Vec<OsString>,
-    #[arg(long = "ignore-revs-file", value_name = "FILE")]
-    ignore_revs_files: Vec<OsString>,
+    #[command(flatten)]
+    ignore_files: IgnoreFiles,
     #[arg(short = 'w')]
     ignore_whitespace: bool,
     /// `-M[<num>]`, rewritten by argument normalization.
@@ -255,24 +313,34 @@ fn blame_inner(
         no_textconv: args.targets.no_textconv,
         ..BlameOptions::default()
     };
-    // Configured lists come first. An empty name, from either source,
+    // An empty name, from either source,
     // forgets every file named before it.
     let top = repo.work_dir().unwrap_or(directory).to_path_buf();
+    let mut use_default = true;
     let mut files = Vec::new();
     for setting in settings.iter().filter(|setting| {
         config_stack::matches_key(&setting.entry, b"blame.ignorerevsfile").unwrap_or(false)
     }) {
         match setting.entry.value.as_deref() {
-            None | Some(b"") => files.clear(),
+            None | Some(b"") => {
+                use_default = false;
+                files.clear();
+            }
             Some(name) => files.push(top.join(native_path(name)?)),
         }
     }
-    for name in &args.traversal.ignore_revs_files {
+    for name in &args.traversal.ignore_files.0 {
         if name.is_empty() {
+            use_default = false;
             files.clear();
         } else {
             files.push(directory.join(name));
         }
+    }
+    if use_default {
+        options
+            .ignore_revs
+            .extend(repo.blame_default_ignore_revs()?);
     }
     for file in files {
         let data = std::fs::read(&file).map_err(|error| {

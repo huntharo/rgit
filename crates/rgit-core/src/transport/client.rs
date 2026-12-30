@@ -33,6 +33,10 @@ pub(super) enum Connection<'a> {
 }
 
 pub(super) fn http_uri(url: &[u8]) -> Result<Uri, Error> {
+    parse_http_uri(url, false)
+}
+
+fn parse_http_uri(url: &[u8], allow_root: bool) -> Result<Uri, Error> {
     let text = std::str::from_utf8(url).map_err(|_| Refusal::InvalidUrl)?;
     let uri: Uri = text.parse().map_err(|_| Refusal::InvalidUrl)?;
     let authority = uri.authority().ok_or(Refusal::InvalidUrl)?;
@@ -41,7 +45,7 @@ pub(super) fn http_uri(url: &[u8]) -> Result<Uri, Error> {
         || text.contains(['#', '\\'])
         || authority.host().is_empty()
         || !path.starts_with('/')
-        || path == "/"
+        || (!allow_root && path == "/")
         || authority.port().is_some_and(|port| port.as_u16() == 0)
     {
         return Err(Refusal::InvalidUrl.into());
@@ -55,6 +59,111 @@ pub(super) fn http_uri(url: &[u8]) -> Result<Uri, Error> {
         return Err(Refusal::InvalidUrl.into());
     }
     Ok(uri)
+}
+
+pub(super) fn is_extra_header(entry: &crate::store::config::Entry) -> bool {
+    entry.section.as_ref() == b"http" && entry.name == b"extraheader"
+}
+
+fn header_scope(uri: &Uri, scope: &[u8]) -> Option<usize> {
+    let prefix = parse_http_uri(scope, true).ok()?;
+    let default_port = if uri.scheme_str() == Some("https") {
+        443
+    } else {
+        80
+    };
+    if prefix.scheme() != uri.scheme()
+        || !prefix.host()?.eq_ignore_ascii_case(uri.host()?)
+        || prefix.port_u16().unwrap_or(default_port) != uri.port_u16().unwrap_or(default_port)
+    {
+        return None;
+    }
+    let path = prefix.path().trim_end_matches('/');
+    let rest = uri.path().strip_prefix(path)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(path.len() + 1)
+}
+
+/// Apply global values and the most specific matching URL section in
+/// config order. Resolve resets before interpreting any header value.
+fn extra_headers(
+    uri: &Uri,
+    settings: &[crate::store::config_stack::Setting],
+) -> Result<header::HeaderMap, Error> {
+    let mut matches = Vec::new();
+    let mut longest = 0;
+    for setting in settings {
+        let entry = &setting.entry;
+        if !is_extra_header(entry) {
+            continue;
+        }
+        let rank = if let Some(scope) = &entry.subsection {
+            let Some(rank) = header_scope(uri, scope) else {
+                continue;
+            };
+            rank
+        } else {
+            0
+        };
+        longest = longest.max(rank);
+        matches.push((rank, entry));
+    }
+    matches.retain(|(rank, _)| *rank == 0 || *rank == longest);
+    let first = matches
+        .iter()
+        .rposition(|(_, entry)| entry.value.as_deref() == Some(b""))
+        .map_or(0, |reset| reset + 1);
+    let mut headers = header::HeaderMap::new();
+    let mut bytes = 0usize;
+    for (_, entry) in &matches[first..] {
+        let invalid = Error::Protocol("invalid http.extraHeader");
+        let raw = entry
+            .value
+            .as_deref()
+            .ok_or(Error::Protocol("missing http.extraHeader value"))?;
+        bytes += raw.len();
+        if bytes > 64 * 1024 || headers.len() >= 128 || raw.contains(&b'\r') || raw.contains(&b'\n')
+        {
+            return Err(invalid);
+        }
+        let Some(split) = raw.iter().position(|&b| b == b':') else {
+            return Err(invalid);
+        };
+        let name = header::HeaderName::from_bytes(&raw[..split])
+            .map_err(|_| Error::Protocol("invalid extra header name"))?;
+        if matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "content-type"
+                | "transfer-encoding"
+                | "connection"
+                | "upgrade"
+                | "te"
+                | "trailer"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "git-protocol"
+                | "expect"
+        ) {
+            return Err(Error::Protocol("reserved transport header"));
+        }
+        let mut value = header::HeaderValue::from_bytes(raw[split + 1..].trim_ascii())
+            .map_err(|_| Error::Protocol("invalid extra header value"))?;
+        value.set_sensitive(true);
+        headers.append(name, value);
+    }
+    if !headers.is_empty() {
+        if uri.scheme_str() != Some("https") {
+            return Err(Error::Protocol("extra headers require HTTPS"));
+        }
+        // Never authorize a path that can escape its configured prefix.
+        if uri.path().split('/').any(|s| matches!(s, "." | ".."))
+            || uri.path().to_ascii_lowercase().contains("%2e")
+        {
+            return Err(Refusal::InvalidUrl.into());
+        }
+    }
+    Ok(headers)
 }
 
 impl<'a> Connection<'a> {
@@ -79,9 +188,21 @@ impl<'a> Connection<'a> {
                 let uri = http_uri(url)?;
                 let mut http = Http::new(uri.clone(), options, mode)?;
                 http.protocol = super::protocol_parameter(repo, options)?;
+                let config = super::config_stack(repo, options)?.unwrap_or_default();
+                if config
+                    .iter()
+                    .any(|s| is_extra_header(&s.entry) && !s.protected())
+                    && let Some(repo) = repo
+                    && !repo.execution_trusted(&crate::store::config_stack::safe_directories(
+                        &config,
+                    )?)?
+                {
+                    return Err(Refusal::UntrustedRepository.into());
+                }
+                http.extra = extra_headers(&uri, &config)?;
                 if options.credential_runner.is_some()
                     && options.http_credential.is_none()
-                    && let Some(config) = super::config_stack(repo, options)?
+                    && !http.extra.contains_key(header::AUTHORIZATION)
                     && super::credential::configured(&config)
                 {
                     if let Some(repo) = repo
@@ -93,6 +214,10 @@ impl<'a> Connection<'a> {
                     }
                     http.helper = super::credential::Exchange::new(&uri, &config)?;
                 }
+                http.extra_settings = config
+                    .into_iter()
+                    .filter(|s| is_extra_header(&s.entry))
+                    .collect();
                 Ok(Self::Http(http))
             }
             Scheme::Ssh | Scheme::Git => Err(Refusal::InvalidUrl.into()),
@@ -132,6 +257,8 @@ pub(super) struct Http<'a> {
     base: String,
     options: &'a Options,
     authorization: Option<header::HeaderValue>,
+    extra: header::HeaderMap,
+    extra_settings: Vec<crate::store::config_stack::Setting>,
     helper: Option<super::credential::Exchange>,
     tried_helper: bool,
     pending_helper: bool,
@@ -178,6 +305,8 @@ impl<'a> Http<'a> {
             base: uri.to_string().trim_end_matches('/').to_owned(),
             options,
             authorization,
+            extra: header::HeaderMap::new(),
+            extra_settings: Vec::new(),
             helper: None,
             tried_helper: false,
             pending_helper: false,
@@ -213,12 +342,15 @@ impl<'a> Http<'a> {
                 "redirect must preserve origin and use discovery",
             ));
         }
-        self.base = target
+        let base = target
             .strip_suffix(advertisement)
             .ok_or(Error::Protocol(
                 "redirect changed Smart Git discovery route",
             ))?
             .to_owned();
+        let extra = extra_headers(&http_uri(base.as_bytes())?, &self.extra_settings)?;
+        self.extra = extra;
+        self.base = base;
         Ok(target)
     }
 
@@ -243,7 +375,7 @@ impl<'a> Http<'a> {
         let mut redirects = 0;
         loop {
             self.options.cancellation.check()?;
-            let mut headers = header::HeaderMap::new();
+            let mut headers = self.extra.clone();
             if let Some(auth) = &self.authorization {
                 headers.insert(header::AUTHORIZATION, auth.clone());
             }
@@ -482,6 +614,58 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn extra_headers_match_origin_and_path_components() -> Result<(), Error> {
+        use crate::store::config_stack::{load_entries, pair};
+        let uri = http_uri(b"https://EXAMPLE.org/org/repo")?;
+        let settings = load_entries(
+            vec![
+                pair(b"http.extraheader=X-Test: global")?,
+                pair(b"http.https://example.org/.extraheader=X-Test: parent")?,
+                pair(b"http.https://example.org:443/org/.extraheader=X-Test: org")?,
+                pair(b"http.https://example.org/org/re.extraheader=X-Test: partial")?,
+                pair(b"http.https://example.org:8443/org/repo.extraheader=X-Test: other port")?,
+                pair(b"http.https://example.org.evil/org/repo.extraheader=X-Test: other host")?,
+            ],
+            None,
+            false,
+        )?;
+        let headers = extra_headers(&uri, &settings)?;
+        let values = headers.get_all("x-test").iter().collect::<Vec<_>>();
+        assert_eq!(values, ["global", "org"]);
+        assert!(values.iter().all(|v| v.is_sensitive()));
+        assert!(extra_headers(&http_uri(b"http://example.org/org/repo")?, &settings).is_err());
+        let options = Options::default();
+        let mut client = Http::new(uri.clone(), &options, Scheme::Https)?;
+        client.extra = headers;
+        client.extra_settings = settings;
+        let route = "/info/refs?service=git-upload-pack";
+        client.redirect(
+            &format!("{uri}{route}"),
+            &format!("/other/repo{route}"),
+            route,
+            false,
+        )?;
+        assert_eq!(
+            client.extra.get_all("x-test").iter().collect::<Vec<_>>(),
+            ["global", "parent"]
+        );
+        for value in [
+            b"Host: another".as_slice(),
+            b"Content-Length: 4",
+            b"X-Test: first\r\nOther: second",
+            b"invalid",
+        ] {
+            let settings = load_entries(
+                vec![pair(&[b"http.extraHeader=".as_slice(), value].concat())?],
+                None,
+                false,
+            )?;
+            assert!(extra_headers(&uri, &settings).is_err());
+        }
+        Ok(())
+    }
 
     fn platform_work() -> (usize, usize) {
         (

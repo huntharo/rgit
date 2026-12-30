@@ -24,6 +24,18 @@ impl<'a> Pattern<'a> {
         }
     }
 
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub(crate) fn anchored(&self) -> bool {
+        self.anchored
+    }
+
+    pub(crate) fn directory(&self) -> bool {
+        self.directory
+    }
+
     pub(crate) fn matches(
         &self,
         path: &[u8],

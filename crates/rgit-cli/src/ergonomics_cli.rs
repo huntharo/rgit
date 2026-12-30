@@ -215,6 +215,9 @@ pub(crate) struct AddOptions {
     pub ignore_errors: bool,
     #[arg(long, overrides_with = "ignore_errors")]
     pub no_ignore_errors: bool,
+    /// Allow updating index entries outside the sparse-checkout cone.
+    #[arg(long)]
+    pub sparse: bool,
 }
 
 pub(crate) fn run(
@@ -1453,6 +1456,10 @@ struct CheckoutTargetArgs {
     overwrite_ignore: bool,
     #[arg(long, overrides_with = "overwrite_ignore")]
     no_overwrite_ignore: bool,
+    #[arg(long, overrides_with = "no_progress")]
+    progress: bool,
+    #[arg(long, overrides_with = "progress")]
+    no_progress: bool,
     operands: Vec<OsString>,
     #[arg(last = true)]
     paths: Vec<OsString>,

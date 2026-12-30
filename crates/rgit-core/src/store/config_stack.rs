@@ -388,6 +388,21 @@ impl Loader<'_> {
             }
             return Ok(None);
         }
+        if let Some(pattern) = test.strip_prefix(b"hostname:") {
+            // Use the OS name verbatim, without DNS expansion or HOSTNAME.
+            #[cfg(unix)]
+            let host = Some(rustix::system::uname().nodename().to_bytes().to_vec());
+            #[cfg(windows)]
+            let host = rgit_fs_win::hostname();
+            #[cfg(not(any(unix, windows)))]
+            let host: Option<Vec<u8>> = None;
+            if let Some(host) = host
+                && self.wild(pattern, &host, false)?
+            {
+                return Ok(Some(Condition::default()));
+            }
+            return Ok(None);
+        }
         if let Some(pattern) = test.strip_prefix(b"onbranch:") {
             if let Some(repo) = self.repo.take() {
                 self.branch = repo.head_reference()?.0;

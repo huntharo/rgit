@@ -315,7 +315,8 @@ impl LocalRepository {
         let to = to.strip_suffix(b"/").unwrap_or(to);
         validate_path(from)?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let mut state = snapshot.decode(self)?;
+        let projection = super::sparse_checkout::SparseWorking::for_local(self)?;
+        let mut state = snapshot.decode_for_projection(self, projection.is_some())?;
         if state.entries.iter().any(|row| row.stage != 0) {
             return Err(Error::UnmergedIndex);
         }
@@ -393,11 +394,17 @@ impl LocalRepository {
         if let Some(list) = preview.as_mut() {
             list.push((from.to_vec(), to.clone()));
         }
+        let mut rules = projection.as_ref().map(|s| s.rules()).transpose()?;
         for path in moved {
             let leaf = index
                 .remove(&path)
                 .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
             let dest = [to.as_slice(), &path[from.len()..]].concat();
+            if let Some(rules) = rules.as_mut()
+                && (!rules.includes(&path)? || !rules.includes(&dest)?)
+            {
+                return Err(Error::UnsupportedCapability("mv outside sparse checkout"));
+            }
             if path != from
                 && let Some(list) = preview.as_mut()
             {
@@ -426,11 +433,23 @@ impl LocalRepository {
                 row
             })
             .collect();
+        let encoded = if let Some(projection) = &projection
+            && projection.is_sparse_index()
+        {
+            projection.encode_stored_index(
+                self,
+                snapshot.bytes(),
+                state.entries,
+                &state.resolve_undo.records,
+            )?
+        } else {
+            super::index::encode_index(&state)?
+        };
         let bytes = crate::index_ext::policy::finish_with(
             &self.store,
             &self.git,
             snapshot.bytes(),
-            super::index::encode_index(&state)?,
+            encoded,
             crate::SplitRequest::Config,
             crate::UntrackedRequest::Config,
         )?;

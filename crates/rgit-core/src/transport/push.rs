@@ -1465,14 +1465,14 @@ fn walk_local_delta(
 ) -> Result<Option<LocalDelta>, Error> {
     let hash = destination.object_hash();
     let mut receiver = ReadSession::new(destination.inner.local_object_database()?);
-    let mut todo: Vec<_> = wants.iter().map(|&id| (id, None)).collect();
+    let mut todo: Vec<_> = wants.iter().map(|&id| (id, None, None)).collect();
     let mut seen = BTreeSet::new();
     let mut objects = Vec::new();
     let mut common = BTreeMap::<Oid, BTreeSet<Oid>>::new();
     let mut ancestors = None;
     let mut remaining = 8 * 1024 * 1024usize;
     let mut edges = 0;
-    while let Some((id, kind)) = todo.pop() {
+    while let Some((id, kind, base)) = todo.pop() {
         cancel.check()?;
         if !seen.insert(id) {
             continue;
@@ -1480,7 +1480,11 @@ fn walk_local_delta(
         // Membership only prunes the sender walk. Quarantine still
         // authenticates each omitted dependency, unless a protected
         // published snapshot holds it in place.
-        if (haves.contains(&id) || kind.is_some()) && receiver.contains_local(id)? {
+        let probe = haves.contains(&id) || kind.is_some();
+        if probe {
+            super::fetch_pack::bump_delta_probes();
+        }
+        if probe && receiver.contains_local(id)? {
             if haves.contains(&id) {
                 common.entry(id).or_default().insert(id);
                 continue;
@@ -1531,12 +1535,41 @@ fn walk_local_delta(
             return Ok(None);
         };
         remaining = next;
-        let links = scoped_links(hash, id, &object, &Boundaries::new())?;
-        edges += links.len();
+        // Only a scheduling hint. The receiver independently aligns the
+        // actual pack against CAS-protected tips, or checks the full graph.
+        if object.kind == ObjectKind::Tree
+            && let Some(base) = base
+            && let Ok(old) = receiver.read(base)
+            && old.kind == ObjectKind::Tree
+        {
+            super::quarantine::compare_trees(hash, &object, &old, |child, kind, prior| {
+                if prior != Some(child) {
+                    edges += 1;
+                    todo.push((child, Some(kind), prior));
+                }
+                Ok(())
+            })?;
+        } else {
+            let links = scoped_links(hash, id, &object, &Boundaries::new())?;
+            let prior = if object.kind == ObjectKind::Commit
+                && let Some(&(tip, _)) = links
+                    .iter()
+                    .find(|(oid, k)| *k == ObjectKind::Commit && haves.contains(oid))
+                && let Ok(parent) = receiver.read(tip)
+                && parent.kind == ObjectKind::Commit
+            {
+                super::quarantine::links(hash, &parent)?
+                    .first()
+                    .map(|&(tree, _)| tree)
+            } else {
+                None
+            };
+            edges += links.len();
+            todo.extend(links.into_iter().map(|(id, kind)| (id, Some(kind), prior)));
+        }
         if edges > 65536 {
             return Ok(None);
         }
-        todo.extend(links.into_iter().map(|(id, kind)| (id, Some(kind))));
         objects.push((id, object));
     }
     Ok(Some(LocalDelta {
@@ -2999,7 +3032,12 @@ pub(super) fn build_pack(
     let mut pack = HEADER.to_vec();
     pack.extend_from_slice(&[0; 4]);
     let mut writer = PackWriter::new(pack, (wire::MAX_PACK - hash.byte_len()) as u64);
-    if !selection.ofs_delta {
+    // Unrelated directories in one shallow snapshot make poor delta
+    // candidates. Do not run a sliding delta search for each directory.
+    let tree_snapshot = matches!(selection.filter, Some(super::promisor::Filter::BlobNone))
+        && !boundaries.is_empty()
+        && selection.haves.is_empty();
+    if !selection.ofs_delta || tree_snapshot {
         writer = writer.without_deltas();
     }
     while let Some((oid, depth, path)) = todo.pop() {
@@ -3020,6 +3058,9 @@ pub(super) fn build_pack(
         let path = path.unwrap_or_default();
         if visited.len() > 262_144 {
             return Err(Error::Protocol("transfer pack exceeds object count limit"));
+        }
+        if selection.filter.is_some() {
+            super::fetch_pack::bump_filtered_reads();
         }
         let object = match reader.read(oid) {
             Err(crate::store::Error::MissingObject(missing))

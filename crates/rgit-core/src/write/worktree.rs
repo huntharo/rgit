@@ -452,7 +452,8 @@ impl LocalRepository {
                 put(admin, b"refs/heads", REFTABLE_SENTINEL)?;
                 put(admin, HEAD, REFTABLE_HEAD)?;
                 put(admin, b"reftable/tables.list", b"")?;
-                let stack = Stack::open_at(admin, reftable_hash(self.hash())).map_err(boxed)?;
+                let mut stack = Stack::open_at(admin, reftable_hash(self.hash())).map_err(boxed)?;
+                stack.set_lock_timeout(self.store.reftable_timeout()?);
                 let log = log_line(
                     self.hash(),
                     None,

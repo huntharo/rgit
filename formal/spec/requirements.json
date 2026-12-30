@@ -1,6 +1,223 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-PARITY-1601": {
+      "statement": "Recognizing a superseded reflog deletion after compaction requires the tombstone and a newer ref update.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/reftable/publication.rs::compacted_log_deletion_needs_both_the_tombstone_and_a_newer_ref",
+      "notes": "PWR-1181"
+    },
+    "REQ-PARITY-1602": {
+      "statement": "Ref lock retries respect the timeout and only retry lock contention.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/lock.rs::bounded_retries_only_repeat_contention",
+      "notes": "PWR-1181"
+    },
+    "REQ-PARITY-1603": {
+      "statement": "Bounded reftable enumeration skips unrequested rows without relaxing validation for deletes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/reftable/scan.rs::count_skips_unrequested_rows_and_validates_delete_inputs",
+      "notes": "PWR-1181"
+    },
+    "REQ-PARITY-1604": {
+      "statement": "Concurrent ref transactions leave Git-readable deletions and ordered pages.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_refs_alternates_blame.rs::tombstone_and_bounded_pages_survive_concurrent_writers",
+      "notes": "PWR-1181"
+    },
+    "REQ-PARITY-1605": {
+      "statement": "Walking a borrowed commit graph checks pack coverage without decoding each commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/rev_list.rs::alternate_walk_checks_coverage_without_decoding_history",
+      "notes": "PWR-1182"
+    },
+    "REQ-PARITY-1606": {
+      "statement": "Filtered clone and point reads limit object reads to the requested depth and paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_transport_partial_push.rs::filtered_clone_and_point_reads_scale_with_selected_objects",
+      "notes": "PWR-1183"
+    },
+    "REQ-PARITY-1607": {
+      "statement": "Changing the cone preserves sparse directory entries outside the selection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave16_sparse_worktree_shallow.rs::w16_p4_sparse_index_set_preserves_untouched_sparse_dirs_scaling",
+      "notes": "PWR-1184"
+    },
+    "REQ-PARITY-1608": {
+      "statement": "Pushing one modified file checks the changed tree path without probing every unchanged blob.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_transport_partial_push.rs::incremental_push_probes_only_changed_paths_in_wide_trees",
+      "notes": "PWR-1185"
+    },
+    "REQ-PARITY-1609": {
+      "statement": "Literal pickaxe comparisons reuse repeated blobs and cancel pure renames.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/history_filter/literal.rs::repeated_literal_pairs_scan_distinct_blobs_once_and_cancel_renames",
+      "notes": "PWR-1186"
+    },
+    "REQ-PARITY-1610": {
+      "statement": "Distant checkout bounds work as the number of files grows and reuses unchanged files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave16_sparse_worktree_shallow.rs::w16_p6_distant_checkout_scaling_and_force_reuse",
+      "notes": "PWR-1186"
+    },
+    "REQ-PARITY-1611": {
+      "statement": "Merge-tree handles growing sets of renames within the tested work budget.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave16_sparse_worktree_shallow.rs::w16_p7_merge_tree_rename_scaling_n_2n_4n",
+      "notes": "PWR-1186"
+    },
+    "REQ-PARITY-1612": {
+      "statement": "Status reports untracked entries with bounded growth in filesystem operations across directories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave16_sparse_worktree_shallow.rs::w16_p8_status_directory_range_narrowing_n_2n_4n",
+      "notes": "PWR-1186"
+    },
+    "REQ-PARITY-1613": {
+      "statement": "After a no-checkout clone, sparse checkout and checkout HEAD populate selected paths for blame.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_sparse_worktree_shallow.rs::w16_a_cli_no_checkout_sparse_checkout_non_cone_and_cone_sparse_index_blame",
+      "notes": "PWR-1187"
+    },
+    "REQ-PARITY-1614": {
+      "statement": "Full fsck accepts transitive promises through loose trees but reports unrelated missing local objects in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave16_promisor_fsck_repack.rs::fsck_tree0_lazy_loose_trees_and_negative_local_missing_dual_hash",
+      "notes": "PWR-1188"
+    },
+    "REQ-PARITY-1615": {
+      "statement": "A local commit can reuse a promised blob and pruning preserves promisor objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave16_promisor_fsck_repack.rs::fsck_local_commit_reusing_promised_blob_and_prune_exclude_promisor",
+      "notes": "PWR-1188"
+    },
+    "REQ-PARITY-1616": {
+      "statement": "Non-cone selection with 300 patterns matches Git as the tree grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave16_sparse_worktree_shallow.rs::w16_c_non_cone_300_patterns_scaling_n_2n_4n",
+      "notes": "PWR-1189"
+    },
+    "REQ-PARITY-1617": {
+      "statement": "Sparse clone matches Git while leaving filtered nested blobs absent.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_transport_partial_push.rs::sparse_clone_matches_git_before_any_nested_blob_is_read",
+      "notes": "PWR-1190"
+    },
+    "REQ-PARITY-1618": {
+      "statement": "An interruption during sparse initialization leaves the clone unpublished.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_transport_partial_push.rs::sparse_initialization_crashes_leave_the_clone_unpublished",
+      "notes": "PWR-1190"
+    },
+    "REQ-PARITY-1619": {
+      "statement": "An explicit excluded path gives add exit status 1 unless --sparse is supplied.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_sparse_worktree_shallow.rs::w16_e_cli_add_outside_cone_exit_code_1_and_add_sparse",
+      "notes": "PWR-1190"
+    },
+    "REQ-PARITY-1620": {
+      "statement": "Move, restore and cherry-pick work with a sparse index and preserve untouched sparse directories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_sparse_worktree_shallow.rs::w16_f_cli_mv_cherry_pick_restore_with_sparse_index",
+      "notes": "PWR-1191"
+    },
+    "REQ-PARITY-1621": {
+      "statement": "Retrying checkout after journal interruption restores selected content and preserves skipped directory entries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave16_sparse_worktree_shallow.rs::w16_f_sparse_index_failpoint_recovery",
+      "notes": "PWR-1191"
+    },
+    "REQ-PARITY-1622": {
+      "statement": "Full repack and GC keep promisor objects separate from ordinary objects in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave16_promisor_fsck_repack.rs::repack_and_gc_preserve_promisor_separation_dual_hash",
+      "notes": "PWR-1192"
+    },
+    "REQ-PARITY-1623": {
+      "statement": "Interrupted repack and GC preserve promisor provenance and connectivity.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_promisor_fsck_repack.rs::cli_promisor_repack_and_gc_failpoint_crash_cuts_preserve_provenance",
+      "notes": "PWR-1192"
+    },
+    "REQ-PARITY-1624": {
+      "statement": "Shallow rebase replays visible commits and refuses when the required base is hidden by the cut.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave16_sparse_worktree_shallow.rs::w16_h_shallow_rebase_above_and_across_boundary",
+      "notes": "PWR-1193"
+    },
+    "REQ-PARITY-1625": {
+      "statement": "Fetch supports HEAD mapped to a local branch and binary unit suffixes on blob limits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_transport_partial_push.rs::fetch_head_to_branch_and_blob_units",
+      "notes": "PWR-1194"
+    },
+    "REQ-PARITY-1626": {
+      "statement": "Blame finds the root ignore list from a subdirectory or bare repository and honors ordered resets.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_refs_alternates_blame.rs::blame_defaults_are_root_relative_and_reset_in_argument_order",
+      "notes": "PWR-1195"
+    },
+    "REQ-PARITY-1627": {
+      "statement": "Hostname conditions select matching includes when includes are enabled.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_refs_alternates_blame.rs::hostname_matches_globs_without_using_environment",
+      "notes": "PWR-1195"
+    },
+    "REQ-PARITY-1628": {
+      "statement": "Quiet stash pop, apply and drop suppress normal output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_sparse_worktree_shallow.rs::w16_l_cli_stash_pop_apply_drop_quiet",
+      "notes": "PWR-1195"
+    },
+    "REQ-PARITY-1629": {
+      "statement": "HTTPS applies matching gitdir and URL settings and refuses a redirect to another origin.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_transport_partial_push.rs::gitdir_headers_are_scoped_and_stop_at_origin_redirects",
+      "notes": "PWR-1174"
+    },
+    "REQ-PARITY-1630": {
+      "statement": "Checkout accepts explicit progress and no-progress switches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_sparse_worktree_shallow.rs::pwr1174_cli_checkout_progress_and_no_progress",
+      "notes": "PWR-1174"
+    },
+    "REQ-PARITY-1631": {
+      "statement": "An interrupted checkout can retry from the original physical worktree image despite line-ending conversion or an ignored executable bit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave16_sparse_worktree_shallow.rs::checkout_recovery_matches_physical_bytes_and_mode",
+      "notes": "PWR-1186"
+    },
     "REQ-PARITY-1301": {
       "statement": "A bounded topological page visits only the necessary prefix and limits tree reads across growing gaps.",
       "tier": "os_oracle",

@@ -433,6 +433,42 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                     self.assertEqual([], row[label]["isolation_violations"], msg=row)
             self.assertEqual("exact", by_id["mega_p0090_write_tree_after_apply"]["parity"])
 
+    def test_wave16_head_to_head_postconditions(self):
+        git = shutil.which("git")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "history.git"
+            matrix._fast_import_dag(git, repo, num_commits=350, num_files=8,
+                                    merge_every=400, bare=True)
+            _git(git, repo, "commit-graph", "write", "--reachable")
+            before = _git(git, repo, "show-ref")
+            out = root / "out"
+            rc = matrix.main([
+                "--synthetic-suite", "--scale", "smoke", "--quick",
+                "--linux-repo", str(repo), "--only", "W16",
+                "--git", git, "--rgit", git, "--allow-any-git", "--out-dir", str(out),
+            ])
+            self.assertEqual(rc, 0)
+            summary = json.loads((out / "perf-matrix-scorecard.json").read_text())
+            rows = summary["rows"]
+            self.assertEqual(summary["wave16"], rows)
+            self.assertEqual({row["case_id"] for row in rows}, {
+                "syn_p1400_reftable_delete", "syn_p1400_contention_files",
+                "syn_p1400_contention_reftable", "syn_p6300_count_files",
+                "syn_p6300_count_reftable", "mega_p0001_alternates_walk",
+                "mega_p5601_clone_tree", "mega_p5601_clone_blob_depth",
+                "syn_p2000_set_sparse_index", "syn_p2000_set_non_cone",
+                "syn_p5413_push_one_file", "syn_p5413_connectivity_push",
+                "mega_p0006_checkout_distant", "mega_p4200_pickaxe_literal",
+            })
+            for row in rows:
+                self.assertEqual(row["status"], "ok", row)
+                self.assertNotEqual(row["parity"], "stdout_mismatch", row)
+            self.assertEqual(before, _git(git, repo, "show-ref"))
+            self.assertEqual(30000, 3 * matrix.SCALE_PROFILES["mega"]["sparse_cones"]
+                             * matrix.SCALE_PROFILES["mega"]["sparse_files_per_cone"])
+            self.assertEqual(50000, matrix.SCALE_PROFILES["mega"]["refs_count"])
+
     def test_wave15_commit_targets_and_private_merged_refs(self):
         git = shutil.which("git")
         with tempfile.TemporaryDirectory() as tmp:

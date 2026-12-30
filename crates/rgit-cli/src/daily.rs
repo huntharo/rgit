@@ -977,16 +977,22 @@ enum StashCommand {
         stash: String,
     },
     Apply {
+        #[arg(short, long)]
+        quiet: bool,
         #[arg(long)]
         index: bool,
         stash: Option<String>,
     },
     Pop {
+        #[arg(short, long)]
+        quiet: bool,
         #[arg(long)]
         index: bool,
         stash: Option<String>,
     },
     Drop {
+        #[arg(short, long)]
+        quiet: bool,
         stash: Option<String>,
     },
     /// Check out a new branch at the stash base and apply the entry there.
@@ -2283,7 +2289,11 @@ fn stash(
                 )?)?;
             }
         }
-        Some(StashCommand::Apply { index, stash }) => {
+        Some(StashCommand::Apply {
+            quiet: _,
+            index,
+            stash,
+        }) => {
             let (_, conflicts) = local.apply_stash_with_conflicts(
                 stash_selector(stash.as_deref())?,
                 false,
@@ -2300,7 +2310,11 @@ fn stash(
                 return Ok(1);
             }
         }
-        Some(StashCommand::Pop { index, stash }) => {
+        Some(StashCommand::Pop {
+            quiet,
+            index,
+            stash,
+        }) => {
             let number = stash_selector(stash.as_deref())?;
             let (entry, conflicts) = local.apply_stash_with_conflicts(number, true, *index)?;
             if !conflicts.is_empty() {
@@ -2311,17 +2325,21 @@ fn stash(
                         String::from_utf8_lossy(path)
                     )?;
                 }
-                writeln!(out, "The stash entry is kept in case you need it again.")?;
+                if !*quiet {
+                    writeln!(out, "The stash entry is kept in case you need it again.")?;
+                }
                 return Ok(1);
             }
-            if let Some(entry) = entry {
+            if !*quiet && let Some(entry) = entry {
                 dropped(out, stash.as_deref(), number, &entry.id)?;
             }
         }
-        Some(StashCommand::Drop { stash }) => {
+        Some(StashCommand::Drop { quiet, stash }) => {
             let number = stash_selector(stash.as_deref())?;
             let id = local.drop_stash(number)?;
-            dropped(out, stash.as_deref(), number, &id)?;
+            if !*quiet {
+                dropped(out, stash.as_deref(), number, &id)?;
+            }
         }
         Some(StashCommand::Branch { branch, stash }) => {
             let number = stash_selector(stash.as_deref())?;

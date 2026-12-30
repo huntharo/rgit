@@ -2611,9 +2611,6 @@ fn preflight_midx(storage: &Storage<'_>) -> Result<Option<PackDirEntries>, Error
         Some(meta) if meta.kind == Kind::Dir => {
             let entries = storage.objects.read_dir_types(b"pack")?;
             for (name, kind) in &entries {
-                if name.ends_with(b".promisor") {
-                    return Err(Error::UnsupportedCapability("promisor packs"));
-                }
                 if name == MIDX_DIR {
                     if *kind != Kind::Dir {
                         return Err(special());
@@ -2626,7 +2623,7 @@ fn preflight_midx(storage: &Storage<'_>) -> Result<Option<PackDirEntries>, Error
                     }
                     continue;
                 }
-                let packed = [&b".idx"[..], b".pack", b".rev", b".mtimes"]
+                let packed = [&b".idx"[..], b".pack", b".rev", b".mtimes", b".promisor"]
                     .iter()
                     .any(|suffix| name.ends_with(suffix))
                     || name.starts_with(b"multi-pack-index");

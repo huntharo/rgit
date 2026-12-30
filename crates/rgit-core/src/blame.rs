@@ -829,11 +829,7 @@ impl<'a> ReverseChildren<'a> {
         }
         let mut visited = seen.set_positions();
         visited.truncate(visited.partition_point(|&p| (p as usize) < rows.len()));
-        if !repo
-            .inner
-            .object_database()?
-            .covers_graph_positions(rows, &visited)?
-        {
+        if !rows.covered(&repo.inner.object_database()?, &visited)? {
             return Ok(None);
         }
         if !seen.contains(bottom) {
@@ -902,6 +898,40 @@ impl Repository {
             ));
         }
         Ok(id)
+    }
+
+    /// Default ignore list for blame, relative to the worktree root.
+    /// A bare repository supplies the same path from HEAD's tree.
+    pub fn blame_default_ignore_revs(&self) -> Result<Vec<ObjectId>, Error> {
+        const NAME: &[u8] = b".git-blame-ignore-revs";
+        let data = if self.work_dir().is_some() {
+            let Some(bytes) =
+                crate::store::read_optional(&self.worktree_anchor()?, NAME, 16 * 1024 * 1024)?
+            else {
+                return Ok(Vec::new());
+            };
+            bytes
+        } else {
+            let Some(id) = self.inner.head_id()? else {
+                return Ok(Vec::new());
+            };
+            let mut objects = InspectionObjects::new(self, &self.common_anchor()?)?;
+            let tree = objects.tree_id(id.into(), self.object_hash())?;
+            let Some((TreeMode::File | TreeMode::Executable, id)) =
+                crate::inspection::find_tree_entry(&mut objects, tree, NAME)?
+            else {
+                return Ok(Vec::new());
+            };
+            let (kind, bytes) = objects.read(id)?;
+            if kind != ObjectKind::Blob {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Blob,
+                    actual: kind,
+                });
+            }
+            bytes
+        };
+        self.blame_ignore_revs_file(&data)
     }
 
     /// Parse an ignore-revs file: one full object name per line. Text after

@@ -237,6 +237,38 @@ impl PackedRefs {
         }
     }
 
+    /// Read through the last requested record, including a peeled line.
+    /// Inspect one byte of the next record before deciding it is complete.
+    pub(super) fn first_rows(&self, count: usize) -> Result<Option<Self>, Error> {
+        let Store::Sorted { file, first, len } = &self.store else {
+            return Ok(None);
+        };
+        let mut size = 16384;
+        loop {
+            let mut bytes = read_range(
+                &mut file.borrow_mut(),
+                *first..(*len).min(first.saturating_add(size)),
+            )?;
+            let mut seen = 0;
+            let mut at = 0;
+            while at < bytes.len() {
+                if seen >= count && bytes[at] != b'^' {
+                    bytes.truncate(at);
+                    return Self::parse(bytes, self.kind).map(Some);
+                }
+                let end = line_end(&bytes, at);
+                if end != at && !matches!(bytes[at], b'^' | b'#' | b'\r') {
+                    seen += 1;
+                }
+                at = end + 1;
+            }
+            if *first + bytes.len() == *len {
+                return Self::parse(bytes, self.kind).map(Some);
+            }
+            size *= 2;
+        }
+    }
+
     /// The complete parse of a sorted file whose search met something
     /// unexpected. It reports the line, or restores the order.
     fn complete(&self) -> Result<Self, Error> {

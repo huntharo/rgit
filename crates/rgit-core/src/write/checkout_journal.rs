@@ -53,11 +53,20 @@ pub(super) fn save(
         if target.get(path).is_some_and(|leaf| leaf.mode == 0o160000) {
             continue;
         }
-        let prior = image_at(wt, path, repo.hash(), true)?;
-        if let Some((leaf, data)) = prior {
+        if !private_images && let Some(leaf) = checkout.clean_verified_regular(path) {
+            // `checkout.confirm(wt)` already verified under the worktree locks
+            // that the file on disk matches this already-durable ODB blob.
             before.insert(path.clone(), leaf);
-            if target.get(path) != Some(&leaf) {
-                capture(leaf.oid, &data)?;
+        } else if !private_images && checkout.was_missing(path) {
+            // `checkout.confirm(wt)` already confirmed the path is absent on disk.
+        } else {
+            // Consume each physical image immediately. Catalog membership alone
+            // cannot prove that the packed bytes can be recovered.
+            if let Some((leaf, data)) = image_at(wt, path, repo.hash(), true)? {
+                before.insert(path.clone(), leaf);
+                if target.get(path) != Some(&leaf) {
+                    capture(leaf.oid, &data)?;
+                }
             }
         }
         if let Some(&leaf) = target.get(path) {
@@ -113,6 +122,7 @@ pub(super) fn save(
         data.push(0);
     }
     data.extend_from_slice(&plan.encode()?);
+    drop(plan);
     if data.len() > JOURNAL_LIMIT {
         return Err(WorkflowError::Limit("checkout recovery journal").into());
     }

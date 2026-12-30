@@ -243,6 +243,39 @@ fn open_store(path: &Path) -> Result<Option<Anchor>, Error> {
     }
 }
 
+/// Bulk check borrowed graph rows using the same bounded positional index
+/// reader and pack trailer checks as local walks. If the rows span stores,
+/// are loose or require a MIDX-only pack, let the ordinary ODB walk decide.
+pub(super) fn covers(
+    store: &Anchor,
+    hash: super::HashKind,
+    graph: &super::commit_graph::WalkGraph,
+    positions: &[u32],
+) -> Result<bool, Error> {
+    if store.lstat(b"pack")?.is_none() {
+        return Ok(false);
+    }
+    let dir = store.sub(b"pack")?;
+    let mut pending = positions.to_vec();
+    graph.sort_by_id(&mut pending);
+    pending.dedup();
+    let mut budget = 2 * 1024 * 1024 * 1024usize;
+    for (name, _) in dir.read_dir_types(b"")? {
+        if !super::midx::valid_idx(&name, hash) {
+            continue;
+        }
+        let mut point = super::pack::point::PointIndex::open(&dir, &name, hash, &mut budget)?;
+        point.mark_present(&mut pending, |pos| graph.id(pos))?;
+        let pack = [&name[..name.len() - 4], b".pack"].concat();
+        super::pack::check_pack_trailer(&dir, &pack, point.pack_hash)?;
+        pending.retain(|&pos| pos != u32::MAX);
+        if pending.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn identity(anchor: &Anchor) -> Result<FileId, Error> {
     Ok(anchor.id()?)
 }

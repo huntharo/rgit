@@ -2,6 +2,7 @@
 //! [`file::decode`](super::file::decode) remains the complete decoder for
 //! updates, compaction and verification.
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use rgit_kernel::{
@@ -27,7 +28,6 @@ pub(super) struct RefTable {
     pub(super) name: Vec<u8>,
     pub(super) bytes: Vec<u8>,
     pub(super) header: Header,
-    pub(super) has_logs: bool,
     blocks: Vec<Span>,
 }
 
@@ -162,6 +162,105 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Allocation-free per record. Mirror the kernel block decoder's restart,
+/// key order, update range and value checks, including across block edges.
+pub(super) fn validate_records(
+    raw: &[u8],
+    header: Header,
+    prelude: usize,
+    log: bool,
+    key: &mut Vec<u8>,
+    names: &BTreeSet<&[u8]>,
+    keys: &mut super::file::LogKeys,
+) -> Result<(), FormatError> {
+    let first = prelude + 4;
+    let end = raw.len().checked_sub(2).ok_or(FormatError::Restart)?;
+    let count = usize::from(u16::from_be_bytes([raw[end], raw[end + 1]]));
+    let records = end
+        .checked_sub(3 * count)
+        .filter(|&n| n > first)
+        .ok_or(FormatError::Restart)?;
+    let mut restarts = raw[records..end]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&b| read_u24(b))
+        .peekable();
+    if restarts.peek() != Some(&first) {
+        return Err(FormatError::Restart);
+    }
+    let mut input = Cursor(&raw[first..records]);
+    while !input.0.is_empty() {
+        let at = records - input.0.len();
+        let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
+        if let Some(&restart) = restarts.peek() {
+            if restart < at || (restart == at && shared != 0) {
+                return Err(FormatError::Restart);
+            }
+            if restart == at {
+                restarts.next();
+            }
+        }
+        let packed = input.varint()?;
+        let len = usize::try_from(packed >> 3).map_err(|_| FormatError::Overflow)?;
+        let suffix = input.take(len)?;
+        let tail = key.get(shared..).ok_or(FormatError::Key)?;
+        if !key.is_empty() && tail >= suffix {
+            return Err(FormatError::Order);
+        }
+        if shared.saturating_add(len) > MAX_BLOCK_SIZE {
+            return Err(FormatError::Key);
+        }
+        key.truncate(shared);
+        key.extend_from_slice(suffix);
+        let tag = packed & 7;
+        if log {
+            let (name, update) = super::split_log_key(key)?;
+            if update > header.max {
+                return Err(FormatError::UpdateRange);
+            }
+            if names.contains(name) {
+                keys.insert(key.clone(), tag != 0);
+            }
+            match tag {
+                0 => (),
+                1 => {
+                    input.take(2 * header.hash.width())?;
+                    input.sized()?;
+                    input.sized()?;
+                    input.varint()?;
+                    input.take(2)?;
+                    input.sized()?;
+                }
+                _ => return Err(FormatError::Value),
+            }
+        } else {
+            if key.is_empty() || suffix.contains(&0) {
+                return Err(FormatError::Key);
+            }
+            if input.varint()? > header.max - header.min {
+                return Err(FormatError::UpdateRange);
+            }
+            match tag {
+                0..=2 => {
+                    input.take(tag as usize * header.hash.width())?;
+                }
+                3 => {
+                    let target = input.sized()?;
+                    if target.is_empty() || target.contains(&0) {
+                        return Err(FormatError::Key);
+                    }
+                }
+                _ => return Err(FormatError::Value),
+            }
+        }
+    }
+    if restarts.next().is_some() {
+        return Err(FormatError::Restart);
+    }
+    Ok(())
+}
+
 impl RefTable {
     /// Check the footer and frame each reference block.
     fn open(name: Vec<u8>, bytes: Vec<u8>, hash: Hash) -> Result<Self, Error> {
@@ -170,8 +269,6 @@ impl RefTable {
             return Err(FormatError::Hash.into());
         }
         let header_size = header.version.header_size();
-        let has_logs =
-            sections.logs != 0 || (end > header_size && bytes.get(header_size) == Some(&b'g'));
         let mut blocks = Vec::new();
         let mut start = 0;
         while start < end && end != header_size {
@@ -230,7 +327,6 @@ impl RefTable {
             name,
             bytes,
             header,
-            has_logs,
             blocks,
         })
     }
@@ -275,9 +371,8 @@ impl RefTable {
         Ok(low.saturating_sub(1))
     }
 
-    /// Add the row named `from` if `exact`, or every row whose name starts
-    /// with `from`.
-    fn collect(&self, from: &[u8], exact: bool, out: &mut RefRows) -> Result<(), FormatError> {
+    /// Append matching rows in key order until the output reaches the limit.
+    fn collect(&self, from: &[u8], limit: usize, out: &mut RefRows) -> Result<(), FormatError> {
         if self.blocks.is_empty() {
             return Ok(());
         }
@@ -382,9 +477,9 @@ impl RefTable {
                     }
                     _ => return Err(FormatError::Value),
                 };
-                if key == from || !exact && key.starts_with(from) {
+                if key.starts_with(from) {
                     out.push(&key, value);
-                    if exact {
+                    if out.rows.len() >= limit {
                         return Ok(());
                     }
                 } else if key.as_slice() > from {
@@ -625,13 +720,29 @@ impl RefTable {
 }
 
 fn merged(tables: &[RefTable], prefixes: &[&[u8]], drop_deletions: bool) -> Result<RefRows, Error> {
+    merge_prefixes(tables, prefixes, drop_deletions, usize::MAX, &mut None)
+}
+
+fn merge_prefixes(
+    tables: &[RefTable],
+    prefixes: &[&[u8]],
+    drop_deletions: bool,
+    take: usize,
+    boundary: &mut Option<Vec<u8>>,
+) -> Result<RefRows, Error> {
     if tables.is_empty() {
         return Ok(RefRows::default());
     }
     if tables.len() == 1 {
         let mut rows = RefRows::default();
         for prefix in prefixes {
-            tables[0].collect(prefix, false, &mut rows)?;
+            tables[0].collect(prefix, take, &mut rows)?;
+        }
+        if rows.rows.len() == take
+            && let Some((last, _)) = rows.iter().last()
+            && boundary.as_deref().is_none_or(|key| last < key)
+        {
+            *boundary = Some(last.to_vec());
         }
         if drop_deletions {
             rows.retain(|_, value| *value != Found::Deletion);
@@ -641,12 +752,41 @@ fn merged(tables: &[RefTable], prefixes: &[&[u8]], drop_deletions: bool) -> Resu
     // Balanced merges copy each row at most once per level. Tombstones
     // must survive until the final merge, including in the newer half.
     let (older, newer) = tables.split_at(tables.len() / 2);
-    let older = merged(older, prefixes, false)?;
-    let newer = merged(newer, prefixes, false)?;
+    let older = merge_prefixes(older, prefixes, false, take, boundary)?;
+    let newer = merge_prefixes(newer, prefixes, false, take, boundary)?;
     Ok(RefRows::merge_sorted(&older, &newer, drop_deletions))
 }
 
 impl RefTables {
+    /// Each layer contributes a sorted prefix. Only keys through the
+    /// earliest truncated layer boundary are final. Tombstones or dangling
+    /// links can exhaust that prefix, in which case use the full merge.
+    pub(crate) fn first_rows(&self, limit: usize) -> Result<RefRows, Error> {
+        if self.local.is_some() {
+            return self.rows(&[b"refs/"]);
+        }
+        let mut boundary = None;
+        let mut rows = merge_prefixes(
+            &self.common,
+            &[b"refs/"],
+            true,
+            limit.saturating_add(16),
+            &mut boundary,
+        )?;
+        if let Some(last) = boundary {
+            rows.retain(|name, _| name <= last.as_slice());
+            if rows
+                .iter()
+                .filter(|(_, v)| matches!(v, Found::Direct(..)))
+                .count()
+                < limit
+            {
+                return self.rows(&[b"refs/"]);
+            }
+        }
+        Ok(rows)
+    }
+
     /// Current references whose names start with one of `prefixes`, which
     /// are in order and do not contain one another.
     pub(crate) fn rows(&self, prefixes: &[&[u8]]) -> Result<RefRows, Error> {
@@ -697,21 +837,14 @@ impl RefTables {
         Ok(rows.iter().next().map(|(name, _)| name.to_vec()))
     }
 
-    // A restart search can only prove absence in a sorted block. Validate
-    // the immutable bytes once before using point reads for write preconditions.
-    pub(crate) fn validate_for_update(&self) -> Result<(), Error> {
-        for layer in &self.common {
-            super::file::decode(&layer.bytes)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn has_logs(&self) -> bool {
-        self.common.iter().any(|t| t.has_logs)
-            || self
-                .local
-                .as_ref()
-                .is_some_and(|local| local.iter().any(|t| t.has_logs))
+    fn validate_for_update(
+        &self,
+        names: &BTreeSet<&[u8]>,
+    ) -> Result<Vec<super::file::LogKeys>, Error> {
+        self.common
+            .iter()
+            .map(|layer| super::file::validate(&layer.bytes, names))
+            .collect()
     }
 
     pub(super) fn max_update(&self) -> u64 {
@@ -719,7 +852,79 @@ impl RefTables {
     }
 }
 
+pub(crate) struct Script<'a> {
+    pub(crate) tables: RefTables,
+    pub(super) list: Vec<u8>,
+    pub(super) lock: crate::write::LockFile<'a>,
+    pub(crate) logs: super::file::LogKeys,
+}
+
+impl RefTables {
+    pub(crate) fn log_names(
+        &self,
+        logs: &mut super::file::LogKeys,
+        names: &[Vec<u8>],
+        requested: &BTreeSet<&[u8]>,
+    ) -> Result<BTreeSet<Vec<u8>>, Error> {
+        // Dereferencing an alias can introduce names not in the original
+        // command. Inspect their logs in exactly the same locked snapshot.
+        let extra = names
+            .iter()
+            .map(Vec::as_slice)
+            .filter(|n| !requested.contains(n))
+            .collect::<BTreeSet<_>>();
+        if !extra.is_empty() {
+            for layer in self.validate_for_update(&extra)? {
+                logs.extend(layer);
+            }
+        }
+        logs.retain(|_, live| *live);
+        logs.keys()
+            .map(|k| Ok(super::split_log_key(k)?.0.to_vec()))
+            .collect()
+    }
+}
+
 impl Stack {
+    /// The restart search proves absence only in a sorted block. Validate
+    /// the entire preimage before taking the lock. After contention, replan
+    /// from the locked manifest, reusing checks only for byte-identical layers.
+    pub(crate) fn lock_script(
+        &self,
+        observed: (Vec<u8>, RefTables),
+        names: &BTreeSet<&[u8]>,
+    ) -> Result<Script<'_>, Error> {
+        let (mut list, mut tables) = observed;
+        let mut keys = tables.validate_for_update(names)?;
+        let dir = self.git.sub(DIR)?;
+        let lock = self.lock(&dir)?;
+        let current = read(&dir, LIST)?;
+        if current != list {
+            let layers = self.open_ref_tables(&dir, &current)?;
+            let shared = layers
+                .iter()
+                .zip(&tables.common)
+                .take_while(|(a, b)| a.name == b.name && a.bytes == b.bytes)
+                .count();
+            keys.truncate(shared);
+            for layer in &layers[shared..] {
+                keys.push(super::file::validate(&layer.bytes, names)?);
+            }
+            tables.common = layers;
+            list = current;
+        }
+        let mut logs = super::file::LogKeys::new();
+        for layer in keys {
+            logs.extend(layer);
+        }
+        Ok(Script {
+            tables,
+            list,
+            lock,
+            logs,
+        })
+    }
+
     /// Every reference block of one snapshot of the stack. Rows are decoded
     /// on demand from bytes that no later publication can change.
     pub(crate) fn ref_tables(&self) -> Result<RefTables, Error> {
@@ -921,8 +1126,6 @@ mod tests {
         Ok(())
     }
 
-    /// Any flipped byte in a reference block gives an error or rows, never a
-    /// panic, and truncation is always an error.
     #[test]
     fn write_preimage_rejects_unordered_keys_and_replans_a_stale_list() -> Result<(), Error> {
         let tmp = tempfile::tempdir().map_err(crate::Error::from)?;
@@ -945,12 +1148,13 @@ mod tests {
             &[],
         )?;
         let mut called = false;
+        let script = stack.lock_script((list, tables), &BTreeSet::new())?;
         stack.update_scripting_observed(
-            &list,
-            &tables,
+            script,
             &[change(b"refs/heads/b")],
             &[],
             &[],
+            true,
             || {
                 called = true;
                 Ok(())
@@ -959,7 +1163,7 @@ mod tests {
         assert!(called);
         let mut current = stack.ref_tables()?;
         assert_eq!(current.rows(&[b"refs/heads/"])?.iter().count(), 4);
-        current.validate_for_update()?;
+        current.validate_for_update(&BTreeSet::new())?;
         // Only the variable suffix bytes of these two non-restart keys differ.
         let bytes = &mut current.common[0].bytes;
         let y = bytes
@@ -971,10 +1175,87 @@ mod tests {
             .position(|&b| b == b'z')
             .ok_or(FormatError::Key)?;
         bytes.swap(y, z);
-        assert!(current.validate_for_update().is_err());
+        assert!(current.validate_for_update(&BTreeSet::new()).is_err());
+
+        let stale = stack.ref_tables_with_list()?;
+        let name = b"refs/heads/a";
+        let expected = RefValue::Direct(vec![1; 20]);
+        let mut winner = change(name);
+        winner.expected = Some(expected);
+        winner.value = RefValue::Direct(vec![2; 20]);
+        let log = crate::reftable::LogChange {
+            name: name.to_vec(),
+            value: Some(crate::reftable::LogUpdate {
+                old: vec![1; 20],
+                new: vec![2; 20],
+                name: b"writer".to_vec(),
+                email: b"writer@example.test".to_vec(),
+                seconds: 1,
+                offset_hhmm: 0,
+                message: b"winner\n".to_vec(),
+            }),
+        };
+        stack.update(std::slice::from_ref(&winner), std::slice::from_ref(&log))?;
+        let mut loser = winner.clone();
+        loser.value = RefValue::Direct(vec![3; 20]);
+        let script = stack.lock_script(stale, &BTreeSet::new())?;
+        called = false;
+        let result = stack.update_scripting_observed(script, &[loser], &[], &[], true, || {
+            called = true;
+            Ok(())
+        });
+        assert!(matches!(result,Err(Error::Conflict(key)) if key == name));
+        assert!(!called);
+        let snapshot = stack.snapshot()?.ok_or(Error::InvalidList)?;
+        assert!(snapshot.refs.iter().any(|entry| entry.key == name
+            && matches!(&entry.record,Record::Ref {value,..} if value == &winner.value)));
+        assert_eq!(snapshot.logs.len(), 1);
+        assert_eq!(snapshot.logs[0].record, Record::Log(log.value));
         Ok(())
     }
 
+    #[test]
+    fn count_skips_unrequested_rows_and_validates_delete_inputs() -> Result<(), Error> {
+        for n in [200, 2000] {
+            let mut table = Table {
+                header: Header::unaligned(Hash::Sha1, 1, 1),
+                refs: Vec::new(),
+                logs: Vec::new(),
+            };
+            for i in 0..n {
+                let key = format!("refs/heads/b{i:04}").into_bytes();
+                table.logs.push(Entry {
+                    key: rgit_kernel::reftable::log_key(&key, 1)?,
+                    record: Record::Log(None),
+                });
+                table.refs.push(Entry {
+                    key,
+                    record: Record::Ref {
+                        update: 1,
+                        value: RefValue::Direct(vec![1; 20]),
+                    },
+                });
+            }
+            let raw = file::encode(&table)?;
+            let tables = RefTables {
+                common: vec![RefTable::open(b"large.ref".to_vec(), raw, Hash::Sha1)?],
+                local: None,
+            };
+            let page = tables.first_rows(100)?;
+            assert_eq!(page.rows.len(), 116);
+            assert_eq!(
+                page.iter().nth(99).map(|r| r.0),
+                Some(b"refs/heads/b0099".as_slice())
+            );
+            let names = BTreeSet::from([b"refs/heads/b0050".as_slice()]);
+            let keys = tables.validate_for_update(&names)?;
+            assert_eq!(keys[0].len(), 1);
+        }
+        Ok(())
+    }
+
+    /// Any flipped byte in a reference block gives an error or rows, never a
+    /// panic, and truncation is always an error.
     #[test]
     fn damaged_tables_never_panic() -> Result<(), Error> {
         let refs = (0..40)
@@ -999,6 +1280,11 @@ mod tests {
             for bit in 0..8 {
                 let mut bad = bytes.clone();
                 bad[at] ^= 1 << bit;
+                assert_eq!(
+                    file::validate(&bad, &BTreeSet::new()).is_ok(),
+                    file::decode(&bad).is_ok(),
+                    "{at}:{bit}"
+                );
                 let result = RefTable::open(b"bad.ref".to_vec(), bad, Hash::Sha1)
                     .and_then(|table| merged(&[table], &[b""], false).map(|rows| rows.rows.len()));
                 refused += usize::from(result.is_err());

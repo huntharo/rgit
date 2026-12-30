@@ -89,6 +89,7 @@ fn in_order<R: Send, T: Send>(
 #[derive(Default)]
 pub(crate) struct WalkGraph {
     layers: Vec<WalkLayer>,
+    alternate: Option<Anchor>,
     uses_v2: bool,
     // Some consumers need infallible position callbacks (e.g. sorting).
     // Retain their first fault and discard the entire speculative result.
@@ -984,9 +985,66 @@ impl WalkGraph {
         hash: HashKind,
         paths: &[&[u8]],
     ) -> Result<Option<Self>, Error> {
+        Self::open_listing(objects, hash, paths, false)
+    }
+
+    pub(crate) fn open_listing(
+        objects: &Anchor,
+        hash: HashKind,
+        paths: &[&[u8]],
+        wide: bool,
+    ) -> Result<Option<Self>, Error> {
+        // Search complete graph families in ODB order. Never combine
+        // unrelated position spaces, or mask a damaged local graph by
+        // silently choosing a different store. Maintenance stays local.
+        if let Some(graph) = Self::query_in(objects, hash, paths, false)? {
+            return Ok(Some(graph));
+        }
+        for alternate in crate::store::alternates::load(objects)? {
+            if let Some(mut graph) = Self::query_in(&alternate, hash, paths, wide)? {
+                graph.alternate = Some(alternate);
+                return Ok(Some(graph));
+            }
+        }
+        Ok(None)
+    }
+
+    /// ODB's bulk coverage check considers only the primary directory.
+    /// An alternate graph can outlive its packs, too. Require physical
+    /// coverage from its anchored store before accepting the result.
+    pub(crate) fn covered(
+        &self,
+        db: &crate::store::odb::ObjectDatabase,
+        positions: &[u32],
+    ) -> Result<bool, Error> {
+        if db.covers_graph_positions(self, positions)? {
+            return Ok(true);
+        }
+        let Some(store) = &self.alternate else {
+            return Ok(false);
+        };
+        let Some(layer) = self.layers.first() else {
+            return Ok(false);
+        };
+        crate::store::alternates::covers(store, layer.hash, self, positions)
+    }
+
+    fn query_in(
+        objects: &Anchor,
+        hash: HashKind,
+        paths: &[&[u8]],
+        wide: bool,
+    ) -> Result<Option<Self>, Error> {
         let mut graph = Self::default();
         if let Some(raw) = Pages::open(objects, GRAPH)? {
             graph.append_storage(Storage::Paged(raw), hash, None, paths, true)?;
+            if wide
+                && let Some(layer) = graph.layers.first_mut()
+                && let Storage::Paged(pages) = &mut layer.raw
+            {
+                let end = layer.data + layer.end * (hash.byte_len() + 16);
+                pages.wide(layer.data..end, hash.byte_len())?;
+            }
         } else {
             let Some(chain) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? else {
                 return Ok(None);

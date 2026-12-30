@@ -1513,10 +1513,10 @@ impl Repository {
                         deletes.insert(name);
                         if log_meta.is_some() {
                             super::branch::preflight_path(anchor, &log)?;
-                            Some(LockFile::acquire_at(
+                            Some(LockFile::acquire_ref(
                                 anchor,
                                 &log,
-                                crate::fsx::FsyncComponent::Reference,
+                                self.inner.files_ref_timeout()?,
                             )?)
                         } else {
                             None

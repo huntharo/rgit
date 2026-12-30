@@ -27,6 +27,38 @@ pub(super) struct Pages {
     file: Mutex<File>,
     pub(super) len: usize,
     groups: Vec<OnceLock<Group>>,
+    contiguous: Option<Box<Listing>>,
+}
+
+// A long listing needs names, parent pairs and dates at scattered
+// positions. Leave tree IDs (the largest unused field) on the file.
+struct Listing {
+    bytes: Vec<u8>,
+    records: Range<usize>,
+    hash: usize,
+    omitted: usize,
+}
+
+impl Listing {
+    #[inline]
+    fn get(&self, range: Range<usize>) -> Option<&[u8]> {
+        if range.end <= self.records.start {
+            return self.bytes.get(range);
+        }
+        if range.start >= self.records.end {
+            return self
+                .bytes
+                .get(range.start - self.omitted..range.end - self.omitted);
+        }
+        let offset = range.start.checked_sub(self.records.start)?;
+        let stride = self.hash + 16;
+        let field = (offset % stride).checked_sub(self.hash)?;
+        if range.len() > 16 - field {
+            return None;
+        }
+        let start = self.records.start + offset / stride * 16 + field;
+        self.bytes.get(start..start + range.len())
+    }
 }
 
 impl Pages {
@@ -52,7 +84,109 @@ impl Pages {
             file: Mutex::new(file),
             len,
             groups,
+            contiguous: None,
         }))
+    }
+
+    // Only called after validating CDAT shape. Preserve the first bytes
+    // observed from the header, fanout and trailer during that validation.
+    pub(super) fn wide(&mut self, records: Range<usize>, hash: usize) -> Result<(), Error> {
+        if self.len > 96 * 1024 * 1024 || records.is_empty() {
+            return Ok(());
+        }
+        let stride = hash + 16;
+        let rows = records.len() / stride;
+        let omitted = rows * hash;
+        let mut bytes = vec![0; self.len - omitted];
+        let (prefix, rest) = bytes.split_at_mut(records.start);
+        let (fields, suffix) = rest.split_at_mut(rows * 16);
+        let pages = &*self;
+        let read = |dst: &mut [u8], offset: usize| -> Result<(), Error> {
+            pages.read(dst, offset)?;
+            let end = offset + dst.len();
+            for (n, slot) in pages
+                .groups
+                .iter()
+                .enumerate()
+                .take(end.div_ceil(PAGE * GROUP))
+                .skip(offset / (PAGE * GROUP))
+            {
+                let Some(group) = slot.get() else {
+                    continue;
+                };
+                for (i, page) in group.pages.iter().enumerate() {
+                    let Some(original) = page.get() else { continue };
+                    let start = (n * GROUP + i) * PAGE;
+                    let a = offset.max(start);
+                    let b = end.min(start + original.len());
+                    if a < b {
+                        dst[a - offset..b - offset]
+                            .copy_from_slice(&original[a - start..b - start]);
+                    }
+                }
+            }
+            Ok(())
+        };
+        let extract = |dst: &mut [u8], mut offset: usize| -> Result<(), Error> {
+            const BATCH: usize = 4096;
+            let mut scratch = vec![0; stride * BATCH];
+            for chunk in dst.chunks_mut(16 * BATCH) {
+                let input = &mut scratch[..chunk.len() / 16 * stride];
+                read(input, offset)?;
+                for (row, dest) in input
+                    .chunks_exact(stride)
+                    .zip(chunk.as_chunks_mut::<16>().0)
+                {
+                    dest.copy_from_slice(&row[hash..]);
+                }
+                offset += input.len();
+            }
+            Ok(())
+        };
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let readers = workers.div_ceil(2);
+        let width = rows.div_ceil(readers).max(32768);
+        std::thread::scope(|scope| -> Result<(), Error> {
+            let mut tasks = Vec::new();
+            for (i, chunk) in fields.chunks_mut(width * 16).enumerate() {
+                let offset = records.start + i * width * stride;
+                if workers == 1 || rows <= width {
+                    extract(chunk, offset)?;
+                } else {
+                    let io = crate::fsx::current_io_scope();
+                    tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        extract(chunk, offset)
+                    })?);
+                }
+            }
+            let size = prefix.len().div_ceil(readers).max(4 * 1024 * 1024);
+            let mut chunks = prefix.chunks_mut(size);
+            let first = chunks.next();
+            for (i, chunk) in chunks.enumerate() {
+                let io = crate::fsx::current_io_scope();
+                tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    read(chunk, (i + 1) * size)
+                })?);
+            }
+            if let Some(first) = first {
+                read(first, 0)?;
+            }
+            read(suffix, records.end)?;
+            for task in tasks {
+                task.join()
+                    .map_err(|_| Error::Malformed("commit-graph reader"))??;
+            }
+            Ok(())
+        })?;
+        self.contiguous = Some(Box::new(Listing {
+            bytes,
+            records,
+            hash,
+            omitted,
+        }));
+        Ok(())
     }
 
     /// A large rank walk jumps between unrelated hash buckets. Hint
@@ -76,7 +210,7 @@ impl Pages {
     #[cfg(target_os = "linux")]
     pub(super) fn promote_active(&self, range: Range<usize>) -> Result<(), Error> {
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        if workers < 2 || range.is_empty() {
+        if self.contiguous.is_some() || workers < 2 || range.is_empty() {
             return Ok(());
         }
         let first = range.start / (PAGE * GROUP);
@@ -230,6 +364,11 @@ impl Pages {
         if range.end > self.len || range.start > range.end {
             return Err(Error::Malformed("commit-graph range"));
         }
+        if let Some(data) = &self.contiguous
+            && let Some(bytes) = data.get(range.clone())
+        {
+            return Ok(Cow::Borrowed(bytes));
+        }
         if range.is_empty() {
             return Ok(Cow::Borrowed(&[]));
         }
@@ -262,6 +401,41 @@ mod tests {
         let objects = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
         std::fs::write(dir.path().join("graph"), data)?;
         Ok(Pages::open(&objects, b"graph")?.ok_or("missing file")?)
+    }
+
+    #[test]
+    fn wide_listing_keeps_row_suffixes_and_reads_trees_on_demand() -> Outcome {
+        for hash in [20, 32] {
+            let root = tempfile::tempdir()?;
+            let records = 1234..1234 + 65537 * (hash + 16);
+            let data = pattern(records.end + 123);
+            let mut pages = open(&root, &data)?;
+            let _ = pages.get(0..8)?;
+            pages.wide(records.clone(), hash)?;
+            let wide = pages.contiguous.as_ref().ok_or("expected wide listing")?;
+            assert_eq!(wide.bytes.len(), data.len() - 65537 * hash);
+            assert_eq!(
+                pages.get(0..records.start)?.as_ref(),
+                &data[..records.start]
+            );
+            assert_eq!(
+                pages.get(records.end..data.len())?.as_ref(),
+                &data[records.end..]
+            );
+            for at in records.step_by(hash + 16) {
+                let field = at + hash;
+                assert_eq!(
+                    pages.get(field..field + 16)?.as_ref(),
+                    &data[field..field + 16]
+                );
+                assert!(wide.get(at..field).is_none());
+            }
+            assert_eq!(
+                pages.get(1234..1234 + hash)?.as_ref(),
+                &data[1234..1234 + hash]
+            );
+        }
+        Ok(())
     }
 
     /// Pages read one at a time, and groups copied whole.

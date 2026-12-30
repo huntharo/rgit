@@ -838,6 +838,9 @@ fn approve_all_with(
                         // conversion layer can select and authorize a driver.
                         Refusal::Filter
                             if entry.section.as_ref() == b"lfs" || setting.protected() => {}
+                        // The Smart HTTP client checks the effective URL,
+                        // TLS, header syntax and framing before any request.
+                        Refusal::NetworkOverride if client::is_extra_header(entry) => {}
                         Refusal::CredentialHelper if credential => {
                             if !setting.protected()
                                 && let Some(repo) = repo
