@@ -3289,9 +3289,13 @@ pub(crate) fn index_received(
         return Err(Error::Checksum("received pack"));
     }
     let mut pack = Pack::from_verified_file(scan.input.into_inner(), len, end, digest, hash);
+    // Delta parents can be far from their children. A one-MiB sequential
+    // window per miss reads tens of GiB even on a 300 MiB received pack.
+    pack.enable_scattered_reads();
     let mut decode = DecodeBuffers::default();
-    // Adjacent deltas often extend the previous chain. Keep one small
-    // verified result and carry its cumulative limits across cache hits.
+    // Siblings and interleaved chains reuse recent verified deltas. Bound
+    // both the slot count and retained allocations. A collision only costs
+    // a re-decode, and every hit inherits the full chain's limits.
     struct Base {
         row: usize,
         kind: ObjectKind,
@@ -3302,7 +3306,11 @@ pub(crate) fn index_received(
     let mut external = std::collections::BTreeSet::new();
     let mut local = local.map(|(dir, db)| (dir, super::odb::ReadSession::new(db)));
     let mut stalled = false;
-    let mut previous: Option<Base> = None;
+    const BASE_SLOTS: usize = 512;
+    const BASE_BYTES: usize = 8 * 1024 * 1024;
+    let mut bases: Vec<Option<Base>> = (0..count.min(BASE_SLOTS)).map(|_| None).collect();
+    let mut retained = 0usize;
+    let mut order = std::collections::VecDeque::<usize>::new();
     let mut chain = Vec::new();
     for _ in 0..=transfer::MAX_DEPTH {
         if pending.is_empty() {
@@ -3315,15 +3323,24 @@ pub(crate) fn index_received(
             chain.clear();
             let mut at = row;
             let (base_kind, depth, mut instructions, mut object) = loop {
-                if let Some(base) = previous.take_if(|base| base.row == at) {
-                    break (base.kind, base.depth, base.instructions_left, base.data);
+                if let Some(base) = &bases[at % BASE_SLOTS]
+                    && base.row == at
+                {
+                    break (
+                        base.kind,
+                        base.depth,
+                        base.instructions_left,
+                        std::borrow::Cow::Borrowed(base.data.as_slice()),
+                    );
                 }
                 chain.push(at);
                 if chain.len() > usize::from(transfer::MAX_DEPTH) + 1 {
                     return Err(Error::Limit("pack delta depth"));
                 }
                 let base = match rows[at].kind {
-                    Kind::Object(kind) => break (kind, 0, OBJECT_LIMIT, Vec::new()),
+                    Kind::Object(kind) => {
+                        break (kind, 0, OBJECT_LIMIT, std::borrow::Cow::Owned(Vec::new()));
+                    }
                     Kind::Offset(offset) => offset,
                     Kind::Reference(id) => match entries.get(&id) {
                         Some(&(offset, _)) => offset,
@@ -3335,7 +3352,12 @@ pub(crate) fn index_received(
                                 Ok(base) => {
                                     super::loose::verify(id, &base)?;
                                     external.insert(id);
-                                    break (base.kind, 0, OBJECT_LIMIT, base.data);
+                                    break (
+                                        base.kind,
+                                        0,
+                                        OBJECT_LIMIT,
+                                        std::borrow::Cow::Owned(base.data),
+                                    );
                                 }
                                 Err(Error::MissingObject(_)) => {
                                     retry.push(row);
@@ -3374,15 +3396,16 @@ pub(crate) fn index_received(
                     oid: None,
                 };
                 let (kind, data) = pack.read(entry, &mut decode, None)?;
-                object = if matches!(kind, Kind::Object(_)) {
+                object = std::borrow::Cow::Owned(if matches!(kind, Kind::Object(_)) {
                     data
                 } else {
                     instructions = instructions
                         .checked_sub(data.len())
                         .ok_or(Error::Limit("delta chain instructions"))?;
                     apply_delta_bounded(&object, &data, object_limit_for_kind(base_kind))?
-                };
+                });
             }
+            let object = object.into_owned();
             remaining = remaining
                 .checked_sub(object.len() as u64)
                 .ok_or(Error::Limit("inflated pack size"))?;
@@ -3392,8 +3415,24 @@ pub(crate) fn index_received(
                 return Err(Error::Malformed("duplicate object in pack"));
             }
             frame.resolved = true;
-            if object.len() <= 1024 * 1024 {
-                previous = Some(Base {
+            let key = row % BASE_SLOTS;
+            if let Some(old) = bases[key].take() {
+                retained -= old.data.capacity();
+            }
+            if object.capacity() <= 1024 * 1024 {
+                // Keep room for the next link of a large chain. Expired
+                // entries may already have been displaced by a collision.
+                while retained + object.capacity() > BASE_BYTES || order.len() >= BASE_SLOTS {
+                    let Some(expired) = order.pop_front() else {
+                        break;
+                    };
+                    if let Some(old) = bases[expired % BASE_SLOTS].take_if(|b| b.row == expired) {
+                        retained -= old.data.capacity();
+                    }
+                }
+                order.push_back(row);
+                retained += object.capacity();
+                bases[key] = Some(Base {
                     row,
                     kind: base_kind,
                     depth,
@@ -3414,6 +3453,7 @@ pub(crate) fn index_received(
         return Err(Error::Limit("pack delta resolution"));
     }
     drop(rows);
+    drop(bases);
     external.retain(|id| !entries.contains_key(id));
     let mut digest = digest;
     if !external.is_empty() {
@@ -3982,12 +4022,17 @@ std::thread_local! {
 
 #[cfg(test)]
 pub(crate) fn chain_pack(count: u8) -> Result<Vec<u8>, Error> {
+    chain_pack_order(count, 0..count)
+}
+
+#[cfg(test)]
+fn chain_pack_order(count: u8, order: impl Iterator<Item = u8>) -> Result<Vec<u8>, Error> {
     use std::io::Write;
     let mut bytes = Vec::new();
     let hash = HashKind::Sha1;
     let mut out = PackStream::start(&mut bytes, hash, count.into())?;
     // Two independent REF_DELTA chains of unique one-byte blobs.
-    for i in 0..count {
+    for i in order {
         let mut record = Vec::new();
         if i % (count / 2) == 0 {
             transfer::full_object_header(&mut record, ObjectKind::Blob, 1);
@@ -4003,6 +4048,31 @@ pub(crate) fn chain_pack(count: u8) -> Result<Vec<u8>, Error> {
     }
     out.finish()?;
     Ok(bytes)
+}
+
+#[test]
+fn received_interleaved_chains_decode_each_record_once() -> Result<(), Error> {
+    use std::io::{Seek, Write};
+    for n in [10, 50, 100] {
+        let mut file = tempfile::tempfile()?;
+        let order = (0..n / 2).flat_map(|i| [i, i + n / 2]);
+        let raw = chain_pack_order(n, order)?;
+        file.write_all(&raw)?;
+        file.rewind()?;
+        RECORD_READS.set(0);
+        let result = index_stream(file, HashKind::Sha1, || Ok(()))?;
+        assert_eq!(RECORD_READS.get(), usize::from(n));
+        let oracle = transfer::index_live_pack(
+            raw.as_slice(),
+            raw.len() as u64,
+            true,
+            HashKind::Sha1,
+            || Ok(()),
+            |_| Ok(None),
+        )?;
+        assert_eq!(result.index, oracle.index);
+    }
+    Ok(())
 }
 
 #[test]

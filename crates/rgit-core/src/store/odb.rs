@@ -4675,7 +4675,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..workers {
-                let reader = pack.scan_reader()?;
+                let mut reader = pack.scan_reader()?;
+                if transfer {
+                    reader.scattered_reads();
+                }
                 let scan = &scan;
                 let next_ref = &next;
                 handles.push(
