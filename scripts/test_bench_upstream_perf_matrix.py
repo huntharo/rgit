@@ -433,6 +433,33 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                     self.assertEqual([], row[label]["isolation_violations"], msg=row)
             self.assertEqual("exact", by_id["mega_p0090_write_tree_after_apply"]["parity"])
 
+    def test_wave17_matrix_and_postconditions(self):
+        git = shutil.which("git")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "linux.git"
+            matrix._fast_import_dag(git, repo, num_commits=100, num_files=8, bare=True)
+            out = root / "out"
+            self.assertEqual(0, matrix.main([
+                "--synthetic-suite", "--scale", "smoke", "--quick",
+                "--linux-repo", str(repo), "--only", "W17",
+                "--git", git, "--rgit", git, "--allow-any-git", "--out-dir", str(out),
+            ]))
+            summary = json.loads((out / "perf-matrix-scorecard.json").read_text())
+            rows = summary["wave17"]
+            self.assertEqual(summary["rows"], rows)
+            self.assertEqual({r["case_id"]: r["wave_tag"] for r in rows}, {
+                "mega_p5300_count_objects_verbose": "W17-P1",
+                "syn_p5300_count_objects_verbose": "W17-P1",
+                "syn_p0005_status_ignored_dirs": "W17-P2",
+                "syn_p0006_vscode_attributes_checkout": "W17-P3",
+                "syn_p7810_grep_bre_alternation": "W17-F1",
+                "syn_p4200_log_bre_alternation": "W17-F1",
+            })
+            for row in rows:
+                self.assertEqual(row["status"], "ok", row)
+                self.assertEqual(row["parity"], "exact", row)
+
     def test_wave16_head_to_head_postconditions(self):
         git = shutil.which("git")
         with tempfile.TemporaryDirectory() as tmp:
