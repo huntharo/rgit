@@ -86,23 +86,13 @@ fn scaled(common: impl FnOnce() -> usize, sizes: [usize; 2], minimum: u32) -> u3
 
 impl Signature {
     fn new(bytes: &[u8]) -> Self {
-        let mut raw = Vec::with_capacity((bytes.len() / 32).clamp(8, 256));
+        let mut buckets = std::collections::BTreeMap::new();
         let mut counted = 0;
         spans(bytes, |key, length| {
-            raw.push((key, length));
+            *buckets.entry(key).or_insert(0usize) += length;
             counted += length;
         });
-        raw.sort_unstable_by_key(|&(key, _)| key);
-        let mut chunks: Vec<(u64, usize)> = Vec::with_capacity(raw.len());
-        for (key, length) in raw {
-            if let Some(last) = chunks.last_mut()
-                && last.0 == key
-            {
-                last.1 += length;
-            } else {
-                chunks.push((key, length));
-            }
-        }
+        let chunks = buckets.into_iter().collect();
         Self {
             chunks,
             size: bytes.len(),
@@ -331,6 +321,14 @@ impl Limit {
 // lightweight and full diffs. Restore the enclosing policy even on unwind.
 thread_local! {
     static HISTORY_LIMIT: std::cell::Cell<Option<Limit>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(unix)]
+pub(crate) fn include_history_warning(warning: RenameWarning) {
+    if let Some(mut current) = HISTORY_LIMIT.get() {
+        current.warning.include(warning);
+        HISTORY_LIMIT.set(Some(current));
+    }
 }
 
 impl crate::SimilarityOptions {
@@ -1100,6 +1098,9 @@ mod tests {
                 .flat_map(|line| format!("shared line {line:04}\n").into_bytes())
                 .collect()
         };
+        let repeated = Signature::new(&vec![b'\n'; 1024 * 1024]);
+        assert_eq!(repeated.chunks.len(), 1);
+        assert!(repeated.chunks.capacity() <= 4);
         let small = Signature::new(&body(50));
         let double = Signature::new(&body(100));
         let more = Signature::new(&body(101));

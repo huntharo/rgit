@@ -141,7 +141,12 @@ impl LocalRepository {
             None if staged => self.tree(Some(self.resolve_commit(b"HEAD")?))?,
             None => source.clone(),
         };
-        let paths = select_paths_inner(self, paths, &source, &target, reset.is_some())?;
+        let sparse = projection
+            .as_ref()
+            .filter(|_| worktree && reset.is_none())
+            .map(|s| s.rules())
+            .transpose()?;
+        let paths = select_paths_inner(self, paths, &source, &target, reset.is_some(), sparse)?;
         if let Some(intent) = reset {
             let visibility = SparsePaths::classify(projection.as_ref(), wt, &paths)?;
             // Keep unrelated stages, extended flags and stat data intact.
@@ -276,7 +281,7 @@ pub(super) fn select_paths(
     before: &Tree,
     after: &Tree,
 ) -> Result<BTreeSet<Vec<u8>>, Error> {
-    select_paths_inner(repo, specs, before, after, false)
+    select_paths_inner(repo, specs, before, after, false, None)
 }
 
 fn select_paths_inner(
@@ -285,6 +290,7 @@ fn select_paths_inner(
     before: &Tree,
     after: &Tree,
     ignore_unmatch: bool,
+    mut sparse: Option<super::sparse_checkout::SparseMatcher<'_>>,
 ) -> Result<BTreeSet<Vec<u8>>, Error> {
     if specs.is_empty() {
         return Err(WorkflowError::Malformed("empty pathspec list").into());
@@ -294,6 +300,11 @@ fn select_paths_inner(
     let mut paths = BTreeSet::new();
     let candidates: BTreeSet<&Vec<u8>> = before.keys().chain(after.keys()).collect();
     for path in candidates {
+        if let Some(rules) = sparse.as_mut()
+            && !rules.includes(path)?
+        {
+            continue;
+        }
         if compiled.matches_marking(path, &mut hits)?.is_some() {
             paths.insert(path.clone());
         }

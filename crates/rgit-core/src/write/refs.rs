@@ -1284,8 +1284,7 @@ impl Repository {
             expected: expected_id(edit.expected),
             actual,
         };
-        if let Some(mut stack) = reftable {
-            stack.set_lock_timeout(self.inner.reftable_timeout()?);
+        if let Some(stack) = reftable {
             use crate::reftable::{Change, Record, RefValue};
             let mut refs = BTreeMap::new();
             let mut table_logs = Vec::new();

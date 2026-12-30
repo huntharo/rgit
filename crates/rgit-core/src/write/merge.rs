@@ -1451,6 +1451,24 @@ impl Repository {
             history.validate_shallow_merge(&state)?;
         }
         if kind == HistoryKind::Rebase {
+            if action != HistoryAction::Abort {
+                let boundary = crate::graph::read_shallow_boundaries(
+                    &history.local.common,
+                    self.object_hash(),
+                    crate::GraphLimits::default(),
+                )?;
+                // The first todo entry is the new base, not a replayed commit.
+                if state
+                    .todo
+                    .iter()
+                    .skip(state.position.max(1))
+                    .any(|id| boundary.contains(&ObjectId::from(*id)))
+                {
+                    return Err(Error::UnsupportedHistory(
+                        "rebase range crosses shallow boundary",
+                    ));
+                }
+            }
             if let Head::Branch(name) = &state.original_head {
                 history.local.require_unused(name, true)?;
             }
@@ -4106,9 +4124,16 @@ impl<'a> History<'a> {
                 && index_plan.stages.is_empty()
             {
                 let entries = index_plan.stored_entries(&input, &projection.skipped);
-                sparse_ref.encode_stored_index(local, snapshot.bytes(), entries, &[])
+                sparse_ref.plan_stored_index(
+                    hash,
+                    local.index_version(snapshot.bytes())?,
+                    entries,
+                    &[],
+                )
             } else {
-                index_plan.index(hash, &input, &projection.skipped, &known_trees)
+                index_plan
+                    .index(hash, &input, &projection.skipped, &known_trees)
+                    .map(|bytes| (bytes, BTreeMap::new()))
             }
         };
         let plan_checkout = || {
@@ -4190,6 +4215,8 @@ impl<'a> History<'a> {
                 &self.db,
             )?;
         }
+        let (bytes, trees) = bytes;
+        super::sparse_checkout::install_sparse_trees(&self.local.common, hash, trees)?;
         discard((current.leaves, input));
         Ok(Prepared {
             planned_trees,

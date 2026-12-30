@@ -979,6 +979,8 @@ As in Linux Git, `\d` and `\D` match literal letters (PWR-1160).
   local objects and publish the `.promisor` marker before its pack and
   index. Multi-pack indexes and reachability bitmaps can coexist with
   promisor packs. Geometric repacking preserves marked packs.
+  The CLI refuses `repack -A` because unpacking unreachable objects
+  from retired packs is unsupported.
 
 ## Log, tag verification and status boundaries (PWR-664)
 

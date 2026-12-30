@@ -24,8 +24,7 @@ pub(super) fn save(
     repo: &LocalRepository,
     branch: Option<BranchChange<'_>>,
     paths: &BTreeSet<Vec<u8>>,
-    (source, target, checkout): (&Tree, &Tree, &Checkout),
-    db: &crate::store::odb::ObjectDatabase,
+    (target, checkout): (&Tree, &Checkout),
     snapshot: &IndexSnapshot,
     next_index: Option<&[u8]>,
 ) -> Result<(), Error> {
@@ -50,7 +49,6 @@ pub(super) fn save(
         }
         Ok(())
     };
-    let mut unverified_paths = Vec::new();
     for path in paths {
         if target.get(path).is_some_and(|leaf| leaf.mode == 0o160000) {
             continue;
@@ -62,7 +60,14 @@ pub(super) fn save(
         } else if !private_images && checkout.was_missing(path) {
             // `checkout.confirm(wt)` already confirmed the path is absent on disk.
         } else {
-            unverified_paths.push(path);
+            // Consume each physical image immediately. Catalog membership alone
+            // cannot prove that the packed bytes can be recovered.
+            if let Some((leaf, data)) = image_at(wt, path, repo.hash(), true)? {
+                before.insert(path.clone(), leaf);
+                if target.get(path) != Some(&leaf) {
+                    capture(leaf.oid, &data)?;
+                }
+            }
         }
         if let Some(&leaf) = target.get(path) {
             let leaf = if let Some(data) = checkout.smudged(path)? {
@@ -74,80 +79,6 @@ pub(super) fn save(
                 leaf
             };
             after.insert(path.clone(), leaf);
-        }
-    }
-    if !unverified_paths.is_empty() {
-        let fast_packed =
-            !private_images && !db.has_replacements() && !crate::write::object::failpoint_active();
-        if fast_packed && unverified_paths.len() >= 256 {
-            let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-            let io = crate::fsx::current_io_scope();
-            let hash = repo.hash();
-            let scanned = std::thread::scope(|scope| -> Result<Vec<_>, Error> {
-                let mut workers = Vec::new();
-                for chunk in unverified_paths.chunks(unverified_paths.len().div_ceil(lanes).max(1))
-                {
-                    let io = io.clone();
-                    workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                        let _guard = crate::fsx::enter_io_scope(io);
-                        let mut reader = crate::store::odb::ReadSession::new(db);
-                        #[cfg(unix)]
-                        let mut cache = crate::fsx::DirCache::new(wt);
-                        let mut out = Vec::with_capacity(chunk.len());
-                        for &path in chunk {
-                            let prior = {
-                                #[cfg(unix)]
-                                {
-                                    image_at_cached(wt, &mut cache, path, hash)?
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    image_at(wt, path, hash, true)?
-                                }
-                            };
-                            if let Some((leaf, data)) = prior {
-                                let need_capture = target.get(path) != Some(&leaf)
-                                    && !(source.get(path) == Some(&leaf)
-                                        && !reader.may_be_loose(leaf.oid)
-                                        && reader.is_packed(leaf.oid).unwrap_or(false));
-                                out.push((path, leaf, need_capture.then_some(data)));
-                            }
-                        }
-                        Ok::<_, Error>(out)
-                    })?);
-                }
-                let mut all = Vec::with_capacity(unverified_paths.len());
-                for worker in workers {
-                    all.extend(worker.join().map_err(|_| {
-                        Error::UnsupportedCapability("checkout journal worker panicked")
-                    })??);
-                }
-                Ok(all)
-            })?;
-            for (path, leaf, data) in scanned {
-                before.insert(path.clone(), leaf);
-                if let Some(data) = data {
-                    capture(leaf.oid, &data)?;
-                }
-            }
-        } else {
-            let mut reader = fast_packed.then(|| crate::store::odb::ReadSession::new(db));
-            for path in unverified_paths {
-                let prior = image_at(wt, path, repo.hash(), true)?;
-                if let Some((leaf, data)) = prior {
-                    before.insert(path.clone(), leaf);
-                    if target.get(path) != Some(&leaf) {
-                        let already_packed = reader.as_mut().is_some_and(|reader| {
-                            source.get(path) == Some(&leaf)
-                                && !reader.may_be_loose(leaf.oid)
-                                && reader.is_packed(leaf.oid).unwrap_or(false)
-                        });
-                        if !already_packed {
-                            capture(leaf.oid, &data)?;
-                        }
-                    }
-                }
-            }
         }
     }
     let original = snapshot.bytes();
@@ -378,55 +309,4 @@ fn flag(data: &mut &[u8]) -> Result<bool, Error> {
 
 fn malformed() -> Error {
     store_corrupt("Malformed checkout journal")
-}
-
-#[cfg(unix)]
-fn image_at_cached(
-    wt: &crate::fsx::Anchor,
-    cache: &mut crate::fsx::DirCache<'_>,
-    path: &[u8],
-    hash: rgit_kernel::oid::HashKind,
-) -> Result<Option<(Leaf, Vec<u8>)>, Error> {
-    use crate::fsx::Kind;
-    for parent in crate::write::branch::parents(path) {
-        match cache.lstat_held(parent)? {
-            Some(meta) if meta.kind == Kind::Dir => {}
-            None => return Ok(None),
-            Some(meta) if matches!(meta.kind, Kind::File { .. } | Kind::Symlink) => {
-                return Ok(None);
-            }
-            Some(_) => return Err(WorkflowError::ChangedPath(parent.to_vec()).into()),
-        }
-    }
-    let (dir, leaf) = match path.iter().rposition(|&b| b == b'/') {
-        Some(pos) => (cache.get_held(&path[..pos])?, &path[pos + 1..]),
-        None => (cache.get_held(b"")?, path),
-    };
-    let Some(meta) = dir.lstat(leaf)? else {
-        return Ok(None);
-    };
-    let (mode, data) = match meta.kind {
-        Kind::File { executable } => {
-            let (file, opened) = dir.open_read(leaf)?;
-            if opened != meta {
-                return Err(WorkflowError::ChangedPath(path.to_vec()).into());
-            }
-            let mode = if executable { 0o100755 } else { 0o100644 };
-            let size = usize::try_from(opened.len).map_err(boxed)?;
-            if size > 64 * 1024 * 1024 {
-                return image_at(wt, path, hash, true);
-            }
-            let mut bytes = Vec::with_capacity(size);
-            file.take(size as u64 + 1).read_to_end(&mut bytes)?;
-            if bytes.len() != size {
-                return Err(WorkflowError::ChangedPath(path.to_vec()).into());
-            }
-            (mode, bytes)
-        }
-        Kind::Symlink => (0o120000, dir.read_link(leaf)?),
-        Kind::Dir => return Ok(None),
-        Kind::Other => return Err(WorkflowError::ChangedPath(path.to_vec()).into()),
-    };
-    let oid = crate::write::hash_object(hash, crate::ObjectKind::Blob, &data)?.oid();
-    Ok(Some((Leaf { mode, oid }, data)))
 }

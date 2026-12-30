@@ -478,8 +478,9 @@ impl Repository {
         };
         // The common stack owns shared refs. Its optional worktree stack
         // owns the linked HEAD, private namespace and corresponding logs.
-        let stack = crate::reftable::Stack::for_worktree(self.shared(), &self.git, hash)
+        let mut stack = crate::reftable::Stack::for_worktree(self.shared(), &self.git, hash)
             .map_err(|error| Error::Filesystem(crate::Error::Other(Box::new(error))))?;
+        stack.set_lock_timeout(self.reftable_timeout().map_err(Error::Filesystem)?);
         Ok(Some(stack))
     }
 

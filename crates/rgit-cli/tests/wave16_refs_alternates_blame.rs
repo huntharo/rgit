@@ -94,7 +94,10 @@ fn hostname_matches_globs_without_using_environment() -> Result {
         config,
         "[includeIf \"hostname:?*\"]\n path = yes\n[includeIf \"hostname:unlikely-hostname-[0-9]-wave-16\"]\n path = no"
     )?;
-    let actual = rgit_subprocess(root, &["config", "--includes", "--get-all", "wave.value"])?;
+    let actual = crate::checkout_index_refs_geometric::native(root)
+        .env("HOSTNAME", "unlikely-hostname-7-wave-16")
+        .args(["config", "--includes", "--get-all", "wave.value"])
+        .output()?;
     assert!(actual.status.success(), "{actual:?}");
     assert_eq!(actual.stdout, b"selected\n");
     let disabled = rgit(

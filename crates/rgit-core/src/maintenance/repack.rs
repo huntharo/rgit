@@ -389,9 +389,11 @@ impl Repository {
                     );
                 } else {
                     let mut known_closure = super::Reachable::default();
+                    let mut absent = BTreeSet::new();
                     if input.has_promisor_packs() {
                         let closure = input.promisor_closure(&storage, &shallow)?;
                         for (oid, kind) in closure.absent {
+                            absent.insert(oid);
                             known_closure
                                 .links
                                 .entry(oid)
@@ -404,7 +406,7 @@ impl Repository {
                             .links
                             .keys()
                             .copied()
-                            .filter(|id| !kept_excluded_ids.contains(id)),
+                            .filter(|id| !absent.contains(id) && !kept_excluded_ids.contains(id)),
                     );
                 }
             } else {
@@ -468,9 +470,11 @@ impl Repository {
         };
         input.scan_keeps(&storage, options, |name| kept_cli.contains(name))?;
         let mut known_closure = super::Reachable::default();
+        let mut absent = BTreeSet::new();
         let promisor_present = if input.has_promisor_packs() {
             let closure = input.promisor_closure(&storage, &shallow)?;
             for (oid, kind) in closure.absent {
+                absent.insert(oid);
                 known_closure
                     .links
                     .entry(oid)
@@ -484,6 +488,7 @@ impl Repository {
         let mut reachable_ids: BTreeSet<Oid> = reachable
             .links
             .keys()
+            .filter(|id| !absent.contains(id))
             .filter(|id| !options.local || input.is_packed(id) || input.loose.contains_key(id))
             .copied()
             .collect();
@@ -823,7 +828,7 @@ impl<'a> Inputs<'a> {
             None
         };
         let promisor_present = strategy.promisor_present.or(computed_promisor.as_ref());
-        let (promisor_selected, local_selected): (BTreeSet<Oid>, BTreeSet<Oid>) =
+        let (mut promisor_selected, local_selected): (BTreeSet<Oid>, BTreeSet<Oid>) =
             if let Some(promisor_present) = promisor_present {
                 selected
                     .iter()
@@ -832,6 +837,18 @@ impl<'a> Inputs<'a> {
             } else {
                 (BTreeSet::new(), selected.clone())
             };
+        // An ordinary kept duplicate cannot carry a promise when a marked
+        // input retires. Preserve all roots from eligible marked packs.
+        if full_repack && options.delete {
+            for name in &eligible_packs {
+                if self.is_promisor(name) {
+                    promisor_selected.extend(self.packs[name].keys().copied());
+                }
+            }
+            if promisor_selected.len() + local_selected.len() > MAX_OBJECTS {
+                return Err(crate::store::Error::Limit("repack object count").into());
+            }
+        }
         let roots = if options.write_bitmap && shallow.is_empty() {
             storage
                 .refs()?
@@ -1247,11 +1264,7 @@ impl<'a> Inputs<'a> {
                     && !strategy.keep_packs.contains(name)
                     && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
                 {
-                    for &id in rows.keys() {
-                        if !kept_pack_ids.contains(&id) {
-                            promisor_selected.insert(id);
-                        }
-                    }
+                    promisor_selected.extend(rows.keys().copied());
                 }
             }
             for &id in reachable_selected {
@@ -2450,7 +2463,11 @@ impl<'a> StagedPack<'a> {
         index_lock.sync_content()?;
         failpoint("maintenance.pack-before-index")?;
         check_file(dir, &idx, None)?;
-        index_lock.publish_synced()
+        index_lock.publish_synced()?;
+        if self.promisor {
+            failpoint("maintenance.promisor-index-published")?;
+        }
+        Ok(())
     }
 }
 

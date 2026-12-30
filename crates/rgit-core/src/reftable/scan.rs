@@ -1169,6 +1169,41 @@ mod tests {
             .ok_or(FormatError::Key)?;
         bytes.swap(y, z);
         assert!(current.validate_for_update(&BTreeSet::new()).is_err());
+
+        let stale = stack.ref_tables_with_list()?;
+        let name = b"refs/heads/a";
+        let expected = RefValue::Direct(vec![1; 20]);
+        let mut winner = change(name);
+        winner.expected = Some(expected);
+        winner.value = RefValue::Direct(vec![2; 20]);
+        let log = crate::reftable::LogChange {
+            name: name.to_vec(),
+            value: Some(crate::reftable::LogUpdate {
+                old: vec![1; 20],
+                new: vec![2; 20],
+                name: b"writer".to_vec(),
+                email: b"writer@example.test".to_vec(),
+                seconds: 1,
+                offset_hhmm: 0,
+                message: b"winner\n".to_vec(),
+            }),
+        };
+        stack.update(std::slice::from_ref(&winner), std::slice::from_ref(&log))?;
+        let mut loser = winner.clone();
+        loser.value = RefValue::Direct(vec![3; 20]);
+        let script = stack.lock_script(stale, &BTreeSet::new())?;
+        called = false;
+        let result = stack.update_scripting_observed(script, &[loser], &[], &[], || {
+            called = true;
+            Ok(())
+        });
+        assert!(matches!(result,Err(Error::Conflict(key)) if key == name));
+        assert!(!called);
+        let snapshot = stack.snapshot()?.ok_or(Error::InvalidList)?;
+        assert!(snapshot.refs.iter().any(|entry| entry.key == name
+            && matches!(&entry.record,Record::Ref {value,..} if value == &winner.value)));
+        assert_eq!(snapshot.logs.len(), 1);
+        assert_eq!(snapshot.logs[0].record, Record::Log(log.value));
         Ok(())
     }
 

@@ -938,6 +938,7 @@ impl IndexView {
 
     pub(crate) fn lower_bound_in(&self, lo: usize, hi: usize, path: &[u8]) -> usize {
         let slice = self.rows.get(lo..hi).unwrap_or_default();
+        crate::status::record_index_path_range(slice.len());
         lo + slice.partition_point(|&row| self.path_of(row) < path)
     }
 

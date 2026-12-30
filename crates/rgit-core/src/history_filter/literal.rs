@@ -12,8 +12,8 @@ struct Pair {
 }
 
 struct Search<'a> {
+    similarity: crate::SimilarityOptions,
     needle: &'a [u8],
-    renames: bool,
 }
 
 impl Search<'_> {
@@ -52,7 +52,7 @@ impl Search<'_> {
             if !candidate {
                 continue;
             }
-            if self.renames && !definite && removed && added {
+            if self.similarity.history_renames.unwrap_or(true) && !definite && removed && added {
                 for (path, rename) in changes.renames(&diff)? {
                     let old = diff.remove(&rename.from).and_then(|r| r.before);
                     if let Some(row) = diff.get_mut(&path) {
@@ -102,11 +102,13 @@ impl Search<'_> {
                     let io = crate::fsx::current_io_scope();
                     let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, move || {
                         let _scope = crate::fsx::enter_io_scope(io);
-                        self.matching(
-                            &mut TreeChanges::with_reader(reader),
-                            &mut Pickaxe::new(self.needle, false)?,
-                            tail,
-                        )
+                        self.similarity.with_rename_warnings(|| {
+                            self.matching(
+                                &mut TreeChanges::with_reader(reader),
+                                &mut Pickaxe::new(self.needle, false)?,
+                                tail,
+                            )
+                        })
                     }) else {
                         break;
                     };
@@ -115,7 +117,10 @@ impl Search<'_> {
                 }
                 out.extend(self.matching(changes, pickaxe, remaining)?);
                 for task in tasks.into_iter().rev() {
-                    out.extend(task.join().map_err(|_| store_corrupt("pickaxe worker"))??);
+                    let (matches, warning) =
+                        task.join().map_err(|_| store_corrupt("pickaxe worker"))??;
+                    crate::rename::include_history_warning(warning);
+                    out.extend(matches);
                 }
                 Ok(())
             });
@@ -134,8 +139,8 @@ pub(super) fn select(
     needle: &[u8],
 ) -> Result<Vec<u32>, Error> {
     let search = Search {
+        similarity: options.similarity,
         needle,
-        renames: options.similarity.history_renames.unwrap_or(true),
     };
     let mut out = Vec::new();
     let mut batch = Vec::new();
@@ -162,44 +167,146 @@ pub(super) fn select(
     Ok(out)
 }
 
-#[test]
-fn repeated_literal_pairs_scan_distinct_blobs_once_and_cancel_renames() -> Result<(), Error> {
-    let dir = tempfile::tempdir()?;
-    let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
-    let a = repo.write_blob(b"needle\n")?;
-    let b = repo.write_blob(b"none\n")?;
-    let tree = |name: &str, id| {
-        repo.mktree(
-            format!("100644 blob {id}\t{name}\n").as_bytes(),
-            false,
-            false,
-        )
-    };
-    let old = tree("old", a)?;
-    let new = tree("new", a)?;
-    let changed = tree("new", b)?;
-    for n in [10, 100, 1000] {
-        let mut changes = TreeChanges::new(&repo)?;
-        let mut pickaxe = Pickaxe::new(b"needle", false)?;
-        let pairs = (0..n)
-            .map(|pos| Pair {
-                pos,
-                before: Some(old),
-                after: [old, new, changed][pos as usize % 3],
-            })
-            .collect::<Vec<_>>();
-        let search = Search {
-            needle: b"needle",
-            renames: true,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_literal_pairs_scan_distinct_blobs_once_and_cancel_renames() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
+        let a = repo.write_blob(b"needle\n")?;
+        let b = repo.write_blob(b"none\n")?;
+        let tree = |name: &str, id| {
+            repo.mktree(
+                format!("100644 blob {id}\t{name}\n").as_bytes(),
+                false,
+                false,
+            )
         };
-        let mut matches = Vec::new();
-        search.batch(&mut changes, &mut pickaxe, &pairs, &mut matches)?;
-        assert!(matches.into_iter().eq((2..n).step_by(3)));
-        assert_eq!(pickaxe.scanned, 12);
-        assert_eq!(
-            changes.tree_rows,
-            2 * (n as usize - (n as usize).div_ceil(3))
-        );
+        let old = tree("old", a)?;
+        let new = tree("new", a)?;
+        let changed = tree("new", b)?;
+        for n in [10, 100, 1000] {
+            let mut changes = TreeChanges::new(&repo)?;
+            let mut pickaxe = Pickaxe::new(b"needle", false)?;
+            let pairs = (0..n)
+                .map(|pos| Pair {
+                    pos,
+                    before: Some(old),
+                    after: [old, new, changed][pos as usize % 3],
+                })
+                .collect::<Vec<_>>();
+            let search = Search {
+                similarity: Default::default(),
+                needle: b"needle",
+            };
+            let mut matches = Vec::new();
+            search.batch(&mut changes, &mut pickaxe, &pairs, &mut matches)?;
+            assert!(matches.into_iter().eq((2..n).step_by(3)));
+            assert_eq!(pickaxe.scanned, 12);
+            assert_eq!(
+                changes.tree_rows,
+                2 * (n as usize - (n as usize).div_ceil(3))
+            );
+        }
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_pickaxe_keeps_rename_limits_and_warnings() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let git = |args: &[&str]| -> std::io::Result<()> {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+                .args(args)
+                .output()?;
+            assert!(out.status.success(), "{out:?}");
+            Ok(())
+        };
+        git(&["init", "-q"])?;
+        for prefix in ["old", "new"] {
+            for suffix in ["a", "b"] {
+                if prefix == "new" {
+                    std::fs::remove_file(dir.path().join(format!("old{suffix}")))?;
+                }
+                std::fs::write(
+                    dir.path().join(format!("{prefix}{suffix}")),
+                    format!("needle\ncommon lines {suffix}\n{prefix}\n"),
+                )?;
+            }
+            git(&["add", "-A"])?;
+            git(&["commit", "-qm", prefix])?;
+        }
+        git(&["repack", "-ad"])?;
+        // A point index (>= 1 MiB) enables independent history readers.
+        // Stream padding objects to a pack without creating loose files.
+        let mut padding = tempfile::tempfile()?;
+        {
+            use std::io::{Seek, Write};
+            let mut stream = std::io::BufWriter::new(&mut padding);
+            for i in 0..38000 {
+                writeln!(stream, "blob\ndata 5\n{i:05}")?;
+            }
+            stream.rewind()?;
+        }
+        let packed = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["fast-import", "--quiet"])
+            .stdin(padding)
+            .output()?;
+        assert!(packed.status.success(), "{packed:?}");
+        let repo = Repository::discover(dir.path())?;
+        let old = repo.resolve(BStr::new(b"HEAD^^{tree}"))?;
+        let new = repo.resolve(BStr::new(b"HEAD^{tree}"))?;
+        let mut changes = TreeChanges::new(&repo)?;
+        changes.between(Some(old), new, &[])?;
+        assert!(changes.objects.history_reader().is_some());
+        let mut pairs = vec![
+            Pair {
+                pos: 0,
+                before: Some(old),
+                after: old
+            };
+            512
+        ];
+        pairs[511] = Pair {
+            pos: 511,
+            before: Some(old),
+            after: new,
+        };
+        for (limit, expected, needed) in [(1, vec![511], 2), (0, vec![], 0)] {
+            let similarity = crate::SimilarityOptions {
+                rename_limit: Some(limit),
+                ..Default::default()
+            };
+            let search = Search {
+                similarity,
+                needle: b"needle",
+            };
+            let mut out = Vec::new();
+            let (_, warning) = similarity.with_rename_warnings(|| {
+                search.batch(
+                    &mut changes,
+                    &mut Pickaxe::new(b"needle", false)?,
+                    &pairs,
+                    &mut out,
+                )
+            })?;
+            assert_eq!(out, expected);
+            assert_eq!(warning.needed, needed);
+        }
+        Ok(())
+    }
 }

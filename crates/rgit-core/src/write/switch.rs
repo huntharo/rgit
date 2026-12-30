@@ -176,12 +176,17 @@ impl LocalRepository {
         let ids: Vec<_> = ids.into_iter().collect();
         let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let io = crate::fsx::current_io_scope();
+        let policy = crate::fsx::current_fsync_policy();
+        let fsync = crate::fsx::current_fsync_scope();
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
             for chunk in ids.chunks(ids.len().div_ceil(lanes)) {
                 let io = io.clone();
+                let fsync = fsync.clone();
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                     let _guard = crate::fsx::enter_io_scope(io);
+                    let _policy = crate::fsx::enter_fsync_policy(policy);
+                    let _scope = crate::fsx::enter_fsync_scope(fsync);
                     chunk.iter().try_for_each(|&id| self.sync_object(id))
                 })?);
             }
@@ -1765,28 +1770,8 @@ impl Checkout {
                     let mut remaining = budget / lanes;
                     let mut reader = ReadSession::new(db);
                     let mut verified = Vec::new();
-                    let allow_header_only =
-                        !db.has_replacements() && !super::object::failpoint_active();
                     for &id in runs.flatten() {
                         let is_output = outputs.contains(&id);
-                        // Preimage-only packed blobs only need their verified
-                        // header size for clean-worktree comparison; avoid
-                        // inflating and hashing 15k old blobs twice.
-                        if !is_output
-                            && allow_header_only
-                            && !reader.may_be_loose(id)
-                            && let Ok((ObjectKind::Blob, size)) = reader.read_header(id)
-                        {
-                            verified.push((
-                                id,
-                                VerifiedBlob {
-                                    size,
-                                    loose: false,
-                                    bytes: None,
-                                },
-                            ));
-                            continue;
-                        }
                         let mut blob = VerifiedBlob {
                             bytes: (remaining >= 256 * 1024 && is_output).then(Vec::new),
                             ..Default::default()

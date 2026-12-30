@@ -184,11 +184,13 @@ fn cli_tree0_lazy_reads_then_fsck_repack_gc_dual_hash() -> Result {
         rgit_ok(&client, &["commit", "-m", "local commit"])?;
         assert_both_fsck_ok(&client, &format!("{hash} after local commit"))?;
 
-        // Exercise promisor-aware repack (-ad, -Ad, -a -d -b, --geometric=2 -d),
+        let refused = rgit_no_lazy(&client, &["repack", "-Ad"])?;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("-A is unsupported"));
+        // Exercise promisor-aware repack (-ad, -a -d -b, --geometric=2 -d),
         // multi-pack-index write, and gc (--no-detach, --auto, --prune=now).
         for args in [
             &["repack", "-ad"][..],
-            &["repack", "-Ad"][..],
             &["repack", "-a", "-d", "--write-bitmap-index"][..],
             &["repack", "--geometric=2", "-d"][..],
             &["multi-pack-index", "write"][..],
@@ -271,6 +273,13 @@ fn cli_blob_none_partial_clone_repack_gc_dual_hash() -> Result {
         )?;
         assert_both_fsck_ok(&client, &format!("{hash} after blob:none clone"))?;
 
+        let cruft = rgit_no_lazy(&client, &["repack", "--cruft", "-d"])?;
+        assert!(
+            cruft.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cruft.stderr)
+        );
+        assert_both_fsck_ok(&client, hash)?;
         // Lazily fetch one blob while keeping others absent.
         rgit_ok(&client, &["show", "HEAD:README.md"])?;
         assert_both_fsck_ok(&client, &format!("{hash} after lazy blob read"))?;
@@ -360,6 +369,11 @@ fn cli_promisor_repack_and_gc_failpoint_crash_cuts_preserve_provenance() -> Resu
             &["repack", "-ad"][..],
             "maintenance.pack-before-index",
         ),
+        (
+            "repack",
+            &["repack", "-ad"][..],
+            "maintenance.promisor-index-published",
+        ),
         ("repack", &["repack", "-ad"][..], "maintenance.before-prune"),
         (
             "repack",
@@ -437,6 +451,18 @@ fn cli_promisor_repack_and_gc_failpoint_crash_cuts_preserve_provenance() -> Resu
             .to_owned();
             git(&client, &["update-ref", "refs/heads/main", &local_commit])?;
 
+            let pack_dir = client.join(".git/objects/pack");
+            let markers = || -> std::io::Result<std::collections::BTreeSet<_>> {
+                fs::read_dir(&pack_dir)?
+                    .map(|e| e.map(|f| f.path()))
+                    .filter(|p| {
+                        p.as_ref()
+                            .ok()
+                            .is_none_or(|p| p.extension().is_some_and(|e| e == "promisor"))
+                    })
+                    .collect()
+            };
+            let before = markers()?;
             // Abort at the exact crash cut!
             let crashed = Command::new(env!("CARGO_BIN_EXE_rgit"))
                 .arg("-C")
@@ -452,6 +478,37 @@ fn cli_promisor_repack_and_gc_failpoint_crash_cuts_preserve_provenance() -> Resu
                 "{hash}/{label}/{cut}: failpoint did not abort"
             );
 
+            #[cfg(unix)]
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&crashed.status),
+                Some(6),
+                "{cut}: {}",
+                String::from_utf8_lossy(&crashed.stderr)
+            );
+            if matches!(
+                cut,
+                "maintenance.pack-before-promisor-pack"
+                    | "maintenance.pack-before-index"
+                    | "maintenance.promisor-index-published"
+            ) {
+                let after = markers()?;
+                let added = after.difference(&before).collect::<Vec<_>>();
+                assert_eq!(
+                    added.len(),
+                    1,
+                    "{hash}/{label}/{cut} {before:?} -> {after:?}"
+                );
+                let marker = added[0];
+                assert!(marker.is_file());
+                assert_eq!(
+                    marker.with_extension("pack").is_file(),
+                    cut != "maintenance.pack-before-promisor-pack"
+                );
+                assert_eq!(
+                    marker.with_extension("idx").is_file(),
+                    cut == "maintenance.promisor-index-published"
+                );
+            }
             // IMMEDIATELY after crash: at least one indexed `.promisor` pack must
             // survive and BOTH `rgit fsck --full` and `git fsck --full` MUST pass!
             let (promisor_packs, _) = pack_counts(&client)?;
@@ -502,6 +559,74 @@ fn cli_promisor_repack_and_gc_failpoint_crash_cuts_preserve_provenance() -> Resu
                 "{hash}/{label}/{cut}: post-retry promisor packs"
             );
             assert_both_fsck_ok(&client, &format!("{hash}/{label}/{cut} post-retry"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn kept_ordinary_duplicate_does_not_cancel_promise() -> Result {
+    for hash in HASHES {
+        let temp = tempfile::tempdir()?;
+        let origin = temp.path().join("origin");
+        create_origin(&origin, hash)?;
+        for args in [
+            &["repack", "-ad"][..],
+            &["repack", "--cruft", "-d"],
+            &["gc", "--no-detach"],
+        ] {
+            let clone = tempfile::tempdir_in(temp.path())?;
+            let root = clone.path();
+            git(
+                root,
+                &[
+                    "clone",
+                    "-q",
+                    "--no-checkout",
+                    "--filter=tree:0",
+                    &file_url(&origin),
+                    ".",
+                ],
+            )?;
+            let tip = git(root, &["rev-parse", "HEAD"])?.stdout;
+            let duplicate = git_no_lazy(
+                root,
+                &["pack-objects", ".git/objects/pack/pack"],
+                Some(&tip),
+            )?;
+            assert!(duplicate.status.success(), "{duplicate:?}");
+            let pack = format!(
+                ".git/objects/pack/pack-{}",
+                String::from_utf8(duplicate.stdout)?.trim()
+            );
+            assert!(!root.join(format!("{pack}.promisor")).exists());
+            fs::write(root.join(format!("{pack}.keep")), b"kept\n")?;
+            let blob = git_no_lazy(root, &["hash-object", "-w", "--stdin"], Some(b"local"))?;
+            assert!(blob.status.success());
+            let result = rgit_no_lazy(root, args)?;
+            assert!(result.status.success(), "{args:?} {result:?}");
+            assert!(root.join(format!("{pack}.pack")).exists());
+            assert_both_fsck_ok(root, hash)?;
+            let mut marked = false;
+            for entry in fs::read_dir(root.join(".git/objects/pack"))? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "promisor") {
+                    let listing = git_no_lazy(
+                        root,
+                        &[
+                            "verify-pack",
+                            "-v",
+                            path.with_extension("idx").to_str().ok_or("pack path")?,
+                        ],
+                        None,
+                    )?;
+                    assert!(listing.status.success(), "{listing:?}");
+                    marked |= String::from_utf8(listing.stdout)?.lines().any(|line| {
+                        line.split_whitespace().next() == Some(String::from_utf8_lossy(&tip).trim())
+                    });
+                }
+            }
+            assert!(marked, "{hash} {args:?}");
         }
     }
     Ok(())

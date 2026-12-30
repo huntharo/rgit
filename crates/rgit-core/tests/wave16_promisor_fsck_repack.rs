@@ -436,16 +436,19 @@ fn repack_and_gc_preserve_promisor_separation_dual_hash() -> Result {
                 ],
             )?;
 
+            let mut fetched = Vec::new();
             if filter == "tree:0" {
                 for rev in ["HEAD^{tree}", "HEAD:dir", "HEAD:dir/sub"] {
                     let oid = git_ok(&origin, &["rev-parse", rev])?.trim().to_owned();
                     materialize_loose_from_origin(&origin, &client, "tree", &oid)?;
+                    fetched.push(oid);
                 }
             } else {
                 let blob = git_ok(&origin, &["rev-parse", "HEAD:root.txt"])?
                     .trim()
                     .to_owned();
                 materialize_loose_from_origin(&origin, &client, "blob", &blob)?;
+                fetched.push(blob);
             }
 
             // Create a local commit + local tree + local blob (and an unreachable blob).
@@ -495,6 +498,37 @@ fn repack_and_gc_preserve_promisor_separation_dual_hash() -> Result {
             .to_owned();
             git_ok_no_lazy(&client, &["update-ref", "refs/heads/main", &local_commit])?;
 
+            let verify_membership = || -> Result {
+                let mut seen = std::collections::BTreeMap::new();
+                for entry in std::fs::read_dir(client.join(".git/objects/pack"))? {
+                    let path = entry?.path();
+                    if !path.extension().is_some_and(|e| e == "idx") {
+                        continue;
+                    }
+                    let marked = path.with_extension("promisor").is_file();
+                    let listing = git_ok_no_lazy(
+                        &client,
+                        &["verify-pack", "-v", path.to_str().ok_or("pack path")?],
+                    )?;
+                    for id in listing
+                        .lines()
+                        .filter_map(|line| line.split_ascii_whitespace().next())
+                        .filter(|id| id.len() == local_commit.len())
+                    {
+                        assert!(
+                            seen.insert(id.to_owned(), marked).is_none(),
+                            "duplicate {id}"
+                        );
+                    }
+                }
+                for id in [&local_commit, &local_tree, &local_blob] {
+                    assert_eq!(seen.get(id), Some(&false), "local {id}");
+                }
+                for id in &fetched {
+                    assert_eq!(seen.get(id), Some(&true), "promised {id}");
+                }
+                Ok(())
+            };
             let repo = Repository::discover(&client)?;
 
             // 1. repack -ad: splits promisor objects (including lazily fetched loose trees)
@@ -519,6 +553,7 @@ fn repack_and_gc_preserve_promisor_separation_dual_hash() -> Result {
                 .status,
                 0
             );
+            verify_membership()?;
             git_ok_no_lazy(&client, &["fsck", "--full"])?;
 
             // 2. Idempotent second repack -ad (retention path).
@@ -537,6 +572,7 @@ fn repack_and_gc_preserve_promisor_separation_dual_hash() -> Result {
                 .status,
                 0
             );
+            verify_membership()?;
             git_ok_no_lazy(&client, &["fsck", "--full"])?;
 
             // 3. repack -a -d --write-midx --write-bitmap-index.
@@ -558,6 +594,7 @@ fn repack_and_gc_preserve_promisor_separation_dual_hash() -> Result {
                 .status,
                 0
             );
+            verify_membership()?;
             git_ok_no_lazy(&client, &["fsck", "--full"])?;
 
             // 4. gc --no-detach (ordinary).
@@ -575,6 +612,7 @@ fn repack_and_gc_preserve_promisor_separation_dual_hash() -> Result {
                 .status,
                 0
             );
+            verify_membership()?;
             git_ok_no_lazy(&client, &["fsck", "--full"])?;
 
             // 5. gc --cruft --cruft-expiration=now (expires dangling local object while keeping promisor pack).
@@ -597,6 +635,7 @@ fn repack_and_gc_preserve_promisor_separation_dual_hash() -> Result {
                 .status,
                 0
             );
+            verify_membership()?;
             git_ok_no_lazy(&client, &["fsck", "--full"])?;
         }
     }

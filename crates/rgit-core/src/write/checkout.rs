@@ -548,7 +548,7 @@ impl LocalRepository {
             let mut reader = crate::store::odb::ReadSession::new(&db);
             let (visible_target, sparse_entries) = if let Some(commit_id) = destination.tree {
                 let (tree_id, _) = db.peel(commit_id, ObjectKind::Tree)?;
-                sparse_ref.walk_sparse_tree(&mut reader, wt, tree_id, self.hash())?
+                sparse_ref.walk_sparse_tree(self, &mut reader, wt, tree_id, self.hash())?
             } else {
                 (Tree::new(), Vec::new())
             };
@@ -657,7 +657,7 @@ impl LocalRepository {
         // Only carried-over index rows keep their stat data. In a forced
         // checkout every entry is replaced; in a normal checkout only rows
         // outside `updates` survive, so never stat or hash replaced files.
-        if !force && !missing_index && updates.len() < input.entries.len() {
+        if !force && !missing_index {
             let stale = super::index::stale_entries_except(&input, (wt, &self.store), |path| {
                 updates.contains(path)
             });
@@ -859,12 +859,7 @@ impl LocalRepository {
             input.entries.shrink_to_fit();
             Vec::new()
         };
-        let source = if journaled && force {
-            source
-        } else {
-            drop(source);
-            Tree::new()
-        };
+        drop(source);
         drop(old_tree);
         if let Some(id) = destination.tree {
             self.sync_object(id)?;
@@ -916,12 +911,7 @@ impl LocalRepository {
                             message.as_slice(),
                         )),
                         &paths,
-                        (
-                            &source,
-                            journal_target.as_ref().unwrap_or(&target),
-                            &checkout,
-                        ),
-                        &db,
+                        (journal_target.as_ref().unwrap_or(&target), &checkout),
                         &snapshot,
                         Some(&bytes),
                     )?;
@@ -1494,8 +1484,7 @@ impl LocalRepository {
             self,
             None,
             &selected,
-            (&source, &target, &checkout),
-            &db,
+            (&target, &checkout),
             &snapshot,
             bytes.as_deref(),
         )?;

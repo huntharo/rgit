@@ -267,8 +267,7 @@ impl Repository {
             }
             _ => None,
         };
-        if let Some(mut stack) = self.inner.transport_reftable()? {
-            stack.set_lock_timeout(self.inner.reftable_timeout()?);
+        if let Some(stack) = self.inner.transport_reftable()? {
             self.edit_table(
                 &anchors,
                 &stack,

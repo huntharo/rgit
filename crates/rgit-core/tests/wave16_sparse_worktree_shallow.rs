@@ -144,8 +144,19 @@ fn w16_a_no_checkout_sparse_checkout_cone_and_non_cone() -> Result {
             skip_checks: false,
         },
     )?;
+    git(&cone, &["config", "core.fsync", "all"])?;
     let local = LocalRepository::discover(&cone)?;
-    local.checkout(SwitchTarget::Existing(b"HEAD"), false)?;
+    let (result, syncs) =
+        rgit_core::measure_fsync(|| local.checkout(SwitchTarget::Existing(b"HEAD"), false));
+    result?;
+    // Loose commit plus root, kernel, sched and both collapsed tree roots.
+    #[cfg(unix)]
+    assert!(
+        syncs.file_syncs_for(rgit_core::FsyncComponent::LooseObject) >= 6,
+        "{syncs:?}"
+    );
+    #[cfg(not(unix))]
+    let _ = syncs;
     assert!(cone.join("README.md").exists());
     assert!(cone.join("kernel/sched/core.c").exists());
     assert!(cone.join("kernel/sched/fair.c").exists());
@@ -429,6 +440,25 @@ fn w16_f_mv_cherry_pick_restore_support_sparse_index() -> Result {
     let local = LocalRepository::discover(root)?;
     let repo = Repository::discover(root)?;
 
+    let before = fs::read(root.join(".git/index"))?;
+    fs::create_dir_all(root.join("b"))?;
+    assert!(local.move_path(b"a/one.txt", b"b/one.txt", false).is_err());
+    assert_eq!(fs::read(root.join(".git/index"))?, before);
+    assert!(!root.join("b/one.txt").exists());
+    fs::write(root.join("a/one.txt"), b"dirty\n")?;
+    for paths in [vec!["b/outside.txt"], vec!["a/one.txt", "b/outside.txt"]] {
+        let oracle = git_command(root).arg("restore").args(&paths).output()?;
+        assert!(!oracle.status.success(), "{oracle:?}");
+        let specs = paths
+            .iter()
+            .map(|path| path.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        assert!(local.restore(&specs, false, true, None).is_err());
+        assert_eq!(fs::read(root.join("a/one.txt"))?, b"dirty\n");
+        assert!(!root.join("b/outside.txt").exists());
+    }
+    fs::write(root.join("a/one.txt"), b"one\n")?;
+
     // 1. mv inside cone preserves sparse directory S b/
     local.move_path(b"a/one.txt", b"a/two.txt", false)?;
     assert!(!root.join("a/one.txt").exists());
@@ -524,14 +554,23 @@ fn w16_h_shallow_rebase_above_and_across_boundary() -> Result {
     git(&cut, &["checkout", "-q", "old-branch"])?;
     let head_before = String::from_utf8(git(&cut, &["rev-parse", "HEAD"])?.stdout)?;
     let cut_repo = Repository::discover(&cut)?;
-    let Err(err) = cut_repo.rebase(b"main", None, &commit_request()) else {
+    let index_before = fs::read(cut.join(".git/index"))?;
+    let Err(err) = cut_repo.rebase_with_options(
+        rgit_core::write::RebaseOptions {
+            root: true,
+            ..Default::default()
+        },
+        &commit_request(),
+    ) else {
         return Err("rebase crossing shallow boundary must fail cleanly".into());
     };
-    let msg = err.to_string();
     assert!(
-        msg.contains("shallow") || msg.contains("unrelated"),
-        "expected shallow/unrelated boundary error, got: {msg}"
+        err.to_string()
+            .contains("rebase range crosses shallow boundary"),
+        "{err}"
     );
+    assert_eq!(fs::read(cut.join(".git/index"))?, index_before);
+    assert!(!cut.join(".git/rgit-integration").exists());
     assert_eq!(
         String::from_utf8(git(&cut, &["rev-parse", "HEAD"])?.stdout)?,
         head_before
@@ -570,9 +609,29 @@ fn w16_p6_distant_checkout_scaling_and_force_reuse() -> Result {
         io_normal.push(io.file_opens + io.lstats);
         assert!(git(root, &["status", "--porcelain=v1"])?.stdout.is_empty());
 
+        #[cfg(target_os = "linux")]
+        let held = {
+            let clean = root.join("d00/same_000.txt");
+            let dirty = root.join("d00/same_001.txt");
+            fs::write(&dirty, b"dirty!\n")?;
+            [fs::File::open(clean)?, fs::File::open(dirty)?]
+        };
         let (res, io) =
             measure_worktree_io(|| local.checkout(SwitchTarget::Existing(b"main"), true));
         res?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |m: fs::Metadata| (m.dev(), m.ino());
+            for (i, file) in held.iter().enumerate() {
+                let path = root.join(format!("d00/same_{i:03}.txt"));
+                assert_eq!(
+                    identity(file.metadata()?) == identity(fs::metadata(&path)?),
+                    i == 0
+                );
+                assert_eq!(fs::read(path)?, format!("same-{i}\n").as_bytes());
+            }
+        }
         io_force.push(io.file_opens + io.lstats);
         assert!(git(root, &["status", "--porcelain=v1"])?.stdout.is_empty());
         fsck(root)?;
@@ -671,7 +730,10 @@ fn w16_p8_status_directory_range_narrowing_n_2n_4n() -> Result {
             fs::write(root.join(format!("sub{d:03}/untracked.tmp")), b"u\n")?;
         }
         let repo = Repository::discover(root)?;
-        let (entries, io) = measure_worktree_io(|| repo.status(UntrackedMode::All));
+        let ((entries, perf), io) = measure_worktree_io(|| {
+            rgit_core::measure_status_perf(|| repo.status(UntrackedMode::All))
+        });
+        assert_eq!(perf.max_index_path_range, 5, "{dirs}: {perf:?}");
         let entries = entries?;
         io_counts.push(io.lstats + io.dir_opens);
         assert_eq!(entries.len(), dirs.div_ceil(5));
@@ -764,5 +826,157 @@ fn w16_f_sparse_index_failpoint_recovery() -> Result {
         "recovered sparse checkout lost S b/:\n{ls}"
     );
     fsck(root)?;
+    Ok(())
+}
+
+#[test]
+fn rebase_resume_rechecks_pending_shallow_cuts() -> Result {
+    use rgit_core::write::HistoryAction;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::write(root.join("f"), b"base\n")?;
+    write_and_commit(root, "base")?;
+    git(root, &["branch", "topic"])?;
+    fs::write(root.join("f"), b"main\n")?;
+    write_and_commit(root, "main")?;
+    git(root, &["checkout", "-q", "topic"])?;
+    fs::write(root.join("f"), b"conflict\n")?;
+    write_and_commit(root, "conflict")?;
+    fs::write(root.join("g"), b"next\n")?;
+    write_and_commit(root, "next")?;
+    let tip = git(root, &["rev-parse", "HEAD"])?.stdout;
+    let repo = Repository::discover(root)?;
+    assert!(matches!(
+        repo.rebase(b"main", None, &commit_request())?,
+        HistoryOutcome::Conflicted(_)
+    ));
+    fs::write(root.join(".git/shallow"), &tip)?;
+    let index = fs::read(root.join(".git/index"))?;
+    for action in [HistoryAction::Skip, HistoryAction::Continue] {
+        let Err(err) = repo.recover_history(HistoryKind::Rebase, action, &commit_request()) else {
+            return Err("resumed across new shallow cut".into());
+        };
+        assert!(
+            err.to_string()
+                .contains("rebase range crosses shallow boundary"),
+            "{err}"
+        );
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+    }
+    repo.recover_history(HistoryKind::Rebase, HistoryAction::Abort, &commit_request())?;
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, tip);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_sparse_index_rejects_case_collisions_before_writes() -> Result {
+    let temp = tempfile::tempdir()?;
+    let origin = temp.path().join("origin");
+    fs::create_dir_all(origin.join("a"))?;
+    git(&origin, &["init", "-qb", "main"])?;
+    fs::write(origin.join("a/F"), b"1")?;
+    fs::write(origin.join("a/f"), b"2")?;
+    write_and_commit(&origin, "collision")?;
+    let root = temp.path().join("clone");
+    git(
+        temp.path(),
+        &["clone", "-q", "--no-checkout", "origin", "clone"],
+    )?;
+    git(&root, &["config", "core.ignoreCase", "true"])?;
+    let repo = Repository::discover(&root)?;
+    repo.sparse_checkout_with_options(
+        SparseAction::Set(Some(true), &[b"a".to_vec()]),
+        SparseOptions {
+            sparse_index: Some(true),
+            skip_checks: false,
+        },
+    )?;
+    let local = LocalRepository::discover(&root)?;
+    assert!(
+        local
+            .checkout(SwitchTarget::Existing(b"HEAD"), false)
+            .is_err()
+    );
+    assert!(!root.join(".git/index").exists());
+    assert!(!root.join("a").exists());
+    Ok(())
+}
+
+#[test]
+fn damaged_packed_preimage_prevents_forced_overwrite() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::write(root.join("file"), b"irreplaceable old contents\n")?;
+    write_and_commit(root, "base")?;
+    git(root, &["checkout", "-qb", "other"])?;
+    fs::write(root.join("file"), b"new contents\n")?;
+    write_and_commit(root, "tip")?;
+    git(root, &["checkout", "-q", "main"])?;
+    let oid = String::from_utf8(git(root, &["rev-parse", "HEAD:file"])?.stdout)?;
+    let id = oid.trim();
+    let input = root.join("ids");
+    fs::write(&input, &oid)?;
+    let packed = git_command(root)
+        .args(["pack-objects", ".git/objects/pack/pack"])
+        .stdin(fs::File::open(input)?)
+        .output()?;
+    assert!(packed.status.success(), "{packed:?}");
+    fs::remove_file(root.join(format!(".git/objects/{}/{}", &id[..2], &id[2..])))?;
+    let pack = root.join(format!(
+        ".git/objects/pack/pack-{}.pack",
+        String::from_utf8(packed.stdout)?.trim()
+    ));
+    let mut bytes = fs::read(&pack)?;
+    bytes[20] ^= 1;
+    fs::remove_file(&pack)?;
+    fs::write(pack, bytes)?;
+    let local = LocalRepository::discover(root)?;
+    assert!(
+        local
+            .checkout(SwitchTarget::Existing(b"other"), true)
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(root.join("file"))?,
+        b"irreplaceable old contents\n"
+    );
+    assert_eq!(
+        git(root, &["symbolic-ref", "HEAD"])?.stdout,
+        b"refs/heads/main\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn checkout_refreshes_racy_rows_when_another_file_is_added() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    git(root, &["init", "-qb", "main"])?;
+    git(root, &["config", "core.trustctime", "false"])?;
+    let file = root.join("carried");
+    fs::write(&file, b"first\n")?;
+    let stamp = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    let touch = |path: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_modified(stamp)
+    };
+    touch(&file)?;
+    write_and_commit(root, "one")?;
+    git(root, &["checkout", "-qb", "other"])?;
+    fs::write(root.join("added"), b"more\n")?;
+    write_and_commit(root, "two")?;
+    git(root, &["checkout", "-q", "main"])?;
+    fs::write(&file, b"dirty\n")?;
+    touch(&file)?;
+    touch(&root.join(".git/index"))?;
+    let local = LocalRepository::discover(root)?;
+    local.checkout(SwitchTarget::Existing(b"other"), false)?;
+    assert_eq!(fs::read(file)?, b"dirty\n");
+    assert_eq!(git(root, &["diff", "--name-only"])?.stdout, b"carried\n");
     Ok(())
 }

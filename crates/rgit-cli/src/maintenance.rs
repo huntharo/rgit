@@ -105,7 +105,7 @@ struct RepackScope {
     filter: Option<String>,
     #[arg(short = 'a')]
     all: bool,
-    /// Repack all objects into a new pack while preserving unreachable objects.
+    /// Unpack unreachable objects from retired packs (unsupported).
     #[arg(short = 'A', conflicts_with = "geometric")]
     all_unpack_unreachable: bool,
     #[arg(long, conflicts_with = "geometric")]
@@ -520,7 +520,10 @@ fn run_action(
     let code = match action {
         MaintenanceCommand::PackRefs(args) => args.run(repo, directory, overrides)?,
         MaintenanceCommand::Repack(args) => {
-            let all = args.scope.all || args.scope.all_unpack_unreachable;
+            if args.scope.all_unpack_unreachable {
+                return Err("repack -A is unsupported (unpacking unreachable objects)".into());
+            }
+            let all = args.scope.all;
             if args.scope.dry_run || args.scope.drop_filtered || args.scope.filter.is_some() {
                 if !args.scope.drop_filtered
                     || !args.scope.dry_run

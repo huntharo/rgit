@@ -394,11 +394,17 @@ impl LocalRepository {
         if let Some(list) = preview.as_mut() {
             list.push((from.to_vec(), to.clone()));
         }
+        let mut rules = projection.as_ref().map(|s| s.rules()).transpose()?;
         for path in moved {
             let leaf = index
                 .remove(&path)
                 .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
             let dest = [to.as_slice(), &path[from.len()..]].concat();
+            if let Some(rules) = rules.as_mut()
+                && (!rules.includes(&path)? || !rules.includes(&dest)?)
+            {
+                return Err(Error::UnsupportedCapability("mv outside sparse checkout"));
+            }
             if path != from
                 && let Some(list) = preview.as_mut()
             {

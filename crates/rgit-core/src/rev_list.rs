@@ -3965,6 +3965,39 @@ mod tests {
                 ..Default::default()
             })?;
             assert_eq!(walk()?, 0);
+
+            // Retain the tip in its own pack, but remove every parent from
+            // the alternate without changing the valid split graph.
+            let tip = dir.path().join("tip");
+            std::fs::write(&tip, format!("{}\n", ids.last().ok_or("empty history")?))?;
+            let output = Command::new("git")
+                .current_dir(dir.path())
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args(["pack-objects", "borrow.git/objects/pack/pack"])
+                .stdin(std::fs::File::open(tip)?)
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            std::fs::rename(
+                dir.path().join(".git/objects/pack"),
+                dir.path().join("retired"),
+            )?;
+            run(&["-C", "borrow.git", "cat-file", "-e", "main"])?;
+            let reopened = Repository::discover(dir.path().join("borrow.git"))?;
+            let Err(error) = reopened.rev_list(
+                &[BStr::new(b"main")],
+                &RevListOptions {
+                    max_count: Some(size / 2),
+                    ..Default::default()
+                },
+                GraphLimits::default(),
+            ) else {
+                return Err("listed a missing alternate ancestor from graph alone".into());
+            };
+            assert!(
+                error.to_string().contains(&ids[size - 2].to_string()),
+                "{error}"
+            );
         }
         Ok(())
     }

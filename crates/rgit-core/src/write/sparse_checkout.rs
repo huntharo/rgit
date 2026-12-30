@@ -155,6 +155,23 @@ pub(super) struct SparseWorking<'a> {
     _guard: crate::write::Advisory<'a>,
 }
 
+type SparseIndexPlan = (Vec<u8>, BTreeMap<ObjectId, Vec<u8>>);
+pub(super) fn install_sparse_trees(
+    common: &Anchor,
+    hash: rgit_kernel::oid::HashKind,
+    trees: BTreeMap<ObjectId, Vec<u8>>,
+) -> Result<(), Error> {
+    if !trees.is_empty() {
+        let mut installs = crate::write::object::WriteReader::default();
+        for (id, data) in trees {
+            let written = installs.install(common, hash, ObjectKind::Tree, &data)?;
+            if written != id {
+                return Err(WorkflowError::Malformed("sparse tree ID").into());
+            }
+        }
+    }
+    Ok(())
+}
 impl<'a> SparseWorking<'a> {
     pub(super) fn open(repo: &Repository, git: &'a Anchor) -> Result<Option<Self>, Error> {
         if git.lstat(JOURNAL)?.is_some() {
@@ -219,6 +236,7 @@ impl<'a> SparseWorking<'a> {
     /// subtrees from the ODB when those directories do not exist in `wt`.
     pub(super) fn walk_sparse_tree(
         &self,
+        repo: &LocalRepository,
         reader: &mut crate::store::odb::ReadSession<&crate::store::odb::ObjectDatabase>,
         wt: &Anchor,
         tree_oid: rgit_kernel::oid::Oid,
@@ -231,17 +249,42 @@ impl<'a> SparseWorking<'a> {
         };
         let mut visible = super::switch::Tree::new();
         let mut entries = Vec::new();
-        walk_tree_for_cone(
+        let mut budget = TreeBudget::default();
+        let mut sync = BTreeSet::new();
+        expand_sparse_dir_selectively(
             reader,
             wt,
             tree_oid,
             b"",
-            &cone,
+            Some(&cone),
             self.fold,
             hash,
-            &mut visible,
             &mut entries,
+            &mut budget,
+            Some(&mut sync),
         )?;
+        super::switch::validate_names(
+            repo,
+            entries
+                .iter()
+                .map(|e| e.path.strip_suffix(b"/").unwrap_or(&e.path)),
+        )?;
+        repo.sync_checkout_objects(sync)?;
+        for e in &mut entries {
+            if e.mode != 0o040000 {
+                let selected = cone.includes_path(&e.path, self.fold);
+                e.skip_worktree = !selected && wt.lstat(&e.path)?.is_none();
+                if selected {
+                    visible.insert(
+                        e.path.clone(),
+                        Leaf {
+                            mode: e.mode,
+                            oid: e.id.oid(),
+                        },
+                    );
+                }
+            }
+        }
         entries.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
         Ok((visible, entries))
     }
@@ -268,12 +311,24 @@ impl<'a> SparseWorking<'a> {
         entries: Vec<StoredEntry>,
         records: &[rgit_kernel::resolve_undo::Record],
     ) -> Result<Vec<u8>, Error> {
+        let (bytes, trees) = self.plan_stored_index(hash, version, entries, records)?;
+        install_sparse_trees(common, hash, trees)?;
+        Ok(bytes)
+    }
+    pub(super) fn plan_stored_index(
+        &self,
+        hash: rgit_kernel::oid::HashKind,
+        version: u8,
+        entries: Vec<StoredEntry>,
+        records: &[rgit_kernel::resolve_undo::Record],
+    ) -> Result<SparseIndexPlan, Error> {
         if !self.projection.sparse
             || !records.is_empty()
             || entries.iter().any(|entry| entry.stage != 0)
         {
             let rows: Vec<_> = entries.iter().map(StoredEntry::kernel_entry).collect();
-            return super::switch::encode_index_with(hash, version, &rows, records);
+            return super::switch::encode_index_with(hash, version, &rows, records)
+                .map(|bytes| (bytes, BTreeMap::new()));
         }
         let Matcher::Cone(cone) = self.projection.matcher(self.fold)? else {
             return Err(Error::UnsupportedCapability(
@@ -285,16 +340,7 @@ impl<'a> SparseWorking<'a> {
         let rows: Vec<_> = collapsed.iter().map(StoredEntry::kernel_entry).collect();
         let mut bytes = encode_native_index_with_sparse(&rows, version.max(3), hash, true, &[])?;
         bytes.extend_from_slice(hash_bytes(hash, &bytes)?.as_slice());
-        if !trees.is_empty() {
-            let mut installs = crate::write::object::WriteReader::default();
-            for (id, data) in trees {
-                let written = installs.install(common, hash, ObjectKind::Tree, &data)?;
-                if written != id {
-                    return Err(WorkflowError::Malformed("sparse tree ID").into());
-                }
-            }
-        }
-        Ok(bytes)
+        Ok((bytes, trees))
     }
 
     pub(super) fn stash_index(
@@ -720,6 +766,7 @@ impl Repository {
             Ok(())
         };
 
+        let mut tree_budget = TreeBudget::default();
         for mut entry in raw_entries {
             if entry.stage != 0 {
                 return Err(WorkflowError::Unmerged(entry.path.clone()).into());
@@ -760,6 +807,8 @@ impl Repository {
                     fold,
                     self.object_hash(),
                     &mut expanded,
+                    &mut tree_budget,
+                    None,
                 )?;
                 expanded.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
                 for mut child in expanded {
@@ -1047,79 +1096,21 @@ fn sparse_tree_names_file(
     Ok(false)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_tree_for_cone(
-    reader: &mut crate::store::odb::ReadSession<&crate::store::odb::ObjectDatabase>,
-    wt: &Anchor,
-    tree_oid: rgit_kernel::oid::Oid,
-    prefix: &[u8],
-    cone: &Cone,
-    fold: bool,
-    hash: rgit_kernel::oid::HashKind,
-    visible: &mut super::switch::Tree,
-    entries: &mut Vec<StoredEntry>,
-) -> Result<(), Error> {
-    let obj = reader.read(tree_oid)?;
-    if obj.kind != rgit_kernel::oid::ObjectKind::Tree {
-        return Err(Error::UnexpectedKind {
-            expected: ObjectKind::Tree,
-            actual: obj.kind.into(),
-        });
-    }
-    for row in crate::inspection::decode_tree(&obj.data, hash)? {
-        let path = if prefix.is_empty() {
-            row.name.to_vec()
-        } else {
-            [prefix, b"/", row.name].concat()
-        };
-        validate_path(&path)?;
-        if row.mode == rgit_kernel::tree::TreeMode::Tree {
-            if cone.dir_state(&path, fold) == ConeDir::Outside && wt.lstat(&path)?.is_none() {
-                let mut dir_path = path;
-                dir_path.push(b'/');
-                entries.push(StoredEntry {
-                    path: dir_path,
-                    id: row.oid.into(),
-                    mode: 0o040000,
-                    stage: 0,
-                    assume_valid: false,
-                    skip_worktree: true,
-                    intent_to_add: false,
-                    stat: Stat::default(),
-                });
-            } else {
-                walk_tree_for_cone(
-                    reader, wt, row.oid, &path, cone, fold, hash, visible, entries,
-                )?;
-            }
-        } else {
-            let mode = match row.mode {
-                rgit_kernel::tree::TreeMode::File => 0o100644,
-                rgit_kernel::tree::TreeMode::Executable => 0o100755,
-                rgit_kernel::tree::TreeMode::Symlink => 0o120000,
-                rgit_kernel::tree::TreeMode::Gitlink => 0o160000,
-                rgit_kernel::tree::TreeMode::Tree => 0o040000,
-            };
-            let in_cone = cone.includes_path(&path, fold);
-            let skip = !in_cone && wt.lstat(&path)?.is_none();
-            if in_cone {
-                visible.insert(path.clone(), Leaf { oid: row.oid, mode });
-            }
-            entries.push(StoredEntry {
-                path,
-                id: row.oid.into(),
-                mode,
-                stage: 0,
-                assume_valid: false,
-                skip_worktree: skip,
-                intent_to_add: false,
-                stat: Stat::default(),
-            });
-        }
-    }
-    Ok(())
+#[derive(Default)]
+struct TreeBudget {
+    entries: usize,
+    bytes: usize,
 }
-
+impl TreeBudget {
+    fn charge(&mut self, len: usize) -> Result<(), Error> {
+        self.entries += 1;
+        self.bytes = self.bytes.saturating_add(len);
+        if len > 4096 || self.entries > 1_000_000 || self.bytes > 128 * 1024 * 1024 {
+            return Err(WorkflowError::Limit("sparse index expansion").into());
+        }
+        Ok(())
+    }
+}
 #[allow(clippy::too_many_arguments)]
 fn expand_sparse_dir_selectively(
     reader: &mut crate::store::odb::ReadSession<&crate::store::odb::ObjectDatabase>,
@@ -1130,64 +1121,76 @@ fn expand_sparse_dir_selectively(
     fold: bool,
     hash: rgit_kernel::oid::HashKind,
     out: &mut Vec<StoredEntry>,
+    budget: &mut TreeBudget,
+    mut sync: Option<&mut BTreeSet<rgit_kernel::oid::Oid>>,
 ) -> Result<(), Error> {
-    let obj = reader.read(tree_oid)?;
-    if obj.kind != rgit_kernel::oid::ObjectKind::Tree {
-        return Err(Error::UnexpectedKind {
-            expected: ObjectKind::Tree,
-            actual: obj.kind.into(),
-        });
-    }
-    for row in crate::inspection::decode_tree(&obj.data, hash)? {
-        let path = [prefix, b"/", row.name].concat();
-        validate_path(&path)?;
-        if row.mode == rgit_kernel::tree::TreeMode::Tree {
-            if let Some(cone) = keep_sparse
-                && cone.dir_state(&path, fold) == ConeDir::Outside
-                && wt.lstat(&path)?.is_none()
-            {
-                let mut dir_path = path;
-                dir_path.push(b'/');
+    let mut pending = vec![(tree_oid, prefix.to_vec())];
+    while let Some((tree_oid, prefix)) = pending.pop() {
+        if let Some(ids) = sync.as_deref_mut()
+            && reader.may_be_loose(tree_oid)
+        {
+            ids.insert(tree_oid);
+        }
+        let obj = reader.read(tree_oid)?;
+        if obj.kind != rgit_kernel::oid::ObjectKind::Tree {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Tree,
+                actual: obj.kind.into(),
+            });
+        }
+        for row in crate::inspection::decode_tree(&obj.data, hash)? {
+            let path = if prefix.is_empty() {
+                row.name.to_vec()
+            } else {
+                [prefix.as_slice(), b"/", row.name].concat()
+            };
+            budget
+                .charge(path.len() + usize::from(row.mode == rgit_kernel::tree::TreeMode::Tree))?;
+            validate_path(&path)?;
+            if row.mode == rgit_kernel::tree::TreeMode::Tree {
+                if let Some(cone) = keep_sparse
+                    && cone.dir_state(&path, fold) == ConeDir::Outside
+                    && wt.lstat(&path)?.is_none()
+                {
+                    if let Some(ids) = sync.as_deref_mut()
+                        && reader.may_be_loose(row.oid)
+                    {
+                        ids.insert(row.oid);
+                    }
+                    let mut dir_path = path;
+                    dir_path.push(b'/');
+                    out.push(StoredEntry {
+                        path: dir_path,
+                        id: row.oid.into(),
+                        mode: 0o040000,
+                        stage: 0,
+                        assume_valid: false,
+                        skip_worktree: true,
+                        intent_to_add: false,
+                        stat: Stat::default(),
+                    });
+                } else {
+                    pending.push((row.oid, path));
+                }
+            } else {
+                let mode = match row.mode {
+                    rgit_kernel::tree::TreeMode::File => 0o100644,
+                    rgit_kernel::tree::TreeMode::Executable => 0o100755,
+                    rgit_kernel::tree::TreeMode::Symlink => 0o120000,
+                    rgit_kernel::tree::TreeMode::Gitlink => 0o160000,
+                    rgit_kernel::tree::TreeMode::Tree => 0o040000,
+                };
                 out.push(StoredEntry {
-                    path: dir_path,
+                    path,
                     id: row.oid.into(),
-                    mode: 0o040000,
+                    mode,
                     stage: 0,
                     assume_valid: false,
                     skip_worktree: true,
                     intent_to_add: false,
                     stat: Stat::default(),
                 });
-            } else {
-                expand_sparse_dir_selectively(
-                    reader,
-                    wt,
-                    row.oid,
-                    &path,
-                    keep_sparse,
-                    fold,
-                    hash,
-                    out,
-                )?;
             }
-        } else {
-            let mode = match row.mode {
-                rgit_kernel::tree::TreeMode::File => 0o100644,
-                rgit_kernel::tree::TreeMode::Executable => 0o100755,
-                rgit_kernel::tree::TreeMode::Symlink => 0o120000,
-                rgit_kernel::tree::TreeMode::Gitlink => 0o160000,
-                rgit_kernel::tree::TreeMode::Tree => 0o040000,
-            };
-            out.push(StoredEntry {
-                path,
-                id: row.oid.into(),
-                mode,
-                stage: 0,
-                assume_valid: false,
-                skip_worktree: true,
-                intent_to_add: false,
-                stat: Stat::default(),
-            });
         }
     }
     Ok(())
@@ -1764,7 +1767,8 @@ impl<'a> CompiledRules<'a> {
         is_dir: bool,
         fold: bool,
         best: &mut Option<usize>,
-    ) {
+        budget: &mut usize,
+    ) -> Result<(), Error> {
         let key = fold_key(candidate, fold);
         let key_slice = key.as_ref();
         bump_max(best, self.exact_any.get(key_slice).copied());
@@ -1800,20 +1804,35 @@ impl<'a> CompiledRules<'a> {
                 bump_max(best, self.dir_rec_dir.get(parent).copied());
             }
             if let Some(bucket) = self.anchored_prefix_wildcards.get(parent) {
-                self.eval_bucket(bucket, candidate, is_dir, fold, best);
+                self.eval_bucket(bucket, candidate, is_dir, fold, best, budget)?;
             }
         }
         if !self.anchored_root_wildcards.is_empty() {
-            self.eval_bucket(&self.anchored_root_wildcards, candidate, is_dir, fold, best);
+            self.eval_bucket(
+                &self.anchored_root_wildcards,
+                candidate,
+                is_dir,
+                fold,
+                best,
+                budget,
+            )?;
         }
         if let Some(ext) = ext
             && let Some(bucket) = self.unanchored_ext_wildcards.get(ext)
         {
-            self.eval_bucket(bucket, candidate, is_dir, fold, best);
+            self.eval_bucket(bucket, candidate, is_dir, fold, best, budget)?;
         }
         if !self.unanchored_wildcards.is_empty() {
-            self.eval_bucket(&self.unanchored_wildcards, candidate, is_dir, fold, best);
+            self.eval_bucket(
+                &self.unanchored_wildcards,
+                candidate,
+                is_dir,
+                fold,
+                best,
+                budget,
+            )?;
         }
+        Ok(())
     }
 
     fn eval_bucket(
@@ -1823,20 +1842,28 @@ impl<'a> CompiledRules<'a> {
         is_dir: bool,
         fold: bool,
         best: &mut Option<usize>,
-    ) {
+        budget: &mut usize,
+    ) -> Result<(), Error> {
         for &idx in bucket.iter().rev() {
             if best.is_some_and(|prev| idx <= prev) {
                 break;
             }
             bump_sparse_perf(|c| c.non_cone_wildcard_evals += 1);
-            if self.rules[idx].0.matches_unbounded(candidate, is_dir, fold) {
+            if self.rules[idx].0.matches(candidate, is_dir, fold, budget)? {
                 *best = Some(idx);
                 break;
             }
         }
+        Ok(())
     }
 
-    fn includes(&self, path: &[u8], fold: bool, cache: Option<&mut ParentCache>) -> bool {
+    fn includes(
+        &self,
+        path: &[u8],
+        fold: bool,
+        cache: Option<&mut ParentCache>,
+        budget: &mut usize,
+    ) -> Result<bool, Error> {
         let mut best = None;
         let parent_dir = match path.iter().rposition(|&b| b == b'/') {
             Some(slash) => &path[..slash],
@@ -1849,7 +1876,7 @@ impl<'a> CompiledRules<'a> {
                     best = cache.last_parent_best;
                 } else {
                     for dir in parents(path) {
-                        self.match_candidate(dir, true, fold, &mut best);
+                        self.match_candidate(dir, true, fold, &mut best, budget)?;
                     }
                     cache.last_parent.clear();
                     cache.last_parent.extend_from_slice(parent_dir);
@@ -1858,12 +1885,12 @@ impl<'a> CompiledRules<'a> {
                 }
             } else {
                 for dir in parents(path) {
-                    self.match_candidate(dir, true, fold, &mut best);
+                    self.match_candidate(dir, true, fold, &mut best, budget)?;
                 }
             }
         }
-        self.match_candidate(path, false, fold, &mut best);
-        best.is_some_and(|idx| self.rules[idx].1)
+        self.match_candidate(path, false, fold, &mut best, budget)?;
+        Ok(best.is_some_and(|idx| self.rules[idx].1))
     }
 }
 
@@ -1878,7 +1905,7 @@ impl Matcher<'_> {
         match self {
             Self::All => Ok(true),
             Self::Cone(cone) => Self::includes_cone(cone, path, fold, budget),
-            Self::Rules(rules) => Ok(rules.includes(path, fold, None)),
+            Self::Rules(rules) => rules.includes(path, fold, None, budget),
         }
     }
 
@@ -1892,7 +1919,7 @@ impl Matcher<'_> {
         match self {
             Self::All => Ok(true),
             Self::Cone(cone) => Self::includes_cone(cone, path, fold, budget),
-            Self::Rules(rules) => Ok(rules.includes(path, fold, Some(cache))),
+            Self::Rules(rules) => rules.includes(path, fold, Some(cache), budget),
         }
     }
 
@@ -1968,6 +1995,28 @@ mod tests {
             eprintln!(
                 "{count} cone selections used {} membership probes",
                 count * 11
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_wildcards_share_work_budget() -> Result<(), Error> {
+        for n in [75, 150, 300] {
+            let projection = Projection {
+                enabled: true,
+                cone: false,
+                sparse: false,
+                bytes: (0..n)
+                    .flat_map(|i| format!("*a*b*c*missing{i:03}\n").into_bytes())
+                    .collect(),
+            };
+            let matcher = projection.matcher(false)?;
+            let mut budget = 512;
+            assert!(
+                matcher
+                    .includes(b"abcabcabc.txt", false, &mut budget)
+                    .is_err()
             );
         }
         Ok(())

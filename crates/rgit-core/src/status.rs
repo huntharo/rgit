@@ -24,6 +24,7 @@ pub struct StatusPerfCounters {
     pub bloom_path_queries: usize,
     pub bloom_path_negatives: usize,
     pub index_path_probes: usize,
+    pub max_index_path_range: usize,
     pub bloom_dir_queries: usize,
     pub bloom_dir_negatives: usize,
     pub index_dir_probes: usize,
@@ -65,6 +66,10 @@ fn bump_status_perf(update: impl FnOnce(&mut StatusPerfCounters)) {
         update(&mut counts);
         STATUS_PERF_COUNTERS.set(Some(counts));
     }
+}
+
+pub(crate) fn record_index_path_range(width: usize) {
+    bump_status_perf(|c| c.max_index_path_range = c.max_index_path_range.max(width));
 }
 
 pub(crate) fn record_attribute_lookup() {

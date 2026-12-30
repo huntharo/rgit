@@ -214,6 +214,10 @@ impl<'a> Connection<'a> {
                     }
                     http.helper = super::credential::Exchange::new(&uri, &config)?;
                 }
+                http.extra_settings = config
+                    .into_iter()
+                    .filter(|s| is_extra_header(&s.entry))
+                    .collect();
                 Ok(Self::Http(http))
             }
             Scheme::Ssh | Scheme::Git => Err(Refusal::InvalidUrl.into()),
@@ -254,6 +258,7 @@ pub(super) struct Http<'a> {
     options: &'a Options,
     authorization: Option<header::HeaderValue>,
     extra: header::HeaderMap,
+    extra_settings: Vec<crate::store::config_stack::Setting>,
     helper: Option<super::credential::Exchange>,
     tried_helper: bool,
     pending_helper: bool,
@@ -301,6 +306,7 @@ impl<'a> Http<'a> {
             options,
             authorization,
             extra: header::HeaderMap::new(),
+            extra_settings: Vec::new(),
             helper: None,
             tried_helper: false,
             pending_helper: false,
@@ -336,12 +342,15 @@ impl<'a> Http<'a> {
                 "redirect must preserve origin and use discovery",
             ));
         }
-        self.base = target
+        let base = target
             .strip_suffix(advertisement)
             .ok_or(Error::Protocol(
                 "redirect changed Smart Git discovery route",
             ))?
             .to_owned();
+        let extra = extra_headers(&http_uri(base.as_bytes())?, &self.extra_settings)?;
+        self.extra = extra;
+        self.base = base;
         Ok(target)
     }
 
@@ -627,6 +636,21 @@ mod tests {
         assert_eq!(values, ["global", "org"]);
         assert!(values.iter().all(|v| v.is_sensitive()));
         assert!(extra_headers(&http_uri(b"http://example.org/org/repo")?, &settings).is_err());
+        let options = Options::default();
+        let mut client = Http::new(uri.clone(), &options, Scheme::Https)?;
+        client.extra = headers;
+        client.extra_settings = settings;
+        let route = "/info/refs?service=git-upload-pack";
+        client.redirect(
+            &format!("{uri}{route}"),
+            &format!("/other/repo{route}"),
+            route,
+            false,
+        )?;
+        assert_eq!(
+            client.extra.get_all("x-test").iter().collect::<Vec<_>>(),
+            ["global", "parent"]
+        );
         for value in [
             b"Host: another".as_slice(),
             b"Content-Length: 4",
