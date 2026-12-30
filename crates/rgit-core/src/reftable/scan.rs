@@ -1149,10 +1149,17 @@ mod tests {
         )?;
         let mut called = false;
         let script = stack.lock_script((list, tables), &BTreeSet::new())?;
-        stack.update_scripting_observed(script, &[change(b"refs/heads/b")], &[], &[], || {
-            called = true;
-            Ok(())
-        })?;
+        stack.update_scripting_observed(
+            script,
+            &[change(b"refs/heads/b")],
+            &[],
+            &[],
+            true,
+            || {
+                called = true;
+                Ok(())
+            },
+        )?;
         assert!(called);
         let mut current = stack.ref_tables()?;
         assert_eq!(current.rows(&[b"refs/heads/"])?.iter().count(), 4);
@@ -1193,7 +1200,7 @@ mod tests {
         loser.value = RefValue::Direct(vec![3; 20]);
         let script = stack.lock_script(stale, &BTreeSet::new())?;
         called = false;
-        let result = stack.update_scripting_observed(script, &[loser], &[], &[], || {
+        let result = stack.update_scripting_observed(script, &[loser], &[], &[], true, || {
             called = true;
             Ok(())
         });

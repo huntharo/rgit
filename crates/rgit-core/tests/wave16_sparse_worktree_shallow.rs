@@ -715,6 +715,9 @@ fn w16_p8_status_directory_range_narrowing_n_2n_4n() -> Result {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         git(root, &["init", "-qb", "main"])?;
+        // Only the case-sensitive index walk searches directory slices.
+        // Case folding builds a separate sorted list of normalized paths.
+        git(root, &["config", "core.ignoreCase", "false"])?;
         for d in 0..dirs {
             let sub = root.join(format!("sub{d:03}"));
             fs::create_dir_all(&sub)?;

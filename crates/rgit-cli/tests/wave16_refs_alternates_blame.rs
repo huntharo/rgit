@@ -110,7 +110,11 @@ fn hostname_matches_globs_without_using_environment() -> Result {
 
 #[test]
 fn tombstone_and_bounded_pages_survive_concurrent_writers() -> Result {
-    for backend in ["files", "reftable"] {
+    for (backend, fold) in [
+        ("files", None),
+        ("reftable", Some("false")),
+        ("reftable", Some("true")),
+    ] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         if !git_command(root)
@@ -127,6 +131,9 @@ fn tombstone_and_bounded_pages_survive_concurrent_writers() -> Result {
         {
             eprintln!("SKIP: Git cannot initialize {backend}");
             continue;
+        }
+        if let Some(value) = fold {
+            git(root, &["config", "core.ignoreCase", value])?;
         }
         git(root, &["commit", "--allow-empty", "-qm", "one"])?;
         let oid = String::from_utf8(git(root, &["rev-parse", "HEAD"])?.stdout)?;
@@ -202,6 +209,14 @@ fn tombstone_and_bounded_pages_survive_concurrent_writers() -> Result {
             .count(),
             4
         );
+        if fold == Some("true") {
+            let manifest = fs::read(&list)?;
+            for conflict in ["refs/heads/WRITER0", "refs/heads/WRITER0/child"] {
+                let out = rgit_subprocess(root, &["update-ref", conflict, oid])?;
+                assert!(!out.status.success(), "{conflict}: {out:?}");
+                assert_eq!(fs::read(&list)?, manifest);
+            }
+        }
         assert!(rgit(root, &["update-ref", target, oid])?.status.success());
         assert_eq!(
             git(root, &["reflog", "show", "--format=%H", target])?.stdout,

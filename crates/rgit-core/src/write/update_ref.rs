@@ -413,7 +413,7 @@ impl Repository {
         let mut peeled_cache: HashMap<ObjectId, Oid> = HashMap::new();
 
         // Keep point reads, D/F checks and publication on one locked view.
-        if !self.inner.settings().ignore_case && !stack.is_linked() {
+        if !stack.is_linked() {
             let requested = edits
                 .iter()
                 .map(|e| e.edit.name.as_slice())
@@ -577,7 +577,14 @@ impl Repository {
                 }
                 Ok(())
             };
-            let result = stack.update_scripting_observed(script, &changes, &logs, &checks, publish);
+            let result = stack.update_scripting_observed(
+                script,
+                &changes,
+                &logs,
+                &checks,
+                self.inner.settings().ignore_case,
+                publish,
+            );
             return match decision {
                 Some(Ok(false)) => Ok(false),
                 Some(Err(error)) => Err(error),

@@ -277,6 +277,7 @@ impl Stack {
         changes: &[Change],
         logs: &[LogChange],
         checks: &[(Vec<u8>, Option<RefValue>)],
+        fold: bool,
         before_publish: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
         debug_assert!(self.local.is_none());
@@ -326,6 +327,12 @@ impl Stack {
                         },
                     },
                 );
+            }
+            if fold {
+                // Point lookups cannot detect differently cased aliases or
+                // directory conflicts. Use the same locked view as the CAS.
+                let live = observed_tables.rows(&[b""])?;
+                check_namespaces(live.iter().map(|(name, _)| name), changes, true)?;
             }
             let mut log_entries = prepare_logs(logs, next_update)?;
             for (key, live) in prior_logs {
@@ -482,7 +489,7 @@ impl Stack {
         let mut table = self.prepare(&current, changes, logs, update)?;
         // Every update keeps the resulting name space free of file/directory
         // overlaps; scripting batches also fold case as the caller decides.
-        check_namespaces(&current, changes, scripting.unwrap_or(false))?;
+        check_namespaces(current.keys().copied(), changes, scripting.unwrap_or(false))?;
         drop(current);
         let delete_names = if scripting.is_some() {
             changes
@@ -494,7 +501,7 @@ impl Stack {
             BTreeSet::new()
         };
         if !delete_names.is_empty() {
-            // A linked or case-folded transaction already has owned rows.
+            // A linked transaction already has owned rows.
             // Mask the same live keys as the point-read scripting path.
             let mut keys = BTreeSet::new();
             for layer in &layers {
@@ -774,9 +781,9 @@ fn prepare_logs(logs: &[LogChange], update: u64) -> Result<Vec<Entry>, Error> {
     Ok(log_entries.into_values().collect())
 }
 
-fn check_namespaces(
-    current: &CurrentRefs<'_>,
-    changes: &[Change],
+fn check_namespaces<'a>(
+    current: impl Iterator<Item = &'a [u8]>,
+    changes: &'a [Change],
     fold: bool,
 ) -> Result<(), Error> {
     let key = |name: &[u8]| {
@@ -787,7 +794,7 @@ fn check_namespaces(
         }
     };
     let mut names = BTreeMap::new();
-    for &name in current.keys() {
+    for name in current {
         names.insert(key(name), name);
     }
     for change in changes {
