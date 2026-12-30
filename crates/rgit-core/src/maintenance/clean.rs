@@ -5,7 +5,6 @@ use crate::{
     Error, Repository,
     fsx::{Anchor, FileId, Kind, Meta},
     inspection::validate_path,
-    status::join,
     store::{
         discover::Settings,
         ignore::{IgnoreCache, IgnoreRules},
@@ -99,17 +98,21 @@ impl Repository {
         // Keep the common prefix of adjacent sorted paths open during
         // dry runs. Removal still resolves every binding independently.
         let mut held: Vec<(&[u8], Anchor)> = Vec::new();
+        let mut previous_directory = &[][..];
         for pos in 0..index.len() {
             let entry_path = index.path(pos);
             tracked_paths.insert(path_key(entry_path, settings));
-            for (offset, _) in entry_path
-                .iter()
-                .enumerate()
-                .filter(|&(_, &byte)| byte == b'/')
-            {
-                let dir = &entry_path[..offset];
-                if !tracked_dir_paths.contains(dir) {
-                    tracked_dir_paths.insert(path_key(dir, settings));
+            if let Some(end) = entry_path.iter().rposition(|&b| b == b'/') {
+                let directory = &entry_path[..end];
+                if directory != previous_directory {
+                    for (offset, _) in entry_path[..=end]
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &byte)| byte == b'/')
+                    {
+                        tracked_dir_paths.insert(path_key(&entry_path[..offset], settings));
+                    }
+                    previous_directory = directory;
                 }
             }
             if !resolve_inodes {
@@ -262,7 +265,7 @@ struct WalkDir {
     identity: Option<FileId>,
     parent: Option<Anchor>,
     depth: usize,
-    is_child: bool,
+    indexed: bool,
 }
 
 impl Plan<'_, '_> {
@@ -292,16 +295,20 @@ impl Plan<'_, '_> {
             identity: (!dry_run).then(|| start.id()).transpose()?,
             parent: None,
             depth: 0,
-            is_child: false,
+            indexed: false,
         }];
+        // Reuse the path allocation for exact tracked leaves, which
+        // need neither a removal record nor a traversal frame.
+        let mut relative = Vec::new();
         while let Some(WalkDir {
             path,
             identity,
             parent: parent_anchor,
             depth,
-            is_child,
+            indexed,
         }) = todo.pop()
         {
+            let is_child = depth != 0;
             let held;
             let dir = if !is_child {
                 start
@@ -328,7 +335,7 @@ impl Plan<'_, '_> {
                 }
                 continue;
             }
-            if dry_run && identity.is_none() {
+            if dry_run && identity.is_none() && !indexed {
                 self.directories.insert(
                     path.clone(),
                     FileId {
@@ -343,78 +350,24 @@ impl Plan<'_, '_> {
                     return Err(crate::store::Error::Limit("clean worktree entries").into());
                 }
                 let is_dir = kind == Kind::Dir;
-                if !self.resolve_inodes && !name.eq_ignore_ascii_case(b".git") {
-                    if !is_dir && kind != Kind::Other {
-                        if path.is_empty() {
-                            if self.tracked_paths.contains(name.as_slice()) {
-                                validate_path(&name)?;
-                                continue;
-                            }
-                        } else {
-                            let relative = join(&path, &name);
-                            if self.tracked_paths.contains(relative.as_slice())
-                                || self.tracked_dir_paths.contains(relative.as_slice())
-                            {
-                                validate_path(&relative)?;
-                                continue;
-                            }
-                            // Fall through with already-joined relative below.
-                            let Some(meta) = dir.lstat(&name)? else {
-                                continue;
-                            };
-                            if !same_entry_kind(meta.kind, kind) {
-                                return Err(changed("clean entry"));
-                            }
-                            validate_path(&relative)?;
-                            let remove = if self.is_tracked_inode(meta)? {
-                                false
-                            } else {
-                                let ignored = self
-                                    .ignore
-                                    .matching_with(
-                                        &self.repo.inner,
-                                        &relative,
-                                        false,
-                                        (!self.options.include_ignored, None),
-                                        Some(&self.excludes),
-                                        &[],
-                                    )?
-                                    .is_some_and(|rule| rule.ignored);
-                                ignored == self.options.only_ignored
-                            };
-                            self.entries.push(Entry {
-                                path: relative,
-                                kind: meta.kind,
-                                meta: Some(meta),
-                                remove,
-                            });
-                            continue;
-                        }
-                    }
-                    if is_dir && dry_run {
-                        let relative = if path.is_empty() {
-                            name.clone()
-                        } else {
-                            join(&path, &name)
-                        };
-                        if self.tracked_dir_paths.contains(relative.as_slice()) {
-                            validate_path(&relative)?;
-                            todo.push(WalkDir {
-                                path: relative,
-                                identity: None,
-                                parent: (depth < HELD_LEVELS).then(|| dir.clone()),
-                                depth: depth + 1,
-                                is_child: true,
-                            });
-                            continue;
-                        }
-                    }
+                relative.clear();
+                if !path.is_empty() {
+                    relative.extend_from_slice(&path);
+                    relative.push(b'/');
                 }
-                let relative = if path.is_empty() {
-                    name.clone()
-                } else {
-                    join(&path, &name)
-                };
+                relative.extend_from_slice(&name);
+                if !self.resolve_inodes
+                    && !is_dir
+                    && kind != Kind::Other
+                    && !name.eq_ignore_ascii_case(b".git")
+                    && (self.tracked_paths.contains(relative.as_slice())
+                        || self.tracked_dir_paths.contains(relative.as_slice()))
+                {
+                    // Exact index paths and their parents were already
+                    // validated component by component when reading the slab.
+                    continue;
+                }
+                let relative = std::mem::take(&mut relative);
                 // Retain a marker so a directory containing metadata can
                 // never be included in a recursively removable group.
                 let meta = if dry_run && !self.resolve_inodes && is_dir {
@@ -456,19 +409,35 @@ impl Plan<'_, '_> {
                             let indexed = (self.resolve_inodes
                                 && meta.is_some_and(|m| self.tracked_dirs.contains(&id(m.id))))
                                 || self.tracked_dir_paths.contains(spelling.as_ref());
-                            if indexed
-                                || (self.options.directories
-                                    && (selected || self.options.only_ignored))
+                            // An excluded parent masks all its children, including
+                            // negations below it. Even an indexed ancestor cannot
+                            // contribute a removable path here. -X must search visible
+                            // directories and -x still applies command exclusions.
+                            let prune = ignored
+                                && !self.options.include_ignored
+                                && !self.options.only_ignored;
+                            if !prune
+                                && (indexed
+                                    || (self.options.directories
+                                        && (selected || self.options.only_ignored)))
                             {
-                                todo.push(WalkDir {
-                                    path: relative.clone(),
+                                // Exact indexed directories and all their
+                                // ancestors are retained by construction.
+                                // A dry run needs only the traversal frame.
+                                let frame = |path| WalkDir {
+                                    path,
                                     identity: (!dry_run || !indexed)
                                         .then(|| meta.map(|m| m.id))
                                         .flatten(),
                                     parent: (depth < HELD_LEVELS).then(|| dir.clone()),
                                     depth: depth + 1,
-                                    is_child: true,
-                                });
+                                    indexed,
+                                };
+                                if dry_run && indexed && !self.resolve_inodes {
+                                    todo.push(frame(relative));
+                                    continue;
+                                }
+                                todo.push(frame(relative.clone()));
                             }
                             // A directory remains if it contains any retained
                             // child, even when the child was created after planning.
