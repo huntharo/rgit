@@ -1,6 +1,6 @@
 //! Branch selection and tracking configuration shared by revision and ref workflows.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 use crate::{
     BStr, Error, ObjectId, ObjectKind, Repository,
@@ -24,6 +24,8 @@ pub struct BranchListing {
     /// The full ref name, or `HEAD` for the detached HEAD row.
     pub refname: Vec<u8>,
     pub current: bool,
+    /// Worktree path when this local branch is checked out in another worktree.
+    pub worktree: Option<PathBuf>,
     pub id: ObjectId,
     pub symbolic: Option<Vec<u8>>,
     pub subject: Vec<u8>,
@@ -192,11 +194,21 @@ impl Repository {
             candidates.retain(|candidate| matching.contains(&candidate.2));
         }
 
+        let worktree_paths = if options.locals {
+            crate::write::LocalRepository::checked_out_worktree_paths(&self.inner, true)?
+        } else {
+            HashMap::new()
+        };
         let db = self.inner.object_database()?;
         let mut reader = ReadSession::new(&db);
         let mut stats = HashMap::new();
         let mut result = Vec::new();
         for (name, full, id, current, symbolic) in candidates {
+            let worktree = if current {
+                None
+            } else {
+                worktree_paths.get(&full).cloned()
+            };
             let (subject, tracking) = if options.verbose && symbolic.is_none() {
                 let object = reader.peel(id.oid(), Some(ObjectKind::Commit.kernel()))?.1;
                 let subject = commit_subject(split_message(&object.data)?.1);
@@ -227,6 +239,7 @@ impl Repository {
                 name,
                 refname: full,
                 current,
+                worktree,
                 id,
                 symbolic,
                 subject,
@@ -263,11 +276,13 @@ impl Repository {
             .read_reflog(b"HEAD", usize::MAX)?
             .unwrap_or_default();
         let mut label = None;
+        let mut fallback = None;
         for entry in log {
             let Some((_, dest)) = crate::reflog::checkout_message(&entry.message) else {
                 continue;
             };
             if matches!(dest, b"HEAD" | b"@") {
+                fallback.get_or_insert(entry.new);
                 continue;
             }
             let local = [b"refs/heads/".as_slice(), dest].concat();
@@ -287,7 +302,10 @@ impl Repository {
         }
         let (start, label) = match label {
             Some(value) => value,
-            None => (actual, self.abbreviate(actual)?.into_bytes()),
+            None => match fallback {
+                Some(start) => (start, self.abbreviate(start)?.into_bytes()),
+                None => return Ok(b"(no branch)".to_vec()),
+            },
         };
         let prefix = if actual == start {
             b"(HEAD detached at ".as_slice()

@@ -242,6 +242,7 @@ mod wave16_promisor_fsck_repack;
 mod wave16_refs_alternates_blame;
 mod wave16_sparse_worktree_shallow;
 mod wave16_transport_partial_push;
+mod wave17_branch_worktree;
 mod wave17_checkout_status_stash;
 mod wave17_count_transport_emfile;
 mod wave17_grep_log_shortlog_rangediff;

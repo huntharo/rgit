@@ -2092,15 +2092,11 @@ impl Context<'_> {
             Field::WorktreePath => {
                 if self.worktrees.is_none() {
                     let mut paths = HashMap::new();
-                    for worktree in
-                        crate::write::LocalRepository::registered_worktrees(&self.repo.inner)?
-                    {
-                        if let Some(branch) = worktree.branch {
-                            paths.insert(
-                                branch,
-                                crate::write::native_bytes(worktree.path.as_os_str())?,
-                            );
-                        }
+                    for (branch, path) in crate::write::LocalRepository::checked_out_worktree_paths(
+                        &self.repo.inner,
+                        false,
+                    )? {
+                        paths.insert(branch, crate::write::native_bytes(path.as_os_str())?);
                     }
                     self.worktrees = Some(paths);
                 }

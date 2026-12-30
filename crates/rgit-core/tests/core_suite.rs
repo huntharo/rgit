@@ -76,6 +76,7 @@ mod wave15_midx_bitmap_pack;
 mod wave15_worktree_renames_myers;
 mod wave16_promisor_fsck_repack;
 mod wave16_sparse_worktree_shallow;
+mod wave17_branch_worktree;
 mod wave17_checkout_status_stash;
 mod wave17_grep_log_shortlog_rangediff;
 mod wave26_28_mbt;
