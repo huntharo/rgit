@@ -467,6 +467,16 @@ impl PointIndex {
     }
 
     pub(in crate::store) fn find(&mut self, id: Oid) -> Result<Option<Entry>, Error> {
+        self.find_entry(id, true)
+    }
+
+    // Metadata reads never consume the record CRC. On a large index that
+    // column costs an additional random page per request.
+    pub(in crate::store) fn find_entry(
+        &mut self,
+        id: Oid,
+        with_crc: bool,
+    ) -> Result<Option<Entry>, Error> {
         let row = self.lower_bound(id)?;
         if row == self.count() || self.id(row)? != id {
             return Ok(None);
@@ -474,7 +484,10 @@ impl PointIndex {
         let offset = self.offset(row)?;
         let crc = START + self.count() * id.kind().byte_len();
         let mut entry = Entry::from_offset(offset, Some(id));
-        entry.stream_crc = Some(word(self.record(crc, self.count(), 4, row)?, 0)?);
+        if with_crc {
+            super::super::odb::bump_point_crc_read();
+            entry.stream_crc = Some(word(self.record(crc, self.count(), 4, row)?, 0)?);
+        }
         Ok(Some(entry))
     }
 
