@@ -31,7 +31,6 @@ fn count_work(steps: usize) {
 
 /// Patience stops recursing between anchors at this depth.
 const MAX_DEPTH: usize = 24;
-const QUICK_DISTANCE: usize = 32;
 /// A line occurring more often than this in a range is never an anchor.
 const HISTOGRAM_OCCURRENCES: usize = 64;
 /// Histogram stays exact for this many scan steps on one pair of files.
@@ -520,6 +519,9 @@ struct Split {
     /// two halves, but not for each kind of early exit on its own.
     low_exact: bool,
     high_exact: bool,
+    /// Exact shortest edit distance of the whole box when forward and
+    /// backward frontiers met without an early split.
+    exact_distance: Option<isize>,
 }
 
 impl Frontiers<'_> {
@@ -570,6 +572,7 @@ impl Frontiers<'_> {
                         y,
                         low_exact: true,
                         high_exact: true,
+                        exact_distance: Some(2 * cost - 1),
                     };
                 }
                 d -= 2;
@@ -604,6 +607,7 @@ impl Frontiers<'_> {
                         y,
                         low_exact: true,
                         high_exact: true,
+                        exact_distance: Some(2 * cost),
                     };
                 }
                 d -= 2;
@@ -640,6 +644,7 @@ impl Frontiers<'_> {
                         y: point.1,
                         low_exact: true,
                         high_exact: false,
+                        exact_distance: None,
                     };
                 }
                 let mut d = bmax;
@@ -664,6 +669,7 @@ impl Frontiers<'_> {
                         y: point.1,
                         low_exact: false,
                         high_exact: true,
+                        exact_distance: None,
                     };
                 }
             }
@@ -706,6 +712,7 @@ impl Frontiers<'_> {
                         y: forward.1,
                         low_exact: true,
                         high_exact: false,
+                        exact_distance: None,
                     }
                 } else {
                     Split {
@@ -713,6 +720,7 @@ impl Frontiers<'_> {
                         y: backward.1,
                         low_exact: false,
                         high_exact: true,
+                        exact_distance: None,
                     }
                 };
             }
@@ -1180,66 +1188,132 @@ fn patience_range(
     }
 }
 
-/// The farthest matching diagonal at each distance gives a cheap exact
-/// fast path for large files containing only a handful of edits.
-fn small_edit_distance<T: Eq>(before: &[T], after: &[T], budget: &mut usize) -> Option<usize> {
-    if before.len().abs_diff(after.len()) > QUICK_DISTANCE {
-        return None;
-    }
-    let (old_end, new_end) = (before.len() as isize, after.len() as isize);
-    let mut frontier = [0; 2 * QUICK_DISTANCE + 3];
-    let center = QUICK_DISTANCE + 1;
-    for distance in 0..=QUICK_DISTANCE {
-        let low = center - distance;
-        let high = center + distance;
-        for index in (low..=high).step_by(2) {
-            *budget = budget.checked_sub(1)?;
-            let mut old =
-                if index == low || (index != high && frontier[index - 1] < frontier[index + 1]) {
-                    frontier[index + 1]
-                } else {
-                    frontier[index - 1] + 1
-                };
-            let mut new = old - (index as isize - center as isize);
-            while (0..old_end).contains(&old)
-                && (0..new_end).contains(&new)
-                && before[old as usize] == after[new as usize]
-            {
-                *budget = budget.checked_sub(1)?;
-                old += 1;
-                new += 1;
-            }
-            if old == old_end && new == new_end {
-                return Some(distance);
-            }
-            frontier[index] = old;
-        }
-    }
-    None
-}
-
-/// For a plain Myers diffstat only the shortest edit distance matters.
-/// Use the same bounded frontier as the full alignment. Large, similar
-/// blobs need no line interning, edit script or hunk grouping.
+/// Plain Myers diffstat counts (`(insertions, deletions)`) using the exact
+/// same frequent-line discarding, frontier limits, and early-split rules as
+/// [`search`], without retaining per-line flags, sliding hunks, or building
+/// edit scripts.
 pub(crate) fn quick_counts(before: &[u8], after: &[u8]) -> Option<(usize, usize)> {
-    // The history renderer also splits on bare CR. Let each caller use
-    // its own tokenizer when the two line conventions could differ.
-    if before.contains(&b'\r') || after.contains(&b'\r') {
-        return None;
+    if before == after {
+        return Some((0, 0));
     }
     let lines = |bytes: &[u8]| bytes.split_inclusive(|&b| b == b'\n').count();
     if before.is_empty() || after.is_empty() {
         return Some((lines(after), lines(before)));
     }
-    if before.len().max(after.len()) < 64 * 1024 {
+    if before.len().saturating_add(after.len()) > 32 * 1024 * 1024 {
         return None;
     }
-    let [old, new] =
-        [before, after].map(|bytes| bytes.split_inclusive(|&b| b == b'\n').collect::<Vec<_>>());
-    let mut budget = (old.len() + new.len()).saturating_mul(32);
-    let distance = small_edit_distance(&old, &new, &mut budget)?;
-    let common = (old.len() + new.len() - distance) / 2;
-    Some((new.len() - common, old.len() - common))
+    let old_lines: Vec<&[u8]> = before.split_inclusive(|&b| b == b'\n').collect();
+    let new_lines: Vec<&[u8]> = after.split_inclusive(|&b| b == b'\n').collect();
+    let prefix = old_lines
+        .iter()
+        .zip(&new_lines)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = old_lines[prefix..]
+        .iter()
+        .rev()
+        .zip(new_lines[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = old_lines.len() - suffix;
+    let new_end = new_lines.len() - suffix;
+    if prefix == old_end {
+        return Some((new_end - prefix, 0));
+    }
+    if prefix == new_end {
+        return Some((0, old_end - prefix));
+    }
+    let mut intern: HashMap<&[u8], u32> =
+        HashMap::with_capacity(old_lines.len().max(new_lines.len()).min(65536));
+    let mut next = 0u32;
+    let old: Vec<u32> = old_lines
+        .iter()
+        .map(|&line| {
+            *intern.entry(line).or_insert_with(|| {
+                let id = next;
+                next += 1;
+                id
+            })
+        })
+        .collect();
+    let mut new = Vec::with_capacity(new_lines.len());
+    new.extend_from_slice(&old[..prefix]);
+    new.extend(new_lines[prefix..new_end].iter().map(|&line| {
+        *intern.entry(line).or_insert_with(|| {
+            let id = next;
+            next += 1;
+            id
+        })
+    }));
+    new.extend_from_slice(&old[old_end..]);
+    drop(intern);
+    let mut counts = vec![[0u32; 2]; next as usize];
+    count_work(old.len() + new.len());
+    let (in_new, in_old) = occurrences(
+        &old,
+        &new,
+        prefix..old_end,
+        prefix..new_end,
+        Some(&mut counts),
+    );
+    let old_kept = candidates(&in_new, old.len(), true);
+    let new_kept = candidates(&in_old, new.len(), true);
+    let mut deletions = (old_end - prefix) - old_kept.len();
+    let mut insertions = (new_end - prefix) - new_kept.len();
+    let a: Vec<u32> = old_kept.iter().map(|&i| old[prefix + i]).collect();
+    let b: Vec<u32> = new_kept.iter().map(|&j| new[prefix + j]).collect();
+    let diagonals = a.len() + b.len() + 3;
+    let mut frontiers = Frontiers {
+        a: &a,
+        b: &b,
+        forward: vec![0; diagonals + 1],
+        backward: vec![0; diagonals + 1],
+        offset: b.len() as isize + 2,
+        limit: (root_bound(diagonals) as isize).max(COST_FLOOR),
+        exact_steps: usize::MAX,
+        work: 0,
+    };
+    let mut pending = vec![(0, a.len() as isize, 0, b.len() as isize, false)];
+    while let Some((mut a0, mut a1, mut b0, mut b1, exact)) = pending.pop() {
+        while a0 < a1 && b0 < b1 && a[a0 as usize] == b[b0 as usize] {
+            a0 += 1;
+            b0 += 1;
+        }
+        while a0 < a1 && b0 < b1 && a[a1 as usize - 1] == b[b1 as usize - 1] {
+            a1 -= 1;
+            b1 -= 1;
+        }
+        if a0 == a1 {
+            insertions += (b1 - b0) as usize;
+            continue;
+        }
+        if b0 == b1 {
+            deletions += (a1 - a0) as usize;
+            continue;
+        }
+        let split = frontiers.split(a0, a1, b0, b1, exact);
+        if let Some(distance) = split.exact_distance {
+            let n = (a1 - a0) as usize;
+            let m = (b1 - b0) as usize;
+            let d = distance as usize;
+            if d >= n.abs_diff(m) && d <= n + m {
+                deletions += (d + n - m) / 2;
+                insertions += (d + m - n) / 2;
+                continue;
+            }
+        }
+        let inside = (a0..=a1).contains(&split.x) && (b0..=b1).contains(&split.y);
+        if !inside || (split.x, split.y) == (a0, b0) || (split.x, split.y) == (a1, b1) {
+            deletions += (a1 - a0) as usize;
+            insertions += (b1 - b0) as usize;
+            continue;
+        }
+        pending.push((a0, split.x, b0, split.y, exact || split.low_exact));
+        pending.push((split.x, a1, split.y, b1, exact || split.high_exact));
+    }
+    count_work(frontiers.work);
+    Some((insertions, deletions))
 }
 
 fn myers(lines: Lines<'_>, ops: &mut Vec<DiffOp>) {
@@ -1738,25 +1812,34 @@ mod tests {
     fn bounded_stat_counts_match_full_myers() {
         let mut old = b"unchanged line\n".repeat(5000);
         old.extend_from_slice(b"last");
+        let count_align = |a: &[u8], b: &[u8]| {
+            let old_lines: Vec<_> = a.split_inclusive(|&c| c == b'\n').collect();
+            let new_lines: Vec<_> = b.split_inclusive(|&c| c == b'\n').collect();
+            let mut ins = 0;
+            let mut del = 0;
+            for op in align(&old_lines, &new_lines, MYERS) {
+                if !matches!(op, DiffOp::Equal { .. }) {
+                    ins += op.new_range().len();
+                    del += op.old_range().len();
+                }
+            }
+            (ins, del)
+        };
         for suffix in [b"".as_slice(), b"last\n", b"replacement\nlast", b"last"] {
             let mut new = b"unchanged line\n".repeat(4998);
             new.extend_from_slice(suffix);
             for (a, b) in [(&old, &new), (&new, &old)] {
-                let edits = similar::TextDiff::from_lines(a.as_slice(), b.as_slice());
-                let mut counts = (0, 0);
-                for change in edits.iter_all_changes() {
-                    match change.tag() {
-                        similar::ChangeTag::Insert => counts.0 += 1,
-                        similar::ChangeTag::Delete => counts.1 += 1,
-                        similar::ChangeTag::Equal => {}
-                    }
-                }
-                assert_eq!(quick_counts(a, b), Some(counts));
+                assert_eq!(quick_counts(a, b), Some(count_align(a, b)));
             }
         }
-        assert_eq!(quick_counts(&old, b"short"), None);
-        assert_eq!(quick_counts(b"", b"a\rb"), None);
+        assert_eq!(
+            quick_counts(&old, b"short"),
+            Some(count_align(&old, b"short"))
+        );
+        // Bare CR is not a line separator in Git.
+        assert_eq!(quick_counts(b"", b"a\rb"), Some((1, 0)));
         assert_eq!(quick_counts(b"a\nb", b""), Some((0, 2)));
+        assert_eq!(quick_counts(b"a\r\nb\n", b"a\nb"), Some((2, 2)));
     }
 
     #[test]

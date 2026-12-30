@@ -164,9 +164,10 @@ impl PrettyArgs {
             ..Default::default()
         }
     }
-    pub(crate) fn for_reflog(format: Option<String>) -> Self {
+    pub(crate) fn for_reflog(format: Option<String>, date: Option<String>) -> Self {
         Self {
             format: PrettyFormat {
+                date,
                 oneline: format.is_none(),
                 format: format.into_iter().collect(),
                 ..Default::default()
@@ -626,7 +627,8 @@ pub(crate) fn reflog(
     options: &rgit_core::rev_list::RevListOptions,
     decoration: Option<(Decorate, &rgit_core::log_show::DecorationFilter)>,
 ) -> Result<()> {
-    let (name, start) = crate::investigation::reflog_selector(name).unwrap_or((name, 0));
+    let ordinal = crate::investigation::reflog_selector(name);
+    let (name, start) = ordinal.unwrap_or((name, 0));
     let mut walk = format
         .repo
         .walk_reflog(name, start, options, format.abbreviation)?;
@@ -647,7 +649,7 @@ pub(crate) fn reflog(
             writeln!(out)?;
         }
         let person = Person::parse(&record.row.identity)?;
-        let key = if format.date_selected {
+        let key = if format.date_selected && ordinal.is_none() {
             format.date.render(&person)
         } else {
             record.ordinal.to_string()

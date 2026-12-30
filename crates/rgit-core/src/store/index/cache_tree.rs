@@ -232,21 +232,23 @@ impl Cache {
     /// Row offsets (including IEOT) stay valid. Rebuild a trailing EOIE
     /// because replacing TREE can change the order and sizes of headers.
     pub(crate) fn replace(&self, view: &IndexView) -> Result<Vec<u8>, Error> {
-        self.replace_with(view, |_| Ok(()))
+        self.replace_with(view, |_| Ok(None))
     }
 
     /// Fixed-width row edits leave IEOT offsets intact. Apply them before
     /// computing the single checksum covering both the rows and extensions.
+    /// `edit` returns the earliest byte offset modified in the row region,
+    /// or `None` when the row bytes are untouched.
     pub(crate) fn replace_with(
         &self,
         view: &IndexView,
-        edit: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+        edit: impl FnOnce(&mut [u8]) -> Result<Option<usize>, Error>,
     ) -> Result<Vec<u8>, Error> {
         use crate::inspection::{append_eoie, hash_bytes};
         let mut headers = view.extension(b"EOIE").map(|_| Vec::new());
         let mut out = Vec::with_capacity(view.data.len().saturating_add(1024));
         out.extend_from_slice(&view.data[..view.extensions.0]);
-        edit(&mut out)?;
+        let first_dirty = edit(&mut out)?.unwrap_or(view.extensions.0);
         for (tag, data) in crate::index_ext::extensions(view.extension_bytes())? {
             if !matches!(&tag, b"TREE" | b"EOIE") {
                 let start = out.len();
@@ -265,7 +267,7 @@ impl Cache {
             let end = u32::try_from(view.extensions.0).map_err(|_| super::KernelError::Overflow)?;
             append_eoie(&mut out, end, hash_bytes(view.hash, &headers)?);
         }
-        out.extend_from_slice(view.updated_checksum(&out)?.as_bytes());
+        out.extend_from_slice(view.updated_checksum_from(&out, first_dirty)?.as_bytes());
         Ok(out)
     }
 

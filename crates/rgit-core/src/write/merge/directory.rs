@@ -19,14 +19,14 @@ impl Repository {
     pub(super) fn renames_enabled(&self) -> Result<bool, Error> {
         Ok(match self.config_bool("merge.renames")? {
             Some(enabled) => enabled,
-            None if self.config_value("diff.renames") == Some(b"copies") => true,
+            None if self.config_cow("diff.renames").as_deref() == Some(b"copies") => true,
             None => self.config_bool("diff.renames")?.unwrap_or(true),
         })
     }
 
     pub(super) fn directory_renames(&self) -> Result<Policy, Error> {
         if self
-            .config_value("merge.directoryRenames")
+            .config_cow("merge.directoryRenames")
             .is_none_or(|value| value.eq_ignore_ascii_case(b"conflict"))
         {
             return Ok(Policy::Conflict);
@@ -182,6 +182,9 @@ pub(in crate::write) fn renames(
             continue;
         }
         let emptied = if ours { &right_emptied } else { &left_emptied };
+        if emptied.is_empty() {
+            continue;
+        }
         let directories = directories(renamed, pairs);
         for path in new
             .iter()

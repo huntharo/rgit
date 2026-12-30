@@ -415,6 +415,101 @@ fn intersect_parent(
     Ok(true)
 }
 
+fn history_pair(
+    walk: &mut crate::history_filter::TreeChanges,
+    entry: &crate::log_show::HistoryEntry,
+) -> Result<Vec<CombinedRow>, crate::Error> {
+    let [left, right] = entry.display_parents.as_slice() else {
+        return Err(crate::Error::UnsupportedCapability(
+            "expected a two-parent merge",
+        ));
+    };
+    let hash = entry.id.kind();
+    let result = crate::log_show::Commit::parse(&entry.data, hash)?.tree;
+    let roots = [
+        walk.objects.tree_id(*left, hash)?,
+        walk.objects.tree_id(*right, hash)?,
+        result,
+    ];
+    intersect_pair(walk, roots)
+}
+
+/// Stream three trees in Git tree order. A directory equal to either
+/// parent cannot contribute a combined row. File/directory replacements
+/// sort as distinct entries and therefore compare against a missing side.
+fn intersect_pair(
+    walk: &mut crate::history_filter::TreeChanges,
+    roots: [crate::ObjectId; 3],
+) -> Result<Vec<CombinedRow>, crate::Error> {
+    use crate::inspection::{decode_tree, tree_mode_bits, validate_path};
+    use rgit_kernel::tree::{TreeMode, compare};
+
+    let mut out = Vec::new();
+    let mut pending = vec![(Vec::new(), roots.map(Some))];
+    let mut budget = 16_000_000usize;
+    while let Some((prefix, ids)) = pending.pop() {
+        if ids[..2].contains(&ids[2]) {
+            continue;
+        }
+        let [a, b, c] = ids.map(|id| id.map(|id| walk.read_tree(id)).transpose());
+        let data = [a?, b?, c?];
+        let mut trees = [Vec::new(), Vec::new(), Vec::new()];
+        for (tree, data) in trees.iter_mut().zip(&data) {
+            if let Some(data) = data {
+                *tree = decode_tree(data, roots[0].kind())?;
+                budget = budget
+                    .checked_sub(tree.len())
+                    .ok_or(crate::Error::GraphLimit {
+                        resource: "history tree entries",
+                        limit: 16_000_000,
+                    })?;
+            }
+        }
+        let mut sides = trees.each_ref().map(Vec::as_slice);
+        while let Some(first) = sides
+            .iter()
+            .filter_map(|side| side.first())
+            .min_by(|a, b| compare(a, b))
+        {
+            let row = sides.each_mut().map(|side| {
+                let (head, rest) = side.split_first()?;
+                if !compare(head, first).is_eq() {
+                    return None;
+                }
+                *side = rest;
+                Some((crate::ObjectId::from(head.oid), head.mode))
+            });
+            if row[..2].contains(&row[2]) {
+                continue;
+            }
+            let mut path = [prefix.as_slice(), first.name].concat();
+            validate_path(&path)?;
+            if first.mode == TreeMode::Tree {
+                path.push(b'/');
+                pending.push((path, row.map(|slot| slot.map(|(id, _)| id))));
+            } else {
+                let [left, right, result] = row.map(|slot| {
+                    slot.map(|(id, mode)| crate::IndexEntry {
+                        path: path.clone(),
+                        id,
+                        mode: tree_mode_bits(mode),
+                        stage: 0,
+                        assume_unchanged: false,
+                        skip_worktree: false,
+                        intent_to_add: false,
+                    })
+                });
+                out.push(CombinedRow {
+                    parents: vec![left, right],
+                    result,
+                });
+            }
+        }
+    }
+    out.sort_unstable_by(|a, b| a.path().cmp(b.path()));
+    Ok(out)
+}
+
 /// Reuse the object reader for a page of raw combined history. The walk
 /// already resolved the commit and effective parent IDs, including grafts.
 pub struct CombinedHistory<'a> {
@@ -425,6 +520,72 @@ pub struct CombinedHistory<'a> {
 impl<'a> CombinedHistory<'a> {
     pub fn new(repo: &'a crate::Repository) -> Self {
         Self { repo, walk: None }
+    }
+
+    /// Compare consecutive merge runs using independent cursors over
+    /// one held local catalog. Keep history order and propagate the first
+    /// failing row. Other stores and selection modes use the serial walk.
+    pub fn pairs(
+        &mut self,
+        entries: &[crate::log_show::HistoryEntry],
+        selection: &crate::log_show::ShowDiff<'_>,
+    ) -> Result<Option<Vec<Vec<CombinedRow>>>, crate::Error> {
+        #[cfg(not(unix))]
+        {
+            let _ = (entries, selection);
+            Ok(None)
+        }
+        #[cfg(unix)]
+        {
+            if entries.len() < 64
+                || !selection.paths.is_empty()
+                || selection.filter.is_some()
+                || selection.similarity.active()
+                || selection.similarity.history_threshold().is_some()
+                || entries.iter().any(|entry| entry.display_parents.len() != 2)
+            {
+                return Ok(None);
+            }
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+            if workers < 2 {
+                return Ok(None);
+            }
+            let Some((first, tail)) = entries.split_first() else {
+                return Ok(None);
+            };
+            let first = self.rows(first, selection)?;
+            let Some(walk) = self.walk.as_ref() else {
+                return Ok(None);
+            };
+            let chunks = tail.chunks(tail.len().div_ceil(workers));
+            let Some(readers) = (0..chunks.len())
+                .map(|_| walk.objects.history_reader())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (chunk, objects) in chunks.zip(readers) {
+                    let io = crate::fsx::current_io_scope();
+                    handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        let mut walk = crate::history_filter::TreeChanges::with_reader(objects);
+                        chunk
+                            .iter()
+                            .map(|entry| history_pair(&mut walk, entry))
+                            .collect::<Result<Vec<_>, _>>()
+                    })?);
+                }
+                let mut out = vec![first];
+                for handle in handles {
+                    out.extend(handle.join().map_err(|_| {
+                        crate::Error::UnsupportedCapability("combined history worker failed")
+                    })??);
+                }
+                Ok(Some(out))
+            })
+        }
     }
 
     pub fn rows(
@@ -466,6 +627,12 @@ impl<'a> CombinedHistory<'a> {
                     self.repo,
                 )?)),
         };
+        if parents.len() == 2
+            && selection.paths.is_empty()
+            && similarity.history_threshold().is_none()
+        {
+            return history_pair(walk, entry);
+        }
         similarity.combined_comparisons(|| {
             self.repo.intersect_trees(
                 walk,

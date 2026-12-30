@@ -2279,7 +2279,7 @@ pub(crate) const fn failpoint_active() -> bool {
 }
 
 fn parent_dir(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|&b| b == b'/') {
+    match path.iter().rposition(|&byte| byte == b'/') {
         Some(end) => &path[..end],
         None => b"",
     }
@@ -2315,7 +2315,7 @@ fn partition_index_by_dir(
         }
         let ideal = remaining_items.div_ceil(remaining_chunks);
         let target = cursor + ideal;
-        let window = ideal / 2;
+        let window = (ideal / 2).min(64);
         let low = target.saturating_sub(window).max(cursor + 1);
         let high = target
             .saturating_add(window)

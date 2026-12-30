@@ -1037,7 +1037,11 @@ fn record_listing(
             continue;
         }
         // The parent path is owned by the walk and stays byte-exact.
-        let child = join(path, &name);
+        let child = if path.is_empty() {
+            name
+        } else {
+            join(path, &name)
+        };
         validate_path(&child)?;
         if index.is_none() && skip(&child, kind) {
             continue;
@@ -1069,6 +1073,60 @@ fn walk_status(
             worktree.read_listed(handle, directory, listing)
         });
     }
+    let mut entries = Vec::new();
+    let mut children = Vec::new();
+    record_listing(
+        b"",
+        None,
+        root,
+        root.read_dir_types(b"")?,
+        &mut entries,
+        &mut |directory, handle, listing| worktree.read_listed(handle, directory, listing),
+        &|_, _| false,
+        |child| children.push(child),
+    )?;
+    // Flat directories have no subdirectories to fan out; skip thread setup.
+    if children.is_empty() {
+        return Ok(entries);
+    }
+    let lanes = lanes.min(children.len());
+    if lanes <= 1 {
+        let mut pending = vec![(Some(root.clone()), children)];
+        while let Some((parent, mut kids)) = pending.pop() {
+            while let Some(child) = kids.pop() {
+                let path = entries[child].path.clone();
+                let held = match &parent {
+                    Some(parent) => {
+                        let leaf = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+                        parent.sub(leaf)?
+                    }
+                    None => root.sub(&path)?,
+                };
+                let listing = held.read_dir_types(b"")?;
+                if nested(&held, &listing)? {
+                    entries[child].nested = true;
+                    continue;
+                }
+                let mut sub = Vec::new();
+                record_listing(
+                    &path,
+                    Some(child),
+                    &held,
+                    listing,
+                    &mut entries,
+                    &mut |directory, handle, listing| {
+                        worktree.read_listed(handle, directory, listing)
+                    },
+                    &|_, _| false,
+                    |grandchild| sub.push(grandchild),
+                )?;
+                if !sub.is_empty() {
+                    pending.push(((pending.len() < 64).then_some(held), sub));
+                }
+            }
+        }
+        return Ok(entries);
+    }
     std::thread::scope(|scope| {
         use std::sync::mpsc::channel;
         let failed = || Error::UnsupportedCapability("directory listing worker failed");
@@ -1095,18 +1153,6 @@ fn walk_status(
             })?;
             readers.push((send, receive));
         }
-        let mut entries = Vec::new();
-        let mut children = Vec::new();
-        record_listing(
-            b"",
-            None,
-            root,
-            root.read_dir_types(b"")?,
-            &mut entries,
-            &mut |directory, handle, listing| worktree.read_listed(handle, directory, listing),
-            &|_, _| false,
-            |child| children.push(child),
-        )?;
         // Share one parent per sibling group, retaining at most 64 groups.
         // Deeper paths descend from the root with the same no-follow policy.
         let mut pending = vec![(Some(root.clone()), children)];

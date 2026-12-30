@@ -2376,13 +2376,11 @@ impl Checkout {
             CheckoutMode::SparseProjection if paths.len() >= 2048 => (2048, 512, 256 * 1024 * 1024),
             CheckoutMode::SparseProjection => (64, 32, 64 * 1024 * 1024),
             CheckoutMode::Merge => (64, 32, 64 * 1024 * 1024),
-            // Forced branch changes and hard resets may project every
-            // tracked file. Reuse authenticated bytes at publication as
+            // Branch switches and hard resets may project tens of thousands of
+            // files. Preflight and cache verified blob payloads in parallel as
             // for fast-forwards, retaining all observation and CAS barriers.
-            CheckoutMode::Worktree | CheckoutMode::OverwriteIgnored
-                if !require_clean && convert =>
-            {
-                (256, 64, 64 * 1024 * 1024)
+            CheckoutMode::Worktree | CheckoutMode::OverwriteIgnored if convert => {
+                (256, 64, 256 * 1024 * 1024)
             }
             _ => (usize::MAX, 1, 0),
         };

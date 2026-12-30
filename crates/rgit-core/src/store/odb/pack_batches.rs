@@ -84,7 +84,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         for slot in 0..count {
             catalog.open_pack(slot)?.verify()?;
         }
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4).min(count));
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8).min(count));
         let dir = &catalog.pack_dir;
         let hash = catalog.hash;
         std::thread::scope(|scope| {

@@ -492,15 +492,16 @@ fn patch_image(view: &IndexView, hash: HashKind, after: &Tree) -> Result<Vec<u8>
         }
     }
     cache.replace_with(view, |out| {
-        super::index::stat::smudge_view(view, hash, out);
+        let mut first_dirty = super::index::stat::smudge_view(view, hash, out);
         for (path, leaf) in after {
             let offset = view.record_offset(view.lower_bound(path));
+            first_dirty = Some(first_dirty.map_or(offset, |d| d.min(offset)));
             let row = &mut out[offset..offset + 40 + hash.byte_len()];
             row[..40].fill(0);
             row[24..28].copy_from_slice(&leaf.mode.to_be_bytes());
             row[40..].copy_from_slice(leaf.oid.as_bytes());
         }
-        Ok(())
+        Ok(first_dirty)
     })
 }
 

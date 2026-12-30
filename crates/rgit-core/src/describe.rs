@@ -222,13 +222,41 @@ fn collect_tags(
     let references = repo
         .inner
         .query_refs(|name| all || name.starts_with(b"refs/tags/"), true)?;
+    // Match on ref names before deciding whether every relevant target
+    // is packed. An unrelated lightweight tag need not force eager peeling.
+    let mut pattern_budget = glob::budget();
+    let mut selected = Vec::new();
+    for reference in references {
+        let pattern_name = reference
+            .name
+            .strip_prefix(b"refs/tags/")
+            .or_else(|| reference.name.strip_prefix(b"refs/heads/"))
+            .or_else(|| reference.name.strip_prefix(b"refs/remotes/"));
+        let mut matches = |patterns: &[&BStr]| -> Result<bool, Error> {
+            let Some(name) = pattern_name else {
+                return Ok(false);
+            };
+            for pattern in patterns {
+                pattern_budget = pattern_budget
+                    .checked_sub(pattern.len().saturating_mul(name.len() + 1))
+                    .ok_or(crate::store::Error::Limit("describe tag matching"))?;
+                if glob::wild(pattern, name, false, false) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if (!patterns.is_empty() && !matches(patterns)?) || matches(exclude)? {
+            continue;
+        }
+        selected.push(reference);
+    }
+    let references = selected;
     // With a complete set of packed peeled IDs, distance depends only on
     // commit identities. Only ties and the winner need tagger/name data.
     // Any loose or lightweight entry could tie after peeling.
     if defer
         && !all
-        && patterns.is_empty()
-        && exclude.is_empty()
         && references.iter().all(|r| r.peeled.is_some())
         && !repo.inner.object_database()?.has_replacements()
     {
@@ -258,37 +286,21 @@ fn collect_tags(
         }
         candidates.retain(|_, tag| tag.packed.is_some());
         if !ties.is_empty() {
-            candidates.extend(read_tags(
-                reader,
-                all,
-                include_lightweight,
-                patterns,
-                exclude,
-                ties,
-            )?);
+            candidates.extend(read_tags(reader, all, include_lightweight, ties)?);
         }
         return Ok(candidates);
     }
-    read_tags(
-        reader,
-        all,
-        include_lightweight,
-        patterns,
-        exclude,
-        references,
-    )
+    read_tags(reader, all, include_lightweight, references)
 }
 
 fn read_tags(
     reader: &mut ReadSession<ObjectDatabase>,
     all: bool,
     include_lightweight: bool,
-    patterns: &[&BStr],
-    exclude: &[&BStr],
     references: Vec<crate::store::refs::Reference>,
 ) -> Result<HashMap<ObjectId, Tag>, Error> {
     let mut tags = HashMap::<ObjectId, Tag>::new();
-    let mut pattern_budget = glob::budget();
+
     for reference in references {
         let tag = reference.name.strip_prefix(b"refs/tags/");
         let name = if all {
@@ -299,26 +311,6 @@ fn read_tags(
         } else {
             tag.unwrap_or(&reference.name)
         };
-        let pattern_name = tag
-            .or_else(|| reference.name.strip_prefix(b"refs/heads/"))
-            .or_else(|| reference.name.strip_prefix(b"refs/remotes/"));
-        let mut matches = |patterns: &[&BStr]| -> Result<bool, Error> {
-            let Some(name) = pattern_name else {
-                return Ok(false);
-            };
-            for pattern in patterns {
-                pattern_budget = pattern_budget
-                    .checked_sub(pattern.len().saturating_mul(name.len() + 1))
-                    .ok_or(crate::store::Error::Limit("describe tag matching"))?;
-                if glob::wild(pattern, name, false, false) {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        };
-        if (!patterns.is_empty() && !matches(patterns)?) || matches(exclude)? {
-            continue;
-        }
         let raw = reader.read(reference.oid)?;
         let (name, date, priority) = if tag.is_some() && raw.kind == ObjectKind::Tag.kernel() {
             let mut embedded = tag.unwrap_or_default();
@@ -500,14 +492,7 @@ impl Repository {
                 let tag = &tags[&target];
                 let loaded;
                 let tag = if let Some(reference) = &tag.packed {
-                    loaded = read_tags(
-                        &mut reader,
-                        false,
-                        options.tags,
-                        &[],
-                        &[],
-                        vec![reference.clone()],
-                    )?;
+                    loaded = read_tags(&mut reader, false, options.tags, vec![reference.clone()])?;
                     loaded
                         .get(&target)
                         .ok_or(crate::store::Error::Malformed("packed reference peeled ID"))?
@@ -594,7 +579,7 @@ impl Repository {
                     // For selective matches, translate names once. A name
                     // outside this closed ancestry cannot be reached. Avoid
                     // random graph probes for the unrestricted tag set.
-                    let selective = tags.len() <= 32;
+                    let selective = tags.len() <= 256;
                     let mut positions = HashSet::new();
                     let mut floor = u64::MAX;
                     if selective {

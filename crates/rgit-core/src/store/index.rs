@@ -557,18 +557,13 @@ impl IndexView {
 
     /// Compare actual bytes, including stat smudges, before continuing a
     /// collision-detecting checksum. A stored trailer alone cannot seed one.
-    fn updated_checksum(&self, body: &[u8]) -> Result<ObjectId, Error> {
+    fn updated_checksum_from(&self, body: &[u8], first_dirty: usize) -> Result<ObjectId, Error> {
         if self.prefixes.is_empty() {
             return crate::inspection::hash_bytes(self.hash, body);
         }
         let step = checkpoint_step(self.data.len());
-        let common = self
-            .data
-            .chunks_exact(step)
-            .zip(body.chunks_exact(step))
-            .take(self.prefixes.len())
-            .take_while(|(old, new)| old == new)
-            .count();
+        let limit = first_dirty.min(self.data.len()).min(body.len());
+        let common = (limit / step).min(self.prefixes.len());
         let mut state = match common {
             0 => Checksum::new(self.hash),
             n => fork_checksum(&self.prefixes[n - 1]),

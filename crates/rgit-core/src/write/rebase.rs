@@ -24,6 +24,7 @@ pub(super) enum Phase {
     Ready,
     Applying(Oid),
     Stopped(Oid),
+    MovingPrefix(Oid),
     Publishing { worktree: Oid, result: Oid },
     Paused(Pause),
 }
@@ -303,6 +304,7 @@ impl State {
             Phase::Ready => (b"ready".as_slice(), None, None),
             Phase::Applying(tree) => (b"applying".as_slice(), Some(tree), None),
             Phase::Stopped(tree) => (b"stopped".as_slice(), Some(tree), None),
+            Phase::MovingPrefix(result) => (b"moving-prefix".as_slice(), None, Some(result)),
             Phase::Publishing { worktree, result } => {
                 (b"publishing".as_slice(), Some(worktree), Some(result))
             }
@@ -530,6 +532,9 @@ impl State {
             (b"ready", None, None) => Phase::Ready,
             (b"applying", Some(tree), None) => Phase::Applying(tree),
             (b"stopped", Some(tree), None) => Phase::Stopped(tree),
+            (b"moving-prefix", None, Some(id)) if kind == HistoryKind::Rebase && position > 0 => {
+                Phase::MovingPrefix(id)
+            }
             (b"publishing", Some(worktree), Some(result)) => Phase::Publishing { worktree, result },
             (pause, None, None) if version >= 5 => Phase::Paused(Pause::decode(pause)?),
             _ => return Err(invalid().into()),

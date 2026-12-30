@@ -442,7 +442,6 @@ impl Repository {
         order: BaseOrder,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         let mut objects = crate::inspection::InspectionObjects::new(self, common)?;
-        objects.expect_long_walk();
         // Both phases draw on the same budgets.
         let mut paint = Paint::default();
         let Some((mut found, seeds)) =
@@ -1403,15 +1402,22 @@ impl Repository {
         let mut reader_slot: Option<
             crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
         > = None;
+        if revisions.len() >= 256 {
+            graph.prepare_wide_walk();
+        }
         let mut resolved = Vec::with_capacity(revisions.len());
         let mut graph_positions = Vec::with_capacity(revisions.len());
         // Peeling reads and checks the commit itself. Only direct
         // positions still need physical coverage checks (ADR 0002).
         let mut unchecked = Vec::new();
         let mut all_graphed = true;
+        let mut seen = HashSet::new();
         for &revision in revisions {
             let raw: &[u8] = revision.as_ref();
             let direct = self.inner.resolve_name_only(raw, &refs)?;
+            if direct.is_some_and(|id| !seen.insert(ObjectId::from(id))) {
+                continue;
+            }
             if let Some(oid) = direct
                 && let Some(pos) = graph.position(oid)
             {
@@ -1428,6 +1434,30 @@ impl Repository {
                     self.inner.object_database()?,
                 )),
             };
+            // Read each annotated release once. For a direct commit tag
+            // the graph supplies the type and the same bulk presence check
+            // as for bare commit arguments. Nested tags retain full peeling.
+            if let Some(oid) = direct {
+                let object = reader.read(oid)?;
+                let mut lines = object.data.split(|&b| b == b'\n');
+                if object.kind == ObjectKind::Tag.kernel()
+                    && let Some(first) = lines.next()
+                    && lines.next() == Some(b"type commit")
+                    && lines
+                        .next()
+                        .and_then(|l| l.strip_prefix(b"tag "))
+                        .is_some_and(|n| !n.is_empty())
+                    && let Ok(target) = object_link_line(first, b"object ", self.object_hash())
+                    && let Some(pos) = graph.position(target.oid())
+                {
+                    resolved.push(ResolvedTip::Graph(pos));
+                    if all_graphed {
+                        graph_positions.push(pos);
+                        unchecked.push(pos);
+                    }
+                    continue;
+                }
+            }
             let commit_oid = match direct {
                 Some(oid) => reader.peel(oid, Some(ObjectKind::Commit.kernel()))?.0,
                 None => self.resolve_commit_with_refs(revision, &refs, reader)?,
@@ -1875,14 +1905,16 @@ fn independent_in_walk_graph(
     // Settle the oldest outstanding tags first. Discovering an old tip
     // raises the generation floor and can discard whole side histories.
     let mut deferred = BinaryHeap::new();
+    // Most release sets lie on one first-parent chain. Hold side
+    // positions without ranking their parents until that chain runs out.
+    let mut side = Vec::new();
     let mut seeds = ranked.iter().copied();
     let mut oldest = 0;
     let mut next = None;
-    'paint: while let Some((rank, pos)) = next
-        .take()
-        .or_else(|| seeds.next())
-        .or_else(|| deferred.pop().map(|Reverse(item)| item))
-    {
+    'paint: while let Some((rank, pos)) = next.take().or_else(|| seeds.next()).or_else(|| {
+        deferred.extend(side.drain(..).map(|p| Reverse((graph.generation(p), p))));
+        deferred.pop().map(|Reverse(item)| item)
+    }) {
         while below.contains(ranked[oldest].1) {
             oldest += 1;
         }
@@ -1911,9 +1943,16 @@ fn independent_in_walk_graph(
                 // remains it cannot be below any other tip in a DAG.
                 remaining -= 1;
                 if remaining == 1 {
-                    crate::store::bump_graph_pruned_edges(deferred.len() + seeds.len());
+                    crate::store::bump_graph_pruned_edges(
+                        deferred.len() + side.len() + seeds.len(),
+                    );
                     break 'paint;
                 }
+                continue;
+            }
+            if index != 0 && seeds.len() != 0 && graph.len() <= limits.max_commits {
+                charge(&mut commits, 1, "commits", limits.max_commits)?;
+                side.push(parent);
                 continue;
             }
             let generation = graph.generation(parent);
@@ -2485,13 +2524,20 @@ impl Repository {
                         };
                         let entries = decode_tree(&data, hash)?;
                         record_maximum(&mut stats.entries, entries.len() as u64, id);
-                        pending.extend(
-                            entries
-                                .into_iter()
-                                .rev()
-                                .filter(|entry| entry.mode != TreeMode::Gitlink)
-                                .map(|entry| ObjectId::from(entry.oid)),
-                        );
+                        // Git measures direct blobs in tree order before
+                        // descending into subdirectories in tree order.
+                        for directories in [true, false] {
+                            pending.extend(
+                                entries
+                                    .iter()
+                                    .rev()
+                                    .filter(|entry| {
+                                        entry.mode != TreeMode::Gitlink
+                                            && (entry.mode == TreeMode::Tree) == directories
+                                    })
+                                    .map(|entry| ObjectId::from(entry.oid)),
+                            );
+                        }
                         1
                     }
                     ObjectKind::Blob => 2,

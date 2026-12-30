@@ -8,6 +8,7 @@
 
 mod divergence;
 mod reachability;
+mod structure;
 mod width;
 pub use width::display_width;
 
@@ -844,6 +845,34 @@ struct Candidate<'a> {
     id: ObjectId,
 }
 
+impl Candidate<'_> {
+    fn commit(
+        &self,
+        objects: &mut InspectionObjects,
+        headers: &mut IdMap<(ObjectKind, u64)>,
+    ) -> Result<Option<ObjectId>, Error> {
+        let mut id = self.id;
+        for _ in 0..64 {
+            match cached_header(objects, headers, id)?.0 {
+                ObjectKind::Commit => return Ok(Some(id)),
+                ObjectKind::Tag => {
+                    if id == self.id
+                        && let Some(peeled) = self.peeled
+                        && !objects.has_replacements()
+                    {
+                        id = peeled;
+                    } else {
+                        let (_, data) = objects.read(id)?;
+                        id = object_link(&data, b"object ", id.kind())?;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(None)
+    }
+}
+
 struct Loaded {
     kind: ObjectKind,
     data: Vec<u8>,
@@ -1371,31 +1400,17 @@ impl Repository {
             && query.contains.is_empty()
             && query.no_contains.is_empty());
         if filtering {
-            // Peel each candidate to a commit; other objects never match.
+            // Two names of the same annotated tag share the whole peel,
+            // including the non-commit result. Keep names in listing order.
+            let mut commits = IdMap::default();
             let mut peeled = Vec::new();
             for candidate in candidates {
-                let mut id = candidate.id;
-                let mut commit = None;
-                for _ in 0..64 {
-                    match cached_header(&mut objects, &mut headers, id)?.0 {
-                        ObjectKind::Commit => {
-                            commit = Some(id);
-                            break;
-                        }
-                        ObjectKind::Tag => {
-                            if id == candidate.id
-                                && let Some(peeled) = candidate.peeled
-                                && !objects.has_replacements()
-                            {
-                                id = peeled;
-                            } else {
-                                let (_, data) = objects.read(id)?;
-                                id = object_link(&data, b"object ", hash)?;
-                            }
-                        }
-                        _ => break,
+                let commit = match commits.entry(candidate.id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        *entry.insert(candidate.commit(&mut objects, &mut headers)?)
                     }
-                }
+                };
                 if let Some(commit) = commit {
                     peeled.push((candidate, commit));
                 }

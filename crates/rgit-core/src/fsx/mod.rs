@@ -135,6 +135,8 @@ pub(crate) struct Meta {
     pub(crate) uid: u32,
     #[cfg(unix)]
     pub(crate) gid: u32,
+    #[cfg(unix)]
+    pub(crate) links: u64,
 }
 
 /// Outcome of opening a leaf directly for regular-file inspection without a

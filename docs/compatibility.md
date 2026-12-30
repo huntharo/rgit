@@ -889,6 +889,50 @@ Extended `grep -E` expressions support ASCII whitespace (`\s`, `\S`) and
 word characters (`\w`, `\W`) with bounded repeats `{m}` and `{m,n}`.
 As in Linux Git, `\d` and `\D` match literal letters (PWR-1160).
 
+## History, worktrees and packed objects (Wave 15, PWR-1161–PWR-1173)
+
+- `reflog [show] --date=<fmt>` and `--date <fmt>` use the reflog
+  entry's timestamp for dated selectors. An explicit ordinal such as
+  `HEAD@{1}` still selects the starting entry and keeps ordinal selectors
+  in the output. Without a date option, selectors remain ordinal.
+- Bounded `log -L` walks can carry a line range past a first-parent
+  changed-path Bloom miss without opening the trees. Possible matches
+  still require comparison. When a range splits at a merge, topological
+  ordering includes edges that carry no lines. The walk stops when it
+  reaches the requested count or no ranges remain.
+- Indexed `rev-list --count` and `--bisect` walks resolve range endpoints
+  through the commit-graph and check the selected bisect commit. Large
+  Linux walks can read active parent pages concurrently. Filtered
+  `describe` searches defer peeling packed tags until their names match.
+  `for-each-ref --merged` and `--no-merged` share ancestry work across
+  duplicate tips on local or borrowed graphs while retaining each
+  matching ref. Fixed-string `grep -c` counts matching lines once.
+- `repo structure` streams indexed delta families for supported pack
+  layouts and uses the general object reader otherwise. For equal maximum
+  blob sizes, both readers visit direct files in tree order before
+  descending into subdirectories, keeping the first maximum. Table output
+  truncates GiB fractions to two digits as in Git 2.56.1. KiB and MiB
+  fractions round, and machine-readable sizes remain exact byte counts.
+- `rebase --merge` handles bulk directory renames, including the
+  65,000-file Linux fixture, on the fast path through a conflict stop
+  and resume. A crash while moving detached HEAD to the replayed
+  prefix, before starting the conflict checkout, requires `rebase --abort`.
+  A completed conflict stop still allows resolution and `--continue`.
+  Myers diffstat counts apply frequent-line discard and
+  tie-breaking rules for repeated lines. `merge-tree` avoids redundant
+  blob header reads and expansion of unchanged directory siblings.
+- `clean -nd` can skip per-file metadata reads and `status` batches
+  work in flat directories. Checkout preflights blobs in parallel.
+  `write-tree` refreshes the cache tree using the first changed index
+  offset and can check packed and alternate objects in parallel.
+- `multi-pack-index write --bitmap` builds both files from one ordering
+  and can reuse a current pair after checking the pack set, preferred
+  pack, checksums and ref coverage. A different default preferred pack
+  requires rebuilding the pair, including when a different writer chose
+  the original order. Sparse `pack-objects --revs` ranges
+  can reuse packed records and omit blob inflation for
+  `--filter=blob:none`.
+
 ## Log, tag verification and status boundaries (PWR-664)
 
 Without `--`, `log` and `rev-list` treat an existing worktree path that
@@ -1016,7 +1060,7 @@ signature contract.
 | --- | --- |
 | `blame [--reverse] [-L <first>,<last>] [-p\|--porcelain\|--line-porcelain\|--incremental] [-s] [-w] [-M[<num>]] [-C[<num>]]... [--ignore-rev <rev>]... [--ignore-revs-file <file>]... [--contents <file>] [-b] [--root] [-e] [-f] [-n] [-l] [-t] [-c] [--abbrev=<n>] [--date=<format>] [<revision>] [--] <path>` | Attribute regular file and symlink (`120000`) lines to reachable commits across all parents. Symlinks blame their link target bytes without following the target on disk; history matching keeps regular files (`100644`/`100755`) and symlinks (`120000`) in separate mode classes, follows exact symlink renames, and includes symlinks as `-C` copy sources as C Git does. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. `--contents` replaces the final contents with a file or standard input. Bounds are positive, inclusive line numbers. An end past the last line stops there. Files with NUL bytes are blamed like any other. Refuse missing files, directories, gitlinks, and external text conversion. |
 | `bisect start [--no-checkout] [--first-parent] [--term-old=<old>] [--term-new=<new>] [<new-rev> [<old-rev>...]] [-- <pathspec>...]`, `bisect <term>\|skip [<revision>]`, `bisect terms`, `bisect run <command> [<args>...]`, `bisect reset [<commit>]`, `bisect log`, `bisect replay <file>` | Maintain a session with files or reftable refs under SHA-1 or SHA-256. The terms file has the new term on its first line and the old term on its second. `--term-good` and `--term-bad` are aliases for the old and new options. Start options are logged in the order given. `--no-checkout` records each candidate in `BISECT_HEAD` (a reftable pseudo-ref under reftable) and leaves HEAD, the index and the worktree alone; marks without a revision then name `BISECT_HEAD`. `--first-parent` (`BISECT_FIRST_PARENT`) follows only first parents. Pathspecs are stored shell-quoted in `BISECT_NAMES` and must be given from the top of the worktree. Checkout sessions refuse dirty worktrees and indexes; every session refuses concurrent locks. See [bisect modes and replay](#bisect-modes-and-replay-pwr-553). |
-| `reflog [show] [-n <count>] [--oneline] [--format=<format>] [<ref>]` and `log -g` / `log --walk-reflogs` | Walk one reflog newest first, defaulting to HEAD. Accept an ordinal starting selector and render `%gd`, `%gD`, `%gs`, `%gn` and `%ge` alongside commit fields. Graph selection, multiple refs and path filtering are outside this walk. |
+| `reflog [show] [-n <count>] [--oneline] [--date=<fmt>] [--format=<format>] [<ref>]` and `log -g` / `log --walk-reflogs` | Walk one reflog newest first, defaulting to HEAD. Accept an ordinal starting selector and render `%gd`, `%gD`, `%gs`, `%gn` and `%ge` alongside commit fields. Graph selection, multiple refs and path filtering are outside this walk. |
 | `reflog delete [--dry-run] [--verbose] [--rewrite] [--updateref] <ref>@{<ordinal>}...` | Select by newest-first ordinal, independent of age. Uses the expiry publication protocol. Selectors apply sequentially. After an interruption check the retained log before repeating a selector because ordinals shift. |
 | `shortlog [--max-count=<n>] [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. The limit applies before grouping. A short linear range stops at its excluded ancestor even without a commit graph. |
 | `reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--stale-fix] [--dry-run] [--rewrite] [--updateref] [<ref>...]` | Apply age, reachability and connectivity policies to native reflogs. Files publish under the ref and log locks. Standalone reftable publishes the log and any changed direct ref in one stack-list replacement. |
@@ -1235,10 +1279,12 @@ match one. With `-w`, rgit
 always tests the longest match from each start. C Git also leaves that to the
 platform library, and on macOS it can miss a longest match of a group with a
 bounded repetition such as `(.){1,3}`.
-Escapes whose meaning depends on the platform regex library (`\w`, `\s`,
-`\b`, `\<`, `\>`, `\d`, backreferences and other backslash-letter or digit
-escapes) are refused with exit 128 in basic and extended patterns, including
-`log --grep`, instead of matching a literal letter. With `-A`, `-B`, `-C` or
+Basic and extended patterns refuse platform-dependent escapes such as
+`\b`, `\<`, `\>` and backreferences with exit 128. Outside macOS, extended
+patterns accept `\w`, `\W`, `\s` and `\S` as ASCII classes and treat `\d`
+and `\D` as literal letters. On macOS these six escapes also return 128.
+Use `[[:space:]]` and `[[:digit:]]` for portable whitespace and digit
+classes. With `-A`, `-B`, `-C` or
 `--break`, C Git 2.56 can omit or reorder binary-match notices; rgit reports
 each matching binary file once in path order.
 

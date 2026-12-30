@@ -55,6 +55,85 @@ impl Pages {
         }))
     }
 
+    /// A large rank walk jumps between unrelated hash buckets. Hint
+    /// consecutive blocks on the same held file before those reads. No
+    /// hint supplies bytes or changes how reads report physical errors.
+    #[cfg(target_os = "linux")]
+    pub(super) fn advise(&self, range: Range<usize>) {
+        use rustix::fs::{Advice, fadvise};
+        const BLOCK: usize = PAGE * GROUP;
+        for offset in range.clone().step_by(BLOCK) {
+            let len = std::num::NonZeroU64::new(BLOCK.min(range.end - offset) as u64);
+            if fadvise(&self.file, offset as u64, len, Advice::WillNeed).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Once a wide walk has scattered across the parent array, amortize
+    /// the remaining copies on separate cursors. Never open a new group
+    /// on speculation or replace an already observed sparse page.
+    #[cfg(target_os = "linux")]
+    pub(super) fn promote_active(&self, range: Range<usize>) -> Result<(), Error> {
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        if workers < 2 || range.is_empty() {
+            return Ok(());
+        }
+        let first = range.start / (PAGE * GROUP);
+        let last = range.end.div_ceil(PAGE * GROUP);
+        let width = (last - first).div_ceil(workers);
+        let copy = |start: usize, groups: &[OnceLock<Group>]| -> Result<(), Error> {
+            for (offset, group) in groups.iter().enumerate() {
+                let Some(group) = group.get() else { continue };
+                if group.dense.get().is_some() {
+                    continue;
+                }
+                let misses = *group
+                    .misses
+                    .lock()
+                    .map_err(|_| Error::Malformed("commit-graph reader"))?;
+                if misses >= GROUP / 64
+                    && let Some(local) = group
+                        .pages
+                        .iter()
+                        .take(
+                            self.len
+                                .div_ceil(PAGE)
+                                .saturating_sub((start + offset) * GROUP),
+                        )
+                        .position(|page| page.get().is_none())
+                {
+                    self.miss(group, (start + offset) * GROUP + local, 0)?;
+                }
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut chunks = self.groups[first..last].chunks(width);
+            let Some(head) = chunks.next() else {
+                return Ok(());
+            };
+            for (index, chunk) in chunks.enumerate() {
+                let start = first + (index + 1) * width;
+                let io = crate::fsx::current_io_scope();
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    copy(start, chunk)
+                }) {
+                    handles.push(handle);
+                }
+            }
+            copy(first, head)?;
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| Error::Malformed("commit-graph reader"))??;
+            }
+            Ok(())
+        })
+    }
+
     #[inline]
     fn page(&self, index: usize, record_len: usize) -> Result<&[u8], Error> {
         let group = self.groups[index / GROUP].get_or_init(|| Group {
@@ -112,9 +191,12 @@ impl Pages {
             return Ok(bytes);
         }
         *misses += 1;
-        // BIDX and GDA2 pack many more commits into a group than CDAT
-        // and OIDL. Amortize their positional reads earlier in the walk.
-        let threshold = if record_len == 4 {
+        // Parent pairs and timestamps (8 bytes) share CDAT pages.
+        // A frontier touching both repeatedly usually visits the rest
+        // of the group. Keep scattered name probes sparse for longer.
+        let threshold = if record_len == 0 {
+            0
+        } else if matches!(record_len, 4 | 8) {
             GROUP / 16
         } else {
             GROUP / 8
@@ -329,6 +411,65 @@ mod tests {
         assert!(refused > 0, "the whole-group read was never tried");
         assert_eq!(materialized(&pages).1, 0);
         assert_eq!(*pages.get(5..41)?, data[5..41]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_promotion_skips_a_fully_read_partial_group() -> Outcome {
+        let dir = tempfile::tempdir()?;
+        let data = pattern(PAGE * (GROUP + 4) + 17);
+        let pages = open(&dir, &data)?;
+        for i in 0..5 {
+            let at = (GROUP + i) * PAGE;
+            pages.get(at..at + 1)?;
+            pages.get(i * PAGE..i * PAGE + 1)?;
+        }
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| pages.promote_active(0..data.len()));
+            pages.promote_active(0..data.len())?;
+            worker
+                .join()
+                .map_err(|_| Error::Malformed("promotion panic"))?
+        })?;
+        assert_eq!(
+            *pages.get(data.len() - 17..data.len())?,
+            data[data.len() - 17..]
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wide_walk_promotes_only_active_groups() -> Outcome {
+        for groups in [8, 16, 32] {
+            let dir = tempfile::tempdir()?;
+            let data = pattern(PAGE * GROUP * groups);
+            let pages = open(&dir, &data)?;
+            for index in [0, groups - 1] {
+                for row in 0..GROUP / 64 {
+                    let at = (index * GROUP + row) * PAGE;
+                    assert_eq!(*pages.get(at..at + 8)?, data[at..at + 8]);
+                }
+            }
+            pages.get(PAGE * GROUP..PAGE * GROUP + 8)?;
+            pages.promote_active(0..data.len())?;
+            let (sparse, dense) = materialized(&pages);
+            assert_eq!(sparse, 2 * (GROUP / 64) + 1);
+            if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+                assert_eq!(dense, 2);
+            }
+            assert!(
+                pages.groups[1]
+                    .get()
+                    .is_some_and(|g| g.dense.get().is_none())
+            );
+            assert!(
+                pages.groups[2..groups - 1]
+                    .iter()
+                    .all(|g| g.get().is_none())
+            );
+        }
         Ok(())
     }
 

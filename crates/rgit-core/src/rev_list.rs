@@ -1786,7 +1786,10 @@ impl QueryWalk {
             .transpose()?
             .unwrap_or_default();
         let missing = options.missing;
-        let ids_only = options.object_ids_only
+        // Tree rows supply both path and ID. For a bounded listing the
+        // presence check is enough even if paths will be printed.
+        let check_blobs = (options.object_ids_only
+            || options.read_grafts && options.max_count.is_some())
             && !options.disk_usage
             && filter.is_none()
             && paths.is_empty()
@@ -1846,7 +1849,7 @@ impl QueryWalk {
                     }
                     continue;
                 }
-                let (kind, data) = if ids_only
+                let (kind, data) = if check_blobs
                     && item.kind == ObjectKind::Blob
                     && !explicit
                     && !self.objects.has_replacements()
@@ -1973,7 +1976,7 @@ impl QueryWalk {
                                 }
                             }
                             let mut name = Vec::new();
-                            if !ids_only {
+                            if !check_blobs || !options.object_ids_only {
                                 name.reserve(item.name.len() + 1 + entry.name.len());
                                 if !item.name.is_empty() {
                                     name.extend_from_slice(&item.name);
@@ -2571,6 +2574,11 @@ impl Repository {
         } else {
             usize::MAX
         };
+        // A range has checked entry objects at both ends. As with
+        // symmetric counts, passed rows need generation validation but
+        // do not name commits in the answer (ADR 0002). Keep the full
+        // coverage check on unrestricted reachability counts.
+        let ranged = !negative.is_empty() && !positive.is_empty() && uncovered.is_none();
         let mut frontier = BinaryHeap::new();
         for pos in negative {
             if visited.insert(pos) {
@@ -2608,7 +2616,7 @@ impl Repository {
                 positive.extend(parents.iter().take(parent_limit).copied());
             }
         }
-        if rows != 0 {
+        if rows != 0 && !ranged {
             // The count path admitted this walk only after checking that
             // replacements are empty. Coverage tests physical IDs only.
             let db = self.inner.raw_object_database()?;
@@ -3052,6 +3060,8 @@ impl Repository {
             walk.omitted.extend(omitted.into_iter().map(ObjectId::from));
         }
         let mut missing = Vec::new();
+        let graph = walk.graph.clone();
+        let mut indexed_midpoint = false;
         let mut add = |id: ObjectId,
                        name: &[u8],
                        side,
@@ -3114,8 +3124,45 @@ impl Repository {
                     }
                 };
                 let symmetric = right.starts_with(b"...");
-                let left = endpoint(left)?;
-                let right = endpoint(&right[if symmetric { 3 } else { 2 }..])?;
+                // HEAD~N on a fully indexed chain needs the two entry
+                // checks below, not N intermediate pack/delta reads. Each
+                // traversed graph edge still validates its generation.
+                let right_name = &right[if symmetric { 3 } else { 2 }..];
+                let indexed = if options.bisect.is_some()
+                    && graph.len() != 0
+                    && let Some(n) = head_distance(raw)
+                        .filter(|&n| n <= limits.max_commits && n <= limits.max_parent_links)
+                    && let Some(oid) = self
+                        .inner
+                        .resolve_name_only(b"HEAD", &self.inner.head_view()?)?
+                    && let Some(mut pos) = graph.position(oid)
+                {
+                    if n >= 256 {
+                        graph.prepare_wide_walk();
+                    }
+                    (0..n)
+                        .try_for_each(|_| {
+                            pos = *graph.parents(pos).first()?;
+                            Some(())
+                        })
+                        .map(|()| (ObjectId::from(graph.id(pos)), ObjectId::from(oid)))
+                } else {
+                    None
+                };
+                let (left, right) = match indexed {
+                    Some(ids) => {
+                        indexed_midpoint = options.bisect == Some(BisectMode::Midpoint)
+                            && revisions.len() == 1
+                            && !options.has_ref_selectors()
+                            && !options.bisect_refs
+                            && !options.include_parents
+                            && !options.boundary
+                            && !options.objects
+                            && options.missing == MissingAction::Error;
+                        ids
+                    }
+                    None => (endpoint(left)?, endpoint(right_name)?),
+                };
                 add(left, b"", Side::Left, !symmetric, &mut reader)?;
                 add(right, b"", Side::Right, false, &mut reader)?;
             } else if let Some(exclude) = raw.strip_prefix(b"^") {
@@ -3635,7 +3682,21 @@ impl Repository {
         if !options.objects_edge && !options.objects_edge_aggressive {
             edges.clear();
         }
-        if walk.rows != 0
+        // A midpoint names a single answer. Both range tips were
+        // checked on entry. Never scan the pack index for every row
+        // visited just to compute the weights (ADR 0002).
+        if indexed_midpoint {
+            if let Some(result) = &bisect {
+                let (kind, data) = walk.objects.read(result.revision)?;
+                let Some(pos) = graph.position(result.revision.oid()) else {
+                    return Err(Error::Other(Box::new(StaleGraph)));
+                };
+                if kind != ObjectKind::Commit {
+                    return Err(Error::Other(Box::new(StaleGraph)));
+                }
+                walk.check_row(pos, &data)?;
+            }
+        } else if walk.rows != 0
             && !db.covers_graph_positions(&walk.graph, &walk.visited.set_positions())?
         {
             return Err(Error::Other(Box::new(StaleGraph)));

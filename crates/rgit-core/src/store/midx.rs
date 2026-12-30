@@ -533,12 +533,46 @@ impl Midx {
     }
 
     pub(super) fn find(&self, oid: Oid) -> Result<Option<(usize, u64)>, Error> {
-        let row = find_oid(
+        let row = self.find_row(oid)?;
+        row.map(|row| self.location(row)).transpose()
+    }
+
+    pub(crate) fn find_row(&self, oid: Oid) -> Result<Option<usize>, Error> {
+        find_oid(
             &self.raw[self.fanout.clone()],
             &self.raw[self.oids.clone()],
             oid,
-        )?;
-        row.map(|row| self.location(row)).transpose()
+        )
+    }
+
+    pub(crate) fn checksum(&self, hash: HashKind) -> Result<Oid, Error> {
+        let width = hash.byte_len();
+        let start = self
+            .raw
+            .len()
+            .checked_sub(width)
+            .ok_or(Error::Malformed("multi-pack-index checksum"))?;
+        Ok(Oid::from_bytes(hash, &self.raw[start..])?)
+    }
+
+    /// Name of the preferred pack recorded in `BTMP` (the pack whose bitmap
+    /// range starts at position 0 with at least one object), if present.
+    pub(crate) fn preferred_pack_name(&self) -> Result<Option<&[u8]>, Error> {
+        let Some(range) = &self.bitmap_ranges else {
+            return Ok(None);
+        };
+        let data = &self.raw[range.clone()];
+        if data.len() != self.names.len() * 8 {
+            return Err(Error::Malformed("MIDX bitmap pack ranges"));
+        }
+        for (name, row) in self.names.iter().zip(data.as_chunks::<8>().0) {
+            let start = word(row, 0)?;
+            let count = word(row, 4)?;
+            if start == 0 && count > 0 {
+                return Ok(Some(name.as_slice()));
+            }
+        }
+        Ok(None)
     }
 
     /// A one-pack bitmap has identical OID order in both indexes.
@@ -692,19 +726,21 @@ fn parse_names(
 }
 
 pub(crate) fn encode(hash: HashKind, packs: &PackInventory) -> Result<Vec<u8>, Error> {
-    encode_version(hash, packs, 1, None)
+    encode_version(hash, packs, 1, None).map(|(bytes, _, _)| bytes)
 }
 
 pub(crate) fn encode_v2(hash: HashKind, packs: &PackInventory) -> Result<Vec<u8>, Error> {
-    encode_version(hash, packs, 2, None)
+    encode_version(hash, packs, 2, None).map(|(bytes, _, _)| bytes)
 }
 
-pub(crate) fn encode_bitmapped(
+pub(crate) fn encode_bitmapped_with_layout(
     hash: HashKind,
     packs: &PackInventory,
     preferred: &[u8],
-) -> Result<Vec<u8>, Error> {
-    encode_version(hash, packs, 1, Some(preferred))
+) -> Result<(Vec<u8>, Oid, Layout), Error> {
+    let (bytes, checksum, layout) = encode_version(hash, packs, 1, Some(preferred))?;
+    let layout = layout.ok_or(Error::Malformed("missing MIDX bitmap layout"))?;
+    Ok((bytes, checksum, layout))
 }
 
 fn encode_version(
@@ -712,35 +748,53 @@ fn encode_version(
     packs: &PackInventory,
     version: u8,
     preferred: Option<&[u8]>,
-) -> Result<Vec<u8>, Error> {
-    let mut locations = BTreeMap::new();
-    let mut names = Vec::new();
+) -> Result<(Vec<u8>, Oid, Option<Layout>), Error> {
+    let preferred_slot = match preferred {
+        Some(target) => Some(
+            packs
+                .keys()
+                .position(|name| name == target)
+                .ok_or(Error::Malformed("preferred bitmap pack"))? as u32,
+        ),
+        None => None,
+    };
+    let total_rows: usize = packs.values().map(BTreeMap::len).sum();
+    let mut entries: Vec<(Oid, u32, u64)> = Vec::with_capacity(total_rows);
+    let mut names = Vec::with_capacity(packs.keys().map(|n| n.len() + 1).sum::<usize>() + 4);
     for ((name, rows), slot) in packs.iter().zip(0u32..) {
         names.extend_from_slice(name);
         names.push(0);
         for (&oid, &offset) in rows {
-            if preferred == Some(name.as_slice()) {
-                locations.insert(oid, (slot, offset));
-            } else {
-                locations.entry(oid).or_insert((slot, offset));
-            }
+            entries.push((oid, slot, offset));
         }
     }
-    if locations.len() > super::pack::MAX_PACK_OBJECTS {
+    entries.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| {
+                let ap = preferred_slot.is_some_and(|pref| a.1 == pref);
+                let bp = preferred_slot.is_some_and(|pref| b.1 == pref);
+                bp.cmp(&ap)
+            })
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    entries.dedup_by(|b, a| a.0 == b.0);
+    if entries.len() > super::pack::MAX_PACK_OBJECTS {
         return Err(Error::Limit("multi-pack-index object count"));
     }
     names.resize(names.len().next_multiple_of(4), 0);
-    let oids = locations
-        .keys()
-        .flat_map(|oid| oid.as_bytes().iter().copied())
-        .collect::<Vec<_>>();
-    let fan = fanout(&oids, hash.byte_len())?;
-    let use_large = locations
-        .values()
-        .any(|&(_, offset)| offset > u64::from(u32::MAX));
-    let mut offsets = Vec::new();
+    let width = hash.byte_len();
+    let mut oids = Vec::with_capacity(entries.len() * width);
+    let mut use_large = false;
+    for &(oid, _, offset) in &entries {
+        oids.extend_from_slice(oid.as_bytes());
+        if offset > u64::from(u32::MAX) {
+            use_large = true;
+        }
+    }
+    let fan = fanout(&oids, width)?;
+    let mut offsets = Vec::with_capacity(entries.len() * 8);
     let mut large = Vec::new();
-    for &(slot, offset) in locations.values() {
+    for &(_, slot, offset) in &entries {
         offsets.extend_from_slice(&slot.to_be_bytes());
         let value = if use_large && offset >= (1 << 31) {
             let row = (large.len() / 8) as u32;
@@ -762,16 +816,21 @@ fn encode_version(
     }
     let mut reverse = Vec::new();
     let mut bitmapped = Vec::new();
-    if let Some(preferred) = preferred {
-        let preferred = packs
-            .keys()
-            .position(|name| name == preferred)
-            .ok_or(Error::Malformed("preferred bitmap pack"))? as u32;
-        let mut order: Vec<_> = locations.values().copied().enumerate().collect();
-        order.sort_unstable_by_key(|&(_, (slot, offset))| (slot != preferred, slot, offset));
+    let mut layout = None;
+    if let Some(preferred) = preferred_slot {
+        let mut order: Vec<(usize, u32, u64)> = entries
+            .iter()
+            .enumerate()
+            .map(|(row, &(_, slot, offset))| (row, slot, offset))
+            .collect();
+        order.sort_unstable_by_key(|&(_, slot, offset)| (slot != preferred, slot, offset));
+        reverse.reserve(order.len() * 4);
+        bitmapped.reserve(packs.len() * 8);
         let mut ranges = vec![(0u32, 0u32); packs.len()];
-        for (position, (row, (slot, _))) in order.into_iter().enumerate() {
+        let mut bitmap_order = Vec::with_capacity(order.len());
+        for (position, (row, slot, _)) in order.into_iter().enumerate() {
             reverse.extend_from_slice(&(row as u32).to_be_bytes());
+            bitmap_order.push(row);
             let (start, count) = &mut ranges[slot as usize];
             if *count == 0 {
                 *start = position as u32;
@@ -784,8 +843,12 @@ fn encode_version(
         }
         chunks.push((*b"RIDX", reverse.as_slice()));
         chunks.push((*b"BTMP", bitmapped.as_slice()));
+        let ids: Vec<Oid> = entries.into_iter().map(|(oid, _, _)| oid).collect();
+        layout = Some(Layout::midx(ids, bitmap_order));
     }
-    let mut out = vec![
+    let total_chunk_bytes: usize = chunks.iter().map(|(_, data)| data.len()).sum();
+    let mut out = Vec::with_capacity(12 + (chunks.len() + 1) * 12 + total_chunk_bytes + width);
+    out.extend_from_slice(&[
         b'M',
         b'I',
         b'D',
@@ -794,15 +857,15 @@ fn encode_version(
         hash_version(hash),
         chunks.len() as u8,
         0,
-    ];
+    ]);
     out.extend_from_slice(&(packs.len() as u32).to_be_bytes());
     append_chunks(&mut out, &chunks);
-    if out.len() + hash.byte_len() > super::odb::PACK_INDEX_LIMIT {
+    if out.len() + width > super::odb::PACK_INDEX_LIMIT {
         return Err(Error::Limit("multi-pack-index size"));
     }
     let checksum = super::loose::checksum(hash, out.as_slice())?;
     out.extend_from_slice(checksum.as_bytes());
-    Ok(out)
+    Ok((out, checksum, layout))
 }
 
 /// Encoded incremental MIDX layer ready for publication and optional bitmap generation.

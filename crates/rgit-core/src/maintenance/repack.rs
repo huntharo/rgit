@@ -881,21 +881,11 @@ impl<'a> Inputs<'a> {
                 output.as_ref().map(|(name, _)| name)
             };
             if let Some(name) = preferred.filter(|_| !roots.is_empty()) {
-                bytes = midx::encode_bitmapped(storage.hash, &final_packs, name)?;
-                let id = Oid::from_bytes(
-                    storage.hash,
-                    &bytes[bytes.len() - storage.hash.byte_len()..],
-                )?;
-                let midx = midx::Midx::parse(storage.hash, bytes.clone(), MAX_PACKS)?;
-                if let Some(layout) = midx.bitmap_layout(storage.hash, &pack, id)?
-                    && let Some(data) = bitmap::encode(
-                        &storage.db,
-                        id,
-                        &layout,
-                        &roots,
-                        true,
-                        strategy.known_links,
-                    )?
+                let (encoded, id, layout) =
+                    midx::encode_bitmapped_with_layout(storage.hash, &final_packs, name)?;
+                bytes = encoded;
+                if let Some(data) =
+                    bitmap::encode(&storage.db, id, &layout, &roots, true, strategy.known_links)?
                 {
                     let name = format!("multi-pack-index-{}.bitmap", ObjectId::from(id));
                     bitmap = Some((name.into_bytes(), data));
@@ -1322,29 +1312,20 @@ impl<'a> Inputs<'a> {
             .map(|s| (s.idx_name(), s.hash));
         let mut bitmap = None;
         let midx = if (options.write_midx || self.midx.is_some()) && !final_packs.is_empty() {
-            let mut bytes = midx::encode(storage.hash, &final_packs)?;
             let preferred = main_output.as_ref().map(|(name, _)| name);
-            if let Some(name) = preferred.filter(|_| !roots.is_empty()) {
-                bytes = midx::encode_bitmapped(storage.hash, &final_packs, name)?;
-                let id = Oid::from_bytes(
-                    storage.hash,
-                    &bytes[bytes.len() - storage.hash.byte_len()..],
-                )?;
-                let parsed = midx::Midx::parse(storage.hash, bytes.clone(), MAX_PACKS)?;
-                if let Some(layout) = parsed.bitmap_layout(storage.hash, &pack, id)?
-                    && let Some(data) = bitmap::encode(
-                        &storage.db,
-                        id,
-                        &layout,
-                        &roots,
-                        true,
-                        strategy.known_links,
-                    )?
+            let bytes = if let Some(name) = preferred.filter(|_| !roots.is_empty()) {
+                let (encoded, id, layout) =
+                    midx::encode_bitmapped_with_layout(storage.hash, &final_packs, name)?;
+                if let Some(data) =
+                    bitmap::encode(&storage.db, id, &layout, &roots, true, strategy.known_links)?
                 {
                     let name = format!("multi-pack-index-{}.bitmap", ObjectId::from(id));
                     bitmap = Some((name.into_bytes(), data));
                 }
-            }
+                encoded
+            } else {
+                midx::encode(storage.hash, &final_packs)?
+            };
             Some(bytes)
         } else {
             if staged_main.len() <= 1

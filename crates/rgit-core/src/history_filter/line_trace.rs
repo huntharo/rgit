@@ -180,7 +180,6 @@ pub(super) fn walk(
                 &nodes[&id].parents,
                 |parent| Ok(nodes[&parent].tree),
                 |parent| excluded.contains(&parent),
-                false,
             )?;
             entries.insert(id, entry);
         }
@@ -267,8 +266,40 @@ impl<'a> TraceState<'a> {
         })
     }
 
+    pub(super) fn pending(&self) -> bool {
+        !self.claims.is_empty()
+    }
+
     pub(super) fn path(&self, id: ObjectId) -> Option<&[u8]> {
         self.paths.get(&id).map(Vec::as_slice)
+    }
+
+    /// A negative Bloom result proves the first parent explains every
+    /// selected line, including at a merge. Preserve other incoming claims.
+    pub(super) fn carry(&mut self, id: ObjectId, parent: ObjectId) -> Result<(), Error> {
+        let mut selected = self
+            .claims
+            .remove(&id)
+            .ok_or_else(|| store_corrupt("Missing line history claim"))?;
+        let path = self
+            .paths
+            .remove(&id)
+            .ok_or_else(|| store_corrupt("Missing line history path"))?;
+        normalize(&mut selected);
+        self.paths.entry(parent).or_insert(path);
+        self.claims_left = self
+            .claims_left
+            .checked_sub(selected.len())
+            .ok_or_else(|| store_corrupt("Line history range limit exceeded"))?;
+        match self.claims.entry(parent) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(selected);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().extend(selected)
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -280,7 +311,6 @@ impl<'a> TraceState<'a> {
         all: &[ObjectId],
         parent_tree: impl Fn(ObjectId) -> Result<ObjectId, Error>,
         excluded: impl Fn(ObjectId) -> bool,
-        unchanged: bool,
     ) -> Result<Trace, Error> {
         let Self {
             headings,
@@ -318,7 +348,7 @@ impl<'a> TraceState<'a> {
         };
         for parent in parent_choices {
             if let Some(parent) = parent
-                && (unchanged && !merge || changes.same_entry(parent_tree(parent)?, tree, &path)?)
+                && changes.same_entry(parent_tree(parent)?, tree, &path)?
             {
                 every_parent_changed = false;
                 next.clear();

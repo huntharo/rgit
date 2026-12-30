@@ -1300,6 +1300,44 @@ fn match_file<'h>(
             "grep input exceeds file size limit",
         ));
     }
+    // A fixed-string count needs neither line starts nor retained spans.
+    // Skip the rest of a matching line before searching again.
+    if query.summary
+        && query.fixed
+        && !query.word
+        && !query.ignore_case
+        && !query.invert
+        && !query.without_match
+        && scan.program.is_empty()
+        && let [lines::Search::Literal(needle, finder)] = scan.patterns
+    {
+        let mut rest = data;
+        let mut count = 0;
+        while let Some(hit) = finder.find(rest) {
+            count += 1;
+            let tail = &rest[hit + needle.len()..];
+            let Some(end) = tail.find_byte(b'\n') else {
+                break;
+            };
+            rest = &tail[end + 1..];
+        }
+        if count == 0 {
+            if !data.is_empty()
+                && let Some(stats) = scan.stats
+            {
+                stats.prefilter_skips.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(None);
+        }
+        let (binary, _) = attributes(data)?;
+        return Ok((!binary || query.binary != Binary::Skip).then(|| Matches {
+            revision: scan.revision.to_vec(),
+            path: [scan.prefix, path].concat(),
+            binary,
+            count,
+            lines: Vec::new(),
+        }));
+    }
     // Bounds pattern backtracking and retained lines, not bytes scanned.
     let mut budget = FILE_LIMIT;
     let mut lines = matcher.lines(data, &mut budget)?;

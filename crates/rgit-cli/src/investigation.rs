@@ -44,6 +44,8 @@ pub(crate) enum InvestigationCommand {
 
 #[derive(Args)]
 pub struct ReflogArgs {
+    #[arg(long)]
+    date: Option<String>,
     #[arg(short = 'n', long = "max-count", default_value_t = usize::MAX)]
     count: usize,
     #[arg(long, conflicts_with = "format")]
@@ -259,6 +261,9 @@ fn reflog(
         .first()
         .is_some_and(|action| action == "expire" || action == "delete")
     {
+        if args.date.is_some() {
+            return Err("--date requires reflog show".into());
+        }
         return expire_reflogs(directory, overrides, out, args);
     }
     if args.expire.is_some()
@@ -271,6 +276,14 @@ fn reflog(
         || args.verbose
     {
         return Err("reflog expiry options require reflog expire".into());
+    }
+    if args.date.is_some()
+        && args
+            .operands
+            .first()
+            .is_some_and(|action| action == "exists" || action == "write")
+    {
+        return Err("--date requires reflog show".into());
     }
     match &args.operands[..] {
         [verb, name] if verb == "exists" => {
@@ -307,7 +320,7 @@ fn reflog(
         _ => return Err("reflog accepts show and at most one ref".into()),
     };
     let repo = Repository::discover_history(directory)?;
-    let pretty = crate::pretty::PrettyArgs::for_reflog(args.format.clone());
+    let pretty = crate::pretty::PrettyArgs::for_reflog(args.format.clone(), args.date.clone());
     let format = pretty.format(&repo, directory, overrides, false)?;
     let options = rgit_core::rev_list::RevListOptions {
         max_count: Some(args.count),

@@ -202,8 +202,80 @@ impl PointIndex {
             };
             if at(start) >= bytes {
                 hi = start;
+                // Random hash variance around the interpolation estimate is
+                // typically 1-2 pages. Gallop downward by pages before falling
+                // back to wide binary search across half the fanout bucket.
+                let mut step = rows;
+                while lo < hi {
+                    let probe_end = hi;
+                    let probe_start = hi.saturating_sub(step).max(lo);
+                    let probe_page = probe_start - probe_start % rows;
+                    let p_start = probe_page.max(lo);
+                    let p_end = (probe_page + rows).min(probe_end);
+                    self.record(START, self.count(), width, p_start)?;
+                    let data = match &self.resident {
+                        None => self.pages[0].1.as_slice(),
+                        Some(resident) => &resident[probe_page * width..],
+                    };
+                    let at_p = |row: usize| {
+                        let offset = (row - probe_page) * width;
+                        &data[offset..offset + width]
+                    };
+                    if at_p(p_start) >= bytes {
+                        hi = p_start;
+                        step = step.saturating_mul(2);
+                    } else if at_p(p_end - 1) < bytes {
+                        lo = p_end;
+                        break;
+                    } else {
+                        let (mut l, mut r) = (p_start + 1, p_end - 1);
+                        while l < r {
+                            let mid = l + (r - l) / 2;
+                            if at_p(mid) < bytes {
+                                l = mid + 1;
+                            } else {
+                                r = mid;
+                            }
+                        }
+                        return Ok(l);
+                    }
+                }
             } else if at(end - 1) < bytes {
                 lo = end;
+                let mut step = rows;
+                while lo < hi {
+                    let probe_row = (lo + step - 1).min(hi - 1);
+                    let probe_page = probe_row - probe_row % rows;
+                    let p_start = probe_page.max(lo);
+                    let p_end = (probe_page + rows).min(hi);
+                    self.record(START, self.count(), width, p_start)?;
+                    let data = match &self.resident {
+                        None => self.pages[0].1.as_slice(),
+                        Some(resident) => &resident[probe_page * width..],
+                    };
+                    let at_p = |row: usize| {
+                        let offset = (row - probe_page) * width;
+                        &data[offset..offset + width]
+                    };
+                    if at_p(p_end - 1) < bytes {
+                        lo = p_end;
+                        step = step.saturating_mul(2);
+                    } else if at_p(p_start) >= bytes {
+                        hi = p_start;
+                        break;
+                    } else {
+                        let (mut l, mut r) = (p_start + 1, p_end - 1);
+                        while l < r {
+                            let mid = l + (r - l) / 2;
+                            if at_p(mid) < bytes {
+                                l = mid + 1;
+                            } else {
+                                r = mid;
+                            }
+                        }
+                        return Ok(l);
+                    }
+                }
             } else {
                 lo = start + 1;
                 hi = end - 1;
@@ -406,6 +478,389 @@ impl PointIndex {
         Ok(Some(entry))
     }
 
+    /// Look up a sorted slice of OIDs in one batch. Uses 8 KiB centered
+    /// interpolation windows for OIDs and adaptive exact/windowed reads for
+    /// CRC/offset/large-offset tables, parallelized across workers on Unix.
+    pub(in crate::store) fn find_sorted(
+        &mut self,
+        sorted_ids: &[Oid],
+        need_crc: bool,
+    ) -> Result<Vec<Option<Entry>>, Error> {
+        if sorted_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.resident.is_some() || sorted_ids.len() < 32 {
+            return sorted_ids.iter().map(|&id| self.find(id)).collect();
+        }
+        let count = self.count();
+        let width = self.pack_hash.kind().byte_len();
+        let fanout = self.fanout;
+        let large_rows = self.large_rows;
+        #[cfg(unix)]
+        if sorted_ids.len() >= 512 && count >= 32_768 {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(8))
+                .min(sorted_ids.len() / 256);
+            if workers >= 2 {
+                let chunk = sorted_ids.len().div_ceil(workers);
+                return std::thread::scope(|scope| {
+                    let mut tasks = Vec::with_capacity(workers);
+                    for slice in sorted_ids.chunks(chunk) {
+                        let mut file = self.file.try_clone()?;
+                        tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                            Self::find_sorted_slice(
+                                &mut file, &fanout, count, width, large_rows, slice, need_crc,
+                            )
+                        })?);
+                    }
+                    let mut out = Vec::with_capacity(sorted_ids.len());
+                    for task in tasks {
+                        let part = task
+                            .join()
+                            .map_err(|_| Error::Malformed("pack index batch worker failed"))??;
+                        out.extend(part);
+                    }
+                    Ok(out)
+                });
+            }
+        }
+        Self::find_sorted_slice(
+            &mut self.file,
+            &fanout,
+            count,
+            width,
+            large_rows,
+            sorted_ids,
+            need_crc,
+        )
+    }
+
+    #[cfg(unix)]
+    pub(in crate::store) fn is_resident(&self) -> bool {
+        self.resident.is_some()
+    }
+
+    #[cfg(unix)]
+    pub(in crate::store) fn clone_for_batch(
+        &self,
+    ) -> Result<(File, [usize; 257], usize, usize, usize), Error> {
+        Ok((
+            self.file.try_clone()?,
+            self.fanout,
+            self.count(),
+            self.pack_hash.kind().byte_len(),
+            self.large_rows,
+        ))
+    }
+
+    pub(in crate::store) fn find_sorted_slice(
+        file: &mut File,
+        fanout: &[usize; 257],
+        count: usize,
+        width: usize,
+        large_rows: usize,
+        sorted_ids: &[Oid],
+        need_crc: bool,
+    ) -> Result<Vec<Option<Entry>>, Error> {
+        const OID_WINDOW_BYTES: usize = 8 * 1024;
+        const TABLE_WINDOW_BYTES: usize = 16 * 1024;
+        let oid_rows_cap = (OID_WINDOW_BYTES / width).max(1);
+        let mut oid_buf = vec![0u8; oid_rows_cap * width];
+        let mut oid_start = 0usize;
+        let mut oid_len = 0usize;
+
+        let mut hits: Vec<(usize, usize)> = Vec::with_capacity(sorted_ids.len());
+        let mut prev_row = 0usize;
+        let mut prev_bucket = usize::MAX;
+
+        for (idx, &id) in sorted_ids.iter().enumerate() {
+            let bytes = id.as_bytes();
+            let bucket = bytes[0] as usize;
+            let (mut lo, mut hi) = (fanout[bucket], fanout[bucket + 1]);
+            if bucket == prev_bucket {
+                lo = lo.max(prev_row);
+            } else {
+                prev_bucket = bucket;
+            }
+            if lo >= hi {
+                continue;
+            }
+            // Fast path: check if the already-loaded 16 KiB OID window covers `id`.
+            let found_row = if oid_len > 0 {
+                let w_end = oid_start + oid_len;
+                let s = lo.max(oid_start);
+                let e = hi.min(w_end);
+                if s < e {
+                    let first_k = &oid_buf[(s - oid_start) * width..][..width];
+                    let last_k = &oid_buf[(e - 1 - oid_start) * width..][..width];
+                    if first_k <= bytes && bytes <= last_k {
+                        let (mut l, mut r) = (s, e);
+                        while l < r {
+                            let mid = l + (r - l) / 2;
+                            if &oid_buf[(mid - oid_start) * width..][..width] < bytes {
+                                l = mid + 1;
+                            } else {
+                                r = mid;
+                            }
+                        }
+                        if l < e && &oid_buf[(l - oid_start) * width..][..width] == bytes {
+                            Some(Some(l))
+                        } else {
+                            Some(None)
+                        }
+                    } else if bytes < first_k {
+                        hi = s;
+                        None
+                    } else {
+                        lo = e;
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if lo >= hi {
+                continue;
+            }
+            let matched = match found_row {
+                Some(m) => m,
+                None => {
+                    // Interpolation estimate centered in a 16 KiB window (~819 SHA-1 rows).
+                    let b_lo = fanout[bucket];
+                    let b_hi = fanout[bucket + 1];
+                    let fraction = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]));
+                    let estimate = b_lo + (((b_hi - b_lo) as u64 * fraction) >> 16) as usize;
+                    let est = estimate.clamp(lo, hi - 1);
+                    let load_window = |file: &mut File,
+                                       oid_buf: &mut [u8],
+                                       oid_start: &mut usize,
+                                       oid_len: &mut usize,
+                                       center_lo: usize,
+                                       cur_lo: usize,
+                                       cur_hi: usize|
+                     -> Result<(usize, usize), Error> {
+                        let win_rows = oid_rows_cap.min(cur_hi - cur_lo);
+                        let start = center_lo.clamp(cur_lo, cur_hi - win_rows);
+                        let byte_len = win_rows * width;
+                        file_read_exact_at(
+                            file,
+                            &mut oid_buf[..byte_len],
+                            (START + start * width) as u64,
+                        )?;
+                        *oid_start = start;
+                        *oid_len = win_rows;
+                        Ok((start, start + win_rows))
+                    };
+
+                    let mut res = None;
+                    let (mut w_start, mut w_end) = load_window(
+                        file,
+                        &mut oid_buf,
+                        &mut oid_start,
+                        &mut oid_len,
+                        est.saturating_sub(oid_rows_cap / 2),
+                        lo,
+                        hi,
+                    )?;
+                    let mut step = oid_rows_cap;
+                    loop {
+                        let first_k = &oid_buf[..width];
+                        let last_k = &oid_buf[(w_end - w_start - 1) * width..][..width];
+                        if bytes < first_k {
+                            hi = w_start;
+                            if lo >= hi {
+                                break;
+                            }
+                            let target = hi.saturating_sub(step);
+                            (w_start, w_end) = load_window(
+                                file,
+                                &mut oid_buf,
+                                &mut oid_start,
+                                &mut oid_len,
+                                target,
+                                lo,
+                                hi,
+                            )?;
+                            step = step.saturating_mul(2);
+                        } else if bytes > last_k {
+                            lo = w_end;
+                            if lo >= hi {
+                                break;
+                            }
+                            let target = (lo + step).saturating_sub(oid_rows_cap);
+                            (w_start, w_end) = load_window(
+                                file,
+                                &mut oid_buf,
+                                &mut oid_start,
+                                &mut oid_len,
+                                target,
+                                lo,
+                                hi,
+                            )?;
+                            step = step.saturating_mul(2);
+                        } else {
+                            let (mut l, mut r) = (w_start, w_end);
+                            while l < r {
+                                let mid = l + (r - l) / 2;
+                                if &oid_buf[(mid - w_start) * width..][..width] < bytes {
+                                    l = mid + 1;
+                                } else {
+                                    r = mid;
+                                }
+                            }
+                            if l < w_end && &oid_buf[(l - w_start) * width..][..width] == bytes {
+                                res = Some(l);
+                            }
+                            break;
+                        }
+                    }
+                    res
+                }
+            };
+            if let Some(row) = matched {
+                prev_row = row;
+                hits.push((idx, row));
+            }
+        }
+
+        let mut out = vec![None; sorted_ids.len()];
+        if hits.is_empty() {
+            return Ok(out);
+        }
+
+        // Adaptive CRC and offset table reads: when hits are sparse across a
+        // multi-million-object index (average gap > 1024 rows), exact 4/8-byte
+        // preads avoid copying 16-32 KiB per single row; when dense, monotonic
+        // 16 KiB sliding windows amortize consecutive hits into one pread.
+        let dense_u32 = hits.len().saturating_mul(1024) >= count;
+        const U32_ROWS: usize = TABLE_WINDOW_BYTES / 4;
+        let mut table_buf = if dense_u32 || hits.len().saturating_mul(512) >= large_rows.max(1) {
+            vec![0u8; TABLE_WINDOW_BYTES]
+        } else {
+            Vec::new()
+        };
+        let crc_base = START + count * width;
+        let mut crcs = if need_crc {
+            let mut v = Vec::with_capacity(hits.len());
+            if dense_u32 {
+                let mut w_start = 0usize;
+                let mut w_len = 0usize;
+                for &(_, row) in &hits {
+                    if w_len == 0 || row < w_start || row >= w_start + w_len {
+                        w_start = row - row % U32_ROWS;
+                        w_len = (count - w_start).min(U32_ROWS);
+                        file_read_exact_at(
+                            file,
+                            &mut table_buf[..w_len * 4],
+                            (crc_base + w_start * 4) as u64,
+                        )?;
+                    }
+                    v.push(Some(word(&table_buf, (row - w_start) * 4)?));
+                }
+            } else {
+                let mut b4 = [0u8; 4];
+                for &(_, row) in &hits {
+                    file_read_exact_at(file, &mut b4, (crc_base + row * 4) as u64)?;
+                    v.push(Some(u32::from_be_bytes(b4)));
+                }
+            }
+            v
+        } else {
+            vec![None; hits.len()]
+        };
+
+        let off_base = crc_base + count * 4;
+        let mut raw_offsets = Vec::with_capacity(hits.len());
+        let mut large_needed: Vec<(usize, usize)> = Vec::new();
+        if dense_u32 {
+            let mut w_start = 0usize;
+            let mut w_len = 0usize;
+            for (hit_i, &(_, row)) in hits.iter().enumerate() {
+                if w_len == 0 || row < w_start || row >= w_start + w_len {
+                    w_start = row - row % U32_ROWS;
+                    w_len = (count - w_start).min(U32_ROWS);
+                    file_read_exact_at(
+                        file,
+                        &mut table_buf[..w_len * 4],
+                        (off_base + w_start * 4) as u64,
+                    )?;
+                }
+                let val = word(&table_buf, (row - w_start) * 4)?;
+                if val & LARGE == 0 {
+                    raw_offsets.push(u64::from(val));
+                } else {
+                    let pos = (val & !LARGE) as usize;
+                    if pos >= large_rows {
+                        return Err(Error::Malformed("pack index large offset index"));
+                    }
+                    raw_offsets.push(0);
+                    large_needed.push((pos, hit_i));
+                }
+            }
+        } else {
+            let mut b4 = [0u8; 4];
+            for (hit_i, &(_, row)) in hits.iter().enumerate() {
+                file_read_exact_at(file, &mut b4, (off_base + row * 4) as u64)?;
+                let val = u32::from_be_bytes(b4);
+                if val & LARGE == 0 {
+                    raw_offsets.push(u64::from(val));
+                } else {
+                    let pos = (val & !LARGE) as usize;
+                    if pos >= large_rows {
+                        return Err(Error::Malformed("pack index large offset index"));
+                    }
+                    raw_offsets.push(0);
+                    large_needed.push((pos, hit_i));
+                }
+            }
+        }
+
+        if !large_needed.is_empty() {
+            const U64_ROWS: usize = TABLE_WINDOW_BYTES / 8;
+            large_needed.sort_unstable_by_key(|&(pos, _)| pos);
+            let large_base = off_base + count * 4;
+            let dense_u64 = large_needed.len().saturating_mul(512) >= large_rows.max(1);
+            if dense_u64 {
+                if table_buf.len() < TABLE_WINDOW_BYTES {
+                    table_buf.resize(TABLE_WINDOW_BYTES, 0);
+                }
+                let mut w_start = 0usize;
+                let mut w_len = 0usize;
+                for (pos, hit_i) in large_needed {
+                    if w_len == 0 || pos < w_start || pos >= w_start + w_len {
+                        w_start = pos - pos % U64_ROWS;
+                        w_len = (large_rows - w_start).min(U64_ROWS);
+                        file_read_exact_at(
+                            file,
+                            &mut table_buf[..w_len * 8],
+                            (large_base + w_start * 8) as u64,
+                        )?;
+                    }
+                    raw_offsets[hit_i] = wide(&table_buf, (pos - w_start) * 8)?;
+                }
+            } else {
+                let mut b8 = [0u8; 8];
+                for (pos, hit_i) in large_needed {
+                    file_read_exact_at(file, &mut b8, (large_base + pos * 8) as u64)?;
+                    raw_offsets[hit_i] = u64::from_be_bytes(b8);
+                }
+            }
+        }
+
+        for ((&(idx, _), offset), crc) in hits.iter().zip(raw_offsets).zip(crcs.drain(..)) {
+            if offset < PACK_HEADER {
+                return Err(Error::Malformed("pack index offset"));
+            }
+            let mut entry = Entry::from_offset(offset, Some(sorted_ids[idx]));
+            entry.stream_crc = crc;
+            out[idx] = Some(entry);
+        }
+        Ok(out)
+    }
+
     fn offset(&mut self, row: usize) -> Result<u64, Error> {
         let start = START + self.count() * (self.pack_hash.kind().byte_len() + 4);
         let value = word(self.record(start, self.count(), 4, row)?, 0)?;
@@ -600,6 +1055,14 @@ mod tests {
             let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
             let mut budget = 4 * 1024 * 1024;
             let mut index = PointIndex::open(&anchor, name.as_bytes(), hash, &mut budget)?;
+            // A second pack can contribute IDs past the last cached row
+            // of this bucket. A narrowed empty interval is a miss.
+            let mut other = oid(255)?.as_bytes().to_vec();
+            other[width - 1] = 1;
+            let mut batch = vec![oid(17)?; 32];
+            batch.push(Oid::from_bytes(hash, &other).map_err(crate::Error::from)?);
+            let found = index.find_sorted(&batch, true)?;
+            assert!(found[0].is_some() && found[32].is_none());
             for rounds in [10, 100] {
                 for _ in 0..rounds {
                     for row in [17, 2105, 65535] {
