@@ -55,6 +55,21 @@ impl Pages {
         }))
     }
 
+    /// A large rank walk jumps between unrelated hash buckets. Hint
+    /// consecutive blocks on the same held file before those reads. No
+    /// hint supplies bytes or changes how reads report physical errors.
+    #[cfg(target_os = "linux")]
+    pub(super) fn advise(&self, range: Range<usize>) {
+        use rustix::fs::{Advice, fadvise};
+        const BLOCK: usize = PAGE * GROUP;
+        for offset in range.clone().step_by(BLOCK) {
+            let len = std::num::NonZeroU64::new(BLOCK.min(range.end - offset) as u64);
+            if fadvise(&self.file, offset as u64, len, Advice::WillNeed).is_err() {
+                break;
+            }
+        }
+    }
+
     #[inline]
     fn page(&self, index: usize, record_len: usize) -> Result<&[u8], Error> {
         let group = self.groups[index / GROUP].get_or_init(|| Group {
@@ -112,9 +127,10 @@ impl Pages {
             return Ok(bytes);
         }
         *misses += 1;
-        // BIDX and GDA2 pack many more commits into a group than CDAT
-        // and OIDL. Amortize their positional reads earlier in the walk.
-        let threshold = if record_len == 4 {
+        // Parent pairs and timestamps (8 bytes) share CDAT pages.
+        // A frontier touching both repeatedly usually visits the rest
+        // of the group. Keep scattered name probes sparse for longer.
+        let threshold = if matches!(record_len, 4 | 8) {
             GROUP / 16
         } else {
             GROUP / 8

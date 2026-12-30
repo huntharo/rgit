@@ -203,9 +203,18 @@ impl WalkLayer {
         } else {
             self.raw.word(self.fan + 4 * bucket - 4)? as usize
         };
+        // The search interval already proves bucket membership. Compare
+        // names in place and check the first byte instead of reconstructing
+        // an OID and re-reading two fanout words at every binary-search step.
+        let width = self.hash.byte_len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.id(mid)?.cmp(&id) {
+            let start = self.names + mid * width;
+            let bytes = self.raw.get(start..start + width)?;
+            if bytes[0] as usize != bucket {
+                return Err(Error::Malformed("commit-graph OIDL bucket"));
+            }
+            match bytes.as_ref().cmp(id.as_bytes()) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => return Ok(Some((self.start + mid) as u32)),
@@ -832,6 +841,24 @@ impl WalkGraph {
             base.corrected.extend(decoded.corrected);
         }
         Ok(())
+    }
+
+    /// Bound read-ahead to the name, parent and generation arrays of
+    /// ordinary-sized graphs. Bloom data and pack indexes stay demand read.
+    pub(crate) fn prepare_wide_walk(&self) {
+        #[cfg(target_os = "linux")]
+        if (32_768..=2_000_000).contains(&self.len()) {
+            for layer in &self.layers {
+                if let Storage::Paged(pages) = &layer.raw {
+                    let rows = layer.end - layer.start;
+                    pages.advise(layer.data..layer.data + rows * (layer.hash.byte_len() + 16));
+                    if let Some(at) = layer.offsets {
+                        pages.advise(at..at + rows * 4);
+                    }
+                    pages.advise(layer.names..layer.names + rows * layer.hash.byte_len());
+                }
+            }
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
