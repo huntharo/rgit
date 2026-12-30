@@ -64,6 +64,45 @@ fn branch_from_kept_index_and_untracked_stash() -> Result {
 }
 
 #[test]
+fn stash_branch_checks_converted_paths_against_the_retained_index() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(
+            root,
+            &["init", "-qb", "main", &format!("--object-format={hash}")],
+        )?;
+        git(root, &["config", "user.name", "A"])?;
+        git(root, &["config", "user.email", "a@b"])?;
+        fs::write(root.join(".gitattributes"), "*.txt text eol=crlf\n")?;
+        for path in ["f.txt", "g.txt"] {
+            fs::write(root.join(path), b"base\r\n")?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "base"])?;
+        fs::write(root.join("f.txt"), b"staged\r\n")?;
+        git(root, &["add", "f.txt"])?;
+        fs::write(root.join("g.txt"), b"work\r\n")?;
+        fs::write(root.join("u"), b"extra")?;
+        assert!(rgit(root, &["stash", "push", "-u", "-k"])?.status.success());
+        let branch = ["stash", "branch", "saved"];
+        fs::write(root.join("g.txt"), b"local\r\n")?;
+        assert!(!rgit(root, &branch)?.status.success());
+        assert_eq!(fs::read(root.join("g.txt"))?, b"local\r\n");
+        assert_eq!(git(root, &["branch", "--show-current"])?.stdout, b"main\n");
+        fs::write(root.join("g.txt"), b"base\r\n")?;
+        let result = rgit(root, &branch)?;
+        assert!(result.status.success(), "{hash}: {result:?}");
+        assert_eq!(git(root, &["show", ":f.txt"])?.stdout, b"staged\n");
+        assert_eq!(fs::read(root.join("f.txt"))?, b"staged\r\n");
+        assert_eq!(fs::read(root.join("g.txt"))?, b"work\r\n");
+        assert_eq!(fs::read(root.join("u"))?, b"extra");
+        assert!(git(root, &["stash", "list"])?.stdout.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn formatted_stash_list_walks_the_stash_reflog() -> Result {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
