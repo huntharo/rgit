@@ -296,3 +296,45 @@ separate measurement. The test symbols are indexed by issue in
 | PWR-1158 | `alternate_batch` | 8, 16, 32 groups of four requests | 16, 32, 64 packed headers and two catalog opens |
 | PWR-1159 | `repo_structure` | 32, 64, 128 directory entries | 39, 71, 135 header lookups and zero blob payload reads |
 | PWR-1160 | `mac_ere` | 8, 16, 32 files | 8, 16, 32 packed blob reads |
+
+## Wave 16 coverage
+
+Select `--only W16,syn_p0005_status` with both `--linux-repo <repository>`
+and `--synthetic-suite` to include the history, checkout, clone, sparse,
+push, refs and status cases. Use a packed history with a reachable
+commit-graph for the alternates walk. Status is a separate selector.
+The one-file push checks the receiver's tip and connectivity. The
+many-ref push checks the new ref even though stdout parity is disabled.
+A timed-out writer or failed CAS invalidates a contention sample.
+
+The following work checks run in the Rust suites. The
+[requirements ledger](../formal/spec/requirements.json) links each
+check to its test.
+
+| Input | Expected work |
+| --- | --- |
+| Depth-one filtered clone with 8, 16 or 32 extra directories | One filtered read for `tree:0`, then two for a root file lookup. The `blob:none` clone performs 11, 19 or 35 filtered reads. |
+| One file changed among 64, 128 or 256 siblings | Two aligned trees, zero existing blob checks, at most eight connectivity rows and four sender delta probes. |
+| 20, 40 or 80 directories with five files per directory | The largest status scan uses at most six times the smallest scan's metadata operations plus 64. |
+
+For the Wave 16 integration run on eight Linux CPUs, the matrix used
+generated histories of 1,000, 2,000 and 4,000 commits, with 6,250,
+12,500 and 25,000 paths changed between the checkout endpoints. The
+literal pickaxe ranges covered 300, 600 and 1,200 commits. The sparse
+fixtures used 75, 150 and 300 directories with 100 files each. Non-cone
+selection used one pattern per directory. The refs fixtures held 12,500,
+25,000 and 50,000 refs. Each contention trial ran eight writers making
+30 updates each.
+
+Status was also measured separately on 25,000, 50,000 and 100,000 files
+with a modified file, an untracked file and an ignored file. Across seven
+warm trials, median wall times were 47, 104 and 185 ms for rgit and
+24, 52 and 88 ms for Git 2.56.1. The corresponding rgit median CPU times
+were 121, 231 and 457 ms. These timings describe the fixture and host
+load. CI uses work counts for regression checks.
+
+At 50,000 reftable refs, Git 2.56.1 reported lock failures in a default
+timeout trial. With `reftable.lockTimeout=1000` explicitly set for both
+binaries, all three trials at each size completed every update and left
+the expected refs. Keep the default-timeout result separate from this
+controlled comparison.
