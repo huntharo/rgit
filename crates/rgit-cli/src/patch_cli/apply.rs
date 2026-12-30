@@ -454,7 +454,22 @@ fn publish(repo: &Repository, patches: &[FilePatch], args: &Apply, check: bool) 
                 }
                 return Ok(1);
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if args.input.verbose.is_verbose() && !args.input.quiet.is_quiet() {
+                    let mut err = crate::runner::Stderr;
+                    for patch in patches {
+                        let path = display_path(patch);
+                        err.write_all(b"Checking patch ")?;
+                        err.write_all(&path)?;
+                        err.write_all(b"...\n")?;
+                        if !check {
+                            err.write_all(b"Applied patch ")?;
+                            err.write_all(&path)?;
+                            err.write_all(b" cleanly.\n")?;
+                        }
+                    }
+                }
+            }
             Err(rgit_core::Error::Other(error))
                 if error.is::<patch_exchange::PatchMismatch>()
                     || error.is::<patch_exchange::IndexMismatch>() =>

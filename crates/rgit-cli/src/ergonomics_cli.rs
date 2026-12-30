@@ -33,8 +33,10 @@ pub(crate) struct ShowRefArgs {
     exists: Option<OsString>,
     #[arg(short = 's', long)]
     hash: bool,
-    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "auto")]
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "auto", overrides_with = "no_abbrev")]
     abbrev: Option<String>,
+    #[command(flatten)]
+    no_abbrev: crate::shared_args::NoAbbrevArg,
     #[arg(short = 'd', long)]
     dereference: bool,
     #[arg(short, long)]
@@ -128,8 +130,10 @@ pub(crate) struct LsFilesOutput {
     lowercase_tags: bool,
     #[arg(long)]
     full_name: bool,
-    #[arg(long, value_name = "N", num_args = 0..=1, require_equals = true, default_missing_value = "auto")]
+    #[arg(long, value_name = "N", num_args = 0..=1, require_equals = true, default_missing_value = "auto", overrides_with = "no_abbrev")]
     abbrev: Option<String>,
+    #[command(flatten)]
+    no_abbrev: crate::shared_args::NoAbbrevArg,
     #[arg(long)]
     eol: bool,
     #[arg(short = 'z')]
@@ -154,8 +158,10 @@ pub(crate) struct LsTreeArgs {
     object_only: bool,
     #[arg(long, group = "tree_output")]
     format: Option<String>,
-    #[arg(long, value_name = "N", num_args = 0..=1, require_equals = true)]
+    #[arg(long, value_name = "N", num_args = 0..=1, require_equals = true, overrides_with = "no_abbrev")]
     abbrev: Option<Option<usize>>,
+    #[command(flatten)]
+    no_abbrev: crate::shared_args::NoAbbrevArg,
     #[arg(long)]
     full_name: bool,
     #[arg(long)]
@@ -186,8 +192,10 @@ pub(crate) struct AddMode {
     pub intent_to_add: bool,
     #[arg(long)]
     pub no_warn_embedded_repo: bool,
-    #[arg(short, long, conflicts_with_all = ["update", "all", "force"])]
+    #[arg(short, long, overrides_with = "no_patch", conflicts_with_all = ["update", "all", "force"])]
     pub patch: bool,
+    #[command(flatten)]
+    pub no_patch: crate::shared_args::NoPatchToggleArg,
     #[arg(short, long, conflicts_with_all=["update","all","force","intent_to_add","dry_run","renormalize","chmod","resolved"])]
     pub interactive: bool,
     #[arg(short = 'u', long, conflicts_with = "all")]
@@ -310,9 +318,13 @@ fn ls_tree(
         .transpose()?;
     // Reuse the prefix lookup session across rows. A gitlink may point
     // outside the local object database, just like an unstaged diff ID.
-    let mut abbreviations = match args.abbrev {
-        None | Some(Some(0)) => None,
-        Some(length) => Some(repo.abbreviations(length.or(configured_abbrev))?),
+    let mut abbreviations = if args.no_abbrev.no_abbrev {
+        None
+    } else {
+        match args.abbrev {
+            None | Some(Some(0)) => None,
+            Some(length) => Some(repo.abbreviations(length.or(configured_abbrev))?),
+        }
     };
     let walk = repo.list_tree_with_depth(
         os_bytes(&args.revision)?,
@@ -505,7 +517,12 @@ fn ls_files(
         }
         write_entry_path(out, &relative(shown_prefix, path), args.output.nul, false)?;
     }
-    let mut listing_ids = ListingIds::new(repo, args.output.abbrev.as_deref());
+    let mut listing_ids = ListingIds::new(
+        repo,
+        (!args.output.no_abbrev.no_abbrev)
+            .then_some(args.output.abbrev.as_deref())
+            .flatten(),
+    );
     let deduplicate = args.selection.deduplicate
         && !(tagged || args.filters.stage || args.filters.unmerged || args.selection.resolve_undo);
     let mut previous = None;
@@ -791,7 +808,12 @@ fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Resu
         }
         result => result?,
     };
-    let mut listing_ids = ListingIds::new(repo, args.abbrev.as_deref());
+    let mut listing_ids = ListingIds::new(
+        repo,
+        (!args.no_abbrev.no_abbrev)
+            .then_some(args.abbrev.as_deref())
+            .flatten(),
+    );
     if !args.quiet {
         for (reference, peeled) in &refs {
             write!(out, "{}", listing_ids.format(reference.id)?)?;
@@ -891,6 +913,8 @@ struct BranchListingArgs {
     remotes: bool,
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
+    #[command(flatten)]
+    abbrev: crate::shared_args::AbbrevArgs,
     #[arg(long)]
     show_current: bool,
     #[arg(short = 'l', long)]
@@ -934,6 +958,8 @@ struct BranchActions {
     /// Edit the branch description in the configured editor.
     #[arg(long)]
     edit_description: bool,
+    #[command(flatten)]
+    dry_run: crate::shared_args::DryRunLongArg,
 }
 
 impl BranchArgs {
@@ -1034,6 +1060,35 @@ pub(crate) fn branch(
         let mut code = 0;
         for name in names {
             let name = repo.prior_branch_name(name)?;
+            if args.actions.dry_run.dry_run {
+                let prefix = if args.listing.remotes {
+                    b"refs/remotes/".as_slice()
+                } else {
+                    b"refs/heads/".as_slice()
+                };
+                let full = [prefix, name.as_slice()].concat();
+                let id = match history.resolve(rgit_core::BStr::new(&full)) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        writeln!(err, "error: {error}")?;
+                        code = 1;
+                        continue;
+                    }
+                };
+                let short = if args.listing.abbrev.no_abbrev {
+                    id.to_string()
+                } else {
+                    history.abbreviate(id)?
+                };
+                out.write_all(if args.listing.remotes {
+                    b"Would delete remote-tracking branch "
+                } else {
+                    b"Would delete branch "
+                })?;
+                out.write_all(&name)?;
+                writeln!(out, " (was {short}).")?;
+                continue;
+            }
             let deleted = if args.listing.remotes {
                 history.delete_remote_branch(
                     &name,
@@ -1053,7 +1108,11 @@ pub(crate) fn branch(
                     continue;
                 }
             };
-            let short = history.abbreviate(id)?;
+            let short = if args.listing.abbrev.no_abbrev {
+                id.to_string()
+            } else {
+                history.abbreviate(id)?
+            };
             out.write_all(if args.listing.remotes {
                 b"Deleted remote-tracking branch "
             } else {
@@ -1318,11 +1377,26 @@ fn print_branches(
             out.write_all(b" -> ")?;
             out.write_all(&target)?;
         } else if args.listing.verbose > 0 {
-            let view = match &mut abbreviations {
-                Some(view) => view,
-                None => abbreviations.insert(repo.abbreviations(None)?),
+            let hex_len = repo.object_hash().byte_len() * 2;
+            let oid_text = match args.listing.abbrev.requested(hex_len)? {
+                Some(None) => row.id.to_string(),
+                Some(Some(n)) => {
+                    let req = (n != 0).then_some(n);
+                    let view = match &mut abbreviations {
+                        Some(view) => view,
+                        None => abbreviations.insert(repo.abbreviations(req)?),
+                    };
+                    view.abbreviate(row.id)?
+                }
+                None => {
+                    let view = match &mut abbreviations {
+                        Some(view) => view,
+                        None => abbreviations.insert(repo.abbreviations(None)?),
+                    };
+                    view.abbreviate(row.id)?
+                }
             };
-            write!(out, " {} ", view.abbreviate(row.id)?)?;
+            write!(out, " {oid_text} ")?;
             if args.listing.verbose > 1
                 && let Some(path) = &row.worktree
             {
@@ -1436,8 +1510,10 @@ struct CheckoutBranchArgs {
     // Preserve an empty trailing path list, which forces revision lookup.
     #[arg(long, hide = true)]
     explicit_separator: bool,
-    #[arg(short, long, conflicts_with_all = ["checkout_mode", "force"])]
+    #[arg(short, long, overrides_with = "no_patch", conflicts_with_all = ["checkout_mode", "force"])]
     patch: bool,
+    #[command(flatten)]
+    no_patch: crate::shared_args::NoPatchToggleArg,
     #[arg(short = 'b', conflicts_with = "paths")]
     create: Option<OsString>,
     #[arg(short = 'B', conflicts_with = "paths")]

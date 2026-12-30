@@ -164,8 +164,10 @@ struct BlameDisplay {
 #[derive(Args)]
 #[group(skip)]
 struct BlameTargets {
-    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "", overrides_with = "no_abbrev")]
     abbrev: Option<String>,
+    #[command(flatten)]
+    no_abbrev: crate::shared_args::NoAbbrevArg,
     #[arg(long)]
     date: Option<String>,
     #[arg(short = 'c')]
@@ -433,9 +435,14 @@ fn blame_inner(
         };
         porcelain(&mut output, &blame, &mailmap, &display, layout)?;
     } else {
-        let abbrev = match (&args.targets.abbrev, args.display.long_rev) {
-            (_, true) => Some(Some(usize::MAX)),
-            (Some(value), false) if !value.is_empty() => {
+        let abbrev = match (
+            &args.targets.abbrev,
+            args.display.long_rev,
+            args.targets.no_abbrev.no_abbrev,
+        ) {
+            (_, true, _) => Some(Some(usize::MAX)),
+            (_, false, true) => None,
+            (Some(value), false, false) if !value.is_empty() => {
                 let digits = value.parse::<usize>().map_err(|_| "invalid --abbrev")?;
                 // --abbrev=0 selects the same full-width column as -l.
                 Some(Some(if digits == 0 { usize::MAX } else { digits }))

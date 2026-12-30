@@ -187,8 +187,8 @@ struct PackEncoding {
     use_bitmap_index: bool,
     #[arg(long, overrides_with = "use_bitmap_index")]
     no_use_bitmap_index: bool,
-    #[arg(short)]
-    quiet: bool,
+    #[command(flatten)]
+    quiet: crate::shared_args::QuietArg,
 }
 
 #[derive(Subcommand)]

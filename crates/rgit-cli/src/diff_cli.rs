@@ -412,9 +412,17 @@ struct DiffSummaries {
         short = 'p',
         short_alias = 'u',
         long = "patch",
+        overrides_with = "no_patch",
         conflicts_with = "diff_exclusive"
     )]
     patch: bool,
+    #[arg(
+        short = 's',
+        long = "no-patch",
+        overrides_with = "patch",
+        conflicts_with = "diff_exclusive"
+    )]
+    no_patch: bool,
 }
 
 impl DiffSummaries {
@@ -451,8 +459,10 @@ struct DiffOutput {
     #[arg(long, conflicts_with = "diff_exclusive")]
     raw: bool,
     #[arg(long, num_args = 0..=1, require_equals = true,
-          value_parser = crate::history_cli::abbreviation, overrides_with = "abbrev")]
+          value_parser = crate::history_cli::abbreviation, overrides_with_all = ["abbrev", "no_abbrev"])]
     abbrev: Option<usize>,
+    #[command(flatten)]
+    no_abbrev: crate::shared_args::NoAbbrevArg,
     #[arg(long)]
     full_index: bool,
     #[arg(long, group = "diff_exclusive")]
@@ -597,9 +607,10 @@ impl DiffArgs {
         // Statistics and raw rows replace the patch unless -p asks for both.
         let also_patch = (summaries || self.output.raw)
             && self.summaries.patch
+            && !self.summaries.no_patch
             && !self.output.quiet
             && !self.output.check;
-        let style = if self.output.quiet || self.output.check {
+        let style = if self.output.quiet || self.output.check || self.summaries.no_patch {
             HistoryDiff::None
         } else if summaries {
             HistoryDiff::Stat
@@ -714,8 +725,8 @@ impl DiffArgs {
                         .map(|name| DiffAlgorithm::parse(name.as_bytes()))
                         .transpose()?
                 },
-                auto_abbrev: self.output.abbrev.is_none(),
-                abbreviation: if self.output.full_index {
+                auto_abbrev: self.output.abbrev.is_none() && !self.output.no_abbrev.no_abbrev,
+                abbreviation: if self.output.full_index || self.output.no_abbrev.no_abbrev {
                     None
                 } else {
                     Some(self.output.abbrev.unwrap_or(7))
@@ -746,7 +757,11 @@ impl DiffArgs {
             );
         }
         let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
-        let mut abbrev = self.output.abbrev;
+        let mut abbrev = if self.output.no_abbrev.no_abbrev {
+            Some(repo.as_ref().map_or(64, |r| r.object_hash().byte_len() * 2))
+        } else {
+            self.output.abbrev
+        };
         if self.selection.no_index
             && let Some(raw) = crate::external_git::setting(&settings, b"core", None, b"abbrev")
                 .and_then(|s| s.entry.value.as_deref())

@@ -128,8 +128,10 @@ pub struct Describe {
     broken: Option<OsString>,
     #[arg(long)]
     long: bool,
-    #[arg(long, num_args = 0..=1, require_equals = true, value_parser = describe_abbrev)]
+    #[arg(long, num_args = 0..=1, require_equals = true, value_parser = describe_abbrev, overrides_with = "no_abbrev")]
     abbrev: Option<usize>,
+    #[command(flatten)]
+    no_abbrev: crate::shared_args::NoAbbrevArg,
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "-dirty")]
     dirty: Option<OsString>,
     #[arg(long = "match")]
@@ -198,6 +200,8 @@ struct RevListTraversal {
 #[derive(Args)]
 #[group(skip)]
 struct RevListDisplay {
+    #[command(flatten)]
+    quiet: crate::shared_args::QuietArg,
     #[arg(long)]
     count: bool,
     #[arg(long)]
@@ -227,10 +231,14 @@ pub(crate) struct ListOutput {
     #[arg(long)]
     date: Option<String>,
     #[arg(long, num_args = 0..=1, require_equals = true,
-          value_parser = crate::history_cli::abbreviation, overrides_with = "abbrev")]
+          value_parser = crate::history_cli::abbreviation, overrides_with_all = ["abbrev", "no_abbrev"])]
     abbrev: Option<usize>,
-    #[arg(long)]
+    #[command(flatten)]
+    no_abbrev: crate::shared_args::NoAbbrevArg,
+    #[arg(long, overrides_with = "no_abbrev_commit")]
     abbrev_commit: bool,
+    #[arg(long, overrides_with = "abbrev_commit")]
+    no_abbrev_commit: bool,
     #[arg(long)]
     no_commit_header: bool,
     #[arg(long = "parents")]
@@ -258,7 +266,9 @@ impl ListOutput {
         if let Some(date) = &self.date {
             argv.push(format!("--date={date}"))
         }
-        if let Some(length) = self.abbrev {
+        if self.no_abbrev.no_abbrev {
+            argv.push("--abbrev=64".into())
+        } else if let Some(length) = self.abbrev {
             argv.push(format!("--abbrev={length}"))
         }
         Ok(Some(PrettyOnly::try_parse_from(argv)?.pretty))
@@ -268,6 +278,8 @@ impl ListOutput {
 #[derive(Args)]
 #[group(skip)]
 pub struct RevListOrder {
+    #[arg(long)]
+    sparse: bool,
     #[arg(long)]
     ignore_missing: bool,
     #[arg(long)]
@@ -461,6 +473,12 @@ pub fn run(
 
         Command::MetadataQuery(MetadataQuery::Describe(args)) => {
             let repo = discover()?;
+            let full_hex = repo.object_hash().byte_len() * 2;
+            let abbrev = if args.no_abbrev.no_abbrev {
+                Some(full_hex)
+            } else {
+                args.abbrev
+            };
             let opts = DescribeOptions {
                 tags: args.tags,
                 all: args.all,
@@ -476,7 +494,7 @@ pub fn run(
                     .transpose()?
                     .map(AsRef::as_ref),
                 long: args.long,
-                abbrev: args.abbrev,
+                abbrev,
                 dirty: args
                     .dirty
                     .as_deref()
@@ -517,7 +535,7 @@ pub fn run(
                     } else if args.always {
                         let view = match &mut abbreviations {
                             Some(view) => view,
-                            None => abbreviations.insert(repo.abbreviations(args.abbrev)?),
+                            None => abbreviations.insert(repo.abbreviations(abbrev)?),
                         };
                         writeln!(out, "{}", view.abbreviate(id)?)?;
                     } else {
@@ -993,6 +1011,9 @@ fn rev_list(
         writeln!(out, "{count}")?;
         return Ok(0);
     }
+    if display.quiet.is_quiet() {
+        return Ok(0);
+    }
     let end = if scope.nul { b"\0" } else { b"\n" };
     if !display.count
         && !display.timestamp
@@ -1108,8 +1129,14 @@ fn rev_list(
         .as_ref()
         .map(|_| rgit_core::plumbing::ObjectReader::new(repo))
         .transpose()?;
-    let mut abbreviations = (format.is_some() || presentation.abbrev_commit)
-        .then(|| repo.abbreviations(presentation.abbrev))
+    let effective_abbrev = if presentation.no_abbrev.no_abbrev {
+        Some(repo.object_hash().byte_len() * 2)
+    } else {
+        presentation.abbrev
+    };
+    let mut abbreviations = (format.is_some()
+        || (presentation.abbrev_commit && !presentation.no_abbrev_commit))
+        .then(|| repo.abbreviations(effective_abbrev))
         .transpose()?;
     let mut header = Vec::new();
     let mut written = 0;
@@ -1165,7 +1192,10 @@ fn rev_list(
             .map(|view| view.abbreviate(entry.id))
             .transpose()?
             .unwrap_or_default();
-        if presentation.oneline || presentation.abbrev_commit {
+        if (presentation.oneline || presentation.abbrev_commit)
+            && !presentation.no_abbrev_commit
+            && !presentation.no_abbrev.no_abbrev
+        {
             header.extend_from_slice(short.as_bytes());
         } else {
             write!(header, "{}", entry.id)?;

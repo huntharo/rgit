@@ -35,6 +35,8 @@ pub struct UploadArgs {
 
 #[derive(Args)]
 pub struct ReceiveArgs {
+    #[command(flatten)]
+    _quiet: crate::shared_args::QuietArg,
     #[arg(long)]
     stateless_rpc: bool,
     #[arg(long, alias = "http-backend-info-refs")]

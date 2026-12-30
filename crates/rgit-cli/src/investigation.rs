@@ -131,6 +131,8 @@ pub struct ShortlogArgs {
 #[command(defer = true)]
 pub enum BundleCommand {
     Create {
+        #[command(flatten)]
+        _quiet: crate::shared_args::QuietArg,
         #[arg(long, value_name = "VERSION")]
         version: Option<u8>,
         file: PathBuf,
@@ -138,8 +140,8 @@ pub enum BundleCommand {
         revisions: Vec<OsString>,
     },
     Verify {
-        #[arg(short, long)]
-        quiet: bool,
+        #[command(flatten)]
+        quiet: crate::shared_args::QuietArg,
         file: PathBuf,
     },
     ListHeads {
@@ -162,6 +164,8 @@ enum ArchiveOutputFormat {
 
 #[derive(Args)]
 pub struct ArchiveArgs {
+    #[command(flatten)]
+    verbose: crate::shared_args::VerboseArg,
     #[arg(long)]
     remote: Option<OsString>,
     #[arg(long, requires = "remote")]
@@ -681,6 +685,31 @@ fn archive(
             worktree_attributes: args.worktree_attributes,
             user_umask: crate::STARTUP_UMASK.get().copied(),
         };
+        if args.verbose.is_verbose() {
+            let walk = repo.list_tree(
+                revision,
+                &rgit_core::TreeSelection {
+                    recursive: true,
+                    directories_only: false,
+                    include_directories: true,
+                    long: false,
+                },
+                &paths,
+            )?;
+            let mut stderr = crate::runner::Stderr;
+            if !prefix.is_empty() {
+                stderr.write_all(prefix.as_ref())?;
+                stderr.write_all(b"\n")?;
+            }
+            for row in &walk {
+                stderr.write_all(prefix.as_ref())?;
+                stderr.write_all(&row.path)?;
+                if row.kind == rgit_core::ObjectKind::Tree {
+                    stderr.write_all(b"/")?;
+                }
+                stderr.write_all(b"\n")?;
+            }
+        }
         if let Some(path) = &args.output {
             repo.archive_to_file(
                 revision,
@@ -717,6 +746,7 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
             bytes(refs)?,
         ),
         BundleCommand::Create {
+            _quiet: _,
             version,
             file,
             revisions,
@@ -735,7 +765,7 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
             let repo = Repository::discover_history(directory)?;
             let header = repo.verify_bundle(File::open(directory.join(file))?)?;
             diagnostic!("{} is okay", file.display());
-            if *quiet {
+            if quiet.is_quiet() {
                 return Ok(0);
             }
             if header.heads.len() == 1 {

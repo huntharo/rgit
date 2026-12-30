@@ -76,6 +76,7 @@ mod query_cli;
 mod ref_format;
 mod scalar_cli;
 mod server_cli;
+mod shared_args;
 mod signing_cli;
 mod sparse_cli;
 mod status_cli;
@@ -373,6 +374,8 @@ enum WorkflowCommand {
     Checkout(Box<QuietArgs<ergonomics_cli::CheckoutArgs>>),
     /// Stage paths selected by pathspecs, including globs and magic (experimental).
     Add(Box<ergonomics_cli::AddArgs>),
+    /// Stage paths selected by pathspecs (alias for add).
+    Stage(Box<ergonomics_cli::AddArgs>),
     /// Record the index as a new commit on HEAD (experimental).
     Commit(Box<CommitArgs>),
 }
@@ -463,8 +466,10 @@ struct MergeArgs {
 #[derive(Args)]
 #[group(skip)]
 struct MergeActionArgs {
-    #[arg(short, long)]
-    quiet: bool,
+    #[command(flatten)]
+    quiet: shared_args::QuietArg,
+    #[command(flatten)]
+    verbose: shared_args::VerboseArg,
     #[arg(long = "continue")]
     resume: bool,
     #[arg(long)]
@@ -530,8 +535,8 @@ struct MergeMessageArgs {
     log: Option<usize>,
     #[arg(long, overrides_with = "log")]
     no_log: bool,
-    #[arg(short = 'n', long)]
-    no_stat: bool,
+    #[command(flatten)]
+    stat: shared_args::StatToggleArgs,
     #[arg(short = 'F', long = "file", conflicts_with = "squash")]
     file: Option<PathBuf>,
     #[arg(short = 'm', long = "message", conflicts_with = "abort")]
@@ -612,6 +617,8 @@ struct SwitchArgs {
     quiet: bool,
     #[command(flatten)]
     selection: ergonomics_cli::BranchSelection,
+    #[command(flatten)]
+    recursion: submodule_cli::Recursion,
     #[arg(long, conflicts_with_all = ["create", "force_create", "detach", "orphan", "merge", "track"])]
     ignore_other_worktrees: bool,
     #[arg(long, conflicts_with_all = ["create", "detach", "orphan"])]
@@ -638,8 +645,12 @@ struct ResetArgs {
     quiet: bool,
     #[command(flatten)]
     file: PathspecFile,
-    #[arg(short, long, conflicts_with = "reset_mode")]
+    #[command(flatten)]
+    recursion: submodule_cli::Recursion,
+    #[arg(short, long, overrides_with = "no_patch", conflicts_with = "reset_mode")]
     patch: bool,
+    #[command(flatten)]
+    no_patch: shared_args::NoPatchToggleArg,
     #[arg(long)]
     soft: bool,
     #[arg(long)]
@@ -666,10 +677,41 @@ struct CommitArgs {
     options: Box<CommitOptions>,
     #[command(flatten)]
     input: Box<commit_cli::Input>,
-    #[arg(long)]
+    #[command(flatten)]
+    preview: Box<CommitPreviewArgs>,
+    #[arg(long, overrides_with = "no_allow_empty")]
     allow_empty: bool,
-    #[arg(short = 'q', long)]
-    quiet: bool,
+    #[command(flatten)]
+    quiet: shared_args::QuietArg,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CommitPreviewArgs {
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, overrides_with = "long")]
+    short: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "v1", require_equals = true)]
+    porcelain: Option<String>,
+    #[arg(long, overrides_with = "short")]
+    long: bool,
+    #[arg(long, overrides_with = "no_branch")]
+    branch: bool,
+    #[arg(long, overrides_with = "branch")]
+    no_branch: bool,
+    #[command(flatten)]
+    nul: shared_args::NulLongArg,
+    #[arg(short = 'u', long, num_args = 0..=1, default_missing_value = "all", require_equals = false)]
+    untracked_files: Option<String>,
+    #[arg(long, overrides_with = "no_ahead_behind")]
+    ahead_behind: bool,
+    #[arg(long, overrides_with = "ahead_behind")]
+    no_ahead_behind: bool,
+    #[arg(long, overrides_with = "allow_empty")]
+    no_allow_empty: bool,
+    #[arg(long, overrides_with = "no_verify")]
+    verify: bool,
 }
 
 #[derive(Args)]
@@ -681,12 +723,14 @@ struct CommitOptions {
     include: bool,
     #[arg(short = 'o', long)]
     only: bool,
-    #[arg(short = 'p', long)]
+    #[arg(short = 'p', long, overrides_with = "no_patch")]
     patch: bool,
+    #[command(flatten)]
+    no_patch: shared_args::NoPatchToggleArg,
     #[arg(long)]
     interactive: bool,
     paths: Vec<OsString>,
-    #[arg(short = 'n', long)]
+    #[arg(short = 'n', long, overrides_with = "verify")]
     no_verify: bool,
     #[command(flatten)]
     signing: signing_cli::CommitSigning,
@@ -726,8 +770,10 @@ pub(crate) struct HistoryEditArgs {
 #[derive(Args)]
 #[command(group(ArgGroup::new("rebase_recovery").args(["resume", "skip", "abort", "quit", "edit_todo"])))]
 struct RebaseArgs {
-    #[arg(short, long)]
-    quiet: bool,
+    #[command(flatten)]
+    quiet: shared_args::QuietArg,
+    #[command(flatten)]
+    verbose: shared_args::VerboseArg,
     #[arg(long)]
     no_verify: bool,
     #[command(flatten)]
@@ -810,6 +856,8 @@ struct RebaseReplay {
     autostash: bool,
     #[arg(long, conflicts_with = "rebase_recovery")]
     no_autostash: bool,
+    #[command(flatten)]
+    stat: shared_args::StatToggleArgs,
 }
 
 #[derive(Args)]
@@ -872,8 +920,8 @@ struct RebaseEmptyAndRefs {
 
 #[derive(Args)]
 struct BackfillArgs {
-    #[arg(long)]
-    no_sparse: bool,
+    #[command(flatten)]
+    sparse: shared_args::SparseToggleArgs,
     revision: Option<OsString>,
 }
 
@@ -1009,8 +1057,10 @@ struct CloneBehaviorArgs {
     #[arg(short = 'n', long)]
     no_checkout: bool,
     /// Check out only files in the root directory.
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_sparse")]
     sparse: bool,
+    #[arg(long, overrides_with = "sparse")]
+    no_sparse: bool,
     /// Copy local objects without sharing source inodes.
     #[arg(long = "no-hardlinks")]
     no_hardlinks: bool,
@@ -1029,8 +1079,10 @@ struct CloneBehaviorArgs {
 #[derive(Args)]
 #[group(skip)]
 struct CloneSelectionArgs {
-    #[arg(short = 'q', long)]
-    quiet: bool,
+    #[command(flatten)]
+    quiet: shared_args::QuietArg,
+    #[command(flatten)]
+    verbose: shared_args::VerboseArg,
     #[arg(short = 'b', long)]
     branch: Option<OsString>,
     #[arg(long)]
@@ -1151,8 +1203,10 @@ struct FetchUpdateArgs {
     no_write_fetch_head: bool,
     #[arg(long, overrides_with = "no_write_fetch_head")]
     write_fetch_head: bool,
-    #[arg(short = 'q', long)]
-    quiet: bool,
+    #[command(flatten)]
+    quiet: shared_args::QuietArg,
+    #[command(flatten)]
+    verbose: shared_args::VerboseCountArg,
     remote: Option<OsString>,
     refspecs: Vec<OsString>,
 }
@@ -1171,8 +1225,10 @@ struct PushArgs {
 struct PushPolicyArgs {
     #[arg(long)]
     progress: bool,
-    #[arg(short, long)]
-    quiet: bool,
+    #[command(flatten)]
+    quiet: shared_args::QuietArg,
+    #[command(flatten)]
+    verbose: shared_args::VerboseArg,
     /// Configure tracking for successfully pushed branches.
     #[arg(short = 'u', long)]
     set_upstream: bool,
@@ -1305,8 +1361,8 @@ enum RefsCommand {
     Verify {
         #[arg(long = "strict")]
         _strict: bool,
-        #[arg(long)]
-        verbose: bool,
+        #[command(flatten)]
+        verbose: shared_args::VerboseArg,
     },
     /// List references using the for-each-ref format engine.
     List(Box<plumbing_cli::ForEachRef>),
@@ -1395,7 +1451,9 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                     .to_str()
                     .and_then(|s| s.strip_prefix('-'))
                     .and_then(|s| s.strip_suffix(['e', 'A', 'B']))
-                    .is_some_and(|flags| flags.bytes().all(|b| b"hHPaIGnilLcFEvwopW".contains(&b))))
+                    .is_some_and(|flags| {
+                        flags.bytes().all(|b| b"hHPaIGnilLcFEvwopWqz".contains(&b))
+                    }))
         {
             global_value = true;
         } else if arg == "--" {
@@ -1558,7 +1616,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         .and_then(|short| short.split_once('C'))
                         && flags
                             .bytes()
-                            .all(|flag| b"nliLcvFEwGoPaIhHpW".contains(&flag))
+                            .all(|flag| b"nliLcvFEwGoPaIhHpWqz".contains(&flag))
                     {
                         if !flags.is_empty() {
                             args.push(format!("-{flags}").into());
@@ -2396,6 +2454,7 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
         cli.command,
         Command::Workflow(
             WorkflowCommand::Add(_)
+                | WorkflowCommand::Stage(_)
                 | WorkflowCommand::Checkout(_)
                 | WorkflowCommand::Commit(_)
                 | WorkflowCommand::Merge(_)
@@ -2433,6 +2492,7 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                 cli.command,
                 Command::Workflow(
                     WorkflowCommand::Add(_)
+                        | WorkflowCommand::Stage(_)
                         | WorkflowCommand::Commit(_)
                         | WorkflowCommand::Checkout(_)
                         | WorkflowCommand::Merge(_)
@@ -2490,7 +2550,7 @@ fn run_in_directory(
         if matches!(
             cli.command,
             Command::Core(CoreCommand::Status(_))
-                | Command::Workflow(WorkflowCommand::Add(_))
+                | Command::Workflow(WorkflowCommand::Add(_) | WorkflowCommand::Stage(_))
                 | Command::Listing(ergonomics_cli::ListingCommand::LsFiles(_))
         ) || matches!(&cli.command, Command::MetadataQuery(meta) if meta.is_check_ignore())
         {
@@ -2723,7 +2783,7 @@ fn run_command(
             }
             RefsCommand::Verify { verbose, .. } => {
                 let result = Repository::discover_scripting(&directory)
-                    .and_then(|repo| repo.verify_refs(*verbose));
+                    .and_then(|repo| repo.verify_refs(verbose.is_verbose()));
                 return match result {
                     Ok((valid, messages)) => {
                         for message in messages {
@@ -2761,7 +2821,7 @@ fn run_command(
         | Command::Workflow(WorkflowCommand::Revert(_))
         | Command::Workflow(WorkflowCommand::Rebase(_))
         | Command::Workflow(WorkflowCommand::History(_))
-        | Command::Workflow(WorkflowCommand::Add(_))
+        | Command::Workflow(WorkflowCommand::Add(_) | WorkflowCommand::Stage(_))
         | Command::Workflow(WorkflowCommand::Commit(_)) => {
             Repository::discover_integration(&directory)?
         }
@@ -2771,7 +2831,8 @@ fn run_command(
     };
     if matches!(
         cli.command,
-        Command::Core(CoreCommand::Status(_)) | Command::Workflow(WorkflowCommand::Add(_))
+        Command::Core(CoreCommand::Status(_))
+            | Command::Workflow(WorkflowCommand::Add(_) | WorkflowCommand::Stage(_))
     ) {
         repo.prepare_excludes()?;
     }
@@ -2855,11 +2916,14 @@ fn run_command(
             } = args;
             let MergeActionArgs {
                 quiet,
+                verbose,
                 resume,
                 abort,
                 squash,
                 target,
             } = action;
+            let quiet = quiet.is_quiet();
+            let _verbose = verbose.is_verbose();
             let MergeOptions {
                 progress,
                 signoff,
@@ -2878,9 +2942,11 @@ fn run_command(
                 file,
                 log,
                 no_log,
-                no_stat,
+                stat,
                 ..
             } = *message;
+            let no_stat = stat.choice() == Some(false);
+            let force_stat = stat.choice() == Some(true);
             if quit {
                 repo.quit_merge()?;
                 return Ok(0);
@@ -2959,8 +3025,8 @@ fn run_command(
                 && !squash
                 && target.len() == 1
                 && policy == rgit_core::write::MergePolicy::FastForwardOnly;
-            let show_stat =
-                show_forward && !no_stat && repo.config_bool("merge.stat")?.unwrap_or(true);
+            let show_stat = show_forward
+                && (force_stat || !no_stat && repo.config_bool("merge.stat")?.unwrap_or(true));
             let mut prepared_stat = None;
             let old = show_forward
                 .then(|| repo.resolve(BStr::new(b"HEAD")))
@@ -3183,6 +3249,14 @@ fn run_command(
                 diagnostic!("fatal: {reason}");
                 return Ok(128);
             }
+            let old_head_for_stat = if (args.replay.stat.choice() == Some(true)
+                || (args.verbose.is_verbose() && args.replay.stat.choice() != Some(false)))
+                && !args.quiet.is_quiet()
+            {
+                repo.resolve(BStr::new(b"HEAD")).ok()
+            } else {
+                None
+            };
             let action = args.recovery.action();
             let settings = if action.is_none()
                 || args.edit_todo
@@ -3356,12 +3430,41 @@ fn run_command(
                     needs_runner.then_some(&launcher as &dyn rgit_core::write::RebaseRunner),
                 )?
             };
-            if args.quiet && matches!(result, HistoryOutcome::UpToDate) {
+            if args.quiet.is_quiet() && matches!(result, HistoryOutcome::UpToDate) {
                 return Ok(0);
+            }
+            if let Some(old) = old_head_for_stat
+                && matches!(result, HistoryOutcome::Complete)
+                && let Ok(new) = repo.resolve(BStr::new(b"HEAD"))
+                && old != new
+            {
+                let filter = rgit_core::diff_options::DiffFilter::default();
+                let request = rgit_core::DiffRequest {
+                    dirstat_changes: false,
+                    relative: b"",
+                    pickaxe: Default::default(),
+                    style: rgit_core::log_show::HistoryDiff::Stat,
+                    renames: None,
+                    similarity: Default::default(),
+                    filter: &filter,
+                    order: Default::default(),
+                    content: rgit_core::diff_options::ContentDiff::default(),
+                    raw: false,
+                    check: false,
+                    submodule: rgit_core::submodule::SubmoduleFormat::Short,
+                    ignore_submodules: None,
+                    whitespace: None,
+                    combined: Default::default(),
+                };
+                if let Ok(report) =
+                    repo.diff_report(rgit_core::DiffSource::TreesById(old, new), &[], &request)
+                {
+                    let _ = pretty::diff(out, &report.diff);
+                }
             }
             return print_history(out, result, "rebase");
         }
-        Command::Workflow(WorkflowCommand::Add(args)) => {
+        Command::Workflow(WorkflowCommand::Add(args) | WorkflowCommand::Stage(args)) => {
             let ergonomics_cli::AddArgs {
                 mode,
                 options,
@@ -3373,11 +3476,13 @@ fn run_command(
                 intent_to_add,
                 no_warn_embedded_repo,
                 patch,
+                no_patch,
                 interactive,
                 update,
                 all,
                 force,
             } = mode;
+            let patch = patch && !no_patch.no_patch;
             let ergonomics_cli::AddOptions {
                 renormalize,
                 chmod,
@@ -3547,15 +3652,18 @@ fn run_command(
             let CommitArgs {
                 options,
                 input,
+                preview,
                 allow_empty,
                 quiet,
             } = *args;
+            let quiet = quiet.is_quiet();
             let CommitOptions {
                 file,
                 paths,
                 include,
                 only,
                 patch,
+                no_patch,
                 interactive,
                 signing,
                 no_verify,
@@ -3565,6 +3673,68 @@ fn run_command(
                 messages,
                 amend,
             } = *options;
+            let patch = patch && !no_patch.no_patch;
+            let allow_empty = allow_empty && !preview.no_allow_empty;
+            let no_verify = no_verify && !preview.verify;
+            if preview.dry_run
+                || preview.short
+                || preview.porcelain.is_some()
+                || preview.long
+                || preview.nul.nul
+            {
+                let mut status_argv = vec![OsString::from("rgit"), OsString::from("status")];
+                if let Some(p) = &preview.porcelain {
+                    status_argv.push(OsString::from(format!("--porcelain={p}")));
+                } else if preview.short {
+                    status_argv.push(OsString::from("--short"));
+                } else if preview.long {
+                    status_argv.push(OsString::from("--long"));
+                }
+                if preview.branch {
+                    status_argv.push(OsString::from("--branch"));
+                }
+                if preview.no_branch {
+                    status_argv.push(OsString::from("--no-branch"));
+                }
+                if preview.nul.nul {
+                    status_argv.push(OsString::from("-z"));
+                }
+                if let Some(u) = &preview.untracked_files {
+                    status_argv.push(OsString::from(format!("--untracked-files={u}")));
+                }
+                if preview.ahead_behind {
+                    status_argv.push(OsString::from("--ahead-behind"));
+                }
+                if preview.no_ahead_behind {
+                    status_argv.push(OsString::from("--no-ahead-behind"));
+                }
+                if !paths.is_empty() {
+                    status_argv.push(OsString::from("--"));
+                    status_argv.extend(paths.iter().cloned());
+                }
+                let parsed = Cli::try_parse_from(status_argv)?;
+                if let Command::Core(CoreCommand::Status(status_args)) = parsed.command {
+                    status_cli::run(
+                        *status_args,
+                        &repo,
+                        &directory,
+                        overrides,
+                        cli.options.no_advice,
+                        out,
+                    )?;
+                }
+                let report = repo.status_report(rgit_core::StatusOptions::default())?;
+                let has_staged = report
+                    .tracked
+                    .iter()
+                    .any(|t| t.stages.is_none() && t.entry.index != b' ');
+                let has_unstaged = report
+                    .tracked
+                    .iter()
+                    .any(|t| t.stages.is_none() && t.entry.worktree != b' ');
+                let has_changes = has_staged || (all && has_unstaged) || allow_empty || amend;
+                return Ok(u8::from(!has_changes));
+            }
             let conflict = if all {
                 Some("-a")
             } else if patch || interactive {
@@ -4151,6 +4321,7 @@ fn run_local(
             let SwitchArgs {
                 quiet,
                 selection,
+                recursion,
                 force_create,
                 ignore_other_worktrees,
                 merge,
@@ -4164,6 +4335,7 @@ fn run_local(
             let target = bytes(target)?.map(AsRef::as_ref);
             let mut options = selection.options(*discard_changes, *merge, true);
             options.ignore_other_worktrees = *ignore_other_worktrees;
+            options.recurse_submodules = recursion.recurse_submodules;
             let inferred;
             let request = if let Some(branch) = bytes(orphan)? {
                 if target.is_some() {
@@ -4213,10 +4385,11 @@ fn run_local(
         }
         Command::Core(CoreCommand::Reset(args)) => {
             let (revision, paths) = reset_arguments(args, directory)?;
+            let patch = args.patch && !args.no_patch.no_patch;
             let raw = args
                 .file
-                .read(directory, paths, args.patch.then_some("--patch"))?;
-            if !args.patch && !raw.is_empty() {
+                .read(directory, paths, patch.then_some("--patch"))?;
+            if !patch && !raw.is_empty() {
                 let mode = if args.soft {
                     Some("soft")
                 } else if args.hard {
@@ -4250,7 +4423,7 @@ fn run_local(
                 }
                 return Ok(Some(0));
             }
-            if args.patch {
+            if patch {
                 let repo = Repository::discover_history(directory)?;
                 let source = if revision == "HEAD" {
                     rgit_core::DiffSource::HeadToIndex
@@ -4286,6 +4459,19 @@ fn run_local(
                 ResetMode::Mixed
             };
             repo.reset(mode, os_bytes(revision)?)?;
+            if args.recursion.recurse_submodules && !matches!(mode, ResetMode::Soft) {
+                let discovered = Repository::discover_history(directory)?;
+                let options = transport_options(directory, Some(overrides))?;
+                discovered.submodule_update(
+                    &[],
+                    rgit_core::write::SubmoduleUpdate {
+                        recursive: true,
+                        mode: Some(rgit_core::submodule::ModuleUpdate::Checkout),
+                        ..Default::default()
+                    },
+                    &options,
+                )?;
+            }
             if *hard && !args.quiet {
                 let repo = Repository::discover_history(directory)?;
                 let head = repo.hook_head()?;
@@ -4984,7 +5170,7 @@ fn run_transport(
                 .unwrap_or_else(|| BStr::new(b"HEAD"));
             repo.backfill(
                 revision,
-                args.no_sparse,
+                args.sparse.no_sparse && !args.sparse.sparse,
                 &transport_options(dir, Some(overrides))?,
             )?;
             0
@@ -5012,6 +5198,7 @@ fn run_transport(
                         mirror,
                         no_checkout,
                         sparse,
+                        no_sparse,
                         no_hardlinks,
                         depth,
                         single_branch,
@@ -5022,6 +5209,7 @@ fn run_transport(
                 selection:
                     CloneSelectionArgs {
                         quiet,
+                        verbose,
                         branch,
                         filter,
                         bundle_uri,
@@ -5043,6 +5231,9 @@ fn run_transport(
                 reference_if_able,
                 dissociate,
             } = references.as_ref();
+            let quiet = quiet.is_quiet();
+            let _verbose = verbose.is_verbose();
+            let sparse = *sparse && !*no_sparse;
             let bare = *bare || *mirror;
             if *recurse_submodules && (bare || *no_checkout) {
                 return Err("--recurse-submodules requires a checked-out worktree".into());
@@ -5092,7 +5283,7 @@ fn run_transport(
                 },
                 transport::CloneMode {
                     shared: source.shared,
-                    sparse: *sparse,
+                    sparse,
                     origin: source
                         .origin
                         .as_deref()
@@ -5134,7 +5325,7 @@ fn run_transport(
                     },
                     &transport_options(&target, Some(overrides))?,
                 )? {
-                    if *quiet {
+                    if quiet {
                         continue;
                     }
                     out.write_all(b"Submodule path '")?;
@@ -5179,7 +5370,10 @@ fn run_transport(
                 filter,
                 no_write_fetch_head,
                 quiet,
+                verbose,
             } = &args.updates;
+            let quiet = quiet.is_quiet();
+            let _verbose = verbose.level();
             let repo = transport::TransportRepository::discover(dir)?;
             let exclude = cut.exclude()?;
             let mut options = server.apply(transport_options(dir, Some(overrides))?)?;
@@ -5268,7 +5462,7 @@ fn run_transport(
                 no_write_fetch_head: *no_write_fetch_head,
                 dry_run: *dry_run,
             };
-            fetch_selected(&repo, selection, fetch, &options, *porcelain, *quiet, out)?
+            fetch_selected(&repo, selection, fetch, &options, *porcelain, quiet, out)?
         }
         Command::Daily(daily::DailyCommand::Remote(args)) => match &args.command {
             Some(daily::RemoteCommand::Prune { name, dry_run }) => {
@@ -5501,6 +5695,7 @@ fn run_transport(
             let PushPolicyArgs {
                 progress,
                 quiet,
+                verbose,
                 set_upstream,
                 stdin,
                 all,
@@ -5514,6 +5709,8 @@ fn run_transport(
                 receive_pack,
                 push_options,
             } = &args.policy;
+            let quiet = quiet.is_quiet();
+            let verbose = verbose.is_verbose();
             let PushUpdateArgs {
                 remote,
                 refspecs,
@@ -5677,9 +5874,12 @@ fn run_transport(
                     if *porcelain {
                         failed |= write_push_porcelain(out, &result)?;
                     } else {
+                        if verbose && !quiet && !result.url.is_empty() {
+                            write_transport_line(out, b"Pushing to ", &result.url, b"")?;
+                        }
                         for (name, status) in result.refs {
                             match status {
-                                PushStatus::Accepted | PushStatus::UpToDate if *quiet => {}
+                                PushStatus::Accepted | PushStatus::UpToDate if quiet => {}
                                 PushStatus::Accepted | PushStatus::UpToDate if *progress => {
                                     write_transport_line(
                                         &mut crate::runner::Stderr,

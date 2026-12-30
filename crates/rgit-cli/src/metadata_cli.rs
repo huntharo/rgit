@@ -300,10 +300,12 @@ pub fn interpret_trailers(
 }
 
 #[derive(Args)]
-#[group(required = true, multiple = false)]
+#[command(group(clap::ArgGroup::new("var_target").required(true).multiple(false).args(["list", "variable"])))]
 pub struct Var {
     #[arg(short = 'l')]
     list: bool,
+    #[command(flatten)]
+    nul: crate::shared_args::NulArg,
     variable: Option<String>,
 }
 
@@ -331,6 +333,7 @@ pub fn var(
         .duration_since(UNIX_EPOCH)?
         .as_secs()
         .try_into()?;
+    let end = if args.nul.nul { b"\0".as_slice() } else { b"\n" };
     if args.list {
         for setting in &settings {
             let entry = &setting.entry;
@@ -345,13 +348,13 @@ pub fn var(
                 out.write_all(b"=")?;
                 out.write_all(value)?;
             }
-            writeln!(out)?;
+            out.write_all(end)?;
         }
         for variable in VARIABLES {
             if let Some(value) = var_value(variable, &settings, now, false)? {
                 write!(out, "{variable}=")?;
                 out.write_all(&value)?;
-                writeln!(out)?;
+                out.write_all(end)?;
             }
         }
         return Ok(0);
@@ -400,7 +403,7 @@ pub fn var(
         if !paths.is_empty() {
             for path in paths {
                 out.write_all(&crate::git_path_bytes(&path)?)?;
-                writeln!(out)?;
+                out.write_all(end)?;
             }
             return Ok(0);
         }
@@ -412,7 +415,7 @@ pub fn var(
         true,
     )? {
         out.write_all(&value)?;
-        writeln!(out)?;
+        out.write_all(end)?;
         return Ok(0);
     }
     Ok(1)

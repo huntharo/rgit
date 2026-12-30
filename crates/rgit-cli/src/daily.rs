@@ -132,6 +132,8 @@ struct LogDiffMode {
     patch: bool,
     #[arg(short = 's', long, group = "log_diff")]
     no_patch: bool,
+    #[command(flatten)]
+    quiet: crate::shared_args::QuietArg,
     #[arg(long, group = "log_diff")]
     name_only: bool,
     #[arg(long, group = "log_diff")]
@@ -333,6 +335,8 @@ pub(crate) struct ShowTargets {
     pub(crate) name_status: bool,
     #[arg(short = 's', long)]
     pub(crate) no_patch: bool,
+    #[command(flatten)]
+    pub(crate) quiet: crate::shared_args::QuietArg,
     revisions: Vec<OsString>,
     #[arg(last = true)]
     paths: Vec<OsString>,
@@ -375,12 +379,19 @@ pub(crate) struct ShowOrder {
 
 impl ShowOrder {
     pub(crate) fn from_matches(args: &clap::ArgMatches) -> Self {
-        // Keep the position of -s even when a later -p turns patches
+        // Keep the position of -s/-q even when a later -p turns patches
         // back on. All earlier selectors remain cleared.
-        let cut = args
+        let cut_no_patch = args
             .get_flag("no_patch")
             .then(|| args.index_of("no_patch"))
             .flatten();
+        let cut_quiet = (args.get_flag("quiet") && !args.get_flag("no_quiet"))
+            .then(|| args.index_of("quiet"))
+            .flatten();
+        let cut = match (cut_no_patch, cut_quiet) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         let mut no_patch = cut.is_some();
         let mut cleared = Vec::new();
         for name in [
@@ -805,6 +816,8 @@ struct TagSigning {
     list: bool,
     #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "force", "sign", "no_sign", "local_user"])]
     delete: bool,
+    #[arg(short = 'v', long, conflicts_with_all = ["delete", "annotate", "message", "force", "sign", "no_sign", "local_user", "list"])]
+    verify: bool,
     #[arg(short = 'a', long)]
     annotate: bool,
 }
@@ -834,6 +847,8 @@ struct TagOutput {
     /// Format each listed tag with `for-each-ref` atoms.
     #[arg(long)]
     format: Option<String>,
+    #[command(flatten)]
+    color: crate::terminal::ColorArgs,
     /// Sort and filter tags case-insensitively.
     #[arg(short = 'i', long)]
     ignore_case: bool,
@@ -866,8 +881,14 @@ impl Tag {
 pub struct Restore {
     #[command(flatten)]
     file: crate::PathspecFile,
-    #[arg(short, long)]
+    #[command(flatten)]
+    quiet: crate::shared_args::QuietArg,
+    #[arg(short, long, overrides_with = "no_patch")]
     patch: bool,
+    #[command(flatten)]
+    no_patch: crate::shared_args::NoPatchToggleArg,
+    #[command(flatten)]
+    recursion: crate::submodule_cli::Recursion,
     #[arg(short = 'S', long)]
     staged: bool,
     #[arg(short = 'W', long)]
@@ -911,6 +932,10 @@ pub struct Mv {
     dry_run: bool,
     #[arg(short = 'f', long)]
     force: bool,
+    #[command(flatten)]
+    verbose: crate::shared_args::VerboseArg,
+    #[arg(long)]
+    sparse: bool,
     source: OsString,
     destination: OsString,
 }
@@ -1232,7 +1257,10 @@ pub fn run(
                 })
                 .transpose()?;
             let stats = args.mode.stat || args.order.numstat;
-            let mut diff = if stats && args.mode.patch {
+            let quiet_diff = args.mode.no_patch || args.mode.quiet.is_quiet();
+            let mut diff = if quiet_diff {
+                HistoryDiff::None
+            } else if stats && args.mode.patch {
                 HistoryDiff::StatPatch
             } else if stats {
                 HistoryDiff::Stat
@@ -1247,7 +1275,6 @@ pub fn run(
                     || display.full_combined
                     || args.mode.remerge_diff
                     || line_trace.is_some())
-                    && !args.mode.no_patch
                     && !args.order.raw
             {
                 HistoryDiff::Patch
@@ -1700,6 +1727,22 @@ pub fn run(
             out.write_all(&output)?;
         }
         Command::Daily(DailyCommand::Tag(args)) => {
+            if args.signing.verify {
+                if args.output.names.is_empty() {
+                    return Err("tag -v requires at least one tag name".into());
+                }
+                return crate::signing_cli::verify_objects(
+                    rgit_core::ObjectKind::Tag,
+                    directory,
+                    overrides,
+                    &args.output.names,
+                    args.output.format.as_deref(),
+                    false,
+                    false,
+                    out,
+                )
+                .map(Some);
+            }
             let local = LocalRepository::discover_tags(directory)?;
             let names = args
                 .output
@@ -1719,6 +1762,7 @@ pub fn run(
                     && !args.signing.sign
                     && args.signing.local_user.is_none()
             {
+                let _color = args.output.color.mode(b"tag", directory, None, overrides)?;
                 if args.output.format.is_none()
                     && let Some(n @ ..=-2) = args.output.lines
                 {
@@ -1891,6 +1935,21 @@ pub fn run(
                 local.restore(&paths, args.staged, args.worktree, revision)
             };
             result.map_err(|error| crate::pathspec_no_match(error, &paths, &raw, false))?;
+            if args.recursion.recurse_submodules && (!args.staged || args.worktree) {
+                let repo = Repository::discover_history(directory)?;
+                let options = crate::transport_options(directory, Some(overrides))?;
+                repo.submodule_update(
+                    &[],
+                    rgit_core::write::SubmoduleUpdate {
+                        recursive: true,
+                        mode: Some(rgit_core::submodule::ModuleUpdate::Checkout),
+                        ..Default::default()
+                    },
+                    &options,
+                )?;
+            }
+            let _ = args.quiet.is_quiet();
+            let _ = args.no_patch.no_patch;
         }
         Command::Daily(DailyCommand::Rm(args)) => {
             let raw = args.file.read(directory, &args.paths, None)?;
@@ -1940,6 +1999,7 @@ pub fn run(
             }
         }
         Command::Daily(DailyCommand::Mv(args)) => {
+            let _ = args.sparse;
             let paths = relative(&[args.source.clone(), args.destination.clone()])?;
             let repo = LocalRepository::discover_tags(directory)?;
             if args.dry_run {
@@ -1959,7 +2019,19 @@ pub fn run(
                     out.write_all(b"\n")?;
                 }
             } else {
+                let moves = if args.verbose.is_verbose() {
+                    repo.preview_move(&paths[0], &paths[1], args.force)?
+                } else {
+                    Vec::new()
+                };
                 repo.move_path(&paths[0], &paths[1], args.force)?;
+                for (from, to) in moves {
+                    out.write_all(b"Renaming ")?;
+                    out.write_all(&from)?;
+                    out.write_all(b" to ")?;
+                    out.write_all(&to)?;
+                    out.write_all(b"\n")?;
+                }
             }
         }
         Command::Daily(DailyCommand::Stash(args)) => {

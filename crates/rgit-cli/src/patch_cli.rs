@@ -98,6 +98,10 @@ struct ApplyInput {
     inaccurate_eof: bool,
     #[arg(long, alias = "allow-binary-replacement")]
     binary: bool,
+    #[command(flatten)]
+    quiet: crate::shared_args::QuietArg,
+    #[command(flatten)]
+    verbose: crate::shared_args::VerboseArg,
 }
 
 #[derive(Args)]
@@ -160,6 +164,8 @@ pub struct FormatPatch {
 #[derive(Args)]
 #[group(skip)]
 struct FormatPatchOutput {
+    #[command(flatten)]
+    quiet: crate::shared_args::QuietArg,
     #[arg(short = 'o', long = "output-directory", conflicts_with = "stdout")]
     output: Option<PathBuf>,
     #[arg(long)]
@@ -728,12 +734,14 @@ fn format_patch(
         fs::create_dir_all(&target)?;
         for (name, bytes) in messages {
             publish_interchange_file(&target.join(&name), &bytes)?;
-            if let Some(dir) = args.output.output.as_ref() {
-                let raw = os_bytes(dir.as_os_str())?;
-                out.write_all(raw)?;
-                out.write_all(output_dir_separator(raw, cfg!(windows)))?;
+            if !args.output.quiet.is_quiet() {
+                if let Some(dir) = args.output.output.as_ref() {
+                    let raw = os_bytes(dir.as_os_str())?;
+                    out.write_all(raw)?;
+                    out.write_all(output_dir_separator(raw, cfg!(windows)))?;
+                }
+                writeln!(out, "{name}")?;
             }
-            writeln!(out, "{name}")?;
         }
     }
     Ok(())

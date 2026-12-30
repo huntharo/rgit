@@ -47,7 +47,7 @@ pub(super) fn configure(
                 "--no-ff" => policy = NoFastForward,
                 "--no-commit" => no_commit = true,
                 "--commit" => no_commit = false,
-                "--no-stat" => {}
+                "--no-stat" | "--stat" => {}
                 "--log" => log = Some(20),
                 "--no-log" => log = Some(0),
                 "-X" => options.push(
