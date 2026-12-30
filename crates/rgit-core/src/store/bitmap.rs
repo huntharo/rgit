@@ -293,7 +293,11 @@ pub(crate) fn encode(
             _ => {
                 #[cfg(test)]
                 BITMAP_ROW_LOADS.with(|work| work.set(work.get() + 1));
-                let object = read.read(id)?;
+                let object = match read.read(id) {
+                    Ok(object) => object,
+                    Err(Error::MissingObject(_)) => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
                 loaded = crate::transport::object_links(checksum.kind(), &object)
                     .map_err(|err| crate::Error::Other(Box::new(err)))?;
                 (object.kind, loaded.as_slice())
@@ -324,7 +328,11 @@ pub(crate) fn encode(
     }
     let mut selected = BTreeSet::new();
     for root in roots {
-        let (commit, _) = read.peel(*root, None)?;
+        let (commit, _) = match read.peel(*root, None) {
+            Ok(peeled) => peeled,
+            Err(Error::MissingObject(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         if let Ok(row) = layout.ids.binary_search(&commit)
             && types[0].has(inverse[row])
         {

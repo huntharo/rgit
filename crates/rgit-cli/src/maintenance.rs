@@ -103,8 +103,11 @@ struct RepackScope {
     dry_run: bool,
     #[arg(long)]
     filter: Option<String>,
-    #[arg(short)]
+    #[arg(short = 'a')]
     all: bool,
+    /// Repack all objects into a new pack while preserving unreachable objects.
+    #[arg(short = 'A', conflicts_with = "geometric")]
+    all_unpack_unreachable: bool,
     #[arg(long, conflicts_with = "geometric")]
     cruft: bool,
     #[arg(long, value_name = "approxidate", requires = "cruft")]
@@ -517,10 +520,11 @@ fn run_action(
     let code = match action {
         MaintenanceCommand::PackRefs(args) => args.run(repo, directory, overrides)?,
         MaintenanceCommand::Repack(args) => {
+            let all = args.scope.all || args.scope.all_unpack_unreachable;
             if args.scope.dry_run || args.scope.drop_filtered || args.scope.filter.is_some() {
                 if !args.scope.drop_filtered
                     || !args.scope.dry_run
-                    || !args.scope.all
+                    || !all
                     || args.scope.geometric.is_some()
                 {
                     return Err("filtered repack requires -a --drop-filtered --dry-run".into());
@@ -559,7 +563,7 @@ fn run_action(
                 .map(|b| AsRef::<[u8]>::as_ref(&b).to_vec())
                 .collect();
             let options = RepackOptions {
-                all: args.scope.all,
+                all,
                 delete: args.scope.delete,
                 write_midx: args.output.write_midx,
                 write_bitmap: args.output.write_bitmap,
