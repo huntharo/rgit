@@ -29,6 +29,7 @@ use crate::{
 };
 
 mod line_trace;
+mod literal;
 mod nodes;
 mod walker;
 
@@ -2574,7 +2575,30 @@ impl Repository {
         // the diff filters neither extend the count nor see newer paths.
         let hold = walk.reverse && (options.follow || pickaxe.is_some());
         let mut held = Vec::new();
-        let mut replayed = false;
+        let preselected = if !limited
+            && !options.follow
+            && !options.graph
+            && !walk.first_parent
+            && !walk.reverse
+            && walk.max_count.is_none()
+            && !options.filters.selective(walk)
+            && walk.skip == 0
+            && options.diff == HistoryDiff::None
+            && !options.show_trees
+            && !crate::diff::failpoint_active()
+            && let Some(needle) = options.pickaxe
+            && let Some(HistoryPickaxe {
+                change: ChangeFilter::Count(search),
+                separate: false,
+            }) = pickaxe
+            && matches!(search.pattern, Occurrences::Literal(_))
+        {
+            held = literal::select(&mut walker, options, search, needle)?;
+            true
+        } else {
+            false
+        };
+        let mut replayed = preselected;
 
         while entries.len() < limit {
             let next = if replayed || held.len() == limit {
@@ -2702,7 +2726,8 @@ impl Repository {
                     None => None,
                 };
                 let changes = &mut walker.changes;
-                let mut pair = if (!merge || walk.first_parent)
+                let mut pair = if !preselected
+                    && (!merge || walk.first_parent)
                     && (options.diff != HistoryDiff::None || pickaxe.is_some() || options.follow)
                 {
                     if let Some(step) = &step {
@@ -2747,6 +2772,7 @@ impl Repository {
                     step.apply(&mut pair, &mut detected);
                 }
                 let matched = match pickaxe.as_mut() {
+                    _ if preselected => true,
                     Some(pickaxe) => pickaxe.select(
                         changes,
                         &mut pair,
