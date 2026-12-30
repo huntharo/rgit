@@ -1279,10 +1279,12 @@ match one. With `-w`, rgit
 always tests the longest match from each start. C Git also leaves that to the
 platform library, and on macOS it can miss a longest match of a group with a
 bounded repetition such as `(.){1,3}`.
-Escapes whose meaning depends on the platform regex library (`\w`, `\s`,
-`\b`, `\<`, `\>`, `\d`, backreferences and other backslash-letter or digit
-escapes) are refused with exit 128 in basic and extended patterns, including
-`log --grep`, instead of matching a literal letter. With `-A`, `-B`, `-C` or
+Basic and extended patterns refuse platform-dependent escapes such as
+`\b`, `\<`, `\>` and backreferences with exit 128. Outside macOS, extended
+patterns accept `\w`, `\W`, `\s` and `\S` as ASCII classes and treat `\d`
+and `\D` as literal letters. On macOS these six escapes also return 128.
+Use `[[:space:]]` and `[[:digit:]]` for portable whitespace and digit
+classes. With `-A`, `-B`, `-C` or
 `--break`, C Git 2.56 can omit or reorder binary-match notices; rgit reports
 each matching binary file once in path order.
 

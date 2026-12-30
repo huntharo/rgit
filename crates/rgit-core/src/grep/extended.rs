@@ -92,6 +92,9 @@ impl Parser<'_> {
                     let (&escaped, rest) = self.input.split_first().ok_or_else(invalid)?;
                     self.input = rest;
                     let atom = match escaped {
+                        // macOS Git does not use GNU ERE escape semantics.
+                        // Let platform_escape refuse these ambiguous forms there.
+                        #[cfg(not(target_os = "macos"))]
                         b's' | b'S' | b'w' | b'W' => {
                             let negate = escaped.is_ascii_uppercase();
                             let space = escaped.eq_ignore_ascii_case(&b's');
@@ -107,6 +110,7 @@ impl Parser<'_> {
                         }
                         // POSIX ERE as used by Git on Linux treats these
                         // as escaped literals. Digit classes use [[:digit:]].
+                        #[cfg(not(target_os = "macos"))]
                         b'd' | b'D' => Atom::Byte(self.normalize(escaped)),
                         _ if platform_escape(escaped) => return Err(invalid()),
                         _ => Atom::Byte(self.normalize(escaped)),

@@ -40,8 +40,18 @@ fn extended_punctuation_and_large_counted_alternatives() -> Result {
     std::fs::write(root.join("sample"), data)?;
     git(root, &["add", "sample"])?;
     git(root, &["commit", "-qm", "sample"])?;
-    for expr in [pattern, r"[\+]", r"\-", r"[\+=]{2}"] {
+    let portable = pattern.replace(r"\s", "[[:space:]]");
+    for expr in [portable.as_str(), r"[\+]", r"\-", r"[\+=]{2}"] {
         same(root, &["grep", "-E", expr, "HEAD"])?;
+    }
+    if cfg!(target_os = "macos") {
+        for expr in [pattern, r"\s", r"\S", r"\w", r"\W", r"\d", r"\D"] {
+            let result = crate::support::rgit(root, &["grep", "-E", expr, "HEAD"])?;
+            assert_eq!(result.status.code(), Some(128), "{expr}: {result:?}");
+            assert!(result.stdout.is_empty(), "{expr}: {result:?}");
+        }
+    } else {
+        same(root, &["grep", "-E", pattern, "HEAD"])?;
     }
     Ok(())
 }
