@@ -618,6 +618,67 @@ pub(super) fn index_layout(
     Ok((count, ((len - min) / 8) as usize))
 }
 
+/// Inventory only. Never use these unauthenticated counts or membership
+/// probes for object reads, verification or pruning.
+pub(crate) fn count_index(
+    dir: &Anchor,
+    name: &[u8],
+    hash: HashKind,
+    loose: &mut std::collections::BTreeSet<Oid>,
+) -> Result<(usize, usize, u64), Error> {
+    let (mut file, meta) = dir.open_read(name)?;
+    let mut header = [0; 8 + FANOUT_SIZE];
+    file.read_exact(&mut header)?;
+    let width = hash.byte_len();
+    let (fanout, start, stride) = if header.starts_with(b"\xfftOc") {
+        match word(&header, 4)? {
+            2 => {
+                index_layout(&header, hash, meta.len)?;
+            }
+            3 => {}
+            _ => return Err(Error::Unsupported("pack index version")),
+        }
+        (&header[8..], header.len(), width)
+    } else {
+        // v1 interleaves each name with its preceding four-byte offset.
+        (&header[..FANOUT_SIZE], FANOUT_SIZE + 4, width + 4)
+    };
+    let count = object_count(fanout)?;
+    if !fanout.as_chunks::<4>().0.is_sorted() || meta.len < (start + stride * count + width) as u64
+    {
+        return Err(Error::Malformed("pack index layout"));
+    }
+    // Only probe buckets for actual loose copies. Remove matches so an
+    // object duplicated in several packs is counted just once.
+    let mut duplicates = Vec::new();
+    let mut key = [0; 32];
+    for id in &*loose {
+        let bucket = usize::from(id.as_bytes()[0]);
+        let mut low = if bucket == 0 {
+            0
+        } else {
+            word(fanout, (bucket - 1) * 4)? as usize
+        };
+        let mut high = word(fanout, bucket * 4)? as usize;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            file_read_exact_at(&mut file, &mut key[..width], (start + mid * stride) as u64)?;
+            match key[..width].cmp(id.as_bytes()) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+                std::cmp::Ordering::Equal => {
+                    duplicates.push(*id);
+                    break;
+                }
+            }
+        }
+    }
+    for id in &duplicates {
+        loose.remove(id);
+    }
+    Ok((count, duplicates.len(), meta.len))
+}
+
 /// Check the v2 layout on the same anchored handle before allocating the
 /// full index. The caller still authenticates the complete bytes.
 pub(crate) fn read_index(

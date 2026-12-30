@@ -426,7 +426,11 @@ pub(crate) fn run(
                 let written = if args.incremental && !args.no_incremental {
                     repository()?.write_multi_pack_index_incremental(&opts)?
                 } else {
-                    repository()?.write_multi_pack_index_with(&opts)?
+                    let Some(bitmap) = repository()?.write_multi_pack_index_report(&opts)? else {
+                        diagnostic!("error: no pack files to index.");
+                        return Ok(Some(255));
+                    };
+                    bitmap
                 };
                 if args.bitmap && !args.no_bitmap && !written {
                     diagnostic!(
