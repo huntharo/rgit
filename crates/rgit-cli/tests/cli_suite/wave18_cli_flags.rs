@@ -1017,3 +1017,64 @@ fn w18_f2_thin_subcommands_and_unknown_option_exit_129() -> Result {
 
     Ok(())
 }
+
+#[test]
+fn pull_append_integrates_the_configured_branch_not_the_last_fetch_record() -> Result {
+    let source = make_basic_repo()?;
+    let root = source.path();
+    let clients = tempdir()?;
+    let client = clients.path().join("client");
+    git(
+        clients.path(),
+        &["clone", "-q", root.to_str().ok_or("utf8")?, "client"],
+    )?;
+    git(root, &["checkout", "-qb", "zzz"])?;
+    fs::write(root.join("other"), "unrelated tip")?;
+    git(root, &["add", "other"])?;
+    commit_at(root, "other", 1_700_000_200)?;
+    git(root, &["checkout", "-q", "main"])?;
+    fs::write(root.join("wanted"), "main tip")?;
+    git(root, &["add", "wanted"])?;
+    commit_at(root, "wanted", 1_700_000_300)?;
+    rgit_sub_ok(&client, &["pull", "--ff-only", "--append"])?;
+    assert_eq!(
+        git(&client, &["rev-parse", "HEAD"])?.stdout,
+        git(root, &["rev-parse", "main"])?.stdout
+    );
+    assert!(!client.join("other").exists());
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pull_reports_an_interrupted_autostash_pop_and_retains_the_entry() -> Result {
+    let source = make_basic_repo()?;
+    let root = source.path();
+    let clients = tempdir()?;
+    let client = clients.path().join("client");
+    git(
+        clients.path(),
+        &["clone", "-q", root.to_str().ok_or("utf8")?, "client"],
+    )?;
+    fs::write(root.join("new"), "upstream")?;
+    git(root, &["add", "new"])?;
+    commit_at(root, "new", 1_700_000_300)?;
+    fs::write(client.join("a.txt"), "local edit")?;
+    let result = Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .current_dir(&client)
+        .args(["pull", "--ff-only", "--autostash"])
+        .env("GIT_CONFIG_GLOBAL", client.join("no-global-config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("RGIT_FAILPOINT", "stash.pop-before-drop:error")
+        .output()?;
+    crate::lifecycle_support::crash::expect_injected(&result, "stash.pop-before-drop")?;
+    assert_eq!(fs::read(client.join("a.txt"))?, b"local edit");
+    assert_eq!(fs::read(client.join("new"))?, b"upstream");
+    assert_eq!(
+        git(&client, &["show", "stash@{0}:a.txt"])?.stdout,
+        b"local edit"
+    );
+    Ok(())
+}

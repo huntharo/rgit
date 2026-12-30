@@ -529,6 +529,37 @@ impl Repository {
         history.start().map(|_| ())
     }
 
+    pub(crate) fn with_merge_autostash(
+        &self,
+        request: &CommitRequest,
+        merge: impl FnOnce() -> Result<HistoryOutcome, Error>,
+    ) -> Result<HistoryOutcome, Error> {
+        let local = LocalRepository::from_store(crate::store::Repository::discover_transport(
+            self.work_dir()
+                .ok_or(Error::UnsupportedCapability("pull requires a worktree"))?,
+        )?)?;
+        let head = local.head()?;
+        let before = local.head_oid(&head)?;
+        let saved = local.save_stash(
+            Some(b"autostash"),
+            super::StashFiles::Tracked,
+            false,
+            &request.author,
+            &request.committer,
+            &[],
+        )?;
+        local.check_head(&head, before)?;
+        let result = merge();
+        // A stopped integration owns the worktree. Keep the stash for manual
+        // recovery. Otherwise restore only our entry, never a concurrent push.
+        if let Some((id, _)) = saved
+            && local.git.lstat(JOURNAL)?.is_none()
+        {
+            local.apply_checked_stash(0, true, false, Some(id))?;
+        }
+        result
+    }
+
     pub(crate) fn integration_branch(&self) -> Result<Option<Vec<u8>>, Error> {
         let dir = self.work_dir().ok_or(Error::UnsupportedCapability(
             "integration requires a worktree",
