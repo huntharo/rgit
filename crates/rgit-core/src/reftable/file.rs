@@ -63,6 +63,24 @@ struct BlockInfo {
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Table, Error> {
+    decode_with(bytes, None)
+}
+
+pub(super) type LogKeys = BTreeMap<Vec<u8>, bool>;
+
+/// Validate all sections without building an owned record for every
+/// unrelated ref or log. Keep only keys needed to retire existing logs.
+pub(super) fn validate(bytes: &[u8], names: &BTreeSet<&[u8]>) -> Result<LogKeys, Error> {
+    let mut keys = LogKeys::new();
+    decode_with(bytes, Some((names, &mut keys)))?;
+    Ok(keys)
+}
+
+fn decode_with(
+    bytes: &[u8],
+    mut scan: Option<(&BTreeSet<&[u8]>, &mut LogKeys)>,
+) -> Result<Table, Error> {
+    let mut previous_key = Vec::new();
     let (header, sections, end) = Sections::decode(bytes)?;
     let data = &bytes[..end];
     let header_size = header.version.header_size();
@@ -96,13 +114,16 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Table, Error> {
         if section < last_section {
             return Err(FormatError::Position.into());
         }
+        if section != last_section {
+            previous_key.clear();
+        }
         last_section = section;
-        let (entries, next) = if kind == BlockKind::Log {
+        let inflated;
+        let (raw, next) = if kind == BlockKind::Log {
+            first_log.get_or_insert(position);
             let (raw, consumed) = inflate(&data[offset..leader + 4], &data[leader + 4..], length)?;
-            (
-                Block::decode(&raw, header, offset == 0)?.into_entries(),
-                leader + 4 + consumed,
-            )
+            inflated = raw;
+            (inflated.as_slice(), leader + 4 + consumed)
         } else {
             if matches!(kind, BlockKind::Ref | BlockKind::Object)
                 && header.block_size != 0
@@ -112,49 +133,74 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Table, Error> {
             }
             let next = offset + length;
             let raw = data.get(offset..next).ok_or(FormatError::Truncated)?;
-            (
-                Block::decode(raw, header, offset == 0)?.into_entries(),
-                next,
-            )
+            (raw, next)
         };
-        let first = &entries.first().ok_or(FormatError::Truncated)?.key;
-        let last_key = entries.last().ok_or(FormatError::Truncated)?.key.clone();
-        match section {
-            Section::Ref => append_ordered(&mut table.refs, entries)?,
-            Section::Log => {
-                first_log.get_or_insert(position);
-                append_ordered(&mut table.logs, entries)?;
-            }
-            Section::Object => {
-                first_object.get_or_insert(position);
-                if last_object_key.as_slice() >= first.as_slice() || entries.iter().any(|entry| {
-                    entry.key.len() != usize::from(sections.object_id_len)
-                    || !matches!(&entry.record, Record::Object(positions) if positions.iter().all(|p| blocks.get(p).is_some_and(|block| block.section == Section::Ref)))
-                }) {
-                    return Err(FormatError::Position.into());
-                }
-                last_object_key.clone_from(&last_key);
-            }
-            index @ (Section::RefIndex | Section::ObjectIndex | Section::LogIndex) => {
-                let mut previous = None;
-                for Entry { key, record } in entries {
-                    let Record::Index(child) = record else {
-                        return Err(FormatError::BlockType.into());
+        if let Some((names, keys)) = &mut scan
+            && matches!(section, Section::Ref | Section::Log)
+        {
+            super::scan::validate_records(
+                raw,
+                header,
+                prelude,
+                section == Section::Log,
+                &mut previous_key,
+                names,
+                keys,
+            )?;
+            blocks.insert(
+                position,
+                BlockInfo {
+                    section,
+                    last_key: previous_key.clone(),
+                },
+            );
+        } else {
+            let entries = Block::decode(raw, header, offset == 0)?.into_entries();
+            let first = &entries.first().ok_or(FormatError::Truncated)?.key;
+            let last_key = entries.last().ok_or(FormatError::Truncated)?.key.clone();
+            match section {
+                Section::Ref => append_ordered(&mut table.refs, entries)?,
+                Section::Log => append_ordered(&mut table.logs, entries)?,
+                Section::Object => {
+                    first_object.get_or_insert(position);
+                    let invalid = |entry: &Entry| {
+                        let Record::Object(positions) = &entry.record else {
+                            return true;
+                        };
+                        entry.key.len() != usize::from(sections.object_id_len)
+                            || !positions.iter().all(|p| {
+                                blocks
+                                    .get(p)
+                                    .is_some_and(|block| block.section == Section::Ref)
+                            })
                     };
-                    if previous.is_some_and(|p| p >= child)
-                        || !blocks.get(&child).is_some_and(|block| {
-                            (block.section == index || block.section == index.leaf())
-                                && block.last_key == key
-                        })
-                        || !indexed.insert(child)
+                    if last_object_key.as_slice() >= first.as_slice() || entries.iter().any(invalid)
                     {
                         return Err(FormatError::Position.into());
                     }
-                    previous = Some(child);
+                    last_object_key.clone_from(&last_key);
+                }
+                index @ (Section::RefIndex | Section::ObjectIndex | Section::LogIndex) => {
+                    let mut previous = None;
+                    for Entry { key, record } in entries {
+                        let Record::Index(child) = record else {
+                            return Err(FormatError::BlockType.into());
+                        };
+                        if previous.is_some_and(|p| p >= child)
+                            || !blocks.get(&child).is_some_and(|block| {
+                                (block.section == index || block.section == index.leaf())
+                                    && block.last_key == key
+                            })
+                            || !indexed.insert(child)
+                        {
+                            return Err(FormatError::Position.into());
+                        }
+                        previous = Some(child);
+                    }
                 }
             }
+            blocks.insert(position, BlockInfo { section, last_key });
         }
-        blocks.insert(position, BlockInfo { section, last_key });
         if data.get(next) == Some(&0) {
             if header.block_size == 0 || matches!(kind, BlockKind::Log) {
                 return Err(FormatError::Position.into());

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bstr::ByteSlice;
 use rgit_kernel::oid::{HashKind, Oid};
@@ -267,7 +267,8 @@ impl Repository {
             }
             _ => None,
         };
-        if let Some(stack) = self.inner.transport_reftable()? {
+        if let Some(mut stack) = self.inner.transport_reftable()? {
+            stack.set_lock_timeout(self.inner.reftable_timeout()?);
             self.edit_table(
                 &anchors,
                 &stack,
@@ -335,8 +336,7 @@ impl Repository {
             create_ref_dirs(root, name)?;
             let guard = self.inner.lock_ref(root, name)?;
             create_ref_dirs(root, &path)?;
-            let log_guard =
-                LockFile::acquire_at(root, &path, crate::fsx::FsyncComponent::Reference)?;
+            let log_guard = LockFile::acquire_ref(root, &path, self.inner.files_ref_timeout()?)?;
             guard.confirm_ownership()?;
             log_guard.confirm_ownership()?;
             failpoint("reflog-write.before-append")?;
@@ -413,178 +413,177 @@ impl Repository {
         let mut checked_commits = HashSet::new();
         let mut peeled_cache: HashMap<ObjectId, Oid> = HashMap::new();
 
-        // Fast path for unlinked, case-sensitive stacks with no existing logs:
-        // look up only referenced keys and D/F prefixes via RefTables instead
-        // of fully decoding and merging every layer three times.
+        // Keep point reads, D/F checks and publication on one locked view.
         if !self.inner.settings().ignore_case && !stack.is_linked() {
-            let (observed_list, tables) = stack.ref_tables_with_list().map_err(boxed)?;
-            if !tables.has_logs() {
-                tables.validate_for_update().map_err(boxed)?;
-                let mut ref_cache: HashMap<Vec<u8>, Option<RefValue>> = HashMap::new();
-                let mut lookup_ref = |name: &[u8]| -> Result<Option<RefValue>, Error> {
-                    if let Some(cached) = ref_cache.get(name) {
-                        return Ok(cached.clone());
-                    }
-                    let found = tables
-                        .find(name)
+            let requested = edits
+                .iter()
+                .map(|e| e.edit.name.as_slice())
+                .chain([HEAD])
+                .collect::<BTreeSet<_>>();
+            let observed = stack.ref_tables_with_list().map_err(boxed)?;
+            let mut script = stack.lock_script(observed, &requested).map_err(boxed)?;
+            let tables = &script.tables;
+            let mut ref_cache: HashMap<Vec<u8>, Option<RefValue>> = HashMap::new();
+            let mut lookup_ref = |name: &[u8]| -> Result<Option<RefValue>, Error> {
+                if let Some(cached) = ref_cache.get(name) {
+                    return Ok(cached.clone());
+                }
+                let found = tables
+                    .find(name)
+                    .map_err(boxed)?
+                    .map(crate::reftable::scan::Found::into_ref_value);
+                ref_cache.insert(name.to_vec(), found.clone());
+                Ok(found)
+            };
+            let Normalized {
+                edits,
+                head: head_target,
+                links,
+                names,
+            } = normalize(edits, |name| {
+                Ok(match lookup_ref(name)? {
+                    Some(RefValue::Symbolic(target)) => Some(target),
+                    _ => None,
+                })
+            })?;
+            check_name_availability(
+                &names.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                &mut lookup_ref,
+                |lookup, name| Ok(lookup(name)?.is_some().then_some(false)),
+                |_, dir| {
+                    Ok(tables
+                        .first_live_under(dir)
                         .map_err(boxed)?
-                        .map(crate::reftable::scan::Found::into_ref_value);
-                    ref_cache.insert(name.to_vec(), found.clone());
-                    Ok(found)
+                        .map(|found| (found, false)))
+                },
+            )?;
+            let existing_logs = tables
+                .log_names(&mut script.logs, &names, &requested)
+                .map_err(boxed)?;
+            let pinned = expected_head.is_some();
+            if expected_head.is_some_and(|name| name != head_target.as_deref().unwrap_or(HEAD)) {
+                return Err(Error::UnsupportedCapability(
+                    "HEAD changed during mailbox replay",
+                ));
+            }
+            let mut changes = Vec::with_capacity(edits.len());
+            let mut checks: Vec<_> = links
+                .into_iter()
+                .map(|(name, target)| (name, Some(RefValue::Symbolic(target))))
+                .collect();
+            let mut logs = Vec::new();
+            let mut peel = None;
+            for (name, edit) in &edits {
+                let expected = lookup_ref(name)?;
+                let actual = match &expected {
+                    Some(RefValue::Direct(id) | RefValue::Peeled(id, _)) => {
+                        Some(rgit_kernel::oid::Oid::from_bytes(self.object_hash(), id)?.into())
+                    }
+                    Some(RefValue::Symbolic(_)) | Some(RefValue::Deletion) | None => None,
                 };
-                let Normalized {
-                    edits,
-                    head: head_target,
-                    links,
-                    names,
-                } = normalize(edits, |name| {
-                    Ok(match lookup_ref(name)? {
-                        Some(RefValue::Symbolic(target)) => Some(target),
-                        _ => None,
-                    })
-                })?;
-                check_name_availability(
-                    &names.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-                    &mut lookup_ref,
-                    |lookup, name| Ok(lookup(name)?.is_some().then_some(false)),
-                    |_, dir| {
-                        Ok(tables
-                            .first_live_under(dir)
-                            .map_err(boxed)?
-                            .map(|found| (found, false)))
-                    },
-                )?;
-                let pinned = expected_head.is_some();
-                if expected_head.is_some_and(|name| name != head_target.as_deref().unwrap_or(HEAD))
-                {
-                    return Err(Error::UnsupportedCapability(
-                        "HEAD changed during mailbox replay",
+                let target = match &expected {
+                    Some(RefValue::Symbolic(target)) => Some(target.as_slice()),
+                    _ => None,
+                };
+                if target.is_some() && !edit.no_deref && edit.symbolic.is_none() {
+                    return Err(symbolic_conflict(name));
+                }
+                edit.validate_current(name, actual, target)?;
+                self.check_branch_target(anchors, name, edit.edit.action, &mut checked_commits)?;
+                let value = if let Some(target) = edit.new_target() {
+                    RefValue::Symbolic(target.to_vec())
+                } else {
+                    match edit.edit.action {
+                        RefAction::Set(new) => {
+                            let peeled = if let Some(&cached) = peeled_cache.get(&new) {
+                                cached
+                            } else {
+                                let reader = match &mut peel {
+                                    Some(reader) => reader,
+                                    slot => slot.insert(crate::store::odb::ReadSession::new(
+                                        if self.inner.no_table_replacements(tables)? {
+                                            self.inner.raw_object_database()?
+                                        } else {
+                                            self.inner.object_database()?
+                                        },
+                                    )),
+                                };
+                                let p = reader.peel(new.oid(), None)?.0;
+                                peeled_cache.insert(new, p);
+                                p
+                            };
+                            if peeled == new.oid() {
+                                RefValue::Direct(new.as_bytes().to_vec())
+                            } else {
+                                RefValue::Peeled(
+                                    new.as_bytes().to_vec(),
+                                    peeled.as_bytes().to_vec(),
+                                )
+                            }
+                        }
+                        RefAction::Delete => RefValue::Deletion,
+                        RefAction::Verify => {
+                            checks.push((name.clone(), expected));
+                            continue;
+                        }
+                    }
+                };
+                if let Some((old, new)) = self.edit_reflog_ids(name, edit, actual, target)? {
+                    if synced_oids.insert(new) {
+                        self.sync_loose_object(anchors, new)?;
+                    }
+                    for log_name in std::iter::once(name.as_slice())
+                        .chain((head_target.as_ref() == Some(name)).then_some(HEAD))
+                    {
+                        if edit.create_reflog
+                            || existing_logs.contains(log_name)
+                            || should_log(logging, log_name)
+                        {
+                            let sig = &log.committer;
+                            let offset = sig.offset_minutes;
+                            logs.push(LogChange {
+                                name: log_name.to_vec(),
+                                value: Some(LogUpdate {
+                                    old: old.as_bytes().to_vec(),
+                                    new: new.as_bytes().to_vec(),
+                                    name: sig.name.clone(),
+                                    email: sig.email.clone(),
+                                    seconds: u64::try_from(sig.seconds).map_err(boxed)?,
+                                    offset_hhmm: (offset / 60 * 100 + offset % 60) as i16,
+                                    message: log.message.clone(),
+                                }),
+                            });
+                        }
+                    }
+                }
+                changes.push(Change {
+                    name: name.clone(),
+                    expected,
+                    value,
+                });
+            }
+            if let Some(target) = head_target
+                && (edits.contains_key(&target) || pinned)
+            {
+                checks.push((HEAD.to_vec(), lookup_ref(HEAD)?));
+            }
+            let mut decision = None;
+            let publish = || {
+                failpoint("update-ref.prepared")?;
+                decision = Some(decide());
+                if !matches!(&decision, Some(Ok(true))) {
+                    return Err(crate::reftable::Error::Filesystem(
+                        Error::UnsupportedCapability("reference batch cancelled"),
                     ));
                 }
-                let mut changes = Vec::with_capacity(edits.len());
-                let mut checks: Vec<_> = links
-                    .into_iter()
-                    .map(|(name, target)| (name, Some(RefValue::Symbolic(target))))
-                    .collect();
-                let mut logs = Vec::new();
-                let mut peel = None;
-                for (name, edit) in &edits {
-                    let expected = lookup_ref(name)?;
-                    let actual = match &expected {
-                        Some(RefValue::Direct(id) | RefValue::Peeled(id, _)) => {
-                            Some(rgit_kernel::oid::Oid::from_bytes(self.object_hash(), id)?.into())
-                        }
-                        Some(RefValue::Symbolic(_)) | Some(RefValue::Deletion) | None => None,
-                    };
-                    let target = match &expected {
-                        Some(RefValue::Symbolic(target)) => Some(target.as_slice()),
-                        _ => None,
-                    };
-                    if target.is_some() && !edit.no_deref && edit.symbolic.is_none() {
-                        return Err(symbolic_conflict(name));
-                    }
-                    edit.validate_current(name, actual, target)?;
-                    self.check_branch_target(
-                        anchors,
-                        name,
-                        edit.edit.action,
-                        &mut checked_commits,
-                    )?;
-                    let value = if let Some(target) = edit.new_target() {
-                        RefValue::Symbolic(target.to_vec())
-                    } else {
-                        match edit.edit.action {
-                            RefAction::Set(new) => {
-                                let peeled = if let Some(&cached) = peeled_cache.get(&new) {
-                                    cached
-                                } else {
-                                    let reader = match &mut peel {
-                                        Some(reader) => reader,
-                                        slot => slot.insert(crate::store::odb::ReadSession::new(
-                                            self.inner.object_database()?,
-                                        )),
-                                    };
-                                    let p = reader.peel(new.oid(), None)?.0;
-                                    peeled_cache.insert(new, p);
-                                    p
-                                };
-                                if peeled == new.oid() {
-                                    RefValue::Direct(new.as_bytes().to_vec())
-                                } else {
-                                    RefValue::Peeled(
-                                        new.as_bytes().to_vec(),
-                                        peeled.as_bytes().to_vec(),
-                                    )
-                                }
-                            }
-                            RefAction::Delete => RefValue::Deletion,
-                            RefAction::Verify => {
-                                checks.push((name.clone(), expected));
-                                continue;
-                            }
-                        }
-                    };
-                    if let Some((old, new)) = self.edit_reflog_ids(name, edit, actual, target)? {
-                        if synced_oids.insert(new) {
-                            self.sync_loose_object(anchors, new)?;
-                        }
-                        for log_name in std::iter::once(name.as_slice())
-                            .chain((head_target.as_ref() == Some(name)).then_some(HEAD))
-                        {
-                            if edit.create_reflog || should_log(logging, log_name) {
-                                let sig = &log.committer;
-                                let offset = sig.offset_minutes;
-                                logs.push(LogChange {
-                                    name: log_name.to_vec(),
-                                    value: Some(LogUpdate {
-                                        old: old.as_bytes().to_vec(),
-                                        new: new.as_bytes().to_vec(),
-                                        name: sig.name.clone(),
-                                        email: sig.email.clone(),
-                                        seconds: u64::try_from(sig.seconds).map_err(boxed)?,
-                                        offset_hhmm: (offset / 60 * 100 + offset % 60) as i16,
-                                        message: log.message.clone(),
-                                    }),
-                                });
-                            }
-                        }
-                    }
-                    changes.push(Change {
-                        name: name.clone(),
-                        expected,
-                        value,
-                    });
-                }
-                if let Some(target) = head_target
-                    && (edits.contains_key(&target) || pinned)
-                {
-                    checks.push((HEAD.to_vec(), lookup_ref(HEAD)?));
-                }
-                let mut decision = None;
-                let publish = || {
-                    failpoint("update-ref.prepared")?;
-                    decision = Some(decide());
-                    if !matches!(&decision, Some(Ok(true))) {
-                        return Err(crate::reftable::Error::Filesystem(
-                            Error::UnsupportedCapability("reference batch cancelled"),
-                        ));
-                    }
-                    Ok(())
-                };
-                let result = stack.update_scripting_observed(
-                    &observed_list,
-                    &tables,
-                    &changes,
-                    &logs,
-                    &checks,
-                    publish,
-                );
-                return match decision {
-                    Some(Ok(false)) => Ok(false),
-                    Some(Err(error)) => Err(error),
-                    Some(Ok(true)) | None => result.map(|_| true).map_err(boxed),
-                };
-            }
+                Ok(())
+            };
+            let result = stack.update_scripting_observed(script, &changes, &logs, &checks, publish);
+            return match decision {
+                Some(Ok(false)) => Ok(false),
+                Some(Err(error)) => Err(error),
+                Some(Ok(true)) | None => result.map(|_| true).map_err(boxed),
+            };
         }
 
         let mut existing = BTreeMap::new();
@@ -903,7 +902,7 @@ impl Repository {
             dirs.resolve_log_parent(name)?;
         }
         let dirs = dirs;
-        let ref_lock_timeout = self.files_ref_lock_timeout()?;
+        let ref_lock_timeout = self.inner.files_ref_timeout()?;
 
         let mut staged = Vec::with_capacity(edits.len());
         let mut head_lock = Some(head_lock);
@@ -968,10 +967,11 @@ impl Repository {
             };
             let log_lock = if edit.delete() && previous_log.is_some() {
                 let log_anchor = log_parent.ok_or(Error::Injected("missing log parent anchor"))?;
-                Some(LockFile::acquire_pooled(
+                Some(lock_leaf_with_timeout(
                     root(name),
                     &join(b"logs", name),
                     log_anchor,
+                    ref_lock_timeout,
                 )?)
             } else {
                 None
@@ -1127,32 +1127,6 @@ impl Repository {
         }
         Ok(true)
     }
-
-    fn files_ref_lock_timeout(&self) -> Result<Duration, Error> {
-        let timeout = match self
-            .inner
-            .worktree_config()
-            .and_then(|config| config.get(b"core", None, b"filesreflocktimeout"))
-            .or_else(|| {
-                self.inner
-                    .config()
-                    .get(b"core", None, b"filesreflocktimeout")
-            }) {
-            Some(entry) => entry
-                .value
-                .as_deref()
-                .and_then(crate::store::config::integer)
-                .and_then(|v| i32::try_from(v).ok())
-                .filter(|&v| v >= -1)
-                .ok_or(crate::store::Error::Malformed("ref lock timeout"))?,
-            None => 100,
-        };
-        Ok(if timeout == -1 {
-            Duration::MAX
-        } else {
-            Duration::from_millis(timeout as u64)
-        })
-    }
 }
 
 fn is_per_worktree_ref(name: &[u8]) -> bool {
@@ -1168,21 +1142,7 @@ fn lock_leaf_with_timeout<'a>(
     parent: &'a Anchor,
     limit: Duration,
 ) -> Result<LockFile<'a>, Error> {
-    let start = Instant::now();
-    let mut delay = Duration::from_millis(1);
-    loop {
-        match LockFile::acquire_pooled(root, name, parent) {
-            Err(error @ Error::Locked(_)) => {
-                let remaining = limit.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    return Err(error);
-                }
-                std::thread::sleep(delay.min(remaining));
-                delay = (delay * 2).min(Duration::from_millis(32));
-            }
-            result => return result,
-        }
-    }
+    super::lock::retry_on_lock_contention(limit, || LockFile::acquire_pooled(root, name, parent))
 }
 
 const PACKED_FILE_LIMIT: usize = 64 * 1024 * 1024;

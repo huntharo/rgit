@@ -1284,7 +1284,8 @@ impl Repository {
             expected: expected_id(edit.expected),
             actual,
         };
-        if let Some(stack) = reftable {
+        if let Some(mut stack) = reftable {
+            stack.set_lock_timeout(self.inner.reftable_timeout()?);
             use crate::reftable::{Change, Record, RefValue};
             let mut refs = BTreeMap::new();
             let mut table_logs = Vec::new();
@@ -1513,10 +1514,10 @@ impl Repository {
                         deletes.insert(name);
                         if log_meta.is_some() {
                             super::branch::preflight_path(anchor, &log)?;
-                            Some(LockFile::acquire_at(
+                            Some(LockFile::acquire_ref(
                                 anchor,
                                 &log,
-                                crate::fsx::FsyncComponent::Reference,
+                                self.inner.files_ref_timeout()?,
                             )?)
                         } else {
                             None

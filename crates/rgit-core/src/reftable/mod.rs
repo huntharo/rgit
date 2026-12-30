@@ -119,6 +119,7 @@ pub struct LogChange {
 }
 
 pub struct Stack {
+    lock_timeout: std::time::Duration,
     local: Option<Box<Stack>>,
     git: Anchor,
     hash: Hash,
@@ -138,10 +139,18 @@ struct Plan<'a> {
 }
 
 impl Stack {
+    pub(crate) fn set_lock_timeout(&mut self, timeout: std::time::Duration) {
+        self.lock_timeout = timeout;
+        if let Some(local) = &mut self.local {
+            local.lock_timeout = timeout;
+        }
+    }
+
     pub fn open(git_dir: &Path, hash: Hash) -> Result<Self, Error> {
         let git = Anchor::open(git_dir, Root::GitDir)?;
         git.sub(DIR)?;
         Ok(Self {
+            lock_timeout: std::time::Duration::from_secs(1),
             git,
             hash,
             local: None,
@@ -151,6 +160,7 @@ impl Stack {
     pub(crate) fn open_at(root: &Anchor, hash: Hash) -> Result<Self, Error> {
         root.sub(DIR)?;
         Ok(Self {
+            lock_timeout: std::time::Duration::from_secs(1),
             git: root.clone(),
             hash,
             local: None,
@@ -258,24 +268,24 @@ impl Stack {
             .map(drop)
     }
 
-    /// Fast scripting publication for an unlinked, case-sensitive stack with no
-    /// existing logs whose `observed_tables` were already verified against
-    /// `observed_list` (including D/F availability). Under `tables.list.lock`,
-    /// verifies `tables.list` has not changed, appends the delta table without
-    /// re-decoding unaffected layers (decoding only the compacted suffix if
-    /// geometric compaction triggers), runs `before_publish`, re-verifies
-    /// `tables.list`, and publishes.
+    /// Publish a validated, locked scripting snapshot. Only the geometric
+    /// suffix needs owned records. A deleted log is masked by its exact
+    /// old keys, never by rewriting unrelated layers.
     pub(crate) fn update_scripting_observed(
         &self,
-        observed_list: &[u8],
-        observed_tables: &scan::RefTables,
+        script: scan::Script<'_>,
         changes: &[Change],
         logs: &[LogChange],
         checks: &[(Vec<u8>, Option<RefValue>)],
         before_publish: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
         debug_assert!(self.local.is_none());
-        debug_assert!(!observed_tables.has_logs());
+        let scan::Script {
+            tables: observed_tables,
+            list: observed_list,
+            lock,
+            logs: prior_logs,
+        } = script;
         let dir = self.git.sub(DIR)?;
         for (name, expected) in checks {
             validate_name(name)?;
@@ -317,7 +327,26 @@ impl Stack {
                     },
                 );
             }
-            let log_entries = prepare_logs(logs, next_update)?;
+            let mut log_entries = prepare_logs(logs, next_update)?;
+            for (key, live) in prior_logs {
+                if live
+                    && refs.get(split_log_key(&key)?.0).is_some_and(|entry| {
+                        matches!(
+                            entry.record,
+                            Record::Ref {
+                                value: RefValue::Deletion,
+                                ..
+                            }
+                        )
+                    })
+                {
+                    log_entries.push(Entry {
+                        key,
+                        record: Record::Log(None),
+                    });
+                }
+            }
+            log_entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
             Some(Table {
                 header: Header::unaligned(self.hash, next_update, next_update),
                 refs: refs.into_values().collect(),
@@ -326,11 +355,6 @@ impl Stack {
         };
 
         let mut delta_bytes = table.as_ref().map(file::encode).transpose()?;
-        let lock = self.lock(&dir)?;
-        if read(&dir, LIST)? != observed_list {
-            drop(lock);
-            return self.update_scripting(changes, logs, checks, false, before_publish);
-        }
         check_lock(&dir, &lock)?;
         let Some(table) = table else {
             before_publish()?;
@@ -455,7 +479,7 @@ impl Stack {
             .last()
             .map_or(Some(1), |layer| layer.table.header.max.checked_add(1))
             .ok_or(FormatError::UpdateRange)?;
-        let table = self.prepare(&current, changes, logs, update)?;
+        let mut table = self.prepare(&current, changes, logs, update)?;
         // Every update keeps the resulting name space free of file/directory
         // overlaps; scripting batches also fold case as the caller decides.
         check_namespaces(&current, changes, scripting.unwrap_or(false))?;
@@ -469,40 +493,30 @@ impl Stack {
         } else {
             BTreeSet::new()
         };
-        let mut discard_logs = false;
-        for layer in &layers {
-            for entry in &layer.table.logs {
-                if !delete_names.is_empty() && delete_names.contains(split_log_key(&entry.key)?.0) {
-                    discard_logs = true;
-                    break;
+        if !delete_names.is_empty() {
+            // A linked or case-folded transaction already has owned rows.
+            // Mask the same live keys as the point-read scripting path.
+            let mut keys = BTreeSet::new();
+            for layer in &layers {
+                for entry in &layer.table.logs {
+                    if delete_names.contains(split_log_key(&entry.key)?.0) {
+                        match entry.record {
+                            Record::Log(Some(_)) => {
+                                keys.insert(entry.key.as_slice());
+                            }
+                            Record::Log(None) => {
+                                keys.remove(entry.key.as_slice());
+                            }
+                            _ => return Err(FormatError::BlockType.into()),
+                        }
+                    }
                 }
             }
-            if discard_logs {
-                break;
-            }
-        }
-        if discard_logs {
-            let _inputs = lock_layers(dir, &layers)?;
-            let tables = layers
-                .iter()
-                .map(|layer| &layer.table)
-                .chain(std::iter::once(&table))
-                .collect::<Vec<_>>();
-            let mut compacted = merge(&tables)?.ok_or(Error::InvalidBatch)?;
-            let mut retained = Vec::new();
-            for entry in compacted.logs {
-                if !delete_names.contains(split_log_key(&entry.key)?.0) {
-                    retained.push(entry);
-                }
-            }
-            compacted.logs = retained;
-            let bytes = file::encode(&compacted)?;
-            return Ok(Some(Plan {
-                prefix: Vec::new(),
-                header: compacted.header,
-                bytes,
-                _inputs,
+            table.logs.extend(keys.into_iter().map(|key| Entry {
+                key: key.to_vec(),
+                record: Record::Log(None),
             }));
+            table.logs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         }
         let mut bytes = file::encode(&table)?;
         let mut sizes: Vec<_> = layers.iter().map(|layer| layer.size).collect();
@@ -677,9 +691,7 @@ impl Stack {
     }
 
     fn lock(&self, dir: &Anchor) -> Result<LockFile<'_>, Error> {
-        let lock = retry_io(|| {
-            LockFile::acquire_at(&self.git, REL_LIST, crate::fsx::FsyncComponent::Reference)
-        })?;
+        let lock = retry_io(|| LockFile::acquire_ref(&self.git, REL_LIST, self.lock_timeout))?;
         check_lock(dir, &lock)?;
         Ok(lock)
     }

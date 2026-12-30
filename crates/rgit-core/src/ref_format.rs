@@ -1317,7 +1317,35 @@ impl Repository {
                 let literal = |pattern: &Vec<u8>| literal_prefix(pattern).to_vec();
                 query.patterns.iter().map(literal).collect()
             });
-        let refs = RefView::open_for(&self.inner, prefixes)?;
+        let ordered = matches!(
+            query.sort,
+            [] | [SortKey {
+                atom: Atom {
+                    field: Field::RefName(Name::Full),
+                    deref: false,
+                    ..
+                },
+                descending: false,
+                version: false,
+            }]
+        );
+        let limit = query.count.filter(|&n| {
+            n > 0
+                && ordered
+                && matches!(query.source, RefSource::All)
+                && !query.ignore_case
+                && !query.include_root
+                && !shortens
+                && query.patterns.is_empty()
+                && query.exclude.is_empty()
+                && query.start_after.is_none()
+                && query.points_at.is_empty()
+                && query.contains.is_empty()
+                && query.no_contains.is_empty()
+                && query.merged.is_empty()
+                && query.no_merged.is_empty()
+        });
+        let refs = RefView::open_limited(&self.inner, prefixes, limit)?;
         let mut symrefs = BTreeMap::new();
         let references = if matches!(query.source, RefSource::All) {
             let (listed, defects) = refs.list(query.include_root, &mut symrefs)?;
@@ -1362,7 +1390,12 @@ impl Repository {
             )?;
         }
         let common = self.common_anchor()?;
-        let mut objects = InspectionObjects::new(self, &common)?;
+        let open = || InspectionObjects::new(self, &common);
+        let mut objects = if refs.no_table_replacements()? {
+            crate::replace::without_objects(open)?
+        } else {
+            open()?
+        };
         let mut headers = IdMap::default();
         let hash = self.object_hash();
 

@@ -114,10 +114,31 @@ fn supersedes(next: &Table, ours: &Table) -> bool {
             Some(Record::Ref { update, .. }) if *update > old.max => true,
             record => record == Some(&entry.record),
         })
-        && ours
-            .logs
-            .iter()
-            .all(|entry| lookup(&next.logs, entry) == Some(&entry.record))
+        && ours.logs.iter().all(|entry| {
+            let record = lookup(&next.logs, entry);
+            if record == Some(&entry.record) {
+                return true;
+            }
+            // Deleting a ref writes a tombstone for each live log key.
+            // A concurrent compaction can replace a log from our input
+            // suffix before we observe the rename. Require that exact
+            // tombstone AND a strictly newer update of the same ref.
+            if !matches!(entry.record, Record::Log(Some(_)))
+                || !matches!(record, Some(Record::Log(None)))
+            {
+                return false;
+            }
+            let Ok((name, _)) = super::split_log_key(&entry.key) else {
+                return false;
+            };
+            let Ok(i) = next
+                .refs
+                .binary_search_by(|other| other.key.as_slice().cmp(name))
+            else {
+                return false;
+            };
+            matches!(next.refs[i].record,Record::Ref{update,..} if update>old.max)
+        })
 }
 
 fn lookup<'a>(entries: &'a [Entry], entry: &Entry) -> Option<&'a Record> {
@@ -274,6 +295,48 @@ mod tests {
                 !supersedes(&next, &ours),
                 "empty publication has no record evidence"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compacted_log_deletion_needs_both_the_tombstone_and_a_newer_ref() -> Result<(), Error> {
+        for hash in [Hash::Sha1, Hash::Sha256] {
+            let mut ours = table(hash, 2, 3, 3);
+            ours.logs.push(Entry {
+                key: log_key(b"refs/heads/main", 2)?,
+                record: Record::Log(Some(super::super::LogUpdate {
+                    old: vec![1; hash.width()],
+                    new: vec![2; hash.width()],
+                    name: b"name".to_vec(),
+                    email: b"email".to_vec(),
+                    seconds: 1,
+                    offset_hhmm: 0,
+                    message: vec![],
+                })),
+            });
+            let mut next = table(hash, 1, 4, 4);
+            assert!(!supersedes(&next, &ours));
+            next.logs.push(Entry {
+                key: ours.logs[0].key.clone(),
+                record: Record::Log(None),
+            });
+            assert!(supersedes(&next, &ours));
+            next.refs[0].record = Record::Ref {
+                update: 4,
+                value: RefValue::Deletion,
+            };
+            assert!(supersedes(&next, &ours));
+            next.refs.clone_from(&ours.refs);
+            assert!(!supersedes(&next, &ours));
+            next.refs.push(Entry {
+                key: b"refs/heads/other".to_vec(),
+                record: Record::Ref {
+                    update: 4,
+                    value: RefValue::Deletion,
+                },
+            });
+            assert!(!supersedes(&next, &ours));
         }
         Ok(())
     }
