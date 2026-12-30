@@ -452,10 +452,11 @@ impl Repository {
             });
         }
         let ctx = MergeContext::open(self, &common, VirtualOptions::default())?;
-        let ([base, left, right], label, virtual_blobs) = if let Some(root) = single {
-            let trees = merge_snapshots(self, &mut objects, [root, left, right])?;
+        let ([base, left, right], known_trees, label, virtual_blobs) = if let Some(root) = single {
+            let (trees, known) = merge_snapshots(self, &mut objects, [root, left, right])?;
             (
                 trees,
+                known,
                 bases[0].to_string().as_bytes()[..7].to_vec(),
                 Pending::new(),
             )
@@ -468,6 +469,7 @@ impl Repository {
                     snapshot(self, &mut objects, left)?,
                     snapshot(self, &mut objects, right)?,
                 ],
+                BTreeSet::new(),
                 label,
                 blobs,
             )
@@ -482,43 +484,39 @@ impl Repository {
             depth: 0,
         };
         let plan = self.plan_merge(&mut objects, &ctx, inputs, virtual_blobs)?;
-        let mut checked = BTreeSet::new();
-        let mut checked_dirs = BTreeSet::new();
         let files = plan
             .tree
             .iter()
             .map(|(path, leaf)| (path.as_slice(), leaf.mode, leaf.oid.into()))
             .collect::<Vec<_>>();
-        let trees = Self::plan_trees(self.object_hash(), &files)?;
-        for &(_, mode, id) in &files {
-            let expected = match mode {
-                0o160000 => continue,
-                DIRECTORY if checked_dirs.insert(id) => ObjectKind::Tree,
-                DIRECTORY => continue,
-                _ if checked.insert(id) && !plan.blobs.contains_key(&id) => ObjectKind::Blob,
-                _ => continue,
-            };
-            let (actual, _) = objects.header(id)?;
-            if actual != expected {
-                return Err(Error::UnexpectedKind { expected, actual });
-            }
+        let mut trees = Self::plan_trees(self.object_hash(), &files)?;
+        if !known_trees.is_empty() {
+            trees.objects.retain(|(id, _)| !known_trees.contains(id));
         }
         // Intermediate blobs stay virtual unless the output tree or a
         // reported conflict stage actually names them.
-        checked.extend(plan.conflicts.values().flat_map(|stages| {
-            [stages.base, stages.ours, stages.theirs]
-                .into_iter()
-                .flatten()
-                .filter(|leaf| leaf.mode != 0o160000)
-                .map(|leaf| ObjectId::from(leaf.oid))
-        }));
-        self.install_prepared(
-            &common,
-            plan.blobs
-                .iter()
-                .filter(|(id, _)| checked.contains(*id))
-                .map(|(&id, data)| (id, ObjectKind::Blob, data.as_slice())),
-        )?;
+        let mut needed_blobs = BTreeSet::new();
+        if !plan.blobs.is_empty() {
+            for &(_, mode, id) in &files {
+                if mode != 0o160000 && mode != DIRECTORY && plan.blobs.contains_key(&id) {
+                    needed_blobs.insert(id);
+                }
+            }
+            needed_blobs.extend(plan.conflicts.values().flat_map(|stages| {
+                [stages.base, stages.ours, stages.theirs]
+                    .into_iter()
+                    .flatten()
+                    .filter(|leaf| leaf.mode != 0o160000)
+                    .map(|leaf| ObjectId::from(leaf.oid))
+            }));
+            self.install_prepared(
+                &common,
+                plan.blobs
+                    .iter()
+                    .filter(|(id, _)| needed_blobs.contains(*id))
+                    .map(|(&id, data)| (id, ObjectKind::Blob, data.as_slice())),
+            )?;
+        }
         self.write_planned_trees(&common, &trees)?;
         Ok(MergeTree {
             id: trees.root,
@@ -586,17 +584,36 @@ impl Repository {
                 |entry| pending_blob(objects, &blobs, entry.id),
             )?;
         }
-        let mut attribute_files = BTreeMap::new();
-        for (path, leaf) in &left {
-            if path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
-                && matches!(leaf.mode, 0o100644 | 0o100755)
-            {
-                let data = pending_blob(objects, &blobs, leaf.oid.into())?;
-                if data.len() > 8 * 1024 * 1024 {
-                    return Err(WorkflowError::Limit("merge attributes").into());
+        // Load `.gitattributes` blobs lazily only if a 3-way blob merge runs.
+        let attr_entries: Vec<(Vec<u8>, ObjectId)> = left
+            .iter()
+            .filter(|(path, leaf)| {
+                path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
+                    && matches!(leaf.mode, 0o100644 | 0o100755)
+            })
+            .map(|(path, leaf)| (path.clone(), leaf.oid.into()))
+            .collect();
+        let mut attribute_files: Option<BTreeMap<Vec<u8>, Vec<u8>>> = None;
+        fn load_attrs<'a>(
+            cache: &'a mut Option<BTreeMap<Vec<u8>, Vec<u8>>>,
+            attr_entries: &[(Vec<u8>, ObjectId)],
+            objects: &mut InspectionObjects,
+            blobs: &Pending,
+        ) -> Result<&'a BTreeMap<Vec<u8>, Vec<u8>>, Error> {
+            if cache.is_none() {
+                let mut map = BTreeMap::new();
+                for (path, id) in attr_entries {
+                    let data = pending_blob(objects, blobs, *id)?;
+                    if data.len() > 8 * 1024 * 1024 {
+                        return Err(WorkflowError::Limit("merge attributes").into());
+                    }
+                    map.insert(path.clone(), data);
                 }
-                attribute_files.insert(path.clone(), data);
+                *cache = Some(map);
             }
+            cache
+                .as_ref()
+                .ok_or(Error::Injected("missing merge attributes"))
         }
         let labels = [ours.as_ref(), theirs.as_ref()];
         let mut virtual_bytes: usize = blobs.values().map(Vec::len).sum();
@@ -619,8 +636,10 @@ impl Repository {
                     let mut old = old?.unwrap_or_default();
                     let mut ours_bytes = ours_bytes?.unwrap_or_default();
                     let mut theirs_bytes = theirs_bytes?.unwrap_or_default();
+                    let attr_map =
+                        load_attrs(&mut attribute_files, &attr_entries, objects, &blobs)?;
                     let attrs = attributes::from_snapshot(attr_path, false, info, |name| {
-                        attribute_files.get(name).map(Vec::as_slice)
+                        attr_map.get(name).map(Vec::as_slice)
                     })?;
                     if let Some(config) = ctx.conversion {
                         renormalize_blobs(
@@ -759,8 +778,10 @@ impl Repository {
                     let mut old = old?.unwrap_or_default();
                     let mut left = left?.unwrap_or_default();
                     let mut right = right?.unwrap_or_default();
+                    let attr_map =
+                        load_attrs(&mut attribute_files, &attr_entries, objects, &plan.blobs)?;
                     let attrs = attributes::from_snapshot(path, false, info, |name| {
-                        attribute_files.get(name).map(Vec::as_slice)
+                        attr_map.get(name).map(Vec::as_slice)
                     })?;
                     if let Some(config) = ctx.conversion {
                         renormalize_blobs(config, &attrs, [&mut old, &mut left, &mut right])?;
@@ -1547,13 +1568,18 @@ fn merge_snapshots(
     repo: &Repository,
     objects: &mut InspectionObjects,
     roots: [ObjectId; 3],
-) -> Result<[Tree; 3], Error> {
+) -> Result<([Tree; 3], BTreeSet<ObjectId>), Error> {
     let mut trees = [Tree::new(), Tree::new(), Tree::new()];
+    let mut known_trees = BTreeSet::new();
     let mut pending = vec![(Vec::new(), roots.map(Some), 0)];
-    let mut deferred = Vec::new();
-    let mut need_pairs = false;
+    let mut left_only = Vec::new();
+    let mut right_only = Vec::new();
+    let mut both_same = Vec::new();
+    let mut need_left = false;
+    let mut need_right = false;
     let mut shared_deletion = false;
-    let mut possible_destination = false;
+    let mut left_has_add = false;
+    let mut right_has_add = false;
     let mut visited = 0u64;
     loop {
         while let Some((dir, ids, depth)) = pending.pop() {
@@ -1570,6 +1596,7 @@ fn merge_snapshots(
                         actual,
                     });
                 }
+                known_trees.insert(id);
                 for entry in crate::inspection::decode_tree(&data, repo.object_hash())? {
                     visited += 1;
                     if visited > u64::from(u32::MAX) {
@@ -1594,20 +1621,39 @@ fn merge_snapshots(
                 });
                 let directory = subtrees.iter().any(Option::is_some);
                 let file = entries.iter().flatten().any(|e| e.mode != DIRECTORY);
-                // A removal matters to rename detection only if the other
-                // side also changed the source or added under an emptied
-                // directory. A shared edit can hide a shared deletion.
+                // Track rename necessity directionally: a left-side rename only
+                // matters if right modified/deleted a path left removed, if both
+                // sides added at the same path, if D/F occurred, or if a shared
+                // deletion can pair with an addition on left.
                 if old.is_some() && old != a && old != b {
                     if a == b {
-                        shared_deletion |= directory || a.is_none();
-                    } else if a.is_none() || b.is_none() {
-                        need_pairs = true;
+                        if a.is_none() {
+                            shared_deletion = true;
+                        }
+                    } else if a.is_none() {
+                        need_left = true;
+                        if directory {
+                            need_right = true;
+                        }
+                    } else if b.is_none() {
+                        need_right = true;
+                        if directory {
+                            need_left = true;
+                        }
                     }
                 }
-                possible_destination |= a != b
-                    && (old.is_none()
-                        || directory && ((old == a && b.is_some()) || (old == b && a.is_some())));
-                need_pairs |= (directory && file) || (shared_deletion && possible_destination);
+                if old.is_none() && a.is_some() && b.is_some() && a != b {
+                    need_left = true;
+                    need_right = true;
+                }
+                if directory && file {
+                    need_left = true;
+                    need_right = true;
+                }
+                if a != b {
+                    left_has_add |= a.is_some() && (old.is_none() || (directory && old == b));
+                    right_has_add |= b.is_some() && (old.is_none() || (directory && old == a));
+                }
                 if file {
                     for (tree, entry) in trees.iter_mut().zip(entries) {
                         if let Some(leaf) = entry.filter(|e| e.mode != DIRECTORY) {
@@ -1620,34 +1666,68 @@ fn merge_snapshots(
                 }
                 if !file && old == a && a == b {
                     if let Some(leaf) = old {
+                        known_trees.insert(leaf.oid.into());
                         for tree in &mut trees {
                             tree.insert(path.clone(), leaf);
                         }
                     }
-                } else if !file && !need_pairs && (a == b || old == a || old == b) {
-                    let winner = if old == a { b } else { a };
-                    deferred.push(((path, subtrees, depth + 1), winner));
+                } else if !file && old == b && a != old {
+                    if need_left {
+                        pending.push((path, subtrees, depth + 1));
+                    } else {
+                        left_only.push(((path, subtrees, depth + 1), a));
+                    }
+                } else if !file && old == a && b != old {
+                    if need_right {
+                        pending.push((path, subtrees, depth + 1));
+                    } else {
+                        right_only.push(((path, subtrees, depth + 1), b));
+                    }
+                } else if !file && a == b {
+                    if shared_deletion && (need_left || need_right) {
+                        pending.push((path, subtrees, depth + 1));
+                    } else {
+                        both_same.push(((path, subtrees, depth + 1), a));
+                    }
                 } else {
                     pending.push((path, subtrees, depth + 1));
                 }
             }
         }
-        if !need_pairs || deferred.is_empty() {
+        if shared_deletion {
+            if left_has_add || !left_only.is_empty() {
+                need_left = true;
+            }
+            if right_has_add || !right_only.is_empty() {
+                need_right = true;
+            }
+        }
+        let mut reopened = false;
+        if need_left && !left_only.is_empty() {
+            pending.extend(left_only.drain(..).map(|(item, _)| item));
+            reopened = true;
+        }
+        if need_right && !right_only.is_empty() {
+            pending.extend(right_only.drain(..).map(|(item, _)| item));
+            reopened = true;
+        }
+        if shared_deletion && (need_left || need_right) && !both_same.is_empty() {
+            pending.extend(both_same.drain(..).map(|(item, _)| item));
+            reopened = true;
+        }
+        if !reopened {
             break;
         }
-        // A relevant rename can cross any directory boundary. Reopen only
-        // changed branches, including otherwise irrelevant exact matches
-        // which can consume a destination ahead of a relevant source.
-        pending.extend(deferred.drain(..).map(|(item, _)| item));
     }
-    for ((path, _, _), winner) in deferred {
+    for ((path, _, _), winner) in left_only.into_iter().chain(right_only).chain(both_same) {
         if let Some(leaf) = winner {
+            known_trees.insert(leaf.oid.into());
             for tree in &mut trees {
                 tree.insert(path.clone(), leaf);
             }
         }
     }
-    Ok(trees)
+    Ok((trees, known_trees))
 }
 
 fn snapshot(
