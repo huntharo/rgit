@@ -936,6 +936,11 @@ impl IndexView {
         self.rows.partition_point(|&row| self.path_of(row) < path)
     }
 
+    pub(crate) fn lower_bound_in(&self, lo: usize, hi: usize, path: &[u8]) -> usize {
+        let slice = self.rows.get(lo..hi).unwrap_or_default();
+        lo + slice.partition_point(|&row| self.path_of(row) < path)
+    }
+
     /// Rows whose paths lie below `directory` ("" is every row).
     pub(crate) fn directory_range(&self, directory: &[u8]) -> (usize, usize) {
         if directory.is_empty() {

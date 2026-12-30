@@ -238,6 +238,8 @@ pub struct AddOptions {
     pub chmod: Option<bool>,
     pub resolved: bool,
     pub ignore_errors: bool,
+    /// Allow staging paths outside the sparse-checkout definition (`add --sparse`).
+    pub sparse: bool,
 }
 
 /// Why `add` refused; carried as the source of [`Error::Other`].
@@ -365,6 +367,7 @@ struct AddConfig {
     chmod: Option<bool>,
     resolved: bool,
     ignore_errors: bool,
+    sparse: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -651,6 +654,7 @@ impl Repository {
         config.chmod = options.chmod;
         config.resolved = options.resolved;
         config.ignore_errors = options.ignore_errors;
+        config.sparse = options.sparse;
         // Every root is opened before the first mutation; all worktree, Git
         // directory and object access below is relative to these handles.
         let worktree = self.worktree_anchor()?;
@@ -771,6 +775,7 @@ impl Repository {
             chmod: None,
             resolved: false,
             ignore_errors: false,
+            sparse: false,
         })
     }
 
@@ -849,13 +854,30 @@ impl Repository {
                         };
                         contents = Some(match edits {
                             Some(edits) => AddImage::Edits(edits),
-                            None => AddImage::Full(policy::finish(
-                                anchors.git,
-                                hash,
-                                &policy,
-                                snapshot.filter(|_| prepared.policy_uses_snapshot),
-                                encode_add_index(&prepared.state)?,
-                            )?),
+                            None => {
+                                let encoded = if let Some(sparse_ref) =
+                                    sparse.filter(|s| s.is_sparse_index())
+                                    && prepared.state.resolve_undo.is_empty()
+                                    && !prepared.state.entries.iter().any(|e| e.stage != 0)
+                                {
+                                    sparse_ref.encode_stored_index_at(
+                                        anchors.common,
+                                        hash,
+                                        prepared.state.version,
+                                        prepared.state.entries.clone(),
+                                        &[],
+                                    )?
+                                } else {
+                                    encode_add_index(&prepared.state)?
+                                };
+                                AddImage::Full(policy::finish(
+                                    anchors.git,
+                                    hash,
+                                    &policy,
+                                    snapshot.filter(|_| prepared.policy_uses_snapshot),
+                                    encoded,
+                                )?)
+                            }
                         });
                     }
                 }
@@ -1417,7 +1439,14 @@ impl Repository {
                 let Some(slot) = tracked.get(victim.as_slice()) else {
                     continue;
                 };
-                check_replaceable(&tracked, &state, &victim, slot, config.resolve_conflicts)?;
+                check_replaceable(
+                    &tracked,
+                    &state,
+                    &victim,
+                    slot,
+                    config.resolve_conflicts,
+                    config.sparse,
+                )?;
                 changes.entry(victim).or_insert(Change::Remove);
             }
         }
@@ -1643,6 +1672,7 @@ fn check_replaceable(
     path: &[u8],
     slot: Tracked,
     resolve_conflicts: bool,
+    allow_sparse: bool,
 ) -> Result<(), Error> {
     if slot.conflicted && !resolve_conflicts {
         return Err(Error::UnmergedIndex);
@@ -1651,7 +1681,7 @@ fn check_replaceable(
         let entry = tracked
             .entry(state, position)
             .ok_or(Error::Injected("missing tracked entry"))?;
-        if entry.skip_worktree {
+        if entry.skip_worktree && !allow_sparse {
             return Err(refuse(AddRefusal::SkipWorktree(path.to_vec())));
         }
         if entry.assume_valid {
@@ -2003,6 +2033,16 @@ pub(super) fn stale_entries(
     state: &IndexState,
     worktree: stat::Worktree<'_>,
 ) -> Vec<(usize, Stat)> {
+    stale_entries_except(state, worktree, |_| false)
+}
+
+/// Like [`stale_entries`], skipping rows whose path satisfies `skip` (for
+/// example paths a checkout is about to replace anyway).
+pub(super) fn stale_entries_except(
+    state: &IndexState,
+    worktree: stat::Worktree<'_>,
+    skip: impl Fn(&[u8]) -> bool + Sync,
+) -> Vec<(usize, Stat)> {
     let modified = Some(state.modified);
     judge_entries(
         &state.entries,
@@ -2010,7 +2050,7 @@ pub(super) fn stale_entries(
         modified,
         Some(worktree),
         true,
-        |_, _| false,
+        |_, path| skip(path),
     )
 }
 
@@ -3241,12 +3281,13 @@ impl Expander<'_, '_> {
             if !self.selects(path)? {
                 continue;
             }
-            if self
-                .sparse
-                .as_mut()
-                .map(|rules| rules.includes(path))
-                .transpose()?
-                == Some(false)
+            if !self.config.sparse
+                && self
+                    .sparse
+                    .as_mut()
+                    .map(|rules| rules.includes(path))
+                    .transpose()?
+                    == Some(false)
                 && !slot.conflicted
             {
                 if path == spec {
@@ -3265,6 +3306,7 @@ impl Expander<'_, '_> {
                 path,
                 slot,
                 self.config.resolve_conflicts,
+                self.config.sparse,
             )?;
             self.selected.push(path);
         }
@@ -3279,7 +3321,8 @@ impl Expander<'_, '_> {
         {
             return Ok(());
         }
-        if !spec.is_empty()
+        if !self.config.sparse
+            && !spec.is_empty()
             && !any_tracked
             && let Some(rules) = &mut self.sparse
         {
@@ -3473,12 +3516,13 @@ impl Expander<'_, '_> {
                 let path = join(&directory, &name);
                 match kind {
                     Kind::Dir => {
-                        if self
-                            .sparse
-                            .as_mut()
-                            .map(|rules| rules.visits_directory(&path))
-                            .transpose()?
-                            == Some(false)
+                        if !self.config.sparse
+                            && self
+                                .sparse
+                                .as_mut()
+                                .map(|rules| rules.visits_directory(&path))
+                                .transpose()?
+                                == Some(false)
                         {
                             continue;
                         }
@@ -3525,12 +3569,13 @@ impl Expander<'_, '_> {
                         pending.push(path);
                     }
                     Kind::File { .. } | Kind::Symlink => {
-                        if self
-                            .sparse
-                            .as_mut()
-                            .map(|rules| rules.includes(&path))
-                            .transpose()?
-                            == Some(false)
+                        if (!self.config.sparse
+                            && self
+                                .sparse
+                                .as_mut()
+                                .map(|rules| rules.includes(&path))
+                                .transpose()?
+                                == Some(false))
                             || self.tracked_contains(&path)
                             || self.excluded(&path, false)?
                             || !self.selects(&path)?

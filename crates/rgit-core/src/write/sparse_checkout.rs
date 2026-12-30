@@ -1,6 +1,6 @@
 //! Full-index sparse checkout. The journal records the desired projection
 //! before changing files and survives until config, patterns and index agree.
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::SystemTime;
 
 use crate::fsx::{Anchor, Kind};
@@ -8,7 +8,60 @@ use crate::inspection::{
     Stat, StoredEntry, encode_native_index_with_sparse, hash_bytes, validate_path,
 };
 use crate::store::{config::Config, glob, ignore::trim_line};
-use crate::{Error, ObjectKind, Repository};
+use crate::{Error, ObjectId, ObjectKind, Repository};
+
+/// Deterministic work counters for sparse-checkout scaling regression tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SparsePerfCounters {
+    pub(crate) sparse_dirs_kept: usize,
+    pub(crate) sparse_dirs_expanded: usize,
+    pub(crate) non_cone_wildcard_evals: usize,
+    pub(crate) non_cone_parent_cache_hits: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPARSE_PERF_COUNTERS: std::cell::Cell<Option<SparsePerfCounters>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Measure deterministic sparse-checkout work counts on the current thread.
+#[cfg(test)]
+pub(crate) fn measure_sparse_perf<T>(operation: impl FnOnce() -> T) -> (T, SparsePerfCounters) {
+    struct Restore(Option<SparsePerfCounters>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPARSE_PERF_COUNTERS.set(self.0);
+        }
+    }
+    let previous = SPARSE_PERF_COUNTERS.replace(Some(SparsePerfCounters::default()));
+    let _restore = Restore(previous);
+    let result = operation();
+    let counts = SPARSE_PERF_COUNTERS.get().unwrap_or_default();
+    (result, counts)
+}
+
+#[cfg(test)]
+#[inline]
+fn bump_sparse_perf(update: impl FnOnce(&mut SparsePerfCounters)) {
+    if let Some(mut counts) = SPARSE_PERF_COUNTERS.get() {
+        update(&mut counts);
+        SPARSE_PERF_COUNTERS.set(Some(counts));
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn bump_sparse_perf(_update: impl FnOnce(&mut SparsePerfCountersStub)) {}
+
+#[cfg(not(test))]
+struct SparsePerfCountersStub {
+    sparse_dirs_kept: usize,
+    sparse_dirs_expanded: usize,
+    non_cone_wildcard_evals: usize,
+    non_cone_parent_cache_hits: usize,
+}
 
 use super::branch::{WorkflowError, parents, preflight_path, read, sync_parent};
 use super::switch::{Checkout, Leaf, check_attributes, check_content, validate_names};
@@ -79,20 +132,19 @@ impl Projection {
         } else if self.cone {
             Matcher::Cone(Cone::parse(&self.bytes, fold)?)
         } else {
-            Matcher::Rules(
-                lines(&self.bytes)
-                    .filter_map(|line| {
-                        let line = trim_line(line);
-                        if line.is_empty() || line.starts_with(b"#") {
-                            return None;
-                        }
-                        let (pattern, include) = line
-                            .strip_prefix(b"!")
-                            .map_or((line, true), |pattern| (pattern, false));
-                        Some((glob::Pattern::new(pattern), include))
-                    })
-                    .collect(),
-            )
+            let parsed: Vec<_> = lines(&self.bytes)
+                .filter_map(|line| {
+                    let line = trim_line(line);
+                    if line.is_empty() || line.starts_with(b"#") {
+                        return None;
+                    }
+                    let (pattern, include) = line
+                        .strip_prefix(b"!")
+                        .map_or((line, true), |pattern| (pattern, false));
+                    Some((glob::Pattern::new(pattern), include))
+                })
+                .collect();
+            Matcher::Rules(Box::new(CompiledRules::compile(parsed, fold)))
         })
     }
 }
@@ -149,12 +201,100 @@ impl<'a> SparseWorking<'a> {
         )
     }
 
+    pub(super) fn is_sparse_index(&self) -> bool {
+        self.projection.sparse
+    }
+
     pub(super) fn rules(&self) -> Result<SparseMatcher<'_>, Error> {
         Ok(SparseMatcher {
             matcher: self.projection.matcher(self.fold)?,
             fold: self.fold,
             budget: glob::budget(),
+            parent_cache: ParentCache::default(),
         })
+    }
+
+    /// Walk `commit_tree` directly into a sparse-index entry list and the
+    /// subset of materialized (visible) target files, without reading out-of-cone
+    /// subtrees from the ODB when those directories do not exist in `wt`.
+    pub(super) fn walk_sparse_tree(
+        &self,
+        reader: &mut crate::store::odb::ReadSession<&crate::store::odb::ObjectDatabase>,
+        wt: &Anchor,
+        tree_oid: rgit_kernel::oid::Oid,
+        hash: rgit_kernel::oid::HashKind,
+    ) -> Result<(super::switch::Tree, Vec<StoredEntry>), Error> {
+        let Matcher::Cone(cone) = self.projection.matcher(self.fold)? else {
+            return Err(Error::UnsupportedCapability(
+                "sparse index requires cone mode",
+            ));
+        };
+        let mut visible = super::switch::Tree::new();
+        let mut entries = Vec::new();
+        walk_tree_for_cone(
+            reader,
+            wt,
+            tree_oid,
+            b"",
+            &cone,
+            self.fold,
+            hash,
+            &mut visible,
+            &mut entries,
+        )?;
+        entries.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+        Ok((visible, entries))
+    }
+
+    /// Encode `entries` (already including any preserved `0o040000` sparse
+    /// directory entries) respecting `index.sparse`. Installs any newly-planned
+    /// collapsed trees before returning the encoded index bytes (ADR-0003).
+    pub(super) fn encode_stored_index(
+        &self,
+        repo: &LocalRepository,
+        current: Option<&[u8]>,
+        entries: Vec<StoredEntry>,
+        records: &[rgit_kernel::resolve_undo::Record],
+    ) -> Result<Vec<u8>, Error> {
+        let version = repo.index_version(current)?;
+        self.encode_stored_index_at(&repo.common, repo.hash(), version, entries, records)
+    }
+
+    pub(super) fn encode_stored_index_at(
+        &self,
+        common: &Anchor,
+        hash: rgit_kernel::oid::HashKind,
+        version: u8,
+        entries: Vec<StoredEntry>,
+        records: &[rgit_kernel::resolve_undo::Record],
+    ) -> Result<Vec<u8>, Error> {
+        if !self.projection.sparse
+            || !records.is_empty()
+            || entries.iter().any(|entry| entry.stage != 0)
+        {
+            let rows: Vec<_> = entries.iter().map(StoredEntry::kernel_entry).collect();
+            return super::switch::encode_index_with(hash, version, &rows, records);
+        }
+        let Matcher::Cone(cone) = self.projection.matcher(self.fold)? else {
+            return Err(Error::UnsupportedCapability(
+                "sparse index requires cone mode",
+            ));
+        };
+        let mut trees = BTreeMap::new();
+        let collapsed = collapse_entries_preserving(entries, &cone, self.fold, hash, &mut trees)?;
+        let rows: Vec<_> = collapsed.iter().map(StoredEntry::kernel_entry).collect();
+        let mut bytes = encode_native_index_with_sparse(&rows, version.max(3), hash, true, &[])?;
+        bytes.extend_from_slice(hash_bytes(hash, &bytes)?.as_slice());
+        if !trees.is_empty() {
+            let mut installs = crate::write::object::WriteReader::default();
+            for (id, data) in trees {
+                let written = installs.install(common, hash, ObjectKind::Tree, &data)?;
+                if written != id {
+                    return Err(WorkflowError::Malformed("sparse tree ID").into());
+                }
+            }
+        }
+        Ok(bytes)
     }
 
     pub(super) fn stash_index(
@@ -164,40 +304,15 @@ impl<'a> SparseWorking<'a> {
         tree: &super::switch::Tree,
         skipped: &BTreeSet<Vec<u8>>,
     ) -> Result<Vec<u8>, Error> {
-        let hash = repo.hash();
-        let version = repo.index_version(current)?;
-        let mut rows = tree.iter().map(|(path, leaf)| {
-            let mut row = super::switch::entry(path, *leaf);
-            row.skip_worktree = skipped.contains(path);
-            row
-        });
-        if !self.projection.sparse {
-            return super::switch::encode_index(hash, version, &rows.collect::<Vec<_>>());
-        }
-        let Matcher::Cone(cone) = self.projection.matcher(self.fold)? else {
-            return Err(Error::UnsupportedCapability(
-                "sparse index requires cone mode",
-            ));
-        };
-        let mut trees = BTreeMap::new();
-        let rows = collapse_entries(
-            rows.by_ref().map(StoredEntry::from).collect(),
-            &cone,
-            self.fold,
-            hash,
-            &mut trees,
-        )?;
-        let rows: Vec<_> = rows.iter().map(StoredEntry::kernel_entry).collect();
-        let mut bytes = encode_native_index_with_sparse(&rows, version.max(3), hash, true, &[])?;
-        bytes.extend_from_slice(hash_bytes(hash, &bytes)?.as_slice());
-        let mut installs = crate::write::object::WriteReader::default();
-        for (id, data) in trees {
-            let written = installs.install(&repo.common, hash, ObjectKind::Tree, &data)?;
-            if written != id {
-                return Err(WorkflowError::Malformed("sparse tree ID").into());
-            }
-        }
-        Ok(bytes)
+        let rows: Vec<StoredEntry> = tree
+            .iter()
+            .map(|(path, leaf)| {
+                let mut row = super::switch::entry(path, *leaf);
+                row.skip_worktree = skipped.contains(path);
+                StoredEntry::from(row)
+            })
+            .collect();
+        self.encode_stored_index(repo, current, rows, &[])
     }
 }
 
@@ -205,11 +320,13 @@ pub(super) struct SparseMatcher<'a> {
     matcher: Matcher<'a>,
     fold: bool,
     budget: usize,
+    parent_cache: ParentCache,
 }
 
 impl SparseMatcher<'_> {
     pub(super) fn includes(&mut self, path: &[u8]) -> Result<bool, Error> {
-        self.matcher.includes(path, self.fold, &mut self.budget)
+        self.matcher
+            .includes_cached(path, self.fold, &mut self.budget, &mut self.parent_cache)
     }
 
     pub(super) fn visits_directory(&mut self, path: &[u8]) -> Result<bool, Error> {
@@ -271,12 +388,17 @@ impl SparsePaths {
         let mut result = Self::default();
         if let Some(working) = working {
             let mut rules = working.rules()?;
+            let mut absent_dirs: HashSet<Vec<u8>> = HashSet::new();
             for path in paths {
                 if rules.includes(path)? {
                     continue;
                 }
-                let present = crate::status::tracked_parents(wt, path, |_| Ok(()))?
-                    && wt.lstat(path)?.is_some();
+                let present = if dir_known_absent(wt, path, &mut absent_dirs)? {
+                    false
+                } else {
+                    crate::status::tracked_parents(wt, path, |_| Ok(()))?
+                        && wt.lstat(path)?.is_some()
+                };
                 result.outside.insert(path.clone());
                 if !present {
                     result.skipped.insert(path.clone());
@@ -350,11 +472,12 @@ impl Repository {
         let fold = self.inner.settings().ignore_case;
         let matcher = projection.matcher(fold)?;
         let mut budget = glob::budget();
+        let mut parent_cache = ParentCache::default();
         let mut result = Vec::new();
         for (index, path) in paths.iter().enumerate() {
             let path = path.strip_suffix(b"/").unwrap_or(path);
             validate_path(path)?;
-            if matcher.includes(path, fold, &mut budget)? {
+            if matcher.includes_cached(path, fold, &mut budget, &mut parent_cache)? {
                 result.push(index);
             }
         }
@@ -449,9 +572,23 @@ impl Repository {
         let fold = repo.store.settings().ignore_case;
         let matcher = projection.matcher(fold)?;
         let mut match_budget = glob::budget();
-        let mut entries = if let Some(bytes) = &index_bytes {
-            let index = self.decode_index(bytes, SystemTime::UNIX_EPOCH)?;
-            index.entries
+        let mut parent_cache = ParentCache::default();
+        let db = repo.store.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        let raw_entries = if let Some(bytes) = &index_bytes {
+            let raw = crate::inspection::decode_index(
+                bytes,
+                self.object_hash(),
+                SystemTime::UNIX_EPOCH,
+                Some(&repo.git),
+            )?;
+            // In non-cone mode (or Disable), expand any sparse directory entries
+            // up front so every file path can be tested against arbitrary globs.
+            if !projection.cone && raw.entries.iter().any(|entry| entry.mode == 0o040000) {
+                crate::inspection::expand_sparse_index(raw, &db)?.entries
+            } else {
+                raw.entries
+            }
         } else {
             Vec::new()
         };
@@ -460,35 +597,69 @@ impl Repository {
             && let SparseAction::Set(_, names) | SparseAction::Add(names) = action
         {
             for name in names {
-                let position =
-                    entries.partition_point(|entry| entry.path.as_slice() < name.as_slice());
-                if entries
+                let name = name.strip_suffix(b"/").unwrap_or(name);
+                if name.is_empty() || name == b"." {
+                    continue;
+                }
+                let position = raw_entries.partition_point(|entry| entry.path.as_slice() < name);
+                if raw_entries
                     .get(position)
-                    .is_some_and(|entry| &entry.path == name)
+                    .is_some_and(|entry| entry.path.as_slice() == name && entry.mode != 0o040000)
                 {
                     return Err(Error::UnsupportedCapability(
                         "cone selection names an indexed file",
                     ));
                 }
+                // If `name` lies inside a collapsed sparse directory, probe only
+                // that single tree path instead of expanding the whole index.
+                for ancestor in parents(name) {
+                    let dir_key = [ancestor, b"/"].concat();
+                    let pos = raw_entries
+                        .partition_point(|entry| entry.path.as_slice() < dir_key.as_slice());
+                    if let Some(entry) = raw_entries.get(pos)
+                        && entry.mode == 0o040000
+                        && entry.path == dir_key
+                    {
+                        let rel = &name[ancestor.len() + 1..];
+                        if sparse_tree_names_file(
+                            &mut reader,
+                            entry.id.oid(),
+                            self.object_hash(),
+                            rel,
+                        )? {
+                            return Err(Error::UnsupportedCapability(
+                                "cone selection names an indexed file",
+                            ));
+                        }
+                        break;
+                    }
+                }
             }
         }
-        validate_names(&repo, entries.iter().map(|entry| entry.path.as_slice()))?;
-        let db = repo.store.object_database()?;
+        let mut entries = Vec::with_capacity(raw_entries.len());
         let mut source = BTreeMap::new();
         let mut target = BTreeMap::new();
         let mut paths = BTreeSet::new();
         let mut prune = BTreeMap::new();
         let mut indexed_attributes = BTreeMap::new();
-        let mut checker = crate::store::odb::ReadSession::new(&db);
+        let mut absent_dirs: HashSet<Vec<u8>> = HashSet::new();
         let trust_mode = self.config_bool("core.fileMode")?.unwrap_or(!cfg!(windows));
         let mut index_changed = false;
 
-        for entry in &mut entries {
+        let mut process_leaf = |entry: &mut StoredEntry,
+                                matcher: &Matcher<'_>,
+                                match_budget: &mut usize,
+                                parent_cache: &mut ParentCache,
+                                reader: &mut crate::store::odb::ReadSession<
+            &crate::store::odb::ObjectDatabase,
+        >,
+                                index_changed: &mut bool|
+         -> Result<(), Error> {
             if entry.stage != 0 {
                 return Err(WorkflowError::Unmerged(entry.path.clone()).into());
             }
             if entry.mode == 0o160000 || entry.intent_to_add {
-                continue;
+                return Ok(());
             }
             let leaf = Leaf {
                 oid: entry.id.oid(),
@@ -497,10 +668,14 @@ impl Repository {
             if entry.path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes") {
                 indexed_attributes.insert(entry.path.clone(), leaf);
             }
-            let skip = !matcher.includes(&entry.path, fold, &mut match_budget)?;
+            let skip = !matcher.includes_cached(&entry.path, fold, match_budget, parent_cache)?;
             let was_skipped = entry.skip_worktree;
             if skip || was_skipped {
-                let meta = wt.lstat(&entry.path)?;
+                let meta = if skip && dir_known_absent(wt, &entry.path, &mut absent_dirs)? {
+                    None
+                } else {
+                    wt.lstat(&entry.path)?
+                };
                 let present = meta.is_some();
                 // A skipped regular file recreated by the user has no
                 // refreshed index stat. Admit it without replacing its bytes.
@@ -513,8 +688,8 @@ impl Repository {
                 {
                     entry.stat = Default::default();
                     entry.skip_worktree = false;
-                    index_changed = true;
-                    continue;
+                    *index_changed = true;
+                    return Ok(());
                 }
                 if skip && present {
                     source.insert(entry.path.clone(), leaf);
@@ -533,17 +708,94 @@ impl Repository {
                 } else if !skip && !present {
                     target.insert(entry.path.clone(), leaf);
                     paths.insert(entry.path.clone());
-                } else if !skip && !check_content(wt, &entry.path, leaf, &mut checker, trust_mode)?
-                {
+                } else if !skip && !check_content(wt, &entry.path, leaf, reader, trust_mode)? {
                     return Err(WorkflowError::ChangedPath(entry.path.clone()).into());
                 }
                 if skip != was_skipped {
                     entry.stat = Default::default();
                     entry.skip_worktree = skip;
-                    index_changed = true;
+                    *index_changed = true;
                 }
             }
+            Ok(())
+        };
+
+        for mut entry in raw_entries {
+            if entry.stage != 0 {
+                return Err(WorkflowError::Unmerged(entry.path.clone()).into());
+            }
+            if entry.mode == 0o040000 {
+                let dir = entry
+                    .path
+                    .strip_suffix(b"/")
+                    .ok_or(WorkflowError::Malformed("sparse directory path"))?;
+                if let Matcher::Cone(cone) = &matcher
+                    && projection.sparse
+                    && pending.is_none()
+                    && cone.dir_state(dir, fold) == ConeDir::Outside
+                    && wt.lstat(dir)?.is_none()
+                {
+                    // Untouched sparse directory remains completely outside the
+                    // cone and absent on disk: preserve verbatim with zero ODB reads.
+                    bump_sparse_perf(|c| c.sparse_dirs_kept += 1);
+                    entries.push(entry);
+                    continue;
+                }
+                bump_sparse_perf(|c| c.sparse_dirs_expanded += 1);
+                let mut expanded = Vec::new();
+                let keep_sparse_sub = if let Matcher::Cone(cone) = &matcher
+                    && projection.sparse
+                    && pending.is_none()
+                {
+                    Some(cone)
+                } else {
+                    None
+                };
+                expand_sparse_dir_selectively(
+                    &mut reader,
+                    wt,
+                    entry.id.oid(),
+                    dir,
+                    keep_sparse_sub,
+                    fold,
+                    self.object_hash(),
+                    &mut expanded,
+                )?;
+                expanded.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+                for mut child in expanded {
+                    if child.mode == 0o040000 {
+                        entries.push(child);
+                    } else {
+                        process_leaf(
+                            &mut child,
+                            &matcher,
+                            &mut match_budget,
+                            &mut parent_cache,
+                            &mut reader,
+                            &mut index_changed,
+                        )?;
+                        entries.push(child);
+                    }
+                }
+                index_changed = true;
+                continue;
+            }
+            process_leaf(
+                &mut entry,
+                &matcher,
+                &mut match_budget,
+                &mut parent_cache,
+                &mut reader,
+                &mut index_changed,
+            )?;
+            entries.push(entry);
         }
+        validate_names(
+            &repo,
+            entries
+                .iter()
+                .map(|entry| entry.path.strip_suffix(b"/").unwrap_or(&entry.path)),
+        )?;
 
         // An attribute file outside the projection may be absent from the
         // worktree while still governing indexed content.
@@ -561,13 +813,19 @@ impl Repository {
         }
         let mut trees = BTreeMap::new();
         let version = self.index_write_version(index_bytes.as_deref())?;
-        let index_output = if projection.sparse {
+        // When no index file exists yet (e.g. immediately after `clone --no-checkout`),
+        // leave `.git/index` absent so the subsequent `checkout HEAD` / `checkout <branch>`
+        // materializes the full initial projection, matching C Git.
+        let index_output = if index_bytes.is_none() {
+            None
+        } else if projection.sparse {
             let Matcher::Cone(cone) = &matcher else {
                 return Err(Error::UnsupportedCapability(
                     "sparse index requires cone mode",
                 ));
             };
-            let collapsed = collapse_entries(entries, cone, fold, self.object_hash(), &mut trees)?;
+            let collapsed =
+                collapse_entries_preserving(entries, cone, fold, self.object_hash(), &mut trees)?;
             let rows: Vec<_> = collapsed.iter().map(StoredEntry::kernel_entry).collect();
             let mut bytes = encode_native_index_with_sparse(
                 &rows,
@@ -741,22 +999,220 @@ impl Repository {
     }
 }
 
-fn collapse_entries(
+fn dir_known_absent(
+    wt: &Anchor,
+    path: &[u8],
+    absent_dirs: &mut HashSet<Vec<u8>>,
+) -> Result<bool, Error> {
+    let mut top = None;
+    for dir in parents(path) {
+        if absent_dirs.contains(dir) {
+            return Ok(true);
+        }
+        top.get_or_insert(dir);
+    }
+    if let Some(dir) = top
+        && wt.lstat(dir)?.is_none()
+    {
+        absent_dirs.insert(dir.to_vec());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn sparse_tree_names_file(
+    reader: &mut crate::store::odb::ReadSession<&crate::store::odb::ObjectDatabase>,
+    mut tree_oid: rgit_kernel::oid::Oid,
+    hash: rgit_kernel::oid::HashKind,
+    rel: &[u8],
+) -> Result<bool, Error> {
+    let mut parts = rel.split(|&b| b == b'/').peekable();
+    while let Some(part) = parts.next() {
+        let obj = reader.read(tree_oid)?;
+        if obj.kind != rgit_kernel::oid::ObjectKind::Tree {
+            return Ok(false);
+        }
+        let entries = crate::inspection::decode_tree(&obj.data, hash)?;
+        let Some(found) = entries.into_iter().find(|entry| entry.name == part) else {
+            return Ok(false);
+        };
+        if parts.peek().is_none() {
+            return Ok(found.mode != rgit_kernel::tree::TreeMode::Tree);
+        }
+        if found.mode != rgit_kernel::tree::TreeMode::Tree {
+            return Ok(false);
+        }
+        tree_oid = found.oid;
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_tree_for_cone(
+    reader: &mut crate::store::odb::ReadSession<&crate::store::odb::ObjectDatabase>,
+    wt: &Anchor,
+    tree_oid: rgit_kernel::oid::Oid,
+    prefix: &[u8],
+    cone: &Cone,
+    fold: bool,
+    hash: rgit_kernel::oid::HashKind,
+    visible: &mut super::switch::Tree,
+    entries: &mut Vec<StoredEntry>,
+) -> Result<(), Error> {
+    let obj = reader.read(tree_oid)?;
+    if obj.kind != rgit_kernel::oid::ObjectKind::Tree {
+        return Err(Error::UnexpectedKind {
+            expected: ObjectKind::Tree,
+            actual: obj.kind.into(),
+        });
+    }
+    for row in crate::inspection::decode_tree(&obj.data, hash)? {
+        let path = if prefix.is_empty() {
+            row.name.to_vec()
+        } else {
+            [prefix, b"/", row.name].concat()
+        };
+        validate_path(&path)?;
+        if row.mode == rgit_kernel::tree::TreeMode::Tree {
+            if cone.dir_state(&path, fold) == ConeDir::Outside && wt.lstat(&path)?.is_none() {
+                let mut dir_path = path;
+                dir_path.push(b'/');
+                entries.push(StoredEntry {
+                    path: dir_path,
+                    id: row.oid.into(),
+                    mode: 0o040000,
+                    stage: 0,
+                    assume_valid: false,
+                    skip_worktree: true,
+                    intent_to_add: false,
+                    stat: Stat::default(),
+                });
+            } else {
+                walk_tree_for_cone(
+                    reader, wt, row.oid, &path, cone, fold, hash, visible, entries,
+                )?;
+            }
+        } else {
+            let mode = match row.mode {
+                rgit_kernel::tree::TreeMode::File => 0o100644,
+                rgit_kernel::tree::TreeMode::Executable => 0o100755,
+                rgit_kernel::tree::TreeMode::Symlink => 0o120000,
+                rgit_kernel::tree::TreeMode::Gitlink => 0o160000,
+                rgit_kernel::tree::TreeMode::Tree => 0o040000,
+            };
+            let in_cone = cone.includes_path(&path, fold);
+            let skip = !in_cone && wt.lstat(&path)?.is_none();
+            if in_cone {
+                visible.insert(path.clone(), Leaf { oid: row.oid, mode });
+            }
+            entries.push(StoredEntry {
+                path,
+                id: row.oid.into(),
+                mode,
+                stage: 0,
+                assume_valid: false,
+                skip_worktree: skip,
+                intent_to_add: false,
+                stat: Stat::default(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_sparse_dir_selectively(
+    reader: &mut crate::store::odb::ReadSession<&crate::store::odb::ObjectDatabase>,
+    wt: &Anchor,
+    tree_oid: rgit_kernel::oid::Oid,
+    prefix: &[u8],
+    keep_sparse: Option<&Cone>,
+    fold: bool,
+    hash: rgit_kernel::oid::HashKind,
+    out: &mut Vec<StoredEntry>,
+) -> Result<(), Error> {
+    let obj = reader.read(tree_oid)?;
+    if obj.kind != rgit_kernel::oid::ObjectKind::Tree {
+        return Err(Error::UnexpectedKind {
+            expected: ObjectKind::Tree,
+            actual: obj.kind.into(),
+        });
+    }
+    for row in crate::inspection::decode_tree(&obj.data, hash)? {
+        let path = [prefix, b"/", row.name].concat();
+        validate_path(&path)?;
+        if row.mode == rgit_kernel::tree::TreeMode::Tree {
+            if let Some(cone) = keep_sparse
+                && cone.dir_state(&path, fold) == ConeDir::Outside
+                && wt.lstat(&path)?.is_none()
+            {
+                let mut dir_path = path;
+                dir_path.push(b'/');
+                out.push(StoredEntry {
+                    path: dir_path,
+                    id: row.oid.into(),
+                    mode: 0o040000,
+                    stage: 0,
+                    assume_valid: false,
+                    skip_worktree: true,
+                    intent_to_add: false,
+                    stat: Stat::default(),
+                });
+            } else {
+                expand_sparse_dir_selectively(
+                    reader,
+                    wt,
+                    row.oid,
+                    &path,
+                    keep_sparse,
+                    fold,
+                    hash,
+                    out,
+                )?;
+            }
+        } else {
+            let mode = match row.mode {
+                rgit_kernel::tree::TreeMode::File => 0o100644,
+                rgit_kernel::tree::TreeMode::Executable => 0o100755,
+                rgit_kernel::tree::TreeMode::Symlink => 0o120000,
+                rgit_kernel::tree::TreeMode::Gitlink => 0o160000,
+                rgit_kernel::tree::TreeMode::Tree => 0o040000,
+            };
+            out.push(StoredEntry {
+                path,
+                id: row.oid.into(),
+                mode,
+                stage: 0,
+                assume_valid: false,
+                skip_worktree: true,
+                intent_to_add: false,
+                stat: Stat::default(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Collapse outside-cone entries into `0o040000` sparse directory entries,
+/// preserving already-collapsed sparse directory entries verbatim without
+/// re-reading or re-hashing their subtrees.
+fn collapse_entries_preserving(
     entries: Vec<StoredEntry>,
     cone: &Cone,
     fold: bool,
     hash: rgit_kernel::oid::HashKind,
-    trees: &mut BTreeMap<crate::ObjectId, Vec<u8>>,
+    trees: &mut BTreeMap<ObjectId, Vec<u8>>,
 ) -> Result<Vec<StoredEntry>, Error> {
-    let mut collapsed = Vec::new();
+    let mut collapsed = Vec::with_capacity(entries.len());
     let mut entries = entries.into_iter().peekable();
     while let Some(entry) = entries.next() {
+        let raw_path = entry.path.strip_suffix(b"/").unwrap_or(&entry.path);
         let lower;
         let path = if fold {
-            lower = entry.path.to_ascii_lowercase();
+            lower = raw_path.to_ascii_lowercase();
             lower.as_slice()
         } else {
-            &entry.path
+            raw_path
         };
         let mut outside = None;
         for ancestor in parents(path) {
@@ -765,16 +1221,26 @@ fn collapse_entries(
             }
             if !cone.parents.contains(ancestor) {
                 let len = ancestor.len() + 1;
-                // Case-folded parents can have a different spelling in the
-                // raw index. Process the literal directory as one group.
                 outside = Some(entry.path[..len].to_vec());
                 break;
             }
         }
+        // An existing sparse directory entry at the cone boundary (or an
+        // in-cone entry): keep verbatim!
         let Some(directory) = outside else {
             collapsed.push(entry);
             continue;
         };
+        // If this single entry is ALREADY the exact collapsed directory, keep verbatim!
+        if entry.mode == 0o040000
+            && entry.path == directory
+            && !entries
+                .peek()
+                .is_some_and(|next| next.path.starts_with(&directory))
+        {
+            collapsed.push(entry);
+            continue;
+        }
         let mut group = vec![entry];
         while entries
             .peek()
@@ -790,9 +1256,22 @@ fn collapse_entries(
             collapsed.extend(group);
             continue;
         }
+        // Already a single collapsed directory entry matching `directory`.
+        if group.len() == 1 && group[0].mode == 0o040000 && group[0].path == directory {
+            collapsed.push(group.remove(0));
+            continue;
+        }
         let relative: Vec<_> = group
             .iter()
-            .map(|entry| (&entry.path[directory.len()..], entry.mode, entry.id))
+            .map(|entry| {
+                let rel = &entry.path[directory.len()..];
+                let rel = if entry.mode == 0o040000 {
+                    rel.strip_suffix(b"/").unwrap_or(rel)
+                } else {
+                    rel
+                };
+                (rel, entry.mode, entry.id)
+            })
             .collect();
         let plan = Repository::plan_trees(hash, &relative)?;
         trees.extend(plan.objects);
@@ -988,7 +1467,49 @@ struct Cone {
     parents: HashSet<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ConeDir {
+    Inside,
+    Parent,
+    Outside,
+}
+
 impl Cone {
+    fn dir_state(&self, dir: &[u8], fold: bool) -> ConeDir {
+        let lower;
+        let dir = if fold {
+            lower = dir.to_ascii_lowercase();
+            lower.as_slice()
+        } else {
+            dir
+        };
+        if self.selected.contains(dir) || parents(dir).any(|p| self.selected.contains(p)) {
+            ConeDir::Inside
+        } else if self.parents.contains(dir) {
+            ConeDir::Parent
+        } else {
+            ConeDir::Outside
+        }
+    }
+
+    fn includes_path(&self, path: &[u8], fold: bool) -> bool {
+        let lower;
+        let path = if fold {
+            lower = path.to_ascii_lowercase();
+            lower.as_slice()
+        } else {
+            path
+        };
+        let mut dirs = parents(path).rev();
+        let Some(dir) = dirs.next() else {
+            return true;
+        };
+        if self.parents.contains(dir) || self.selected.contains(dir) {
+            return true;
+        }
+        dirs.any(|ancestor| self.selected.contains(ancestor))
+    }
+
     fn parse(bytes: &[u8], fold: bool) -> Result<Self, Error> {
         let bytes = bytes
             .strip_prefix(ROOT_RULES)
@@ -1046,58 +1567,367 @@ impl Cone {
     }
 }
 
+#[derive(Default)]
+struct ParentCache {
+    last_parent: Vec<u8>,
+    last_parent_best: Option<usize>,
+    has_cached: bool,
+}
+
+struct CompiledRules<'a> {
+    rules: Vec<(glob::Pattern<'a>, bool)>,
+    exact_any: HashMap<Vec<u8>, usize>,
+    exact_dir: HashMap<Vec<u8>, usize>,
+    basename_any: HashMap<Vec<u8>, usize>,
+    basename_dir: HashMap<Vec<u8>, usize>,
+    dir_star_any: HashMap<Vec<u8>, usize>,
+    dir_star_dir: HashMap<Vec<u8>, usize>,
+    dir_rec_any: HashMap<Vec<u8>, usize>,
+    dir_rec_dir: HashMap<Vec<u8>, usize>,
+    ext_any: HashMap<Vec<u8>, usize>,
+    ext_dir: HashMap<Vec<u8>, usize>,
+    anchored_prefix_wildcards: HashMap<Vec<u8>, Vec<usize>>,
+    anchored_root_wildcards: Vec<usize>,
+    unanchored_ext_wildcards: HashMap<Vec<u8>, Vec<usize>>,
+    unanchored_wildcards: Vec<usize>,
+}
+
+fn has_glob_meta(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+}
+
+fn path_ext(basename: &[u8]) -> Option<&[u8]> {
+    let dot = basename.iter().rposition(|&b| b == b'.')?;
+    Some(&basename[dot + 1..])
+}
+
+fn fold_key(bytes: &[u8], fold: bool) -> std::borrow::Cow<'_, [u8]> {
+    if fold {
+        std::borrow::Cow::Owned(bytes.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    }
+}
+
+fn bump_max(best: &mut Option<usize>, candidate: Option<usize>) {
+    if let Some(idx) = candidate
+        && best.is_none_or(|prev| idx > prev)
+    {
+        *best = Some(idx);
+    }
+}
+
+impl<'a> CompiledRules<'a> {
+    fn compile(rules: Vec<(glob::Pattern<'a>, bool)>, fold: bool) -> Self {
+        let mut compiled = Self {
+            rules,
+            exact_any: HashMap::new(),
+            exact_dir: HashMap::new(),
+            basename_any: HashMap::new(),
+            basename_dir: HashMap::new(),
+            dir_star_any: HashMap::new(),
+            dir_star_dir: HashMap::new(),
+            dir_rec_any: HashMap::new(),
+            dir_rec_dir: HashMap::new(),
+            ext_any: HashMap::new(),
+            ext_dir: HashMap::new(),
+            anchored_prefix_wildcards: HashMap::new(),
+            anchored_root_wildcards: Vec::new(),
+            unanchored_ext_wildcards: HashMap::new(),
+            unanchored_wildcards: Vec::new(),
+        };
+        for (idx, (pattern, _)) in compiled.rules.iter().enumerate() {
+            let bytes = pattern.bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            let anchored = pattern.anchored();
+            let directory = pattern.directory();
+            if !has_glob_meta(bytes) {
+                let key = fold_key(bytes, fold).into_owned();
+                match (anchored, directory) {
+                    (true, false) => {
+                        compiled.exact_any.insert(key, idx);
+                    }
+                    (true, true) => {
+                        compiled.exact_dir.insert(key, idx);
+                    }
+                    (false, false) => {
+                        compiled.basename_any.insert(key, idx);
+                    }
+                    (false, true) => {
+                        compiled.basename_dir.insert(key, idx);
+                    }
+                }
+                continue;
+            }
+            if !anchored && matches!(bytes, b"*" | b"**") {
+                if directory {
+                    compiled.dir_rec_dir.insert(Vec::new(), idx);
+                } else {
+                    compiled.dir_rec_any.insert(Vec::new(), idx);
+                }
+                continue;
+            }
+            if anchored
+                && (bytes == b"**"
+                    || bytes
+                        .strip_suffix(b"/**")
+                        .is_some_and(|prefix| !has_glob_meta(prefix)))
+            {
+                let prefix = bytes.strip_suffix(b"/**").unwrap_or(b"");
+                let key = fold_key(prefix, fold).into_owned();
+                if directory {
+                    compiled.dir_rec_dir.insert(key, idx);
+                } else {
+                    compiled.dir_rec_any.insert(key, idx);
+                }
+                continue;
+            }
+            if anchored
+                && (bytes == b"*"
+                    || bytes
+                        .strip_suffix(b"/*")
+                        .is_some_and(|prefix| !has_glob_meta(prefix)))
+            {
+                let prefix = bytes.strip_suffix(b"/*").unwrap_or(b"");
+                let key = fold_key(prefix, fold).into_owned();
+                if directory {
+                    compiled.dir_star_dir.insert(key, idx);
+                } else {
+                    compiled.dir_star_any.insert(key, idx);
+                }
+                continue;
+            }
+            if !anchored
+                && let Some(ext) = bytes.strip_prefix(b"*.")
+                && !ext.is_empty()
+                && !has_glob_meta(ext)
+                && !ext.contains(&b'.')
+                && !ext.contains(&b'/')
+            {
+                let key = fold_key(ext, fold).into_owned();
+                if directory {
+                    compiled.ext_dir.insert(key, idx);
+                } else {
+                    compiled.ext_any.insert(key, idx);
+                }
+                continue;
+            }
+            if anchored {
+                // Find longest literal directory prefix before the first wildcard component.
+                let mut literal_end = 0usize;
+                let mut pos = 0usize;
+                for part in bytes.split(|&b| b == b'/') {
+                    if has_glob_meta(part) {
+                        break;
+                    }
+                    let next_pos = pos + part.len();
+                    if next_pos < bytes.len() {
+                        literal_end = next_pos;
+                    }
+                    pos = next_pos + 1;
+                }
+                if literal_end == 0 {
+                    compiled.anchored_root_wildcards.push(idx);
+                } else {
+                    let key = fold_key(&bytes[..literal_end], fold).into_owned();
+                    compiled
+                        .anchored_prefix_wildcards
+                        .entry(key)
+                        .or_default()
+                        .push(idx);
+                }
+            } else if !bytes.iter().any(|b| matches!(b, b'[' | b'\\'))
+                && let Some(ext) = path_ext(bytes)
+                && !ext.is_empty()
+                && !ext.iter().any(|b| matches!(b, b'*' | b'?'))
+            {
+                let key = fold_key(ext, fold).into_owned();
+                compiled
+                    .unanchored_ext_wildcards
+                    .entry(key)
+                    .or_default()
+                    .push(idx);
+            } else {
+                compiled.unanchored_wildcards.push(idx);
+            }
+        }
+        compiled
+    }
+
+    fn match_candidate(
+        &self,
+        candidate: &[u8],
+        is_dir: bool,
+        fold: bool,
+        best: &mut Option<usize>,
+    ) {
+        let key = fold_key(candidate, fold);
+        let key_slice = key.as_ref();
+        bump_max(best, self.exact_any.get(key_slice).copied());
+        if is_dir {
+            bump_max(best, self.exact_dir.get(key_slice).copied());
+        }
+        let (imm_parent, basename) = match key_slice.iter().rposition(|&b| b == b'/') {
+            Some(slash) => (&key_slice[..slash], &key_slice[slash + 1..]),
+            None => (b"".as_slice(), key_slice),
+        };
+        bump_max(best, self.basename_any.get(basename).copied());
+        if is_dir {
+            bump_max(best, self.basename_dir.get(basename).copied());
+        }
+        let ext = path_ext(basename);
+        if let Some(ext) = ext {
+            bump_max(best, self.ext_any.get(ext).copied());
+            if is_dir {
+                bump_max(best, self.ext_dir.get(ext).copied());
+            }
+        }
+        bump_max(best, self.dir_star_any.get(imm_parent).copied());
+        if is_dir {
+            bump_max(best, self.dir_star_dir.get(imm_parent).copied());
+        }
+        bump_max(best, self.dir_rec_any.get(b"".as_slice()).copied());
+        if is_dir {
+            bump_max(best, self.dir_rec_dir.get(b"".as_slice()).copied());
+        }
+        for parent in parents(key_slice) {
+            bump_max(best, self.dir_rec_any.get(parent).copied());
+            if is_dir {
+                bump_max(best, self.dir_rec_dir.get(parent).copied());
+            }
+            if let Some(bucket) = self.anchored_prefix_wildcards.get(parent) {
+                self.eval_bucket(bucket, candidate, is_dir, fold, best);
+            }
+        }
+        if !self.anchored_root_wildcards.is_empty() {
+            self.eval_bucket(&self.anchored_root_wildcards, candidate, is_dir, fold, best);
+        }
+        if let Some(ext) = ext
+            && let Some(bucket) = self.unanchored_ext_wildcards.get(ext)
+        {
+            self.eval_bucket(bucket, candidate, is_dir, fold, best);
+        }
+        if !self.unanchored_wildcards.is_empty() {
+            self.eval_bucket(&self.unanchored_wildcards, candidate, is_dir, fold, best);
+        }
+    }
+
+    fn eval_bucket(
+        &self,
+        bucket: &[usize],
+        candidate: &[u8],
+        is_dir: bool,
+        fold: bool,
+        best: &mut Option<usize>,
+    ) {
+        for &idx in bucket.iter().rev() {
+            if best.is_some_and(|prev| idx <= prev) {
+                break;
+            }
+            bump_sparse_perf(|c| c.non_cone_wildcard_evals += 1);
+            if self.rules[idx].0.matches_unbounded(candidate, is_dir, fold) {
+                *best = Some(idx);
+                break;
+            }
+        }
+    }
+
+    fn includes(&self, path: &[u8], fold: bool, cache: Option<&mut ParentCache>) -> bool {
+        let mut best = None;
+        let parent_dir = match path.iter().rposition(|&b| b == b'/') {
+            Some(slash) => &path[..slash],
+            None => b"",
+        };
+        if !parent_dir.is_empty() {
+            if let Some(cache) = cache {
+                if cache.has_cached && cache.last_parent.as_slice() == parent_dir {
+                    bump_sparse_perf(|c| c.non_cone_parent_cache_hits += 1);
+                    best = cache.last_parent_best;
+                } else {
+                    for dir in parents(path) {
+                        self.match_candidate(dir, true, fold, &mut best);
+                    }
+                    cache.last_parent.clear();
+                    cache.last_parent.extend_from_slice(parent_dir);
+                    cache.last_parent_best = best;
+                    cache.has_cached = true;
+                }
+            } else {
+                for dir in parents(path) {
+                    self.match_candidate(dir, true, fold, &mut best);
+                }
+            }
+        }
+        self.match_candidate(path, false, fold, &mut best);
+        best.is_some_and(|idx| self.rules[idx].1)
+    }
+}
+
 enum Matcher<'a> {
     All,
     Cone(Cone),
-    Rules(Vec<(glob::Pattern<'a>, bool)>),
+    Rules(Box<CompiledRules<'a>>),
 }
 
 impl Matcher<'_> {
     fn includes(&self, path: &[u8], fold: bool, budget: &mut usize) -> Result<bool, Error> {
         match self {
             Self::All => Ok(true),
-            Self::Cone(cone) => {
-                let lower;
-                let path = if fold {
-                    lower = path.to_ascii_lowercase();
-                    &lower
-                } else {
-                    path
-                };
-                let mut dirs = parents(path).rev();
-                let Some(dir) = dirs.next() else {
-                    return Ok(true);
-                };
-                let mut contains = |set: &HashSet<Vec<u8>>, name: &[u8]| {
-                    *budget = budget
-                        .checked_sub(1)
-                        .ok_or(crate::store::Error::Limit("cone directory probes"))?;
-                    Ok::<_, Error>(set.contains(name))
-                };
-                if contains(&cone.parents, dir)? || contains(&cone.selected, dir)? {
-                    return Ok(true);
-                }
-                for ancestor in dirs {
-                    if contains(&cone.selected, ancestor)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            Self::Rules(rules) => {
-                for (pattern, include) in rules.iter().rev() {
-                    if pattern.matches(path, false, fold, budget)? {
-                        return Ok(*include);
-                    }
-                    for dir in parents(path).rev() {
-                        if pattern.matches(dir, true, fold, budget)? {
-                            return Ok(*include);
-                        }
-                    }
-                }
-                Ok(false)
+            Self::Cone(cone) => Self::includes_cone(cone, path, fold, budget),
+            Self::Rules(rules) => Ok(rules.includes(path, fold, None)),
+        }
+    }
+
+    fn includes_cached(
+        &self,
+        path: &[u8],
+        fold: bool,
+        budget: &mut usize,
+        cache: &mut ParentCache,
+    ) -> Result<bool, Error> {
+        match self {
+            Self::All => Ok(true),
+            Self::Cone(cone) => Self::includes_cone(cone, path, fold, budget),
+            Self::Rules(rules) => Ok(rules.includes(path, fold, Some(cache))),
+        }
+    }
+
+    fn includes_cone(
+        cone: &Cone,
+        path: &[u8],
+        fold: bool,
+        budget: &mut usize,
+    ) -> Result<bool, Error> {
+        let lower;
+        let path = if fold {
+            lower = path.to_ascii_lowercase();
+            &lower
+        } else {
+            path
+        };
+        let mut dirs = parents(path).rev();
+        let Some(dir) = dirs.next() else {
+            return Ok(true);
+        };
+        let mut contains = |set: &HashSet<Vec<u8>>, name: &[u8]| {
+            *budget = budget
+                .checked_sub(1)
+                .ok_or(crate::store::Error::Limit("cone directory probes"))?;
+            Ok::<_, Error>(set.contains(name))
+        };
+        if contains(&cone.parents, dir)? || contains(&cone.selected, dir)? {
+            return Ok(true);
+        }
+        for ancestor in dirs {
+            if contains(&cone.selected, ancestor)? {
+                return Ok(true);
             }
         }
+        Ok(false)
     }
 }
 
@@ -1140,6 +1970,72 @@ mod tests {
                 count * 11
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn non_cone_compiled_rules_scale_without_wildcard_blowup() -> Result<(), Error> {
+        let mut counts = Vec::new();
+        for n in [100usize, 200, 400] {
+            let mut rules_bytes = Vec::new();
+            for i in 0..300 {
+                rules_bytes.extend_from_slice(format!("/d{i:04}/\n").as_bytes());
+            }
+            rules_bytes.extend_from_slice(b"!/d0000/secret.txt\n");
+            rules_bytes.extend_from_slice(b"/d0001/sub/*.rs\n");
+            rules_bytes.extend_from_slice(b"*.md\n");
+            let projection = Projection {
+                enabled: true,
+                cone: false,
+                sparse: false,
+                bytes: rules_bytes,
+            };
+            let matcher = projection.matcher(false)?;
+            let (included, perf) = measure_sparse_perf(|| -> Result<usize, Error> {
+                let mut budget = glob::budget();
+                let mut cache = ParentCache::default();
+                let mut yes = 0usize;
+                for dir in 0..n {
+                    for file in 0..10 {
+                        let path = format!("d{dir:04}/f{file:02}.txt");
+                        if matcher.includes_cached(
+                            path.as_bytes(),
+                            false,
+                            &mut budget,
+                            &mut cache,
+                        )? {
+                            yes += 1;
+                        }
+                    }
+                }
+                // Verify negation, prefix wildcard, and extension parity.
+                assert!(!matcher.includes_cached(
+                    b"d0000/secret.txt",
+                    false,
+                    &mut budget,
+                    &mut cache,
+                )?);
+                assert!(matcher.includes_cached(
+                    b"d0001/sub/lib.rs",
+                    false,
+                    &mut budget,
+                    &mut cache,
+                )?);
+                assert!(matcher.includes_cached(
+                    b"d9999/README.md",
+                    false,
+                    &mut budget,
+                    &mut cache,
+                )?);
+                Ok(yes)
+            });
+            let included = included?;
+            assert_eq!(included, n.min(300) * 10);
+            assert_eq!(perf.non_cone_wildcard_evals, 1);
+            assert!(perf.non_cone_parent_cache_hits >= n * 9);
+            counts.push(perf.non_cone_parent_cache_hits);
+        }
+        assert!(counts[2] >= counts[0] * 4);
         Ok(())
     }
 }

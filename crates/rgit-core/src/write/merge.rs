@@ -914,6 +914,7 @@ impl Repository {
             ));
         }
         let mut history = History::open_for_commit(self, request)?;
+        history.enable_sparse()?;
         if !options.no_commit {
             history.signer = crate::signing::Signer::new(
                 &self.inner,
@@ -1027,8 +1028,13 @@ impl Repository {
                 "rebase requires --root or an upstream",
             ));
         }
-        let mut history = History::open_for_commit(self, request)?;
+        let mut history = History::open_checked(self, MergeRequest::from(request), true)?;
         history.enable_sparse()?;
+        let shallow = crate::graph::read_shallow_boundaries(
+            &history.local.common,
+            self.object_hash(),
+            crate::GraphLimits::default(),
+        )?;
         history.hooks = hooks;
         history.sequence = sequence;
         history.signer = crate::signing::Signer::new(
@@ -1105,7 +1111,7 @@ impl Repository {
         if up_to_date
             && !options.rebase_merges
             && base != Some(old)
-            && super::rebase::has_merge_in_range(&history.db, old, base)?
+            && super::rebase::has_merge_in_range(&history.db, old, base, &shallow)?
         {
             // C Git only considers a rebase up-to-date when `base..HEAD` is
             // linear; any merge commit in that range must be flattened unless
@@ -1118,10 +1124,19 @@ impl Repository {
         {
             let graph = if multiple_bases {
                 let upstream = upstream.ok_or(Error::UnsupportedHistory("missing rebase base"))?;
-                replay_graph_excluding(self, &history.db, old, upstream)?
+                replay_graph_excluding(self, &history.db, old, upstream, &shallow)?
             } else {
-                replay_graph(self, &history.db, old, base)?
+                replay_graph(self, &history.db, old, base, &shallow)?
             };
+            if !shallow.is_empty()
+                && graph
+                    .iter()
+                    .any(|(id, _)| shallow.contains(&ObjectId::from(*id)))
+            {
+                return Err(Error::UnsupportedHistory(
+                    "rebase range crosses shallow boundary",
+                ));
+            }
             let mut commits: Vec<_> = graph
                 .iter()
                 .filter(|(_, parents)| parents.len() < 2)
@@ -1399,7 +1414,7 @@ impl Repository {
         signing: crate::signing::Signing,
     ) -> Result<HistoryOutcome, Error> {
         let mut history = if kind == HistoryKind::Rebase {
-            let mut h = History::open_checked(self, request.clone(), false)?;
+            let mut h = History::open_checked(self, request.clone(), true)?;
             h.enable_sparse()?;
             h
         } else if kind == HistoryKind::Merge {
@@ -1407,7 +1422,9 @@ impl Repository {
             // the worktree guard. Grafts and replacements remain forbidden.
             History::open_integration(self, request, true)?
         } else {
-            History::open_checked(self, request.clone(), false)?
+            let mut h = History::open_checked(self, request.clone(), false)?;
+            h.enable_sparse()?;
+            h
         };
         history.hooks = hooks;
         history.sequence = sequence;
@@ -1677,7 +1694,7 @@ impl Repository {
                 "commit during integration; use --continue or --abort",
             ));
         }
-        let mut history = History::open_for_commit(self, request)?;
+        let mut history = History::open_checked(self, MergeRequest::from(request), true)?;
         history.enable_sparse()?;
         let _guard = history.local.worktrees_lock()?;
         if self
@@ -3178,6 +3195,9 @@ impl<'a> History<'a> {
                     blobs,
                     stages,
                 } => {
+                    if starting && super::object::failpoint_active() {
+                        return Ok(false);
+                    }
                     if !blobs.is_empty() {
                         self.repo.install_prepared(
                             &self.local.common,
@@ -4081,9 +4101,18 @@ impl<'a> History<'a> {
             checkout_source = Some(source);
         }
         let hash = self.local.hash();
+        let sparse_ref = self.sparse.as_ref().filter(|s| s.is_sparse_index());
+        let local = &self.local;
         let encode = || {
             refresh.finish(&mut input, files);
-            index_plan.index(hash, &input, &projection.skipped, &known_trees)
+            if let Some(sparse_ref) = sparse_ref
+                && index_plan.stages.is_empty()
+            {
+                let entries = index_plan.stored_entries(&input, &projection.skipped);
+                sparse_ref.encode_stored_index(local, snapshot.bytes(), entries, &[])
+            } else {
+                index_plan.index(hash, &input, &projection.skipped, &known_trees)
+            }
         };
         let plan_checkout = || {
             if carry && request.is_none() && plan.blobs.is_empty() && plan.stages.is_empty() {
@@ -5772,19 +5801,31 @@ impl<'a> History<'a> {
             false,
             &self.db,
         )?;
-        let rows: Vec<_> = target
-            .iter()
-            .map(|(path, &leaf)| {
-                let mut row = entry(path, leaf);
-                row.skip_worktree = visibility.skipped.contains(path);
-                row
-            })
-            .collect();
-        let bytes = encode_index(
-            self.local.hash(),
-            self.local.index_version(snapshot.bytes())?,
-            &rows,
-        )?;
+        let bytes = if let Some(sparse_ref) = self.sparse.as_ref().filter(|s| s.is_sparse_index()) {
+            let stored: Vec<_> = target
+                .iter()
+                .map(|(path, &leaf)| {
+                    let mut row = entry(path, leaf);
+                    row.skip_worktree = visibility.skipped.contains(path);
+                    crate::inspection::StoredEntry::from(row)
+                })
+                .collect();
+            sparse_ref.encode_stored_index(&self.local, snapshot.bytes(), stored, &[])?
+        } else {
+            let rows: Vec<_> = target
+                .iter()
+                .map(|(path, &leaf)| {
+                    let mut row = entry(path, leaf);
+                    row.skip_worktree = visibility.skipped.contains(path);
+                    row
+                })
+                .collect();
+            encode_index(
+                self.local.hash(),
+                self.local.index_version(snapshot.bytes())?,
+                &rows,
+            )?
+        };
         let head = self.local.head()?;
         let old = self.local.head_oid(&head)?;
         let head_lock = self.local.store.lock_ref(git, HEAD)?;
@@ -6409,6 +6450,31 @@ impl IntegrationPlan {
         Ok(plan)
     }
 
+    fn stored_entries(
+        &self,
+        input: &crate::inspection::IndexState,
+        skipped: &BTreeSet<Vec<u8>>,
+    ) -> Vec<crate::inspection::StoredEntry> {
+        let mut entries = Vec::with_capacity(self.worktree.len());
+        let mut prior = input.entries.iter().peekable();
+        for (path, leaf) in &self.worktree {
+            if !self.stages.contains_key(path) {
+                let mut row = entry(path, *leaf);
+                row.skip_worktree = skipped.contains(path);
+                while prior.next_if(|old| old.path < *path).is_some() {}
+                if let Some(old) = prior.next_if(|old| old.path == *path)
+                    && old.mode == leaf.mode
+                    && old.id.oid() == row.oid
+                    && old.skip_worktree == row.skip_worktree
+                {
+                    row.stat = old.kernel_entry().stat;
+                }
+                entries.push(crate::inspection::StoredEntry::from(row));
+            }
+        }
+        entries
+    }
+
     fn index(
         &self,
         hash: rgit_kernel::oid::HashKind,
@@ -6479,6 +6545,7 @@ fn replay_graph_excluding(
     db: &ObjectDatabase,
     tip: Oid,
     upstream: Oid,
+    shallow: &std::collections::HashSet<ObjectId>,
 ) -> Result<Vec<(Oid, Vec<Oid>)>, Error> {
     const MAX_COMMITS: usize = 10_000;
     let excluded = crate::rev_list::QueryWalk::new(repo, crate::GraphLimits::default())?
@@ -6498,9 +6565,13 @@ fn replay_graph_excluding(
             return Err(WorkflowError::Limit("replay commits").into());
         }
         let object = read_commit(db, id)?;
-        let parents = headers(&object.data, b"parent ")
-            .map(|p| parse_oid(id.kind(), p))
-            .collect::<Result<Vec<_>, _>>()?;
+        let parents = if shallow.contains(&ObjectId::from(id)) {
+            Vec::new()
+        } else {
+            headers(&object.data, b"parent ")
+                .map(|p| parse_oid(id.kind(), p))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         pending.push((id, Some(parents.clone())));
         pending.extend(parents.into_iter().rev().map(|parent| (parent, None)));
     }

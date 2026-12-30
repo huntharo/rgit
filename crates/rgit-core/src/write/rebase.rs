@@ -818,6 +818,7 @@ pub(super) fn has_merge_in_range(
     db: &ObjectDatabase,
     tip: Oid,
     base: Option<Oid>,
+    shallow: &std::collections::HashSet<crate::ObjectId>,
 ) -> Result<bool, Error> {
     let mut cursor = tip;
     let mut steps = 0usize;
@@ -825,6 +826,9 @@ pub(super) fn has_merge_in_range(
         steps += 1;
         if steps > MAX_COMMITS {
             return Err(WorkflowError::Limit("replay commits").into());
+        }
+        if shallow.contains(&crate::ObjectId::from(cursor)) {
+            break;
         }
         let object = read_commit(db, cursor)?;
         let mut parents = headers(&object.data, b"parent ");
@@ -866,6 +870,7 @@ pub(super) fn replay_graph(
     db: &ObjectDatabase,
     tip: Oid,
     base: Option<Oid>,
+    shallow: &std::collections::HashSet<crate::ObjectId>,
 ) -> Result<Vec<(Oid, Vec<Oid>)>, Error> {
     let mut excluded = std::collections::HashSet::new();
     let mut seen = BTreeSet::new();
@@ -883,9 +888,13 @@ pub(super) fn replay_graph(
             return Err(WorkflowError::Limit("replay commits").into());
         }
         let object = read_commit(db, id)?;
-        let parents = headers(&object.data, b"parent ")
-            .map(|p| parse_oid(id.kind(), p))
-            .collect::<Result<Vec<_>, _>>()?;
+        let parents = if shallow.contains(&crate::ObjectId::from(id)) {
+            Vec::new()
+        } else {
+            headers(&object.data, b"parent ")
+                .map(|p| parse_oid(id.kind(), p))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         if parents.len() > 1
             && excluded.is_empty()
             && let Some(base) = base

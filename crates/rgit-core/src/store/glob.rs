@@ -24,6 +24,66 @@ impl<'a> Pattern<'a> {
         }
     }
 
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub(crate) fn anchored(&self) -> bool {
+        self.anchored
+    }
+
+    pub(crate) fn directory(&self) -> bool {
+        self.directory
+    }
+
+    /// Match without charging a shared cross-repository byte-product budget.
+    /// `wild()` uses a polynomial-time two-vector NFA (O(|pattern| * |text|)),
+    /// so callers using pre-indexed prefix/literal pruning can run safely on
+    /// large repositories (e.g. 30k paths x 300 non-cone sparse patterns).
+    pub(crate) fn matches_unbounded(&self, path: &[u8], directory: bool, fold: bool) -> bool {
+        if self.bytes.is_empty() || (self.directory && !directory) {
+            return false;
+        }
+        let path = if self.anchored {
+            path
+        } else {
+            path.rsplit(|&b| b == b'/').next().unwrap_or(path)
+        };
+        if !self.bytes.contains(&b'*')
+            && !self.bytes.contains(&b'?')
+            && !self.bytes.contains(&b'[')
+            && !self.bytes.contains(&b'\\')
+        {
+            return if fold {
+                self.bytes.eq_ignore_ascii_case(path)
+            } else {
+                self.bytes == path
+            };
+        }
+        if !self.anchored
+            && let Some(suffix) = self.bytes.strip_prefix(b"*")
+            && !suffix
+                .iter()
+                .any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+        {
+            return path.len() >= suffix.len()
+                && if fold {
+                    path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                } else {
+                    path.ends_with(suffix)
+                };
+        }
+        for (i, &byte) in self.bytes.iter().enumerate() {
+            if matches!(byte, b'*' | b'?' | b'[' | b'\\') {
+                break;
+            }
+            if path.get(i).is_none_or(|&b| !equal(byte, b, fold)) {
+                return false;
+            }
+        }
+        wild(self.bytes, path, fold, true)
+    }
+
     pub(crate) fn matches(
         &self,
         path: &[u8],

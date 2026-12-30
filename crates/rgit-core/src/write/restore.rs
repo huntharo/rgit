@@ -8,7 +8,8 @@ use super::{
     LockFile,
     branch::{LocalRepository, WorkflowError},
     failpoint,
-    switch::{Checkout, IndexSnapshot, Tree, indexed, tree_index_with, validate_names},
+    sparse_checkout::{SparsePaths, SparseWorking},
+    switch::{Checkout, IndexSnapshot, Tree, indexed_projection, tree_index_with, validate_names},
 };
 
 impl crate::Repository {
@@ -57,13 +58,28 @@ impl LocalRepository {
         snapshot: &IndexSnapshot,
         state: &crate::inspection::IndexState,
         rows: &[rgit_kernel::index::Entry<'_>],
+        projection: Option<&SparseWorking<'_>>,
     ) -> Result<(), Error> {
         let records = state.resolve_undo.after_entries(rows);
+        let encoded = if let Some(projection) = projection
+            && projection.is_sparse_index()
+            && records.is_empty()
+            && !rows.iter().any(|row| row.stage != 0)
+        {
+            let stored = rows
+                .iter()
+                .copied()
+                .map(crate::inspection::StoredEntry::from)
+                .collect();
+            projection.encode_stored_index(self, snapshot.bytes(), stored, &records)?
+        } else {
+            super::switch::encode_index_with(self.hash(), state.version, rows, &records)?
+        };
         let bytes = crate::index_ext::policy::finish_with(
             &self.store,
             &self.git,
             snapshot.bytes(),
-            super::switch::encode_index_with(self.hash(), state.version, rows, &records)?,
+            encoded,
             crate::SplitRequest::Config,
             crate::UntrackedRequest::Config,
         )?;
@@ -86,8 +102,15 @@ impl LocalRepository {
         self.preflight()?;
         let worktree = worktree || !staged;
         let wt = self.workdir()?;
+        let projection = SparseWorking::for_local(self)?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let state = snapshot.decode(self)?;
+        let state = snapshot.decode_for_projection(self, projection.is_some())?;
+        let skipped_before: BTreeSet<Vec<u8>> = state
+            .entries
+            .iter()
+            .filter(|row| row.skip_worktree)
+            .map(|row| row.path.clone())
+            .collect();
         let source = if reset.is_some() {
             state
                 .entries
@@ -103,7 +126,7 @@ impl LocalRepository {
                 })
                 .collect()
         } else {
-            indexed(&state.entries)?
+            indexed_projection(&state.entries, projection.is_some())?
         };
         let db = self.store.object_database()?;
         let target = match revision {
@@ -120,6 +143,7 @@ impl LocalRepository {
         };
         let paths = select_paths_inner(self, paths, &source, &target, reset.is_some())?;
         if let Some(intent) = reset {
+            let visibility = SparsePaths::classify(projection.as_ref(), wt, &paths)?;
             // Keep unrelated stages, extended flags and stat data intact.
             let mut rows: Vec<_> = state
                 .entries
@@ -130,7 +154,9 @@ impl LocalRepository {
             for path in &paths {
                 if let Some(&leaf) = target.get(path) {
                     self.sync_object(leaf.oid)?;
-                    rows.push(super::switch::entry(path, leaf));
+                    let mut row = super::switch::entry(path, leaf);
+                    row.skip_worktree = visibility.skipped.contains(path);
+                    rows.push(row);
                 }
             }
             if intent {
@@ -140,10 +166,10 @@ impl LocalRepository {
                     .collect();
                 self.add_reset_intents(&mut rows, &selected, &target)?;
                 self.ensure_intent_blob(&rows)?;
-                return self.publish_reset_rows(&snapshot, &state, &rows);
+                return self.publish_reset_rows(&snapshot, &state, &rows, projection.as_ref());
             }
             rows.sort_by_key(|row| row.path);
-            return self.publish_reset_rows(&snapshot, &state, &rows);
+            return self.publish_reset_rows(&snapshot, &state, &rows, projection.as_ref());
         }
         let mut new_index = source.clone();
         for path in &paths {
@@ -157,22 +183,70 @@ impl LocalRepository {
             }
         }
         validate_names(self, new_index.keys().map(Vec::as_slice))?;
+        let visibility = SparsePaths::classify(projection.as_ref(), wt, &paths)?;
+        let worktree_paths: BTreeSet<Vec<u8>> = if projection.is_some() {
+            paths
+                .iter()
+                .filter(|path| !visibility.skipped.contains(*path))
+                .cloned()
+                .collect()
+        } else {
+            paths.clone()
+        };
         let plan = Checkout::new(
             self,
             worktree.then_some(wt),
             &source,
             &target,
-            &paths,
+            &worktree_paths,
             false,
             &db,
         )?;
         plan.refuse_untracked_overwrites(&source)?;
-        let lock = prepare_index_with(
-            self,
-            &snapshot,
-            staged.then_some(&new_index),
-            &state.resolve_undo.records,
-        )?;
+        let lock = if let Some(projection) = &projection
+            && staged
+        {
+            let mut next_skipped = skipped_before;
+            for path in &paths {
+                if !new_index.contains_key(path) {
+                    next_skipped.remove(path);
+                } else if visibility.skipped.contains(path) {
+                    next_skipped.insert(path.clone());
+                } else {
+                    next_skipped.remove(path);
+                }
+            }
+            let stored: Vec<_> = new_index
+                .iter()
+                .map(|(path, &leaf)| {
+                    let mut row = super::switch::entry(path, leaf);
+                    row.skip_worktree = next_skipped.contains(path);
+                    crate::inspection::StoredEntry::from(row)
+                })
+                .collect();
+            let encoded = projection.encode_stored_index(
+                self,
+                snapshot.bytes(),
+                stored,
+                &state.resolve_undo.records,
+            )?;
+            let bytes = crate::index_ext::policy::finish_with(
+                &self.store,
+                &self.git,
+                snapshot.bytes(),
+                encoded,
+                crate::SplitRequest::Config,
+                crate::UntrackedRequest::Config,
+            )?;
+            prepare_index_bytes(self, &snapshot, Some(&bytes))?
+        } else {
+            prepare_index_with(
+                self,
+                &snapshot,
+                staged.then_some(&new_index),
+                &state.resolve_undo.records,
+            )?
+        };
         failpoint("restore.before-worktree")?;
         snapshot.confirm(&self.git)?;
         lock.confirm_ownership()?;

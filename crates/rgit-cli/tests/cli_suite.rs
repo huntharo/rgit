@@ -239,6 +239,7 @@ mod wave15_midx_bitmap_pack;
 mod wave15_ref_merged_structure;
 mod wave15_worktree_renames_myers;
 mod wave16_refs_alternates_blame;
+mod wave16_sparse_worktree_shallow;
 mod wave16_transport_partial_push;
 mod wave20b_audit;
 mod wave21_audit;

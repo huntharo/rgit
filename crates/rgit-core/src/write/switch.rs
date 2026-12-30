@@ -1748,7 +1748,7 @@ impl Checkout {
                 hints.is_packed(first).map_err(boxed)?;
             }
         }
-        let lanes = hints.reader_lanes(8);
+        let lanes = hints.reader_lanes(4);
         drop(hints);
         let io = crate::fsx::current_io_scope();
         std::thread::scope(|scope| {
@@ -1765,10 +1765,30 @@ impl Checkout {
                     let mut remaining = budget / lanes;
                     let mut reader = ReadSession::new(db);
                     let mut verified = Vec::new();
+                    let allow_header_only =
+                        !db.has_replacements() && !super::object::failpoint_active();
                     for &id in runs.flatten() {
+                        let is_output = outputs.contains(&id);
+                        // Preimage-only packed blobs only need their verified
+                        // header size for clean-worktree comparison; avoid
+                        // inflating and hashing 15k old blobs twice.
+                        if !is_output
+                            && allow_header_only
+                            && !reader.may_be_loose(id)
+                            && let Ok((ObjectKind::Blob, size)) = reader.read_header(id)
+                        {
+                            verified.push((
+                                id,
+                                VerifiedBlob {
+                                    size,
+                                    loose: false,
+                                    bytes: None,
+                                },
+                            ));
+                            continue;
+                        }
                         let mut blob = VerifiedBlob {
-                            bytes: (remaining >= 256 * 1024 && outputs.contains(&id))
-                                .then(Vec::new),
+                            bytes: (remaining >= 256 * 1024 && is_output).then(Vec::new),
                             ..Default::default()
                         };
                         blob.loose = reader.checkout_blob(id, &mut blob).map_err(boxed)?;
@@ -1946,11 +1966,10 @@ impl Checkout {
 
     /// Only forced projections of unchanged tracked regular files can
     /// retain an existing inode. Require the exact authenticated output
-    /// bytes and leave conversions, replacements and durability alone.
+    /// identity/length and leave conversions, replacements and durability alone.
     #[cfg(target_os = "linux")]
     pub(super) fn reuse_identical_files(&mut self, source: &Tree) {
-        if self.images.is_empty()
-            || self.db.has_replacements()
+        if self.db.has_replacements()
             || crate::fsx::current_fsync_policy().should_sync(crate::fsx::FsyncComponent::Worktree)
         {
             return;
@@ -1962,8 +1981,7 @@ impl Checkout {
                 && source.get(path) == Some(&change.leaf)
                 && change
                     .clean_worktree
-                    .is_some_and(|(id, _)| id == change.leaf.oid)
-                && self.images.cached(change.leaf.oid).is_some();
+                    .is_some_and(|(id, _)| id == change.leaf.oid);
         }
     }
 
@@ -2295,13 +2313,25 @@ impl Checkout {
         let mut output_rules = BTreeMap::new();
         // Refuse unsupported configured conversions before any promised
         // payload object is materialized. Attribute objects were read above.
+        // Skip allocating per-path rules when neither `.gitattributes` nor
+        // default conversion settings are active.
         if let Some(config) = conversion {
-            for path in paths {
-                if require_clean && source.get(path).is_some_and(|leaf| leaf.mode != 0o120000) {
-                    input_rules.insert(path.as_slice(), input_attrs.rule(config, path)?);
-                }
-                if target.get(path).is_some_and(|leaf| leaf.mode != 0o120000) {
-                    output_rules.insert(path.as_slice(), output_attrs.rule(config, path)?);
+            let default_plain = !Conversion::new(config, &BTreeMap::new())?.active();
+            let input_plain =
+                default_plain && input_attrs.info.is_none() && input_attrs.files.is_empty();
+            let output_plain =
+                default_plain && output_attrs.info.is_none() && output_attrs.files.is_empty();
+            if !input_plain || !output_plain {
+                for path in paths {
+                    if !input_plain
+                        && require_clean
+                        && source.get(path).is_some_and(|leaf| leaf.mode != 0o120000)
+                    {
+                        input_rules.insert(path.as_slice(), input_attrs.rule(config, path)?);
+                    }
+                    if !output_plain && target.get(path).is_some_and(|leaf| leaf.mode != 0o120000) {
+                        output_rules.insert(path.as_slice(), output_attrs.rule(config, path)?);
+                    }
                 }
             }
         }
@@ -2368,19 +2398,22 @@ impl Checkout {
         };
         let mut reader = ReadSession::new(db);
         let mut sync = BTreeSet::new();
-        // A merge usually touches fewer files, but each one costs unrelated
-        // reads of the pack and its index. Wait for several at a time, and
-        // retain less because its resolved trees are still in memory.
+        // Keep the in-memory blob cache tightly bounded so large distant
+        // checkouts stream directly from the packfile instead of retaining
+        // tens of MiB of payload buffers in RAM. Order large batches by pack
+        // offset (`per_lane >= 512`) to minimize random pack window refills.
+        let total_changes = plan.clean.len() + plan.write.len();
         let (threshold, per_lane, budget) = match mode {
-            CheckoutMode::FastForward => (2048, 512, 256 * 1024 * 1024),
-            CheckoutMode::SparseProjection if paths.len() >= 2048 => (2048, 512, 256 * 1024 * 1024),
-            CheckoutMode::SparseProjection => (64, 32, 64 * 1024 * 1024),
-            CheckoutMode::Merge => (64, 32, 64 * 1024 * 1024),
-            // Branch switches and hard resets may project tens of thousands of
-            // files. Preflight and cache verified blob payloads in parallel as
-            // for fast-forwards, retaining all observation and CAS barriers.
+            CheckoutMode::FastForward => (2048, 512, 8 * 1024 * 1024),
+            CheckoutMode::SparseProjection if paths.len() >= 2048 => (2048, 512, 8 * 1024 * 1024),
+            CheckoutMode::SparseProjection => (64, 32, 4 * 1024 * 1024),
+            CheckoutMode::Merge => (64, 32, 8 * 1024 * 1024),
             CheckoutMode::Worktree | CheckoutMode::OverwriteIgnored if convert => {
-                (256, 64, 256 * 1024 * 1024)
+                if total_changes >= 2048 {
+                    (256, 512, 8 * 1024 * 1024)
+                } else {
+                    (256, 64, 4 * 1024 * 1024)
+                }
             }
             _ => (usize::MAX, 1, 0),
         };
@@ -2540,6 +2573,8 @@ impl Checkout {
                 change.spool(repo, &mut plan.images)?;
             }
         }
+        drop(verified);
+        drop(input_rules);
         // Keep process-filter delay support across paths, with a bounded
         // input batch and immediate spooling of each completed response.
         let mut filtered = output_rules
@@ -2729,6 +2764,26 @@ impl Checkout {
 
     pub(super) fn filter_attributes(&self) -> bool {
         self.filter_attributes
+    }
+
+    /// If `confirm(wt)` already proved `path` on disk equals an unmodified
+    /// regular ODB blob (not smudged, not diverged, not missing), return that
+    /// verified `Leaf` so the recovery journal does not re-read, re-hash, and
+    /// re-install thousands of already-durable packed blobs.
+    pub(super) fn clean_verified_regular(&self, path: &[u8]) -> Option<Leaf> {
+        let expected = self.clean.get(path)?;
+        if expected.smudged
+            || expected.diverged
+            || expected.is_symlink()
+            || expected.clean_worktree.is_none()
+        {
+            return None;
+        }
+        let observed = self.observed.get(path)?.as_ref()?;
+        if !matches!(observed.kind, Kind::File { .. }) {
+            return None;
+        }
+        Some(expected.leaf)
     }
 
     pub(super) fn smudged(&self, path: &[u8]) -> Result<Option<Vec<u8>>, Error> {
@@ -3432,6 +3487,7 @@ impl Checkout {
         file: &mut File,
         change: &Change,
         reader: &mut ReadSession<&ObjectDatabase>,
+        scratch: &mut Vec<u8>,
     ) -> Result<(), Error> {
         if !change.deferred {
             file.write_all(&change.data)?;
@@ -3441,6 +3497,12 @@ impl Checkout {
             } else {
                 file.write_all(&self.images.read(id)?)?;
             }
+        } else if change.len() <= 256 * 1024 {
+            scratch.clear();
+            reader
+                .checkout_blob(change.leaf.oid, scratch)
+                .map_err(boxed)?;
+            file.write_all(scratch)?;
         } else {
             let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
             reader
@@ -3521,6 +3583,7 @@ impl Checkout {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let run = || -> Result<(), Error> {
             let mut reader = ReadSession::new(&self.db);
+            let mut scratch = Vec::new();
             while let Some(&(stage, files)) =
                 jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
             {
@@ -3544,7 +3607,7 @@ impl Checkout {
                         };
                         let mut file = parent.create_new(leaf, mode)?;
                         stage.record(name, crate::fsx::file_id(&file)?);
-                        self.write_content(&mut file, change, &mut reader)?;
+                        self.write_content(&mut file, change, &mut reader, &mut scratch)?;
                     }
                     if self.stamps {
                         self.record_installed(path, parent.lstat(leaf)?);
@@ -3590,6 +3653,7 @@ impl Checkout {
         // Bound live temp files and parent descriptors across lanes.
         let mut handles = Vec::new();
         let mut reader = ReadSession::new(&self.db);
+        let mut scratch = Vec::new();
         let cloning = donors.filter(|donors| donors.has_donor());
         // A staged clone also keeps its donor open.
         let budget = lanes * if cloning.is_some() { 2 } else { 1 };
@@ -3638,7 +3702,7 @@ impl Checkout {
                     self.record_installed(path, meta);
                     continue;
                 }
-                let name = format!(".rgit-checkout-{}", unique_suffix()).into_bytes();
+                let name = checkout_temp_name();
                 let mode = if change.leaf.mode == 0o100755 {
                     0o777
                 } else {
@@ -3690,7 +3754,7 @@ impl Checkout {
                     published: false,
                 };
                 // Only the staged handles survive until the batch sync.
-                self.write_content(&mut temp.file, change, &mut reader)?;
+                self.write_content(&mut temp.file, change, &mut reader, &mut scratch)?;
                 staged.push((path, expected, temp, None));
             }
             crate::fsx::sync_files(
@@ -3709,16 +3773,15 @@ impl Checkout {
                 )?;
                 let parent = parent.as_ref().unwrap_or(wt);
                 let parent_id = parent.id()?;
-                if parent_id != temp.parent.id()? || !temp.owned()? {
+                let Some(before) = (parent_id == temp.parent.id()?)
+                    .then(|| temp.owned_meta())
+                    .transpose()?
+                    .flatten()
+                else {
                     return Err(WorkflowError::ChangedPath(path.clone()).into());
-                }
+                };
                 self.confirm_leaf(path, parent, leaf)?;
                 require_identity(parent, leaf, expected)?;
-                let before = if self.stamps {
-                    temp.parent.lstat(&temp.name)?
-                } else {
-                    None
-                };
                 if expected.is_some() {
                     parent.replace_worktree(&temp.name, leaf)?;
                 } else {
@@ -3727,7 +3790,7 @@ impl Checkout {
                 temp.published = true;
                 failpoint("checkout.batch-published")?;
                 if self.stamps {
-                    self.record_installed(path, installed_meta(before, parent.lstat(leaf)?));
+                    self.record_installed(path, installed_meta(Some(before), parent.lstat(leaf)?));
                 }
                 if let (Some(donors), Some(donor)) = (donors, donor) {
                     donors.record(parent, leaf, &donor);
@@ -4376,8 +4439,12 @@ struct StagedLeaf {
 #[cfg(unix)]
 impl StagedLeaf {
     fn owned(&self) -> Result<bool, Error> {
+        Ok(self.owned_meta()?.is_some())
+    }
+
+    fn owned_meta(&self) -> Result<Option<Meta>, Error> {
         let id = crate::fsx::file_id(&self.file)?;
-        Ok(self.parent.lstat(&self.name)?.is_some_and(|m| m.id == id))
+        Ok(self.parent.lstat(&self.name)?.filter(|m| m.id == id))
     }
 }
 
@@ -4767,6 +4834,19 @@ fn staged_leaf_pairs_leave_room_for_readers() {
 fn checkout_lanes() -> usize {
     // More simultaneous APFS mutations mostly add kernel contention.
     std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+}
+
+#[cfg(unix)]
+fn checkout_temp_name() -> Vec<u8> {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    };
+    static PID: OnceLock<u32> = OnceLock::new();
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = *PID.get_or_init(std::process::id);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(".rgit-checkout-{pid}-{seq}").into_bytes()
 }
 
 #[cfg(unix)]

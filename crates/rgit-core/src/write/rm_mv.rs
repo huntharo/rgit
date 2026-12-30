@@ -315,7 +315,8 @@ impl LocalRepository {
         let to = to.strip_suffix(b"/").unwrap_or(to);
         validate_path(from)?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let mut state = snapshot.decode(self)?;
+        let projection = super::sparse_checkout::SparseWorking::for_local(self)?;
+        let mut state = snapshot.decode_for_projection(self, projection.is_some())?;
         if state.entries.iter().any(|row| row.stage != 0) {
             return Err(Error::UnmergedIndex);
         }
@@ -426,11 +427,23 @@ impl LocalRepository {
                 row
             })
             .collect();
+        let encoded = if let Some(projection) = &projection
+            && projection.is_sparse_index()
+        {
+            projection.encode_stored_index(
+                self,
+                snapshot.bytes(),
+                state.entries,
+                &state.resolve_undo.records,
+            )?
+        } else {
+            super::index::encode_index(&state)?
+        };
         let bytes = crate::index_ext::policy::finish_with(
             &self.store,
             &self.git,
             snapshot.bytes(),
-            super::index::encode_index(&state)?,
+            encoded,
             crate::SplitRequest::Config,
             crate::UntrackedRequest::Config,
         )?;

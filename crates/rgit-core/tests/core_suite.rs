@@ -74,6 +74,7 @@ mod wave14_mega_renames;
 mod wave14_odb_packed_refs;
 mod wave15_midx_bitmap_pack;
 mod wave15_worktree_renames_myers;
+mod wave16_sparse_worktree_shallow;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;

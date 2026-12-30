@@ -1036,13 +1036,19 @@ fn record_listing(
         if name.eq_ignore_ascii_case(b".git") {
             continue;
         }
-        // The parent path is owned by the walk and stays byte-exact.
+        if !crate::inspection::native_component_ok(&name) {
+            return Err(Error::InvalidPath(if path.is_empty() {
+                name
+            } else {
+                join(path, &name)
+            }));
+        }
+        // The parent path is owned by the walk and already validated.
         let child = if path.is_empty() {
             name
         } else {
             join(path, &name)
         };
-        validate_path(&child)?;
         if index.is_none() && skip(&child, kind) {
             continue;
         }
@@ -1292,6 +1298,11 @@ fn untracked_paths_index(
         index.len(),
         (0..index.len()).map(|position| index.path(position)),
     );
+    // Walk entries from the same directory arrive consecutively. Narrow each
+    // tracked-file lookup to that directory's index slice `[lo..hi)` once per
+    // directory instead of running a full-index binary search per file.
+    let dir_cache: std::cell::RefCell<(Vec<u8>, usize, usize, bool)> =
+        std::cell::RefCell::new((Vec::new(), 0, index.len(), false));
     classify_untracked_filtered(
         mode,
         include_ignored,
@@ -1305,8 +1316,35 @@ fn untracked_paths_index(
                 return false;
             }
             bump_status_perf(|c| c.index_path_probes += 1);
-            let start = index.lower_bound(key);
-            start < index.len() && index.path(start) == key
+            let dir = match key.iter().rposition(|&b| b == b'/') {
+                Some(slash) => &key[..slash],
+                None => b"",
+            };
+            let (lo, hi) = {
+                let mut cache = dir_cache.borrow_mut();
+                if cache.3 && cache.0.as_slice() == dir {
+                    (cache.1, cache.2)
+                } else {
+                    let (lo, hi) = if dir.is_empty() {
+                        (0, index.len())
+                    } else if !dir_bloom.might_contain(dir) {
+                        (0, 0)
+                    } else {
+                        index.directory_range(dir)
+                    };
+                    cache.0.clear();
+                    cache.0.extend_from_slice(dir);
+                    cache.1 = lo;
+                    cache.2 = hi;
+                    cache.3 = true;
+                    (lo, hi)
+                }
+            };
+            if lo >= hi {
+                return false;
+            }
+            let start = index.lower_bound_in(lo, hi, key);
+            start < hi && index.path(start) == key
         },
         |prefix| {
             bump_status_perf(|c| c.bloom_dir_queries += 1);

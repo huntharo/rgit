@@ -24,7 +24,8 @@ pub struct Rename {
 }
 
 struct Signature {
-    chunks: BTreeMap<u64, usize>,
+    /// Sorted unique `(bucket, total_bytes)` pairs for cache-local two-pointer intersection.
+    chunks: Vec<(u64, usize)>,
     size: usize,
     /// Bytes in `chunks`, which leave out the CR of a CRLF in text.
     counted: usize,
@@ -85,12 +86,23 @@ fn scaled(common: impl FnOnce() -> usize, sizes: [usize; 2], minimum: u32) -> u3
 
 impl Signature {
     fn new(bytes: &[u8]) -> Self {
-        let mut chunks = BTreeMap::new();
+        let mut raw = Vec::with_capacity((bytes.len() / 32).clamp(8, 256));
         let mut counted = 0;
         spans(bytes, |key, length| {
-            *chunks.entry(key).or_default() += length;
+            raw.push((key, length));
             counted += length;
         });
+        raw.sort_unstable_by_key(|&(key, _)| key);
+        let mut chunks: Vec<(u64, usize)> = Vec::with_capacity(raw.len());
+        for (key, length) in raw {
+            if let Some(last) = chunks.last_mut()
+                && last.0 == key
+            {
+                last.1 += length;
+            } else {
+                chunks.push((key, length));
+            }
+        }
         Self {
             chunks,
             size: bytes.len(),
@@ -99,19 +111,24 @@ impl Signature {
     }
 
     fn seeds(&self) -> impl Iterator<Item = &u64> {
-        self.chunks.keys().take(SEEDS)
+        self.chunks.iter().take(SEEDS).map(|(key, _)| key)
     }
 
     fn common_bytes(&self, other: &Self) -> usize {
-        let (smaller, larger) = if self.chunks.len() <= other.chunks.len() {
-            (&self.chunks, &other.chunks)
-        } else {
-            (&other.chunks, &self.chunks)
-        };
-        smaller
-            .iter()
-            .map(|(key, bytes)| (*bytes).min(larger.get(key).copied().unwrap_or_default()))
-            .sum()
+        let (a, b) = (self.chunks.as_slice(), other.chunks.as_slice());
+        let (mut i, mut j, mut common) = (0, 0, 0);
+        while i < a.len() && j < b.len() {
+            match a[i].0.cmp(&b[j].0) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    common += a[i].1.min(b[j].1);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        common
     }
 
     fn similarity(&self, other: &Self) -> u8 {
@@ -496,46 +513,68 @@ fn pair_exact(
     added: &[&IndexEntry],
     copy_sources: Option<&[&IndexEntry]>,
 ) -> (BTreeSet<usize>, BTreeMap<Vec<u8>, Rename>) {
-    #[derive(Default)]
     struct Twins {
         first: usize,
-        /// Entries taken through the other queue are dropped at the front.
-        free: VecDeque<usize>,
+        /// Inline first free source to avoid allocating a `VecDeque` for the
+        /// overwhelming majority of unique-content blobs.
+        free_first: Option<usize>,
+        free_rest: VecDeque<usize>,
     }
-    let gone: BTreeMap<&[u8], usize> = removed
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| (entry.path.as_slice(), index))
-        .collect();
+    impl Twins {
+        fn new(first: usize) -> Self {
+            Self {
+                first,
+                free_first: None,
+                free_rest: VecDeque::new(),
+            }
+        }
+        fn push_free(&mut self, index: usize) {
+            if self.free_first.is_none() {
+                self.free_first = Some(index);
+            } else {
+                self.free_rest.push_back(index);
+            }
+        }
+        fn front_free(&mut self, taken: &[bool]) -> Option<usize> {
+            while let Some(index) = self.free_first {
+                if !taken[index] {
+                    return Some(index);
+                }
+                self.free_first = self.free_rest.pop_front();
+            }
+            None
+        }
+    }
+    let gone: Option<HashMap<&[u8], usize>> = copy_sources.map(|_| {
+        removed
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.path.as_slice(), index))
+            .collect()
+    });
     let all = copy_sources.unwrap_or(removed);
-    let mut twins: BTreeMap<_, Twins> = BTreeMap::new();
+    type TwinKey<'a> = ((ObjectId, u32), Option<&'a [u8]>);
+    let mut twins: HashMap<TwinKey<'_>, Twins> = HashMap::with_capacity(all.len() * 2);
     for (index, entry) in all.iter().enumerate() {
         let content = (entry.id, file_type(entry));
+        let is_gone = gone
+            .as_ref()
+            .is_none_or(|map| map.contains_key(entry.path.as_slice()));
         for key in [(content, None), (content, Some(basename(&entry.path)))] {
-            let twins = twins.entry(key).or_insert_with(|| Twins {
-                first: index,
-                ..Twins::default()
-            });
-            if gone.contains_key(entry.path.as_slice()) {
-                twins.free.push_back(index);
+            let entry_twins = twins.entry(key).or_insert_with(|| Twins::new(index));
+            if is_gone {
+                entry_twins.push_free(index);
             }
         }
     }
-    let mut taken = BTreeSet::new();
+    let mut taken = vec![false; all.len()];
     let mut used = BTreeSet::new();
     let mut paired = BTreeMap::new();
     for entry in added {
         let content = (entry.id, file_type(entry));
         let mut look = |name| {
-            let twins = twins.get_mut(&(content, name))?;
-            while twins
-                .free
-                .front()
-                .is_some_and(|index| taken.contains(index))
-            {
-                twins.free.pop_front();
-            }
-            Some((twins.first, twins.free.front().copied()))
+            let entry_twins = twins.get_mut(&(content, name))?;
+            Some((entry_twins.first, entry_twins.front_free(&taken)))
         };
         let Some((first, free)) = look(None) else {
             continue;
@@ -549,8 +588,12 @@ fn pair_exact(
             Some((named, None)) => free.map_or(named, |free| free.min(named)),
             None => free.unwrap_or(first),
         };
-        taken.insert(source);
-        used.extend(gone.get(all[source].path.as_slice()));
+        taken[source] = true;
+        if let Some(gone) = &gone {
+            used.extend(gone.get(all[source].path.as_slice()));
+        } else {
+            used.insert(source);
+        }
         paired.insert(
             entry.path.clone(),
             Rename {
