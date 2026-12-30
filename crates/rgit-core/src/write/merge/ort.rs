@@ -1171,6 +1171,133 @@ impl LeftRenameCache {
         None
     }
 
+    /// Resolve multiple unresolved inexact left-side sources together so
+    /// competing destinations are arbitrated by candidate slots instead of
+    /// falling back to a full-tree merge.
+    pub(super) fn resolve_left_renames_batch(
+        &mut self,
+        cache: &mut TreeCache<'_>,
+        from_paths: &[Vec<u8>],
+    ) -> Result<(), Error> {
+        if self.threshold == 0 || self.threshold >= 100 || self.unmatched_added.is_empty() {
+            return Ok(());
+        }
+        let mut unresolved: Vec<(&[u8], Leaf)> = Vec::new();
+        for path in from_paths {
+            if self.exact_subtree_for_old(path).is_some()
+                || self.exact_pairs.contains_key(path)
+                || self.inexact_resolved.contains_key(path)
+            {
+                continue;
+            }
+            if let Some(&leaf) = self.unmatched_removed.get(path)
+                && (leaf.mode & 0o170000) == 0o100000
+            {
+                unresolved.push((path.as_slice(), leaf));
+            }
+        }
+        if unresolved.len() < 2 {
+            return Ok(());
+        }
+        // Try O(1) fast paths (unique basename and directory-rename-guided
+        // destination) first so bulk directory renames with thousands of
+        // unmatched files never scan the full unmatched_added matrix.
+        let mut remaining: Vec<(&[u8], Leaf)> = Vec::new();
+        for (from, src_leaf) in unresolved {
+            if let Some(found) = self.resolve_inexact_fast(cache, from, src_leaf)? {
+                record_stat(|s| s.rename_cache_misses += 1);
+                self.inexact_rev.insert(found.clone(), from.to_vec());
+                self.add_leaf_votes(from, &found);
+                self.inexact_resolved.insert(from.to_vec(), Some(found));
+            } else {
+                remaining.push((from, src_leaf));
+            }
+        }
+        if remaining.len() < 2 {
+            return Ok(());
+        }
+        let unresolved = remaining;
+        let targets: Vec<(&Vec<u8>, &Leaf)> = self
+            .unmatched_added
+            .iter()
+            .filter(|(p, leaf)| {
+                (leaf.mode & 0o170000) == 0o100000 && !self.inexact_rev.contains_key(*p)
+            })
+            .collect();
+        if targets.is_empty() {
+            for (from, _) in unresolved {
+                self.inexact_resolved.insert(from.to_vec(), None);
+            }
+            return Ok(());
+        }
+        let sources_count = self
+            .unmatched_removed
+            .len()
+            .saturating_sub(self.inexact_rev.len())
+            .max(unresolved.len());
+        if self.rename_limit > 0
+            && (sources_count as u128).saturating_mul(targets.len() as u128)
+                > (self.rename_limit as u128).saturating_mul(self.rename_limit as u128)
+        {
+            for (from, _) in unresolved {
+                self.inexact_resolved.insert(from.to_vec(), None);
+            }
+            return Ok(());
+        }
+        let src_entries: Vec<IndexEntry> = unresolved
+            .iter()
+            .map(|&(p, leaf)| IndexEntry {
+                path: p.to_vec(),
+                mode: leaf.mode,
+                id: leaf.oid.into(),
+                stage: 0,
+                assume_unchanged: false,
+                skip_worktree: false,
+                intent_to_add: false,
+            })
+            .collect();
+        let tgt_entries: Vec<IndexEntry> = targets
+            .into_iter()
+            .map(|(p, &leaf)| IndexEntry {
+                path: p.clone(),
+                mode: leaf.mode,
+                id: leaf.oid.into(),
+                stage: 0,
+                assume_unchanged: false,
+                skip_worktree: false,
+                intent_to_add: false,
+            })
+            .collect();
+        let src_refs: Vec<&IndexEntry> = src_entries.iter().collect();
+        let tgt_refs: Vec<&IndexEntry> = tgt_entries.iter().collect();
+        let mut limit = crate::rename::Limit::new(self.rename_limit);
+        let pairs = crate::rename::detect_limited(
+            &src_refs,
+            &tgt_refs,
+            self.threshold,
+            crate::rename::Mode::Renames,
+            &mut limit,
+            |entry| {
+                record_stat(|s| s.rename_blob_reads += 1);
+                cache.read_blob(entry.id.oid())
+            },
+        )?;
+        let mut by_from: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for (to, pair) in pairs {
+            by_from.insert(pair.from, to);
+        }
+        for (from, _) in unresolved {
+            record_stat(|s| s.rename_cache_misses += 1);
+            let found = by_from.remove(from);
+            if let Some(ref to) = found {
+                self.inexact_rev.insert(to.clone(), from.to_vec());
+                self.add_leaf_votes(from, to);
+            }
+            self.inexact_resolved.insert(from.to_vec(), found);
+        }
+        Ok(())
+    }
+
     /// Resolve where `from` (a path present in `base_tree` and absent in `ours_tree`)
     /// moved in `ours_tree`.
     pub(super) fn resolve_left_rename(
@@ -1217,7 +1344,7 @@ impl LeftRenameCache {
         Ok(found)
     }
 
-    fn resolve_inexact_single(
+    fn resolve_inexact_fast(
         &mut self,
         cache: &mut TreeCache<'_>,
         from: &[u8],
@@ -1286,6 +1413,19 @@ impl LeftRenameCache {
                 }
                 break;
             }
+        }
+
+        Ok(None)
+    }
+
+    fn resolve_inexact_single(
+        &mut self,
+        cache: &mut TreeCache<'_>,
+        from: &[u8],
+        src_leaf: Leaf,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if let Some(found) = self.resolve_inexact_fast(cache, from, src_leaf)? {
+            return Ok(Some(found));
         }
 
         // General fallback: respect `merge.renameLimit` on the remaining unmatched matrix.
@@ -1735,6 +1875,11 @@ pub(super) enum StepOutcome {
         blobs: Blobs,
         right_delta: FlatDelta,
     },
+    Conflict {
+        edits: BTreeMap<Vec<u8>, Option<Leaf>>,
+        blobs: Blobs,
+        stages: BTreeMap<Vec<u8>, Stages>,
+    },
     Fallback,
 }
 
@@ -1764,19 +1909,22 @@ pub(super) fn merge_pick_step(
         return Ok(StepOutcome::Fallback);
     };
 
-    // The single-source shortcut cannot arbitrate competing similarity scores.
+    // Arbitrate multiple unmatched inexact sources in a single batch so
+    // competing destinations are resolved without falling back to full merge.
     if left_cache.threshold > 0
         && left_cache.threshold < 100
         && !left_cache.unmatched_added.is_empty()
-        && right_delta
+    {
+        let batch: Vec<Vec<u8>> = right_delta
             .modified
             .keys()
             .chain(right_delta.removed.keys())
             .filter(|p| left_cache.unmatched_removed.contains_key(*p))
-            .nth(1)
-            .is_some()
-    {
-        return Ok(StepOutcome::Fallback);
+            .cloned()
+            .collect();
+        if batch.len() >= 2 {
+            left_cache.resolve_left_renames_batch(cache, &batch)?;
+        }
     }
 
     // 1. Resolve relevant left-side (`base -> ours`) renames for touched paths.
@@ -2344,6 +2492,10 @@ pub(super) fn merge_pick_step(
             right_delta,
         })
     } else {
-        Ok(StepOutcome::Fallback)
+        Ok(StepOutcome::Conflict {
+            edits,
+            blobs: new_blobs,
+            stages: stages_map,
+        })
     }
 }
