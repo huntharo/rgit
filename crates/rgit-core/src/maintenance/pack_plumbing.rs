@@ -130,7 +130,7 @@ type PathGroups = BTreeMap<Oid, (u32, u32)>;
 enum Selection {
     Ids(BTreeSet<Oid>, PathGroups),
     Indexed(Box<LocalPack>, Vec<u8>),
-    SparseRange(PackRoots),
+    SparseRange(PackRoots, Box<store::commit_graph::WalkGraph>),
 }
 
 /// Listed objects whose path is kept to group delta candidates. Later
@@ -843,9 +843,10 @@ impl Repository {
                         reverse: result.reverse,
                     }));
                 }
-                Selection::SparseRange(roots) => {
+                Selection::SparseRange(roots, graph) => {
                     if let Some(encoded) = self.pack_sparse_range(
                         &roots,
+                        &graph,
                         &options,
                         non_empty,
                         output,
@@ -1206,13 +1207,26 @@ impl Repository {
             } else {
                 None
             };
-            // A complete indexed pack can keep both the walk and the output
-            // index in ordinal space when packing full history or bitmap output.
-            // Negative ranges (`HEAD ^HEAD~50`) avoid scanning every record
-            // header of a multi-million-object pack and instead use the unified
-            // single-session sparse range packer below.
-            if (roots.negative.is_empty() || bitmap.is_some())
+            // Only commit-graph ranks support pruning the negative walk.
+            // Without them, use the complete pack index when available.
+            // Classifying roots before falling back would visit them twice.
+            if !roots.negative.is_empty()
+                && bitmap.is_none()
                 && !options.incremental
+                && !options.delta_islands
+                && !options.include_tag
+                && !options.thin
+                && !options.no_reuse_object
+                && self.config_bool("core.commitgraph")? != Some(false)
+                && let Some(graph) = store::commit_graph::WalkGraph::open_query(
+                    &self.common_anchor()?.sub(b"objects")?,
+                    self.object_hash(),
+                    &[],
+                )?
+            {
+                return Ok(Selection::SparseRange(roots, Box::new(graph)));
+            }
+            if !options.incremental
                 && !options.delta_islands
                 && !options.include_tag
                 && !options.thin
@@ -1237,14 +1251,6 @@ impl Repository {
                 ));
             }
             if !roots.negative.is_empty() {
-                if !options.incremental
-                    && !options.delta_islands
-                    && !options.include_tag
-                    && !options.thin
-                    && !options.no_reuse_object
-                {
-                    return Ok(Selection::SparseRange(roots));
-                }
                 return self.list_pack_ids(revisions, options);
             }
             // The listing API materializes paths and reads blob contents.
@@ -1293,6 +1299,7 @@ impl Repository {
     fn pack_sparse_range(
         &self,
         roots: &PackRoots,
+        g: &store::commit_graph::WalkGraph,
         options: &PackOptions,
         non_empty: bool,
         output: &mut dyn Write,
@@ -1306,14 +1313,8 @@ impl Repository {
         let omit_blobs = matches!(options.filter, Some(ObjectFilter::BlobNone));
         let db = self.inner.object_database()?;
         let mut read = ReadSession::new(&db);
-        if self.config_bool("core.commitgraph")? == Some(false) {
-            return Ok(None);
-        }
         read.pin_batch_catalog();
         let mut batch_ctx = store::odb::BatchPackContext::new();
-        let objects_anchor = self.common_anchor()?.sub(b"objects")?;
-        let graph = store::commit_graph::WalkGraph::open_query(&objects_anchor, hash, &[])?;
-
         let mut pos_tags: HashSet<ObjectId> = HashSet::new();
         let mut neg_tags: HashSet<ObjectId> = HashSet::new();
         let mut pos_trees: Vec<Oid> = Vec::new();
@@ -1329,9 +1330,7 @@ impl Repository {
                 let mut cur = root;
                 let mut depth = 0usize;
                 loop {
-                    if let Some(g) = &graph
-                        && g.position(cur).is_some()
-                    {
+                    if g.position(cur).is_some() {
                         if is_neg {
                             neg_commit_roots.push(cur);
                         } else {
@@ -1390,26 +1389,17 @@ impl Repository {
                 }
             }
         }
-        if let Some(g) = &graph {
-            g.check_query()?;
-        }
-
-        // Only topological ranks prove that no outstanding negative tip
-        // can reach a popped positive. Timestamps alone cannot prove that.
-        let graph_roots = graph.as_ref().and_then(|g| {
-            let mut neg_pos = Vec::with_capacity(neg_commit_roots.len());
-            for &oid in &neg_commit_roots {
-                neg_pos.push(g.position(oid)?);
-            }
-            let mut pos_pos = Vec::with_capacity(pos_commit_roots.len());
-            for &oid in &pos_commit_roots {
-                pos_pos.push(g.position(oid)?);
-            }
-            Some((g, neg_pos, pos_pos))
-        });
-
+        g.check_query()?;
+        let positions = |roots: &[Oid]| {
+            roots
+                .iter()
+                .map(|&id| g.position(id))
+                .collect::<Option<Vec<_>>>()
+        };
         let mut positive_commits: Vec<Oid> = Vec::new();
-        if let Some((g, neg_pos, pos_pos)) = graph_roots {
+        if let (Some(neg_pos), Some(pos_pos)) =
+            (positions(&neg_commit_roots), positions(&pos_commit_roots))
+        {
             for &p in neg_pos.iter().chain(&pos_pos) {
                 let object = read.read_arc(g.id(p))?;
                 if object.kind != ObjectKind::Commit {
