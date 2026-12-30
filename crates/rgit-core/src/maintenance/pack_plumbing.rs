@@ -309,35 +309,40 @@ impl EncodedPack {
 
 impl Repository {
     pub fn count_objects(&self, verbose: bool) -> Result<ObjectCounts, Error> {
-        let storage = Storage::open(self)?;
+        // Inventory is read-only and local. Reuse the discovery anchor
+        // without opening a write session, per-worktree files or a catalog.
+        let objects = self.inner.shared().sub(b"objects")?;
+        let hash = self.object_hash();
+        if objects.lstat(b"info/alternates")?.is_some() {
+            store::alternates::load(&objects)?;
+        }
         let mut counts = ObjectCounts::default();
-        let mut loose_ids = BTreeSet::new();
-        for (prefix, kind) in storage.objects.read_dir(b"")? {
+        let mut loose_ids = Vec::new();
+        for (prefix, kind) in objects.read_dir_types(b"")? {
             if kind != Kind::Dir || prefix.len() != 2 || !prefix.iter().copied().all(lower_hex) {
                 continue;
             }
-            let dir = storage.objects.sub(&prefix)?;
-            for (suffix, kind) in dir.read_dir(b"")? {
+            let dir = objects.sub(&prefix)?;
+            for (suffix, kind) in dir.read_dir_types(b"")? {
                 let Some(meta) = dir.lstat(&suffix)? else {
                     continue;
                 };
                 if matches!(kind, Kind::File { .. })
-                    && suffix.len() == storage.hash.byte_len() * 2 - 2
+                    && suffix.len() == hash.byte_len() * 2 - 2
                     && suffix.iter().copied().all(lower_hex)
                 {
                     counts.loose += 1;
                     counts.loose_bytes += meta.disk_bytes;
                     if verbose {
-                        loose_ids
-                            .insert(ObjectId::from_hex(&[&prefix[..], &suffix].concat())?.oid());
+                        loose_ids.push(ObjectId::from_hex(&[&prefix[..], &suffix].concat())?.oid());
                     }
                 } else if verbose {
                     garbage(&mut counts, &prefix, &suffix, meta.len);
                 }
             }
         }
-        if verbose && storage.objects.lstat(b"pack")?.is_some() {
-            count_packs(&storage, &mut counts, &mut loose_ids)?;
+        if verbose && objects.lstat(b"pack")?.is_some() {
+            count_packs(&objects, hash, &mut counts, &mut loose_ids)?;
         }
         Ok(counts)
     }
@@ -3090,12 +3095,19 @@ fn garbage(counts: &mut ObjectCounts, dir: &[u8], name: &[u8], size: u64) {
 }
 
 fn count_packs(
-    storage: &Storage<'_>,
+    objects: &Anchor,
+    hash: HashKind,
     counts: &mut ObjectCounts,
-    loose: &mut BTreeSet<Oid>,
+    loose: &mut Vec<Oid>,
 ) -> Result<(), Error> {
-    let dir = storage.objects.sub(b"pack")?;
-    let files = dir.read_dir(b"")?.into_iter().collect::<BTreeMap<_, _>>();
+    let dir = objects.sub(b"pack")?;
+    let mut files = dir.read_dir_types(b"")?;
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let regular = |name: &[u8]| {
+        files
+            .binary_search_by(|(path, _)| path.as_slice().cmp(name))
+            .is_ok_and(|i| matches!(files[i].1, Kind::File { .. }))
+    };
     for (name, kind) in &files {
         if matches!(name.as_slice(), MIDX | b"multi-pack-index.d")
             || (name.starts_with(b"multi-pack-index-")
@@ -3115,12 +3127,10 @@ fn count_packs(
         };
         let pack = [stem, b".pack"].concat();
         let index = [stem, b".idx"].concat();
-        let valid = matches!(kind, Kind::File { .. })
-            && matches!(files.get(&pack), Some(Kind::File { .. }))
-            && matches!(files.get(&index), Some(Kind::File { .. }));
+        let valid = matches!(kind, Kind::File { .. }) && regular(&pack) && regular(&index);
         if valid && ext == b".idx" {
             let (packed, duplicates, index_len) =
-                store::pack::count_index(&dir, &index, storage.hash, loose)?;
+                store::pack::count_index(&dir, &index, hash, loose)?;
             counts.packs += 1;
             counts.packed += packed;
             counts.pack_bytes += index_len

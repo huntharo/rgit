@@ -624,7 +624,7 @@ pub(crate) fn count_index(
     dir: &Anchor,
     name: &[u8],
     hash: HashKind,
-    loose: &mut std::collections::BTreeSet<Oid>,
+    loose: &mut Vec<Oid>,
 ) -> Result<(usize, usize, u64), Error> {
     let (mut file, meta) = dir.open_read(name)?;
     let mut header = [0; 8 + FANOUT_SIZE];
@@ -650,9 +650,11 @@ pub(crate) fn count_index(
     }
     // Only probe buckets for actual loose copies. Remove matches so an
     // object duplicated in several packs is counted just once.
-    let mut duplicates = Vec::new();
+    let original = loose.len();
     let mut key = [0; 32];
-    for id in &*loose {
+    // Walk backwards so swap_remove only moves already-probed names.
+    for i in (0..original).rev() {
+        let id = loose[i];
         let bucket = usize::from(id.as_bytes()[0]);
         let mut low = if bucket == 0 {
             0
@@ -667,16 +669,13 @@ pub(crate) fn count_index(
                 std::cmp::Ordering::Less => low = mid + 1,
                 std::cmp::Ordering::Greater => high = mid,
                 std::cmp::Ordering::Equal => {
-                    duplicates.push(*id);
+                    loose.swap_remove(i);
                     break;
                 }
             }
         }
     }
-    for id in &duplicates {
-        loose.remove(id);
-    }
-    Ok((count, duplicates.len(), meta.len))
+    Ok((count, original - loose.len(), meta.len))
 }
 
 /// Check the v2 layout on the same anchored handle before allocating the
