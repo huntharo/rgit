@@ -462,6 +462,31 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                 self.assertEqual(count, out.count(b"refs/heads/bench-"))
             self.assertEqual(before, _git(git, repo, "show-ref"))
 
+    def test_wave15_real_tree_rename_verifies_the_entire_result(self):
+        git = shutil.which("git")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _one_file_repository(git, root)
+            hwmon = repo / "drivers" / "hwmon"
+            hwmon.mkdir(parents=True)
+            for name in ("Kconfig", "Makefile", "unchanged"):
+                (hwmon / name).write_text(name + "\n")
+            _git(git, repo, "add", "drivers")
+            _git(git, repo, "commit", "-qm", "drivers")
+            _git(git, repo, "tag", "v5.4")
+            info = matrix.discover_mega_repo(git, repo, root)
+            cases = {c.case_id: c for c in matrix.build_mega_repo_cases(info, git_bin=git)}
+            case = cases["mega_p3400_mega_renames"]
+            self.assertTrue(matrix._matches_filter(case, {"w15-p4"}))
+            trial = case.prepare_trial(root)
+            self.assertFalse(case.verify_trial(trial))
+            matrix.run_setup(case.build_args(git, trial))
+            self.assertTrue(case.verify_trial(trial))
+            _git(git, trial, "rm", "pilots/hwmon/unchanged")
+            _git(git, trial, "commit", "-qm", "drop a file")
+            self.assertFalse(case.verify_trial(trial))
+            self.assertEqual(b"", _git(git, repo, "status", "--porcelain"))
+
     def test_wave13_and_wave14_cases_filter_and_run_with_only(self):
         git_bin = shutil.which("git")
         self.assertIsNotNone(git_bin, "git must be installed")

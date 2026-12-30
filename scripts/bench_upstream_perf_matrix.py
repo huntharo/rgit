@@ -449,12 +449,11 @@ def run_bench_case(
         else None
     )
     try:
+        # First invocation only. Never flush the host's shared page cache.
+        if case.cold:
+            warmup, samples = 0, 1
         for label, binary in (("git", git_bin), ("rgit", rgit_bin)):
             trial_results: List[Dict[str, Any]] = []
-            # First invocation only. Never flush the host's shared page cache.
-            if case.cold:
-                warmup = 0
-                samples = 1
             total_iters = (0 if case.mutating else warmup) + samples
             for idx in range(total_iters):
                 trial_dir = fixture_dir
@@ -954,7 +953,7 @@ def build_mega_repo_cases(
             run_setup([*git, "commit-graph", "write", "--reachable"])
         root = run_setup([*git, "rev-list", "--max-parents=0", "HEAD"]).stdout.splitlines()[0]
         run_setup([*git, "update-ref", "--stdin"], stdin_bytes=b"".join(
-            f"create refs/heads/bench-{i} ".encode() + root + b"\n" for i in range(1, 10001)
+            f"update refs/heads/bench-{i} ".encode() + root + b"\n" for i in range(1, 10001)
         ))
         return d
 
@@ -1004,6 +1003,15 @@ def build_mega_repo_cases(
             run_setup([*git, "checkout", "-q", "-b", "rename-upstream", "v5.4"])
             run_setup([*git, "mv", "drivers", "pilots"])
             run_setup([*git, "commit", "-qm", "rename drivers"])
+            # Construct the expected tree independently from the topic's
+            # edited blobs and the renamed index, without replaying commits.
+            env = {"GIT_INDEX_FILE": str((tmp / "expected-index").resolve())}
+            run_setup([*git, "read-tree", "HEAD"], env=env)
+            for name in ("Kconfig", "Makefile"):
+                oid = run_setup([*git, "rev-parse", f"hwmon-updates:drivers/hwmon/{name}"])
+                run_setup([*git, "update-index", "--cacheinfo", "100644",
+                           oid.stdout.decode().strip(), f"pilots/hwmon/{name}"], env=env)
+            (tmp / "expected-tree").write_bytes(run_setup([*git, "write-tree"], env=env).stdout)
             return d
 
         cases.append(BenchCase(
@@ -1012,11 +1020,9 @@ def build_mega_repo_cases(
             build_args=lambda b, d: [b, "-C", str(d), "rebase", "--merge", "--onto",
                                      "HEAD", "v5.4", "hwmon-updates"],
             mutating=True, prepare_trial=prep_rename, check_stdout_parity=False,
-            verify_trial=lambda d: not (d / "drivers").exists() and all(
-                run_setup([git_bin, "-C", str(d), "show", "HEAD:pilots/hwmon/" + name],
-                          check=False).stdout.endswith(b"# Wave 15 update\n")
-                for name in ("Kconfig", "Makefile")
-            ),
+            verify_trial=lambda d: run_setup(
+                [git_bin, "-C", str(d), "rev-parse", "HEAD^{tree}"], check=False
+            ).stdout == (d.parent / "expected-tree").read_bytes(),
         ))
 
     # 1. DAG / rev-list / merge-base / commit-graph
