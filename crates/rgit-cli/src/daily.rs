@@ -1736,9 +1736,11 @@ pub fn run(
                     directory,
                     overrides,
                     &args.output.names,
-                    args.output.format.as_deref(),
-                    false,
-                    false,
+                    crate::signing_cli::VerifyDisplay {
+                        format: args.output.format.as_deref(),
+                        raw: false,
+                        verbose: false,
+                    },
                     out,
                 )
                 .map(Some);

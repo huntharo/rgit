@@ -1288,6 +1288,10 @@ pub(crate) fn branch(
             [name, start] => (*name, *start),
             _ => return Err("branch creation accepts one name and an optional start point".into()),
         };
+        if args.actions.dry_run.dry_run {
+            let _ = read()?.resolve(rgit_core::BStr::new(start))?;
+            return Ok(0);
+        }
         if args.create.recurse_submodules {
             Repository::discover_queries(directory)?.branch_with_submodules(name, start)?;
         } else {

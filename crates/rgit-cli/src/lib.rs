@@ -3179,6 +3179,9 @@ fn run_command(
             let old = show_forward
                 .then(|| repo.resolve(BStr::new(b"HEAD")))
                 .transpose()?;
+            let old_for_stat = (!show_forward && force_stat && !quiet && !squash)
+                .then(|| repo.resolve(BStr::new(b"HEAD")))
+                .transpose()?;
             let result = if !target.is_empty() {
                 let targets = target
                     .iter()
@@ -3343,6 +3346,15 @@ fn run_command(
                         power_cli::append_diffstat(&repo, old, new, false, &mut text)?;
                         out.write_all(&text)?;
                     }
+                }
+            } else if let Some(old) = old_for_stat
+                && result == HistoryOutcome::Complete
+            {
+                let new = repo.resolve(BStr::new(b"HEAD"))?;
+                if old != new {
+                    let mut text = Vec::new();
+                    power_cli::append_diffstat(&repo, old, new, false, &mut text)?;
+                    out.write_all(&text)?;
                 }
             }
             if quiet && result == HistoryOutcome::UpToDate {
@@ -6450,7 +6462,9 @@ fn run_pull(
         || mg.strategy.name.is_some()
         || !mg.strategy.options.values.is_empty();
 
-    let request = if merge_policy == rgit_core::write::MergePolicy::FastForwardOnly && !use_rebase {
+    let request = if ft.dry_run
+        || (merge_policy == rgit_core::write::MergePolicy::FastForwardOnly && !use_rebase)
+    {
         let identity = repo.reflog_identity()?;
         let committer = identity_from_values(
             "COMMITTER",
@@ -6589,7 +6603,25 @@ fn run_pull(
             return Ok(0);
         }
         // Resolve the fetched target commit from FETCH_HEAD or remote-tracking ref.
-        let target_id = if let Ok(id) = integration.resolve(BStr::new(b"FETCH_HEAD")) {
+        let appended_fetch_head = if ft.append {
+            std::fs::read(integration.git_dir().join("FETCH_HEAD"))
+                .ok()
+                .and_then(|raw| {
+                    raw.split(|&b| b == b'\n')
+                        .rev()
+                        .filter(|line| !line.is_empty())
+                        .find_map(|line| {
+                            let hex = line.split(|&b| b == b'\t' || b == b' ').next()?;
+                            (!hex.is_empty() && hex.iter().all(u8::is_ascii_hexdigit))
+                                .then(|| hex.to_vec())
+                        })
+                })
+        } else {
+            None
+        };
+        let target_id = if let Some(id) = appended_fetch_head {
+            id
+        } else if let Ok(id) = integration.resolve(BStr::new(b"FETCH_HEAD")) {
             id.to_string().into_bytes()
         } else if let Some(branch_name) = &branch_owned {
             let short = branch_name
@@ -7554,6 +7586,102 @@ mod tests {
                     "--normalize",
                     "refs/heads/topic",
                 ],
+                &["rgit", "stage", "-A", "--no-patch", "--sparse"],
+                &[
+                    "rgit",
+                    "pull",
+                    "--all",
+                    "--autostash",
+                    "--depth=1",
+                    "--allow-unrelated-histories",
+                    "--no-ff",
+                    "--stat",
+                    "--dry-run",
+                    "--no-commit",
+                    "--no-edit",
+                    "--append",
+                    "--force",
+                    "-q",
+                    "-v",
+                    "origin",
+                    "main",
+                ],
+                &[
+                    "rgit",
+                    "range-diff",
+                    "--color=always",
+                    "--stat",
+                    "--no-patch",
+                    "--abbrev=10",
+                    "--no-abbrev",
+                    "--creation-factor=60",
+                    "-q",
+                    "-z",
+                    "--dual-color",
+                    "--left-only",
+                    "--no-notes",
+                    "old...new",
+                ],
+                &[
+                    "rgit",
+                    "diff-pairs",
+                    "--no-patch",
+                    "--color=always",
+                    "--shortstat",
+                    "--summary",
+                    "--full-index",
+                    "--binary",
+                ],
+                &[
+                    "rgit",
+                    "format-patch",
+                    "-q",
+                    "--stat",
+                    "--start-number=5",
+                    "-k",
+                    "--numbered-files",
+                    "--binary",
+                    "--full-index",
+                    "--no-abbrev",
+                    "--no-renames",
+                    "HEAD~1",
+                ],
+                &[
+                    "rgit",
+                    "am",
+                    "--quit",
+                    "-q",
+                    "--no-signoff",
+                    "-k",
+                    "--committer-date-is-author-date",
+                    "--ignore-date",
+                ],
+                &[
+                    "rgit",
+                    "pack-objects",
+                    "-q",
+                    "--progress",
+                    "--all-progress",
+                    "--local",
+                    "--honor-pack-keep",
+                    "--threads=1",
+                    "--stdout",
+                ],
+                &[
+                    "rgit",
+                    "grep",
+                    "-q",
+                    "-z",
+                    "--color=always",
+                    "--full-name",
+                    "-m",
+                    "2",
+                    "--no-line-number",
+                    "--no-heading",
+                    "--no-break",
+                    "pattern",
+                ],
+                &["rgit", "tag", "-v", "v1"],
             ];
             for &args in CASES {
                 assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
@@ -7561,6 +7689,22 @@ mod tests {
         })?;
         assert!(worker.join().is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn all_subcommands_pass_clap_debug_assert_and_include_stage() {
+        let cmd = Cli::command();
+        let names: Vec<&str> = cmd.get_subcommands().map(|sub| sub.get_name()).collect();
+        assert!(
+            names.contains(&"stage"),
+            "missing first-class `stage` subcommand"
+        );
+        assert!(
+            names.len() >= 135,
+            "expected at least 135 top-level subcommands, found {}",
+            names.len()
+        );
+        cmd.debug_assert();
     }
 
     #[test]

@@ -473,9 +473,8 @@ pub fn run(
 
         Command::MetadataQuery(MetadataQuery::Describe(args)) => {
             let repo = discover()?;
-            let full_hex = repo.object_hash().byte_len() * 2;
             let abbrev = if args.no_abbrev.no_abbrev {
-                Some(full_hex)
+                Some(0)
             } else {
                 args.abbrev
             };

@@ -440,8 +440,7 @@ fn blame_inner(
             args.display.long_rev,
             args.targets.no_abbrev.no_abbrev,
         ) {
-            (_, true, _) => Some(Some(usize::MAX)),
-            (_, false, true) => None,
+            (_, true, _) | (_, false, true) => Some(Some(usize::MAX)),
             (Some(value), false, false) if !value.is_empty() => {
                 let digits = value.parse::<usize>().map_err(|_| "invalid --abbrev")?;
                 // --abbrev=0 selects the same full-width column as -l.

@@ -2104,7 +2104,17 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                         separator,
                     )?;
                 }
-                out.write_all(&line.bytes)?;
+                if use_color && line.selected && !args.output.invert_match {
+                    write_highlighted_grep_line(
+                        &mut out,
+                        &line.bytes,
+                        &patterns,
+                        fixed,
+                        args.matching.ignore_case,
+                    )?;
+                } else {
+                    out.write_all(&line.bytes)?;
+                }
                 writeln!(out)?;
             }
         }
@@ -2134,6 +2144,84 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     };
     out.flush()?;
     Ok(u8::from(!found))
+}
+
+fn write_highlighted_grep_line(
+    out: &mut impl Write,
+    line: &[u8],
+    patterns: &[Vec<u8>],
+    fixed: bool,
+    ignore_case: bool,
+) -> std::io::Result<()> {
+    let is_plain = |p: &[u8]| {
+        !p.is_empty()
+            && (fixed
+                || !p.iter().any(|&b| {
+                    matches!(
+                        b,
+                        b'\\'
+                            | b'.'
+                            | b'*'
+                            | b'+'
+                            | b'?'
+                            | b'['
+                            | b']'
+                            | b'('
+                            | b')'
+                            | b'{'
+                            | b'}'
+                            | b'^'
+                            | b'$'
+                            | b'|'
+                    )
+                }))
+    };
+    let needles: Vec<&[u8]> = patterns
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|p| is_plain(p))
+        .collect();
+    if needles.is_empty() {
+        return out.write_all(line);
+    }
+    let mut pos = 0;
+    while pos < line.len() {
+        let mut best: Option<(usize, usize)> = None;
+        for &needle in &needles {
+            if needle.len() > line.len() - pos {
+                continue;
+            }
+            for start in pos..=(line.len() - needle.len()) {
+                let slice = &line[start..start + needle.len()];
+                let matched = if ignore_case {
+                    slice.eq_ignore_ascii_case(needle)
+                } else {
+                    slice == needle
+                };
+                if matched {
+                    best = match best {
+                        Some((bs, bl)) if bs < start || (bs == start && bl >= needle.len()) => {
+                            Some((bs, bl))
+                        }
+                        _ => Some((start, needle.len())),
+                    };
+                    break;
+                }
+            }
+        }
+        let Some((start, len)) = best else {
+            out.write_all(&line[pos..])?;
+            break;
+        };
+        if start > pos {
+            out.write_all(&line[pos..start])?;
+        }
+        out.write_all(b"\x1b[1;31m")?;
+        out.write_all(&line[start..start + len])?;
+        out.write_all(b"\x1b[m")?;
+        pos = start + len;
+    }
+    Ok(())
 }
 
 pub(crate) fn selected_notes_ref(

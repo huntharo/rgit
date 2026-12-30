@@ -343,9 +343,11 @@ fn comparable(left: &Patch, right: &Patch, creation_factor: u32) -> Option<usize
         }
     }
     let factor = creation_factor.min(100) as usize;
-    // Higher creation_factor makes matching more permissive (0 = exact only,
-    // 100 = always match; default 60 matches Git's creation-factor threshold).
-    (shared * 200 >= total * (100 - factor)).then(|| 1000 * (total - shared * 2) / total.max(1))
+    let diff = total.saturating_sub(shared * 2);
+    // Preserve rgit's exact default threshold at creation_factor=60 (`shared * 8 >= total * 3`,
+    // i.e. `diff * 4 <= total`), scaling linearly with creation_factor (0 = exact only,
+    // 100 = always match).
+    (factor == 100 || diff * 240 <= total * factor).then(|| 1000 * diff / total.max(1))
 }
 
 #[cfg(test)]

@@ -131,16 +131,25 @@ pub(crate) struct VerifyArgs {
     objects: Vec<OsString>,
 }
 
+pub(crate) struct VerifyDisplay<'a> {
+    pub(crate) format: Option<&'a str>,
+    pub(crate) raw: bool,
+    pub(crate) verbose: bool,
+}
+
 pub(crate) fn verify_objects(
     kind: ObjectKind,
     directory: &Path,
     overrides: &[OsString],
     objects: &[OsString],
-    format: Option<&str>,
-    raw: bool,
-    verbose: bool,
+    display: VerifyDisplay<'_>,
     out: &mut impl Write,
 ) -> Result<u8> {
+    let VerifyDisplay {
+        format,
+        raw,
+        verbose,
+    } = display;
     if kind != ObjectKind::Tag && format.is_some() {
         return Err("--format requires verify-tag".into());
     }
@@ -218,9 +227,11 @@ pub(crate) fn run(
         directory,
         overrides,
         &args.objects,
-        args.format.as_deref(),
-        args.raw,
-        args.verbose,
+        VerifyDisplay {
+            format: args.format.as_deref(),
+            raw: args.raw,
+            verbose: args.verbose,
+        },
         out,
     )
     .map(Some)

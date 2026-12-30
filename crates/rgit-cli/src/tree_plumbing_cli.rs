@@ -543,6 +543,9 @@ pub fn run(
                 }
                 pairs => pairs?,
             };
+            if args.quiet.is_quiet() {
+                return Ok(Some(0));
+            }
             let width = pairs
                 .iter()
                 .flat_map(|pair| [pair.left.as_ref(), pair.right.as_ref()])
@@ -948,9 +951,9 @@ fn write_range_diff_stat(out: &mut impl Write, diff: &[u8]) -> Result<()> {
         let total = adds + dels;
         out.write_all(b" ")?;
         out.write_all(name)?;
-        write!(
+        writeln!(
             out,
-            " | {total} {}{}\n",
+            " | {total} {}{}",
             "+".repeat((*adds).min(40)),
             "-".repeat((*dels).min(40))
         )?;
