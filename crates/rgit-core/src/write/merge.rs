@@ -3195,9 +3195,6 @@ impl<'a> History<'a> {
                     blobs,
                     stages,
                 } => {
-                    if starting && super::object::failpoint_active() {
-                        return Ok(false);
-                    }
                     if !blobs.is_empty() {
                         self.repo.install_prepared(
                             &self.local.common,
