@@ -908,7 +908,9 @@ As in Linux Git, `\d` and `\D` match literal letters (PWR-1160).
   duplicate tips on local or borrowed graphs while retaining each
   matching ref. Fixed-string `grep -c` counts matching lines once.
 - `repo structure` streams indexed delta families for supported pack
-  layouts and uses the general object reader otherwise. Table output
+  layouts and uses the general object reader otherwise. For equal maximum
+  blob sizes, both readers visit direct files in tree order before
+  descending into subdirectories, keeping the first maximum. Table output
   truncates GiB fractions to two digits as in Git 2.56.1. KiB and MiB
   fractions round, and machine-readable sizes remain exact byte counts.
 - `rebase --merge` handles bulk directory renames, including the

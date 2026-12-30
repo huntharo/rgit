@@ -26,6 +26,8 @@ const WINDOW: usize = 1024 * 1024;
 const MAX_METADATA: usize = 4 * 1024 * 1024;
 const MASK: u64 = (1 << 24) - 1;
 const NONE: u32 = u32::MAX;
+// Object ordinals are capped by MAX_PACK_OBJECTS (24 bits).
+const DIRECTORY_EDGE: u32 = 1 << 31;
 
 impl Repository {
     /// Use the packed census when the complete snapshot is available.
@@ -678,6 +680,11 @@ impl<'a> Reader<'a> {
                 NONE
             } else {
                 catalog.position(entry.oid)?
+                    | if entry.mode == TreeMode::Tree {
+                        DIRECTORY_EDGE
+                    } else {
+                        0
+                    }
             };
             if edges.len() > MASK as usize {
                 return None;
@@ -962,6 +969,7 @@ impl Catalog {
             entries: empty,
         };
         let mut seen = vec![false; self.count];
+        let mut blobs = Vec::new();
         // Keep the first maximum in walk order, including ties. A
         // commit is measured when popped, a tree when first discovered.
         let mut commits = BinaryHeap::new();
@@ -1003,14 +1011,24 @@ impl Catalog {
                             let start = (run & MASK as u32) as usize;
                             let len = (run >> 24) as usize;
                             entries += len;
-                            pending.extend(
-                                edges[start..start + len]
-                                    .iter()
-                                    .rev()
-                                    .copied()
-                                    .filter(|&id| id != NONE && !seen[id as usize]),
-                            );
+                            for &edge in edges[start..start + len].iter().rev() {
+                                if edge == NONE {
+                                    continue;
+                                }
+                                let id = edge & !DIRECTORY_EDGE;
+                                if seen[id as usize] {
+                                    continue;
+                                }
+                                if edge & DIRECTORY_EDGE != 0 {
+                                    pending.push(id);
+                                } else {
+                                    blobs.push(id);
+                                }
+                            }
                         }
+                        // Pop direct blobs before descending. This also
+                        // preserves the first maximum across delta runs.
+                        pending.append(&mut blobs);
                         maximum(&mut stats.entries, entries as u64, pos)?;
                     } else {
                         pending.extend_from_slice(links);

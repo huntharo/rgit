@@ -183,3 +183,39 @@ fn packed_tree_deltas_preserve_counts_and_maximum_ties() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn structure_tied_blobs_visit_direct_children_before_subdirectories() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        git(
+            root,
+            &["init", "-qb", "main", &format!("--object-format={hash}")],
+        )?;
+        fs::create_dir(root.join("a"))?;
+        fs::write(root.join("a/first"), "0000")?;
+        fs::write(root.join("b"), "1111")?;
+        fs::write(root.join("c"), "2222")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "tie"])?;
+        let want = String::from_utf8(git(root, &["rev-parse", "HEAD:b"])?.stdout)?;
+        let args = ["repo", "structure", "--format=lines"];
+        for packed in [false, true] {
+            if packed {
+                git(root, &["repack", "-adq"])?;
+            }
+            let out = crate::support::rgit(root, &args)?;
+            assert!(out.status.success(), "{out:?}");
+            assert!(
+                String::from_utf8(out.stdout)?
+                    .contains(&format!("objects.blobs.max_size_oid={want}")),
+                "{hash} packed={packed}"
+            );
+            if !cfg!(windows) && git_command(root).args(args).output()?.status.success() {
+                same(root, &args)?;
+            }
+        }
+    }
+    Ok(())
+}

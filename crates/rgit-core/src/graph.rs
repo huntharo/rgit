@@ -2524,13 +2524,20 @@ impl Repository {
                         };
                         let entries = decode_tree(&data, hash)?;
                         record_maximum(&mut stats.entries, entries.len() as u64, id);
-                        pending.extend(
-                            entries
-                                .into_iter()
-                                .rev()
-                                .filter(|entry| entry.mode != TreeMode::Gitlink)
-                                .map(|entry| ObjectId::from(entry.oid)),
-                        );
+                        // Git measures direct blobs in tree order before
+                        // descending into subdirectories in tree order.
+                        for directories in [true, false] {
+                            pending.extend(
+                                entries
+                                    .iter()
+                                    .rev()
+                                    .filter(|entry| {
+                                        entry.mode != TreeMode::Gitlink
+                                            && (entry.mode == TreeMode::Tree) == directories
+                                    })
+                                    .map(|entry| ObjectId::from(entry.oid)),
+                            );
+                        }
                         1
                     }
                     ObjectKind::Blob => 2,
