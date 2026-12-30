@@ -84,3 +84,102 @@ fn shared_graph_work_is_independent_of_alias_count() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn structure_scans_one_record_per_object_and_counts_only_reachable() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for n in [32usize, 64, 128] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(
+                root,
+                &["init", "-qb", "main", &format!("--object-format={hash}")],
+            )?;
+            let supported = git_command(root)
+                .args(["repo", "structure"])
+                .output()?
+                .status
+                .success();
+            for i in 0..n {
+                fs::write(root.join(format!("entry-{i:03}")), vec![i as u8; 1030 + i])?;
+            }
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", "base"])?;
+            git(root, &["tag", "-am", "note", "start"])?;
+            git(root, &["checkout", "-qb", "unused"])?;
+            fs::write(root.join("hidden"), vec![b'x'; 9000])?;
+            git(root, &["add", "hidden"])?;
+            git(root, &["commit", "-qm", "other"])?;
+            git(root, &["checkout", "-q", "main"])?;
+            git(root, &["repack", "-adf", "--window=0"])?;
+            git(root, &["branch", "-D", "unused"])?;
+            reset_hotpath_counters();
+            let out = crate::support::rgit(root, &["repo", "structure", "--format=lines"])?;
+            assert!(out.status.success(), "{out:?}");
+            let w = hotpath_counters();
+            assert_eq!(w.pack_headers, n + 6, "{w:?}");
+            assert_eq!(w.pack_record_reads, n + 6, "{w:?}");
+            assert_eq!(w.odb_blob_reads, 0);
+            let text = String::from_utf8(out.stdout)?;
+            assert!(
+                text.contains(&format!("objects.blobs.count={n}\n")),
+                "{text}"
+            );
+            assert!(text.contains("objects.commits.count=1\n"), "{text}");
+            if supported && !cfg!(windows) {
+                same(root, &["repo", "structure"])?;
+                same(root, &["repo", "structure", "--format=lines"])?;
+                same(root, &["repo", "structure", "--format=nul"])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_tree_deltas_preserve_counts_and_maximum_ties() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    git(root, &["init", "-qb", "main"])?;
+    for i in 0..100 {
+        fs::write(root.join(format!("f{i:03}")), format!("{i:04}"))?;
+    }
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    for i in [0, 52, 99, 13, 41] {
+        fs::write(root.join(format!("f{i:03}")), format!("change-{i}"))?;
+        git(root, &["commit", "-qam", "edit"])?;
+    }
+    git(root, &["repack", "-adf"])?;
+    let supported = git_command(root)
+        .args(["repo", "structure"])
+        .output()?
+        .status
+        .success();
+    for packs in 0..=2 {
+        if packs == 2 {
+            fs::write(root.join("f042"), "new pack")?;
+            git(root, &["commit", "-qam", "incremental"])?;
+            git(root, &["repack", "-d"])?;
+        }
+        if packs > 0 {
+            git(root, &["multi-pack-index", "write"])?;
+        }
+        let args = ["repo", "structure", "--format=lines"];
+        if supported && !cfg!(windows) {
+            same(root, &args)?;
+            same(root, &["repo", "structure"])?;
+            same(root, &["repo", "structure", "-z"])?;
+        }
+        reset_hotpath_counters();
+        let stats = crate::support::rgit(root, &args)?;
+        let work = hotpath_counters();
+        assert!(
+            work.pack_headers >= 117 && work.pack_record_reads == work.pack_headers,
+            "{packs}: {work:?}"
+        );
+        assert!(stats.status.success(), "{stats:?}");
+        assert!(String::from_utf8(stats.stdout)?.contains("objects.trees.max_entries=100\n"));
+    }
+    Ok(())
+}

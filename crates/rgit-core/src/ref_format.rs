@@ -8,6 +8,7 @@
 
 mod divergence;
 mod reachability;
+mod structure;
 mod width;
 pub use width::display_width;
 

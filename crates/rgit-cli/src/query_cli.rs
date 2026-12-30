@@ -2842,7 +2842,7 @@ fn repo_structure(
     let mut reported = false;
     let start = std::time::Instant::now();
     let mut next = 2;
-    let stats = repo.repository_structure_with_progress(|count| {
+    let stats = repo.packed_structure_with_progress(|count| {
         if progress && start.elapsed().as_secs() >= next {
             write!(err, "Counting objects: {count}\r")?;
             err.flush()?;
@@ -2938,7 +2938,13 @@ impl StructureTable {
 
     fn value(&mut self, label: &str, number: u64, bytes: bool) {
         let (value, unit) = if bytes && number > 1024 {
-            let size = humanize_bytes(number);
+            // Git 2.56 truncates GiB to hundredths but rounds MiB and KiB.
+            let size = if number > 1 << 30 {
+                let fraction = ((number & ((1 << 30) - 1)) * 100) >> 30;
+                format!("{}.{fraction:02} GiB", number >> 30)
+            } else {
+                humanize_bytes(number)
+            };
             let (value, unit) = size.split_once(' ').unwrap_or((&size, ""));
             (value.to_string(), unit.to_string())
         } else if !bytes && number >= 1000 {
@@ -2991,5 +2997,24 @@ impl StructureTable {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod structure_tests {
+    use super::StructureTable;
+
+    #[test]
+    fn git_2561_structure_gib_truncates_lower_units_round() {
+        let mut table = StructureTable::default();
+        for number in [2_650_858_725, 1_054_800, 1_030] {
+            table.value("size", number, true);
+        }
+        let cells: Vec<_> = table
+            .rows
+            .iter()
+            .map(|(_, value, unit)| (value.as_str(), unit.as_str()))
+            .collect();
+        assert_eq!(cells, [("2.46", "GiB"), ("1.01", "MiB"), ("1.01", "KiB")]);
     }
 }
