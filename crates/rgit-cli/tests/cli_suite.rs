@@ -236,6 +236,7 @@ mod wave14_mega_renames;
 mod wave14_odb_packed_refs;
 mod wave15_history_dag_grep;
 mod wave15_ref_merged_structure;
+mod wave15_worktree_renames_myers;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;
