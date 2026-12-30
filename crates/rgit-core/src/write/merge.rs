@@ -1,6 +1,6 @@
 //! Checkout, ref publication, and restartable history integration.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rgit_kernel::{
     merge::{self, BlobPlan, EntryPlan, Stages},
@@ -529,6 +529,41 @@ impl Repository {
         history.start().map(|_| ())
     }
 
+    pub(crate) fn with_merge_autostash(
+        &self,
+        request: &CommitRequest,
+        merge: impl FnOnce() -> Result<HistoryOutcome, Error>,
+    ) -> Result<HistoryOutcome, Error> {
+        failpoint("pull.before-autostash")?;
+        let local = History::open_local(self)?;
+        let head = local.head()?;
+        let before = local.head_oid(&head)?;
+        let saved = local.save_stash(
+            Some(b"autostash"),
+            super::StashFiles::Tracked,
+            false,
+            &request.author,
+            &request.committer,
+            &[],
+        )?;
+        local.check_head(&head, before)?;
+        if saved.is_some() {
+            failpoint("pull.autostash-saved")?;
+        }
+        let result = merge();
+        // A stopped integration owns the worktree. Keep the stash for manual
+        // recovery. Otherwise restore only our entry, never a concurrent push.
+        if let Some((id, _)) = saved
+            && local.git.lstat(JOURNAL)?.is_none()
+        {
+            failpoint("pull.before-autostash-restore")?;
+            // The saved index may differ from both HEAD and a worktree
+            // edited back to HEAD. Never drop it on a failed restoration.
+            local.apply_checked_stash(0, true, true, Some(id))?;
+        }
+        result
+    }
+
     pub(crate) fn integration_branch(&self) -> Result<Option<Vec<u8>>, Error> {
         let dir = self.work_dir().ok_or(Error::UnsupportedCapability(
             "integration requires a worktree",
@@ -913,7 +948,7 @@ impl Repository {
                 "mainline expects a number greater than zero",
             ));
         }
-        let mut history = History::open_for_commit(self, request)?;
+        let mut history = History::open_checked(self, MergeRequest::from(request), true)?;
         history.enable_sparse()?;
         if !options.no_commit {
             history.signer = crate::signing::Signer::new(
@@ -955,7 +990,7 @@ impl Repository {
                 .collect::<Result<Vec<_>, _>>()?
         };
         for &commit in &todo {
-            replay_change(&history.db, kind, commit, options.mainline)?;
+            history.replay_change(kind, commit, options.mainline)?;
         }
         let mut state = State::new(kind, head, old, todo);
         state.mainline = options.mainline;
@@ -1030,11 +1065,6 @@ impl Repository {
         }
         let mut history = History::open_checked(self, MergeRequest::from(request), true)?;
         history.enable_sparse()?;
-        let shallow = crate::graph::read_shallow_boundaries(
-            &history.local.common,
-            self.object_hash(),
-            crate::GraphLimits::default(),
-        )?;
         history.hooks = hooks;
         history.sequence = sequence;
         history.signer = crate::signing::Signer::new(
@@ -1111,7 +1141,7 @@ impl Repository {
         if up_to_date
             && !options.rebase_merges
             && base != Some(old)
-            && super::rebase::has_merge_in_range(&history.db, old, base, &shallow)?
+            && super::rebase::has_merge_in_range(&history.db, old, base, &history.shallow)?
         {
             // C Git only considers a rebase up-to-date when `base..HEAD` is
             // linear; any merge commit in that range must be flattened unless
@@ -1124,14 +1154,14 @@ impl Repository {
         {
             let graph = if multiple_bases {
                 let upstream = upstream.ok_or(Error::UnsupportedHistory("missing rebase base"))?;
-                replay_graph_excluding(self, &history.db, old, upstream, &shallow)?
+                replay_graph_excluding(self, &history.db, old, upstream, &history.shallow)?
             } else {
-                replay_graph(self, &history.db, old, base, &shallow)?
+                replay_graph(self, &history.db, old, base, &history.shallow)?
             };
-            if !shallow.is_empty()
+            if !history.shallow.is_empty()
                 && graph
                     .iter()
-                    .any(|(id, _)| shallow.contains(&ObjectId::from(*id)))
+                    .any(|(id, _)| history.shallow.contains(&ObjectId::from(*id)))
             {
                 return Err(Error::UnsupportedHistory(
                     "rebase range crosses shallow boundary",
@@ -1413,16 +1443,12 @@ impl Repository {
         sequence: Option<&dyn Runner>,
         signing: crate::signing::Signing,
     ) -> Result<HistoryOutcome, Error> {
-        let mut history = if kind == HistoryKind::Rebase {
-            let mut h = History::open_checked(self, request.clone(), true)?;
-            h.enable_sparse()?;
-            h
-        } else if kind == HistoryKind::Merge {
+        let mut history = if kind == HistoryKind::Merge {
             // Defer the shallow check until the journal is loaded under
             // the worktree guard. Grafts and replacements remain forbidden.
             History::open_integration(self, request, true)?
         } else {
-            let mut h = History::open_checked(self, request.clone(), false)?;
+            let mut h = History::open_checked(self, request.clone(), true)?;
             h.enable_sparse()?;
             h
         };
@@ -1699,10 +1725,8 @@ impl Repository {
             return Ok(None);
         };
         if externally_finished(&self.inner, &state)? {
-            let mut history = History::open_for_commit(self, request)?;
-            if state.kind == HistoryKind::Merge {
-                history.enable_sparse()?;
-            }
+            let mut history = History::open_checked(self, MergeRequest::from(request), true)?;
+            history.enable_sparse()?;
             let _guard = history.local.worktrees_lock()?;
             history.clean_external_integration(&state, None)?;
             return Ok(None);
@@ -1916,6 +1940,7 @@ impl State {
 }
 
 struct History<'a> {
+    shallow: HashSet<ObjectId>,
     repo: &'a Repository,
     local: LocalRepository,
     db: ObjectDatabase,
@@ -2290,13 +2315,13 @@ impl<'a> History<'a> {
     }
 
     fn open_local(repo: &Repository) -> Result<LocalRepository, Error> {
-        Self::open_local_checked(repo, false)
+        Self::open_local_checked(repo, true).map(|(local, _)| local)
     }
 
     fn open_local_checked(
         repo: &Repository,
         allow_shallow: bool,
-    ) -> Result<LocalRepository, Error> {
+    ) -> Result<(LocalRepository, HashSet<ObjectId>), Error> {
         let worktree = repo.work_dir().ok_or(Error::UnsupportedCapability(
             "integration requires a worktree",
         ))?;
@@ -2319,17 +2344,24 @@ impl<'a> History<'a> {
         };
         let local = LocalRepository::from_store(store)?;
         for (selected, held) in [
-            (repo.git_dir_anchor()?, &local.git),
-            (repo.common_anchor()?, &local.common),
-            (repo.worktree_anchor()?, local.workdir()?),
+            // Compare against the discovery handles. Reopening both sides
+            // by pathname would accept a replacement checkout after fetch.
+            (repo.inner.git_anchor(), &local.git),
+            (repo.inner.shared(), &local.common),
+            (
+                repo.inner
+                    .worktree_anchor()
+                    .ok_or(Error::UnsupportedCapability("worktree required"))?,
+                local.workdir()?,
+            ),
         ] {
             if selected.id()? != held.id()? {
                 return Err(WorkflowError::Conflict(b"repository roots".to_vec()).into());
             }
         }
-        local.check_history(allow_shallow)?;
+        let shallow = local.check_history(allow_shallow)?;
         check_object_store(&local.common)?;
-        Ok(local)
+        Ok((local, shallow))
     }
 
     fn open_for_commit(repo: &'a Repository, request: &CommitRequest) -> Result<Self, Error> {
@@ -2354,7 +2386,7 @@ impl<'a> History<'a> {
         if request.message.contains(&0) {
             return Err(WorkflowError::Malformed("integration message").into());
         }
-        let local = Self::open_local_checked(repo, allow_shallow)?;
+        let (local, shallow) = Self::open_local_checked(repo, allow_shallow)?;
         // Keep the configured promisor so checkout can batch missing blobs.
         // Integration always reads the actual history without replacements.
         if local.store.shared().id()? != local.common.id()? {
@@ -2364,6 +2396,7 @@ impl<'a> History<'a> {
         Ok(Self {
             repo,
             local,
+            shallow,
             db,
             request,
             hooks: None,
@@ -3820,8 +3853,7 @@ impl<'a> History<'a> {
                 || state.replaying_root()
                 || tree_id(&self.db, target)? != tree_id(&self.db, state.current)?);
         let reuse_cherry = state.replay.fast_forward
-            && replay_change(&self.db, state.kind, target, state.mainline)?.base
-                == Some(state.current);
+            && self.replay_change(state.kind, target, state.mainline)?.base == Some(state.current);
         let moving = state.fast_forward
             || reuse_cherry
             || reuse_pick
@@ -3878,7 +3910,7 @@ impl<'a> History<'a> {
                 (
                     IntegrationPlan::clean(moved.leaves),
                     if state.replaying_root() && !reuse_pick {
-                        let change = replay_change(&self.db, state.kind, target, state.mainline)?;
+                        let change = self.replay_change(state.kind, target, state.mainline)?;
                         Some(PreparedCommit::from_commit(
                             self.replay_request(state, change)?,
                         ))
@@ -3919,7 +3951,7 @@ impl<'a> History<'a> {
                         vec![target],
                     )
                 } else {
-                    let change = replay_change(&self.db, state.kind, target, state.mainline)?;
+                    let change = self.replay_change(state.kind, target, state.mainline)?;
                     let (base, theirs) = (change.base, change.theirs);
                     (
                         base,
@@ -4606,7 +4638,7 @@ impl<'a> History<'a> {
             return Ok(EmptyChoice::Drop);
         }
         let started_empty = || -> Result<bool, Error> {
-            let change = replay_change(&self.db, state.kind, target, state.mainline)?;
+            let change = self.replay_change(state.kind, target, state.mainline)?;
             let tree = |commit: Option<Oid>| match commit {
                 Some(commit) => tree_id(&self.db, commit),
                 None => Ok(ObjectId::empty_tree(self.local.hash()).oid()),
@@ -4870,12 +4902,7 @@ impl<'a> History<'a> {
         } else {
             self.replay_request(
                 state,
-                replay_change(
-                    &self.db,
-                    state.kind,
-                    state.todo[state.position],
-                    state.mainline,
-                )?,
+                self.replay_change(state.kind, state.todo[state.position], state.mainline)?,
             )?
         };
         if let Some(message) = message {
@@ -6709,10 +6736,15 @@ fn mainline_parent(
     data: &[u8],
     target: Oid,
     mainline: Option<u32>,
+    boundary: bool,
 ) -> Result<(Option<Oid>, bool), Error> {
-    let parents = headers(data, b"parent ")
-        .map(|id| parse_oid(target.kind(), id))
-        .collect::<Result<Vec<_>, _>>()?;
+    let parents = if boundary {
+        Vec::new()
+    } else {
+        headers(data, b"parent ")
+            .map(|id| parse_oid(target.kind(), id))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let merge = parents.len() > 1;
     match mainline {
         None if merge => Err(Error::Other(Box::new(MainlineError::MergeWithoutMainline(
@@ -6733,17 +6765,46 @@ fn mainline_parent(
     }
 }
 
+impl History<'_> {
+    // Use the same visible parents for preflight, --ff, replay and recovery.
+    // A shallow tip is a root even if its raw parents are available locally.
+    fn replay_change(
+        &self,
+        kind: HistoryKind,
+        target: Oid,
+        mainline: Option<u32>,
+    ) -> Result<ReplayChange, Error> {
+        replay_change_at(
+            &self.db,
+            kind,
+            target,
+            mainline,
+            self.shallow.contains(&target.into()),
+        )
+    }
+}
+
 fn replay_change(
     db: &ObjectDatabase,
     kind: HistoryKind,
     target: Oid,
     mainline: Option<u32>,
 ) -> Result<ReplayChange, Error> {
+    replay_change_at(db, kind, target, mainline, false)
+}
+
+fn replay_change_at(
+    db: &ObjectDatabase,
+    kind: HistoryKind,
+    target: Oid,
+    mainline: Option<u32>,
+    boundary: bool,
+) -> Result<ReplayChange, Error> {
     let data = read_commit(db, target)?.data;
     let (parent, merge) = if kind == HistoryKind::Rebase {
         (single_parent(db, target)?, false)
     } else {
-        mainline_parent(&data, target, mainline)?
+        mainline_parent(&data, target, mainline, boundary)?
     };
     if kind == HistoryKind::Revert {
         let title = subject(&data);

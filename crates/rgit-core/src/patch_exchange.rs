@@ -1026,7 +1026,20 @@ impl Repository {
         count: Option<usize>,
         settings: Option<&[crate::store::config_stack::Setting]>,
     ) -> Result<Vec<MailPatch>, Error> {
-        let renames = self.mail_renames(settings)?;
+        self.format_patches_with_renames(revision, count, settings, None)
+    }
+
+    pub fn format_patches_with_renames(
+        &self,
+        revision: Option<&BStr>,
+        count: Option<usize>,
+        settings: Option<&[crate::store::config_stack::Setting]>,
+        rename_override: Option<Option<u8>>,
+    ) -> Result<Vec<MailPatch>, Error> {
+        let renames = match rename_override {
+            Some(value) => value,
+            None => self.mail_renames(settings)?,
+        };
         let mut reader = ObjectReader::new(self)?;
         let revision: Option<&[u8]> = revision.map(AsRef::as_ref);
         let range = revision.and_then(|rev| {
@@ -1143,7 +1156,21 @@ impl Repository {
         tip: ObjectId,
         settings: Option<&[crate::store::config_stack::Setting]>,
     ) -> Result<(Vec<FileStat>, Vec<u8>), Error> {
-        self.mail_diff(base, tip, settings, self.mail_renames(settings)?)
+        self.series_diff_with_renames(base, tip, settings, None)
+    }
+
+    pub fn series_diff_with_renames(
+        &self,
+        base: Option<ObjectId>,
+        tip: ObjectId,
+        settings: Option<&[crate::store::config_stack::Setting]>,
+        rename_override: Option<Option<u8>>,
+    ) -> Result<(Vec<FileStat>, Vec<u8>), Error> {
+        let renames = match rename_override {
+            Some(value) => value,
+            None => self.mail_renames(settings)?,
+        };
+        self.mail_diff(base, tip, settings, renames)
     }
 
     fn mail_renames(

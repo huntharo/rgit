@@ -12,7 +12,7 @@ use crate::{
     inspection::{hash_chunks, store_corrupt},
     log_show::{Commit, commit_subject},
     patch_id::{self, Mode},
-    rev_list::{ListedCommit, QueryWalk, Side},
+    rev_list::{ListedCommit, QueryWalk, RevListOptions, Side},
 };
 
 pub struct CherryCommit {
@@ -81,12 +81,40 @@ impl Repository {
         match_empty: bool,
     ) -> Result<Vec<CherryCommit>, Error> {
         let mut walk = QueryWalk::new(self, GraphLimits::default())?;
-        let head_history = walk.reachable([head])?;
-        let mut excluded = walk.reachable([upstream])?;
-        let upstream_only = walk.ordered_excluding(upstream, &head_history)?;
-        excluded.extend(walk.reachable(limit)?);
-        let mut picks = walk.ordered_excluding(head, &excluded)?;
+        // Use the listing walk's generation frontier and stale-graph retry.
+        // The limit cuts only the head side. A merge contributes parents to
+        // the walk but never a candidate patch.
+        let side = |tip: ObjectId, other: ObjectId, bottom: Option<ObjectId>| {
+            let mut specs = vec![tip.to_string(), format!("^{other}")];
+            if let Some(id) = bottom {
+                specs.push(format!("^{id}"));
+            }
+            let listing = self.rev_list(
+                &specs
+                    .iter()
+                    .map(|s| BStr::new(s.as_bytes()))
+                    .collect::<Vec<_>>(),
+                &RevListOptions {
+                    no_merges: true,
+                    read_grafts: true,
+                    ..Default::default()
+                },
+                GraphLimits::default(),
+            )?;
+            Ok::<_, Error>(
+                listing
+                    .commits
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut picks = side(head, upstream, limit)?;
+        if picks.is_empty() {
+            return Ok(Vec::new());
+        }
         picks.reverse();
+        let upstream_only = side(upstream, head, None)?;
 
         let mut signatures = Signatures::new(self)?;
         signatures.match_empty = match_empty;
@@ -94,9 +122,6 @@ impl Repository {
 
         let mut result = Vec::new();
         for id in picks {
-            if walk.links(id)?.parents > 1 {
-                continue;
-            }
             let equivalent = equivalent.contains(&id);
             let subject = if verbose {
                 let (_, data) = signatures.trees.objects.read(id)?;
@@ -299,9 +324,9 @@ impl<'a> Signatures<'a> {
         if let Some(&signature) = self.ids.get(&(old, tree)) {
             return Ok(Some(signature));
         }
-        let mut patch = Vec::new();
         let mut file_ids = Vec::new();
         for (path, row) in self.trees.between(old, tree, &[])? {
+            let mut patch = Vec::new();
             let mut version = |entry| diff_blob(&mut self.trees.objects, entry);
             let before = row.before.as_ref().map(&mut version).transpose()?;
             let after = row.after.as_ref().map(&mut version).transpose()?;
@@ -331,7 +356,6 @@ impl<'a> Signatures<'a> {
                 file_ids.push(entry.patch);
                 Ok(())
             })?;
-            patch.clear();
         }
         file_ids.sort_unstable();
         // Commits that change nothing share one patch, as in C Git.

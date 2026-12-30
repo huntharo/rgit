@@ -30,6 +30,8 @@ pub(crate) struct StatusArgs {
 #[derive(Args, Default)]
 #[group(skip)]
 struct StatusOutput {
+    #[command(flatten)]
+    verbose: crate::shared_args::VerboseCountArg,
     #[arg(long, num_args = 0..=1, default_missing_value = "v1", require_equals = true)]
     porcelain: Option<String>,
     #[arg(short = 's', long, overrides_with = "long")]
@@ -86,6 +88,18 @@ pub(crate) fn run(
     no_advice: bool,
     out: &mut impl Write,
 ) -> Result<()> {
+    run_selected(args, repo, directory, overrides, no_advice, out, None).map(|_| ())
+}
+
+pub(crate) fn run_selected(
+    args: StatusArgs,
+    repo: &Repository,
+    directory: &Path,
+    overrides: &[OsString],
+    no_advice: bool,
+    out: &mut impl Write,
+    selection: Option<rgit_core::write::CommitSelection<'_>>,
+) -> Result<bool> {
     let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
     crate::configure_quoting(&settings)?;
     let config_value = |key: &str| -> Option<Vec<u8>> {
@@ -176,23 +190,29 @@ pub(crate) fn run(
         Vec::new()
     };
     let paths = crate::pathspec_arguments(repo, &prefix, &args.pathspec)?;
-    let report = repo.status_report_paths(
-        rgit_core::StatusOptions {
-            ignore_case: crate::external_git::setting(&settings, b"core", None, b"ignorecase")
-                .map(|setting| setting.entry.boolean())
-                .transpose()?,
-            untracked,
-            ignored,
-            branch: branch || format == Format::Long,
-            rename_threshold,
-            ignore_submodules: changes
-                .ignore_submodules
-                .as_deref()
-                .map(|value| rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes()))
-                .transpose()?,
-        },
-        &paths,
-    )?;
+    let options = rgit_core::StatusOptions {
+        ignore_case: crate::external_git::setting(&settings, b"core", None, b"ignorecase")
+            .map(|setting| setting.entry.boolean())
+            .transpose()?,
+        untracked,
+        ignored,
+        branch: branch || format == Format::Long,
+        rename_threshold,
+        ignore_submodules: changes
+            .ignore_submodules
+            .as_deref()
+            .map(|value| rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes()))
+            .transpose()?,
+    };
+    let report = if let Some(selection) = selection {
+        repo.commit_preview(options, selection)?
+    } else {
+        repo.status_report_paths(options, &paths)?
+    };
+    let staged = report
+        .tracked
+        .iter()
+        .any(|row| row.stages.is_none() && row.entry.index != b' ');
     let color = matches!(format, Format::Long | Format::Short)
         && args
             .color
@@ -214,7 +234,52 @@ pub(crate) fn run(
                 untracked: !matches!(untracked, UntrackedMode::None),
                 show_stash,
             }
-            .write(out)
+            .write(out)?;
+            let verbose_level = output.verbose.level();
+            if verbose_level > 0 {
+                let filter = rgit_core::diff_options::DiffFilter::default();
+                let request = rgit_core::DiffRequest {
+                    dirstat_changes: false,
+                    relative: b"",
+                    pickaxe: Default::default(),
+                    style: rgit_core::log_show::HistoryDiff::Patch,
+                    renames: rename_threshold,
+                    similarity: Default::default(),
+                    filter: &filter,
+                    order: Default::default(),
+                    content: rgit_core::diff_options::ContentDiff::default(),
+                    raw: false,
+                    check: false,
+                    submodule: rgit_core::submodule::SubmoduleFormat::Short,
+                    ignore_submodules: None,
+                    whitespace: None,
+                    combined: Default::default(),
+                };
+                let staged =
+                    repo.diff_report(rgit_core::DiffSource::HeadToIndex, &paths, &request)?;
+                if !staged.diff.patch.is_empty() {
+                    writeln!(out, "Changes to be committed:")?;
+                    if color {
+                        crate::terminal::patch(out, &staged.diff.patch)?;
+                    } else {
+                        out.write_all(&staged.diff.patch)?;
+                    }
+                }
+                if verbose_level > 1 {
+                    let unstaged =
+                        repo.diff_report(rgit_core::DiffSource::IndexToWorktree, &paths, &request)?;
+                    if !unstaged.diff.patch.is_empty() {
+                        writeln!(out, "--------------------------------------------------")?;
+                        writeln!(out, "Changes not staged for commit:")?;
+                        if color {
+                            crate::terminal::patch(out, &unstaged.diff.patch)?;
+                        } else {
+                            out.write_all(&unstaged.diff.patch)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
         Format::Short => porcelain_v2::write_status(
             out,
@@ -240,7 +305,8 @@ pub(crate) fn run(
                 short: false,
             },
         ),
-    }
+    }?;
+    Ok(staged)
 }
 
 /// Git's `relative_path`: a path relative to the current directory, with

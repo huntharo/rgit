@@ -983,7 +983,10 @@ fn refuse_sparse_config(repo: &LocalRepository) -> Result<(), Error> {
 }
 
 pub(super) fn indexed(entries: &[StoredEntry]) -> Result<Tree, Error> {
-    indexed_projection(entries, false)
+    if entries.iter().any(|entry| entry.mode == 0o160000) {
+        return Err(Error::UnsupportedCapability("special index entries"));
+    }
+    indexed_gitlinks(entries, false)
 }
 
 /// Stage-zero leaves for rm's content checks, plus paths with conflict stages.
@@ -1009,12 +1012,9 @@ pub(super) fn indexed_with_conflicts(
     Ok((map, conflicted))
 }
 
-pub(super) fn indexed_projection(entries: &[StoredEntry], sparse: bool) -> Result<Tree, Error> {
-    if entries.iter().any(|entry| entry.mode == 0o160000) {
-        return Err(Error::UnsupportedCapability("special index entries"));
-    }
-    indexed_gitlinks(entries, sparse)
-}
+// Path-limited operations can carry unrelated gitlinks through unchanged.
+// Checkout validates selected gitlinks separately from regular file data.
+pub(super) use indexed_gitlinks as indexed_projection;
 
 pub(super) fn check_integration_index(entries: &[StoredEntry], sparse: bool) -> Result<(), Error> {
     for entry in entries {

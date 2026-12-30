@@ -250,6 +250,8 @@ pub struct UpdateRef {
 
 #[derive(Args)]
 pub struct ForEachRef {
+    #[command(flatten)]
+    color: crate::terminal::ColorArgs,
     #[arg(long)]
     count: Option<usize>,
     #[arg(long, conflicts_with = "patterns")]
@@ -382,7 +384,30 @@ pub struct Grep {
     #[command(flatten)]
     output: GrepOutput,
     #[command(flatten)]
+    extra: Box<GrepExtra>,
+    #[command(flatten)]
     input: GrepInput,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct GrepExtra {
+    #[arg(long, overrides_with = "no_full_name")]
+    full_name: bool,
+    #[arg(long, overrides_with = "full_name")]
+    no_full_name: bool,
+    #[arg(short = 'm', long = "max-count", value_name = "NUM")]
+    max_count: Option<usize>,
+    #[arg(long, overrides_with = "no_exclude_standard")]
+    exclude_standard: bool,
+    #[arg(long = "no-exclude-standard", overrides_with = "exclude_standard")]
+    no_exclude_standard: bool,
+    #[arg(long, overrides_with = "line_number")]
+    no_line_number: bool,
+    #[arg(long, overrides_with = "heading")]
+    no_heading: bool,
+    #[arg(long, overrides_with = "file_break")]
+    no_break: bool,
 }
 
 #[derive(Args)]
@@ -409,6 +434,12 @@ struct GrepMatch {
 #[derive(Args)]
 #[group(skip)]
 struct GrepOutput {
+    #[command(flatten)]
+    quiet: crate::shared_args::QuietArg,
+    #[command(flatten)]
+    nul: crate::shared_args::NulLongArg,
+    #[command(flatten)]
+    color: crate::terminal::ColorArgs,
     #[arg(short = 'F', long, overrides_with = "extended_regexp")]
     fixed_strings: bool,
     #[arg(short = 'E', long, overrides_with = "fixed_strings")]
@@ -522,10 +553,14 @@ enum NotesCommand {
     Prune {
         #[arg(short = 'n', long)]
         dry_run: bool,
-        #[arg(short = 'v', long)]
-        verbose: bool,
+        #[command(flatten)]
+        verbose: crate::shared_args::VerboseArg,
     },
     Merge {
+        #[command(flatten)]
+        quiet: crate::shared_args::QuietArg,
+        #[command(flatten)]
+        verbose: crate::shared_args::VerboseArg,
         #[arg(short = 's', long, value_enum, conflicts_with_all = ["commit", "abort"])]
         strategy: Option<NoteStrategy>,
         #[arg(long, conflicts_with = "abort")]
@@ -579,6 +614,7 @@ impl ForEachRef {
         {
             return Err("cannot use --start-after with patterns, --stdin or custom sorting".into());
         }
+        let _color = self.color.mode(b"ui", directory, None, overrides)?;
         if let Err(error) = crate::ref_format::run(
             &Repository::discover_scripting(directory)?,
             &crate::ref_format::Listing {
@@ -1870,7 +1906,19 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
             _ => return Err("unsupported grep.patternType".into()),
         }
     };
+    let use_color = !args.output.quiet.is_quiet()
+        && args
+            .output
+            .color
+            .mode_from_settings(b"grep", &settings)?
+            .enabled();
+    if (args.extra.exclude_standard || args.extra.no_exclude_standard) && !args.input.untracked {
+        return Err("grep exclusion options require --untracked".into());
+    }
     let options = rgit_core::grep::Options {
+        max_count: args.extra.max_count,
+        include_ignored: args.extra.no_exclude_standard,
+        highlight: use_color,
         tokens: &tokens,
         all_match: args.expression.all_match,
         column: args.expression.column,
@@ -1919,24 +1967,46 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         paths: &paths,
         revisions: &revisions,
     };
+    let quiet = args.output.quiet.is_quiet();
+    let nul = args.output.nul.nul;
+    let full_name = args.extra.full_name && !args.extra.no_full_name;
+    let show_line_number = args.matching.line_number && !args.extra.no_line_number;
+    let show_heading = args.output.heading && !args.extra.no_heading;
+    let show_break = args.input.file_break && !args.extra.no_break;
     let context = options.function_context || query.before != 0 || query.after != 0;
     let mut printed = false;
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
     let visit = |matches: Matches| {
-        // Paths outside the current directory print as `../`, as in C Git.
-        let path = crate::ergonomics_cli::relative(&prefix, &matches.path);
+        if quiet {
+            return Ok(());
+        }
+        // Paths outside the current directory print as `../`, unless --full-name.
+        let path = if full_name {
+            matches.path.clone()
+        } else {
+            crate::ergonomics_cli::relative(&prefix, &matches.path)
+        };
         let name = if matches.revision.is_empty() {
             path
         } else {
             [matches.revision.as_slice(), b":", &path].concat()
         };
+        let filename_sep: &[u8] = if nul { b"\0" } else { b":" };
         if args.matching.files_with_matches || args.matching.files_without_match {
-            out.write_all(&name)?;
-            writeln!(out)?;
+            crate::terminal::paint(&mut out, use_color.then_some(b"\x1b[35m".as_slice()), &name)?;
+            out.write_all(if nul { b"\0" } else { b"\n" })?;
         } else if args.matching.count {
             if !args.scan.no_filename {
-                out.write_all(&name)?;
-                out.write_all(b":")?;
+                crate::terminal::paint(
+                    &mut out,
+                    use_color.then_some(b"\x1b[35m".as_slice()),
+                    &name,
+                )?;
+                crate::terminal::paint(
+                    &mut out,
+                    use_color.then_some(b"\x1b[36m".as_slice()),
+                    filename_sep,
+                )?;
             }
             writeln!(out, "{}", matches.count)?;
         } else if matches.binary {
@@ -1963,7 +2033,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                         .chain(line.revisited.then_some(line.number))
                     {
                         if printed {
-                            if shown == 0 && args.input.file_break {
+                            if shown == 0 && show_break {
                                 writeln!(out)?;
                             } else if context && (shown == 0 || number > shown + 1) {
                                 writeln!(out, "--")?;
@@ -1979,31 +2049,76 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                 if options.only_matching && !query.invert && line.bytes.is_empty() {
                     continue;
                 }
-                if shown == 0 && args.output.heading {
-                    out.write_all(&name)?;
+                if shown == 0 && show_heading {
+                    crate::terminal::paint(
+                        &mut out,
+                        use_color.then_some(b"\x1b[35m".as_slice()),
+                        &name,
+                    )?;
                     writeln!(out)?;
                 }
                 shown = line.number;
-                let separator = if line.selected {
+                let separator: &[u8] = if nul {
+                    b"\0"
+                } else if line.selected {
                     b":"
                 } else if line.function {
                     b"="
                 } else {
                     b"-"
                 };
-                if !args.output.heading && !args.scan.no_filename {
-                    out.write_all(&name)?;
-                    out.write_all(separator)?;
+                if !show_heading && !args.scan.no_filename {
+                    crate::terminal::paint(
+                        &mut out,
+                        use_color.then_some(b"\x1b[35m".as_slice()),
+                        &name,
+                    )?;
+                    crate::terminal::paint(
+                        &mut out,
+                        use_color.then_some(b"\x1b[36m".as_slice()),
+                        separator,
+                    )?;
                 }
-                if args.matching.line_number {
-                    write!(out, "{}", line.number)?;
-                    out.write_all(separator)?;
+                if show_line_number {
+                    let num = line.number.to_string();
+                    crate::terminal::paint(
+                        &mut out,
+                        use_color.then_some(b"\x1b[32m".as_slice()),
+                        num.as_bytes(),
+                    )?;
+                    crate::terminal::paint(
+                        &mut out,
+                        use_color.then_some(b"\x1b[36m".as_slice()),
+                        separator,
+                    )?;
                 }
                 if let Some(column) = line.column {
                     write!(out, "{column}")?;
-                    out.write_all(separator)?;
+                    crate::terminal::paint(
+                        &mut out,
+                        use_color.then_some(b"\x1b[36m".as_slice()),
+                        separator,
+                    )?;
                 }
-                out.write_all(&line.bytes)?;
+                if use_color && line.selected && !args.output.invert_match {
+                    if options.only_matching {
+                        crate::terminal::paint(&mut out, Some(b"\x1b[1;31m"), &line.bytes)?;
+                    } else {
+                        let mut start = 0;
+                        for span in line.highlights {
+                            out.write_all(&line.bytes[start..span.start])?;
+                            start = span.end;
+                            crate::terminal::paint(
+                                &mut out,
+                                Some(b"\x1b[1;31m"),
+                                &line.bytes[span],
+                            )?;
+                        }
+                        out.write_all(&line.bytes[start..])?;
+                    }
+                } else {
+                    out.write_all(&line.bytes)?;
+                }
                 writeln!(out)?;
             }
         }
@@ -2224,7 +2339,7 @@ fn notes(
                 .then(|| integration_request(repo, &[]))
                 .transpose()?;
             let pruned = repo.prune_notes(&name, request.as_ref())?;
-            if *dry_run || *verbose {
+            if *dry_run || verbose.is_verbose() {
                 // Git reports pruned targets in reverse object ID order.
                 for id in pruned.into_iter().rev() {
                     writeln!(out, "{id}")?;
@@ -2232,11 +2347,15 @@ fn notes(
             }
         }
         Some(NotesCommand::Merge {
+            quiet,
+            verbose,
             strategy,
             source,
             commit,
             abort,
         }) => {
+            let is_quiet = quiet.is_quiet();
+            let _is_verbose = verbose.is_verbose();
             if *abort {
                 repo.finish_notes_merge(None)?;
                 return Ok(0);
@@ -2284,7 +2403,9 @@ fn notes(
                             "Concatenating unique lines in local and remote notes"
                         }
                     };
-                    writeln!(out, "{action} for {id}")?;
+                    if !is_quiet {
+                        writeln!(out, "{action} for {id}")?;
+                    }
                     if conflict {
                         writeln!(
                             out,

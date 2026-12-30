@@ -230,7 +230,7 @@ impl Repository {
         options: StatusOptions,
         paths: &[Vec<u8>],
     ) -> Result<StatusReport, Error> {
-        self.status_report_filtered(options, 0, paths, false)
+        self.status_report_filtered(options, 0, paths, false, None)
     }
 
     pub(crate) fn status_report_at(
@@ -238,7 +238,7 @@ impl Repository {
         options: StatusOptions,
         depth: usize,
     ) -> Result<StatusReport, Error> {
-        self.status_report_filtered(options, depth, &[], false)
+        self.status_report_filtered(options, depth, &[], false, None)
     }
 
     /// A checkout preflight may use the same anchored stat and APFS
@@ -253,6 +253,7 @@ impl Repository {
             0,
             &[],
             true,
+            None,
         )
     }
 
@@ -307,12 +308,24 @@ impl Repository {
         Ok(Some(IndexView::from_state(state)?))
     }
 
+    pub fn commit_preview(
+        &self,
+        options: StatusOptions,
+        selection: crate::write::CommitSelection<'_>,
+    ) -> Result<StatusReport, Error> {
+        let index = (selection.all || !selection.paths.is_empty())
+            .then(|| self.preview_index(selection))
+            .transpose()?;
+        self.status_report_filtered(options, 0, &[], false, index)
+    }
+
     fn status_report_filtered(
         &self,
         options: StatusOptions,
         depth: usize,
         paths: &[Vec<u8>],
         checkout: bool,
+        preview: Option<crate::store::index::IndexView>,
     ) -> Result<StatusReport, Error> {
         let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
         let filter = (!specs.is_empty()).then_some(&specs);
@@ -344,42 +357,49 @@ impl Repository {
             let root = id.map(|id| objects.tree_id(id, hash)).transpose()?;
             Ok((head_name, id, objects, root))
         };
-        let sparse = if !checkout && self.config_bool("index.sparse")? == Some(true) {
-            let (name, id, objects, root) = resolve_head()?;
-            if let Some(root) = root
-                && !objects.has_replacements()
-            {
-                self.visible_sparse_index(&git, &wt, Some(root))?
-                    .map(|view| (view, name, id, objects))
+        let sparse =
+            if preview.is_none() && !checkout && self.config_bool("index.sparse")? == Some(true) {
+                let (name, id, objects, root) = resolve_head()?;
+                if let Some(root) = root
+                    && !objects.has_replacements()
+                {
+                    self.visible_sparse_index(&git, &wt, Some(root))?
+                        .map(|view| (view, name, id, objects))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        let (index, head_name, id, head, prepared, mut objects) =
-            if let Some((view, name, id, objects)) = sparse {
-                let head = cache_tree::HeadView::shared_index(view.len());
-                (slot.get_or_init(|| view), name, id, head, None, objects)
-            } else {
-                let (index, head_tree, analysis) =
-                    self.read_index_view_into(&git, &slot, resolve_head, |index| {
-                        let cache_tree = cache_tree::CacheTree::for_index(index, hash);
-                        let prepared = untracked_cache.then(|| {
-                            crate::status::untracked_cache::prepare(index, hash, ignorecase)
-                        });
-                        (cache_tree, prepared)
-                    })?;
-                let (head_name, id, mut objects, root) = head_tree?;
-                let (cache_tree, prepared) = analysis;
-                let head = match root {
-                    Some(root) => {
-                        cache_tree::head_view(&mut objects, root, hash, index, Some(&cache_tree?))?
-                    }
-                    None => cache_tree::HeadView::empty(),
-                };
-                (index, head_name, id, head, prepared, objects)
             };
+        let (index, head_name, id, head, prepared, mut objects) = if let Some(view) = preview {
+            let (name, id, mut objects, root) = resolve_head()?;
+            let index = slot.get_or_init(|| view);
+            let head = match root {
+                Some(root) => cache_tree::head_view(&mut objects, root, hash, index, None)?,
+                None => cache_tree::HeadView::empty(),
+            };
+            (index, name, id, head, None, objects)
+        } else if let Some((view, name, id, objects)) = sparse {
+            let head = cache_tree::HeadView::shared_index(view.len());
+            (slot.get_or_init(|| view), name, id, head, None, objects)
+        } else {
+            let (index, head_tree, analysis) =
+                self.read_index_view_into(&git, &slot, resolve_head, |index| {
+                    let cache_tree = cache_tree::CacheTree::for_index(index, hash);
+                    let prepared = untracked_cache
+                        .then(|| crate::status::untracked_cache::prepare(index, hash, ignorecase));
+                    (cache_tree, prepared)
+                })?;
+            let (head_name, id, mut objects, root) = head_tree?;
+            let (cache_tree, prepared) = analysis;
+            let head = match root {
+                Some(root) => {
+                    cache_tree::head_view(&mut objects, root, hash, index, Some(&cache_tree?))?
+                }
+                None => cache_tree::HeadView::empty(),
+            };
+            (index, head_name, id, head, prepared, objects)
+        };
         let branch = options
             .branch
             .then(|| self.status_branch(head_name, id))

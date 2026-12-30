@@ -1295,6 +1295,55 @@ impl Repository {
         self.list_pack_ids(revisions, options)
     }
 
+    /// The bundle header has already fixed both ends of the range. Do not
+    /// re-resolve names or let unrelated negative revisions remove objects.
+    pub(crate) fn bundle_range_pack(
+        &self,
+        tips: &[Oid],
+        boundary: &[Oid],
+        output: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
+        if boundary.is_empty()
+            || self.config_bool("core.commitgraph")? == Some(false)
+            || !self.inner.object_database()?.local_only()
+        {
+            return Ok(false);
+        }
+        let Some(graph) = store::commit_graph::WalkGraph::open_query(
+            &self.common_anchor()?.sub(b"objects")?,
+            self.object_hash(),
+            &[],
+        )?
+        else {
+            return Ok(false);
+        };
+        if !tips
+            .iter()
+            .chain(boundary)
+            .all(|&id| graph.position(id).is_some())
+        {
+            return Ok(false);
+        }
+        let roots = PackRoots {
+            positive: tips.to_vec(),
+            negative: boundary.to_vec(),
+        };
+        let options = PackOptions {
+            // Only declared boundary snapshots may supply external bases.
+            thin: true,
+            ..Default::default()
+        };
+        let end = record_limit(crate::bundle::MAX_PACK, self.object_hash())?;
+        let before = output.len();
+        let encoded =
+            self.pack_sparse_range(&roots, &graph, &options, false, output, end, 1, false)?;
+        if encoded.is_none() {
+            output.truncate(before);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Unified single-session sparse range packer for `pack-objects --revs`
     /// with negative roots (both unfiltered and `--filter=blob:none`).
     ///
@@ -1401,6 +1450,18 @@ impl Repository {
                 .map(|&id| g.position(id))
                 .collect::<Option<Vec<_>>>()
         };
+        // A thin range bundle must fit the streaming receiver's edge budget,
+        // including duplicate tree entries and edges to prerequisite objects.
+        let mut remaining_links = crate::bundle::MAX_STREAMED_LINKS;
+        let mut charge_links = |count: usize| -> Result<(), Error> {
+            if options.thin {
+                remaining_links = remaining_links
+                    .checked_sub(count)
+                    .ok_or(store::Error::Limit("bundle payload links"))?;
+            }
+            Ok(())
+        };
+        charge_links(pos_tags.len())?;
         let mut positive_commits: Vec<Oid> = Vec::new();
         if let (Some(neg_pos), Some(pos_pos)) =
             (positions(&neg_commit_roots), positions(&pos_commit_roots))
@@ -1482,6 +1543,7 @@ impl Repository {
             positive_commits.reserve(expanded_pos.len());
             for pos in expanded_pos {
                 if state.get(&pos) == Some(&1) {
+                    charge_links(1 + g.parents(pos).len())?;
                     positive_commits.push(g.id(pos));
                     pos_trees.push(g.tree(pos)?);
                     for &parent in &*g.parents(pos) {
@@ -1568,6 +1630,12 @@ impl Repository {
             frontier = next_frontier;
         }
 
+        // Bundles can retain a delta against an object guaranteed by a
+        // prerequisite. Keep the original records until we know which
+        // boundary offsets are actually needed, including file contents.
+        if options.thin {
+            excluded_offsets.clear();
+        }
         let excluded_offsets = std::sync::Arc::new(excluded_offsets);
         // Step C: Walk included positive trees level-by-level, capturing
         // verified compressed (or parallel-recompressed) records in one pass.
@@ -1616,7 +1684,9 @@ impl Repository {
                     }
                     store::count_work(|w| w.rev_list_tree_reads += 1);
                     loose_ids.push(oid);
-                    for (child, kind) in links(hash, &obj).map_err(boxed)? {
+                    let children = links(hash, &obj).map_err(boxed)?;
+                    charge_links(children.len())?;
+                    for (child, kind) in children {
                         let ck: ObjectId = child.into();
                         if kind == ObjectKind::Tree {
                             if !excluded_oids.contains(&ck) && included_trees.insert(ck) {
@@ -1649,6 +1719,7 @@ impl Repository {
                     !omit_blobs,
                     Some(cfg),
                 )?;
+                charge_links(res.child_trees.len() + res.child_blobs.len())?;
                 captured.extend(res.captured);
                 for child in res.child_trees {
                     let ck: ObjectId = child.into();
@@ -1713,6 +1784,9 @@ impl Repository {
 
         let total_count = captured.len() + loose_ids.len();
         read.check_batch_density(total_count)?;
+        if options.thin && total_count > crate::bundle::MAX_OBJECTS {
+            return Err(store::Error::Limit("bundle object count").into());
+        }
         if total_count > MAX_PACK_OBJECTS {
             return Err(store::Error::Limit("pack object count").into());
         }
@@ -1728,6 +1802,38 @@ impl Repository {
             .iter()
             .map(|rec| (rec.slot, rec.entry.offset))
             .collect();
+        let mut external = HashMap::new();
+        if options.thin {
+            let needed: HashSet<_> = captured
+                .iter()
+                .filter_map(|rec| match rec.payload {
+                    store::odb::CapturedPayload::Raw {
+                        kind: store::pack::Kind::Offset(base),
+                        ..
+                    } if !selected_offsets.contains(&(rec.slot, base)) => Some((rec.slot, base)),
+                    _ => None,
+                })
+                .collect();
+            if !needed.is_empty() {
+                let mut ids: Vec<_> = excluded_oids.into_iter().map(ObjectId::oid).collect();
+                ids.sort_unstable();
+                let mut verify = Vec::new();
+                for chunk in ids.chunks(131_072) {
+                    let hits = read.batch_lookup_packed(&mut batch_ctx, chunk, true)?;
+                    for (&id, hit) in chunk.iter().zip(hits) {
+                        if let Some((slot, entry)) = hit
+                            && needed.contains(&(slot, entry.offset))
+                        {
+                            verify.push((id, slot, entry));
+                            external.insert((slot, entry.offset), (id, 0, 0));
+                        }
+                    }
+                }
+                // A matching index offset alone cannot authenticate a base.
+                verify.sort_unstable_by_key(|&(_, slot, entry)| (slot, entry.offset));
+                read.batch_resolve_packed(&mut batch_ctx, &verify, false, false, None)?;
+            }
+        }
         let mut cut_indices: Vec<usize> = Vec::new();
         let mut cut_items: Vec<(Oid, usize, store::pack::Entry)> = Vec::new();
         for (i, rec) in captured.iter().enumerate() {
@@ -1737,6 +1843,7 @@ impl Repository {
             } = rec.payload
                 && (base_off >= rec.entry.offset
                     || !selected_offsets.contains(&(rec.slot, base_off)))
+                && !external.contains_key(&(rec.slot, base_off))
             {
                 cut_indices.push(i);
                 cut_items.push((rec.oid, rec.slot, rec.entry));
@@ -1786,9 +1893,10 @@ impl Repository {
                 } => {
                     let dep = match kind {
                         store::pack::Kind::Object(_) => None,
-                        store::pack::Kind::Offset(base_off) => {
-                            copied.get(&(rec.slot, base_off)).copied()
-                        }
+                        store::pack::Kind::Offset(base_off) => copied
+                            .get(&(rec.slot, base_off))
+                            .or_else(|| external.get(&(rec.slot, base_off)))
+                            .copied(),
                         store::pack::Kind::Reference(_) => None,
                     };
                     if matches!(kind, store::pack::Kind::Object(_)) || dep.is_some() {

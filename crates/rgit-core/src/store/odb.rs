@@ -113,6 +113,7 @@ pub struct OdbPerfCounters {
     pub delta_applies: usize,
     pub pack_bloom_skips: usize,
     pub pack_idx_searches: usize,
+    pub point_crc_reads: usize,
     pub loose_bloom_skips: usize,
     pub loose_probes: usize,
     pub loose_shard_scans: usize,
@@ -133,6 +134,7 @@ std::thread_local! {
             delta_applies: 0,
             pack_bloom_skips: 0,
             pack_idx_searches: 0,
+            point_crc_reads: 0,
             loose_bloom_skips: 0,
             loose_probes: 0,
             loose_shard_scans: 0,
@@ -181,6 +183,7 @@ fn add_scan_perf(counters: &OdbPerfCounters) {
         delta_applies,
         pack_bloom_skips,
         pack_idx_searches,
+        point_crc_reads,
         loose_bloom_skips,
         loose_probes,
         loose_shard_scans,
@@ -197,11 +200,18 @@ fn add_scan_perf(counters: &OdbPerfCounters) {
     total.delta_applies += delta_applies;
     total.pack_bloom_skips += pack_bloom_skips;
     total.pack_idx_searches += pack_idx_searches;
+    total.point_crc_reads += point_crc_reads;
     total.loose_bloom_skips += loose_bloom_skips;
     total.loose_probes += loose_probes;
     total.loose_shard_scans += loose_shard_scans;
     total.pack_index_rows += pack_index_rows;
     ODB_PERF_COUNTERS.set(total);
+}
+
+pub(super) fn bump_point_crc_read() {
+    let mut work = odb_perf_counters();
+    work.point_crc_reads += 1;
+    ODB_PERF_COUNTERS.set(work);
 }
 
 pub(super) fn bump_pack_index_row() {
@@ -479,7 +489,12 @@ pub struct Object {
 impl Repository {
     pub fn object_database(&self) -> Result<ObjectDatabase, Error> {
         let mut db = self.raw_object_database()?;
-        db.replacements = crate::replace::for_reads(self)?;
+        // A point probe of the replacement namespace avoids a complete
+        // ref listing for each object reader on a large reftable stack.
+        // A possible hit still uses the normal configured snapshot.
+        if !self.format().reftable || !self.head_view()?.no_table_replacements()? {
+            db.replacements = crate::replace::for_reads(self)?;
+        }
         Ok(db)
     }
 
@@ -897,6 +912,7 @@ pub(crate) struct ReadSession<D> {
     connectivity: bool,
     stream_tip: bool,
     cached_tip: Option<(Oid, Object)>,
+    recent_commits: Vec<(Oid, Object)>,
     loose_shards: Option<LooseShards>,
     loose_blooms: Option<LooseShardBloomCache>,
     disable_loose_bloom: bool,
@@ -1344,6 +1360,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             connectivity: false,
             stream_tip: false,
             cached_tip: None,
+            recent_commits: Vec::new(),
             loose_shards: None,
             loose_blooms: None,
             disable_loose_bloom: false,
@@ -1548,7 +1565,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let Some(catalog) = catalog else {
                 return Ok(None);
             };
-            let Some((slot, entry)) = catalog.lookup(oid)? else {
+            let Some((slot, entry)) = catalog.lookup_entry(oid, false)? else {
                 return Ok(None);
             };
             catalog.resolve_header(db, slot, entry).map(Some)
@@ -4916,6 +4933,17 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         mut oid: Oid,
         expected: Option<ObjectKind>,
     ) -> Result<(Oid, Object), Error> {
+        // Thousands of branches can alternate between just a few tips.
+        // Bound verified direct results to four small commits per session.
+        // Tags, failed reads and verification still take the ordinary path.
+        let reuse = expected.is_none()
+            && !self.verify_packs
+            && !self.disable_loose_bloom
+            && !self.pinned
+            && self.db.borrow().replacements.is_empty();
+        if reuse && let Some((_, object)) = self.recent_commits.iter().find(|(id, _)| *id == oid) {
+            return Ok((oid, object.clone()));
+        }
         let mut declared = None;
         let mut visited = BTreeSet::new();
         for depth in 0..=PEEL_LIMIT {
@@ -4929,6 +4957,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if expected == Some(object.kind)
                 || (expected.is_none() && object.kind != ObjectKind::Tag)
             {
+                if reuse
+                    && depth == 0
+                    && object.kind == ObjectKind::Commit
+                    && object.data.len() <= 4096
+                {
+                    if self.recent_commits.len() == 4 {
+                        self.recent_commits.pop();
+                    }
+                    self.recent_commits.insert(0, (oid, object.clone()));
+                }
                 return Ok((oid, object));
             }
             if depth == PEEL_LIMIT {
@@ -5518,6 +5556,14 @@ impl Catalog {
     }
 
     fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, CatalogError> {
+        self.lookup_entry(oid, true)
+    }
+
+    fn lookup_entry(
+        &mut self,
+        oid: Oid,
+        with_crc: bool,
+    ) -> Result<Option<(usize, Entry)>, CatalogError> {
         let mut base = 0;
         for midx in &self.midx {
             if let Some((slot, offset)) = midx.find(oid)? {
@@ -5542,7 +5588,7 @@ impl Catalog {
             }
             let found = if let Some(point) = &mut self.slots[slot].point {
                 bump_pack_idx_search();
-                point.find(oid)?
+                point.find_entry(oid, with_crc)?
             } else if let Some(index) = self.index(slot)? {
                 bump_pack_idx_search();
                 index.find(oid)?

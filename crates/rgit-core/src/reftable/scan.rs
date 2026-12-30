@@ -2,7 +2,7 @@
 //! [`file::decode`](super::file::decode) remains the complete decoder for
 //! updates, compaction and verification.
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 use rgit_kernel::{
@@ -15,6 +15,17 @@ use super::{
     Anchor, DIR, Error, FormatError, Hash, LIST, Stack, read, reload_after, validate_stack,
 };
 use crate::store::{HashKind, refs::is_per_worktree};
+
+std::thread_local! {
+    static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of physical ref/log records examined by scans, seeks and
+/// preimage validation on this thread since the previous sample.
+#[doc(hidden)]
+pub fn take_record_visits() -> usize {
+    VISITS.replace(0)
+}
 
 /// One consistent list of tables, oldest first.
 pub(crate) struct RefTables {
@@ -189,8 +200,12 @@ pub(super) fn validate_records(
     if restarts.peek() != Some(&first) {
         return Err(FormatError::Restart);
     }
+    // Log names are ordered within a block. Seek once and merge the
+    // requested names with this block, including repeated log updates.
+    let mut requested = None;
     let mut input = Cursor(&raw[first..records]);
     while !input.0.is_empty() {
+        VISITS.set(VISITS.get().saturating_add(1));
         let at = records - input.0.len();
         let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
         if let Some(&restart) = restarts.peek() {
@@ -219,7 +234,13 @@ pub(super) fn validate_records(
             if update > header.max {
                 return Err(FormatError::UpdateRange);
             }
-            if names.contains(name) {
+            let cursor = requested.get_or_insert_with(|| {
+                names
+                    .range::<[u8], _>((std::ops::Bound::Included(name), std::ops::Bound::Unbounded))
+                    .peekable()
+            });
+            while cursor.next_if(|candidate| **candidate < name).is_some() {}
+            if cursor.peek().is_some_and(|candidate| **candidate == name) {
                 keys.insert(key.clone(), tag != 0);
             }
             match tag {
@@ -427,6 +448,7 @@ impl RefTable {
                 key.clear();
             }
             while !input.0.is_empty() {
+                VISITS.set(VISITS.get().saturating_add(1));
                 let at = block.records.end - input.0.len();
                 let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
                 if let Some(&restart) = restarts.peek() {
@@ -543,6 +565,7 @@ impl RefTable {
                 key.clear();
             }
             while !input.0.is_empty() {
+                VISITS.set(VISITS.get().saturating_add(1));
                 let at = block.records.end - input.0.len();
                 let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
                 if let Some(&restart) = restarts.peek() {
@@ -652,6 +675,7 @@ impl RefTable {
                 key.clear();
             }
             while !input.0.is_empty() {
+                VISITS.set(VISITS.get().saturating_add(1));
                 let at = block.records.end - input.0.len();
                 let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
                 if let Some(&restart) = restarts.peek() {
@@ -853,14 +877,41 @@ impl RefTables {
 }
 
 pub(crate) struct Script<'a> {
-    pub(crate) tables: RefTables,
+    pub(super) tables: RefTables,
+    pub(super) observed: HashMap<Vec<u8>, Option<RefValue>>,
     pub(super) list: Vec<u8>,
     pub(super) lock: crate::write::LockFile<'a>,
-    pub(crate) logs: super::file::LogKeys,
+    pub(super) logs: super::file::LogKeys,
+}
+
+impl Script<'_> {
+    pub(crate) fn tables(&self) -> &RefTables {
+        &self.tables
+    }
+
+    // Only cache evidence from the immutable post-lock snapshot. The
+    // publication CAS can consume these same observations without seeking
+    // and reconstructing every restart run a second time.
+    pub(crate) fn lookup(&mut self, name: &[u8]) -> Result<Option<RefValue>, Error> {
+        if let Some(value) = self.observed.get(name) {
+            return Ok(value.clone());
+        }
+        let value = self.tables.find(name)?.map(Found::into_ref_value);
+        self.observed.insert(name.to_vec(), value.clone());
+        Ok(value)
+    }
+
+    pub(crate) fn log_names(
+        &mut self,
+        names: &[Vec<u8>],
+        requested: &BTreeSet<&[u8]>,
+    ) -> Result<BTreeSet<Vec<u8>>, Error> {
+        self.tables.log_names(&mut self.logs, names, requested)
+    }
 }
 
 impl RefTables {
-    pub(crate) fn log_names(
+    fn log_names(
         &self,
         logs: &mut super::file::LogKeys,
         names: &[Vec<u8>],
@@ -919,6 +970,7 @@ impl Stack {
         }
         Ok(Script {
             tables,
+            observed: HashMap::with_capacity(names.len()),
             list,
             lock,
             logs,
@@ -1198,7 +1250,10 @@ mod tests {
         stack.update(std::slice::from_ref(&winner), std::slice::from_ref(&log))?;
         let mut loser = winner.clone();
         loser.value = RefValue::Direct(vec![3; 20]);
-        let script = stack.lock_script(stale, &BTreeSet::new())?;
+        let mut script = stack.lock_script(stale, &BTreeSet::new())?;
+        // Warm the transaction cache after a competing writer replaced
+        // the manifest. The losing CAS must see the winner's value.
+        assert_eq!(script.lookup(name)?, Some(winner.value.clone()));
         called = false;
         let result = stack.update_scripting_observed(script, &[loser], &[], &[], true, || {
             called = true;

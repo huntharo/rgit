@@ -433,6 +433,51 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                     self.assertEqual([], row[label]["isolation_violations"], msg=row)
             self.assertEqual("exact", by_id["mega_p0090_write_tree_after_apply"]["parity"])
 
+    def test_wave18_bounded_sample_and_isolated_bundle(self):
+        from unittest.mock import patch
+
+        git = shutil.which("git")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "source.git"
+            matrix._fast_import_dag(git, repo, num_commits=150, num_files=8, bare=True)
+            with patch.object(matrix, "_sample_mixed_objects", side_effect=AssertionError):
+                info = matrix.discover_mega_repo(git, repo, root, {"w18-p3"})
+            self.assertEqual(3, len(matrix._sample_mixed_objects(git, repo, 3).splitlines()))
+            _git(git, repo, "branch", "wrong", "HEAD~1")
+            for i, (revision, expected) in enumerate([
+                    ("HEAD~100..HEAD", True), ("HEAD~1..HEAD", False),
+                    ("HEAD~100..wrong", False)]):
+                trial = root / str(i)
+                trial.mkdir()
+                _git(git, repo, "bundle", "create", str(trial / "range.bundle"), revision)
+                self.assertEqual(expected, matrix._verify_range_bundle(git, info, trial))
+
+    def test_wave18_full_command_matrix(self):
+        git = shutil.which("git")
+        self.assertEqual(40000, matrix.SCALE_PROFILES["wave18"]["worktree_files"])
+        self.assertEqual(20000, matrix.SCALE_PROFILES["wave18"]["refs_count"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "history.git"
+            matrix._fast_import_dag(git, repo, num_commits=150, num_files=8, bare=True)
+            out = root / "out"
+            before = _git(git, repo, "show-ref")
+            self.assertEqual(0, matrix.main([
+                "--synthetic-suite", "--scale", "smoke", "--quick",
+                "--linux-repo", str(repo), "--only", "W18",
+                "--git", git, "--rgit", git, "--allow-any-git", "--out-dir", str(out),
+            ]))
+            report = json.loads((out / "perf-matrix-scorecard.json").read_text())
+            rows = report["wave18"]
+            self.assertEqual(report["rows"], rows)
+            self.assertEqual(sorted(row["wave_tag"] for row in rows),
+                             [f"W18-P{i}" for i in (1, 2, 3, 4, 5, 6, 7, 7, 8, 8)])
+            for row in rows:
+                self.assertEqual(row["status"], "ok", row)
+                self.assertEqual(row["parity"], "exact", row)
+            self.assertEqual(before, _git(git, repo, "show-ref"))
+
     def test_wave17_matrix_and_postconditions(self):
         git = shutil.which("git")
         with tempfile.TemporaryDirectory() as tmp:

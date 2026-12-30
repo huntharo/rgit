@@ -131,23 +131,29 @@ pub(crate) struct VerifyArgs {
     objects: Vec<OsString>,
 }
 
-pub(crate) fn run(
-    command: &Command,
+pub(crate) struct VerifyDisplay<'a> {
+    pub(crate) format: Option<&'a str>,
+    pub(crate) raw: bool,
+    pub(crate) verbose: bool,
+}
+
+pub(crate) fn verify_objects(
+    kind: ObjectKind,
     directory: &Path,
     overrides: &[OsString],
+    objects: &[OsString],
+    display: VerifyDisplay<'_>,
     out: &mut impl Write,
-) -> Result<Option<u8>> {
-    let (kind, args) = match command {
-        Command::Signing(SigningCommand::VerifyCommit(args)) => (ObjectKind::Commit, args),
-        Command::Signing(SigningCommand::VerifyTag(args)) => (ObjectKind::Tag, args),
-        _ => return Ok(None),
-    };
-    if kind != ObjectKind::Tag && args.format.is_some() {
+) -> Result<u8> {
+    let VerifyDisplay {
+        format,
+        raw,
+        verbose,
+    } = display;
+    if kind != ObjectKind::Tag && format.is_some() {
         return Err("--format requires verify-tag".into());
     }
-    let format = args
-        .format
-        .as_deref()
+    let format = format
         .map(rgit_core::ref_format::Format::parse)
         .transpose()?;
     let repo = Repository::discover_history(directory)?;
@@ -159,11 +165,11 @@ pub(crate) fn run(
     let mut verifier = verifier(&repo, &runner, gpg::Trust::Undefined)?;
     let mut diagnostics = crate::runner::Stderr;
     let mut status = 0;
-    for name in &args.objects {
+    for name in objects {
         let result = verifier.read(os_bytes(name)?, kind);
         let (result, gpg_raw) = match result {
             Ok(object) => {
-                if args.verbose && format.is_none() {
+                if verbose && format.is_none() {
                     out.write_all(&verifier.payload(kind, &object.data)?)?;
                 }
                 let result = verifier.verify(kind, &object.data);
@@ -179,10 +185,10 @@ pub(crate) fn run(
                     status = 1;
                     continue;
                 }
-                let mut raw = verifier.raw_gpg_records().peekable();
-                let has_records = args.raw && raw.peek().is_some();
+                let mut raw_records = verifier.raw_gpg_records().peekable();
+                let has_records = raw && raw_records.peek().is_some();
                 if has_records {
-                    for record in raw {
+                    for record in raw_records {
                         diagnostics.write_all(b"[GNUPG:] ")?;
                         diagnostics.write_all(record)?;
                         diagnostics.write_all(b"\n")?;
@@ -195,14 +201,40 @@ pub(crate) fn run(
         let valid = if gpg_raw {
             matches!(result, Ok(Some(_)))
         } else {
-            report(&mut diagnostics, result, true, args.raw)?
+            report(&mut diagnostics, result, true, raw)?
         };
         if !valid {
             status = 1;
         }
     }
     out.flush()?;
-    Ok(Some(status))
+    Ok(status)
+}
+
+pub(crate) fn run(
+    command: &Command,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
+    let (kind, args) = match command {
+        Command::Signing(SigningCommand::VerifyCommit(args)) => (ObjectKind::Commit, args),
+        Command::Signing(SigningCommand::VerifyTag(args)) => (ObjectKind::Tag, args),
+        _ => return Ok(None),
+    };
+    verify_objects(
+        kind,
+        directory,
+        overrides,
+        &args.objects,
+        VerifyDisplay {
+            format: args.format.as_deref(),
+            raw: args.raw,
+            verbose: args.verbose,
+        },
+        out,
+    )
+    .map(Some)
 }
 
 fn report(

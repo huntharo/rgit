@@ -2,7 +2,10 @@
 
 use std::io::BufRead;
 
-use crate::{Error, ObjectId, inspection::hash_bytes, store::HashKind};
+use crate::{
+    Error, ObjectId,
+    store::{HashKind, loose::Checksum},
+};
 
 const LIMIT: usize = 512 * 1024 * 1024;
 const MAX_COMBINED_PARENTS: usize = 1024;
@@ -110,7 +113,8 @@ struct Patch {
     mode: Mode,
     seen: bool,
     combined: bool,
-    file: Vec<u8>,
+    file: Checksum,
+    normalized: Vec<u8>,
     total: [u8; 32],
     hunk: HunkState,
     index: Vec<u8>,
@@ -127,7 +131,8 @@ impl Patch {
             mode,
             seen: false,
             combined: false,
-            file: Vec::new(),
+            file: Checksum::new(hash),
+            normalized: Vec::new(),
             total: [0; 32],
             hunk: HunkState::None,
             index: Vec::new(),
@@ -196,7 +201,8 @@ impl Patch {
                     "binary patch without an index header",
                 ));
             }
-            self.file.append(&mut self.index);
+            self.file.update(&self.index);
+            self.index.clear();
             if self.mode != Mode::Unstable {
                 self.flush()?;
             }
@@ -271,16 +277,8 @@ impl Patch {
                         }
                     }
                     self.charge_bytes(line.len())?;
-                    if self.mode == Mode::Verbatim {
-                        self.file.extend_from_slice(line);
-                    } else {
-                        // Preserve multi-column prefix bytes verbatim so column
-                        // positions (e.g. "- " vs " -" or "+ " vs " +") never collide
-                        // when whitespace is normalized in the line body.
-                        self.file.extend_from_slice(prefix);
-                        self.file
-                            .extend(line[parents..].iter().copied().filter(|b| !patch_space(b)));
-                    }
+                    // Preserve the column positions in a combined diff.
+                    self.update(line, parents);
                     return Ok(());
                 }
                 HunkState::None => unreachable!(),
@@ -294,20 +292,29 @@ impl Patch {
             return Ok(());
         }
         self.charge_bytes(line.len())?;
-        if self.mode == Mode::Verbatim {
-            self.file.extend_from_slice(line);
-        } else {
-            self.file
-                .extend(line.iter().copied().filter(|b| !patch_space(b)));
-        }
+        self.update(line, 0);
         Ok(())
     }
 
+    // Keep only a small normalization buffer, even for a single long line.
+    fn update(&mut self, line: &[u8], prefix: usize) {
+        if self.mode == Mode::Verbatim {
+            self.file.update(line);
+            return;
+        }
+        self.file.update(&line[..prefix]);
+        for chunk in line[prefix..].chunks(8192) {
+            self.normalized.clear();
+            self.normalized
+                .extend(chunk.iter().copied().filter(|b| !patch_space(b)));
+            self.file.update(&self.normalized);
+        }
+    }
+
     fn flush(&mut self) -> Result<(), Error> {
-        let digest = hash_bytes(self.hash, &self.file)?;
-        self.file.clear();
+        let digest = std::mem::replace(&mut self.file, Checksum::new(self.hash)).finish()?;
         let mut carry = 0_u16;
-        for (total, &byte) in self.total.iter_mut().zip(digest.as_slice()) {
+        for (total, &byte) in self.total.iter_mut().zip(digest.as_bytes()) {
             carry += u16::from(*total) + u16::from(byte);
             *total = carry as u8;
             carry >>= 8;

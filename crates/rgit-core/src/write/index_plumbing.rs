@@ -18,6 +18,7 @@ use super::{
     failpoint,
     object::check_object_store,
     refs::RefAnchors,
+    sparse_checkout::{SparseWorking, install_sparse_trees},
     switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index_with, entry, validate_names},
 };
 
@@ -451,7 +452,9 @@ impl Repository {
         let _fsync = self.enter_fsync_policy()?;
         let anchors = RefAnchors::open(self)?;
         let local = local(self, &anchors)?;
-        let (snapshot, mut state) = snapshot(self, &anchors.git)?;
+        let sparse = SparseWorking::open(self, &anchors.git)?;
+        let snapshot = IndexSnapshot::read(&anchors.git)?;
+        let mut state = snapshot.decode_for_projection(&local, sparse.is_some())?;
         if state.entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -519,13 +522,7 @@ impl Repository {
             }
         }
         if changed {
-            let entries = state
-                .entries
-                .iter()
-                .map(StoredEntry::kernel_entry)
-                .collect::<Vec<_>>();
-            let records = state.resolve_undo.after_entries(&entries);
-            let bytes = encode_index_with(self.object_hash(), state.version, &entries, &records)?;
+            let (bytes, trees) = plan_refreshed(sparse.as_ref(), state)?;
             let bytes = crate::index_ext::policy::finish_with(
                 &self.inner,
                 &anchors.git,
@@ -534,6 +531,10 @@ impl Repository {
                 crate::SplitRequest::Config,
                 crate::UntrackedRequest::Config,
             )?;
+            if !trees.is_empty() {
+                check_object_store(&anchors.common)?;
+                install_sparse_trees(&anchors.common, self.object_hash(), trees)?;
+            }
             publish_update(&anchors.git, &snapshot, &bytes)?;
         }
         Ok(issues)
@@ -592,7 +593,16 @@ impl Repository {
         }
         let anchors = RefAnchors::open(self)?;
         let local = local(self, &anchors)?;
-        let (snapshot, mut state) = snapshot(self, &anchors.git)?;
+        let sparse = SparseWorking::open(self, &anchors.git)?;
+        let snapshot = IndexSnapshot::read(&anchors.git)?;
+        let mut state = snapshot.decode_for_projection(&local, sparse.is_some())?;
+        if options.split == crate::SplitRequest::Enable
+            && sparse.as_ref().is_some_and(|s| s.is_sparse_index())
+        {
+            return Err(Error::UnsupportedCapability(
+                "split index with sparse index",
+            ));
+        }
         // Select from the same snapshot that publication will compare under index.lock.
         let selected;
         let reupdate;
@@ -774,8 +784,8 @@ impl Repository {
                         .as_mut()
                         .ok_or(Error::Injected("update-index worktree reader"))?;
                     let input = worktree_entry(path, previous, self.object_hash());
-                    match reader.version(&input)? {
-                        Some(Version { mut mode, data, id }) => {
+                    match reader.version_with_stat(&input, true)? {
+                        Some((Version { mut mode, data, id }, stat)) => {
                             if let Some(executable) = executable {
                                 if !matches!(mode, 0o100644 | 0o100755) {
                                     return Err(Error::UnsupportedCapability(
@@ -793,6 +803,11 @@ impl Repository {
                                 },
                                 options.add,
                             )?;
+                            if executable.is_none() {
+                                rows.get_mut(&(path.to_vec(), 0))
+                                    .ok_or_else(|| WorkflowError::ChangedPath(path.to_vec()))?
+                                    .stat = stat;
+                            }
                             blobs.insert(id, data);
                         }
                         None if options.remove => remove_path(&mut rows, path),
@@ -809,16 +824,26 @@ impl Repository {
         )?;
         let records =
             resolve_undo.after(rows.keys().map(|(path, stage)| (path.as_slice(), *stage)));
-        let bytes = index_bytes(
-            self,
-            // V2 and V3 share the same encoding unless extended flags are present.
-            match options.version {
-                Some(3) => 2,
-                other => other.unwrap_or(state.version),
-            },
-            &rows,
-            &records,
-        )?;
+        // V2 and V3 share the same encoding unless extended flags are present.
+        let version = match options.version {
+            Some(3) => 2,
+            other => other.unwrap_or(state.version),
+        };
+        let named: BTreeSet<_> = rows.values().map(|row| row.id).collect();
+        let (bytes, trees) = if let Some(sparse) = sparse.as_ref() {
+            validate_index_paths(rows.values())?;
+            sparse.plan_stored_index(
+                self.object_hash(),
+                version,
+                rows.into_values().collect(),
+                &records,
+            )?
+        } else {
+            (
+                index_bytes(self, version, &rows, &records)?,
+                BTreeMap::new(),
+            )
+        };
         let bytes = crate::index_ext::policy::finish_with(
             &self.inner,
             &anchors.git,
@@ -827,10 +852,9 @@ impl Repository {
             options.split,
             options.untracked,
         )?;
-        if !blobs.is_empty() {
+        if !blobs.is_empty() || !trees.is_empty() {
             check_object_store(&anchors.common)?;
         }
-        let named: BTreeSet<_> = rows.values().map(|row| row.id).collect();
         self.install_prepared(
             &anchors.common,
             blobs
@@ -838,8 +862,25 @@ impl Repository {
                 .filter(|(id, _)| named.contains(*id))
                 .map(|(&id, data)| (id, ObjectKind::Blob, data.as_slice())),
         )?;
+        install_sparse_trees(&anchors.common, self.object_hash(), trees)?;
         publish_update(&anchors.git, &snapshot, &bytes)
     }
+}
+
+fn plan_refreshed(
+    sparse: Option<&SparseWorking<'_>>,
+    state: IndexState,
+) -> Result<super::sparse_checkout::SparseIndexPlan, Error> {
+    let Some(sparse) = sparse.filter(|s| s.is_sparse_index()) else {
+        return Ok((super::index::encode_index(&state)?, BTreeMap::new()));
+    };
+    let records = state.resolve_undo.after(
+        state
+            .entries
+            .iter()
+            .map(|row| (row.path.as_slice(), row.stage)),
+    );
+    sparse.plan_stored_index(state.hash, state.version, state.entries, &records)
 }
 
 fn publish_update(git: &Anchor, snapshot: &IndexSnapshot, bytes: &[u8]) -> Result<(), Error> {
@@ -1219,11 +1260,21 @@ impl Repository {
         let mut state = snapshot.decode_for_projection(&local, true)?;
         let temporary = options.temporary || matches!(options.stage, CheckoutIndexStage::All);
         let refresh = options.refresh && options.prefix.is_empty() && !temporary;
-        if refresh && self.config_bool("index.sparse")? == Some(true) {
-            return Err(Error::UnsupportedCapability(
-                "checkout-index refresh of sparse index",
-            ));
-        }
+        let sparse = if refresh {
+            let sparse = SparseWorking::open(self, &anchors.git)?;
+            // Validate the projection before the first checkout write.
+            if let Some(projection) = sparse.as_ref().filter(|s| s.is_sparse_index()) {
+                if !self.sparse_checkout_cone()? {
+                    return Err(Error::UnsupportedCapability(
+                        "sparse index requires cone mode",
+                    ));
+                }
+                projection.rules()?;
+            }
+            sparse
+        } else {
+            None
+        };
         let index_policy = refresh
             .then(|| crate::index_ext::policy::IndexPolicy::read(&self.inner))
             .transpose()?;
@@ -1438,7 +1489,7 @@ impl Repository {
                     row.stat = stat;
                 }
             }
-            let bytes = super::index::encode_index(&state)?;
+            let (bytes, trees) = plan_refreshed(sparse.as_ref(), state)?;
             let bytes = crate::index_ext::policy::finish(
                 &anchors.git,
                 self.object_hash(),
@@ -1446,6 +1497,7 @@ impl Repository {
                 snapshot.bytes(),
                 bytes,
             )?;
+            install_sparse_trees(&anchors.common, self.object_hash(), trees)?;
             lock.write_all(&bytes)?;
             lock.sync_content()?;
             snapshot.confirm(&anchors.git)?;

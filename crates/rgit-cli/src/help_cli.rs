@@ -126,8 +126,10 @@ fn classify_command(name: &str) -> Category {
         | "cherry-pick" | "clean" | "clone" | "commit" | "describe" | "diff" | "fetch"
         | "format-patch" | "gc" | "grep" | "history" | "init" | "log" | "maintenance" | "merge"
         | "mv" | "notes" | "pull" | "push" | "range-diff" | "rebase" | "reset" | "restore"
-        | "revert" | "rm" | "scalar" | "shortlog" | "show" | "sparse-checkout" | "stash"
-        | "status" | "submodule" | "switch" | "tag" | "worktree" => Category::MainPorcelain,
+        | "revert" | "rm" | "scalar" | "shortlog" | "show" | "sparse-checkout" | "stage"
+        | "stash" | "status" | "submodule" | "switch" | "tag" | "worktree" => {
+            Category::MainPorcelain
+        }
 
         "config" | "fast-export" | "fast-import" | "mergetool" | "pack-refs" | "prune"
         | "reflog" | "refs" | "remote" | "repack" | "replace" | "replay" => {

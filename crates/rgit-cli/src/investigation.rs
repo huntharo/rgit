@@ -131,6 +131,8 @@ pub struct ShortlogArgs {
 #[command(defer = true)]
 pub enum BundleCommand {
     Create {
+        #[command(flatten)]
+        _quiet: crate::shared_args::QuietArg,
         #[arg(long, value_name = "VERSION")]
         version: Option<u8>,
         file: PathBuf,
@@ -138,8 +140,8 @@ pub enum BundleCommand {
         revisions: Vec<OsString>,
     },
     Verify {
-        #[arg(short, long)]
-        quiet: bool,
+        #[command(flatten)]
+        quiet: crate::shared_args::QuietArg,
         file: PathBuf,
     },
     ListHeads {
@@ -162,6 +164,8 @@ enum ArchiveOutputFormat {
 
 #[derive(Args)]
 pub struct ArchiveArgs {
+    #[command(flatten)]
+    verbose: crate::shared_args::VerboseArg,
     #[arg(long)]
     remote: Option<OsString>,
     #[arg(long, requires = "remote")]
@@ -677,7 +681,13 @@ fn archive(
     } else {
         let repo = Repository::discover_history(directory)?;
         let paths = paths(&repo, directory, &args.paths)?;
+        fn print_member(path: &[u8]) -> std::io::Result<()> {
+            let mut stderr = crate::runner::Stderr;
+            stderr.write_all(path)?;
+            stderr.write_all(b"\n")
+        }
         let options = ArchiveOptions {
+            on_member: args.verbose.is_verbose().then_some(print_member),
             worktree_attributes: args.worktree_attributes,
             user_umask: crate::STARTUP_UMASK.get().copied(),
         };
@@ -717,6 +727,7 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
             bytes(refs)?,
         ),
         BundleCommand::Create {
+            _quiet: _,
             version,
             file,
             revisions,
@@ -735,7 +746,7 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
             let repo = Repository::discover_history(directory)?;
             let header = repo.verify_bundle(File::open(directory.join(file))?)?;
             diagnostic!("{} is okay", file.display());
-            if *quiet {
+            if quiet.is_quiet() {
                 return Ok(0);
             }
             if header.heads.len() == 1 {

@@ -59,6 +59,8 @@ pub struct FmtMergeMsgArgs {
 pub struct WhatchangedArgs {
     #[command(flatten)]
     pretty: pretty::PrettyArgs,
+    #[command(flatten)]
+    quiet: crate::shared_args::QuietArg,
     /// Accepted for C Git compatibility; rgit does not require it.
     #[arg(long = "i-still-use-this")]
     _confirmed: bool,
@@ -71,6 +73,8 @@ pub struct WhatchangedArgs {
 
 #[derive(Args)]
 pub struct ShowBranchArgs {
+    #[command(flatten)]
+    color: crate::terminal::ColorArgs,
     #[arg(long, conflicts_with = "independent")]
     merge_base: bool,
     #[arg(long)]
@@ -115,7 +119,7 @@ pub(crate) fn run(
     let code = match command {
         PowerCommand::FmtMergeMsg(args) => fmt_merge_msg(directory, overrides, args, out)?,
         PowerCommand::Whatchanged(args) => whatchanged(directory, overrides, args, out)?,
-        PowerCommand::ShowBranch(args) => show_branch(directory, args, out)?,
+        PowerCommand::ShowBranch(args) => show_branch(directory, overrides, args, out)?,
         PowerCommand::RequestPull(args) => request_pull(directory, overrides, args, out)?,
     };
     out.flush()?;
@@ -770,25 +774,29 @@ fn whatchanged(
             pretty::StatFormat::Full,
             &mut None,
         )?;
-        if !format.is_oneline() {
-            block.push(b'\n');
-        }
-        for row in &diff.rows {
-            let endpoint =
-                |side: Option<rgit_core::diff_plumbing::DiffEndpoint>| -> Result<(u32, String)> {
-                    Ok(match side {
-                        Some(side) if !side.id.is_null() => (side.mode, repo.abbreviate(side.id)?),
-                        Some(side) => (side.mode, "0".repeat(7)),
-                        None => (0, "0".repeat(7)),
-                    })
-                };
-            let ((old_mode, old), (new_mode, new)) = (endpoint(row.old)?, endpoint(row.new)?);
-            write!(
-                block,
-                ":{old_mode:06o} {new_mode:06o} {old} {new} {}\t",
-                row.status as char
-            )?;
-            write_entry_path(&mut block, &row.path, false, false)?;
+        if !args.quiet.is_quiet() {
+            if !format.is_oneline() {
+                block.push(b'\n');
+            }
+            for row in &diff.rows {
+                let endpoint =
+                    |side: Option<rgit_core::diff_plumbing::DiffEndpoint>| -> Result<(u32, String)> {
+                        Ok(match side {
+                            Some(side) if !side.id.is_null() => {
+                                (side.mode, repo.abbreviate(side.id)?)
+                            }
+                            Some(side) => (side.mode, "0".repeat(7)),
+                            None => (0, "0".repeat(7)),
+                        })
+                    };
+                let ((old_mode, old), (new_mode, new)) = (endpoint(row.old)?, endpoint(row.new)?);
+                write!(
+                    block,
+                    ":{old_mode:06o} {new_mode:06o} {old} {new} {}\t",
+                    row.status as char
+                )?;
+                write_entry_path(&mut block, &row.path, false, false)?;
+            }
         }
         out.write_all(&block)?;
         shown += 1;
@@ -826,8 +834,17 @@ fn branch_commit(
     Ok(())
 }
 
-fn show_branch(directory: &Path, args: &ShowBranchArgs, out: &mut impl Write) -> Result<u8> {
+fn show_branch(
+    directory: &Path,
+    overrides: &[OsString],
+    args: &ShowBranchArgs,
+    out: &mut impl Write,
+) -> Result<u8> {
     let repo = Repository::discover_history(directory)?;
+    let use_color = args
+        .color
+        .mode(b"branch", directory, Some(&repo), overrides)?
+        .enabled();
     let current = repo.current_branch()?;
     let mut tips: Vec<(Vec<u8>, ObjectId, bool)> = Vec::new();
     for spec in &args.refs {
@@ -905,10 +922,19 @@ fn show_branch(directory: &Path, args: &ShowBranchArgs, out: &mut impl Write) ->
     if list || tips.len() == 1 {
         for (name, id, is_current) in &tips {
             if tips.len() > 1 || list {
-                out.write_all(if *is_current { b"* " } else { b"  " })?;
+                let marker: &[u8] = if *is_current { b"* " } else { b"  " };
+                if use_color && *is_current {
+                    crate::terminal::paint(out, Some(b"\x1b[32m"), marker)?;
+                } else {
+                    out.write_all(marker)?;
+                }
             }
             out.write_all(b"[")?;
-            out.write_all(name)?;
+            if use_color && *is_current {
+                crate::terminal::paint(out, Some(b"\x1b[32m"), name)?;
+            } else {
+                out.write_all(name)?;
+            }
             out.write_all(b"] ")?;
             out.write_all(&subject(&cache, id))?;
             out.write_all(b"\n")?;

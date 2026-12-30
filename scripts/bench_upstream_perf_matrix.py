@@ -8,7 +8,7 @@ on 100% standard C Git on-disk repository structures across:
      88k-file Linux kernel benchmarks covering Wave 11 (`W11-P1`..`W11-P4`) and
      upstream `pXXXX` DAG, log, grep, diff, pack/ODB, fsck, refs, and worktree
      operations.
-  2. Clean-room synthetic suite (`--synthetic-suite --scale smoke|medium|mega`):
+  2. Clean-room synthetic suite (`--synthetic-suite --scale smoke|medium|mega|wave18`):
      isolated fixtures for large worktrees, cone sparse-checkout (`p2000`),
      many-ref & tombstone reftables (`p1400`/`p1401`/`p6300`/`p5413`/`p5516`/
      `p5550`/`p5552`), multi-pack MIDX & bitmaps (`p5302`..`p5332`/`p5601`/
@@ -89,6 +89,10 @@ SCALE_PROFILES: Dict[str, Dict[str, Any]] = {
         "rename_dir_files": 2500,
     },
 }
+
+# Reproduce the audit sizes without changing historical mega baselines.
+SCALE_PROFILES["wave18"] = dict(SCALE_PROFILES["mega"], worktree_files=40000, refs_count=20000)
+
 
 
 def utc_now() -> str:
@@ -762,8 +766,71 @@ def _fast_import_dag(
 # Suite A: Mega-repo (`--linux-repo`, e.g. Boat linux.git snapshot bx_4pqtkghy)
 # ---------------------------------------------------------------------------
 
+def _sample_mixed_objects(git_bin: str, repo: Path, limit: int = 10000) -> bytes:
+    argv = [git_bin, "-C", str(repo), "rev-list", "--objects",
+            "--no-object-names", "-n", "500", "HEAD"]
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          env=isolated_env()) as proc:
+        assert proc.stdout is not None
+        sample = bytearray()
+        for _ in range(limit):
+            row = proc.stdout.readline(66)
+            if not row:
+                break
+            if not row.endswith(b"\n"):
+                raise ValueError("unexpected rev-list object ID")
+            sample.extend(row)
+        else:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.terminate()
+            return bytes(sample)
+        if proc.wait():
+            raise subprocess.CalledProcessError(proc.returncode, argv)
+        return bytes(sample)
+
+
+def _batch_case(sample: bytes) -> BenchCase:
+    return BenchCase(
+        "mega_p0003_cat_file_batch_check_10k", "p0003", "pack_odb",
+        "cat-file --batch-check over up to 10,000 commits, trees and blobs",
+        lambda b, d: [b, "cat-file", "--batch-check"], stdin_bytes=sample,
+        wave_tag="W18-P4",
+    )
+
+
+def _verify_range_bundle(git_bin: str, info: Dict[str, Any], trial: Path) -> bool:
+    # Build the prerequisite closure once, outside timing. Only this seed can
+    # serve as an alternate, never the source with the expected tip.
+    bundle = str((trial / "range.bundle").resolve())
+    source = [git_bin, "-C", str(info["repo"])]
+    base = info["export_range"].split("..")[0]
+    oid = run_setup([*source, "rev-parse", base + "^{commit}"]).stdout.decode().strip()
+    seed = info["bundle_cache"] / oid
+    if not seed.exists():
+        fmt = run_setup([*source, "rev-parse", "--show-object-format"]).stdout.decode().strip()
+        run_setup([git_bin, "init", "--bare", "--object-format=" + fmt, str(seed)])
+        run_setup([git_bin, "-C", str(seed), "fetch", "--no-tags", "--no-auto-maintenance",
+                   str(info["repo"].resolve()), oid + ":refs/heads/base"], timeout=1800)
+    receiver = trial / "receiver.git"
+    run_setup([git_bin, "clone", "-q", "--bare", "--shared", str(seed), str(receiver)])
+    git = [git_bin, "-C", str(receiver)]
+    tip = info["head"]
+    expected = (tip + " HEAD").encode()
+    heads = run_setup([*git, "bundle", "list-heads", bundle], check=False)
+    if heads.returncode or heads.stdout.splitlines() != [expected]:
+        return False
+    if run_setup([*git, "cat-file", "-e", tip], check=False).returncode == 0:
+        return False
+    for action in ("verify", "unbundle"):
+        if run_setup([*git, "bundle", action, bundle], check=False, timeout=600).returncode:
+            return False
+    return run_setup([*git, "rev-list", "--objects", "--quiet", "--missing=error",
+                      tip, "^" + oid], check=False, timeout=600).returncode == 0
+
+
 def discover_mega_repo(
-    git_bin: str, repo: Path, scratch: Path
+    git_bin: str, repo: Path, scratch: Path, only_filter: Optional[set[str]] = None
 ) -> Dict[str, Any]:
     """Probe a real mega-repo (like linux.git) for clean-room benchmark targets."""
     head = (
@@ -837,6 +904,9 @@ def discover_mega_repo(
         [git_bin, "-C", str(repo), "rev-list", "-n", "5000", "HEAD"]
     ).stdout
     oids_path.write_bytes(oids_raw)
+
+    mixed = (_sample_mixed_objects(git_bin, repo)
+             if _matches_filter(_batch_case(b""), only_filter) else b"")
 
     # Locate largest pack `.idx` and check for `.bitmap`.
     pack_dir = repo / "objects" / "pack"
@@ -919,6 +989,12 @@ def discover_mega_repo(
         "hot_path": hot_path,
         "top_dir": top_dir,
         "oids_path": oids_path,
+        "batch_10k": mixed,
+        "bundle_cache": scratch / "bundle-prerequisites",
+        "export_range": "HEAD~100..HEAD" if run_setup(
+            [git_bin, "-C", str(repo), "rev-parse", "--verify", "HEAD~100"], check=False
+        ).returncode == 0 else bisect_range,
+        "cherry_pair": ("v6.1", "v6.2") if {"v6.1", "v6.2"} <= set(tags) else (base_ref, "HEAD"),
         "largest_idx": largest_idx,
         "has_bitmap": has_bitmap,
         "tips": tips,
@@ -944,6 +1020,31 @@ def build_mega_repo_cases(
     hot_path = info["hot_path"]
     top_dir = info["top_dir"]
     oids_path = info["oids_path"]
+
+    export_range = info["export_range"]
+    upstream, tip = info["cherry_pair"]
+    cases.extend([
+        BenchCase(
+            "mega_p9300_fast_export_100", "p9300", "history", f"fast-export {export_range}",
+            lambda b, d: [b, "fast-export", export_range], wave_tag="W18-P1",
+        ),
+        BenchCase(
+            "mega_p0001_rev_list_objects_500", "p0001", "dag", "rev-list --objects -n 500 HEAD",
+            lambda b, d: [b, "rev-list", "--objects", "-n", "500", "HEAD"], wave_tag="W18-P2",
+        ),
+        BenchCase(
+            "mega_p5600_bundle_create_100", "p5600", "pack_odb", f"bundle create {export_range}",
+            lambda b, d: [b, "-C", str(info["repo"]), "bundle", "create", str(d / "range.bundle"),
+                          export_range],
+            wave_tag="W18-P3", mutating=True, prepare_trial=lambda tmp: tmp,
+            verify_trial=lambda d: _verify_range_bundle(git_bin, info, d),
+        ),
+        _batch_case(info["batch_10k"]),
+        BenchCase(
+            "mega_p4200_cherry", "p4200", "history", f"cherry {upstream} {tip}",
+            lambda b, d: [b, "cherry", upstream, tip], wave_tag="W18-P5",
+        ),
+    ])
 
     def shared_clone(tmp: Path, bare: bool = True) -> Path:
         dest = tmp / "source"
@@ -2018,6 +2119,46 @@ def run_synthetic_worktree_group(
             (directory / f"module-{i}.js").touch()
         return trial
 
+    ignored_files = min(20000, n_files // 2)
+
+    def prep_clean(tmp: Path) -> Path:
+        trial = _copy_repo(repo, tmp)
+        with (trial / ".gitignore").open("ab") as rules:
+            rules.write(b"target/\n")
+        target = trial / "target"
+        target.mkdir()
+        for i in range(ignored_files):
+            (target / str(i)).touch()
+        return trial
+
+    def prep_cold_index(tmp: Path) -> Path:
+        # Rebuild from stage records so no cache-tree from a previous
+        # write-tree (or checkout) can satisfy this invocation.
+        trial = tmp / "repo"
+        shutil.copytree(repo / ".git", trial / ".git", symlinks=True)
+        rows = run_setup([git_bin, "-C", str(trial), "ls-files", "--stage", "-z"]).stdout
+        (trial / ".git/index").unlink()
+        run_setup([git_bin, "-C", str(trial), "update-index", "-z", "--index-info"], stdin_bytes=rows)
+        return trial
+
+    cases.extend([
+        BenchCase(
+            "syn_p7300_clean_ignored_target", "p7300", "index_worktree",
+            f"clean -nd with {ignored_files} ignored files under target/",
+            lambda b, d: [b, "clean", "-nd"], wave_tag="W18-P6", prepare_trial=prep_clean,
+        ),
+        BenchCase(
+            "syn_p0002_ls_files", "p0002", "index_worktree", f"ls-files ({n_files} files)",
+            lambda b, d: [b, "ls-files"], wave_tag="W18-P8",
+        ),
+        BenchCase(
+            "syn_p0090_write_tree_cold", "p0090", "index_worktree",
+            f"write-tree without cache-tree ({n_files} files)",
+            lambda b, d: [b, "write-tree"], wave_tag="W18-P8", mutating=True,
+            prepare_trial=prep_cold_index,
+        ),
+    ])
+
     def prep_attributes(tmp: Path) -> Path:
         trial = tmp / "editor"
         run_setup([git_bin, "clone", "-q", "--no-local", str(repo), str(trial)])
@@ -2474,6 +2615,33 @@ def run_synthetic_refs_group(
             ),
         ]
         if backend == "reftable":
+            batch = min(1000, n_refs)
+            parent = run_setup([git_bin, "-C", str(repo), "rev-parse", "main~1"]).stdout.decode().strip()
+            updates = b"".join(
+                f"update refs/heads/b_{i} {parent} {head_oid}\n".encode() for i in range(batch)
+            )
+            updated = b"".join(
+                f"{parent if i < batch else head_oid} refs/heads/b_{i}\n".encode()
+                for i in sorted(range(n_refs), key=str)
+            )
+
+            def verify_batch(trial: Path) -> bool:
+                return run_setup([git_bin, "-C", str(trial), "show-ref"]).stdout == updated
+
+            ref_cases.extend([
+                BenchCase(
+                    "syn_p0001_reftable_rev_list_all_count", "p0001", "refs",
+                    f"rev-list --all --count ({n_refs} reftable refs)",
+                    lambda b, d: [b, "rev-list", "--all", "--count"], wave_tag="W18-P7",
+                ),
+                BenchCase(
+                    "syn_p1400_reftable_batch", "p1400", "refs",
+                    f"update-ref --stdin ({batch} CAS updates on {n_refs} reftable refs)",
+                    lambda b, d: [b, "update-ref", "--stdin"], wave_tag="W18-P7",
+                    stdin_bytes=updates, mutating=True, prepare_trial=lambda tmp: _copy_repo(many, tmp),
+                    verify_trial=verify_batch,
+                ),
+            ])
             ref_cases.append(BenchCase(
                 "syn_p1400_reftable_delete", "p1400", "refs",
                 f"delete {target} with reflog on {n_refs} reftable refs",
@@ -3318,6 +3486,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
     wave13_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W13")]
     wave14_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W14")]
     wave16_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W16")]
+    wave18_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W18")]
     wave17_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W17")]
     wave15_rows = [r for r in rows if r["case_id"] in WAVE15 or (r.get("wave_tag") or "").startswith("W15")]
     errors = [r for r in rows if r["status"] != "ok" or r["parity"] in ("rc_mismatch", "stdout_mismatch")]
@@ -3355,6 +3524,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         "wave15": wave15_rows,
         "wave16": wave16_rows,
         "wave17": wave17_rows,
+        "wave18": wave18_rows,
         "scaling_ladders": ladders,
         "rows": rows,
     }
@@ -3378,6 +3548,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         ("Wave 14 Tracker (`W14`)", wave14_rows),
         ("Wave 15 Tracker (`W15`)", wave15_rows),
         ("Wave 16 Tracker (`W16`)", wave16_rows),
+        ("Wave 18 Tracker (`W18`)", wave18_rows),
         ("Wave 17 Tracker (`W17`)", wave17_rows),
     ):
         if wrows:
@@ -3577,7 +3748,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.linux_repo is not None:
             linux_repo = args.linux_repo.resolve()
-            info = discover_mega_repo(git_bin, linux_repo, scratch)
+            info = discover_mega_repo(git_bin, linux_repo, scratch, only_filter)
             wt_dir = args.worktree_dir.resolve() if args.worktree_dir else None
             if wt_dir is None and args.materialize_worktree:
                 wt_dir = scratch / "mega_worktree"

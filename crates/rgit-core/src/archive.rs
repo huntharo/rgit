@@ -36,9 +36,13 @@ pub enum ArchiveFormat {
     Zip,
 }
 
+pub type MemberVisitor = fn(&[u8]) -> std::io::Result<()>;
+
 /// Archive options beyond the format, prefix and path selection.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ArchiveOptions {
+    /// Called for each member during emission, after attribute and path selection.
+    pub on_member: Option<MemberVisitor>,
     /// Read `export-ignore`, `export-subst` and conversion attributes from
     /// worktree `.gitattributes` files and `info/attributes` instead of the
     /// archived tree.
@@ -220,8 +224,16 @@ impl Repository {
                 (archive, Prepared::Replay(reader))
             }
         };
+        let checking = matches!(archive, Archive::Check);
+        let mut member =
+            |id, path: &[u8], kind, mode, link: &[u8], bytes: &[u8]| -> Result<(), Error> {
+                if !checking && let Some(visit) = options.on_member {
+                    visit(path)?;
+                }
+                archive.entry(id, path, kind, mode, link, bytes)
+            };
         if prefix.ends_with(b"/") {
-            archive.entry(tree, prefix, b'5', 0o755, b"", b"")?;
+            member(tree, prefix, b'5', 0o755, b"", b"")?;
         }
         let mut attributes = if options.worktree_attributes {
             AttributeSource::Worktree(AttributeCache::default())
@@ -300,7 +312,7 @@ impl Repository {
                 if !path.is_empty() {
                     // Directory members still appear when every child is ignored.
                     for (_, directory) in zip_directories.drain(..) {
-                        archive.entry(id, &directory, b'5', 0o755, b"", b"")?;
+                        member(id, &directory, b'5', 0o755, b"", b"")?;
                     }
                 }
                 continue;
@@ -311,7 +323,7 @@ impl Repository {
             }
             if mode != TreeMode::Tree {
                 for (_, directory) in zip_directories.drain(..) {
-                    archive.entry(id, &directory, b'5', 0o755, b"", b"")?;
+                    member(id, &directory, b'5', 0o755, b"", b"")?;
                 }
             }
             match mode {
@@ -322,7 +334,7 @@ impl Repository {
                             // Emit the ancestor chain when a selected member is found.
                             zip_directories.push((depth, directory));
                         } else {
-                            archive.entry(id, &directory, b'5', 0o755, b"", b"")?;
+                            member(id, &directory, b'5', 0o755, b"", b"")?;
                         }
                     }
                     let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
@@ -387,20 +399,20 @@ impl Repository {
                     } else {
                         0o644
                     };
-                    archive.entry(id, &name, b'0', permissions, b"", &data)?;
+                    member(id, &name, b'0', permissions, b"", &data)?;
                 }
                 TreeMode::Symlink => {
-                    if matches!(archive, Archive::Check) {
+                    if checking {
                         continue;
                     }
                     let target = read_kind(&mut objects, id, ObjectKind::Blob)?;
                     if target.is_empty() || target.contains(&0) {
                         return Err(store_corrupt("Invalid archived symlink target"));
                     }
-                    archive.entry(id, &name, b'2', 0o777, &target, b"")?;
+                    member(id, &name, b'2', 0o777, &target, b"")?;
                 }
                 TreeMode::Gitlink => {
-                    archive.entry(id, &[name.as_slice(), b"/"].concat(), b'5', 0o755, b"", b"")?;
+                    member(id, &[name.as_slice(), b"/"].concat(), b'5', 0o755, b"", b"")?;
                 }
             }
         }

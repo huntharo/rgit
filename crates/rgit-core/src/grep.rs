@@ -118,6 +118,7 @@ pub struct Line {
     pub function: bool,
     /// A silent -o context line visited both after one hit and before the next.
     pub revisited: bool,
+    pub highlights: Vec<Range<usize>>,
     pub bytes: LineBytes,
 }
 
@@ -299,9 +300,10 @@ impl Repository {
                 &walk_worktree(&root)?,
                 self.inner.settings().ignore_case,
                 |path, directory| {
-                    Ok(ignored
-                        .matching(&self.inner, path, directory)?
-                        .is_some_and(|rule| rule.ignored))
+                    Ok(!options.include_ignored
+                        && ignored
+                            .matching(&self.inner, path, directory)?
+                            .is_some_and(|rule| rule.ignored))
                 },
             )?;
             paths.extend(others);
@@ -1327,6 +1329,9 @@ fn match_file<'h>(
             "grep input exceeds file size limit",
         ));
     }
+    if scan.options.max_count == Some(0) {
+        return Ok(None);
+    }
     // A fixed-string count needs neither line starts nor retained spans.
     // Skip the rest of a matching line before searching again.
     if query.summary
@@ -1342,6 +1347,9 @@ fn match_file<'h>(
         let mut count = 0;
         while let Some(hit) = finder.find(rest) {
             count += 1;
+            if scan.options.max_count == Some(count) {
+                break;
+            }
             let tail = &rest[hit + needle.len()..];
             let Some(end) = tail.find_byte(b'\n') else {
                 break;
@@ -1397,6 +1405,11 @@ fn match_file<'h>(
             counted = line.start;
             selected.push((number, line));
         }
+        if scan.options.max_count == Some(count) {
+            // --all-match still requires the remaining terms in this file.
+            while !lines.complete() && lines.next(&mut budget)?.is_some() {}
+            break;
+        }
         next = lines.next(&mut budget)?;
     }
     if !lines.complete() {
@@ -1435,6 +1448,21 @@ fn match_file<'h>(
         }
         let start = end;
         end += line.len();
+        let mut highlights = Vec::new();
+        if selected && scan.options.highlight && !query.invert && !scan.options.only_matching {
+            spans.emit(
+                scan,
+                &data[line.clone()],
+                selected,
+                &mut budget,
+                |span, _| {
+                    if !span.is_empty() {
+                        highlights.push(span);
+                    }
+                },
+            )?;
+        }
+        let first_column = highlights.first().map_or(1, |span| span.start + 1);
         let mut emit = |range: Range<usize>, column| {
             result.push(Line {
                 number: number + 1,
@@ -1442,6 +1470,7 @@ fn match_file<'h>(
                 function: kind == Row::Function,
                 revisited: kind == Row::Revisited && range.is_empty(),
                 column,
+                highlights: std::mem::take(&mut highlights),
                 bytes: LineBytes {
                     data: Arc::clone(&shared),
                     range: start + range.start..start + range.end,
@@ -1450,7 +1479,11 @@ fn match_file<'h>(
         };
         // Leading context has no recorded pattern column. Trailing
         // context was searched and can have one even if an AND failed.
-        if scan.options.only_matching && !query.invert || scan.options.column && number < after {
+        if selected && scan.options.highlight && !query.invert && !scan.options.only_matching {
+            emit(0..line.len(), scan.options.column.then_some(first_column));
+        } else if scan.options.only_matching && !query.invert
+            || scan.options.column && number < after
+        {
             spans.emit(scan, &data[line], selected, &mut budget, emit)?;
         } else {
             emit(0..line.len(), None);

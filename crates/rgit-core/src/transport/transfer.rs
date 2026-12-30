@@ -1692,8 +1692,65 @@ pub fn pull_checked(
     options: &Options,
     checks: PullChecks<'_, '_>,
 ) -> Result<crate::write::HistoryOutcome, Error> {
-    use crate::write::MergePolicy;
+    pull_with_settings(
+        repo,
+        remote,
+        branch,
+        PullSettings {
+            policy,
+            fetch: FetchOptions::default(),
+            all: false,
+            no_ff: false,
+            autostash: false,
+            merge: Default::default(),
+            trailers: Vec::new(),
+        },
+        request,
+        options,
+        checks,
+    )
+}
 
+pub struct PullSettings<'a> {
+    pub policy: PullPolicy,
+    pub fetch: FetchOptions<'a>,
+    pub all: bool,
+    pub no_ff: bool,
+    pub autostash: bool,
+    pub merge: write::MergeSettings,
+    pub trailers: Vec<Vec<u8>>,
+}
+
+/// Integrate the selected tip from this transfer, even when FETCH_HEAD also
+/// contains previous fetches, tags or branches marked not-for-merge.
+pub fn pull_with_settings(
+    repo: &super::TransportRepository,
+    remote: Option<&[u8]>,
+    branch: Option<&[u8]>,
+    settings: PullSettings<'_>,
+    request: &write::CommitRequest,
+    options: &Options,
+    checks: PullChecks<'_, '_>,
+) -> Result<write::HistoryOutcome, Error> {
+    let _fsync = repo.0.enter_fsync_policy()?;
+    let policy = settings.policy;
+    if policy == PullPolicy::Rebase
+        && (settings.merge.squash.is_some()
+            || settings.merge.strategy != write::MergeStrategy::Default
+            || settings.merge.no_commit
+            || settings.merge.allow_unrelated_histories
+            || settings.no_ff)
+    {
+        return Err(Error::Protocol("incompatible merge options on rebase pull"));
+    }
+    if settings.all && (remote.is_some() || branch.is_some() || options.set_upstream) {
+        return Err(Error::Protocol(
+            "pull --all cannot specify a remote, branch or --set-upstream",
+        ));
+    }
+    if settings.merge.squash.is_some() && settings.no_ff {
+        return Err(Error::Protocol("merge --squash with --no-ff"));
+    }
     let PullChecks { hooks, verifier } = checks;
     if policy == PullPolicy::Rebase && verifier.is_some() {
         return Err(Error::Protocol(
@@ -1738,19 +1795,40 @@ pub fn pull_checked(
             }
         }
     }
-    repo.0
-        .preflight_integration(request, policy != PullPolicy::Rebase, tracked_ff)?;
+    repo.0.preflight_integration(
+        request,
+        policy != PullPolicy::Rebase,
+        tracked_ff || settings.autostash,
+    )?;
+    let mut fetch = settings.fetch;
+    if settings.all {
+        let super::FetchTargets::Batch(names) =
+            super::fetch_targets(repo, super::FetchSelection::All, options)?
+        else {
+            return Err(Error::Protocol("pull --all requires configured remotes"));
+        };
+        if !names.iter().any(|name| name == remote) {
+            return Err(Error::Protocol("upstream remote excluded from pull --all"));
+        }
+        for name in names.iter().filter(|name| name.as_slice() != remote) {
+            fetch_with(repo, name, fetch, options)?;
+            fetch.append = true;
+        }
+    }
     let children = fetch_children(&repo.0, options)?;
     let (_, target) = fetch_with_heads(
         &repo.0,
         remote,
-        FetchOptions::default(),
+        fetch,
         options,
         FetchDestination::Integrate(short, explicit),
     )?;
     let target = target
         .ok_or(Error::Protocol("remote branch not advertised"))?
         .to_string();
+    if fetch.dry_run {
+        return Ok(write::HistoryOutcome::UpToDate);
+    }
     fetch_populated(children, false)?;
     let mut request = request.clone();
     if policy == PullPolicy::Merge && request.message.is_empty() {
@@ -1804,21 +1882,36 @@ pub fn pull_checked(
     }
     let request = &request;
     let result = match policy {
-        PullPolicy::FastForwardOnly | PullPolicy::Merge => repo.0.merge_heads_with_settings(
-            &[target.as_bytes()],
-            if policy == PullPolicy::FastForwardOnly {
-                MergePolicy::FastForwardOnly
+        PullPolicy::FastForwardOnly | PullPolicy::Merge => {
+            let merge_policy = if policy == PullPolicy::FastForwardOnly {
+                write::MergePolicy::FastForwardOnly
+            } else if settings.no_ff {
+                write::MergePolicy::NoFastForward
             } else {
-                MergePolicy::FastForward
-            },
-            request,
-            hooks,
-            verifier,
-            &crate::write::MergeSettings::default(),
-        ),
+                write::MergePolicy::FastForward
+            };
+            let merge = || {
+                repo.0.merge_heads_with_settings(
+                    &[target.as_bytes()],
+                    merge_policy,
+                    request,
+                    hooks,
+                    verifier,
+                    &settings.merge,
+                )
+            };
+            if settings.autostash {
+                repo.0.with_merge_autostash(request, merge)
+            } else {
+                merge()
+            }
+        }
         PullPolicy::Rebase => repo.0.rebase_with_hooks(
             crate::write::RebaseOptions {
                 upstream: Some(target.as_bytes()),
+                autostash: settings.autostash,
+                trailers: settings.trailers,
+                strategy: settings.merge.options,
                 ..Default::default()
             },
             request,

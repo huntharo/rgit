@@ -14,6 +14,9 @@ pub enum Token {
 
 #[derive(Default)]
 pub struct Options<'a> {
+    pub max_count: Option<usize>,
+    pub highlight: bool,
+    pub include_ignored: bool,
     /// Pattern tokens consume the query's patterns from left to right.
     /// An empty list means an implicit disjunction of all patterns.
     pub tokens: &'a [Token],

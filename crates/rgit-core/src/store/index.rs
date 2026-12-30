@@ -45,7 +45,7 @@ const INTENT_TO_ADD: u16 = 0x2000;
 const SPARSE_DIRECTORY: u32 = 0o040000;
 /// Bytes hashed on a helper thread only above this size; smaller indexes
 /// finish faster inline than a thread can start.
-const PARALLEL_CHECKSUM: usize = 4 * 1024 * 1024;
+const PARALLEL_CHECKSUM: usize = 1024 * 1024;
 /// Threads that check the paths of a large index.
 const PATH_WORKERS: usize = 3;
 
@@ -925,6 +925,28 @@ impl IndexView {
                 size: word(data, record + 36),
             },
         })
+    }
+
+    // Path listings need no stat fields. Project directly from the slab
+    // and allocate the exact output length, including nonzero stages.
+    pub(crate) fn listing(&self) -> Vec<IndexEntry> {
+        self.rows
+            .iter()
+            .map(|&row| {
+                let record = row.record as usize;
+                let (flags, extra) = self.flags(row);
+                let at = record + STAT_LEN;
+                IndexEntry {
+                    path: self.path_of(row).to_vec(),
+                    mode: word(&self.data, record + 24),
+                    id: object_id(self.hash, &self.data[at..at + self.hash.byte_len()]),
+                    stage: ((flags >> 12) & 3).into(),
+                    assume_unchanged: flags & ASSUME_VALID != 0,
+                    skip_worktree: extra & SKIP_WORKTREE != 0,
+                    intent_to_add: extra & INTENT_TO_ADD != 0,
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = EntryRef<'_>> + Clone + '_ {

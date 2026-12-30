@@ -113,6 +113,35 @@ pub(crate) struct PackObjects {
     filters: Box<PackFilters>,
     #[command(flatten)]
     encoding: PackEncoding,
+    #[command(flatten)]
+    extra: Box<PackExtra>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PackExtra {
+    #[arg(long, overrides_with = "no_progress")]
+    _progress: bool,
+    #[arg(long = "no-progress", overrides_with = "_progress")]
+    no_progress: bool,
+    #[arg(long = "all-progress")]
+    _all_progress: bool,
+    #[arg(long = "all-progress-implied")]
+    _all_progress_implied: bool,
+    #[arg(long)]
+    local: bool,
+    #[arg(long)]
+    honor_pack_keep: bool,
+    #[arg(long = "keep-pack", value_name = "NAME")]
+    keep_pack: Vec<String>,
+    #[arg(long)]
+    unpacked: bool,
+    #[arg(long, value_name = "N")]
+    threads: Option<usize>,
+    #[arg(long, value_name = "N")]
+    window_memory: Option<String>,
+    #[arg(long, value_name = "N")]
+    max_pack_size: Option<String>,
 }
 
 #[derive(Args)]
@@ -187,8 +216,8 @@ struct PackEncoding {
     use_bitmap_index: bool,
     #[arg(long, overrides_with = "use_bitmap_index")]
     no_use_bitmap_index: bool,
-    #[arg(short)]
-    quiet: bool,
+    #[command(flatten)]
+    quiet: crate::shared_args::QuietArg,
 }
 
 #[derive(Subcommand)]
@@ -345,6 +374,17 @@ pub(crate) fn run(
             )?;
         }
         PackPlumbing::PackObjects(args) => {
+            let extra = &args.extra;
+            if extra.local || extra.honor_pack_keep || !extra.keep_pack.is_empty() || extra.unpacked
+            {
+                return Err("pack-objects selection option is unsupported".into());
+            }
+            if extra.threads.is_some()
+                || extra.window_memory.is_some()
+                || extra.max_pack_size.is_some()
+            {
+                return Err("pack-objects resource option is unsupported".into());
+            }
             let repo = repository()?;
             let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
             let configured =

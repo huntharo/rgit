@@ -56,9 +56,10 @@ impl Repository {
     pub fn fast_export(
         &self,
         options: &ExportOptions<'_>,
-        mut output: impl Write,
+        output: impl Write,
         mut warnings: impl Write,
     ) -> Result<(), Error> {
+        let mut output = std::io::BufWriter::with_capacity(128 * 1024, output);
         let common = self.common_anchor()?;
         if !self
             .history_boundaries(&common, GraphLimits::default())?
@@ -139,6 +140,7 @@ impl Repository {
             imported,
             last_mark,
             emitted: BTreeMap::new(),
+            snapshots: Snapshots::default(),
             omitted: BTreeSet::new(),
             tags: BTreeMap::new(),
             stream_started: false,
@@ -151,7 +153,47 @@ impl Repository {
             anonymous: options.anonymize.then(Default::default),
             work: 0,
         };
-        exporter.exclude(excluded)?;
+        if !excluded.is_empty() {
+            // Only excluded parents of selected commits (and excluded tips)
+            // can be encountered by history(). Do not materialize the tail.
+            let mut starts = BTreeSet::new();
+            for &id in tips.values() {
+                let (target, object) = exporter.read.peel(id, None)?;
+                if object.kind == ObjectKind::Commit {
+                    starts.insert(target);
+                }
+            }
+            if !starts.is_empty() {
+                let specs: Vec<_> = starts
+                    .iter()
+                    .copied()
+                    .map(|id| ObjectId::from(id).to_string())
+                    .chain(
+                        excluded
+                            .into_iter()
+                            .map(|id| format!("^{}", ObjectId::from(id))),
+                    )
+                    .collect();
+                let listing = self.rev_list(
+                    &specs
+                        .iter()
+                        .map(|s| BStr::new(s.as_bytes()))
+                        .collect::<Vec<_>>(),
+                    &crate::rev_list::RevListOptions {
+                        boundary: true,
+                        ..Default::default()
+                    },
+                    GraphLimits::default(),
+                )?;
+                for row in listing.commits {
+                    starts.remove(&row.id.oid());
+                }
+                exporter.omitted = starts;
+                exporter
+                    .omitted
+                    .extend(listing.boundary.into_iter().map(ObjectId::oid));
+            }
+        }
 
         if let Some(stream_ref) = tips
             .keys()
@@ -215,6 +257,7 @@ struct Exporter<'a> {
     marks: Marks,
     imported: BTreeMap<Oid, u32>,
     emitted: BTreeMap<Oid, u32>,
+    snapshots: Snapshots,
     last_mark: u32,
     omitted: BTreeSet<Oid>,
     tags: BTreeMap<Oid, Vec<u8>>,
@@ -237,7 +280,7 @@ impl Exporter<'_> {
             .last_mark
             .checked_add(1)
             .ok_or_else(|| invalid("fast-export mark number overflow"))?;
-        if persist {
+        if persist && self.options.export_marks.is_some() {
             self.marks.insert(self.last_mark, id);
         }
         self.emitted.insert(id, self.last_mark);
@@ -264,22 +307,33 @@ impl Exporter<'_> {
 
     fn charge(&mut self, work: usize) -> Result<(), Error> {
         self.work = self.work.saturating_add(work);
-        if self.work > 8_000_000 {
+        // Count decoded rows, not payload bytes. A range may have hundreds
+        // of independent roots. The mark, path and cache caps are separate.
+        if self.work > 128_000_000 {
             return Err(invalid("fast-export history work limit"));
         }
         Ok(())
     }
 
-    fn exclude(&mut self, mut pending: Vec<Oid>) -> Result<(), Error> {
-        while let Some(id) = pending.pop() {
-            if !self.omitted.insert(id) {
-                continue;
-            }
-            let object = self.read.read(id)?;
-            let parents = crate::graph::commit_parents(&object.data, self.hash)?;
-            self.charge(1 + parents.len())?;
-            pending.extend(parents.into_iter().map(ObjectId::oid));
+    fn file_blob(&mut self, mode: u32, id: Oid, output: &mut impl Write) -> Result<(), Error> {
+        if mode == 0o160000 || self.options.no_data || self.known(id) {
+            return Ok(());
         }
+        if self.anonymous.is_some() {
+            let data = self.read.read(id)?;
+            if data.kind != ObjectKind::Blob {
+                return Err(invalid("fast-export tree points to a non-blob object"));
+            }
+            return self.blob(id, &data.data, output);
+        }
+        let (kind, len) = self.read.read_header(id)?;
+        if kind != ObjectKind::Blob {
+            return Err(invalid("fast-export tree points to a non-blob object"));
+        }
+        let mark = self.new_mark(id, false)?;
+        writeln!(output, "blob\nmark :{mark}\ndata {len}")?;
+        self.read.checkout_blob(id, output)?;
+        output.write_all(b"\n")?;
         Ok(())
     }
 
@@ -384,6 +438,126 @@ impl Exporter<'_> {
         } else {
             write_path(output, name, false)
         }
+    }
+
+    /// Directories are visited iteratively. Save complete, small runs of
+    /// commands by (tree, prefix) so a second independent branch can reuse
+    /// both their validated names and their already assigned blob marks.
+    fn snapshot(&mut self, root: Oid, blobs: bool, out: &mut impl Write) -> Result<(), Error> {
+        enum Task {
+            Entry(Vec<u8>, u32, Oid),
+            End((Oid, Vec<u8>), usize, usize, usize),
+        }
+        let mut stack = vec![Task::Entry(Vec::new(), 0o040000, root)];
+        let mut buffer = Vec::new();
+        let mut written = 0;
+        let mut leaves = 0;
+        let mut paths = 0;
+        while let Some(task) = stack.pop() {
+            if buffer.len() >= 256 * 1024 {
+                out.write_all(&buffer)?;
+                written += buffer.len();
+                buffer.clear();
+            }
+            let (path, mode, id) = match task {
+                Task::Entry(path, mode, id) => (path, mode, id),
+                Task::End(key, start, files, bytes) => {
+                    if start >= written {
+                        let commands = &buffer[start - written..];
+                        self.snapshots
+                            .insert(key, commands, leaves - files, paths - bytes);
+                    }
+                    continue;
+                }
+            };
+            if mode != 0o040000 {
+                if blobs {
+                    self.file_blob(mode, id, out)?;
+                } else {
+                    self.modification(&mut buffer, &path, mode, id)?;
+                }
+                continue;
+            }
+            let key = (id, path);
+            if let Some(cached) = self.snapshots.entries.get(&key) {
+                leaves += cached.leaves;
+                paths += cached.paths;
+                if !blobs {
+                    buffer.extend_from_slice(&cached.commands);
+                }
+            } else {
+                let object = self.read.read(id)?;
+                if object.kind != ObjectKind::Tree {
+                    return Err(invalid(
+                        "fast-export tree points to an object of another kind",
+                    ));
+                }
+                let rows = decode_tree(&object.data, self.hash)?;
+                self.charge(1 + rows.len())?;
+                if rows.is_empty() && !key.1.is_empty() {
+                    return Err(Error::UnsupportedCapability(
+                        "fast-export of nested empty trees",
+                    ));
+                }
+                if !blobs && !key.1.is_empty() {
+                    stack.push(Task::End(
+                        key.clone(),
+                        written + buffer.len(),
+                        leaves,
+                        paths,
+                    ));
+                }
+                let mut children = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut name = [key.1.as_slice(), row.name].concat();
+                    if name.len() > MAX_PATH {
+                        return Err(invalid("fast-export tree path budget"));
+                    }
+                    validate_path(&name)?;
+                    paths += name.len() + 1;
+                    if paths > MAX_TREE_PATH_BYTES {
+                        return Err(invalid("fast-export tree path budget"));
+                    }
+                    let mode = tree_mode_bits(row.mode);
+                    if mode == 0o040000 {
+                        name.push(b'/');
+                    } else {
+                        leaves += 1;
+                    }
+                    children.push((name, mode, row.oid));
+                }
+                if !blobs {
+                    children.sort_unstable_by(|a, b| command_order(&a.0, &b.0));
+                }
+                stack.extend(
+                    children
+                        .into_iter()
+                        .rev()
+                        .map(|(name, mode, id)| Task::Entry(name, mode, id)),
+                );
+            }
+            if paths > MAX_TREE_PATH_BYTES || leaves > MAX_OBJECTS {
+                return Err(invalid("fast-export tree path budget"));
+            }
+        }
+        out.write_all(&buffer)?;
+        Ok(())
+    }
+
+    fn modification(
+        &mut self,
+        output: &mut impl Write,
+        name: &[u8],
+        mode: u32,
+        object: Oid,
+    ) -> Result<(), Error> {
+        let reference = if mode == 0o160000 {
+            self.object_name(object)?
+        } else {
+            self.spelling(object)?
+        };
+        write!(output, "M {mode:o} {reference} ")?;
+        self.path(output, name)
     }
 
     fn tree_delta(
@@ -498,19 +672,22 @@ impl Exporter<'_> {
             })
             .transpose()?;
         let base_emitted = first.is_some_and(|id| self.emitted.contains_key(&id.oid()));
-        // Git emits every current path when the original first parent
-        // was excluded. Still compute deletions relative to the actual from.
-        let full_snapshot = first.as_ref() != parents.first();
-        let delta = self.tree_delta(base, object_tree, base_emitted, full_snapshot)?;
+        // Git emits every path when the original first parent was cut.
+        // A surviving merge parent still supplies "from", so also compute
+        // deletions against that tree, pruning directories equal by ID.
+        let full = first.as_ref() != parents.first();
+        let snapshot = (first.is_none() || full) && self.anonymous.is_none();
+        let mut delta = if snapshot && first.is_none() {
+            TreeDelta::default()
+        } else {
+            self.tree_delta(base, object_tree, base_emitted, full && !snapshot)?
+        };
+        if snapshot {
+            delta.changed.clear();
+            self.snapshot(object_tree, true, output)?;
+        }
         for &(mode, object) in delta.changed.values() {
-            if mode == 0o160000 || self.options.no_data || self.known(object) {
-                continue;
-            }
-            let data = self.read.read(object)?;
-            if data.kind != ObjectKind::Blob {
-                return Err(invalid("fast-export tree points to a non-blob object"));
-            }
-            self.blob(object, &data.data, output)?;
+            self.file_blob(mode, object, output)?;
         }
         // No original encoding header or payload survives anonymization.
         let encoding = encoding.filter(|_| self.anonymous.is_none());
@@ -579,24 +756,16 @@ impl Exporter<'_> {
             output.write_all(b"D ")?;
             self.path(output, &name)?;
         }
+        if snapshot {
+            self.snapshot(object_tree, false, output)?;
+        }
         // Blob marks follow ordinary byte order. Git emits file commands
         // with a longer path before its exact prefix (abc, ab, a). Keep
         // deletions first so replacing a file with a directory round-trips.
         let mut changes: Vec<_> = delta.changed.into_iter().collect();
-        changes.sort_unstable_by(|(a, _), (b, _)| {
-            let common = a.len().min(b.len());
-            a[..common]
-                .cmp(&b[..common])
-                .then_with(|| b.len().cmp(&a.len()))
-        });
+        changes.sort_unstable_by(|(a, _), (b, _)| command_order(a, b));
         for (name, (mode, object)) in changes {
-            let reference = if mode == 0o160000 {
-                self.object_name(object)?
-            } else {
-                self.spelling(object)?
-            };
-            write!(output, "M {mode:o} {reference} ")?;
-            self.path(output, &name)?;
+            self.modification(output, &name, mode, object)?;
         }
         output.write_all(b"\n")?;
         Ok(())
@@ -687,6 +856,44 @@ impl Exporter<'_> {
     }
 }
 
+fn command_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let common = a.len().min(b.len());
+    a[..common]
+        .cmp(&b[..common])
+        .then_with(|| b.len().cmp(&a.len()))
+}
+
+#[derive(Default)]
+struct Snapshots {
+    entries: BTreeMap<(Oid, Vec<u8>), Fragment>,
+    bytes: usize,
+}
+
+struct Fragment {
+    commands: Box<[u8]>,
+    leaves: usize,
+    paths: usize,
+}
+
+impl Snapshots {
+    fn insert(&mut self, key: (Oid, Vec<u8>), commands: &[u8], leaves: usize, paths: usize) {
+        let cost = key.1.len() + commands.len();
+        if self.entries.len() >= 32_768 || self.bytes + cost > 32 * 1024 * 1024 {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        self.bytes += cost;
+        self.entries.insert(
+            key,
+            Fragment {
+                commands: commands.into(),
+                leaves,
+                paths,
+            },
+        );
+    }
+}
+
 #[derive(Default)]
 struct TreeDelta {
     removed: BTreeSet<Vec<u8>>,
@@ -756,6 +963,7 @@ mod tests {
                 marks: Marks::new(),
                 imported: BTreeMap::new(),
                 emitted: BTreeMap::new(),
+                snapshots: Snapshots::default(),
                 last_mark: 0,
                 omitted: BTreeSet::new(),
                 tags: BTreeMap::new(),
@@ -773,7 +981,9 @@ mod tests {
                 &mut stream,
                 &mut std::io::sink(),
             )?;
-            assert_eq!(exporter.marks.len(), n);
+            assert!(exporter.marks.is_empty());
+            assert_eq!(exporter.emitted.len(), 2 * n + 1);
+            assert!(exporter.snapshots.bytes < 128 * n);
             let clone = tempfile::tempdir()?;
             let clone = crate::write::init(clone.path(), &InitOptions::default())?;
             clone.fast_import(stream.as_slice(), &Default::default())?;

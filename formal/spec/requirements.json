@@ -1,6 +1,111 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-PARITY-1801": {
+      "statement": "Cherry-pick and revert treat shallow boundaries as roots, including when stored parents exist.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_repo_mode_matrix.rs::shallow_boundary_replays_as_a_root",
+      "notes": "PWR-1210"
+    },
+    "REQ-PARITY-1802": {
+      "statement": "A failed index or graph publication preserves the prior sparse index or partial clone graph through retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_repo_mode_matrix.rs::interrupted_publication_preserves_sparse_index_and_promisor_graph",
+      "notes": "PWR-1211"
+    },
+    "REQ-PARITY-1803": {
+      "statement": "Stage uses the add command surface and appears in the command listing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_cli_flags.rs::w18_f0_stage_subcommand_parity_and_help_listing",
+      "notes": "PWR-1212"
+    },
+    "REQ-PARITY-1804": {
+      "statement": "An appended fetch must integrate the selected branch even when another advertised head follows it.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_cli_flags.rs::pull_append_integrates_the_configured_branch_not_the_last_fetch_record",
+      "notes": "PWR-1213"
+    },
+    "REQ-PARITY-1805": {
+      "statement": "Pull must report an interrupted autostash pop and retain the saved work.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_cli_flags.rs::pull_reports_an_interrupted_autostash_pop_and_retains_the_entry",
+      "notes": "PWR-1213"
+    },
+    "REQ-PARITY-1815": {
+      "statement": "A checkout replaced after fetch must not be modified by pull autostash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_cli_flags.rs::pull_rechecks_roots_before_saving_autostash",
+      "notes": "PWR-1213"
+    },
+    "REQ-PARITY-1814": {
+      "statement": "Pull autostash preserves same-size shared-mapping edits during live mapping and after final unmap on APFS.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_cli_flags.rs::native_apfs_pull_autostash_preserves_live_and_final_unmap_edits",
+      "notes": "PWR-1213"
+    },
+    "REQ-PARITY-1813": {
+      "statement": "Autostash recovery preserves edits, index state and foreign locks across pull interruption points.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_cli_flags.rs::pull_autostash_cut_points_recover_with_the_saved_index_and_foreign_lock",
+      "notes": "PWR-1213"
+    },
+    "REQ-PARITY-1806": {
+      "statement": "Exported ranges round-trip through Git and range queries interoperate in both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_history_plumbing.rs::history_ranges_match_git_across_formats",
+      "notes": "PWR-1214, PWR-1215"
+    },
+    "REQ-PARITY-1807": {
+      "statement": "Standalone streamed bundle installation validates delta bases and outgoing links against declared prerequisites.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/bundle.rs::streamed_incremental_accepts_only_declared_bases_and_links",
+      "notes": "PWR-1216"
+    },
+    "REQ-PARITY-1808": {
+      "statement": "Packed header queries through a multi-pack index use less resident memory than one 96 MiB blob on Linux and macOS.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_storage_scaling.rs::packed_batch_check_memory_stays_below_one_blob",
+      "notes": "PWR-1217"
+    },
+    "REQ-PARITY-1809": {
+      "statement": "History plumbing bounds tree and blob reads over growing unchanged snapshots and cold history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave18_history_plumbing_scaling.rs::bounded_history_costs_one_snapshot_plus_changed_paths",
+      "notes": "PWR-1218"
+    },
+    "REQ-PARITY-1810": {
+      "statement": "Clean respects tracked descendants and nested ignore rules when pruning ignored directories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_scaling_gate.rs::excluded_tracked_parent_and_visible_negation",
+      "notes": "PWR-1219"
+    },
+    "REQ-PARITY-1811": {
+      "statement": "Reftable listing and batch publication bound physical record visits as the ref count grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_scaling_gate.rs::reftable_listing_and_batch",
+      "notes": "PWR-1220"
+    },
+    "REQ-PARITY-1812": {
+      "statement": "Worktree cleaning, index listing and tree assembly have bounded filesystem work as the fixture grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/wave18_scaling_gate.rs::worktree_and_index",
+      "notes": "PWR-1221"
+    },
     "REQ-PARITY-1601": {
       "statement": "Recognizing a superseded reflog deletion after compaction requires the tombstone and a newer ref update.",
       "tier": "os_oracle",

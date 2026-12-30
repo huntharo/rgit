@@ -368,8 +368,10 @@ pub struct PatchIdArgs {
 
 #[derive(Args)]
 pub struct CherryArgs {
-    #[arg(short = 'v')]
-    verbose: bool,
+    #[command(flatten)]
+    verbose: crate::shared_args::VerboseArg,
+    #[command(flatten)]
+    abbrev: crate::shared_args::AbbrevArgs,
     upstream: Option<OsString>,
     head: Option<OsString>,
     limit: Option<OsString>,
@@ -420,20 +422,31 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
         }
         Command::History(HistoryCommand::Cherry(args)) => {
             let repo = Repository::discover_history(directory)?;
+            let verbose = args.verbose.is_verbose();
             let rows = repo.cherry(
                 args.upstream.as_deref().map(os_bytes).transpose()?,
                 args.head.as_deref().map(os_bytes).transpose()?,
                 args.limit.as_deref().map(os_bytes).transpose()?,
-                args.verbose,
+                verbose,
             )?;
+            let hex_len = repo.object_hash().byte_len() * 2;
+            let mut abbreviations = match args.abbrev.requested(hex_len)? {
+                None | Some(None) => None,
+                Some(Some(0)) => Some(repo.abbreviations(None)?),
+                Some(Some(n)) => Some(repo.abbreviations(Some(n))?),
+            };
             for row in rows {
                 let sign = if row.equivalent { '-' } else { '+' };
-                if args.verbose {
-                    write!(out, "{sign} {} ", row.id)?;
+                let id = match &mut abbreviations {
+                    Some(view) => view.abbreviate(row.id)?,
+                    None => row.id.to_string(),
+                };
+                if verbose {
+                    write!(out, "{sign} {id} ")?;
                     out.write_all(&row.subject)?;
                     writeln!(out)?;
                 } else {
-                    writeln!(out, "{sign} {}", row.id)?;
+                    writeln!(out, "{sign} {id}")?;
                 }
             }
         }
