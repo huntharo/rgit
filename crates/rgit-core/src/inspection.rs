@@ -24,7 +24,7 @@ pub struct IndexEntry {
 impl Repository {
     pub fn index_entries(&self) -> Result<Vec<IndexEntry>, Error> {
         let index = self.read_index_view(&self.git_dir_anchor()?)?;
-        Ok(index.iter().map(|entry| entry.to_index_entry()).collect())
+        Ok(index.listing())
     }
 
     /// Check merge-index selection without invoking an external program.

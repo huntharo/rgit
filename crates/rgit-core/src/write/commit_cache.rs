@@ -143,6 +143,7 @@ impl Repository {
             ..TreeBatch::default()
         };
         let mut blobs = Vec::new();
+        let mut entries = Vec::new();
         let mut dirty = false;
         let mut included = vec![root == 0; cache.dirs.len()];
         if root != 0 {
@@ -173,7 +174,7 @@ impl Repository {
             if node.cached.is_some() && (covered[i] || plumbing) {
                 continue;
             }
-            let mut entries = Vec::new();
+            entries.clear();
             let mut p = node.rows.start;
             while p < node.rows.end {
                 let row = view.get(p).ok_or(Error::Injected("missing tree row"))?;
@@ -278,7 +279,12 @@ impl Repository {
                 image,
             });
         }
-        blobs.sort_unstable_by_key(|row| row.0);
+        // Large batches are sorted by (id, position) in verify_staged,
+        // including the earliest position for each duplicate. Only its
+        // serial path relies on arriving in index order.
+        if blobs.len() < 1024 || object::failpoint_active() {
+            blobs.sort_unstable_by_key(|row| row.0);
+        }
         self.verify_staged(anchors, blobs, || Ok(plan))
     }
 }
