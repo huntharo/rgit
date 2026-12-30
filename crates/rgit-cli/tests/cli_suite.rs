@@ -250,6 +250,8 @@ mod wave17_grep_log_shortlog_rangediff;
 mod wave18_history_plumbing;
 #[path = "cli_suite/wave18_repo_mode_matrix.rs"]
 mod wave18_repo_mode_matrix;
+#[path = "cli_suite/wave18_scaling_gate.rs"]
+mod wave18_scaling_gate;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;
