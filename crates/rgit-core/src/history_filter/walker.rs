@@ -441,6 +441,21 @@ impl<'a> Walker<'a> {
                 for parent in self.graph.parents(pos).to_vec() {
                     self.exclude(parent)?;
                 }
+            } else if self.waits() && !self.too_old(pos) && self.options.specs.is_none() {
+                // A plain topo/date frontier counts every selected edge.
+                // Update the disjoint queue fields without allocating a
+                // parent vector for each row passed on the way to a page.
+                let limit = if self.options.first_parent {
+                    1
+                } else {
+                    usize::MAX
+                };
+                for &parent in self.graph.parents(pos).iter().take(limit) {
+                    *self.children.entry(parent).or_default() += 1;
+                    if self.queued.insert(parent) {
+                        self.frontier.push((self.graph.rank(parent)?, parent));
+                    }
+                }
             } else if self.waits() && !self.too_old(pos) {
                 for parent in self.decide(pos)?.1 {
                     *self.children.entry(parent).or_default() += 1;

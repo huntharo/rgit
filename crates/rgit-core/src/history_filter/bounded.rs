@@ -7,7 +7,77 @@ use crate::history_filter::{
 use crate::log_show::{CommitDiff, HistoryDiff, HistoryEntry};
 use crate::rev_list::PatchEquivalence;
 
+type LineOutput = (CommitDiff, Vec<crate::log_show::FileChange>);
+
 impl Walker<'_> {
+    /// Follow only the selected parent until a merge splits the claim.
+    /// From that point, release rows in full topological order: even an
+    /// edge which carries no lines can order two outstanding claims.
+    /// Only rows with a claim need Bloom or tree lookups.
+    fn line_next(
+        &mut self,
+        trace: &mut TraceState<'_>,
+        path: &[u8],
+    ) -> Result<Option<(u32, LineOutput)>, Error> {
+        while trace.pending()
+            && let Some(pos) = self.next()?
+        {
+            let graph = &self.graph;
+            let id = graph.id(pos);
+            let raw = graph.parents(pos).to_vec();
+            let Some(current) = trace.path(id) else {
+                self.advance(pos, &raw)?;
+                continue;
+            };
+            let (next, output) = if self.options.use_bloom
+                && !raw.is_empty()
+                && current == path
+                && graph.unchanged(pos)
+            {
+                trace.carry(id, graph.id(raw[0]))?;
+                (Some(raw[0]), None)
+            } else {
+                let parents: Vec<_> = raw.iter().map(|&p| graph.id(p)).collect();
+                let step = trace.step(
+                    &mut self.changes,
+                    id,
+                    graph.tree(pos)?,
+                    &parents,
+                    |parent| {
+                        let row = if parents.first() == Some(&parent) {
+                            raw[0]
+                        } else {
+                            graph.position(parent).ok_or(Error::GraphCycle)?
+                        };
+                        graph.tree(row)
+                    },
+                    |_| false,
+                )?;
+                if step.parents.len() > 1 && !self.waits() {
+                    self.options.order = Order::Topo;
+                    self.ready = Ready::Stack(Vec::new());
+                    self.enqueue(pos)?;
+                }
+                let next = step.parents.first().and_then(|parent| {
+                    parents
+                        .iter()
+                        .position(|p| p == parent)
+                        .map(|index| raw[index])
+                });
+                (next, step.output)
+            };
+            if self.waits() {
+                self.advance(pos, &raw)?;
+            } else if let Some(parent) = next {
+                self.advance(pos, &[parent])?;
+            }
+            if let Some(output) = output {
+                return Ok(Some((pos, output)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Parents always rank below children. Collect the positive closure
     /// above the lowest bottom, then propagate reachability parents first.
     /// Do not use timestamps here: author and committer dates may go backwards.
@@ -232,7 +302,9 @@ impl crate::Repository {
                 .transpose()?;
             let mut abbreviations = self.abbreviations(options.abbreviation)?;
             let mut trace = if let Some(spec) = line {
-                walker.changes.objects.expect_long_walk();
+                if walker.graph.saturated(starts[0]) {
+                    return Ok(None);
+                }
                 let algorithm = self
                     .config_value("diff.algorithm")
                     .map(crate::diff_options::DiffAlgorithm::parse)
@@ -259,51 +331,24 @@ impl crate::Repository {
             let mut entries = Vec::new();
             let mut decorations = self.history_decorations(options.decorate)?;
             let mut bytes = 0usize;
-            while entries.len() < limit
-                && let Some(pos) = walker.next()?
-            {
-                if keep.as_ref().is_some_and(|keep| !keep.contains(pos)) {
-                    continue;
-                }
+            while entries.len() < limit {
+                let (pos, (diff, files)) = if let (Some(trace), Some(spec)) = (&mut trace, line) {
+                    let Some(next) = walker.line_next(trace, &spec.path)? else {
+                        break;
+                    };
+                    next
+                } else {
+                    let Some(pos) = walker.next()? else { break };
+                    if keep.as_ref().is_some_and(|keep| !keep.contains(pos)) {
+                        continue;
+                    }
+                    (pos, (CommitDiff::default(), Vec::new()))
+                };
                 let graph = &walker.graph;
                 let id = graph.id(pos);
                 let mut following = graph.parents(pos).to_vec();
                 let parents: Vec<_> = following.iter().map(|&p| graph.id(p)).collect();
-                let output = if let (Some(trace), Some(spec)) = (&mut trace, line) {
-                    let unchanged = !keys.is_empty()
-                        && trace.path(id) == Some(spec.path.as_slice())
-                        && graph.unchanged(pos);
-                    let step = trace.step(
-                        &mut walker.changes,
-                        id,
-                        graph.tree(pos)?,
-                        &parents,
-                        |parent| {
-                            // The common path follows the first parent. Its
-                            // position is already available from this row.
-                            let pos = if parents.first() == Some(&parent) {
-                                following[0]
-                            } else {
-                                graph.position(parent).ok_or(Error::GraphCycle)?
-                            };
-                            graph.tree(pos)
-                        },
-                        |_| false,
-                        unchanged,
-                    )?;
-                    // Multiple claims at a merge need child counts before they
-                    // can be coalesced. Never project each independently.
-                    if step.parents.len() > 1 {
-                        return Ok(None);
-                    }
-                    following.retain(|&p| step.parents.contains(&graph.id(p)));
-                    step.output
-                } else {
-                    following.retain(|&p| keep.as_ref().is_some_and(|bits| bits.contains(p)));
-                    Some((CommitDiff::default(), Vec::new()))
-                };
-                if let Some((diff, files)) = output
-                    && walk.selects_parent_count(parents.len())
+                if walk.selects_parent_count(parents.len())
                     && filter.within_date_filter(graph.time(pos))
                 {
                     let Some(data) = walker.commit(pos)? else {
@@ -333,14 +378,18 @@ impl crate::Repository {
                         });
                     }
                 }
-                if entries.len() < limit {
+                if line.is_none() && entries.len() < limit {
+                    following.retain(|&p| keep.as_ref().is_some_and(|bits| bits.contains(p)));
                     walker.advance(pos, &following)?;
                 }
             }
-            if !self
-                .inner
-                .object_database()?
-                .covers_graph_positions(&rows, &walker.visited_rows())?
+            // Checked the entry and every shown commit against its row.
+            // Passed line-history rows require no object probe (ADR 0002).
+            if line.is_none()
+                && !self
+                    .inner
+                    .object_database()?
+                    .covers_graph_positions(&rows, &walker.visited_rows())?
             {
                 return Ok(None);
             }
