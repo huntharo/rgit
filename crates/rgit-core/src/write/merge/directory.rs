@@ -8,7 +8,7 @@ use crate::{Error, IndexEntry, Repository};
 use super::super::{branch::parents, switch::exclusive_names};
 use super::{Leaf, Stages, Tree};
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Policy {
     Disabled,
     Move,
@@ -16,7 +16,7 @@ pub(super) enum Policy {
 }
 
 impl Repository {
-    fn renames_enabled(&self) -> Result<bool, Error> {
+    pub(super) fn renames_enabled(&self) -> Result<bool, Error> {
         Ok(match self.config_bool("merge.renames")? {
             Some(enabled) => enabled,
             None if self.config_value("diff.renames") == Some(b"copies") => true,
@@ -24,7 +24,7 @@ impl Repository {
         })
     }
 
-    fn directory_renames(&self) -> Result<Policy, Error> {
+    pub(super) fn directory_renames(&self) -> Result<Policy, Error> {
         if self
             .config_value("merge.directoryRenames")
             .is_none_or(|value| value.eq_ignore_ascii_case(b"conflict"))
@@ -38,6 +38,26 @@ impl Repository {
                 Policy::Disabled
             },
         )
+    }
+
+    /// Configured `merge.renameLimit`, falling back to `diff.renameLimit`.
+    /// Zero means unlimited.
+    pub(super) fn merge_rename_limit(&self) -> Result<usize, Error> {
+        for (key, label) in [
+            ("merge.renamelimit", "merge.renameLimit"),
+            ("diff.renamelimit", "diff.renameLimit"),
+        ] {
+            if let Some(raw) = self.config_cow(key) {
+                let parsed = crate::store::config_query::parse_integer(&raw)
+                    .map_err(|_| Error::UnsupportedCapability(label))?;
+                return Ok(if parsed <= 0 {
+                    0
+                } else {
+                    usize::try_from(parsed).unwrap_or(0)
+                });
+            }
+        }
+        Ok(0)
     }
 }
 
@@ -123,11 +143,13 @@ pub(in crate::write) fn renames(
             emptied(base, right, &left_added),
         ),
     };
+    let rename_limit = repo.merge_rename_limit()?;
     let mut result = Renames {
         left: detect(
             &left_removed,
             &left_added,
             threshold,
+            rename_limit,
             |path| changed(right, path) || under(&left_emptied, path),
             &mut read,
         )?,
@@ -135,6 +157,7 @@ pub(in crate::write) fn renames(
             &right_removed,
             &right_added,
             threshold,
+            rename_limit,
             |path| changed(left, path) || under(&right_emptied, path),
             &mut read,
         )?,
@@ -254,6 +277,7 @@ fn detect(
     removed: &[(&Vec<u8>, &Leaf)],
     added: &[(&Vec<u8>, &Leaf)],
     threshold: u8,
+    rename_limit: usize,
     relevant: impl Fn(&[u8]) -> bool,
     mut read: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
@@ -301,18 +325,16 @@ fn detect(
             .filter(|e| !pairs.contains_key(&e.path))
             .collect::<Vec<_>>();
         if !sources.is_empty() && !targets.is_empty() {
-            let more = if sources.len().saturating_mul(targets.len()) > 1_000_000 {
-                crate::rename::detect_merge(&sources, &targets, threshold, |_| true, read)?
+            // The limit applies after unique-basename candidates are resolved.
+            let mut limit = crate::rename::Limit::new(rename_limit);
+            let mode = if sources.len().saturating_mul(targets.len()) > 1_000_000 {
+                crate::rename::Mode::Plain
             } else {
-                crate::rename::detect_diff(
-                    &sources,
-                    &targets,
-                    threshold,
-                    crate::rename::Mode::Renames,
-                    read,
-                )?
+                crate::rename::Mode::Renames
             };
-            pairs.extend(more);
+            pairs.extend(crate::rename::detect_limited(
+                &sources, &targets, threshold, mode, &mut limit, read,
+            )?);
         }
     }
     Ok(pairs
@@ -362,12 +384,12 @@ fn directories(side: &Tree, pairs: &Pairs) -> Pairs {
         .collect()
 }
 
-fn parent(path: &[u8]) -> &[u8] {
+pub(super) fn parent(path: &[u8]) -> &[u8] {
     path.iter()
         .rposition(|&byte| byte == b'/')
         .map_or(&[], |slash| &path[..slash])
 }
 
-fn basename(path: &[u8]) -> &[u8] {
+pub(super) fn basename(path: &[u8]) -> &[u8] {
     path.rsplit(|&byte| byte == b'/').next().unwrap_or(path)
 }

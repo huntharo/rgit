@@ -382,7 +382,7 @@ impl RevListOptions {
     }
 
     fn bounded_order(&self) -> bool {
-        self.order != Order::Default
+        (self.order != Order::Default || !self.paths.is_empty())
             && self.max_count.is_some()
             // Pack exclusions are applied by QueryWalk::select.
             && !self.unpacked
@@ -393,7 +393,7 @@ impl RevListOptions {
             && !self.exclude_first_parent_only
             && !self.uses_graph_selection()
             && !self.rewrite_merges()
-            && self.paths.is_empty()
+            && (self.paths.is_empty() || !self.include_parents && !self.full_history)
             && self.bisect.is_none()
     }
 
@@ -2711,6 +2711,47 @@ impl Repository {
             .commits)
     }
 
+    /// Drop an unknown revision argument as a unit, including both sides
+    /// of a range. Keep failures reading or decoding a known object visible.
+    pub fn existing_revisions<'a>(&self, revisions: &[&'a BStr]) -> Result<Vec<&'a BStr>, Error> {
+        let mut kept = Vec::new();
+        'args: for &revision in revisions {
+            let raw = revision.strip_prefix(b"^").unwrap_or(revision);
+            let (left, right) = match range_prefix(raw).windows(2).position(|w| w == b"..") {
+                Some(i) => (
+                    &raw[..i],
+                    Some(&raw[i + if raw[i..].starts_with(b"...") { 3 } else { 2 }..]),
+                ),
+                None => (raw, None),
+            };
+            for name in std::iter::once(left).chain(right) {
+                let name = if name.is_empty() { b"HEAD" } else { name };
+                match self
+                    .expand_revision(name)
+                    .and_then(|expr| self.resolve(BStr::new(&expr)))
+                {
+                    Ok(_) => (),
+                    Err(Error::MissingObject(_)) => continue 'args,
+                    Err(Error::Store(e))
+                        if matches!(
+                            e.as_ref(),
+                            crate::store::Error::MissingRef(_)
+                                | crate::store::Error::Malformed(
+                                    "missing commit parent"
+                                        | "missing commit parent at shallow boundary"
+                                )
+                        ) =>
+                    {
+                        continue 'args;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            kept.push(revision);
+        }
+        Ok(kept)
+    }
+
     fn rev_list_impl(
         &self,
         revisions: &[&BStr],
@@ -2719,6 +2760,16 @@ impl Repository {
         filter: Option<(&mut Filter, bool)>,
         shortlog: bool,
     ) -> Result<RevList, Error> {
+        let kept;
+        let revisions = if options.ignore_missing && !revisions.is_empty() {
+            kept = self.existing_revisions(revisions)?;
+            if kept.is_empty() && !options.has_ref_selectors() && !options.bisect_refs {
+                return Ok(RevList::default());
+            }
+            &kept
+        } else {
+            revisions
+        };
         let mut filter = filter;
         let mut walk = QueryWalk::open(self, limits, options.read_grafts)?;
         if (options.order != Order::AuthorDate || options.bounded_order() && filter.is_none())
@@ -3172,7 +3223,9 @@ impl Repository {
         // can start at both tips without computing per-commit side labels.
         let prefix = if filter.is_none()
             && (shortlog && (ranged || options.max_count.is_some())
-                || options.bounded_order() && tips.len() == 1
+                || options.bounded_order()
+                    && tips.len() == 1
+                    && (options.paths.is_empty() || exclusions.is_empty() && walk.bloom_active)
                 || ranged
                     && options.first_parent_listing()
                     && !options.exclude_first_parent_only

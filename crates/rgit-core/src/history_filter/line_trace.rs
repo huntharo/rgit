@@ -6,6 +6,10 @@ use std::{
     ops::Range,
 };
 
+use crate::diff_options::{
+    funcname,
+    heading::{Heading, Headings},
+};
 use rgit_kernel::tree::TreeMode;
 use similar::{DiffOp, DiffTag};
 
@@ -18,15 +22,29 @@ use crate::{
     log_show::{CommitDiff, FileChange, HistoryDiff},
 };
 
-/// A one-based numeric line selection in the starting revision.
+/// A line selection in the starting revision.
 pub struct LineTrace {
     pub(super) path: Vec<u8>,
-    lines: Range<usize>,
+    selection: Selection,
+}
+
+enum Selection {
+    Numeric(Range<usize>),
+    Function(Vec<u8>),
 }
 
 impl LineTrace {
     pub fn new(path: Vec<u8>, specification: &[u8]) -> Result<Self, Error> {
         validate_path(&path)?;
+        if let Some(name) = specification.strip_prefix(b":") {
+            if name.is_empty() {
+                return Err(invalid());
+            }
+            return Ok(Self {
+                path,
+                selection: Selection::Function(name.to_vec()),
+            });
+        }
         let number = |text: &[u8]| {
             std::str::from_utf8(text)
                 .ok()?
@@ -49,9 +67,46 @@ impl LineTrace {
         };
         Ok(Self {
             path,
-            lines: start.min(end) - 1..start.max(end),
+            selection: Selection::Numeric(start.min(end) - 1..start.max(end)),
         })
     }
+}
+
+/// Match the expression only on function headers. The next header, even
+/// one which does not match the expression, ends this function's range.
+fn function_range(
+    driver: Option<&Heading>,
+    data: &[u8],
+    expression: &[u8],
+) -> Result<Range<usize>, Error> {
+    let pattern = crate::grep::Pattern::compile(expression, false, false)?;
+    let mut states = Vec::new();
+    let mut work = super::FILTER_WORK_LIMIT;
+    let mut start = None;
+    let mut end = 0;
+    for (index, line) in lines(data).enumerate() {
+        end = index + 1;
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let header = match driver {
+            Some(driver) => driver.is_header(line, &mut states, &mut work)?,
+            None => line
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b"_$".contains(b)),
+        };
+        if header {
+            if let Some(first) = start {
+                return Ok(first..index);
+            }
+            if pattern.matches(line, &mut states, &mut work)? {
+                start = Some(index);
+            }
+        }
+    }
+    start
+        .map(|first| first..end)
+        .ok_or(Error::UnsupportedCapability(
+            "-L function name did not match any header",
+        ))
 }
 
 fn invalid() -> Error {
@@ -76,6 +131,7 @@ pub(super) struct TraceOptions {
 }
 
 pub(super) fn walk(
+    repo: &crate::Repository,
     changes: &mut TreeChanges,
     nodes: &IdMap<Node>,
     tip: ObjectId,
@@ -87,7 +143,7 @@ pub(super) fn walk(
         return Ok(HashMap::new());
     }
     let first_parent = options.first_parent;
-    let mut state = TraceState::new(changes, tip, nodes[&tip].tree, spec, options)?;
+    let mut state = TraceState::new(repo, changes, tip, nodes[&tip].tree, spec, options)?;
     let parents = |id: ObjectId| {
         let parents = &nodes[&id].parents;
         &parents[..if first_parent {
@@ -149,7 +205,8 @@ pub(super) fn walk(
 
 /// A claim is a path and the ranges inherited from its children. Both
 /// walkers share projection, rename selection, and cumulative budgets.
-pub(super) struct TraceState {
+pub(super) struct TraceState<'a> {
+    headings: Option<Headings<'a>>,
     options: TraceOptions,
     claims: HashMap<ObjectId, Lines>,
     paths: HashMap<ObjectId, Vec<u8>>,
@@ -159,8 +216,9 @@ pub(super) struct TraceState {
     claims_left: usize,
 }
 
-impl TraceState {
+impl<'a> TraceState<'a> {
     pub(super) fn new(
+        repo: &'a crate::Repository,
         changes: &mut TreeChanges,
         tip: ObjectId,
         tree: ObjectId,
@@ -178,14 +236,27 @@ impl TraceState {
                 "-L requires bounded text input",
             ));
         }
-        if count <= spec.lines.start {
+        let (range, headings) = match &spec.selection {
+            Selection::Numeric(range) => (range.clone(), None),
+            Selection::Function(expression) => {
+                let mut headings = Headings::new(repo, &[], None, Vec::new(), true);
+                let range = function_range(
+                    headings.for_path(&spec.path)?.heading,
+                    &root.data,
+                    expression,
+                )?;
+                (range, Some(headings))
+            }
+        };
+        if count <= range.start {
             return Err(Error::UnsupportedCapability(
                 "-L start is past the end of the file",
             ));
         }
-        let initial = spec.lines.start..spec.lines.end.min(count);
+        let initial = range.start..range.end.min(count);
 
         Ok(Self {
+            headings,
             options,
             claims: HashMap::from([(tip, std::iter::once(initial).collect())]),
             paths: HashMap::from([(tip, spec.path.clone())]),
@@ -212,6 +283,7 @@ impl TraceState {
         unchanged: bool,
     ) -> Result<Trace, Error> {
         let Self {
+            headings,
             options,
             claims,
             paths,
@@ -279,6 +351,7 @@ impl TraceState {
                 (from.as_slice(), path.as_slice()),
                 options,
                 single && !merge,
+                headings.as_mut(),
                 remaining,
             )?;
             if projected.is_none() {
@@ -387,6 +460,7 @@ fn project(
     (from, path): (&[u8], &[u8]),
     options: &TraceOptions,
     single: bool,
+    mut headings: Option<&mut Headings<'_>>,
     remaining: &mut usize,
 ) -> Result<Projection, Error> {
     if before.map(|(_, id)| id) == after.map(|(_, id)| id) {
@@ -435,7 +509,18 @@ fn project(
         if touched {
             changed = true;
             if single && options.style == HistoryDiff::Patch {
-                render_hunk(&mut hunks, &old, &new, relevant, selection)?;
+                let heading = headings
+                    .as_deref_mut()
+                    .map(|h| h.for_path(from))
+                    .transpose()?;
+                render_hunk(
+                    &mut hunks,
+                    &old,
+                    &new,
+                    relevant,
+                    selection,
+                    heading.map(|h| (h.heading, &ops[..first_op])),
+                )?;
             }
         }
     }
@@ -495,6 +580,7 @@ fn render_hunk(
     new: &[&[u8]],
     ops: &[DiffOp],
     selection: &Range<usize>,
+    heading: Option<(Option<&Heading>, &[DiffOp])>,
 ) -> Result<(), Error> {
     let mut first = None;
     let mut deleted = 0;
@@ -502,7 +588,10 @@ fn render_hunk(
     for op in ops {
         let (old_range, new_range) = (op.old_range(), op.new_range());
         let clip = intersection(selection, &new_range);
-        if clip.is_empty() && !new_range.is_empty() {
+        if clip.is_empty()
+            && !new_range.is_empty()
+            && !(heading.is_some() && new_range.start == selection.end)
+        {
             continue;
         }
         if op.tag() == DiffTag::Equal {
@@ -533,12 +622,50 @@ fn render_hunk(
         }
     }
     if let Some(first) = first {
-        writeln!(
+        write!(
             out,
             "@@ -{first},{deleted} +{},{} @@",
             selection.start + 1,
             selection.len()
         )?;
+        if let Some((driver, preceding)) = heading {
+            let mut states = Vec::new();
+            let mut budget = super::FILTER_WORK_LIMIT;
+            // Git gets the heading from the untrimmed hunk. Its context
+            // spans at least the requested range, so even edits before
+            // that range can join the hunk and move the heading back.
+            let context = selection.len().max(3);
+            let first_edit = ops
+                .iter()
+                .position(|op| op.tag() != DiffTag::Equal)
+                .unwrap_or(0);
+            let mut start = ops[first_edit].old_range().start;
+            for op in ops[..first_edit].iter().rev().chain(preceding.iter().rev()) {
+                if op.tag() == DiffTag::Equal && op.old_range().len() > 2 * context {
+                    break;
+                }
+                if op.tag() != DiffTag::Equal {
+                    start = op.old_range().start;
+                }
+            }
+            for &line in old[..start.saturating_sub(context)].iter().rev() {
+                let title = match driver {
+                    Some(rule) => rule.select(line, &mut states, &mut budget)?,
+                    None => line
+                        .first()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || b"_$".contains(b))
+                        .then_some(line),
+                };
+                if let Some(title) = title {
+                    if let Some(title) = funcname::clip(title) {
+                        out.push(b' ');
+                        out.extend_from_slice(title);
+                    }
+                    break;
+                }
+            }
+        }
+        out.push(b'\n');
         out.extend_from_slice(&body);
     }
     Ok(())

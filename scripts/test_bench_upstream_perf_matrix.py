@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -52,6 +53,31 @@ def _object_files(repo):
 
 
 class UpstreamPerfMatrixTests(unittest.TestCase):
+    def test_noop_delete_cannot_claim_exact_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def prepare(trial):
+                (trial / "target").touch()
+                (trial / "survivor").touch()
+                return trial
+
+            case = matrix.BenchCase(
+                case_id="delete", upstream="p1400", subsystem="refs", description="delete",
+                build_args=lambda b, d: [sys.executable, "-c",
+                    "import os; os.remove('target')" if b == "git" else "pass"],
+                mutating=True, prepare_trial=prepare,
+                verify_trial=lambda d: sorted(p.name for p in d.iterdir()) == ["survivor"],
+            )
+            row = matrix.run_bench_case(
+                case, fixture_name="refs", fixture_dir=root, git_bin="git",
+                rgit_bin="rgit", samples=1, warmup=0, timeout=60, scratch_root=root,
+            )
+            self.assertEqual("rgit_error", row["status"], row)
+            self.assertEqual("failed", row["parity"])
+            self.assertIsNone(row["wall_ratio"])
+
+
     def test_protected_files_restore_changed_created_and_removed_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -406,6 +432,127 @@ class UpstreamPerfMatrixTests(unittest.TestCase):
                 for label in ("git", "rgit"):
                     self.assertEqual([], row[label]["isolation_violations"], msg=row)
             self.assertEqual("exact", by_id["mega_p0090_write_tree_after_apply"]["parity"])
+
+    def test_wave13_and_wave14_cases_filter_and_run_with_only(self):
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin, "git must be installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Verify Wave 13 & Wave 14 mega-repo case registration & `--only` matching.
+            bare = root / "w13_w14_mega.git"
+            matrix._fast_import_dag(git_bin, bare, num_commits=80, num_files=16, bare=True)
+            wt = root / "w13_w14_wt"
+            matrix.run_setup([git_bin, "clone", "-q", "--shared", str(bare), str(wt)])
+            info = matrix.discover_mega_repo(git_bin, bare, root)
+            mega_cases = matrix.build_mega_repo_cases(info, worktree_dir=wt, git_bin=git_bin)
+            by_id = {c.case_id: c for c in mega_cases}
+
+            expected_w13 = {
+                "mega_p4000_diff_files_raw",
+                "mega_p4000_diff_index_cached",
+                "mega_p6030_rev_list_bisect",
+                "mega_p0001_rev_list_objects_100",
+                "mega_p0002_ls_tree_gpu",
+            }
+            for cid in expected_w13:
+                self.assertIn(cid, by_id)
+                self.assertEqual("W13", by_id[cid].wave_tag)
+                self.assertTrue(matrix._matches_filter(by_id[cid], {"w13"}))
+
+            expected_w14_mega = {
+                "mega_p1500_topo_tools",
+                "mega_p4216_follow_linux",
+                "mega_p6100_linux_describe",
+                "mega_p6011_all_tags",
+                "mega_p1006_cat_sorted",
+                "mega_p4205_linux_numstat",
+                "mega_p4205_combined",
+                "mega_p4205_ignore_missing",
+                "mega_p4211_line_full",
+                "mega_p8020_zig_last",
+                "mega_p1450_repo_structure",
+                "mega_p7820_mac_ere",
+            }
+            for cid in expected_w14_mega:
+                self.assertIn(cid, by_id)
+                self.assertTrue((by_id[cid].wave_tag or "").startswith("W14"))
+                self.assertTrue(matrix._matches_filter(by_id[cid], {"w14"}))
+
+            # Hyphenated short names must select matching cases via `--only`.
+            self.assertTrue(matrix._matches_filter(by_id["mega_p1006_cat_sorted"], {"cat-sorted"}))
+            self.assertTrue(matrix._matches_filter(by_id["mega_p1500_topo_tools"], {"topo-tools"}))
+            self.assertTrue(matrix._matches_filter(by_id["mega_p4216_follow_linux"], {"follow-linux"}))
+            self.assertTrue(matrix._matches_filter(by_id["mega_p6100_linux_describe"], {"linux-describe"}))
+            self.assertTrue(matrix._matches_filter(by_id["mega_p6011_all_tags"], {"all-tags"}))
+            self.assertTrue(matrix._matches_filter(by_id["mega_p4205_linux_numstat"], {"linux-numstat"}))
+            self.assertTrue(matrix._matches_filter(by_id["mega_p4211_line_full"], {"line-full"}))
+            self.assertTrue(matrix._matches_filter(by_id["mega_p7820_mac_ere"], {"mac-ere"}))
+
+            # 2. Run Wave 13 + Wave 14 portable mega cases end-to-end (git vs git).
+            mega_out = root / "w13_w14_mega_out"
+            rc_mega = matrix.main(
+                [
+                    "--linux-repo",
+                    str(bare),
+                    "--materialize-worktree",
+                    "--quick",
+                    "--only",
+                    "W13,cat-sorted,topo-tools,follow-linux,linux-describe,all-tags,linux-numstat,combined,ignore-missing,line-full,mac-ere",
+                    "--git",
+                    git_bin,
+                    "--rgit",
+                    os.path.relpath(git_bin) if os.name == "posix" else git_bin,
+                    "--allow-any-git",
+                    "--out-dir",
+                    str(mega_out),
+                ]
+            )
+            self.assertEqual(0, rc_mega)
+            mega_card = json.loads(
+                (mega_out / "perf-matrix-scorecard.json").read_text(encoding="utf-8")
+            )
+            self.assertGreaterEqual(len(mega_card["wave13"]), 5)
+            self.assertGreaterEqual(len(mega_card["wave14"]), 10)
+            self.assertEqual(0, mega_card["errors_or_mismatches"], msg=mega_card["rows"])
+            md = (mega_out / "perf-matrix-scorecard.md").read_text(encoding="utf-8")
+            self.assertIn("Wave 13 Tracker", md)
+            self.assertIn("Wave 14 Tracker", md)
+
+            # 3. Run Wave 14 synthetic cliffs (`cat-sorted`, `packed-delete`,
+            #    `alternate-batch`, `mega-renames`, `go-two`, `mac-ere`).
+            syn_out = root / "w14_syn_out"
+            rc_syn = matrix.main(
+                [
+                    "--synthetic-suite",
+                    "--scale",
+                    "smoke",
+                    "--quick",
+                    "--only",
+                    "cat-sorted,packed-delete,alternate-batch,mega-renames,go-two,mac-ere",
+                    "--git",
+                    git_bin,
+                    "--rgit",
+                    git_bin,
+                    "--allow-any-git",
+                    "--out-dir",
+                    str(syn_out),
+                ]
+            )
+            self.assertEqual(0, rc_syn)
+            syn_card = json.loads(
+                (syn_out / "perf-matrix-scorecard.json").read_text(encoding="utf-8")
+            )
+            syn_ids = {r["case_id"] for r in syn_card["rows"]}
+            for required in (
+                "syn_p1006_cat_sorted",
+                "syn_p1400_packed_delete",
+                "syn_p1006_alternate_batch",
+                "syn_p3400_mega_renames",
+                "syn_p7820_mac_ere",
+            ):
+                self.assertIn(required, syn_ids, msg=syn_ids)
+            self.assertTrue(any(cid.startswith("syn_p8020_go_two_") for cid in syn_ids))
+            self.assertEqual(0, syn_card["errors_or_mismatches"], msg=syn_card["rows"])
 
 
 if __name__ == "__main__":

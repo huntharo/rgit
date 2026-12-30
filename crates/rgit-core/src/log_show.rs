@@ -1212,6 +1212,16 @@ impl Repository {
         let mut reports = Vec::new();
         let parents = &entry.display_parents;
         let split = !first_parent && parents.len() > 1;
+        // A split history walk has already selected this section's parent.
+        if raw
+            && split
+            && let Some(parent) = entry.diff.from_parent
+        {
+            let mut report =
+                self.commit_comparison(entry.id, Some(parent), selection, content, raw, pickaxe)?;
+            report.diff.from_parent = Some(parent);
+            return Ok(vec![report]);
+        }
         // A root has a single comparison against the empty tree.
         for index in 0..if split { parents.len() } else { 1 } {
             let parent = parents.get(index).copied();

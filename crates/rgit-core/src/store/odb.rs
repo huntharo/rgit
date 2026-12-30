@@ -8,6 +8,7 @@ use std::{
 use crate::fsx::{Anchor, Kind};
 
 mod header_scan;
+mod id_scan;
 mod pack_batches;
 
 use super::{

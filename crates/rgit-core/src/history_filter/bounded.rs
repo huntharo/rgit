@@ -239,6 +239,7 @@ impl crate::Repository {
                     .transpose()?
                     .unwrap_or_default();
                 Some(TraceState::new(
+                    self,
                     &mut walker.changes,
                     tips[0].0,
                     walker.graph.tree(starts[0])?,

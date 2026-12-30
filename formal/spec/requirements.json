@@ -1,6 +1,209 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-PARITY-1301": {
+      "statement": "A bounded topological page visits only the necessary prefix and limits tree reads across growing gaps.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_history_bloom_log.rs::bounded_topo_and_two_literal_paths",
+      "notes": "PWR-1145"
+    },
+    "REQ-PARITY-1302": {
+      "statement": "Follow recomputes the Bloom key across consecutive renames and bounds tree reads at 32, 64 and 128 commits per gap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_history_bloom_log.rs::follow_rekeys_after_each_rename",
+      "notes": "PWR-1146"
+    },
+    "REQ-PARITY-1303": {
+      "statement": "Matching renamed subtrees bounds tree and blob reads as directory width grows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_mega_renames.rs::mega_renames_scaling_by_directory_size_n_2n_4n",
+      "notes": "PWR-1147"
+    },
+    "REQ-PARITY-1304": {
+      "statement": "Selective descriptions preserve Git distances and bound graph visits for failed searches at 16, 32 and 64 tags.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_dag_describe_ere.rs::release_tags_skip_side_history_and_bound_failed_descriptions",
+      "notes": "PWR-1148"
+    },
+    "REQ-PARITY-1305": {
+      "statement": "Independent tag sets match Git with at most n + 8 graph visits for 16, 32 and 64 release tips.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_dag_describe_ere.rs::release_tags_skip_side_history_and_bound_failed_descriptions",
+      "notes": "PWR-1149"
+    },
+    "REQ-PARITY-1306": {
+      "statement": "Enumeration through indexes and alternates avoids pack reads and detects damaged index trailers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_odb_packed_refs.rs::scan_object_ids_skips_packs_and_matches_git_across_layouts",
+      "notes": "PWR-1150"
+    },
+    "REQ-PARITY-1307": {
+      "statement": "Streaming packed deletions preserve other peeled rows and refuse stale publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_odb_packed_refs.rs::streaming_packed_refs_delete_preserves_peels_cas_and_scaling",
+      "notes": "PWR-1151"
+    },
+    "REQ-PARITY-1308": {
+      "statement": "Numeric statistics match Git across renames and split graphs in both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_history_bloom_log.rs::literal_history_and_follow_stat_cross_split_layers",
+      "notes": "PWR-1152"
+    },
+    "REQ-PARITY-1309": {
+      "statement": "Combined raw records include parent modes and IDs in Git order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_history_bloom_log.rs::combined_raw_includes_all_parent_modes_and_ids",
+      "notes": "PWR-1153"
+    },
+    "REQ-PARITY-1310": {
+      "statement": "Ignoring missing revisions discards incomplete ranges without implicitly walking HEAD.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_history_bloom_log.rs::literal_history_and_follow_stat_cross_split_layers",
+      "notes": "PWR-1154"
+    },
+    "REQ-PARITY-1311": {
+      "statement": "Function history honors attributes and clips the patch at the next header.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_history_bloom_log.rs::line_function_uses_attributes_and_header_boundaries",
+      "notes": "PWR-1155"
+    },
+    "REQ-PARITY-1312": {
+      "statement": "A two-path walk keeps changes to either literal with bounded tree reads across growing unchanged gaps.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_history_bloom_log.rs::bounded_topo_and_two_literal_paths",
+      "notes": "PWR-1156"
+    },
+    "REQ-PARITY-1313": {
+      "statement": "Common-prefix pruning bounds last-modified pack reads at 32, 64 and 128 unchanged commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_dag_describe_ere.rs::unchanged_prefix_uses_changed_path_graph",
+      "notes": "PWR-1157"
+    },
+    "REQ-PARITY-1314": {
+      "statement": "Unordered stdin requests preserve input order for local, alternate and missing names at 8, 16 and 32 batches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_odb_packed_refs.rs::cat_file_unordered_stdin_batch_matches_git_with_alternates",
+      "notes": "PWR-1158"
+    },
+    "REQ-PARITY-1315": {
+      "statement": "Reachable object counts remain exact with bounded record reads for directory widths 32, 64 and 128.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_dag_describe_ere.rs::directory_width_never_multiplies_tree_or_blob_reads",
+      "notes": "PWR-1159"
+    },
+    "REQ-PARITY-1316": {
+      "statement": "Bounded ERE alternatives visit each packed index blob once for 8, 16 and 32 files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_dag_describe_ere.rs::repeated_classes_scan_each_index_blob_once",
+      "notes": "PWR-1160"
+    },
+    "REQ-PARITY-1317": {
+      "statement": "Growing clean pick sequences reuse rename work and require one checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_mega_renames.rs::mega_renames_scaling_by_commit_count_n_2n_4n",
+      "notes": "PWR-1147"
+    },
+    "REQ-PARITY-1318": {
+      "statement": "Rebase interrupted at publication boundaries recovers to Git-equivalent trees and ref targets.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_mega_renames.rs::cli_mega_renames_adr0003_failpoints_recovery",
+      "notes": "PWR-1147"
+    },
+    "REQ-PARITY-1319": {
+      "statement": "An injected prepare failure leaves the packed file unchanged and releases the lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_odb_packed_refs.rs::packed_refs_delete_failpoint_recovery_leaves_file_intact",
+      "notes": "PWR-1151"
+    },
+    "REQ-PARITY-1320": {
+      "statement": "Packed deletion reads stay linear across 1000, 2000 and 4000 refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_odb_packed_refs.rs::packed_refs_n_2n_4n_work_count_scaling_probe",
+      "notes": "PWR-1151"
+    },
+    "REQ-PARITY-1321": {
+      "statement": "Sorted batch enumeration at 8, 16 and 32 commits matches Git with zero pack reads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_odb_packed_refs.rs::cat_file_batch_all_objectname_fast_path_parity_and_zero_pack_reads",
+      "notes": "PWR-1150"
+    },
+    "REQ-PARITY-1322": {
+      "statement": "Structure output formats and forced last-modified ancestor rows match supporting Git versions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_dag_describe_ere.rs::structure_reachable_only_and_last_modified_forced_parents",
+      "notes": "PWR-1159"
+    },
+    "REQ-PARITY-1323": {
+      "statement": "Extended ASCII classes and bounded repetition match the platform oracle on supported patterns.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_dag_describe_ere.rs::extended_classes_and_bounded_alternatives",
+      "notes": "PWR-1160"
+    },
+    "REQ-PARITY-1324": {
+      "statement": "Numeric, raw, missing-range and function logs bound packed work at 8, 16 and 32 changes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_history_bloom_log.rs::log_modes_bound_packed_reads_per_change",
+      "notes": "PWR-1152"
+    },
+    "REQ-PARITY-1325": {
+      "statement": "Follow bounds tree probes across merge lanes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave14_history_bloom_log.rs::follow_does_not_open_trees_for_every_merge_lane",
+      "notes": "PWR-1146"
+    },
+    "REQ-PARITY-1326": {
+      "statement": "When a changed-path graph is truncated, topological listing diagnoses and walks objects, follow returns the full Git history, and both recover after repair.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_history_bloom_log.rs::bloom_history_reopens_after_graph_damage",
+      "notes": "PWR-1145, PWR-1146"
+    },
+    "REQ-PARITY-1327": {
+      "statement": "After a prepared packed deletion crashes, the old file remains published and a retry preserves the staged lock until explicit recovery.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_odb_packed_refs.rs::update_ref_delete_on_large_packed_refs_cli_parity",
+      "notes": "PWR-1151, debug failpoints"
+    },
+    "REQ-PARITY-1328": {
+      "statement": "Raw combined log preserves Git parent records across 8, 16 and 32 merges with a bounded number of pack catalog opens.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_history_bloom_log.rs::combined_raw_shares_pack_catalog_across_merges",
+      "notes": "PWR-1153"
+    },
+    "REQ-PARITY-1329": {
+      "statement": "Repository structure scales table counts at one thousand while line records retain exact counts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave14_dag_describe_ere.rs::structure_table_scales_counts_in_decimal_units",
+      "notes": "PWR-1159"
+    },
     "REQ-ANNEAL-950": {
       "statement": "The index assume-valid flag depends only on the top bit of the high flags byte.",
       "tier": "anneal_mir",

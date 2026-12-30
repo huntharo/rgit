@@ -26,7 +26,7 @@ pub(super) const LARGE: u32 = 1 << 31;
 pub(crate) const MAX_STREAM_PACK: u64 = 64 * 1024 * 1024 * 1024;
 pub(crate) const MAX_PACK_OBJECTS: usize = 16_777_216;
 pub(super) const MAX_ROW_SIDECAR: usize = 12 + MAX_PACK_OBJECTS * 4 + 2 * 32;
-const FANOUT_SIZE: usize = 256 * 4;
+pub(super) const FANOUT_SIZE: usize = 256 * 4;
 const COMPRESSED_LIMIT: usize = OBJECT_LIMIT + 1024 * 1024;
 const BLOB_COMPRESSED_LIMIT: usize = BLOB_OBJECT_LIMIT + 1024 * 1024;
 /// Fixed bounded chunk size (64 KiB) for O(1)-memory streaming verification & raw copy.
@@ -581,7 +581,7 @@ fn index_size(kind: HashKind, count: usize, large: usize) -> Result<usize, Error
     Ok(8 + FANOUT_SIZE + (count + 2) * kind.byte_len() + (count + large) * 8)
 }
 
-fn index_layout(
+pub(super) fn index_layout(
     header: &[u8; 8 + FANOUT_SIZE],
     kind: HashKind,
     len: u64,

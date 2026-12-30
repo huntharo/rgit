@@ -415,6 +415,72 @@ fn intersect_parent(
     Ok(true)
 }
 
+/// Reuse the object reader for a page of raw combined history. The walk
+/// already resolved the commit and effective parent IDs, including grafts.
+pub struct CombinedHistory<'a> {
+    repo: &'a crate::Repository,
+    walk: Option<Box<crate::history_filter::TreeChanges>>,
+}
+
+impl<'a> CombinedHistory<'a> {
+    pub fn new(repo: &'a crate::Repository) -> Self {
+        Self { repo, walk: None }
+    }
+
+    pub fn rows(
+        &mut self,
+        entry: &crate::log_show::HistoryEntry,
+        selection: &crate::log_show::ShowDiff<'_>,
+    ) -> Result<Vec<CombinedRow>, crate::Error> {
+        use crate::{BStr, diff_plumbing::TreeDiffOptions};
+        let mut similarity = selection.similarity;
+        let parents = &entry.display_parents;
+        if similarity.active() || selection.filter.is_some() {
+            let names: Vec<_> = parents.iter().map(ToString::to_string).collect();
+            let parents: Vec<_> = names.iter().map(|s| BStr::new(s.as_bytes())).collect();
+            return self.repo.combined_rows_with_options(
+                BStr::new(entry.id.to_string().as_bytes()),
+                &parents,
+                &TreeDiffOptions {
+                    recursive: true,
+                    paths: selection.paths,
+                    filter: selection.filter,
+                    renames: similarity.history_threshold(),
+                    similarity,
+                    ..Default::default()
+                },
+            );
+        }
+        if !(2..=32).contains(&parents.len()) {
+            return Err(crate::Error::UnsupportedCapability(
+                "combined diff needs two to 32 parents",
+            ));
+        }
+        similarity.configure_limit(self.repo)?;
+        let specs = crate::pathspec::Pathspecs::with_attributes(&self.repo.inner, selection.paths)?;
+        let walk = match &mut self.walk {
+            Some(walk) => walk,
+            None => self
+                .walk
+                .insert(Box::new(crate::history_filter::TreeChanges::new(
+                    self.repo,
+                )?)),
+        };
+        similarity.combined_comparisons(|| {
+            self.repo.intersect_trees(
+                walk,
+                entry.id,
+                parents.iter().copied().map(Ok),
+                &specs,
+                similarity.history_threshold(),
+                similarity
+                    .rename_limit
+                    .unwrap_or(crate::rename::DEFAULT_DIFF_LIMIT),
+            )
+        })
+    }
+}
+
 impl crate::Repository {
     /// The parents of a commit, in order.
     pub fn commit_parents(
@@ -596,21 +662,40 @@ impl crate::Repository {
         }
         let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
         let mut walk = crate::history_filter::TreeChanges::new(self)?;
+        self.intersect_trees(
+            &mut walk,
+            self.resolve(result)?,
+            parents.iter().map(|p| self.resolve(p)),
+            &specs,
+            renames,
+            maximum,
+        )
+    }
+
+    fn intersect_trees(
+        &self,
+        walk: &mut crate::history_filter::TreeChanges,
+        result: crate::ObjectId,
+        parents: impl Iterator<Item = Result<crate::ObjectId, crate::Error>>,
+        specs: &crate::pathspec::Pathspecs<'_>,
+        renames: Option<u8>,
+        maximum: usize,
+    ) -> Result<Vec<CombinedRow>, crate::Error> {
         let hash = self.object_hash();
-        let tree = walk.objects.tree_id(self.resolve(result)?, hash)?;
+        let tree = walk.objects.tree_id(result, hash)?;
         let mut common = std::collections::BTreeMap::<Vec<u8>, CombinedRow>::new();
-        for (index, parent) in parents.iter().enumerate() {
-            let before = walk.objects.tree_id(self.resolve(parent)?, hash)?;
+        for (index, parent) in parents.enumerate() {
+            let before = walk.objects.tree_id(parent?, hash)?;
             if before == tree {
                 return Ok(Vec::new());
             }
-            if index > 0 && intersect_parent(&mut walk, before, &mut common, renames.is_some())? {
+            if index > 0 && intersect_parent(walk, before, &mut common, renames.is_some())? {
                 if common.is_empty() {
                     break;
                 }
                 continue;
             }
-            let mut changes = walk.between_with(Some(before), tree, &specs)?;
+            let mut changes = walk.between_with(Some(before), tree, specs)?;
             if let Some(threshold) = renames {
                 // Rename pairing precedes intersection. A moved path can
                 // otherwise look like an entire added file on one side.

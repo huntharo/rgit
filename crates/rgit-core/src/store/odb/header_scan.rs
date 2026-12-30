@@ -149,15 +149,15 @@ impl Recent {
 
 /// One bit per OID-table row, allocated on the first duplicate.
 #[derive(Default)]
-struct Shadow(Option<Vec<u64>>);
+pub(super) struct Shadow(Option<Vec<u64>>);
 
 impl Shadow {
-    fn set(&mut self, row: usize, count: usize) {
+    pub(super) fn set(&mut self, row: usize, count: usize) {
         let bits = self.0.get_or_insert_with(|| vec![0; count.div_ceil(64)]);
         bits[row / 64] |= 1 << (row % 64);
     }
 
-    fn contains(&self, row: usize) -> bool {
+    pub(super) fn contains(&self, row: usize) -> bool {
         self.0
             .as_ref()
             .is_some_and(|bits| bits[row / 64] & (1 << (row % 64)) != 0)
@@ -166,7 +166,11 @@ impl Shadow {
 
 /// Mark the rows of `later` whose object `earlier` also stores. Both name
 /// tables are sorted, so walk them together unless one is far smaller.
-fn mark_shadowed(earlier: &Index, later: &Index, shadow: &mut Shadow) -> Result<(), Error> {
+pub(super) fn mark_shadowed(
+    earlier: &Index,
+    later: &Index,
+    shadow: &mut Shadow,
+) -> Result<(), Error> {
     const SKEW: usize = 16;
     let (first, second) = (earlier.raw_oids(), later.raw_oids());
     let (m, n) = (earlier.object_count(), later.object_count());

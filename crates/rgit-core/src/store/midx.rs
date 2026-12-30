@@ -79,6 +79,23 @@ impl Midx {
         self.locations.len() / 8
     }
 
+    pub(super) fn oid_bytes(&self) -> &[u8] {
+        &self.raw[self.oids.clone()]
+    }
+
+    pub(super) fn parse_names_checked(
+        bytes: &[u8],
+        count: usize,
+        version: u8,
+        hash: HashKind,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let names = parse_names(bytes, count, version, &mut 0)?;
+        if !names.iter().all(|name| valid_midx_idx(name, hash)) {
+            return Err(Error::Malformed("multi-pack-index pack name"));
+        }
+        Ok(names)
+    }
+
     pub(crate) fn oids(&self, hash: HashKind) -> Result<Vec<Oid>, Error> {
         self.raw[self.oids.clone()]
             .chunks_exact(hash.byte_len())
@@ -501,7 +518,7 @@ impl Midx {
 
     // The complete OOFF and LOFF chunks were checked at parse time.
     // Reuse the immutable bytes instead of expanding every pair to 16 bytes.
-    fn location(&self, row: usize) -> Result<(usize, u64), Error> {
+    pub(super) fn location(&self, row: usize) -> Result<(usize, u64), Error> {
         let offsets = &self.raw[self.locations.clone()];
         let slot = word(offsets, row * 8)? as usize;
         let value = word(offsets, row * 8 + 4)?;

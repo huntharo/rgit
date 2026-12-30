@@ -358,7 +358,8 @@ impl Repository {
             None => {
                 self.check_directory_conflicts(anchors, location)?;
                 if location.shared {
-                    Ok(packed_refs(&anchors.common, hash)?.lookup(&location.name))
+                    Ok(packed_refs(&anchors.common, hash, &location.name)?
+                        .lookup(&location.name)?)
                 } else {
                     Ok(None)
                 }
@@ -474,8 +475,8 @@ impl Repository {
         let hash = self.object_hash();
         match read_loose(anchors.of(&location), name, hash)? {
             Some(value) => Ok(Some(value)),
-            None if location.shared => Ok(packed_refs(&anchors.common, hash)?
-                .lookup(name)
+            None if location.shared => Ok(packed_refs(&anchors.common, hash, name)?
+                .lookup(name)?
                 .map(Loose::Direct)),
             None => Ok(None),
         }
@@ -505,7 +506,7 @@ impl Repository {
             match value {
                 Some(Loose::Direct(id)) => return Ok(Some(id)),
                 Some(Loose::Symbolic(target)) => name = target,
-                None if location.shared => return Ok(packed_refs(common, hash)?.lookup(&name)),
+                None if location.shared => return packed_refs(common, hash, &name)?.lookup(&name),
                 None => return Ok(None),
             }
         }
@@ -637,14 +638,16 @@ impl Repository {
             return Err(Error::AlreadyExists(shown(anchor, name)));
         }
         if location.shared {
-            let packed = packed_refs(&anchors.common, self.object_hash())?;
+            let packed = packed_refs(&anchors.common, self.object_hash(), name)?;
+            for prefix in &prefix_paths {
+                if packed.lookup(prefix)?.is_some() {
+                    return Err(Error::AlreadyExists(shown(anchor, prefix)));
+                }
+            }
             let mut child = name.clone();
             child.push(b'/');
-            for packed_name in packed.names() {
-                if prefix_paths.contains(&packed_name.as_slice()) || packed_name.starts_with(&child)
-                {
-                    return Err(Error::AlreadyExists(shown(anchor, packed_name)));
-                }
+            if let Some(packed_name) = packed.first_under(&child)? {
+                return Err(Error::AlreadyExists(shown(anchor, &packed_name)));
             }
         }
         Ok(())
@@ -782,18 +785,15 @@ pub(super) enum Loose {
     Symbolic(Vec<u8>),
 }
 
-struct PackedRefs(Vec<(Vec<u8>, ObjectId)>);
+struct PackedRefs(super::update_ref::PackedStore);
 
 impl PackedRefs {
-    fn lookup(&self, name: &[u8]) -> Option<ObjectId> {
-        self.0
-            .iter()
-            .find(|(candidate, _)| candidate == name)
-            .map(|(_, id)| *id)
+    fn lookup(&self, name: &[u8]) -> Result<Option<ObjectId>, Error> {
+        Ok(self.0.value(name)?.map(ObjectId::from))
     }
 
-    fn names(&self) -> impl Iterator<Item = &Vec<u8>> {
-        self.0.iter().map(|(name, _)| name)
+    fn first_under(&self, dir: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.0.first_under(dir)
     }
 }
 
@@ -842,26 +842,13 @@ pub(super) fn read_loose_with_meta(
     Ok((Some(loose), Some(meta)))
 }
 
-/// `packed-refs` of the common directory, read through its anchor.
-fn packed_refs(common: &Anchor, hash: HashKind) -> Result<PackedRefs, Error> {
-    match common.lstat(b"packed-refs")? {
-        None => return Ok(PackedRefs(Vec::new())),
-        Some(meta) if !matches!(meta.kind, Kind::File { .. }) => {
-            return Err(Error::UnsupportedCapability(
-                "symlink or special packed-refs file",
-            ));
-        }
-        Some(_) => {}
-    }
-    let (mut file, _) = common.open_read(b"packed-refs")?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let refs = crate::store::refs::parse_packed(&bytes, hash)?;
-    Ok(PackedRefs(
-        refs.into_iter()
-            .map(|(name, entry)| (name, entry.oid.into()))
-            .collect(),
-    ))
+/// Validate apparent misses before a write can rely on them.
+fn packed_refs(common: &Anchor, hash: HashKind, name: &[u8]) -> Result<PackedRefs, Error> {
+    Ok(PackedRefs(super::update_ref::PackedStore::for_edits(
+        common,
+        hash,
+        std::iter::once(name),
+    )?))
 }
 
 fn valid_ref_name(name: &[u8]) -> bool {
@@ -1224,7 +1211,7 @@ impl Repository {
         transport_log: Option<&TransportLog>,
         publish_objects: impl FnOnce() -> Result<(), crate::transport::Error>,
     ) -> Result<(), crate::transport::Error> {
-        use super::{RefAction, branch::Packed};
+        use super::RefAction;
         use crate::transport::Error as TransportError;
 
         if edits.is_empty() {
@@ -1482,10 +1469,10 @@ impl Repository {
             }
             let mut packed_lock = self.inner.lock_ref(anchor, b"packed-refs")?;
             let hash = self.object_hash();
-            let packed = Packed::parse(
-                crate::store::read_optional(anchor, b"packed-refs", PACKED_REFS_LIMIT)?
-                    .unwrap_or_default(),
+            let packed = super::update_ref::PackedStore::for_edits(
+                anchor,
                 hash,
+                edits.iter().map(|e| e.name.as_slice()),
             )?;
             let mut staged = Vec::with_capacity(edits.len());
             let mut deletes = std::collections::BTreeSet::new();
@@ -1505,7 +1492,7 @@ impl Repository {
                     Some(Loose::Symbolic(_)) => {
                         return Err(TransportError::Protocol("symbolic transport destination"));
                     }
-                    None => packed.value(name).map(ObjectId::from),
+                    None => packed.value(name)?.map(ObjectId::from),
                 };
                 if actual != expected_id(edit.expected) {
                     return Err(conflict(edit, actual).into());
@@ -1541,9 +1528,8 @@ impl Repository {
                 };
                 staged.push((edit, lock, anchor.lstat(name)?, log, log_meta, log_lock));
             }
-            let packed_bytes = packed.without_refs(&deletes);
-            if let Some(bytes) = &packed_bytes {
-                packed_lock.write_all(bytes)?;
+            let packed_rewrite = packed.write_without_refs(&deletes, &mut packed_lock)?;
+            if packed_rewrite.is_some() {
                 packed_lock.sync_content()?;
             }
             packed_lock.confirm_ownership()?;
@@ -1558,7 +1544,13 @@ impl Repository {
             }
             super::failpoint("transport.refs-locked")?;
             publish_objects()?;
-            if packed_bytes.is_some() {
+            packed_lock.confirm_ownership()?;
+            if !packed.is_unchanged(anchor, packed_rewrite.as_ref())? {
+                return Err(TransportError::Protocol(
+                    "packed-refs changed during transport",
+                ));
+            }
+            if packed_rewrite.is_some() {
                 packed_lock.publish_synced()?;
             }
             for (edit, lock, original, log, log_meta, log_lock) in staged {
@@ -2143,6 +2135,44 @@ fn verify_loose_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave14_transport_checks_packed_refs_after_object_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let repo = crate::write::init(tmp.path(), &Default::default())?;
+        let path = tmp.path().join(".git/packed-refs");
+        let oid = ObjectId::from_hex(&[b'a'; 40])?;
+        let mut rows = String::from("# pack-refs with: sorted\n");
+        for i in 0..100 {
+            rows.push_str(&format!("{oid} refs/heads/r{i:03}\n"));
+        }
+        std::fs::write(&path, &rows)?;
+        let changed = rows.replacen("aaaa", "bbbb", 1);
+        let result = repo.publish_transport_refs(
+            &[crate::write::RefEdit {
+                name: b"refs/heads/r050".to_vec(),
+                action: crate::write::RefAction::Delete,
+                expected: RefExpectation::MustEqual(oid),
+            }],
+            false,
+            || {
+                std::fs::write(&path, &changed)?;
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(
+                result,
+                Err(crate::transport::Error::Protocol(
+                    "packed-refs changed during transport"
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, changed);
+        Ok(())
+    }
 
     #[test]
     fn atomic_images_must_fit_packed_ref_reader() -> Result<(), Box<dyn std::error::Error>> {

@@ -1393,21 +1393,32 @@ impl Repository {
         revisions: &[&BStr],
         limits: GraphLimits,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
-        let refs = self.inner.lookup_view()?;
+        // A lookup view probes sorted packed refs separately per name.
+        // A large release set benefits from parsing the snapshot once.
+        let refs = if revisions.len() >= 32 && revisions.iter().any(|r| r.starts_with(b"refs/")) {
+            self.inner.open_ref_view()?
+        } else {
+            self.inner.lookup_view()?
+        };
         let mut reader_slot: Option<
             crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
         > = None;
         let mut resolved = Vec::with_capacity(revisions.len());
         let mut graph_positions = Vec::with_capacity(revisions.len());
+        // Peeling reads and checks the commit itself. Only direct
+        // positions still need physical coverage checks (ADR 0002).
+        let mut unchecked = Vec::new();
         let mut all_graphed = true;
         for &revision in revisions {
             let raw: &[u8] = revision.as_ref();
-            if let Some(oid) = self.inner.resolve_name_only(raw, &refs)?
+            let direct = self.inner.resolve_name_only(raw, &refs)?;
+            if let Some(oid) = direct
                 && let Some(pos) = graph.position(oid)
             {
                 resolved.push(ResolvedTip::Graph(pos));
                 if all_graphed {
                     graph_positions.push(pos);
+                    unchecked.push(pos);
                 }
                 continue;
             }
@@ -1417,7 +1428,10 @@ impl Repository {
                     self.inner.object_database()?,
                 )),
             };
-            let commit_oid = self.resolve_commit_with_refs(revision, &refs, reader)?;
+            let commit_oid = match direct {
+                Some(oid) => reader.peel(oid, Some(ObjectKind::Commit.kernel()))?.0,
+                None => self.resolve_commit_with_refs(revision, &refs, reader)?,
+            };
             if let Some(pos) = graph.position(commit_oid) {
                 resolved.push(ResolvedTip::Graph(pos));
                 if all_graphed {
@@ -1429,14 +1443,15 @@ impl Repository {
             }
         }
         if all_graphed {
-            let (independent, checked) =
-                independent_in_walk_graph(graph, &graph_positions, limits)?;
+            let independent = independent_in_walk_graph(graph, &graph_positions, limits)?;
             let covered = match &reader_slot {
-                Some(reader) => reader.database().covers_graph_positions(graph, &checked)?,
+                Some(reader) => reader
+                    .database()
+                    .covers_graph_positions(graph, &unchecked)?,
                 None => self
                     .inner
                     .object_database()?
-                    .covers_graph_positions(graph, &checked)?,
+                    .covers_graph_positions(graph, &unchecked)?,
             };
             if !covered {
                 return Ok(None);
@@ -1831,10 +1846,9 @@ fn independent_in_walk_graph(
     graph: &crate::store::commit_graph::WalkGraph,
     roots: &[u32],
     limits: GraphLimits,
-) -> Result<(Vec<ObjectId>, Vec<u32>), Error> {
+) -> Result<Vec<ObjectId>, Error> {
     let mut unique = Vec::with_capacity(roots.len());
     let mut seen_root = HashSet::with_capacity(roots.len());
-    let mut min_gen = u64::MAX;
     for &pos in roots {
         if seen_root.insert(pos) {
             if unique.len() >= limits.max_commits {
@@ -1844,68 +1858,82 @@ fn independent_in_walk_graph(
                 });
             }
             unique.push(pos);
-            min_gen = min_gen.min(graph.generation(pos));
         }
     }
+    let mut ranked: Vec<_> = unique.iter().map(|&p| (graph.generation(p), p)).collect();
     if unique.len() <= 1 {
-        let checked = unique.clone();
-        let out = unique.into_iter().map(|p| graph.id(p).into()).collect();
-        return Ok((out, checked));
+        return Ok(unique.into_iter().map(|p| graph.id(p).into()).collect());
     }
-    let mut remaining_tips: HashSet<u32> = unique.iter().copied().collect();
+    // Seed every tip once. Follow first-parent chains before the side
+    // branches: release tags often form one chain, so those branches may
+    // all become irrelevant before we ever need to expand them.
+    ranked.sort_unstable();
     let mut below = VisitedPositions::new(graph.len());
-    let mut checked = unique.clone();
-    let mut pending = BinaryHeap::new();
-    let mut visited_count = unique.len();
-    let mut edge_count = 0usize;
-    for &u in &unique {
-        let parents = graph.parents(u);
-        edge_count = edge_count.saturating_add(parents.len());
-        if edge_count > limits.max_parent_links {
-            return Err(Error::GraphLimit {
-                resource: "parent links",
-                limit: limits.max_parent_links,
-            });
+    let mut remaining = unique.len();
+    let mut commits = unique.len();
+    let mut links = 0;
+    // Settle the oldest outstanding tags first. Discovering an old tip
+    // raises the generation floor and can discard whole side histories.
+    let mut deferred = BinaryHeap::new();
+    let mut seeds = ranked.iter().copied();
+    let mut oldest = 0;
+    let mut next = None;
+    'paint: while let Some((rank, pos)) = next
+        .take()
+        .or_else(|| seeds.next())
+        .or_else(|| deferred.pop().map(|Reverse(item)| item))
+    {
+        while below.contains(ranked[oldest].1) {
+            oldest += 1;
         }
-        for &parent in parents.iter() {
-            let g = graph.generation(parent);
-            if g < min_gen {
+        let min_gen = ranked[oldest].0;
+        if rank < min_gen
+            || (rank == min_gen
+                && (graph.uses_v2() || rank < crate::store::commit_graph::MAX_LEVEL))
+        {
+            crate::store::bump_graph_pruned_edges(1);
+            continue;
+        }
+        crate::store::bump_graph_visited_nodes();
+        let parents = graph.parents(pos);
+        charge(
+            &mut links,
+            parents.len(),
+            "parent links",
+            limits.max_parent_links,
+        )?;
+        for (index, &parent) in parents.iter().enumerate() {
+            if !below.insert(parent) {
+                continue;
+            }
+            if seen_root.contains(&parent) {
+                // Its own seed covers its parents. Once a single tip
+                // remains it cannot be below any other tip in a DAG.
+                remaining -= 1;
+                if remaining == 1 {
+                    crate::store::bump_graph_pruned_edges(deferred.len() + seeds.len());
+                    break 'paint;
+                }
+                continue;
+            }
+            let generation = graph.generation(parent);
+            if generation < min_gen {
                 crate::store::bump_graph_pruned_edges(1);
                 continue;
             }
-            if below.insert(parent) {
-                if !seen_root.contains(&parent) {
-                    visited_count += 1;
-                    if visited_count > limits.max_commits {
-                        return Err(Error::GraphLimit {
-                            resource: "commits",
-                            limit: limits.max_commits,
-                        });
-                    }
-                    checked.push(parent);
-                }
-                pending.push((g, parent));
+            charge(&mut commits, 1, "commits", limits.max_commits)?;
+            if index == 0 {
+                next = Some((generation, parent));
+            } else {
+                deferred.push(Reverse((generation, parent)));
             }
         }
     }
-    expand_walk_graph_below(
-        graph,
-        &mut pending,
-        &mut below,
-        &seen_root,
-        &mut remaining_tips,
-        &mut min_gen,
-        &mut visited_count,
-        &mut edge_count,
-        &mut checked,
-        limits,
-    )?;
-    let out = unique
+    Ok(unique
         .into_iter()
         .filter(|&pos| !below.contains(pos))
         .map(|pos| graph.id(pos).into())
-        .collect();
-    Ok((out, checked))
+        .collect())
 }
 
 fn independent_mixed_walk_graph<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
@@ -2351,6 +2379,148 @@ impl Graph {
             .map(|index| self.nodes[index])
             .collect();
         Ok(result)
+    }
+}
+
+/// Reachable object statistics. The arrays use commit, tree, blob, tag order.
+pub struct RepositoryStructure {
+    /// Local branches, tags, remote-tracking refs, and other refs.
+    pub references: [u64; 4],
+    pub counts: [u64; 4],
+    pub inflated: [u64; 4],
+    pub disk: [u64; 4],
+    pub largest: [(u64, ObjectId); 4],
+    pub parents: (u64, ObjectId),
+    pub entries: (u64, ObjectId),
+}
+
+fn record_maximum(slot: &mut (u64, ObjectId), value: u64, id: ObjectId) {
+    if slot.1.is_null() || value > slot.0 {
+        *slot = (value, id);
+    }
+}
+
+impl Repository {
+    /// Walk the closure of refs (not reflogs or a detached HEAD). Share
+    /// one pack catalog and never reconstruct blob bodies for statistics.
+    pub fn repository_structure(&self) -> Result<RepositoryStructure, Error> {
+        self.repository_structure_with_progress(|_| Ok(()))
+    }
+
+    /// Report the number of distinct reachable objects as the walk advances.
+    pub fn repository_structure_with_progress(
+        &self,
+        mut progress: impl FnMut(usize) -> std::io::Result<()>,
+    ) -> Result<RepositoryStructure, Error> {
+        use crate::inspection::{decode_tree, object_link};
+        use crate::store::odb::ReadSession;
+        use rgit_kernel::tree::TreeMode;
+
+        let hash = self.object_hash();
+        let empty = (0, ObjectId::null(hash));
+        let mut stats = RepositoryStructure {
+            references: [0; 4],
+            counts: [0; 4],
+            inflated: [0; 4],
+            disk: [0; 4],
+            largest: [empty; 4],
+            parents: empty,
+            entries: empty,
+        };
+        let mut overrides =
+            self.parent_overrides(&self.common_anchor()?, GraphLimits::default())?;
+        let mut reader = ReadSession::new(self.inner.object_database()?);
+        let mut pending = Vec::new();
+        for reference in self.inner.query_refs(|_| true, true)?.into_iter().rev() {
+            let category = if reference.name.starts_with(b"refs/heads/") {
+                0
+            } else if reference.name.starts_with(b"refs/tags/") {
+                1
+            } else if reference.name.starts_with(b"refs/remotes/") {
+                2
+            } else {
+                3
+            };
+            stats.references[category] += 1;
+            pending.push(ObjectId::from(reference.oid));
+        }
+        // Retain the first maximum in traversal order: newest commits
+        // first, stable for equal dates, and children in tree order.
+        let mut commits = BinaryHeap::new();
+        let mut seen = HashSet::new();
+        loop {
+            while let Some(id) = pending.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                progress(seen.len())?;
+                if seen.len() == 1024 {
+                    reader.expect_long_walk();
+                }
+                let (kind, size, disk) = if id.is_empty_tree() {
+                    // Git 2.56.1 reports zero even for a stored canonical empty tree.
+                    (ObjectKind::Tree, 0, 0)
+                } else {
+                    let (kind, size) = reader.read_header(id.oid())?;
+                    let physical = reader.replacement_oid(id.oid())?;
+                    let disk = reader
+                        .disk_size(physical)?
+                        .ok_or(crate::store::Error::MissingObject(physical))?;
+                    (ObjectKind::from(kind), size, disk)
+                };
+                let index = match kind {
+                    ObjectKind::Commit => {
+                        let data = reader.read(id.oid())?.data;
+                        let (parents, time) = commit_parents_and_time(&data, hash)?;
+                        let parents = overrides.take_parents(id, parents);
+                        let tree = object_link(&data, b"tree ", hash)?;
+                        commits.push((time, Reverse(seen.len()), id, size, tree, parents));
+                        0
+                    }
+                    ObjectKind::Tree => {
+                        let data = if id.is_empty_tree() {
+                            Vec::new()
+                        } else {
+                            reader.read(id.oid())?.data
+                        };
+                        let entries = decode_tree(&data, hash)?;
+                        record_maximum(&mut stats.entries, entries.len() as u64, id);
+                        pending.extend(
+                            entries
+                                .into_iter()
+                                .rev()
+                                .filter(|entry| entry.mode != TreeMode::Gitlink)
+                                .map(|entry| ObjectId::from(entry.oid)),
+                        );
+                        1
+                    }
+                    ObjectKind::Blob => 2,
+                    ObjectKind::Tag => {
+                        let tag = reader.read(id.oid())?;
+                        pending.push(object_link(&tag.data, b"object ", hash)?);
+                        3
+                    }
+                };
+                stats.counts[index] += 1;
+                stats.inflated[index] = stats.inflated[index]
+                    .checked_add(size)
+                    .ok_or(crate::store::Error::Limit("inflated object size total"))?;
+                stats.disk[index] = stats.disk[index]
+                    .checked_add(disk)
+                    .ok_or(crate::store::Error::Limit("disk object size total"))?;
+                if kind != ObjectKind::Commit {
+                    record_maximum(&mut stats.largest[index], size, id);
+                }
+            }
+            let Some((_, _, id, size, tree, parents)) = commits.pop() else {
+                break;
+            };
+            record_maximum(&mut stats.largest[0], size, id);
+            record_maximum(&mut stats.parents, parents.len() as u64, id);
+            pending.extend(parents.into_iter().rev());
+            pending.push(tree);
+        }
+        Ok(stats)
     }
 }
 

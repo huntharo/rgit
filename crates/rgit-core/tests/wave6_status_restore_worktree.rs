@@ -128,6 +128,36 @@ fn conflict(root: &Path, kind: HistoryKind) -> Result<HistoryOutcome> {
 }
 
 #[test]
+fn clean_rebase_checks_staging_without_rereading_unchanged_files() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let n = 128;
+    divergent(root, "sha1", n)?;
+    git(root, &["reset", "--hard", "HEAD^"])?;
+    fs::write(root.join("topic"), "topic\n")?;
+    git(root, &["add", "topic"])?;
+    git(root, &["commit", "-qm", "topic"])?;
+
+    // A staged edit to the path the onto step would replace must survive.
+    fs::write(root.join("c"), "staged\n")?;
+    git(root, &["add", "c"])?;
+    let repo = Repository::discover_integration(root)?;
+    assert!(repo.rebase(b"incoming", None, &request()).is_err());
+    assert_eq!(git(root, &["show", ":c"])?.stdout, b"staged\n");
+    assert_eq!(fs::read(root.join("c"))?, b"staged\n");
+
+    git(root, &["reset", "--hard", "HEAD"])?;
+    let (outcome, counts) = measure_worktree_io(|| {
+        Repository::discover_integration(root)?.rebase(b"incoming", None, &request())
+    });
+    assert_eq!(outcome?, HistoryOutcome::Complete);
+    assert_eq!(fs::read(root.join("c"))?, b"incoming\n");
+    assert_eq!(fs::read(root.join("topic"))?, b"topic\n");
+    assert!(counts.file_reads <= n + 32, "{counts:?}");
+    Ok(())
+}
+
+#[test]
 fn conflict_barriers_only_reopen_affected_files() -> Result {
     for (hash, n) in [
         ("sha1", 16),

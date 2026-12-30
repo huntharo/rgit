@@ -5,7 +5,7 @@
 //! active path has been resolved.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use rgit_kernel::tree::TreeMode;
 
@@ -15,7 +15,7 @@ use crate::{
     log_show::Commit,
     pathspec::Pathspecs,
     rev_list::{Order, RevListOptions},
-    store::HashKind,
+    store::{HashKind, commit_graph::WalkGraph},
 };
 
 /// Options for [`Repository::last_modified`].
@@ -68,6 +68,7 @@ fn order_paths(paths: &mut [Vec<u8>]) {
 type DecodedTree = HashMap<Vec<u8>, (TreeMode, ObjectId)>;
 
 struct CommitMeta {
+    unchanged: bool,
     time: i64,
     tree: ObjectId,
     parents: Vec<ObjectId>,
@@ -265,7 +266,7 @@ impl Repository {
         let mut tree_cache: HashMap<ObjectId, DecodedTree> = HashMap::new();
         let mut commit_cache: HashMap<ObjectId, CommitMeta> = HashMap::new();
 
-        let tip_meta = load_commit(&mut reader, &mut commit_cache, tip, hash)?;
+        let tip_meta = load_commit(&mut reader, &mut commit_cache, tip, hash, None)?;
         let tip_tree = tip_meta.tree;
         let tip_time = tip_meta.time;
 
@@ -303,13 +304,46 @@ impl Repository {
             .map(|p| p.split(|&b| b == b'/').collect())
             .collect();
 
+        // A Bloom miss for the common top-level component proves all
+        // selected rows (including forced -t ancestors) match parent one.
+        // Only use a closed graph whose entry agrees with the actual tip.
+        let common = self.common_anchor()?;
+        let key = path_components[0][0];
+        let mut graph = None;
+        if path_components.iter().all(|parts| parts[0] == key)
+            && self.config_bool("core.commitgraph")? != Some(false)
+            && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
+            && !self.has_history_overrides(&common, GraphLimits::default())?
+            && crate::replace::for_reads(&self.inner)?.is_empty()
+            && let Some(rows) = WalkGraph::open_query(&common.sub(b"objects")?, hash, &[key])?
+        {
+            if let Some(pos) = rows.position(tip.oid())
+                && rows.time(pos) == tip_time
+                && rows.tree(pos)? == tip_tree.oid()
+                && rows
+                    .parents(pos)
+                    .iter()
+                    .map(|&p| rows.id(p))
+                    .eq(tip_meta.parents.iter().map(|id| id.oid()))
+            {
+                graph = Some(rows);
+            } else {
+                rows.check_query()?;
+            }
+        }
+
         let mut results = Vec::with_capacity(target_paths.len());
         // Equal timestamps retain discovery order, including the order of
         // merge parents. Object IDs would give different ties for each hash.
         let mut next = 0usize;
         let mut heap = BinaryHeap::from([(tip_time, Reverse(next), tip)]);
         let mut pending = HashMap::<ObjectId, Vec<usize>>::new();
-        pending.insert(tip, (0..target_paths.len()).collect());
+        // Compare contiguous groups of siblings, without rebuilding a map of
+        // every outstanding file at each ancestor. Keep the output index
+        // separate so grouping never changes Git's hash-bucket order.
+        let mut ordered: Vec<_> = (0..target_paths.len()).collect();
+        ordered.sort_unstable_by_key(|&i| &path_components[i]);
+        pending.insert(tip, ordered);
 
         // Each path belongs to exactly one pending commit. Transfer it to
         // the first TREESAME parent, or emit it here if no parent matches.
@@ -319,36 +353,57 @@ impl Repository {
             };
             let boundary = boundary_set.contains(&cid);
             if !boundary {
-                let meta = load_commit(&mut reader, &mut commit_cache, cid, hash)?;
+                let meta = load_commit(&mut reader, &mut commit_cache, cid, hash, graph.as_ref())?;
                 let tree = meta.tree;
+                let unchanged = meta.unchanged;
                 for parent in meta.parents.clone() {
                     if active.is_empty() {
                         break;
                     }
-                    let previous = load_commit(&mut reader, &mut commit_cache, parent, hash)?;
+                    let previous =
+                        load_commit(&mut reader, &mut commit_cache, parent, hash, graph.as_ref())?;
                     let mut same = Vec::new();
                     let mut diff = Vec::new();
-                    partition_treesame(
-                        &mut reader,
-                        &mut tree_cache,
-                        hash,
-                        tree,
-                        previous.tree,
-                        &path_components,
-                        &active,
-                        0,
-                        &mut same,
-                        &mut diff,
-                    )?;
+                    if unchanged {
+                        same = std::mem::take(&mut active);
+                    } else {
+                        partition_treesame(
+                            &mut reader,
+                            &mut tree_cache,
+                            hash,
+                            tree,
+                            previous.tree,
+                            &path_components,
+                            &active,
+                            0,
+                            &mut same,
+                            &mut diff,
+                        )?;
+                    }
                     if !same.is_empty() {
                         let entry = pending.entry(parent).or_insert_with(|| {
                             next += 1;
                             heap.push((previous.time, Reverse(next), parent));
                             Vec::new()
                         });
-                        entry.extend(same);
+                        if entry.is_empty() {
+                            *entry = same;
+                        } else {
+                            // Two paths of history rejoin here.
+                            entry.extend(same);
+                            entry.sort_unstable_by_key(|&i| &path_components[i]);
+                        }
                     }
                     active = diff;
+                }
+            }
+            if graph.is_some() && !active.is_empty() && cid != tip {
+                let (kind, _) = reader.read(cid)?;
+                if kind != ObjectKind::Commit {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Commit,
+                        actual: kind,
+                    });
                 }
             }
             active.sort_unstable();
@@ -357,6 +412,9 @@ impl Repository {
                 boundary,
                 path: target_paths[idx].clone(),
             }));
+        }
+        if let Some(graph) = graph {
+            graph.check_query()?;
         }
         Ok(results)
     }
@@ -367,11 +425,31 @@ fn load_commit<'a>(
     cache: &'a mut HashMap<ObjectId, CommitMeta>,
     id: ObjectId,
     hash: HashKind,
+    graph: Option<&WalkGraph>,
 ) -> Result<&'a CommitMeta, Error> {
     use std::collections::hash_map::Entry;
     match cache.entry(id) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(slot) => {
+            if let Some(rows) = graph {
+                let pos = rows
+                    .position(id.oid())
+                    .ok_or(crate::store::Error::Malformed("missing graph parent"))?;
+                crate::store::bump_graph_visited_nodes();
+                let parents = rows
+                    .parents(pos)
+                    .iter()
+                    .map(|&p| rows.id(p).into())
+                    .collect();
+                let meta = CommitMeta {
+                    unchanged: rows.unchanged(pos),
+                    time: rows.time(pos),
+                    tree: rows.tree(pos)?.into(),
+                    parents,
+                };
+                rows.check_query()?;
+                return Ok(slot.insert(meta));
+            }
             let (kind, data) = reader.read(id)?;
             if kind != ObjectKind::Commit {
                 return Err(Error::UnexpectedKind {
@@ -381,6 +459,7 @@ fn load_commit<'a>(
             }
             let parsed = Commit::parse(&data, hash)?;
             Ok(slot.insert(CommitMeta {
+                unchanged: false,
                 time: parsed.committer.seconds,
                 tree: parsed.tree,
                 parents: parsed.parents,
@@ -468,7 +547,7 @@ fn collect_target_paths(
             };
 
             let depth_allows_descend = depth < max_depth || forced_descend;
-            if directly_matched {
+            if directly_matched || forced_descend {
                 if depth_allows_descend {
                     if show_trees {
                         out.push(path.clone());
@@ -489,20 +568,6 @@ fn collect_target_paths(
                 } else {
                     out.push(path);
                 }
-            } else if forced_descend {
-                collect_target_paths(
-                    reader,
-                    tree_cache,
-                    hash,
-                    oid,
-                    &path,
-                    depth + 1,
-                    max_depth,
-                    show_trees,
-                    filter,
-                    child_matched,
-                    out,
-                )?;
             }
         } else {
             let matched = if subtree_matched {
@@ -541,69 +606,49 @@ fn partition_treesame(
         return Ok(());
     }
 
-    // Group active indices by their component at `level` in deterministic order.
-    let mut by_comp: BTreeMap<&[u8], (Vec<usize>, Vec<usize>)> = BTreeMap::new();
-    for &idx in indices {
-        let comps = &components[idx];
-        let comp = comps[level];
-        let entry = by_comp.entry(comp).or_default();
-        if level + 1 == comps.len() {
-            entry.0.push(idx);
-        } else {
-            entry.1.push(idx);
-        }
-    }
-
-    // Ensure both trees are cached, then borrow immutably without cloning.
     load_tree(reader, tree_cache, c_tree, hash)?;
     load_tree(reader, tree_cache, p_tree, hash)?;
-
-    let mut subtrees = Vec::new();
-    {
-        let c_map = &tree_cache[&c_tree];
-        let p_map = &tree_cache[&p_tree];
-        for (comp, (terminal, deeper)) in by_comp {
-            let c_entry = c_map.get(comp).copied();
-            let p_entry = p_map.get(comp).copied();
-
-            if !terminal.is_empty() {
-                if c_entry == p_entry {
-                    same.extend(terminal);
-                } else {
-                    diff.extend(terminal);
-                }
-            }
-
-            if !deeper.is_empty() {
-                match (c_entry, p_entry) {
-                    (Some((TreeMode::Tree, c_sub)), Some((TreeMode::Tree, p_sub))) => {
-                        if c_sub == p_sub {
-                            same.extend(deeper);
-                        } else {
-                            subtrees.push((c_sub, p_sub, deeper));
-                        }
-                    }
-                    (None, None) => same.extend(deeper),
-                    _ => diff.extend(deeper),
-                }
+    let mut rest = indices;
+    while let Some(&first) = rest.first() {
+        let name = components[first][level];
+        let len = if rest.len() == 1 || components[rest[1]][level] != name {
+            1
+        } else {
+            rest.partition_point(|&i| components[i][level] == name)
+        };
+        let (mut group, tail) = rest.split_at(len);
+        rest = tail;
+        let current = tree_cache[&c_tree].get(name).copied();
+        let previous = tree_cache[&p_tree].get(name).copied();
+        if current == previous {
+            same.extend_from_slice(group);
+            continue;
+        }
+        // A directory's own row precedes all descendants in component order.
+        if components[first].len() == level + 1 {
+            diff.push(first);
+            group = &group[1..];
+        }
+        if !group.is_empty() {
+            if let (Some((TreeMode::Tree, child)), Some((TreeMode::Tree, parent))) =
+                (current, previous)
+            {
+                partition_treesame(
+                    reader,
+                    tree_cache,
+                    hash,
+                    child,
+                    parent,
+                    components,
+                    group,
+                    level + 1,
+                    same,
+                    diff,
+                )?;
+            } else {
+                diff.extend_from_slice(group);
             }
         }
     }
-
-    for (c_sub, p_sub, deeper) in subtrees {
-        partition_treesame(
-            reader,
-            tree_cache,
-            hash,
-            c_sub,
-            p_sub,
-            components,
-            &deeper,
-            level + 1,
-            same,
-            diff,
-        )?;
-    }
-
     Ok(())
 }
