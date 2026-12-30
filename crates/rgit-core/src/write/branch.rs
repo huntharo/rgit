@@ -981,10 +981,13 @@ impl LocalRepository {
     }
 
     pub(super) fn check_full_history(&self) -> Result<(), Error> {
-        self.check_history(false)
+        self.check_history(false).map(drop)
     }
 
-    pub(super) fn check_history(&self, allow_shallow: bool) -> Result<(), Error> {
+    pub(super) fn check_history(
+        &self,
+        allow_shallow: bool,
+    ) -> Result<std::collections::HashSet<crate::ObjectId>, Error> {
         if self
             .common
             .lstat(b"info/grafts")?
@@ -1004,7 +1007,7 @@ impl LocalRepository {
         if !crate::replace::for_reads(&self.store)?.is_empty() {
             return Err(Error::UnsupportedHistory("replacement refs"));
         }
-        Ok(())
+        Ok(shallow)
     }
 }
 
