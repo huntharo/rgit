@@ -895,6 +895,21 @@ fn fetch_with_heads(
             }
         }
     }
+    // Explicit refspecs do not request HEAD in Git's v2 fetch. Our
+    // advertisement is broader, so do not infer a default from those.
+    let remote_head = if !prefetch
+        && !fetch.dry_run
+        && requested.is_empty()
+        && let Some(name) = remote_name.as_deref()
+    {
+        let entries: Box<dyn Iterator<Item = &crate::store::config::Entry> + '_> = match &stack {
+            Some(stack) => Box::new(stack.iter().map(|s| &s.entry)),
+            None => Box::new(super::configuration(repo)),
+        };
+        plan_remote_head(name, &announced, &specs, entries)?
+    } else {
+        None
+    };
     let tags = tag_differences(&local, &announced.refs);
     let log = (!prefetch)
         .then(|| -> Result<_, Error> {
@@ -973,6 +988,29 @@ fn fetch_with_heads(
     if rejected_tag {
         return Err(Error::Rejected("would clobber existing tag"));
     }
+    if let Some(RemoteHeadPlan {
+        name,
+        target,
+        expected,
+        always,
+    }) = remote_head
+        && repo.inner.exact_ref_id(&target)? == Some(expected.oid())
+        && repo
+            .symbolic_reference_with_mode(&name, false, false)?
+            .as_deref()
+            != Some(&target)
+        && (always
+            || (repo.inner.exact_ref_id(&name)?.is_none()
+                && repo
+                    .symbolic_reference_with_mode(&name, false, false)?
+                    .is_none()))
+    {
+        let log = write::RefLog {
+            committer: log_identity(repo)?,
+            message: b"fetch".to_vec(),
+        };
+        repo.edit_symbolic_ref(&name, Some(&target), Some(&log))?;
+    }
     if let Some(head) = upstream_head {
         let source = match sources.as_slice() {
             [source] if !requested.is_empty() => Some(source.name.as_slice()),
@@ -1013,6 +1051,64 @@ fn fetch_with_heads(
         },
         integration_target,
     ))
+}
+
+struct RemoteHeadPlan {
+    name: Vec<u8>,
+    target: Vec<u8>,
+    expected: ObjectId,
+    always: bool,
+}
+
+fn plan_remote_head<'a>(
+    remote: &[u8],
+    announced: &RemoteRefs,
+    specs: &[TrackingSpec<'_>],
+    entries: impl Iterator<Item = &'a crate::store::config::Entry>,
+) -> Result<Option<RemoteHeadPlan>, Error> {
+    let mut global = None;
+    let mut specific = None;
+    for entry in entries.filter(|e| e.name == b"followremotehead") {
+        if entry.section.as_ref() == b"remote" && entry.subsection.as_deref() == Some(remote) {
+            specific = entry.value.as_deref();
+        } else if entry.section.as_ref() == b"fetch" && entry.subsection.is_none() {
+            global = entry.value.as_deref();
+        }
+    }
+    let policy = specific.or(global).unwrap_or(b"create");
+    if policy.eq_ignore_ascii_case(b"never") {
+        return Ok(None);
+    }
+    let Some(head) = announced.refs.iter().find(|r| r.name == b"HEAD") else {
+        return Ok(None);
+    };
+    let (Some(source), Some(expected)) = (head.symref_target.as_deref(), head.id) else {
+        return Ok(None);
+    };
+    let Some(branch) = source.strip_prefix(b"refs/heads/") else {
+        return Ok(None);
+    };
+    let prefix = tracking_prefix(remote)?;
+    let name = [prefix.as_slice(), b"HEAD"].concat();
+    let target = [prefix.as_slice(), branch].concat();
+    if target == name
+        || validate_refname(&target).is_err()
+        || !specs
+            .iter()
+            .any(|spec| spec.destination(source).as_ref() == Some(&target))
+        || !announced
+            .refs
+            .iter()
+            .any(|r| r.name == source && r.id == Some(expected))
+    {
+        return Ok(None);
+    }
+    Ok(Some(RemoteHeadPlan {
+        name,
+        target,
+        expected,
+        always: policy.eq_ignore_ascii_case(b"always"),
+    }))
 }
 
 /// Advertised names that a later merge of `FETCH_HEAD` integrates.
