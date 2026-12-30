@@ -240,7 +240,6 @@ impl WalkLayer {
         })
     }
 
-    #[cfg(test)]
     fn verify_checksum(&self) -> Result<(), Error> {
         let body = &self.raw.snapshot()?[..self.raw.len() - self.hash.byte_len()];
         Graph::verify_checksum(self.hash, body, self.checksum)
@@ -515,7 +514,6 @@ impl WalkGraph {
     }
 
     /// [`Self::load_deferred`] for a walk limited to literal paths.
-    #[cfg(test)]
     pub(crate) fn load_deferred_for_paths(
         objects: &Anchor,
         hash: HashKind,
@@ -608,7 +606,6 @@ impl WalkGraph {
     /// with `load_deferred` they accept exactly the graphs `load` accepts.
     /// Large layers are hashed on helper threads while this thread checks
     /// structure. A checksum failure is reported before a structural one.
-    #[cfg(test)]
     pub(crate) fn verify_deferred(&self) -> Result<(), Error> {
         const PARALLEL: usize = 1024 * 1024;
         std::thread::scope(|scope| {
@@ -646,7 +643,6 @@ impl WalkGraph {
     /// outranks whatever the walk returned. The flag is set when damage is
     /// found, so that a walk which damaged edges could lead in circles can
     /// stop.
-    #[cfg(test)]
     pub(crate) fn verified_beside<T>(
         &self,
         walk: impl FnOnce(&AtomicBool) -> T,
@@ -654,7 +650,6 @@ impl WalkGraph {
         self.check_beside(|| self.verify_deferred(), walk)
     }
 
-    #[cfg(test)]
     fn check_beside<T>(
         &self,
         verify: impl Fn() -> Result<(), Error> + Sync,
@@ -1003,19 +998,23 @@ impl WalkGraph {
         if self.uses_v2 { l.date(i) } else { l.level(i) }
     }
     /// Return both the validated rank and committer timestamp from a single
-    /// CDAT read when possible.
-    pub(crate) fn rank_and_time(&self, pos: u32) -> Result<(u64, i64), Error> {
+    /// CDAT read, capturing any validation fault on the graph query so callers
+    /// fall back to object walks cleanly.
+    pub(crate) fn rank_and_time(&self, pos: u32) -> (u64, i64) {
         let (l, i) = self.local(pos);
-        if !self.validated(pos as usize) {
-            let (parents, stored_level, stored_date, time) =
-                l.parents_and_generations(i, self.uses_v2)?;
-            let rank =
-                self.finish_validate_rank(l, i, &parents, stored_level, stored_date, time)?;
-            return Ok((rank, time as i64));
-        }
-        let (level, date, time) = l.generations(i, self.uses_v2)?;
-        let rank = if self.uses_v2 { date } else { level };
-        Ok((rank, time as i64))
+        let row = if self.validated(pos as usize) {
+            l.generations(i, self.uses_v2)
+                .map(|(level, date, time)| (if self.uses_v2 { date } else { level }, time as i64))
+        } else {
+            l.parents_and_generations(i, self.uses_v2).and_then(
+                |(parents, stored_level, stored_date, time)| {
+                    let rank =
+                        self.finish_validate_rank(l, i, &parents, stored_level, stored_date, time)?;
+                    Ok((rank, time as i64))
+                },
+            )
+        };
+        self.capture(row, (0, 0))
     }
 
     /// A range count needs both the priority and the links on discovery.
@@ -1081,16 +1080,6 @@ impl WalkGraph {
         paths: &[&[u8]],
     ) -> Result<Option<Self>, Error> {
         Self::open_query_with_budget(objects, hash, paths, false, 0)
-    }
-
-    /// Blame walks deep history across Bloom and tree chunks; allow a higher
-    /// private-snapshot ceiling while keeping lazy per-row validation.
-    pub(crate) fn open_blame_query(
-        objects: &Anchor,
-        hash: HashKind,
-        paths: &[&[u8]],
-    ) -> Result<Option<Self>, Error> {
-        Self::open_query_with_budget(objects, hash, paths, false, 48 * 1024 * 1024)
     }
 
     pub(crate) fn open_listing(

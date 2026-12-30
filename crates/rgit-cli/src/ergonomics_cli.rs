@@ -73,7 +73,10 @@ impl LsFilesArgs {
                 literal = true;
                 continue;
             }
-            if !s.starts_with('-') || s == "-" {
+            if s.is_empty() || s == "-" {
+                return None;
+            }
+            if !s.starts_with('-') {
                 args.filters.paths.push(arg.clone());
                 continue;
             }
@@ -248,7 +251,10 @@ impl AddArgs {
                 literal = true;
                 continue;
             }
-            if !s.starts_with('-') || s == "-" {
+            if s.is_empty() || s == "-" {
+                return None;
+            }
+            if !s.starts_with('-') {
                 args.paths.push(arg.clone());
                 continue;
             }
@@ -1738,6 +1744,9 @@ impl CheckoutArgs {
             let s = arg.to_str()?;
             if s == "--" {
                 // Let Clap handle explicit `--` path separator semantics.
+                return None;
+            }
+            if s.is_empty() {
                 return None;
             }
             if !s.starts_with('-') || s == "-" {

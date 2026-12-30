@@ -1046,13 +1046,14 @@ impl Repository {
         };
         let commit_graph = if use_graph && !prepared.as_ref().is_some_and(|tip| tip.new_link) {
             // Only the requested path has filter keys. Each row it answers
-            // for skips reading that commit's trees. Paged query loading
-            // validates visited rows lazily instead of hashing the entire graph.
+            // for skips reading that commit's trees.
             let keys = if use_bloom { &[path][..] } else { &[] };
-            WalkGraph::open_blame_query(&common.sub(b"objects")?, hash, keys)?
+            WalkGraph::load_deferred_for_paths(&common.sub(b"objects")?, hash, keys)?
         } else {
             None
         };
+        // Checksums and generation data are checked beside a long walk, and
+        // nothing is returned unless they pass.
         let walk = |damaged: &AtomicBool| {
             self.blame_walk(BlameWalk {
                 prepared,
@@ -1069,7 +1070,7 @@ impl Repository {
             })
         };
         match &commit_graph {
-            Some(graph) => graph.run_query(walk)?,
+            Some(graph) => graph.verified_beside(walk)?,
             None => walk(&AtomicBool::new(false)),
         }
     }

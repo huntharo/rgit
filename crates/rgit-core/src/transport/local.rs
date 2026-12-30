@@ -692,7 +692,7 @@ impl SelectedPack {
         };
         let reused = if quarantine && ofs_delta {
             reader.stage_selected(&ids, &mut writer, || cancel.check())?
-        } else if ids.len() >= 32 {
+        } else if prefetched.is_empty() {
             reader.reuse_selected(&ids, &mut writer, ofs_delta, &mut account)?
         } else {
             BTreeSet::new()
@@ -755,10 +755,12 @@ pub(super) fn list_with_peels(
                 && let Some(id) = reference.peeled
             {
                 Some(id.into())
-            } else if matches!(
-                reader.packed_kind(reference.oid)?,
-                Some(ObjectKind::Commit | ObjectKind::Tree | ObjectKind::Blob)
-            ) {
+            } else if matches!(peels, Peels::CloneHints)
+                && matches!(
+                    reader.packed_kind(reference.oid)?,
+                    Some(ObjectKind::Commit | ObjectKind::Tree | ObjectKind::Blob)
+                )
+            {
                 None
             } else {
                 super::fetch_pack::bump_tag_peels();

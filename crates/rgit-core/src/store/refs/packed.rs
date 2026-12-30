@@ -465,35 +465,43 @@ fn seek_with_tail(
     const STEP: usize = 2048;
     let (mut low, mut high) = (lines.start, lines.end);
     // Halve the range on disk using compact 2 KiB probes (falling back to
-    // 2 * PROBE only if a line exceeds 2 KiB), then finish within one small read.
-    while high - low > 4 * STEP {
-        let middle = low + (high - low) / 2;
-        let small = read_range(file, middle..(middle + 2 * STEP).min(high))?;
-        let wide_buf;
-        let bytes = match small.find_byte(b'\n') {
-            Some(first_nl) if line_end(&small, first_nl + 1) < small.len() => small.as_slice(),
-            _ if high - low > 4 * PROBE => {
-                wide_buf = read_range(file, middle..(middle + 2 * PROBE).min(high))?;
-                wide_buf.as_slice()
-            }
-            _ => break,
-        };
-        let Some(mut at) = bytes.find_byte(b'\n').map(|end| end + 1) else {
-            return Ok(None);
-        };
-        if bytes.get(at) == Some(&b'^') {
-            let peel_end = line_end(bytes, at);
-            if peel_end == bytes.len() {
-                if high - low > 4 * PROBE {
-                    return Ok(None);
-                }
-                break;
+    // 2 * PROBE only if a line or peeled-tag + ref pair exceeds 2 * STEP),
+    // then finish within one small read.
+    let complete_ref_line = |buf: &[u8], buf_end: usize, high: usize| -> Option<usize> {
+        let mut at = buf.find_byte(b'\n')? + 1;
+        if buf.get(at) == Some(&b'^') {
+            let peel_end = line_end(buf, at);
+            if peel_end == buf.len() {
+                return None;
             }
             at = peel_end + 1;
         }
-        if at >= bytes.len() {
-            break;
+        if at >= buf.len() {
+            return None;
         }
+        let ref_end = line_end(buf, at);
+        if ref_end == buf.len() && buf_end < high {
+            return None;
+        }
+        Some(at)
+    };
+    while high - low > 4 * STEP {
+        let middle = low + (high - low) / 2;
+        let small_end = (middle + 2 * STEP).min(high);
+        let small = read_range(file, middle..small_end)?;
+        let wide_buf;
+        let (bytes, at) = if let Some(at) = complete_ref_line(&small, small_end, high) {
+            (small.as_slice(), at)
+        } else if high - low > 4 * PROBE {
+            let wide_end = (middle + 2 * PROBE).min(high);
+            wide_buf = read_range(file, middle..wide_end)?;
+            let Some(at) = complete_ref_line(&wide_buf, wide_end, high) else {
+                return Ok(None);
+            };
+            (wide_buf.as_slice(), at)
+        } else {
+            break;
+        };
         let Some((found, _)) = line_name(bytes, at, digits) else {
             return Ok(None);
         };
@@ -980,6 +988,41 @@ mod tests {
                 subset_bytes[2] <= subset_bytes[0] * 2 + 1024,
                 "{kind:?}: subset read grew with total file size: {subset_bytes:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peeled_long_ref_across_probe_boundary_never_skips_targets() -> Result<(), Error> {
+        use std::io::Write;
+        for kind in [HashKind::Sha1, HashKind::Sha256] {
+            let oid = "a".repeat(kind.byte_len() * 2);
+            let peeled = "b".repeat(kind.byte_len() * 2);
+            // Build a sorted packed-refs > 32 KiB with long ref names (~3.9 KiB)
+            // interleaved with peeled `^<oid>` lines so the 4 KiB STEP window
+            // frequently lands on a peeled line whose following ref line is truncated.
+            let pad = "x".repeat(3900);
+            let mut raw = b"# pack-refs with: peeled fully-peeled sorted 
+"
+            .to_vec();
+            let mut names = Vec::new();
+            for i in 0..40usize {
+                let name = format!("refs/tags/t{i:03}-{pad}-end");
+                writeln!(raw, "{oid} {name}")?;
+                writeln!(raw, "^{peeled}")?;
+                names.push(name);
+            }
+            let opened = stored(&raw, kind)?;
+            for name in &names {
+                let found = opened.get(name.as_bytes())?;
+                assert!(
+                    found.is_some_and(|r| r.peeled.is_some()),
+                    "{kind:?}: missed peeled ref {name}"
+                );
+            }
+            // Also probe keys strictly between two adjacent long peeled refs.
+            let between = format!("refs/tags/t015-{pad}-a");
+            assert!(opened.get(between.as_bytes())?.is_none());
         }
         Ok(())
     }

@@ -2836,10 +2836,23 @@ impl Publication<'_> {
         // sorted `packed-refs` file (just as C Git's clone does), avoiding
         // thousands of per-ref openat/mkdir/rename syscalls while preserving
         // ADR-0003 pack-before-refs ordering and failpoints.
+        let packed_df_clean = || {
+            let names: BTreeSet<&[u8]> = updates.iter().map(|e| e.name.as_slice()).collect();
+            names.len() == updates.len()
+                && !updates.iter().any(|edit| {
+                    let bytes = edit.name.as_slice();
+                    bytes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &b)| b == b'/')
+                        .any(|(idx, _)| names.contains(&bytes[..idx]))
+                })
+        };
         if private_files
             && log.is_none()
             && !protect_head
             && updates.len() > 1
+            && repo.inner.shared().lstat(b"packed-refs")?.is_none()
             && updates.iter().all(|edit| {
                 matches!(edit.action, RefAction::Set(_))
                     && matches!(edit.expected, RefExpectation::MustNotExist)
@@ -2847,6 +2860,7 @@ impl Publication<'_> {
                     && !crate::store::refs::is_per_worktree(&edit.name)
                     && validate_refname(&edit.name).is_ok()
             })
+            && packed_df_clean()
         {
             use crate::store::refs::{PACKED_REFS_LIMIT, REF_COUNT_LIMIT};
             if updates.len() <= REF_COUNT_LIMIT {

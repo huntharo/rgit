@@ -77,9 +77,9 @@ impl StatusArgs {
     /// on any flag it does not explicitly handle so Clap remains authoritative.
     pub(crate) fn fast_parse(rest: &[OsString]) -> Option<Self> {
         let mut args = Self::default();
-        let iter = rest.iter();
+        let mut iter = rest.iter().peekable();
         let mut literal = false;
-        for arg in iter {
+        while let Some(arg) = iter.next() {
             if literal {
                 args.pathspec.push(arg.clone());
                 continue;
@@ -89,7 +89,10 @@ impl StatusArgs {
                 literal = true;
                 continue;
             }
-            if !s.starts_with('-') || s == "-" {
+            if s.is_empty() || s == "-" {
+                return None;
+            }
+            if !s.starts_with('-') {
                 args.pathspec.push(arg.clone());
                 continue;
             }
@@ -117,7 +120,16 @@ impl StatusArgs {
                     args.output.branch = false;
                 }
                 "-z" => args.output.nul = true,
-                "-u" | "-uall" | "--untracked-files" | "--untracked-files=all" => {
+                "-u" | "--untracked-files" => {
+                    if iter
+                        .peek()
+                        .is_some_and(|next| next.to_str().is_none_or(|n| !n.starts_with('-')))
+                    {
+                        return None;
+                    }
+                    args.changes.untracked_files = Some("all".to_owned());
+                }
+                "-uall" | "--untracked-files=all" => {
                     args.changes.untracked_files = Some("all".to_owned());
                 }
                 "-uno" | "--untracked-files=no" => {

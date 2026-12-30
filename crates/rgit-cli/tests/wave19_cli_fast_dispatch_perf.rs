@@ -38,13 +38,22 @@ fn fast_parse_cli_parity_and_clap_fallback() -> TestResult {
     assert_eq!(run("git", root, &["add", "a.txt"])?.0, 0);
     assert_eq!(run("git", root, &["commit", "-q", "-m", "v2"])?.0, 0);
 
-    for flag in ["--version", "-V"] {
+    for flag in ["--version", "-v"] {
         let (code, out, _) = run(rgit_bin(), root, &[flag])?;
         assert_eq!(code, 0);
         let text = String::from_utf8(out)?;
         assert!(
-            text.starts_with("rgit "),
-            "unexpected version output: {text}"
+            text.starts_with("rgit version "),
+            "unexpected {flag} output: {text}"
+        );
+    }
+    {
+        let (code, out, _) = run(rgit_bin(), root, &["-V"])?;
+        assert_eq!(code, 0);
+        let text = String::from_utf8(out)?;
+        assert!(
+            text.starts_with("rgit ") && !text.starts_with("rgit version "),
+            "unexpected -V output: {text}"
         );
     }
 
@@ -92,5 +101,83 @@ fn fast_parse_cli_parity_and_clap_fallback() -> TestResult {
     let (rc, out, _) = run(rgit_bin(), root, &["ls-files", "--help"])?;
     assert_eq!(rc, 0);
     assert!(!out.is_empty());
+
+    // Edge cases that must fall back cleanly to Clap & match git 2.56.1.
+    fs::write(
+        root.join("untracked.tmp"),
+        "u
+",
+    )?;
+    for args in [
+        &["status", "-uno", "--porcelain=v1"][..],
+        &["status", "--untracked-files=no", "--porcelain=v1"][..],
+        &["status", "--untracked-files=normal", "--porcelain=v1"][..],
+        &["status", "--untracked-files=all", "--porcelain=v1"][..],
+        &["diff", "-"][..],
+        &["diff", ""][..],
+    ] {
+        let (gc, go, _) = run("git", root, args)?;
+        let (rc, ro, _) = run(rgit_bin(), root, args)?;
+        assert_eq!(rc, gc, "exit mismatch for {args:?}");
+        if gc == 0 {
+            assert_eq!(ro, go, "stdout mismatch for {args:?}");
+        }
+    }
+
+    // Dual-hash SHA-256 parity across fast-dispatch worktree/index/checkout paths.
+    let tmp256 = tempfile::tempdir()?;
+    let r256 = tmp256.path();
+    assert_eq!(
+        run(
+            "git",
+            r256,
+            &["init", "-q", "-b", "main", "--object-format=sha256"]
+        )?
+        .0,
+        0
+    );
+    fs::write(
+        r256.join("f.txt"),
+        "sha256 v1
+",
+    )?;
+    assert_eq!(run("git", r256, &["add", "-A"])?.0, 0);
+    assert_eq!(run("git", r256, &["commit", "-q", "-m", "v1"])?.0, 0);
+    fs::write(
+        r256.join("f.txt"),
+        "sha256 v2
+",
+    )?;
+    assert_eq!(run("git", r256, &["add", "-A"])?.0, 0);
+    assert_eq!(run("git", r256, &["commit", "-q", "-m", "v2"])?.0, 0);
+    for args in [
+        &["ls-files", "-s"][..],
+        &["status", "--porcelain=v1"][..],
+        &["diff", "--stat", "HEAD~1", "HEAD"][..],
+    ] {
+        let (gc, go, _) = run("git", r256, args)?;
+        let (rc, ro, re) = run(rgit_bin(), r256, args)?;
+        assert_eq!(rc, gc, "sha256 {args:?}: {}", String::from_utf8_lossy(&re));
+        assert_eq!(ro, go, "sha256 stdout {args:?}");
+    }
+    let (rc, _, re) = run(rgit_bin(), r256, &["checkout", "-q", "--detach", "HEAD~1"])?;
+    assert_eq!(rc, 0, "sha256 checkout: {}", String::from_utf8_lossy(&re));
+    assert_eq!(
+        fs::read_to_string(r256.join("f.txt"))?,
+        "sha256 v1
+"
+    );
+    fs::write(
+        r256.join("added256.txt"),
+        "new
+",
+    )?;
+    let (rc, _, re) = run(rgit_bin(), r256, &["add", "-A"])?;
+    assert_eq!(rc, 0, "sha256 add -A: {}", String::from_utf8_lossy(&re));
+    assert_eq!(
+        run("git", r256, &["status", "--porcelain=v1"])?.1,
+        b"A  added256.txt
+"
+    );
     Ok(())
 }

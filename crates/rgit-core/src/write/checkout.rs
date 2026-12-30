@@ -1094,48 +1094,10 @@ impl LocalRepository {
             result => result?,
         };
 
-        // Fast-path when old and new commits share the exact same root tree:
-        // no worktree or index content changes; just publish HEAD/branch ref.
+        // Same-tree switches (including `checkout --detach HEAD`) still run
+        // index fsync policy and COW donor sampling in the general path.
         if diff.changed.is_empty() {
-            let old_label = match old {
-                Head::Branch(branch) => crate::branch_query::short_ref(branch).to_vec(),
-                Head::Detached(id) => id.to_hex()?,
-            };
-            let message = [
-                b"checkout: moving from ".as_slice(),
-                &old_label,
-                b" to ",
-                &destination.label,
-            ]
-            .concat();
-            self.sync_object(dest_oid)?;
-            let guard = self.worktrees_lock()?;
-            let publish = || {
-                let apply = || {
-                    failpoint("switch.before-worktree")?;
-                    guard.confirm_ownership()?;
-                    snapshot.confirm(&self.git)?;
-                    failpoint("switch.after-worktree")?;
-                    failpoint("switch.after-index")
-                };
-                if detached_same {
-                    apply()
-                } else if let Some(stack) = stack {
-                    self.publish_checkout_table(
-                        stack,
-                        old,
-                        Some(old_oid),
-                        destination,
-                        &message,
-                        apply,
-                    )
-                } else {
-                    self.publish_checkout_files(old, Some(old_oid), destination, &message, apply)
-                }
-            };
-            self.publish_tracking(destination, publish)?;
-            drop(guard);
-            return Ok(Some(Switched::Done { clean: false }));
+            return Ok(None);
         }
 
         let root_tree_matches_old = view

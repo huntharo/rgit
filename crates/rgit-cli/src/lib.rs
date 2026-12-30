@@ -2018,10 +2018,20 @@ fn dispatch(
     out: &mut impl Write,
 ) -> Result<u8> {
     let raw_args: Vec<OsString> = args.into_iter().collect();
-    if raw_args.len() == 2 && matches!(raw_args[1].to_str(), Some("-V" | "--version")) {
-        writeln!(out, "rgit {}", env!("CARGO_PKG_VERSION"))?;
-        out.flush()?;
-        return Ok(0);
+    if raw_args.len() == 2 {
+        match raw_args[1].to_str() {
+            Some("-v" | "--version") => {
+                writeln!(out, "rgit version {}", env!("CARGO_PKG_VERSION"))?;
+                out.flush()?;
+                return Ok(0);
+            }
+            Some("-V") => {
+                writeln!(out, "rgit {}", env!("CARGO_PKG_VERSION"))?;
+                out.flush()?;
+                return Ok(0);
+            }
+            _ => {}
+        }
     }
     let (mut selection, mut argv) = global::prepare(cwd, raw_args)?;
     if let Some(index) = subcommand_index(&argv) {

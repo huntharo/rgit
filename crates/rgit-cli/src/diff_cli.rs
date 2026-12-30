@@ -642,7 +642,10 @@ impl FastDiffArgs {
                 separator = true;
                 continue;
             }
-            if !s.starts_with('-') || s == "-" {
+            if s.is_empty() || s == "-" {
+                return None;
+            }
+            if !s.starts_with('-') {
                 if args.selection.revisions.len() >= 33 {
                     return None;
                 }

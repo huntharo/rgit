@@ -495,6 +495,29 @@ impl Repository {
             depth: 0,
         };
         let plan = self.plan_merge(&mut objects, &ctx, inputs, virtual_blobs)?;
+        let mut checked = BTreeSet::new();
+        for leaf in plan.tree.values() {
+            let id = ObjectId::from(leaf.oid);
+            if leaf.mode != 0o160000 && (leaf.mode == DIRECTORY || !plan.blobs.contains_key(&id)) {
+                checked.insert((id, leaf.mode == DIRECTORY));
+            }
+        }
+        if !checked.is_empty() {
+            let ids = checked.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+            let mut headers = Default::default();
+            objects.batch_headers(&ids, &mut headers)?;
+            for (id, directory) in checked {
+                let expected = if directory {
+                    ObjectKind::Tree
+                } else {
+                    ObjectKind::Blob
+                };
+                let actual = headers[&id].0;
+                if actual != expected {
+                    return Err(Error::UnexpectedKind { expected, actual });
+                }
+            }
+        }
         let mut files = Vec::with_capacity(plan.tree.len() + unchanged.len());
         files.extend(
             plan.tree
@@ -509,9 +532,6 @@ impl Repository {
             );
             files.sort_unstable_by(|a, b| a.0.cmp(b.0));
         }
-        // Every non-virtual entry in `plan.tree` comes directly from validated
-        // `base`/`left`/`right` trees (matching Git 2.56, which never inflates
-        // or verifies untouched blob/subtree headers during `merge-tree`).
         let mut trees = Self::plan_trees(self.object_hash(), &files)?;
         if !known_trees.is_empty() {
             trees.objects.retain(|(id, _)| !known_trees.contains(id));
@@ -1669,7 +1689,6 @@ fn merge_snapshots(
             // positions relative to `foo-bar`. Group by exact byte name using
             // plain byte order via a small merge buffer ONLY if a name differs
             // in directory-ness; otherwise advance directly in tree order!
-            let mut name_buf: Option<BTreeMap<&[u8], [Option<Leaf>; 3]>> = None;
             // Fast check: in canonical Git trees, entries are sorted by
             // `tree_key(name, is_dir)`. When advancing by `min(name)`, a
             // directory `foo` sorts after `foo-bar` (because '/' > '-'), so
@@ -1784,7 +1803,6 @@ fn merge_snapshots(
                     }
                 }
             }
-            let _ = &mut name_buf;
             for (name, entries @ [old, a, b]) in diff_entries {
                 let path = super::branch::join(&dir, name);
                 crate::inspection::validate_path(&path)?;
@@ -1817,27 +1835,15 @@ fn merge_snapshots(
                             need_left = true;
                             has_potential_conflict = true;
                         }
-                    } else if file
-                        && matches!(
-                            (a.map(|l| l.mode), b.map(|l| l.mode)),
-                            (Some(0o120000), Some(0o100644 | 0o100755))
-                                | (Some(0o100644 | 0o100755), Some(0o120000))
-                        )
-                    {
-                        // Distinct regular-file vs symlink conflict generates a sibling name.
+                    } else if file && a.map(|l| l.mode & 0o170000) != b.map(|l| l.mode & 0o170000) {
+                        // Distinct file-type conflicts (regular/symlink/gitlink) can generate sibling names.
                         has_potential_conflict = true;
                     }
                 }
                 if old.is_none() && a.is_some() && b.is_some() && a != b {
                     need_left = true;
                     need_right = true;
-                    if file
-                        && matches!(
-                            (a.map(|l| l.mode), b.map(|l| l.mode)),
-                            (Some(0o120000), Some(0o100644 | 0o100755))
-                                | (Some(0o100644 | 0o100755), Some(0o120000))
-                        )
-                    {
+                    if file && a.map(|l| l.mode & 0o170000) != b.map(|l| l.mode & 0o170000) {
                         has_potential_conflict = true;
                     }
                 }

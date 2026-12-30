@@ -108,7 +108,7 @@ impl Paint {
         }
         if *flags == 0 {
             charge(&mut self.rows, 1, "commits", limits.max_commits)?;
-            let (rank, time) = graph.rank_and_time(pos)?;
+            let (rank, time) = graph.rank_and_time(pos);
             self.pending.push((rank, time, Reverse(self.rows), pos));
         }
         let next = *flags | bits;
@@ -515,6 +515,13 @@ impl Repository {
                 }
             },
         ) {
+            Ok(Some(Err(Error::Other(cause))))
+                if cause
+                    .downcast_ref::<crate::store::Error>()
+                    .is_some_and(distrusted) =>
+            {
+                fallback()
+            }
             Ok(Some(walked)) => walked,
             Ok(None) => fallback(),
             Err(error) if distrusted(&error) => fallback(),

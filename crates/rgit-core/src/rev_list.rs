@@ -2989,14 +2989,14 @@ impl Repository {
             let limit = options.max_count.unwrap_or(usize::MAX);
             for depth in 0..=n {
                 rows.push(pos);
-                walk.visit_row(pos)?;
-                let parents = walk.graph.parents(pos);
-                let count = parents.len();
-                let first = parents.first().copied();
                 if depth == n {
                     reached = true;
                     break;
                 }
+                walk.visit_row(pos)?;
+                let parents = walk.graph.parents(pos);
+                let count = parents.len();
+                let first = parents.first().copied();
                 if options.selects_parent_count(count) && commits.len() < limit {
                     if skip > 0 {
                         skip -= 1;

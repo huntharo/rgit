@@ -2628,7 +2628,7 @@ impl Checkout {
             CheckoutMode::SparseProjection if paths.len() >= 2048 => (2048, 512, 8 * 1024 * 1024),
             CheckoutMode::SparseProjection => (64, 32, 4 * 1024 * 1024),
             CheckoutMode::Merge => (64, 32, 8 * 1024 * 1024),
-            CheckoutMode::Worktree | CheckoutMode::OverwriteIgnored => {
+            CheckoutMode::Worktree | CheckoutMode::OverwriteIgnored if convert => {
                 if total_changes >= 2048 {
                     (128, 512, 8 * 1024 * 1024)
                 } else {
@@ -3380,7 +3380,7 @@ impl Checkout {
                 .peek()
                 .is_none_or(|&(name, change)| name != path || change.is_symlink())
         });
-        if self.observed.len() < 256 || super::object::failpoint_active() {
+        if self.observed.len() < 1024 || super::object::failpoint_active() {
             self.confirm_bindings(wt, bindings)?;
         } else {
             let entries: Vec<_> = bindings.collect();
