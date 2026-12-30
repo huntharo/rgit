@@ -1,0 +1,336 @@
+name: GHA clone benchmark
+
+on:
+  pull_request:
+    paths: [.github/workflows/gha-clone-benchmark.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            cache: test
+          - os: macos-15
+            cache: test-macos-shard
+          - os: windows-2025
+            cache: test-windows-shard
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-1.100.1-${{ matrix.cache }}
+          save-if: "false"
+      - run: cargo build --release --locked -p rgit-cli --bin rgit
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - run: "python -m pip install --only-binary=:all: psutil==7.2.2"
+      - name: Compare fresh HTTPS worktrees
+        shell: python {0}
+        env:
+          PYTHONUTF8: "1"
+          RUNNER_LABEL: ${{ matrix.os }}
+        run: |
+          import http.server
+          import json
+          import os
+          import platform
+          import shutil
+          import statistics
+          import subprocess
+          import tempfile
+          import threading
+          import time
+          from pathlib import Path
+
+          import psutil
+
+          root = Path(os.environ["RUNNER_TEMP"]).resolve()
+          out = Path("results")
+          out.mkdir(exist_ok=True)
+          win = os.name == "nt"
+          git = shutil.which("git")
+          rgit = str(Path("target/release/rgit" + (".exe" if win else "")).resolve())
+          bins = {"git": git, "rgit": rgit}
+          base = "https://github.com/"
+          v2 = ["-c", "protocol.version=2"]
+          cases = [
+              ("huntharo/rgit", "main", "full"),
+              ("huntharo/rgit", "main", "shallow"),
+              ("git/git", "master", "full"),
+              ("git/git", "master", "shallow"),
+              ("rust-lang/rust", "main", "shallow"),
+              ("rust-lang/rust", "main", "blobless-depth1"),
+              ("microsoft/vscode", "main", "shallow"),
+              ("microsoft/vscode", "main", "blobless"),
+              ("torvalds/linux", "master", "shallow"),
+          ]
+
+          def read(*args, cwd=root):
+              return subprocess.check_output(args, cwd=cwd, timeout=60, text=True).strip()
+
+          def machine():
+              if win:
+                  cpu = read("powershell", "-NoProfile", "-Command",
+                             "(Get-CimInstance Win32_Processor).Name")
+              elif platform.system() == "Darwin":
+                  cpu = read("sysctl", "-n", "machdep.cpu.brand_string")
+              else:
+                  cpu = next(line.split(":", 1)[1].strip() for line in
+                             Path("/proc/cpuinfo").read_text().splitlines()
+                             if line.startswith("model name"))
+              part = max((p for p in psutil.disk_partitions(all=True)
+                          if root.is_relative_to(Path(p.mountpoint))), key=lambda p: len(p.mountpoint))
+              return dict(label=os.environ["RUNNER_LABEL"], os=platform.platform(),
+                          arch=platform.machine(), cpu=cpu, physical=psutil.cpu_count(False),
+                          logical=psutil.cpu_count(), ram_GiB=round(psutil.virtual_memory().total / 2**30, 2),
+                          filesystem=part.fstype, device=part.device,
+                          disk_GiB=round(shutil.disk_usage(root).total / 2**30, 2),
+                          git=read(git, "--version"), rgit=read(rgit, "--version"),
+                          rustc=read("rustc", "--version", cwd=Path.cwd()),
+                          source=read(git, "rev-parse", "HEAD", cwd=Path.cwd()))
+
+          class Receiver(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.server.seen.append([self.headers.get("X-Test"), self.headers.get("Git-Protocol")])
+                  self.send_response(404)
+                  self.end_headers()
+
+          def probe(d):
+              results = {}
+              def run(tool, name, *args):
+                  try:
+                      p = subprocess.run([bins[tool], *args], cwd=d, capture_output=True,
+                                         timeout=30, text=True, errors="replace")
+                      results[tool + " " + name] = [p.returncode, p.stdout.strip(), p.stderr.strip()]
+                  except Exception as e:
+                      results[tool + " " + name] = [None, "", str(e)]
+
+              with http.server.HTTPServer(("127.0.0.1", 0), Receiver) as server:
+                  threading.Thread(target=server.serve_forever, daemon=True).start()
+                  local = f"http://127.0.0.1:{server.server_port}/"
+                  key = "http." + base + ".extraheader"
+                  for tool in bins:
+                      run(tool, "version", "version")
+                      run(tool, "GitHub", "-c", key + "=X-Test: 1", "ls-remote", base+"huntharo/rgit", "HEAD")
+                      server.seen = []
+                      run(tool, "HTTP", *v2, "-c", f"http.{local}.extraheader=X-Test: 1",
+                          "ls-remote", local+"probe", "HEAD")
+                      results[tool+" direct headers"] = server.seen
+                  read(git, "init", "-b", "main", cwd=d)
+                  read(git, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                       "commit", "--allow-empty", "-m", "fixture", cwd=d)
+                  cfg = d.parent / (d.name + ".config")
+                  try:
+                      for k in (key, f"http.{local}.extraheader"):
+                          read(git, "config", "--file", str(cfg), k, "X-Test: 1", cwd=d)
+                      read(git, "config", "--local", f"includeIf.gitdir:{d.as_posix()}/.git.path",
+                           cfg.as_posix(), cwd=d)
+                      for tool in bins:
+                          run(tool, "checkout", "checkout", "--progress", "--force", "-B", "main", "HEAD")
+                          run(tool, "includeIf", "config", "--get", key)
+                          server.seen = []
+                          run(tool, "included HTTP", *v2, "ls-remote", local+"probe", "HEAD")
+                          results[tool+" included headers"] = server.seen
+                  finally:
+                      server.shutdown()
+                      cfg.unlink(missing_ok=True)
+              return results
+
+          def measure(cmd, cwd, limit=300):
+              # Sample the process tree concurrently. Include Git's transport and pack workers.
+              done = threading.Event()
+              peak = 0
+              def sample():
+                  nonlocal peak
+                  try:
+                      proc = psutil.Process(child.pid)
+                      while not done.is_set():
+                          rss = 0
+                          for p in [proc] + proc.children(recursive=True):
+                              try:
+                                  rss += p.memory_info().rss
+                              except psutil.Error:
+                                  pass
+                          peak = max(peak, rss)
+                          done.wait(0.025)
+                  except psutil.Error:
+                      pass
+
+              start = time.perf_counter()
+              child = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              worker = threading.Thread(target=sample)
+              worker.start()
+              timeout = False
+              try:
+                  stdout, stderr = child.communicate(timeout=limit)
+              except subprocess.TimeoutExpired:
+                  timeout = True
+                  try:
+                      for p in psutil.Process(child.pid).children(recursive=True):
+                          try:
+                              p.kill()
+                          except psutil.Error:
+                              pass
+                  except psutil.Error:
+                      pass
+                  child.kill()
+                  stdout, stderr = child.communicate(timeout=15)
+              finally:
+                  elapsed = time.perf_counter() - start
+                  done.set()
+                  worker.join()
+              return dict(args=cmd[1:], seconds=elapsed, peak_MiB=round(peak / 2**20, 2),
+                          timeout=timeout, code=child.returncode,
+                          stderr=stderr[-3000:].decode(errors="replace").strip(),
+                          stdout=stdout[-1000:].decode(errors="replace").strip())
+
+          def free():
+              return round(shutil.disk_usage(root).free / 2**30, 3)
+
+          def count_files(d):
+              def fail(error):
+                  raise error
+              count = 0
+              for path, dirs, files in os.walk(d, onerror=fail):
+                  if path == str(d):
+                      dirs.remove(".git")
+                  count += len(files) + sum(os.path.islink(os.path.join(path, n)) for n in dirs)
+              return count
+
+          def trial(repo, branch, mode, tool, pair):
+              phases = {}
+              row = dict(repo=repo, mode=mode, tool=tool, pair=pair, phases=phases,
+                         free_before_GiB=free(), error=None)
+              try:
+                  if row["free_before_GiB"] < 4:
+                      raise RuntimeError("less than 4 GiB free")
+                  with tempfile.TemporaryDirectory(dir=root) as tmp:
+                      d = Path(tmp) / "w"
+                      url = base + repo
+                      ref = "refs/remotes/origin/" + branch
+                      if mode == "shallow":
+                          steps = [
+                              ("init", Path(tmp), ["init", "w"]),
+                              ("remote", d, ["remote", "add", "origin", url]),
+                              ("fetch", d, [*v2, "fetch", "--no-tags", "--prune", "--no-recurse-submodules",
+                                            "--depth=1", "origin", f"+refs/heads/{branch}:{ref}"]),
+                              ("checkout", d, ["checkout", "--force", "-B", branch, ref]),
+                          ]
+                      else:
+                          flags = [] if mode == "full" else ["--filter=blob:none"]
+                          if mode == "blobless-depth1":
+                              flags.append("--depth=1")
+                          steps = [("clone", Path(tmp), [*v2, "clone", *flags, url, "w"])]
+                      start = time.perf_counter()
+                      for name, cwd, args in steps:
+                          result = phases[name] = measure([bins[tool], *args], cwd)
+                          row["total_s"] = time.perf_counter() - start
+                          row["peak_MiB"] = max(p["peak_MiB"] for p in phases.values())
+                          if result["timeout"] or result["code"]:
+                              reason = "timeout" if result["timeout"] else f'exit {result["code"]}'
+                              raise RuntimeError(f'{name} {reason}: {result["stderr"] or result["stdout"]}')
+                      row["free_with_tree_GiB"] = free()
+                      row["head"], row["tree"] = read(git, "rev-parse", "HEAD", "HEAD^{tree}", cwd=d).splitlines()
+                      row["files"] = count_files(d)
+                      row["shallow"] = (d / ".git/shallow").is_file()
+                      row["promisor_packs"] = len(list((d / ".git/objects/pack").glob("*.promisor")))
+              except Exception as e:
+                  row["error"] = str(e)
+              row["free_after_GiB"] = free()
+              return row
+
+          def summary(data):
+              host = data["host"]
+              lines = [f'## {host["label"]} clone benchmark', "",
+                       " · ".join(f"{k}={v}" for k, v in host.items()), "",
+                       "Medians in seconds across successful runs. Peak MiB is the maximum sampled",
+                       "process-tree RSS (25 ms interval, shared pages can count twice).",
+                       "Pairs run Git first then rgit first. Parity compares HEAD, tree and file count within each pair.",
+                       "", "|Repository|Case|Tool|OK|Fetch|Checkout|Total|Peak MiB|Files|Pair parity|",
+                       "|---|---|---|---:|---:|---:|---:|---:|---:|---|"]
+              for repo, _, mode in cases:
+                  batch = [r for r in data["runs"] if (r["repo"], r["mode"]) == (repo, mode)]
+                  if not batch:
+                      continue
+                  for tool in bins:
+                      good = [r for r in batch if r["tool"] == tool and not r["error"]]
+                      def median(f):
+                          return f"{statistics.median(map(f, good)):.3f}" if good else "—"
+                      def phase(k):
+                          return median(lambda r: r["phases"][k]["seconds"]) if mode == "shallow" else "—"
+                      peak = max((r["peak_MiB"] for r in good), default="—")
+                      counts = ", ".join(sorted({str(r["files"]) for r in good}))
+                      parity = ", ".join(r["parity"] for r in batch if r["tool"] == tool)
+                      lines.append(f'|{repo}|{mode}|{tool}|{len(good)}/2|{phase("fetch")}|{phase("checkout")}|'
+                                   f' {median(lambda r: r["total_s"])}|{peak}|{counts}|{parity}|')
+              lines += ["", "### Compatibility probes", "",
+                        "Exit code, stdout and stderr. The loopback receiver returns 404 by design.",
+                        "Header pairs show X-Test and Git-Protocol. An empty list means no request arrived.",
+                        "~~~json", json.dumps(data["probes"], indent=2), "~~~", ""]
+              for r in data["runs"]:
+                  if r["error"]:
+                      lines += [f'{r["repo"]} {r["mode"]} {r["tool"]} pair {r["pair"]} '
+                                f'after {r.get("total_s",0):.3f}s', "~~~", r["error"], "~~~"]
+              return "\n".join(lines)+"\n"
+
+          def main():
+              data = dict(host=machine(), probes={}, runs=[])
+              print(data["host"], flush=True)
+              try:
+                  with tempfile.TemporaryDirectory(dir=root) as tmp:
+                      data["probes"] = probe(Path(tmp))
+              except Exception as e:
+                  data["probes"]["error"] = repr(e)
+              print(data["probes"], flush=True)
+              def save():
+                  (out/"benchmark.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+                  (out/"benchmark.md").write_text(summary(data), encoding="utf-8")
+              save()
+              for repo, branch, mode in cases:
+                  for pair, order in enumerate([("git", "rgit"), ("rgit", "git")], 1):
+                      rows = []
+                      for tool in order:
+                          print(repo, mode, pair, tool, "free GiB", free(), flush=True)
+                          r = trial(repo, branch, mode, tool, pair)
+                          r["parity"] = "pending"
+                          rows.append(r)
+                          data["runs"].append(r)
+                          print(json.dumps(r), flush=True)
+                          save()
+                      if any(r["error"] for r in rows):
+                          parity = "incomplete"
+                      else:
+                          diff = [k for k in ("head", "tree", "files") if rows[0][k] != rows[1][k]]
+                          parity = "different " + ", ".join(diff) if diff else "match"
+                      for r in rows:
+                          r["parity"] = parity
+                      save()
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
+                  report.write(summary(data))
+
+          if __name__ == "__main__":
+              main()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: gha-clone-benchmark-${{ matrix.os }}
+          path: results/
+          if-no-files-found: error
