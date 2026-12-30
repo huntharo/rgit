@@ -181,7 +181,7 @@ fn cli_clean_status_checkout_write_tree_and_merge_tree_parity() -> Result {
         let root = dir.path();
         init_repo(root, hash)?;
 
-        for i in 0..80 {
+        for i in 0..320 {
             fs::write(root.join(format!("flat_{i:03}.txt")), format!("v1 {i}\n"))?;
         }
         fs::create_dir_all(root.join("dir/sub"))?;
@@ -191,7 +191,7 @@ fn cli_clean_status_checkout_write_tree_and_merge_tree_parity() -> Result {
         git(root, &["branch", "v1"])?;
 
         git(root, &["checkout", "-qb", "v2"])?;
-        for i in 0..20 {
+        for i in 0..300 {
             fs::write(root.join(format!("flat_{i:03}.txt")), format!("v2 {i}\n"))?;
         }
         fs::write(root.join("added_v2.txt"), b"v2\n")?;
@@ -210,6 +210,28 @@ fn cli_clean_status_checkout_write_tree_and_merge_tree_parity() -> Result {
         assert!(mt_r.status.success(), "{hash}: {mt_r:?}");
         assert_eq!(mt_r.stdout, mt_g.stdout, "{hash}: merge-tree mismatch");
 
+        let missing = String::from_utf8(git(root, &["rev-parse", "v2:flat_280.txt"])?.stdout)?;
+        let oid = missing.trim();
+        let blob = root.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        let saved = root.join(".git/saved-blob");
+        let index = fs::read(root.join(".git/index"))?;
+        fs::rename(&blob, &saved)?;
+        assert!(!rgit(root, &["checkout", "-q", "v2"])?.status.success());
+        assert_eq!(index, fs::read(root.join(".git/index"))?);
+        assert_eq!(
+            git(root, &["symbolic-ref", "HEAD"])?.stdout,
+            b"refs/heads/v3\n"
+        );
+        fs::rename(&saved, &blob)?;
+        assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+
+        fs::rename(&blob, &saved)?;
+        let mt = rgit(root, &mt_args)?;
+        assert!(
+            !mt.status.success(),
+            "missing winning blob accepted: {mt:?}"
+        );
+        fs::rename(&saved, &blob)?;
         // `checkout v2` via rgit -> clean worktree matching v2.
         let co = rgit(root, &["checkout", "-q", "v2"])?;
         assert!(co.status.success(), "{hash}: {co:?}");
@@ -237,6 +259,123 @@ fn cli_clean_status_checkout_write_tree_and_merge_tree_parity() -> Result {
         let wt_r = rgit(root, &["write-tree"])?;
         assert!(wt_r.status.success(), "{hash}: {wt_r:?}");
         assert_eq!(wt_r.stdout, wt_g.stdout, "{hash}: write-tree mismatch");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_keeps_obstructed_prefix_and_live_hardlink() -> Result {
+    for prefix in [true, false] {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        init_repo(root, "sha1")?;
+        fs::create_dir(root.join("dir"))?;
+        fs::write(root.join("dir/file"), "original")?;
+        git(root, &["add", "."])?;
+        fs::write(root.join("replacement"), "local")?;
+        let saved = if prefix {
+            fs::remove_dir_all(root.join("dir"))?;
+            fs::rename(root.join("replacement"), root.join("dir"))?;
+            "dir"
+        } else {
+            fs::rename(root.join("replacement"), root.join("dir/file"))?;
+            fs::hard_link(root.join("dir/file"), root.join("alias"))?;
+            "alias"
+        };
+        for flag in ["-nd", "-fd"] {
+            let out = rgit(root, &["clean", flag])?;
+            assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+            assert_eq!(fs::read(root.join(saved))?, b"local");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn equal_changed_subtrees_can_hide_rename_delete() -> Result {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    init_repo(root, "sha1")?;
+    fs::create_dir(root.join("d"))?;
+    fs::write(root.join("d/f"), "move")?;
+    fs::write(root.join("d/keep"), "keep")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    git(root, &["checkout", "-qb", "left"])?;
+    fs::create_dir(root.join("e"))?;
+    git(root, &["mv", "d/f", "e/f"])?;
+    git(root, &["commit", "-qm", "rename"])?;
+    git(root, &["checkout", "-q", "main"])?;
+    git(root, &["rm", "d/f"])?;
+    git(root, &["commit", "-qm", "delete"])?;
+    let args = ["merge-tree", "--write-tree", "left", "main"];
+    let expected = git_command(root).args(args).output()?;
+    let actual = rgit(root, &args)?;
+    assert_eq!(expected.status.code(), Some(1));
+    assert_eq!(actual.status.code(), Some(1), "{actual:?}");
+    assert_eq!(
+        actual.stdout.split(|b| *b == b'\n').next(),
+        expected.stdout.split(|b| *b == b'\n').next()
+    );
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn interrupted_prefix_move_requires_abort_and_preserves_topic() -> Result {
+    for later in [false, true] {
+        for cut in [
+            "integration.before-prefix-move",
+            "integration.after-prefix-move",
+        ] {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            init_repo(root, "sha1")?;
+            fs::create_dir(root.join("drivers"))?;
+            fs::write(root.join("drivers/a"), "base")?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", "base"])?;
+            git(root, &["checkout", "-qb", "onto"])?;
+            git(root, &["mv", "drivers", "pilots"])?;
+            git(root, &["commit", "-qm", "rename"])?;
+            git(root, &["checkout", "-q", "main"])?;
+            if later {
+                fs::write(root.join("drivers/a"), "edit")?;
+                git(root, &["commit", "-qam", "edit"])?;
+            }
+            fs::write(root.join("drivers/new"), "local")?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", "add"])?;
+            let tip = git(root, &["rev-parse", "main"])?.stdout;
+            let index = git(root, &["ls-files", "--stage"])?.stdout;
+            let crash = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+                .current_dir(root)
+                .args(["rebase", "--merge", "onto"])
+                .env("RGIT_FAILPOINT", cut)
+                .output()?;
+            assert!(
+                !crash.status.success() && crash.status.code() != Some(1),
+                "{cut} {crash:?}"
+            );
+            assert!(root.join(".git/rgit-integration").exists());
+            // The fixture's single writer is dead. Simulate operator cleanup
+            // of its own stale Git index lock before opening a fresh process.
+            fs::remove_file(root.join(".git/index.lock"))?;
+            let cont = rgit(root, &["rebase", "--continue"])?;
+            assert_eq!(cont.status.code(), Some(128), "{cont:?}");
+            assert!(
+                String::from_utf8_lossy(&cont.stderr).contains("--abort"),
+                "{cont:?}"
+            );
+            assert_eq!(tip, git(root, &["rev-parse", "main"])?.stdout);
+            let abort = rgit(root, &["rebase", "--abort"])?;
+            assert!(abort.status.success(), "{abort:?}");
+            assert_eq!(tip, git(root, &["rev-parse", "HEAD"])?.stdout);
+            assert_eq!(index, git(root, &["ls-files", "--stage"])?.stdout);
+            assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+            assert_eq!(fs::read(root.join("drivers/new"))?, b"local");
+        }
     }
     Ok(())
 }

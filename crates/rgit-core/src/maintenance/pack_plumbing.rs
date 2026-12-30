@@ -1287,8 +1287,8 @@ impl Repository {
     /// Unified single-session sparse range packer for `pack-objects --revs`
     /// with negative roots (both unfiltered and `--filter=blob:none`).
     ///
-    /// Returns `Ok(None)` to fall back to `list_pack_ids` when commit
-    /// timestamps are non-monotonic without a commit-graph.
+    /// Returns `Ok(None)` when graph ranks are disabled, incomplete or
+    /// disagree with a root commit. The ordinary listing then selects IDs.
     #[allow(clippy::too_many_arguments)]
     fn pack_sparse_range(
         &self,
@@ -1306,6 +1306,10 @@ impl Repository {
         let omit_blobs = matches!(options.filter, Some(ObjectFilter::BlobNone));
         let db = self.inner.object_database()?;
         let mut read = ReadSession::new(&db);
+        if self.config_bool("core.commitgraph")? == Some(false) {
+            return Ok(None);
+        }
+        read.pin_batch_catalog();
         let mut batch_ctx = store::odb::BatchPackContext::new();
         let objects_anchor = self.common_anchor()?.sub(b"objects")?;
         let graph = store::commit_graph::WalkGraph::open_query(&objects_anchor, hash, &[])?;
@@ -1390,11 +1394,8 @@ impl Repository {
             g.check_query()?;
         }
 
-        // Priority-queue commit range walk. When `WalkGraph` covers all commit
-        // roots, walk directly in commit-graph ordinal space (`pos: usize`) to
-        // avoid re-searching the OID table for every parent commit; otherwise
-        // walk ODB commits and fall back to `list_pack_ids` on timestamp
-        // inversions.
+        // Only topological ranks prove that no outstanding negative tip
+        // can reach a popped positive. Timestamps alone cannot prove that.
         let graph_roots = graph.as_ref().and_then(|g| {
             let mut neg_pos = Vec::with_capacity(neg_commit_roots.len());
             for &oid in &neg_commit_roots {
@@ -1409,6 +1410,22 @@ impl Repository {
 
         let mut positive_commits: Vec<Oid> = Vec::new();
         if let Some((g, neg_pos, pos_pos)) = graph_roots {
+            for &p in neg_pos.iter().chain(&pos_pos) {
+                let object = read.read_arc(g.id(p))?;
+                if object.kind != ObjectKind::Commit {
+                    return Ok(None);
+                }
+                let commit = crate::log_show::Commit::parse(&object.data, hash)?;
+                if commit.tree.oid() != g.tree(p)?
+                    || !commit
+                        .parents
+                        .iter()
+                        .map(|id| id.oid())
+                        .eq(g.parents(p).iter().map(|&q| g.id(q)))
+                {
+                    return Ok(None);
+                }
+            }
             let mut state: HashMap<u32, u8> = HashMap::new();
             let mut heap: BinaryHeap<(u64, bool, u32)> = BinaryHeap::new();
             let mut pos_in_heap = 0usize;
@@ -1484,124 +1501,7 @@ impl Repository {
             }
             g.check_query()?;
         } else {
-            struct CommitMeta {
-                tree: Oid,
-                parents: Vec<Oid>,
-                key: u64,
-            }
-            let mut nodes: HashMap<ObjectId, CommitMeta> = HashMap::new();
-            let load_commit = |oid: Oid,
-                               nodes: &mut HashMap<ObjectId, CommitMeta>,
-                               read: &mut ReadSession<&ObjectDatabase>|
-             -> Result<u64, Error> {
-                let id_key: ObjectId = oid.into();
-                if let Some(m) = nodes.get(&id_key) {
-                    return Ok(m.key);
-                }
-                let obj = read.read_arc(oid)?;
-                if obj.kind != ObjectKind::Commit {
-                    return Err(store::Error::UnexpectedKind {
-                        expected: ObjectKind::Commit,
-                        actual: obj.kind,
-                    }
-                    .into());
-                }
-                store::count_work(|w| w.odb_frontier_visits += 1);
-                let commit = crate::log_show::Commit::parse(&obj.data, hash)?;
-                let key = commit.committer.seconds.max(0) as u64;
-                let tree = commit.tree.oid();
-                let parents: Vec<Oid> = commit.parents.into_iter().map(|p| p.oid()).collect();
-                nodes.insert(id_key, CommitMeta { tree, parents, key });
-                Ok(key)
-            };
-
-            let mut commit_state: HashMap<ObjectId, u8> = HashMap::new();
-            let mut heap: BinaryHeap<(u64, bool, Oid)> = BinaryHeap::new();
-            let mut pos_in_heap = 0usize;
-
-            for &oid in &neg_commit_roots {
-                let key = load_commit(oid, &mut nodes, &mut read)?;
-                if commit_state.insert(oid.into(), 2).is_none() {
-                    heap.push((key, true, oid));
-                }
-            }
-            for &oid in &pos_commit_roots {
-                if commit_state.contains_key(&oid.into()) {
-                    continue;
-                }
-                let key = load_commit(oid, &mut nodes, &mut read)?;
-                commit_state.insert(oid.into(), 1);
-                pos_in_heap += 1;
-                heap.push((key, false, oid));
-            }
-
-            let mut expanded_pos: Vec<Oid> = Vec::new();
-            while pos_in_heap > 0
-                && let Some((key, is_neg_entry, oid)) = heap.pop()
-            {
-                let cur = commit_state.get(&oid.into()).copied().unwrap_or(0);
-                if !is_neg_entry {
-                    if cur != 1 {
-                        continue;
-                    }
-                    pos_in_heap -= 1;
-                    expanded_pos.push(oid);
-                } else if cur != 2 {
-                    continue;
-                }
-                let parents = nodes[&ObjectId::from(oid)].parents.clone();
-                for p in parents {
-                    let p_key = load_commit(p, &mut nodes, &mut read)?;
-                    if p_key >= key {
-                        // Non-strictly-decreasing timestamps without commit-graph:
-                        // fall back to full rev_list semantics.
-                        return Ok(None);
-                    }
-                    let pk: ObjectId = p.into();
-                    if cur == 2 {
-                        match commit_state.get(&pk).copied() {
-                            Some(2) => {}
-                            Some(1) => {
-                                commit_state.insert(pk, 2);
-                                pos_in_heap -= 1;
-                                heap.push((p_key, true, p));
-                            }
-                            _ => {
-                                commit_state.insert(pk, 2);
-                                heap.push((p_key, true, p));
-                            }
-                        }
-                    } else if let std::collections::hash_map::Entry::Vacant(entry) =
-                        commit_state.entry(pk)
-                    {
-                        entry.insert(1);
-                        pos_in_heap += 1;
-                        heap.push((p_key, false, p));
-                    }
-                }
-            }
-
-            positive_commits.reserve(expanded_pos.len());
-            for oid in expanded_pos {
-                if commit_state.get(&oid.into()) == Some(&1) {
-                    let meta = &nodes[&ObjectId::from(oid)];
-                    positive_commits.push(oid);
-                    pos_trees.push(meta.tree);
-                    for &p in &meta.parents {
-                        let pk: ObjectId = p.into();
-                        if commit_state.get(&pk) == Some(&2)
-                            && let Some(pm) = nodes.get(&pk)
-                        {
-                            neg_trees.push(pm.tree);
-                        }
-                    }
-                }
-            }
-            for &oid in &neg_commit_roots {
-                if let Some(meta) = nodes.get(&oid.into()) {
-                    neg_trees.push(meta.tree);
-                }
-            }
+            return Ok(None);
         }
 
         // Step B: Walk excluded (boundary + negative) trees level-by-level.
@@ -1616,7 +1516,7 @@ impl Repository {
         }
         while !frontier.is_empty() {
             frontier.sort_unstable();
-            let hits = read.batch_lookup_packed(&mut batch_ctx, &frontier, false)?;
+            let hits = read.batch_lookup_packed(&mut batch_ctx, &frontier, true)?;
             let mut packed_batch = Vec::with_capacity(frontier.len());
             let mut next_frontier = Vec::new();
             for (oid, hit) in frontier.into_iter().zip(hits) {
@@ -1680,7 +1580,8 @@ impl Repository {
             && !options.delta_islands
             && options.depth != Some(0)
             && options.window != Some(0);
-        let capture_budget = 64 * 1024 * 1024usize;
+        let capture_budget =
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(64 * 1024 * 1024));
         let mut included_trees: HashSet<ObjectId> = HashSet::new();
         let mut included_blobs: HashSet<ObjectId> = pos_blobs
             .into_iter()
@@ -1703,7 +1604,7 @@ impl Repository {
         }
         while !pos_frontier.is_empty() {
             pos_frontier.sort_unstable();
-            let hits = read.batch_lookup_packed(&mut batch_ctx, &pos_frontier, reuse_deltas)?;
+            let hits = read.batch_lookup_packed(&mut batch_ctx, &pos_frontier, true)?;
             let mut packed_batch = Vec::with_capacity(pos_frontier.len());
             let mut next_frontier = Vec::new();
             for (oid, hit) in pos_frontier.into_iter().zip(hits) {
@@ -1744,7 +1645,7 @@ impl Repository {
                     compression,
                     reuse_deltas,
                     excluded_offsets: std::sync::Arc::clone(&excluded_offsets),
-                    budget_bytes: capture_budget,
+                    budget_bytes: capture_budget.clone(),
                 };
                 let res = read.batch_resolve_packed(
                     &mut batch_ctx,
@@ -1787,7 +1688,7 @@ impl Repository {
         other_oids.sort_unstable();
         other_oids.dedup();
         if !other_oids.is_empty() {
-            let hits = read.batch_lookup_packed(&mut batch_ctx, &other_oids, reuse_deltas)?;
+            let hits = read.batch_lookup_packed(&mut batch_ctx, &other_oids, true)?;
             let mut packed_batch = Vec::with_capacity(other_oids.len());
             for (oid, hit) in other_oids.into_iter().zip(hits) {
                 if let Some((slot, entry)) = hit {
@@ -1802,7 +1703,7 @@ impl Repository {
                     compression,
                     reuse_deltas,
                     excluded_offsets: std::sync::Arc::clone(&excluded_offsets),
-                    budget_bytes: capture_budget,
+                    budget_bytes: capture_budget.clone(),
                 };
                 let res = read.batch_resolve_packed(
                     &mut batch_ctx,
@@ -1816,6 +1717,7 @@ impl Repository {
         }
 
         let total_count = captured.len() + loose_ids.len();
+        read.check_batch_density(total_count)?;
         if total_count > MAX_PACK_OBJECTS {
             return Err(store::Error::Limit("pack object count").into());
         }
@@ -1851,7 +1753,7 @@ impl Repository {
                 compression,
                 reuse_deltas: false,
                 excluded_offsets: std::sync::Arc::clone(&excluded_offsets),
-                budget_bytes: capture_budget,
+                budget_bytes: capture_budget.clone(),
             };
             let res =
                 read.batch_resolve_packed(&mut batch_ctx, &cut_items, false, false, Some(cfg))?;
@@ -2082,7 +1984,8 @@ impl Repository {
         // When an existing standalone MIDX already covers the exact on-disk
         // pack inventory (with matching preferred pack and fresh bitmap when
         // requested) and no incremental chain awaits retirement, skip
-        // re-scanning all packs and rewriting identical metadata.
+        // inflating records and rewriting identical metadata. Verify the
+        // pack and index checksums even when reusing the bitmap.
         let failpoint_active = {
             #[cfg(feature = "failpoints")]
             {
@@ -2094,6 +1997,7 @@ impl Repository {
             }
         };
         if !failpoint_active
+            && want_bitmap
             && has_midx
             && (!has_midx_dir || !has_midx_chain(&pack)?)
             && let Some(result) =
@@ -3124,12 +3028,24 @@ fn try_reuse_existing_midx(
             }
             Some(index)
         }
-        None => None,
+        None => {
+            let files = pack_files(pack)?;
+            on_disk_idxs
+                .iter()
+                .min_by_key(|name| {
+                    let data = [&name[..name.len() - 4], b".pack"].concat();
+                    (files.get(&data).map(|meta| meta.mtime), *name)
+                })
+                .cloned()
+        }
     };
     let raw = match midx::read(pack, MIDX, storage.hash, store::odb::PACK_INDEX_LIMIT) {
         Ok(Some(raw)) => raw,
         Ok(None) | Err(_) => return Ok(None),
     };
+    if raw.get(4) != Some(&1) {
+        return Ok(None);
+    }
     let Ok(existing) = midx::Midx::parse(storage.hash, raw, 96) else {
         return Ok(None);
     };
@@ -3137,11 +3053,6 @@ fn try_reuse_existing_midx(
     midx_packs.sort_unstable();
     if midx_packs != on_disk_idxs {
         return Ok(None);
-    }
-    for (pack_name, oid) in &pack_oids {
-        if store::pack::check_pack_trailer(pack, pack_name, *oid).is_err() {
-            return Ok(None);
-        }
     }
     if let Some(ref preferred) = requested_preferred
         && existing.preferred_pack_name().ok().flatten() != Some(preferred.as_slice())
@@ -3161,7 +3072,12 @@ fn try_reuse_existing_midx(
             id,
             &roots,
         ) {
-            Ok(true) => Ok(Some(true)),
+            Ok(true) => {
+                for (name, expected) in pack_oids {
+                    store::pack::verify_pair(pack, &name, expected)?;
+                }
+                Ok(Some(true))
+            }
             Ok(false) | Err(_) => Ok(None),
         }
     } else {

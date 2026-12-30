@@ -385,9 +385,9 @@ impl<W: Write> PackWriter<W> {
         data_offset: usize,
         base: Option<(Oid, u64, u8)>,
     ) -> Result<Option<(u64, u32, u8)>, Error> {
-        crate::store::count_work(|work| work.packed_objects += 1);
         let start = self.offset;
         if matches!(kind, Kind::Object(_)) {
+            crate::store::count_work(|work| work.packed_objects += 1);
             let crc = self.emit_parts(&[], raw_bytes)?;
             self.planned_entries.push((id, start, crc));
             return Ok(Some((start, crc, 0)));
@@ -396,6 +396,7 @@ impl<W: Write> PackWriter<W> {
         else {
             return Ok(None);
         };
+        crate::store::count_work(|work| work.packed_objects += 1);
         let crc = if matches!(kind, Kind::Reference(_))
             || self.offset_deltas
                 && matches!(kind, Kind::Offset(source) if source_offset - source == self.offset - base_offset)

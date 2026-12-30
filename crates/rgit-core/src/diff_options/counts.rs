@@ -58,9 +58,12 @@ mod tests {
                 .rev()
                 .flat_map(|i| format!("{i}\n").into_bytes())
                 .collect();
+            let start = super::super::alignment::alignment_work();
             let Some((ins, del)) = counts(&a, &b) else {
                 panic!("counts returned None for n={n}");
             };
+            let work = super::super::alignment::alignment_work() - start;
+            assert!(work > 0 && work <= 2048 * n, "{n}: {work}");
             assert!(ins == n || ins == n - 1);
             assert!(del == n || del == n - 1);
         }

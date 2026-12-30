@@ -3,8 +3,8 @@
 //!   growing pack counts, sound idempotent reuse, staleness/corruption
 //!   invalidation, and SHA-1 + SHA-256 C Git interop.
 //! - `W15-P8` (`p5315`): `pack-objects --revs --filter=blob:none` sparse-range
-//!   `n/2n/4n` scaling (flat with unrelated store size, zero blob reads, zero
-//!   full-pack verifies) and exact SHA-1 + SHA-256 C Git parity.
+//!   `n/2n/4n` scaling (flat with unrelated store size, zero blob reads, one
+//!   checksum for small non-positional packs) and exact SHA-1 + SHA-256 C Git parity.
 
 use crate::common::{Result, git, git_command};
 use rgit_core::{
@@ -195,7 +195,7 @@ fn w15_p3_midx_write_bitmap_scaling_and_idempotent_reuse() -> Result {
             )?;
             assert_eq!(count_plain, count_bitmap, "{hash}/{n_packs}");
 
-            // Sound idempotent re-run: zero full pack verifies and zero record inflations.
+            // Sound idempotent re-run: verify checksums without inflating records.
             store::reset_hotpath_counters();
             let reused = repo.write_multi_pack_index_with(&MidxWriteOptions {
                 bitmap: true,
@@ -207,8 +207,8 @@ fn w15_p3_midx_write_bitmap_scaling_and_idempotent_reuse() -> Result {
             );
             let reuse_work = store::hotpath_counters();
             assert_eq!(
-                reuse_work.pack_verifies, 0,
-                "{hash}/{n_packs}: idempotent reuse should not re-verify packs: {reuse_work:?}"
+                reuse_work.pack_verifies, n_packs,
+                "{hash}/{n_packs}: reuse checks each pack checksum: {reuse_work:?}"
             );
             assert_eq!(
                 reuse_work.pack_record_reads, 0,
@@ -251,19 +251,50 @@ fn w15_p3_midx_write_bitmap_scaling_and_idempotent_reuse() -> Result {
                     })
                     .collect();
                 idxs.sort();
-                let alt_preferred = idxs.last().ok_or("missing idx")?.clone();
+                let preferred = |raw: &[u8]| -> Result<String> {
+                    let mut table = raw[12..].as_chunks::<12>().0.iter().take(raw[6] as usize);
+                    let row = table.find(|r| &r[..4] == b"BTMP").ok_or("missing BTMP")?;
+                    let start = u64::from_be_bytes(row[4..].try_into()?) as usize;
+                    let i = raw[start..]
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .take(idxs.len())
+                        .position(|r| r[..4] == [0; 4] && r[4..] != [0; 4])
+                        .ok_or("missing preferred range")?;
+                    Ok(idxs[i].clone())
+                };
+                let midx = pack_dir.join("multi-pack-index");
+                let default_name = preferred(&fs::read(&midx)?)?;
+                let alt_preferred = idxs
+                    .iter()
+                    .find(|name| **name != default_name)
+                    .ok_or("missing idx")?
+                    .clone();
                 store::reset_hotpath_counters();
                 assert!(repo.write_multi_pack_index_with(&MidxWriteOptions {
                     bitmap: true,
                     preferred_pack: Some(alt_preferred.as_bytes().to_vec()),
                 })?);
+                assert_eq!(preferred(&fs::read(&midx)?)?, alt_preferred);
                 // Re-running with the same preferred pack hits the idempotent path.
                 store::reset_hotpath_counters();
                 assert!(repo.write_multi_pack_index_with(&MidxWriteOptions {
                     bitmap: true,
                     preferred_pack: Some(alt_preferred.as_bytes().to_vec()),
                 })?);
-                assert_eq!(store::hotpath_counters().pack_verifies, 0, "{hash}");
+                assert_eq!(store::hotpath_counters().pack_record_reads, 0, "{hash}");
+                repo.write_multi_pack_index_with(&MidxWriteOptions {
+                    bitmap: true,
+                    ..Default::default()
+                })?;
+                assert_eq!(preferred(&fs::read(&midx)?)?, default_name);
+                repo.write_multi_pack_index_with(&MidxWriteOptions::default())?;
+                assert_eq!(fs::read(&midx)?[4], 2);
+                repo.write_multi_pack_index_with(&MidxWriteOptions {
+                    bitmap: true,
+                    ..Default::default()
+                })?;
                 git(root, &["multi-pack-index", "verify"])?;
                 git(root, &["rev-list", "--test-bitmap", "HEAD"])?;
 
@@ -294,11 +325,13 @@ fn w15_p3_midx_write_bitmap_scaling_and_idempotent_reuse() -> Result {
                 git(root, &["rev-list", "--test-bitmap", "refs/heads/side"])?;
 
                 // 4. Corrupting the .bitmap file invalidates reuse and rebuilds cleanly.
-                let bitmap_path = fs::read_dir(&pack_dir)?
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .find(|p| p.extension().is_some_and(|ext| ext == "bitmap"))
-                    .ok_or("missing bitmap file")?;
+                let raw = fs::read(&midx)?;
+                let width = if hash == "sha1" { 20 } else { 32 };
+                let hex: String = raw[raw.len() - width..]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let bitmap_path = pack_dir.join(format!("multi-pack-index-{hex}.bitmap"));
                 let mut bm_bytes = fs::read(&bitmap_path)?;
                 let last = bm_bytes.len() - 1;
                 bm_bytes[last] ^= 0xFF;
@@ -323,6 +356,29 @@ fn w15_p3_midx_write_bitmap_scaling_and_idempotent_reuse() -> Result {
                     .ok_or("missing pack file")?;
                 let mut pack_bytes = fs::read(&pack_path)?;
                 let plen = pack_bytes.len();
+                let idx = pack_path.with_extension("idx");
+                let bytes = fs::read(&idx)?;
+                fs::remove_file(&idx)?;
+                fs::write(&idx, &bytes[..8])?;
+                assert!(
+                    repo.write_multi_pack_index_with(&MidxWriteOptions {
+                        bitmap: true,
+                        ..Default::default()
+                    })
+                    .is_err()
+                );
+                fs::write(idx, bytes)?;
+                pack_bytes[14] ^= 1;
+                fs::remove_file(&pack_path)?;
+                fs::write(&pack_path, &pack_bytes)?;
+                assert!(
+                    repo.write_multi_pack_index_with(&MidxWriteOptions {
+                        bitmap: true,
+                        ..Default::default()
+                    })
+                    .is_err()
+                );
+                pack_bytes[14] ^= 1;
                 pack_bytes[plen - 1] ^= 0x01;
                 fs::remove_file(&pack_path)?;
                 fs::write(&pack_path, &pack_bytes)?;
@@ -462,8 +518,8 @@ fn w15_p8_pack_objects_sparse_range_blob_none_scaling_and_parity() -> Result {
             )?;
             let work = store::hotpath_counters();
             assert_eq!(
-                work.pack_verifies, 0,
-                "{hash}/{base_commits}: sparse range must not full-verify pack: {work:?}"
+                work.pack_verifies, 1,
+                "{hash}/{base_commits}: small resident index must verify its source pack: {work:?}"
             );
             assert_eq!(
                 work.odb_blob_reads, 0,

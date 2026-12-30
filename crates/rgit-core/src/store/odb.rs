@@ -891,6 +891,7 @@ impl OdbSession<'_> {
 
 pub(crate) struct ReadSession<D> {
     verify_packs: bool,
+    pinned: bool,
     pub(crate) long_walk: bool,
     pub(crate) inspection: bool,
     connectivity: bool,
@@ -1334,6 +1335,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             db,
             catalog: None,
             verify_packs: false,
+            pinned: false,
             long_walk: false,
             inspection: false,
             connectivity: false,
@@ -2206,7 +2208,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
                 read(db, self.catalog.as_mut().and_then(Option::as_mut))
             })();
-            if matches!(result, Err(CatalogError::Unavailable(_))) {
+            if !self.pinned && matches!(result, Err(CatalogError::Unavailable(_))) {
                 // Repack can retire a discovered file before its lazy open.
                 // Restart the whole lookup so indexes, MIDX offsets, and
                 // delta slots are all from the same refreshed catalog.
@@ -3829,6 +3831,27 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(Some(reused))
     }
 
+    // Batch offsets and delta bases are scoped to one catalog generation.
+    // A disappearing unopened pack must fail the operation, never remap slots.
+    pub(crate) fn pin_batch_catalog(&mut self) {
+        self.pinned = true;
+    }
+
+    pub(crate) fn check_batch_density(&mut self, selected: usize) -> Result<(), Error> {
+        let stored = self.local_packed_count()?;
+        if let Some(Some(catalog)) = &mut self.catalog {
+            let dense = selected.saturating_mul(SPARSE_REUSE_RATIO) > stored;
+            for slot in 0..catalog.slots.len() {
+                if catalog.slots[slot].pack.is_some()
+                    && (dense || catalog.slots[slot].point.is_none())
+                {
+                    catalog.open_pack(slot).map_err(Error::from)?.verify()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Look up a sorted slice of OIDs against the local pack catalog without
     /// verifying whole packs. OIDs that also exist as loose objects are
     /// returned as `None` so callers prefer the loose copy.
@@ -4022,8 +4045,6 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let pack = catalog.open_pack(slot).map_err(Error::from)?;
             #[cfg(unix)]
             let parallel = slice.len() >= 192 && self.db.borrow().replacements.is_empty();
-            #[cfg(not(unix))]
-            let parallel = false;
             #[cfg(unix)]
             if parallel {
                 let workers = std::thread::available_parallelism()
@@ -4039,9 +4060,6 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         let chunks: Vec<&[(Oid, usize, pack::Entry)]> =
                             slice.chunks(chunk_len).collect();
                         let bg_count = chunks.len().saturating_sub(1);
-                        let per_worker_budget = capture
-                            .as_ref()
-                            .map_or(0, |c| (c.budget_bytes / chunks.len()).max(1024 * 1024));
                         let mut receivers = Vec::with_capacity(bg_count);
                         for (i, chunk) in chunks[..bg_count].iter().enumerate() {
                             let need_pack = ctx.pool.worker_slots[i] != Some(slot);
@@ -4059,7 +4077,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                                 compression: c.compression,
                                 reuse_deltas: c.reuse_deltas,
                                 excluded_offsets: Arc::clone(&c.excluded_offsets),
-                                budget_bytes: per_worker_budget,
+                                budget_bytes: Arc::clone(&c.budget_bytes),
                             });
                             let (reply, rx) = std::sync::mpsc::channel();
                             ctx.pool.senders[i]
@@ -4090,7 +4108,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                             compression: c.compression,
                             reuse_deltas: c.reuse_deltas,
                             excluded_offsets: Arc::clone(&c.excluded_offsets),
-                            budget_bytes: per_worker_budget,
+                            budget_bytes: Arc::clone(&c.budget_bytes),
                         });
                         let last = chunks.last().copied().unwrap_or(&[]);
                         let local_res = match ctx.main_pack.as_mut() {
@@ -6014,7 +6032,7 @@ pub(crate) struct CaptureConfig {
     pub(crate) compression: u8,
     pub(crate) reuse_deltas: bool,
     pub(crate) excluded_offsets: Arc<std::collections::HashSet<(usize, u64)>>,
-    pub(crate) budget_bytes: usize,
+    pub(crate) budget_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 pub(crate) enum CapturedPayload {
@@ -6171,7 +6189,6 @@ fn resolve_pack_chunk(
     let mut out = BatchResolveResult::default();
     let mut fallback = Vec::new();
     let mut raw_buf = Vec::new();
-    let mut used_bytes = 0usize;
 
     for &(oid, _, entry) in items {
         let can_capture_raw = capture.is_some_and(|c| c.reuse_deltas) && entry.has_crc();
@@ -6241,7 +6258,7 @@ fn resolve_pack_chunk(
             },
         );
         if let Some(cfg) = capture {
-            let payload = if used_bytes >= cfg.budget_bytes {
+            let payload = if cfg.budget_bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
                 CapturedPayload::Fallback
             } else if !cfg.reuse_deltas {
                 let (comp, comp_scratch) = state.compressor(cfg.compression);
@@ -6254,7 +6271,6 @@ fn resolve_pack_chunk(
                     comp_scratch,
                 )
                 .map_err(Error::Filesystem)?;
-                used_bytes = used_bytes.saturating_add(zlib_bytes.len());
                 CapturedPayload::Precompressed {
                     kind: object.kind,
                     raw_size: object.data.len(),
@@ -6264,16 +6280,13 @@ fn resolve_pack_chunk(
                 CapturedPayload::Fallback
             } else {
                 match kind {
-                    pack::Kind::Object(_) => {
-                        used_bytes = used_bytes.saturating_add(raw_buf.len());
-                        CapturedPayload::Raw {
-                            kind,
-                            raw_size,
-                            source_offset: entry.offset,
-                            raw_bytes: raw_buf.clone(),
-                            data_offset,
-                        }
-                    }
+                    pack::Kind::Object(_) => CapturedPayload::Raw {
+                        kind,
+                        raw_size,
+                        source_offset: entry.offset,
+                        raw_bytes: raw_buf.clone(),
+                        data_offset,
+                    },
                     pack::Kind::Offset(base_off) => {
                         if cfg.excluded_offsets.contains(&(slot, base_off)) {
                             let (comp, comp_scratch) = state.compressor(cfg.compression);
@@ -6286,14 +6299,12 @@ fn resolve_pack_chunk(
                                 comp_scratch,
                             )
                             .map_err(Error::Filesystem)?;
-                            used_bytes = used_bytes.saturating_add(zlib_bytes.len());
                             CapturedPayload::Precompressed {
                                 kind: object.kind,
                                 raw_size: object.data.len(),
                                 zlib_bytes,
                             }
                         } else {
-                            used_bytes = used_bytes.saturating_add(raw_buf.len());
                             CapturedPayload::Raw {
                                 kind,
                                 raw_size,
@@ -6305,6 +6316,23 @@ fn resolve_pack_chunk(
                     }
                     pack::Kind::Reference(_) => CapturedPayload::Fallback,
                 }
+            };
+            // All workers, tree levels and cut-delta passes share this limit.
+            // Count capacity rather than the compressed length.
+            let bytes = match &payload {
+                CapturedPayload::Raw { raw_bytes, .. } => raw_bytes.capacity(),
+                CapturedPayload::Precompressed { zlib_bytes, .. } => zlib_bytes.capacity(),
+                CapturedPayload::Fallback => 0,
+            };
+            use std::sync::atomic::Ordering::Relaxed;
+            let payload = if cfg
+                .budget_bytes
+                .try_update(Relaxed, Relaxed, |left| left.checked_sub(bytes))
+                .is_ok()
+            {
+                payload
+            } else {
+                CapturedPayload::Fallback
             };
             out.captured.push(CapturedPacked {
                 oid,

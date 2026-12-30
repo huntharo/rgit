@@ -1437,6 +1437,13 @@ impl Repository {
             if let Head::Branch(name) = &state.original_head {
                 history.local.require_unused(name, true)?;
             }
+            if matches!(state.phase, Phase::MovingPrefix(_))
+                && !matches!(action, HistoryAction::Abort)
+            {
+                return Err(Error::UnsupportedCapability(
+                    "interrupted rebase prefix; use --abort",
+                ));
+            }
             if let Some(previous) = state.rebase.detaching.take() {
                 let actual = history.local.head()?;
                 let detached = Head::Detached(state.current);
@@ -1542,6 +1549,12 @@ impl Repository {
                 if matches!(state.phase, Phase::Paused(_)) {
                     history.resume_pause(&mut state)?;
                 }
+                if kind == HistoryKind::Rebase && matches!(state.phase, Phase::Stopped(_)) {
+                    let unmerged = history.unmerged_paths()?;
+                    if !unmerged.is_empty() {
+                        return Ok(HistoryOutcome::Conflicted(unmerged));
+                    }
+                }
                 if matches!(state.phase, Phase::Stopped(_)) && state.unmarked_pick() {
                     history.stage_resolution(&mut state)?;
                 } else if matches!(state.phase, Phase::Stopped(_))
@@ -1589,7 +1602,7 @@ impl Repository {
         let start = match state.phase {
             Phase::Paused(_) | Phase::Ready => state.position,
             Phase::Stopped(_) => state.position + 1,
-            Phase::Publishing { .. } | Phase::Applying(_) => {
+            Phase::MovingPrefix(_) | Phase::Publishing { .. } | Phase::Applying(_) => {
                 return Err(Error::UnsupportedHistory("rebase step was interrupted"));
             }
         }
@@ -2840,7 +2853,7 @@ impl<'a> History<'a> {
         let result = match state.phase {
             Phase::Publishing { result, .. } => result,
             Phase::Ready if state.position == 1 => state.current,
-            Phase::Paused(_) => return Err(invalid()),
+            Phase::MovingPrefix(_) | Phase::Paused(_) => return Err(invalid()),
             Phase::Stopped(_) if forward => return Err(invalid()),
             Phase::Stopped(_) | Phase::Applying(_) | Phase::Ready => return Ok(()),
         };
@@ -3425,19 +3438,17 @@ impl<'a> History<'a> {
         if let Some(stop) = &fast_stop
             && cur_commit != active_tip
         {
-            // Record Publishing before advancing detached HEAD so any crash on
-            // either side of the ref move remains abortable under ADR-0003.
-            let pub_pos = (stop.pos - 1).max(1);
+            // The prefix is computed, but its checkout has not started.
+            // Either HEAD is valid for abort. Never advance the stopped pick.
             state.current = active_tip;
-            state.position = pub_pos;
-            state.rewrites = Some(rewrites[..pub_pos].to_vec());
-            state.phase = Phase::Publishing {
-                worktree: cur_tree,
-                result: cur_commit,
-            };
+            state.position = stop.pos;
+            state.rewrites = Some(rewrites[..stop.pos].to_vec());
+            state.phase = Phase::MovingPrefix(cur_commit);
             self.write_state(state)?;
             let next_head = Head::Detached(cur_commit);
+            failpoint("integration.before-prefix-move")?;
             self.move_head(&active_head, active_tip, &next_head, cur_commit, None)?;
+            failpoint("integration.after-prefix-move")?;
             active_head = next_head;
             active_tip = cur_commit;
         }
@@ -3518,6 +3529,11 @@ impl<'a> History<'a> {
         journal.publish_synced()?;
         drop(packed_guard);
         drop(head_lock);
+        // Only expose the recoverable after-ref cut once the conflict
+        // index and journal describe the detached prefix as well.
+        if fast_stop.is_some() && active_tip != start_tip {
+            failpoint("integration.after-ref")?;
+        }
         failpoint(if fast_stop.is_some() {
             "integration.stopped"
         } else {
@@ -3568,7 +3584,7 @@ impl<'a> History<'a> {
     fn run(&self, state: &mut State) -> Result<HistoryOutcome, Error> {
         loop {
             match state.phase {
-                Phase::Applying(_) => {
+                Phase::MovingPrefix(_) | Phase::Applying(_) => {
                     return Err(Error::UnsupportedCapability(
                         "interrupted checkout; use --abort",
                     ));
@@ -5654,7 +5670,7 @@ impl<'a> History<'a> {
         let snapshot = IndexSnapshot::read(git)?;
         let mut source = self.base_tree(state)?;
         let planned = match state.phase {
-            Phase::Ready | Phase::Paused(_) => None,
+            Phase::MovingPrefix(_) | Phase::Ready | Phase::Paused(_) => None,
             Phase::Applying(tree)
             | Phase::Stopped(tree)
             | Phase::Publishing { worktree: tree, .. } => Some(tree),
@@ -5802,6 +5818,7 @@ impl<'a> History<'a> {
             .ok_or(Error::UnsupportedHistory("unborn HEAD during abort"))?;
         let expected = state.head();
         let publishing = match state.phase {
+            Phase::MovingPrefix(result) => head == Head::Detached(result) && id == result,
             Phase::Publishing { result, .. } => {
                 head == self.result_head(state, result) && id == result
             }

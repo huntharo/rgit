@@ -17,7 +17,7 @@ use std::{
     cmp::Reverse,
     collections::BinaryHeap,
     fs::File,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use zlib_rs::{Inflate, InflateFlush, Status};
 
@@ -40,6 +40,23 @@ impl Repository {
             && !self.has_history_overrides(&self.common_anchor()?, GraphLimits::default())?
             && let Some(mut catalog) = Catalog::open(self, &db)
         {
+            // A small live branch may share its pack with a large, unreachable
+            // archive. Bound the ordinary walk before scanning the whole pack.
+            if catalog.count > 4096 {
+                let mut exceeded = false;
+                let probe = self.repository_structure_with_progress(|n| {
+                    if n > 128 {
+                        exceeded = true;
+                        return Err(std::io::Error::other("structure probe limit"));
+                    }
+                    Ok(())
+                });
+                if !exceeded {
+                    let result = probe?;
+                    progress(result.counts.iter().sum::<u64>() as usize)?;
+                    return Ok(result);
+                }
+            }
             let refs = self.inner.query_refs(|_| true, true)?;
             let mut counts = [0; 4];
             let mut roots = Vec::new();
@@ -58,7 +75,7 @@ impl Repository {
             }
             if !roots.is_empty()
                 && let Some(roots) = roots.into_iter().collect::<Option<Vec<_>>>()
-                && let Some(blocks) = catalog.scan()
+                && let Some(blocks) = catalog.scan_with_progress(&mut progress)?
             {
                 return catalog.report(&blocks, roots, counts, &mut progress);
             }
@@ -74,6 +91,7 @@ struct Catalog {
     packs: Vec<Index>,
     count: usize,
     words: AtomicUsize,
+    cancel: std::sync::Arc<AtomicBool>,
 }
 
 impl Catalog {
@@ -163,9 +181,41 @@ impl Catalog {
         (slot, pack, pos - pack.start)
     }
 
+    fn scan_with_progress(
+        &mut self,
+        progress: &mut impl FnMut(usize) -> std::io::Result<()>,
+    ) -> Result<Option<Vec<Vec<Block>>>, Error> {
+        if self.count <= BLOCK {
+            return Ok(self.scan());
+        }
+        progress(0)?;
+        std::thread::scope(|s| {
+            let (done, rx) = std::sync::mpsc::channel();
+            let catalog = &mut *self;
+            let cancel = std::sync::Arc::clone(&catalog.cancel);
+            let worker = std::thread::Builder::new().spawn_scoped(s, move || {
+                let result = catalog.scan();
+                let _ = done.send(());
+                result
+            })?;
+            while matches!(
+                rx.recv_timeout(std::time::Duration::from_millis(250)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                if let Err(e) = progress(0) {
+                    cancel.store(true, Ordering::Relaxed);
+                    return Err(e.into());
+                }
+            }
+            worker
+                .join()
+                .map_err(|_| Error::UnsupportedCapability("structure scan worker panicked"))
+        })
+    }
+
     fn scan(&mut self) -> Option<Vec<Vec<Block>>> {
         for pack in &mut self.packs {
-            pack.families()?;
+            pack.families(&self.cancel)?;
         }
         self.packs.iter().map(|pack| pack.scan(self)).collect()
     }
@@ -338,7 +388,7 @@ impl Index {
     // GitHub packs can interleave thousands of chains. Partition the
     // dependency forest in preorder so a worker keeps just its current
     // ancestry. The first pass reads headers in physical order.
-    fn families(&mut self) -> Option<()> {
+    fn families(&mut self, cancel: &AtomicBool) -> Option<()> {
         let n = self.order.len();
         let mut parents = vec![NONE; n];
         let workers = std::thread::available_parallelism()
@@ -354,6 +404,9 @@ impl Index {
                         .spawn_scoped(scope, move || {
                             let mut reader = Reader::new(index);
                             for (offset, slot) in group.iter_mut().enumerate() {
+                                if offset % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                                    return None;
+                                }
                                 let pos = number * width + offset;
                                 *slot = reader.record(pos, true)?.parent.map_or(NONE, |p| p as u32);
                             }
@@ -423,6 +476,9 @@ impl Index {
                             let mut reader = Reader::new(self);
                             let mut blocks = Vec::new();
                             loop {
+                                if catalog.cancel.load(Ordering::Relaxed) {
+                                    return None;
+                                }
                                 let job = next.fetch_add(1, Ordering::Relaxed);
                                 if job >= jobs {
                                     break;
@@ -572,6 +628,9 @@ impl<'a> Reader<'a> {
         catalog: &Catalog,
     ) -> Option<()> {
         let mut offset = 0;
+        // Reused prefix and suffix entries must also be ordered across
+        // both splice boundaries, including non-adjacent file/dir aliases.
+        crate::inspection::decode_tree(&obj.data, self.index.hash).ok()?;
         let mut end = obj.size;
         let mut tail = &[][..];
         if let Some(base) = self.stack.last().filter(|b| !b.entries.is_empty()) {

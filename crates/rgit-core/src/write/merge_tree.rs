@@ -489,6 +489,26 @@ impl Repository {
             .iter()
             .map(|(path, leaf)| (path.as_slice(), leaf.mode, leaf.oid.into()))
             .collect::<Vec<_>>();
+        let mut checked = BTreeSet::new();
+        for &(_, mode, id) in &files {
+            if mode != 0o160000 && (mode == DIRECTORY || !plan.blobs.contains_key(&id)) {
+                checked.insert((id, mode == DIRECTORY));
+            }
+        }
+        let ids = checked.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+        let mut headers = Default::default();
+        objects.batch_headers(&ids, &mut headers)?;
+        for (id, directory) in checked {
+            let expected = if directory {
+                ObjectKind::Tree
+            } else {
+                ObjectKind::Blob
+            };
+            let actual = headers[&id].0;
+            if actual != expected {
+                return Err(Error::UnexpectedKind { expected, actual });
+            }
+        }
         let mut trees = Self::plan_trees(self.object_hash(), &files)?;
         if !known_trees.is_empty() {
             trees.objects.retain(|(id, _)| !known_trees.contains(id));
@@ -1693,6 +1713,14 @@ fn merge_snapshots(
                     pending.push((path, subtrees, depth + 1));
                 }
             }
+        }
+        // An identical changed directory can hide a shared deletion.
+        // Inspect those directories before expanding possible destinations.
+        if !both_same.is_empty()
+            && (left_has_add || right_has_add || !left_only.is_empty() || !right_only.is_empty())
+        {
+            pending.extend(both_same.drain(..).map(|(item, _)| item));
+            continue;
         }
         if shared_deletion {
             if left_has_add || !left_only.is_empty() {

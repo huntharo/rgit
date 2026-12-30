@@ -93,7 +93,15 @@ impl Pages {
                     .lock()
                     .map_err(|_| Error::Malformed("commit-graph reader"))?;
                 if misses >= GROUP / 64
-                    && let Some(local) = group.pages.iter().position(|page| page.get().is_none())
+                    && let Some(local) = group
+                        .pages
+                        .iter()
+                        .take(
+                            self.len
+                                .div_ceil(PAGE)
+                                .saturating_sub((start + offset) * GROUP),
+                        )
+                        .position(|page| page.get().is_none())
                 {
                     self.miss(group, (start + offset) * GROUP + local, 0)?;
                 }
@@ -403,6 +411,31 @@ mod tests {
         assert!(refused > 0, "the whole-group read was never tried");
         assert_eq!(materialized(&pages).1, 0);
         assert_eq!(*pages.get(5..41)?, data[5..41]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_promotion_skips_a_fully_read_partial_group() -> Outcome {
+        let dir = tempfile::tempdir()?;
+        let data = pattern(PAGE * (GROUP + 4) + 17);
+        let pages = open(&dir, &data)?;
+        for i in 0..5 {
+            let at = (GROUP + i) * PAGE;
+            pages.get(at..at + 1)?;
+            pages.get(i * PAGE..i * PAGE + 1)?;
+        }
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| pages.promote_active(0..data.len()));
+            pages.promote_active(0..data.len())?;
+            worker
+                .join()
+                .map_err(|_| Error::Malformed("promotion panic"))?
+        })?;
+        assert_eq!(
+            *pages.get(data.len() - 17..data.len())?,
+            data[data.len() - 17..]
+        );
         Ok(())
     }
 

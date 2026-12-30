@@ -153,6 +153,19 @@ impl<W: std::io::Write> std::io::Write for PackStream<W> {
     }
 }
 
+pub(crate) fn verify_pair(dir: &Anchor, name: &[u8], expected: Oid) -> Result<(), Error> {
+    let kind = expected.kind();
+    let idx = [&name[..name.len() - 5], b".idx"].concat();
+    let raw = read_index(dir, &idx, kind, super::odb::PACK_INDEX_LIMIT)?
+        .ok_or(Error::Malformed("missing pack index"))?;
+    let index = Index::parse(kind, raw)?;
+    if index.pack_hash() != expected {
+        return Err(Error::Checksum("pack index name"));
+    }
+    Pack::open_verified(dir, name, kind, Some(&index))?;
+    Ok(())
+}
+
 pub(crate) fn check_pack_trailer(pack: &Anchor, name: &[u8], oid: Oid) -> Result<(), Error> {
     let (mut file, meta) = pack.open_read(name)?;
     let width = oid.kind().byte_len();
@@ -2029,6 +2042,7 @@ impl Pack {
         self.concurrent_window_reader(shared, SCATTERED_WINDOW_SIZE, 128)
     }
 
+    #[cfg(unix)]
     pub(super) fn private_window_reader(
         &self,
         window_size: usize,

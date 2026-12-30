@@ -322,6 +322,7 @@ fn meta_of(stat: &rustix::fs::Stat) -> Meta {
         ),
         uid: stat.st_uid,
         gid: stat.st_gid,
+        links: stat.st_nlink as u64,
     }
 }
 

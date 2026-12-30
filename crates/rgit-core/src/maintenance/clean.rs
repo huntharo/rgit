@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
     Error, Repository,
@@ -96,11 +96,6 @@ impl Repository {
         let mut tracked_dirs = HashSet::new();
         let mut tracked_paths = HashSet::with_capacity(index.len());
         let mut tracked_dir_paths = HashSet::new();
-        let mut tracked_inodes: HashMap<(u32, u32), Vec<&[u8]>> = if !resolve_inodes {
-            HashMap::with_capacity(index.len())
-        } else {
-            HashMap::new()
-        };
         // Keep the common prefix of adjacent sorted paths open during
         // dry runs. Removal still resolves every binding independently.
         let mut held: Vec<(&[u8], Anchor)> = Vec::new();
@@ -118,16 +113,6 @@ impl Repository {
                 }
             }
             if !resolve_inodes {
-                if let Some(entry) = index.get(pos) {
-                    if entry.stat.ino != 0 {
-                        tracked_inodes
-                            .entry((entry.stat.dev, entry.stat.ino))
-                            .or_default()
-                            .push(entry_path);
-                    } else if let Some(meta) = root.lstat(entry_path)? {
-                        tracked.insert(id(meta.id));
-                    }
-                }
                 continue;
             }
             while held
@@ -180,7 +165,7 @@ impl Repository {
             tracked_dirs,
             tracked_paths,
             tracked_dir_paths,
-            tracked_inodes,
+            checked_links: false,
             settings,
             ignore: IgnoreCache::default(),
             directories: BTreeMap::new(),
@@ -263,7 +248,7 @@ struct Plan<'a, 'idx> {
     tracked_dirs: HashSet<(u64, u128)>,
     tracked_paths: HashSet<Cow<'idx, [u8]>>,
     tracked_dir_paths: HashSet<Cow<'idx, [u8]>>,
-    tracked_inodes: HashMap<(u32, u32), Vec<&'idx [u8]>>,
+    checked_links: bool,
     settings: Settings,
     ignore: IgnoreCache,
     excludes: IgnoreRules,
@@ -281,25 +266,22 @@ struct WalkDir {
 }
 
 impl Plan<'_, '_> {
-    fn is_tracked_inode(&self, file_id: FileId) -> Result<bool, Error> {
-        if self.tracked.contains(&id(file_id)) {
-            return Ok(true);
-        }
-        if let Some(candidates) = self
-            .tracked_inodes
-            .get(&(file_id.volume as u32, file_id.index as u32))
-        {
-            for &path in candidates {
-                if self
-                    .root
-                    .lstat(path)?
-                    .is_some_and(|meta| meta.id == file_id)
-                {
-                    return Ok(true);
+    fn is_tracked_inode(&mut self, meta: Meta) -> Result<bool, Error> {
+        // A rename can replace a tracked inode without changing its index stat.
+        // Only pay for the live identity scan when an alias is possible.
+        #[cfg(unix)]
+        let possible_alias = meta.links > 1;
+        #[cfg(not(unix))]
+        let possible_alias = true;
+        if !self.resolve_inodes && !self.checked_links && possible_alias {
+            for path in &self.tracked_paths {
+                if let Some(current) = self.root.lstat(path)? {
+                    self.tracked.insert(id(current.id));
                 }
             }
+            self.checked_links = true;
         }
-        Ok(false)
+        Ok(self.tracked.contains(&id(meta.id)))
     }
 
     fn walk(&mut self, start: &Anchor, prefix: &[u8]) -> Result<(), Error> {
@@ -370,7 +352,9 @@ impl Plan<'_, '_> {
                             }
                         } else {
                             let relative = join(&path, &name);
-                            if self.tracked_paths.contains(relative.as_slice()) {
+                            if self.tracked_paths.contains(relative.as_slice())
+                                || self.tracked_dir_paths.contains(relative.as_slice())
+                            {
                                 validate_path(&relative)?;
                                 continue;
                             }
@@ -382,7 +366,7 @@ impl Plan<'_, '_> {
                                 return Err(changed("clean entry"));
                             }
                             validate_path(&relative)?;
-                            let remove = if self.is_tracked_inode(meta.id)? {
+                            let remove = if self.is_tracked_inode(meta)? {
                                 false
                             } else {
                                 let ignored = self
@@ -449,9 +433,10 @@ impl Plan<'_, '_> {
                     validate_path(&relative)?;
                     let spelling = path_key(&relative, self.settings);
                     let is_tracked = self.tracked_paths.contains(spelling.as_ref())
+                        || (!is_dir && self.tracked_dir_paths.contains(spelling.as_ref()))
                         || (!is_dir
                             && meta
-                                .map(|m| self.is_tracked_inode(m.id))
+                                .map(|m| self.is_tracked_inode(m))
                                 .transpose()?
                                 .unwrap_or(false));
                     if !is_tracked && kind != Kind::Other {

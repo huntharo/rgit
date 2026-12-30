@@ -223,3 +223,54 @@ fn w15_cli_pack_objects_revs_filter_blob_none_parity() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn sparse_range_respects_exclusions_and_graph_policy() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        for (i, date) in ["1700000200 +0000", "1700000000 +0000"].iter().enumerate() {
+            fs::write(root.join("f"), i.to_string())?;
+            git(root, &["add", "f"])?;
+            let commit = git_command(root)
+                .args(["commit", "-qm", "update"])
+                .env("GIT_COMMITTER_DATE", date)
+                .output()?;
+            assert!(commit.status.success(), "{commit:?}");
+        }
+        let count = |input: &[u8]| -> Result<u32> {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+            cmd.arg("-C")
+                .arg(root)
+                .args(["pack-objects", "--stdout", "--revs"]);
+            let out = run_rgit_or_spawn(&mut cmd, input)?;
+            assert!(out.status.success(), "{out:?}");
+            Ok(u32::from_be_bytes(out.stdout[8..12].try_into()?))
+        };
+        assert_eq!(count(b"HEAD~1\n^HEAD\n")?, 0);
+        git(root, &["commit-graph", "write", "--reachable"])?;
+        let graph = root.join(".git/objects/info/commit-graph");
+        let mut raw = fs::read(&graph)?;
+        let tree = |rev: &str| -> Result<Vec<u8>> {
+            let id = String::from_utf8(git(root, &["rev-parse", rev])?.stdout)?;
+            Ok((0..id.trim().len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&id[i..i + 2], 16))
+                .collect::<std::result::Result<_, _>>()?)
+        };
+        let tip = tree("HEAD^{tree}")?;
+        let pos = raw
+            .windows(tip.len())
+            .position(|v| v == tip)
+            .ok_or("tree not found")?;
+        raw[pos..pos + tip.len()].copy_from_slice(&tree("HEAD~1^{tree}")?);
+        fs::remove_file(&graph)?;
+        fs::write(&graph, raw)?;
+        assert_eq!(count(b"HEAD\n^HEAD~1\n")?, 3);
+        git(root, &["config", "core.commitGraph", "false"])?;
+        fs::write(graph, b"invalid")?;
+        assert_eq!(count(b"HEAD\n^HEAD~1\n")?, 3);
+    }
+    Ok(())
+}

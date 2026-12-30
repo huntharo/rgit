@@ -535,10 +535,12 @@ impl PointIndex {
         )
     }
 
+    #[cfg(unix)]
     pub(in crate::store) fn is_resident(&self) -> bool {
         self.resident.is_some()
     }
 
+    #[cfg(unix)]
     pub(in crate::store) fn clone_for_batch(
         &self,
     ) -> Result<(File, [usize; 257], usize, usize, usize), Error> {
@@ -620,6 +622,9 @@ impl PointIndex {
                 None
             };
 
+            if lo >= hi {
+                continue;
+            }
             let matched = match found_row {
                 Some(m) => m,
                 None => {
@@ -1050,6 +1055,14 @@ mod tests {
             let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
             let mut budget = 4 * 1024 * 1024;
             let mut index = PointIndex::open(&anchor, name.as_bytes(), hash, &mut budget)?;
+            // A second pack can contribute IDs past the last cached row
+            // of this bucket. A narrowed empty interval is a miss.
+            let mut other = oid(255)?.as_bytes().to_vec();
+            other[width - 1] = 1;
+            let mut batch = vec![oid(17)?; 32];
+            batch.push(Oid::from_bytes(hash, &other).map_err(crate::Error::from)?);
+            let found = index.find_sorted(&batch, true)?;
+            assert!(found[0].is_some() && found[32].is_none());
             for rounds in [10, 100] {
                 for _ in 0..rounds {
                     for row in [17, 2105, 65535] {

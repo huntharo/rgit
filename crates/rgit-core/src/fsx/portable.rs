@@ -73,6 +73,7 @@ fn meta_of(metadata: &fs::Metadata, id: FileId) -> Meta {
             ),
             uid: metadata.uid(),
             gid: metadata.gid(),
+            links: metadata.nlink(),
         }
     }
     #[cfg(not(unix))]

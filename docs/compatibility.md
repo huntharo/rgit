@@ -913,7 +913,10 @@ As in Linux Git, `\d` and `\D` match literal letters (PWR-1160).
   fractions round, and machine-readable sizes remain exact byte counts.
 - `rebase --merge` handles bulk directory renames, including the
   65,000-file Linux fixture, on the fast path through a conflict stop
-  and resume. Myers diffstat counts apply frequent-line discard and
+  and resume. A crash while moving detached HEAD to the replayed
+  prefix, before starting the conflict checkout, requires `rebase --abort`.
+  A completed conflict stop still allows resolution and `--continue`.
+  Myers diffstat counts apply frequent-line discard and
   tie-breaking rules for repeated lines. `merge-tree` avoids redundant
   blob header reads and expansion of unchanged directory siblings.
 - `clean -nd` can skip per-file metadata reads and `status` batches
@@ -922,7 +925,9 @@ As in Linux Git, `\d` and `\D` match literal letters (PWR-1160).
   offset and can check packed and alternate objects in parallel.
 - `multi-pack-index write --bitmap` builds both files from one ordering
   and can reuse a current pair after checking the pack set, preferred
-  pack, checksums and ref coverage. Sparse `pack-objects --revs` ranges
+  pack, checksums and ref coverage. A different default preferred pack
+  requires rebuilding the pair, including when a different writer chose
+  the original order. Sparse `pack-objects --revs` ranges
   can reuse packed records and omit blob inflation for
   `--filter=blob:none`.
 
