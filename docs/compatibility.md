@@ -730,6 +730,34 @@ command.
   pairs without reading blob contents for the statistic. Inexact similarity,
   pickaxe and additional patch output can still require blob reads.
 
+## Pack inventory, checkout and history (PWR-1196–PWR-1208)
+
+- With no loose objects, `count-objects -v` reads one fanout per pack
+  index. Loose names require additional membership probes to count
+  duplicates. These inventory reads do not verify pack contents. Standalone
+  `multi-pack-index write` exits 255 when there are no packs.
+- Pack readers evict least recently used handles under descriptor pressure.
+  A filtered clone batches ref locks inside the unpublished destination so
+  a process with a 256-descriptor limit can clone more than 256 branches.
+  Fetch into an existing repository keeps its normal transaction boundaries.
+- For configured tracking fetches, `remote.<name>.followRemoteHEAD` overrides
+  `fetch.followRemoteHEAD`. The default `create` fills a missing
+  `refs/remotes/<name>/HEAD`, `always` also retargets it and `never` skips
+  it. The advertised symbolic target must map to the corresponding tracking
+  branch. Dry runs and explicit branch fetches leave the symref alone.
+- Checkout can replay a verified verbatim blob even when other paths need
+  private converted images. Status skips excluded directory contents during
+  untracked discovery while still checking tracked files there.
+  `apply --index` exits 1 before publication for a dirty target.
+- Basic expressions in `grep` and `log --grep` support `\|`, `\+` and `\?`.
+  Put context flags before a positional grep pattern or use `-e`. A flag
+  such as `-A2` after a positional pattern can fail as a revision or path.
+  The last of `--oneline` and `--format` wins. `--since=30.days` accepts
+  a dotted relative date and `%G?` prints `N` for unsigned commits.
+  Topological walks and decoration simplification use Git's tie order for
+  the covered equal-time histories. `shortlog --all` selects refs and `range-diff`
+  accepts `-s` to suppress patches and `--no-color` to disable color.
+
 ## Worktree, history and transfer (PWR-1133–PWR-1144)
 
 - Raw `diff-files` uses the tracked-file checks from status, including the
@@ -2447,7 +2475,10 @@ conflict patch exclusion.
   staged paths instead of refusing them. `stash branch <name> [<stash>]`
   checks out a new branch at the entry's first parent, applies it with
   `--index`, and then drops it. It refuses before creating the branch when
-  the branch exists or any path the entry records has local changes. C Git
+  the branch exists or a recorded path has conflicting local changes.
+  After `stash push -u -k`, the retained index and matching worktree
+  content can be reused. `stash list --format=<format>` walks the stash
+  reflog, including selectors and subjects via `%gd` and `%gs`. C Git
   creates and checks out the branch first, and then fails the application.
   The post-checkout hook runs after the whole command. Pop, drop and branch
   name the dropped entry as Git does (`stash@{n}` as given, otherwise
@@ -4237,7 +4268,7 @@ terminal paging. `log`, `show`, `diff`, and branch listings page by default.
 a literal command. Color accepts `--color[=auto|always|never]`,
 `--no-color`, `color.ui`, and the `color.diff`, `color.status`, and
 `color.branch` settings. Branch names and verbose upstream names use the
-`current`, `local`, `remote` and `upstream` slots under `color.branch`.
+`current`, `local`, `remote`, `worktree` and `upstream` slots under `color.branch`.
 Status porcelain and NUL-delimited output stay
 plain. `commit` and `tag -a` use the configured editor when a message is
 needed. Tag message cleanup defaults to `strip`, which removes comment
@@ -4408,7 +4439,10 @@ removals on standard error and never removes a locked or present worktree.
 That invariant is proven as REQ-WRITE-375.
 
 `worktree list` keeps the main worktree first and sorts linked entries by
-current path after a move. `--verbose` expands lock and prune reasons.
+current path after a move. Human output uses dynamic object ID abbreviations
+by default. `branch` marks branches checked out elsewhere with `+ ` and
+`branch -vv` includes `(<worktree-path>)`. `worktree list --verbose`
+expands lock and prune reasons.
 `--porcelain -z` preserves raw path and reason bytes. A linked worktree
 that detaches HEAD during bisect or rebase still reserves its original
 branch against checkout, reset by `checkout -B`, addition and deletion.
@@ -4860,8 +4894,9 @@ suppresses the hunks. Line history accepts one range on a regular text file.
 The form `-L:<funcname>:<path>` uses the path's diff driver from
 attributes to find the matching header and the next header, with the
 default header rule when no driver applies (PWR-1155).
-Regex line endpoints, pickaxe combinations and diffstats
-are outside this contract. Line alignment can differ on ambiguous edits.
+Regex endpoints can anchor a range, as in `log -L /regex/,+3:path`.
+Pickaxe combinations and diffstats are outside this contract. Line
+alignment can differ on ambiguous edits.
 
 With a commit-graph, `--graph`, `--topo-order`, `--date-order` and
 `--author-date-order` read only the commits ranked above the oldest parent of a
@@ -5617,7 +5652,8 @@ mbox records into numbered files starting at 0001 in an existing directory.
 The envelope is included. Use `-b` for input without an envelope.
 Existing outputs are never overwritten. `mailinfo [--scissors] <msg> <patch>`
 reads single-part UTF-8 patch mail from stdin, prints the decoded author,
-email, subject and date, and writes the log body and patch separately.
+email, subject and date when present, and writes the log body and patch
+separately. A message without a diff produces an empty patch file.
 The same header and transfer decoding rules apply to `am`. Each output file
 is published atomically. Earlier files remain if a later publication fails.
 
