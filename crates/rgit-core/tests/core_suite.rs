@@ -88,6 +88,7 @@ mod wave18_history_plumbing_scaling;
 mod wave19_checkout_worktree_perf;
 mod wave19_dag_history_merge_scaling;
 mod wave19_refs_midx_bloom;
+mod wave21_checkout_status_diff_perf;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;
