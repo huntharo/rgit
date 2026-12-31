@@ -4,7 +4,7 @@ use super::pages::Pages;
 use super::*;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 enum Storage {
     Snapshot(Arc<crate::fsx::Snapshot>),
@@ -95,7 +95,7 @@ pub(crate) struct WalkGraph {
     // Retain their first fault and discard the entire speculative result.
     fault: Mutex<Option<Error>>,
     damaged: AtomicBool,
-    checked: Vec<AtomicU64>,
+    checked: Vec<OnceLock<Box<[AtomicU64; WORDS]>>>,
     #[cfg(target_os = "linux")]
     rank_count: AtomicU64,
 }
@@ -1191,8 +1191,8 @@ impl WalkGraph {
             }
         }
         graph.uses_v2 = graph.layers.iter().all(|l| l.offsets.is_some());
-        graph.checked = (0..graph.len().div_ceil(64))
-            .map(|_| AtomicU64::new(0))
+        graph.checked = (0..graph.len().div_ceil(BITS))
+            .map(|_| OnceLock::new())
             .collect();
         Ok(Some(graph))
     }
@@ -1243,7 +1243,9 @@ impl WalkGraph {
 
     fn validated(&self, pos: usize) -> bool {
         self.checked.is_empty()
-            || self.checked[pos / 64].load(Ordering::Relaxed) & (1 << (pos % 64)) != 0
+            || self.checked[pos / BITS].get().is_some_and(|block| {
+                block[pos / 64 % WORDS].load(Ordering::Relaxed) & (1 << (pos % 64)) != 0
+            })
     }
 
     fn finish_validate_rank(
@@ -1284,7 +1286,9 @@ impl WalkGraph {
                 layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
             )?;
         }
-        self.checked[pos / 64].fetch_or(1 << (pos % 64), Ordering::Relaxed);
+        self.checked[pos / BITS].get_or_init(|| Box::new([const { AtomicU64::new(0) }; WORDS]))
+            [pos / 64 % WORDS]
+            .fetch_or(1 << (pos % 64), Ordering::Relaxed);
         Ok(if self.uses_v2 {
             stored_date
         } else {

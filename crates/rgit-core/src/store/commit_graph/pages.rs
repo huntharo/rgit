@@ -9,8 +9,8 @@ use std::sync::{Mutex, OnceLock};
 // OIDs scatter adjacent commits across the file. Small reads keep a
 // short page of history cheap. Once a group is hot, amortize the remaining
 // system calls with one contiguous read. Each page keeps its first bytes.
-const PAGE: usize = 1024;
-const GROUP: usize = 256;
+const PAGE: usize = 2048;
+const GROUP: usize = 128;
 type Page = OnceLock<Box<[u8]>>;
 struct Group {
     pages: Box<[Page]>,
@@ -333,17 +333,14 @@ impl Pages {
             return Ok(bytes);
         }
         *misses += 1;
-        // Parent pairs, timestamps and combined 16-byte CDAT records share
-        // CDAT pages. A frontier touching them repeatedly usually visits the
-        // rest of the group. Keep scattered name probes sparse for longer.
-        let threshold = if record_len == 0 {
-            0
-        } else if matches!(record_len, 4 | 8 | 16) {
-            GROUP / 16
-        } else {
-            GROUP / 8
-        };
-        if *misses > threshold {
+        // A zero-length record requests explicit wide-walk promotion.
+        // Keep short walks sparse even for interleaved CDAT reads.
+        let threshold = if record_len == 0 { 0 } else { GROUP / 8 };
+        // In a sub-group file the fanout, names, dates and CDAT
+        // all contribute to the same miss counter, even for a handful
+        // of commits. Avoid copying those sparse pages a second time.
+        if *misses > threshold && (record_len == 0 || self.len >= GROUP * PAGE) {
+            crate::rev_list::GRAPH_PROMOTIONS.with(|n| n.set(n.get() + 1));
             let offset = (index - local) * PAGE;
             let size = (GROUP * PAGE).min(self.len - offset);
             let bytes = crate::fsx::filled(size, |bytes| {
@@ -460,6 +457,19 @@ mod tests {
                 dense + usize::from(group.dense.get().is_some()),
             )
         })
+    }
+
+    #[test]
+    fn short_cdat_walk_does_not_promote_the_group() -> Outcome {
+        let dir = tempfile::tempdir()?;
+        let data = pattern(PAGE * GROUP);
+        let pages = open(&dir, &data)?;
+        for row in 0..16 {
+            let at = row * 2048;
+            pages.get(at..at + 16)?;
+        }
+        assert_eq!(materialized(&pages), (16, 0));
+        Ok(())
     }
 
     #[test]

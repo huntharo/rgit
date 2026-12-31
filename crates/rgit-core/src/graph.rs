@@ -1512,7 +1512,7 @@ impl Repository {
             let cutoff = generations.generation(target);
             let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
             objects.expect_long_walk();
-            let mut seen = VisitedPositions::new(generations.len());
+            let mut seen = crate::store::commit_graph::BitSet::with_bits(generations.len());
             let mut unindexed = HashSet::new();
             let mut visits = 0;
             let mut pending = vec![descendant];
@@ -2463,27 +2463,6 @@ enum ResolvedTip {
     Object(ObjectId),
 }
 
-/// Allocate one 512-byte block for each touched group of 4096 rows.
-struct VisitedPositions(Vec<Option<crate::store::commit_graph::BitSet>>);
-
-impl VisitedPositions {
-    fn new(graph_len: usize) -> Self {
-        Self(vec![None; graph_len.div_ceil(4096)])
-    }
-
-    fn insert(&mut self, pos: u32) -> bool {
-        self.0[pos as usize / 4096]
-            .get_or_insert_with(|| crate::store::commit_graph::BitSet::with_bits(4096))
-            .insert(pos % 4096)
-    }
-
-    fn contains(&self, pos: u32) -> bool {
-        self.0[pos as usize / 4096]
-            .as_ref()
-            .is_some_and(|bits| bits.contains(pos % 4096))
-    }
-}
-
 fn independent_in_walk_graph(
     graph: &crate::store::commit_graph::WalkGraph,
     roots: &[u32],
@@ -2510,7 +2489,7 @@ fn independent_in_walk_graph(
     // branches: release tags often form one chain, so those branches may
     // all become irrelevant before we ever need to expand them.
     ranked.sort_unstable();
-    let mut below = VisitedPositions::new(graph.len());
+    let mut below = crate::store::commit_graph::BitSet::with_bits(graph.len());
     let mut remaining = unique.len();
     let mut commits = unique.len();
     let mut links = 0;
@@ -2634,7 +2613,7 @@ fn independent_mixed_walk_graph<D: std::borrow::Borrow<crate::store::odb::Object
         return Ok((out, checked));
     }
     let mut below_obj = HashSet::new();
-    let mut below_pos = VisitedPositions::new(graph.len());
+    let mut below_pos = crate::store::commit_graph::BitSet::with_bits(graph.len());
     let mut pending_obj = Vec::new();
     let mut pending_pos = BinaryHeap::new();
     let mut visited_count = unique.len();
@@ -2815,7 +2794,7 @@ fn independent_mixed_walk_graph<D: std::borrow::Borrow<crate::store::odb::Object
 fn expand_walk_graph_below(
     graph: &crate::store::commit_graph::WalkGraph,
     pending: &mut BinaryHeap<(u64, u32)>,
-    below: &mut VisitedPositions,
+    below: &mut crate::store::commit_graph::BitSet,
     seen_root: &HashSet<u32>,
     remaining_tips: &mut HashSet<u32>,
     min_gen: &mut u64,
