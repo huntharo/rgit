@@ -103,6 +103,7 @@ const LOOSE_SHARD_BLOOM_MAX_ENTRIES: usize = 8_192;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OdbPerfCounters {
+    pub parallel_header_chunks: usize,
     pub direct_header_bytes: usize,
     pub point_index_bytes: usize,
     pub point_resident_bytes: usize,
@@ -127,6 +128,7 @@ pub struct OdbPerfCounters {
 std::thread_local! {
     static ODB_PERF_COUNTERS: std::cell::Cell<OdbPerfCounters> =
         const { std::cell::Cell::new(OdbPerfCounters {
+            parallel_header_chunks: 0,
             direct_header_bytes: 0,
             point_index_bytes: 0,
             point_resident_bytes: 0,
@@ -182,9 +184,10 @@ pub(super) fn bump_pack_window_fill(bytes: usize) {
 }
 
 /// Add a scan worker's thread-local counts to the calling thread's.
-pub(super) fn add_scan_perf(counters: &OdbPerfCounters) {
+pub(crate) fn add_scan_perf(counters: &OdbPerfCounters) {
     // Name every field, so that a new counter cannot be left out.
     let &OdbPerfCounters {
+        parallel_header_chunks,
         direct_header_bytes,
         point_index_bytes,
         point_resident_bytes,
@@ -205,6 +208,7 @@ pub(super) fn add_scan_perf(counters: &OdbPerfCounters) {
         pack_index_rows,
     } = counters;
     let mut total = odb_perf_counters();
+    total.parallel_header_chunks += parallel_header_chunks;
     total.direct_header_bytes += direct_header_bytes;
     total.point_index_bytes += point_index_bytes;
     total.point_resident_bytes += point_resident_bytes;

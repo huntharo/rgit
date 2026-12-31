@@ -89,6 +89,102 @@ fn configured_header_batches_bound_pack_and_index_bytes() -> Result {
     Ok(())
 }
 
+// One stored deflate block. Keep the large fixture cheap to construct, and
+// let Git independently index every byte (including the Adler checksum).
+fn stored(pack: &mut Vec<u8>, data: &[u8]) {
+    let n = data.len() as u16;
+    pack.extend([0x78, 1, 1]);
+    pack.extend(n.to_le_bytes());
+    pack.extend((!n).to_le_bytes());
+    pack.extend_from_slice(data);
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    pack.extend(((b << 16) | a).to_be_bytes());
+}
+
+#[test]
+fn header_chunks_resolve_cross_chunk_deltas_in_git_order() -> Result {
+    use crate::common::git_command;
+    use sha2::Digest;
+
+    for format in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "--object-format", format])?;
+        let digest = |bytes: &[u8]| -> Result<Vec<u8>> {
+            Ok(if format == "sha1" {
+                sha1dc::digest(bytes)
+                    .map_err(|_| "fixture hash")?
+                    .as_bytes()
+                    .to_vec()
+            } else {
+                sha2::Sha256::digest(bytes).to_vec()
+            })
+        };
+        const COUNT: u32 = 131_074;
+        let mut pack = b"PACK\0\0\0\x02".to_vec();
+        pack.extend(COUNT.to_be_bytes());
+        for i in 0..COUNT - 3 {
+            let mut data = [0; 128];
+            data[..4].copy_from_slice(&i.to_be_bytes());
+            pack.extend([0xb0, 8]);
+            stored(&mut pack, &data);
+        }
+        // Final record of one chunk, then OFS and REF deltas in the next.
+        pack.push(0x34);
+        stored(&mut pack, b"base");
+        pack.extend([0x67, 16]);
+        stored(&mut pack, b"\x04\x04\x04next");
+        pack.push(0x77);
+        pack.extend(digest(b"blob 4\0next")?);
+        stored(&mut pack, b"\x04\x04\x04last");
+        pack.extend(digest(&pack)?);
+        let input = root.join("input.pack");
+        fs::write(&input, pack)?;
+        let indexed = git_command(root)
+            .args(["index-pack", "--stdin"])
+            .stdin(File::open(input)?)
+            .output()?;
+        assert!(indexed.status.success(), "{indexed:?}");
+        fs::write(root.join("other"), b"unpacked")?;
+        git(root, &["hash-object", "-w", "other"])?;
+        let repo = Repository::discover(root)?;
+        for ordered in [true, false] {
+            let mut args = vec!["cat-file", "--batch-check", "--batch-all-objects"];
+            if !ordered {
+                args.push("--unordered");
+            }
+            let expected = git(root, &args)?.stdout;
+            let mut actual = Vec::with_capacity(expected.len());
+            reset_hotpath_counters();
+            reset_odb_perf_counters();
+            assert!(repo.scan_object_headers(ordered, &mut |id, info, _| {
+                writeln!(actual, "{id} {} {}", info.kind.as_str(), info.size)
+            })?);
+            assert!(actual == expected, "{format} ordered={ordered}");
+            assert_eq!(hotpath_counters().pack_headers, COUNT as usize);
+            assert_eq!(hotpath_counters().pack_record_reads, 0);
+            if cfg!(unix) && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+                assert_eq!(odb_perf_counters().parallel_header_chunks, 33);
+            }
+        }
+        let mut visits = 0;
+        let failed = repo.scan_object_headers(false, &mut |_, _, _| {
+            visits += 1;
+            if visits == 3 {
+                return Err(std::io::Error::other("stop"));
+            }
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(visits, 3);
+    }
+    Ok(())
+}
+
 #[test]
 fn recursive_long_listing_reads_one_header_per_distinct_selected_blob() -> Result {
     use crate::common::git_command;
