@@ -1,8 +1,8 @@
 # Benchmark snapshots
 
 Each `<short-sha>-<os>-<arch>.json` records one release binary on one host.
-[The first snapshot](b3b12cb0-linux-x86_64.json) backs the
-[post-Wave-18 tables](../benchmarks.md). Append a file for each new baseline.
+[The latest snapshot](414014e7-linux-x86_64.json) and [clone shootout](414014e7-clone-shootout.json) back the
+[post-Wave-19 tables](../benchmarks.md); [b3b12cb0-linux-x86_64.json](b3b12cb0-linux-x86_64.json) is the immutable post-Wave-18 baseline. Append a file for each new baseline.
 Keep published files immutable. Record a correction separately if a method changes.
 
 ## Reading a snapshot
