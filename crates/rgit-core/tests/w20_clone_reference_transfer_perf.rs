@@ -75,9 +75,20 @@ fn fast_import(root: &Path, stream: &[u8]) -> TestResult {
 }
 
 fn file_url(path: &Path) -> Vec<u8> {
-    let mut url = b"file://".to_vec();
-    url.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    url
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut url = String::from("file://");
+    if !raw.starts_with('/') {
+        url.push('/');
+    }
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.:".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url.into_bytes()
 }
 
 /// PWR-1240: Multi-pack (and single-pack) `--reference` clones without bitmaps

@@ -288,10 +288,36 @@ fn reftable_delete_log_seek_tombstone_streaming_and_log_only_gc_tables() -> Resu
             .output()?;
         assert!(!log_exists.status.success(), "deleted reflog still exists");
 
+        // Deleting under `core.ignorecase = true` (Windows/macOS default) must
+        // also stay O(log n) without scanning every ref for namespace aliases.
+        git(root, &["config", "core.ignorecase", "true"])?;
+        let fold_target = format!("refs/heads/b_{:05}", n_refs / 2 + 1).into_bytes();
+        let repo = Repository::discover_history(root)?;
+        let _ = take_record_visits();
+        repo.edit_single_ref(
+            RefCommand {
+                edit: RefEdit {
+                    name: fold_target,
+                    action: RefAction::Delete,
+                    expected: RefExpectation::Any,
+                },
+                no_deref: false,
+                symbolic: None,
+                create_reflog: false,
+            },
+            &log,
+        )?;
+        let fold_visits = take_record_visits();
+        assert!(
+            fold_visits <= 256,
+            "n={n_refs}: ignorecase reftable delete visited {fold_visits} records (expected O(log n))"
+        );
+        git(root, &["config", "--unset", "core.ignorecase"])?;
+
         // 2. 90% tombstone scan parity via streaming merge.
         let mut deletes = String::new();
         for i in 0..n_refs {
-            if i != n_refs / 2 && i % 10 != 0 {
+            if i != n_refs / 2 && i != n_refs / 2 + 1 && i % 10 != 0 {
                 deletes.push_str(&format!("delete refs/heads/b_{i:05}\n"));
             }
         }

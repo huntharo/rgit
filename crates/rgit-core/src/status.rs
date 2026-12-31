@@ -80,7 +80,6 @@ pub(crate) fn record_tree_read() {
     bump_status_perf(|c| c.tree_reads += 1);
 }
 
-#[cfg(not(target_os = "macos"))]
 pub(crate) fn record_parallel_stat_batch() {
     bump_status_perf(|c| c.parallel_stat_batches += 1);
 }
@@ -424,6 +423,7 @@ impl Repository {
                 indexed_attrs.push(entry.to_index_entry());
             }
         }
+        #[cfg(target_os = "linux")]
         let has_indexed_attrs = !indexed_attrs.is_empty();
         // Gitlinks inside directories the cache-tree shares with HEAD are
         // also index rows, so HEAD's remaining rows and the index cover all.

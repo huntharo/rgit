@@ -337,9 +337,14 @@ impl Stack {
                     },
                 );
             }
-            if fold {
+            if fold
+                && changes
+                    .iter()
+                    .any(|change| change.value != RefValue::Deletion)
+            {
                 // Point lookups cannot detect differently cased aliases or
                 // directory conflicts. Use the same locked view as the CAS.
+                // Pure deletion batches cannot introduce a conflict.
                 let live = observed_tables.rows(&[b""])?;
                 check_namespaces(live.iter().map(|(name, _)| name), changes, true)?;
             }

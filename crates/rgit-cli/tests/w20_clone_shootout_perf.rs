@@ -132,7 +132,7 @@ fn cli_clone_filter_tree0_shared_alternate_matches_git() -> Result {
         ],
     )?;
     git(&shared, &["config", "uploadpack.allowFilter", "true"])?;
-    let uri = format!("file://{}", shared.display());
+    let uri = crate::transport_local::file_url(&shared)?;
 
     let rgit_dst = root.join("rgit-tree0");
     let git_dst = root.join("git-tree0");
