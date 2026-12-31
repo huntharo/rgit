@@ -668,8 +668,17 @@ impl<'a> CombinedHistory<'a> {
         let graph = Self::open_verified_graph(repo, entries, &mut walk.objects);
         #[cfg(unix)]
         {
-            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
-            if entries.len() >= 64 && workers >= 2 {
+            // Octopus merges split a range into runs. Keep at least
+            // four two-parent comparisons per reader on shorter runs.
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(8).min(entries.len() / 4));
+            if entries.len() >= 16 && workers >= 2 {
+                // Bulk graph coverage uses a separate database, so even a
+                // fully packed first page may not have opened this catalog.
+                // A failed speculative probe leaves the serial error path intact.
+                let _ = walk.objects.contains_local(entries[0].display_parents[0]);
+                walk.objects
+                    .prepare_parallel_reads(entries.len().saturating_mul(8));
                 let chunks = entries.chunks(entries.len().div_ceil(workers));
                 if let Some(readers) = (0..chunks.len())
                     .map(|_| walk.objects.history_reader())
@@ -698,6 +707,7 @@ impl<'a> CombinedHistory<'a> {
                                 },
                             )?);
                         }
+                        crate::store::count_work(|work| work.patch_worker_pairs += entries.len());
                         let mut out = Vec::with_capacity(entries.len());
                         for handle in handles {
                             out.extend(handle.join().map_err(|_| {

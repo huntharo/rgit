@@ -683,7 +683,6 @@ impl<'a> Walker<'a> {
                     && !self.waits()
                     && !self.ranged
                     && self.options.use_bloom
-                    && self.options.max_count.is_none_or(|n| n > 64)
                     && let [item] = specs.items()
                     && item.is_plain()
                     && !item.has_wildcards()
@@ -781,7 +780,14 @@ impl<'a> Walker<'a> {
         const MIN_TREES: usize = 16;
         const WORKERS: usize = 4;
 
+        let max_trees = self
+            .options
+            .max_count
+            .map_or(MAX_TREES, |n| n.saturating_mul(2).min(MAX_TREES));
         let hash = self.options.hash;
+        if max_trees < MIN_TREES {
+            return;
+        }
         let path_idx = if let Some(&idx) = self.changes.memo.paths.get(path) {
             idx
         } else {
@@ -793,7 +799,7 @@ impl<'a> Walker<'a> {
         let mut trees = Vec::new();
         let mut cur = start;
         for _ in 0..MAX_SCAN_STEPS {
-            if trees.len() >= MAX_TREES {
+            if trees.len() >= max_trees {
                 break;
             }
             let parents = self.graph.parents(cur);
@@ -811,7 +817,7 @@ impl<'a> Walker<'a> {
                 trees.push(t);
             }
             for &p in parents.iter() {
-                if trees.len() >= MAX_TREES {
+                if trees.len() >= max_trees {
                     break;
                 }
                 if let Ok(t) = self.graph.tree(p)
@@ -844,8 +850,11 @@ impl<'a> Walker<'a> {
                 if let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, move || {
                     let _guard = crate::fsx::enter_io_scope(io);
                     let mut out = Vec::with_capacity(chunk.len());
+                    let mut seen = HashSet::new();
                     for &root_tree in chunk {
-                        if scan_path_slots(&mut reader, root_tree, path, hash, &mut out).is_err() {
+                        if scan_path_slots(&mut reader, root_tree, path, hash, &mut seen, &mut out)
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -857,9 +866,17 @@ impl<'a> Walker<'a> {
             let mut all = Vec::with_capacity(jobs.len() + 1);
             if !jobs.is_empty() {
                 let mut local = Vec::with_capacity(first_chunk.len());
+                let mut seen = HashSet::new();
                 for &root_tree in first_chunk {
-                    if scan_path_slots(&mut self.changes.objects, root_tree, path, hash, &mut local)
-                        .is_err()
+                    if scan_path_slots(
+                        &mut self.changes.objects,
+                        root_tree,
+                        path,
+                        hash,
+                        &mut seen,
+                        &mut local,
+                    )
+                    .is_err()
                     {
                         break;
                     }
@@ -869,6 +886,7 @@ impl<'a> Walker<'a> {
             for job in jobs {
                 if let Ok((out, counts)) = job.join() {
                     crate::store::count_work(|work| {
+                        work.odb_tree_reads += counts.odb_tree_reads;
                         work.pack_record_reads += counts.pack_record_reads;
                         work.pack_catalog_opens += counts.pack_catalog_opens;
                     });
@@ -1560,6 +1578,7 @@ fn scan_path_slots(
     mut tree: ObjectId,
     path: &[u8],
     hash: HashKind,
+    seen: &mut HashSet<(ObjectId, usize)>,
     out: &mut Vec<(ObjectId, usize, TreeSlot)>,
 ) -> Result<(), Error> {
     let width = hash.byte_len();
@@ -1569,6 +1588,11 @@ fn scan_path_slots(
             .iter()
             .position(|&b| b == b'/')
             .map_or(path.len(), |n| start + n);
+        // A previous root in this bounded chunk already populated
+        // every remaining slot below this shared subtree.
+        if start != 0 && !seen.insert((tree, start)) {
+            break;
+        }
         let target = &path[start..end];
         let (kind, data) = objects.read(tree)?;
         if kind != ObjectKind::Tree {
