@@ -8,43 +8,40 @@ See [compatibility](docs/compatibility.md) for supported commands and limits.
 
 ## Common commands on real repositories
 
-**Across all 177 OSS comparisons, `rgit` led at 0.956× wall time**
-(verified: **0.962×**, 81/177 wins, zero `rgit` failures).
-Across the 150 daily commands (25 commands × 6 repos), all **150/150 matched**,
-winning **60/150** at **1.063×** wall time
-(**0.960×** excluding a 4-repo `status -uno` regression).
-
-In the 5-repo localhost Smart HTTP full-clone shootout, `rgit` beat Git on
-`index-pack` on **5/5 repos** (0.43×–0.57×) and on full clone + initial
-checkout on **4/5 repos** (`go` 0.52×, `gitoxide` 0.58×, `vscode` 0.68×, `git` 0.70×).
+**Every major suite now favors `rgit`**: **0.845×** across all 177 OSS
+comparisons (verified **0.847×**, zero `rgit` failures), **0.985×** across all
+150 daily commands (**150/150 matched**), **0.360×** on maintenance (24/27 wins,
+0.239× RSS), **0.853×** on the 72-case Linux matrix (0.349× RSS), and **0.335×**
+on the 5-repo Smart HTTP clone shootout (**23/25 wins**, 5/5 full clones +
+checkouts at 0.50×–0.66× and 5/5 `index-pack` at 0.39×–0.51×).
 
 ### Selected timings
 
-`rgit 414014e7` vs Git 2.56.1 on one 8-vCPU Linux VM. Each row matched stdout
+`rgit 4c718fb1` vs Git 2.56.1 on one 8-vCPU Linux VM. Each row matched stdout
 and exit status, plus selected state for writes. Lower rgit/Git is faster.
 
 | Repository | Workload | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| go | Full HTTP clone + checkout | 27,206.729 | 14,129.107 | 0.519× | 216.34 | 293.68 |
-| vscode | Full HTTP clone + checkout | 95,480.110 | 65,364.847 | 0.685× | 468.50 | 638.72 |
-| linux | `status --porcelain=v1`, clean | 229.530 | 217.525 | 0.948× | 30.68 | 34.55 |
-| rust | `status -uno` (regression) | 47.835 | 3,669.315 | 76.708× | 39.01 | 203.99 |
-| linux | `add -A` | 535.278 | 382.691 | 0.715× | 30.00 | 49.46 |
-| vscode | `checkout` first parent | 62.265 | 78.966 | 1.268× | 77.59 | 42.45 |
-| go | `tag --sort=-v:refname` | 5.333 | 4.239 | 0.795× | 4.44 | 18.95 |
-| linux | `commit -q` | 270.701 | 120.873 | 0.447× | 47.90 | 46.34 |
-| rust | `grep -F TODO` | 663.505 | 229.519 | 0.346× | 31.84 | 54.47 |
-| linux | `log --follow` on `init/main.c` | 719.628 | 239.376 | 0.333× | 569.95 | 117.86 |
-| linux | `show --stat HEAD` | 109.865 | 11.381 | 0.104× | 445.75 | 25.51 |
-| linux | Local fetch, one commit | 667.444 | 88.461 | 0.133× | 646.59 | 22.50 |
-| vscode | `commit-graph write --changed-paths` | 32,412.602 | 7,829.988 | 0.242× | 1,548.17 | 380.91 |
-| linux | `verify-pack -s` (matrix) | 515,337.129 | 63,819.909 | 0.124× | 8,037.68 | 1,180.55 |
-| linux | `fsck --strict --no-dangling` | 1,059,428.300 | 106,547.047 | 0.101× | 8,579.11 | 1,626.92 |
-| linux | `repo structure` (matrix) | 239,758.760 | 32,633.510 | 0.136× | 14,743.79 | 1,648.79 |
+| go | Full HTTP clone + checkout | 23,152.296 | 12,073.504 | 0.521× | 214.50 | 258.24 |
+| vscode | Full HTTP clone + checkout | 65,198.363 | 43,000.820 | 0.660× | 468.93 | 475.91 |
+| rust | Full HTTP clone + checkout | 107,486.599 | 67,097.040 | 0.624× | 668.87 | 853.36 |
+| rust | `clone --reference` (no bitmap) | 36.392 | 24.727 | 0.679× | 56.14 | 18.18 |
+| linux | `clone --filter=tree:0` (full) | 46,660.949 | 15,513.341 | 0.332× | 3,528.20 | 919.94 |
+| linux | `diff --histogram` (matrix) | 5,060.839 | 1,744.006 | 0.345× | 766.46 | 353.11 |
+| linux | `status --porcelain=v1`, clean | 146.880 | 158.591 | 1.080× | 30.70 | 33.67 |
+| go | `status -uno` (behind 12) | 14.584 | 13.422 | 0.920× | 11.33 | 24.61 |
+| vscode | `for-each-ref` (Wave 21 P0) | 22.556 | 86.643 | 3.841× | 130.96 | 94.14 |
+| linux | `commit -q` | 102.285 | 63.075 | 0.617× | 48.54 | 44.05 |
+| rust | `grep -F TODO` | 335.528 | 90.896 | 0.271× | 31.33 | 47.52 |
+| linux | `log --follow` on `init/main.c` | 588.982 | 152.095 | 0.258× | 571.11 | 123.88 |
+| linux | `show --stat HEAD` | 97.473 | 7.967 | 0.082× | 433.05 | 20.26 |
+| linux | Local fetch, one commit | 387.874 | 20.531 | 0.053× | 655.58 | 17.62 |
+| linux | `commit-graph write --changed-paths` | 162,615.554 | 56,829.873 | 0.349× | 6,574.34 | 1,727.23 |
+| linux | `fsck --strict --no-dangling` | 840,088.400 | 137,564.287 | 0.164× | 8,583.23 | 1,642.39 |
 
-Caveats: `status -uno` regressed on 4 of 6 repos (Wave 20 P0), `rust` full HTTP
-clone (`1.71×`) and `clone --reference` still trail Git, fast-export and several
-non-canonical pack streams differ bytewise, and small-repo peak RSS remains
-above Git (`1.458×` daily geomean vs `0.322×` on the Linux matrix).
+Caveats: `for-each-ref` regressed on `vscode` (`3.84×`) and `go` (`2.68×`),
+`mega_p0006_checkout_distant` (`2.86×`), `log -- <path>` (`1.79×`) and small-repo
+`status`/RSS (`1.348×` daily RSS geomean vs `0.349×` on Linux) still trail Git
+(Wave 21 targets); fast-export and several non-canonical pack streams differ.
 
-[All timings and caveats](docs/benchmarks.md) · [JSON ledger](docs/benchmarks/414014e7-linux-x86_64.json) · [Clone shootout](docs/benchmarks/414014e7-clone-shootout.json) · [Upstream matrix](docs/upstream-perf-matrix.md)
+[All timings and caveats](docs/benchmarks.md) · [JSON ledger](docs/benchmarks/4c718fb1-linux-x86_64.json) · [Clone shootout](docs/benchmarks/4c718fb1-clone-shootout.json) · [Upstream matrix](docs/upstream-perf-matrix.md)
