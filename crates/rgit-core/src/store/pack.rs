@@ -1481,17 +1481,17 @@ impl PackWindowCache {
         }
     }
 
-    fn with_whole_pack(file_len: u64, data: Vec<u8>) -> Self {
+    fn with_whole_pack(file_len: u64, data: Arc<Vec<u8>>) -> Self {
         let mut by_offset = HashMap::with_capacity(1);
         by_offset.insert(0, 0);
         Self {
             file_len,
             window_size: PACK_WINDOW_SIZE,
             max_windows: PACK_WINDOW_MAX_COUNT,
-            whole_pack_threshold: WHOLE_PACK_THRESHOLD,
+            whole_pack_threshold: file_len,
             windows: vec![PackWindow {
                 offset: 0,
-                data: WindowData::Owned(data),
+                data: WindowData::Shared(data),
                 last_used: 1,
             }],
             by_offset,
@@ -2147,7 +2147,7 @@ impl Pack {
         let windows = match whole_buf {
             Some(buf) => {
                 super::odb::bump_pack_window_fill(buf.len());
-                PackWindowCache::with_whole_pack(meta.len, buf)
+                PackWindowCache::with_whole_pack(meta.len, Arc::new(buf))
             }
             // Large positional indexes serve scattered object reads. Avoid
             // fetching a full MiB for each unrelated commit or subtree.
@@ -2314,6 +2314,18 @@ impl Pack {
             self.expected,
             self.hash,
         );
+        if let [
+            PackWindow {
+                offset: 0,
+                data: WindowData::Shared(bytes),
+                ..
+            },
+        ] = &self.windows.windows[..]
+            && bytes.len() as u64 == self.windows.file_len
+        {
+            reader.windows = PackWindowCache::with_whole_pack(self.windows.file_len, bytes.clone());
+            return Ok(reader);
+        }
         reader.windows.whole_pack_threshold = 0;
         reader.windows.max_windows = 16;
         reader.windows.window_size = 256 * 1024;

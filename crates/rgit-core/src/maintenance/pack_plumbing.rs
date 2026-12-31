@@ -827,7 +827,21 @@ impl Repository {
                         Some(value) => value,
                         None => write_rev_index_configured(Some(self))?,
                     };
-                    let stream = PackStream::start(output, self.object_hash(), count)?;
+                    let mut stream = PackStream::start(output, self.object_hash(), count)?;
+                    if !build_index
+                        && !options.delta_base_offset
+                        && options.depth.is_none()
+                        && options.window.is_none()
+                        && pack.stream_snapshot(&selected, &mut stream, records_end)?
+                    {
+                        return Ok(Some(EncodedPack {
+                            id: stream.finish()?.into(),
+                            data: Vec::new(),
+                            index: Vec::new(),
+                            mtimes: None,
+                            reverse: None,
+                        }));
+                    }
                     let mut writer =
                         PackWriter::new(stream, records_end).with_compression(compression);
                     if !options.delta_base_offset {

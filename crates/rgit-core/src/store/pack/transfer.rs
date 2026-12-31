@@ -416,6 +416,17 @@ impl LocalPack {
         {
             return Err(Error::Malformed("pack count or bounds"));
         }
+        // This path always scans the pack in full. Share one immutable
+        // buffer across header discovery, verification and output readers
+        // for small packs. The independent trailer check still reads disk.
+        let windows = if len <= 4 * 1024 * 1024 {
+            let mut bytes = vec![0; len as usize];
+            super::file_read_exact_at(&mut file, &mut bytes, 0)?;
+            super::super::odb::bump_pack_window_fill(bytes.len());
+            super::PackWindowCache::with_whole_pack(len, std::sync::Arc::new(bytes))
+        } else {
+            super::PackWindowCache::new(len)
+        };
         let mut pack = super::Pack {
             file,
             end,
@@ -423,7 +434,7 @@ impl LocalPack {
             expected: index.pack_hash(),
             verified: false,
             connectivity: false,
-            windows: super::PackWindowCache::new(len),
+            windows,
         };
         let positions = super::PackPositions::new(&index);
         let mut names = None;
@@ -1095,10 +1106,8 @@ impl LocalPack {
         objects: Vec<(ObjectKind, Oid)>,
     ) -> Result<Vec<u8>, Error> {
         self.pack.check_trailer()?;
-        let positions = Positions::new(&self.index);
         let mut selected = vec![0; self.rows.len()];
-        for (expected, id) in objects {
-            let pos = positions.get(id)? as usize;
+        let mut mark = |pos: usize, expected| {
             let actual = self.rows[pos]
                 .kind
                 .ok_or(Error::Malformed("missing pack kind"))?;
@@ -1106,8 +1115,39 @@ impl LocalPack {
                 return Err(Error::UnexpectedKind { expected, actual });
             }
             selected[pos] = INCLUDED;
+            Ok(())
+        };
+        if objects.len() * 8 >= self.rows.len()
+            && objects
+                .windows(2)
+                .all(|p| p[0].1.as_bytes() < p[1].1.as_bytes())
+        {
+            // A dense bitmap in name order needs only a merge and the
+            // inverse of the already validated physical permutation.
+            let mut inverse = vec![0u32; self.rows.len()];
+            for (pos, &row) in self.index.by_offset.iter().enumerate() {
+                inverse[row as usize] = pos as u32;
+            }
+            let mut names = self
+                .index
+                .raw_oids()
+                .chunks_exact(self.index.kind.byte_len())
+                .zip(inverse);
+            for (expected, id) in objects {
+                let (name, pos) = names
+                    .find(|(name, _)| *name >= id.as_bytes())
+                    .ok_or(Error::MissingObject(id))?;
+                if name != id.as_bytes() {
+                    return Err(Error::MissingObject(id));
+                }
+                mark(pos as usize, expected)?;
+            }
+        } else {
+            let positions = Positions::new(&self.index);
+            for (expected, id) in objects {
+                mark(positions.get(id)? as usize, expected)?;
+            }
         }
-        drop(positions);
         self.verify_selected(|pos, _| selected[pos] == INCLUDED)?;
         Ok(selected)
     }
@@ -1263,6 +1303,65 @@ impl LocalPack {
 
     pub(crate) fn selected_count(selected: &[u8]) -> usize {
         selected.iter().filter(|&&v| v == INCLUDED).count()
+    }
+
+    /// Both selection paths authenticate every selected object on the
+    /// same immutable bytes. For stdout without an output index, copy
+    /// consecutive records together and rewrite only OFS base headers.
+    /// Decline before writing if any dependency needs re-encoding.
+    pub(crate) fn stream_snapshot(
+        &self,
+        selected: &[u8],
+        output: &mut impl io::Write,
+        limit: u64,
+    ) -> Result<bool, Error> {
+        let Some(bytes) = self.pack.windows.whole_pack_slice() else {
+            return Ok(false);
+        };
+        for (pos, row) in self.rows.iter().enumerate() {
+            if selected[pos] == INCLUDED
+                && row.base != FULL
+                && (row.base as usize >= pos
+                    || selected[row.base as usize] != INCLUDED
+                    || row.depth > super::write::MAX_DEPTH)
+            {
+                return Ok(false);
+            }
+        }
+        let mut written = PACK_HEADER;
+        let mut emit = |part: &[u8]| -> Result<(), Error> {
+            written = written
+                .checked_add(part.len() as u64)
+                .filter(|&end| end <= limit)
+                .ok_or(Error::Limit("pack size"))?;
+            output.write_all(part)?;
+            Ok(())
+        };
+        let mut start = PACK_HEADER as usize;
+        let mut header = Vec::with_capacity(48);
+        for (pos, row) in self.rows.iter().enumerate() {
+            let at = self.index.offset_at_order(pos) as usize;
+            if selected[pos] != INCLUDED {
+                if start < at {
+                    emit(&bytes[start..at])?;
+                }
+                start = self.index.offset_at_order_end(pos, self.pack.end) as usize;
+            } else if row.base != FULL && (bytes[at] >> 4) & 7 == 6 {
+                if start < at {
+                    emit(&bytes[start..at])?;
+                }
+                let mut record = &bytes[at..];
+                let (_, size) = read_header(&mut record, at as u64, self.index.kind)?;
+                start = bytes.len() - record.len();
+                let base = self.index.row_at_order(row.base as usize);
+                header.clear();
+                object_header(&mut header, 7, size);
+                header.extend_from_slice(self.index.oid_at_row(base)?.as_bytes());
+                emit(&header)?;
+            }
+        }
+        emit(&bytes[start..self.pack.end as usize])?;
+        Ok(true)
     }
 
     /// Reuse authenticated records in physical order. A cut or forward

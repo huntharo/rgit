@@ -827,6 +827,26 @@ impl<'a> Bitmap<'a> {
                 }
                 Answer::Count(included.count())
             }
+            Query::Pack { .. } if included.count() * 8 >= layout.ids.len() => {
+                // The multi-pack planner needs a sorted set, and a single
+                // pack can merge this selection with its sorted index.
+                let mut objects = Vec::with_capacity(included.count());
+                for (&id, &pos) in layout.ids.iter().zip(&self.inverse) {
+                    if included.has(pos) {
+                        let kind = if self.types[0].has(pos) {
+                            ObjectKind::Commit
+                        } else if self.types[1].has(pos) {
+                            ObjectKind::Tree
+                        } else if self.types[2].has(pos) {
+                            ObjectKind::Blob
+                        } else {
+                            ObjectKind::Tag
+                        };
+                        objects.push((kind, id));
+                    }
+                }
+                Answer::Objects(objects)
+            }
             Query::List | Query::Pack { .. } | Query::Transfer => {
                 let mut objects = Vec::with_capacity(included.count());
                 // Commits first, then trees, blobs and tags, each in
