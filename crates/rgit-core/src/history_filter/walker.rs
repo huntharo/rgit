@@ -780,6 +780,14 @@ impl<'a> Walker<'a> {
         const MIN_TREES: usize = 16;
         const WORKERS: usize = 4;
 
+        // A sparse literal may take thousands of Bloom probes to fill a
+        // batch. Bound speculation as well as tree reads for a short page.
+        // The serial frontier handles distant hits and picks the right
+        // parent at merges where the first-parent prediction can be wrong.
+        let max_steps = self
+            .options
+            .max_count
+            .map_or(MAX_SCAN_STEPS, |n| n.saturating_mul(8).min(MAX_SCAN_STEPS));
         let max_trees = self
             .options
             .max_count
@@ -798,7 +806,7 @@ impl<'a> Walker<'a> {
         let mut seen_trees = super::IdSet::default();
         let mut trees = Vec::new();
         let mut cur = start;
-        for _ in 0..MAX_SCAN_STEPS {
+        for _ in 0..max_steps {
             if trees.len() >= max_trees {
                 break;
             }
@@ -806,9 +814,12 @@ impl<'a> Walker<'a> {
             let Some(&first) = parents.first() else {
                 break;
             };
-            if cur != start && self.graph.unchanged(cur) {
+            if self.graph.unchanged(cur) {
                 cur = first;
                 continue;
+            }
+            if parents.len() > 1 && !self.options.first_parent && max_steps < MAX_SCAN_STEPS {
+                break;
             }
             if let Ok(t) = self.graph.tree(cur)
                 && seen_trees.insert(t)
