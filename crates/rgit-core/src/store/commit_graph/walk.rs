@@ -432,7 +432,7 @@ impl WalkLayer {
         Ok((parents, level, date, time))
     }
 
-    fn unchanged(&self, row: usize) -> Result<bool, Error> {
+    fn unchanged(&self, row: usize, active: Option<&[usize]>) -> Result<bool, Error> {
         let Some(probe) = &self.probe else {
             return Ok(false);
         };
@@ -452,10 +452,13 @@ impl WalkLayer {
         }
         let filter = self.raw.get(probe.filters + begin..probe.filters + end)?;
         let misses = |key| bloom_misses(&filter, probe.hashes, key);
-        Ok(probe
-            .keys
-            .iter()
-            .all(|key| misses(key.full) || key.directory.is_some_and(misses)))
+        let absent = |key: &PathKey| misses(key.full) || key.directory.is_some_and(misses);
+        Ok(match active {
+            Some(indices) => indices
+                .iter()
+                .all(|&i| probe.keys.get(i).is_some_and(absent)),
+            None => probe.keys.iter().all(absent),
+        })
     }
 
     fn check_edges(&mut self, extra: Range<usize>) -> Result<(), Error> {
@@ -980,7 +983,14 @@ impl WalkGraph {
     }
     pub(crate) fn unchanged(&self, pos: u32) -> bool {
         let (l, i) = self.local(pos);
-        self.capture(l.unchanged(i), false)
+        self.capture(l.unchanged(i, None), false)
+    }
+
+    /// Indices refer to the original path list, in any order. Only a
+    /// negative result for every still-active path can skip parent one.
+    pub(crate) fn unchanged_active(&self, pos: u32, active: &[usize]) -> bool {
+        let (layer, row) = self.local(pos);
+        self.capture(layer.unchanged(row, Some(active)), false)
     }
     /// The topological level field, used to detect saturation.
     pub(crate) fn level(&self, pos: u32) -> u64 {
