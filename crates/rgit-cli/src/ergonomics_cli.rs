@@ -546,6 +546,36 @@ fn ls_files(
         .transpose()?;
     let shown_prefix: &[u8] = if args.output.full_name { &[] } else { &prefix };
     let no_abbrev = args.output.no_abbrev.no_abbrev || args.output.abbrev.is_none();
+    if args.filters.others
+        && args.exclusion.exclude_standard
+        && prefix.is_empty()
+        && args.filters.paths.is_empty()
+        && !args.filters.ignored
+        && !args.filters.modified
+        && !args.filters.deleted
+        && !args.filters.killed
+        && !args.filters.stage
+        && !args.filters.unmerged
+        && !args.filters.sparse
+        && !args.selection.cached
+        && !args.selection.debug
+        && !args.selection.resolve_undo
+        && !args.selection.recurse_submodules
+        && args.selection.with_tree.is_none()
+        && !args.output.eol
+        && !args.exclusion.show_directory
+        && args.exclusion.exclude_per_directory.is_none()
+        && excludes.is_empty()
+        && exclude_files.is_empty()
+    {
+        for path in repo.list_others_standard()? {
+            if tagged {
+                out.write_all(b"? ")?;
+            }
+            write_entry_path(out, &path, args.output.nul, false)?;
+        }
+        return Ok(0);
+    }
     let streaming_cached = format.is_none()
         && no_abbrev
         && args.filters.paths.is_empty()

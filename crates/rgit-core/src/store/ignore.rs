@@ -96,7 +96,7 @@ impl IgnoreRules {
 
 struct Excludes {
     name: Vec<u8>,
-    rules: IgnoreRules,
+    rules: Arc<IgnoreRules>,
 }
 
 struct Command {
@@ -226,7 +226,7 @@ fn load_excludes(repo: &Repository, command: Option<&Command>) -> Result<Option<
     }
     Ok(Some(Excludes {
         name,
-        rules: IgnoreRules::new(&bytes, repo.settings().ignore_case),
+        rules: Arc::new(IgnoreRules::new(&bytes, repo.settings().ignore_case)),
     }))
 }
 
@@ -367,6 +367,70 @@ impl Borrow<IgnoreRules> for Source<'_> {
     }
 }
 
+/// Immutable ancestor rules for a walk that has already admitted each
+/// parent. Only directories with ignore files allocate another frame.
+/// Capture command-local protected excludes before entering worker threads.
+pub(crate) struct IgnoreStack {
+    parent: Option<Arc<Self>>,
+    offset: usize,
+    rules: Arc<IgnoreRules>,
+    fold: bool,
+}
+
+impl IgnoreStack {
+    pub(crate) fn root(
+        fold: bool,
+        exclude: Option<&[u8]>,
+        ignore: Option<&[u8]>,
+        listing: Option<&Repository>,
+    ) -> Result<Arc<Self>, Error> {
+        let global = COMMAND.with_borrow(|slot| -> Result<_, Error> {
+            if let Some(repo) = listing {
+                return Ok(load_excludes(repo, slot.as_ref())?.map(|file| file.rules));
+            }
+            Ok(slot
+                .as_ref()
+                .and_then(|cmd| cmd.snapshot.as_ref())
+                .map(|file| file.rules.clone()))
+        })?;
+        let mut root = Arc::new(Self {
+            parent: None,
+            offset: 0,
+            rules: global.unwrap_or_default(),
+            fold,
+        });
+        for bytes in [exclude, ignore].into_iter().flatten() {
+            root = root.push(0, bytes);
+        }
+        Ok(root)
+    }
+
+    pub(crate) fn push(self: &Arc<Self>, offset: usize, bytes: &[u8]) -> Arc<Self> {
+        Arc::new(Self {
+            parent: Some(self.clone()),
+            offset,
+            rules: Arc::new(IgnoreRules::new(bytes, self.fold)),
+            fold: self.fold,
+        })
+    }
+
+    pub(crate) fn ignored(&self, path: &[u8], directory: bool) -> Result<bool, Error> {
+        let mut budget = glob::budget();
+        let mut source = Some(self);
+        while let Some(frame) = source {
+            if let Some(rule) =
+                frame
+                    .rules
+                    .matching(&path[frame.offset..], directory, frame.fold, &mut budget)?
+            {
+                return Ok(rule.ignored);
+            }
+            source = frame.parent.as_deref();
+        }
+        Ok(false)
+    }
+}
+
 /// A top-down walk already checked the parent. Only match the new entry,
 /// starting at the nearest .gitignore. A negation also ends the search.
 pub(crate) fn from_visible_parent<'a>(
@@ -387,9 +451,13 @@ pub(crate) fn from_visible_parent<'a>(
     }
     COMMAND.with_borrow(|slot| {
         let global = slot.as_ref().and_then(|cmd| cmd.snapshot.as_ref());
-        for rules in [get(b".gitignore"), exclude, global.map(|file| &file.rules)]
-            .into_iter()
-            .flatten()
+        for rules in [
+            get(b".gitignore"),
+            exclude,
+            global.map(|file| file.rules.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
         {
             if let Some(rule) = rules.matching(path, directory, fold, &mut budget)? {
                 return Ok(rule.ignored);
@@ -409,7 +477,7 @@ pub(crate) fn from_snapshot<'a>(
     COMMAND.with_borrow(|slot| {
         let mut low = Vec::new();
         if let Some(excludes) = slot.as_ref().and_then(|command| command.snapshot.as_ref()) {
-            low.push((excludes.name.clone(), &excludes.rules));
+            low.push((excludes.name.clone(), excludes.rules.as_ref()));
         }
         if let Some(rules) = exclude {
             low.push((b"info/exclude".to_vec(), rules));

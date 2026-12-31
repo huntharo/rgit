@@ -3157,6 +3157,8 @@ struct LazyMetadata {
     last_ensured: Vec<u8>,
     /// Stage-zero `.gitattributes` rows, used when the worktree copy is absent.
     indexed_attributes: BTreeMap<Vec<u8>, IndexEntry>,
+    #[cfg(target_os = "linux")]
+    exclude: Option<Vec<u8>>,
 }
 
 fn indexed_attributes(entry: &IndexEntry) -> bool {
@@ -3205,10 +3207,16 @@ impl<'a> WorktreeRead<'a> {
             .filter(indexed_attributes)
             .map(|entry| (entry.path.clone(), entry))
             .collect();
+        #[cfg(target_os = "linux")]
+        let mut root_exclude = None;
         let snapshot = if let Some(snapshot) = snapshot {
             snapshot
         } else {
             let (exclude, attributes) = read_info_metadata(common)?;
+            #[cfg(target_os = "linux")]
+            {
+                root_exclude = exclude.clone();
+            }
             let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
             snapshot.read_directory(anchor, b"")?;
             if let Some(entry) = indexed_attributes.get(b".gitattributes".as_slice())
@@ -3242,8 +3250,48 @@ impl<'a> WorktreeRead<'a> {
                 ensured: std::collections::HashSet::new(),
                 last_ensured: Vec::new(),
                 indexed_attributes,
+                #[cfg(target_os = "linux")]
+                exclude: root_exclude,
             }),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn walk_rules(
+        &self,
+    ) -> Result<std::sync::Arc<crate::store::ignore::IgnoreStack>, Error> {
+        Ok(crate::store::ignore::IgnoreStack::root(
+            self.ignorecase,
+            self.lazy.as_ref().and_then(|lazy| lazy.exclude.as_deref()),
+            self.snapshot.bytes(b".gitignore"),
+            None,
+        )?)
+    }
+
+    /// Transfer metadata read through a worker's held directory without
+    /// reopening it. Index-backed attributes use the caller's object reader.
+    pub(crate) fn record_walked(
+        &mut self,
+        dir: &[u8],
+        ignore: Option<Vec<u8>>,
+        attrs: Option<Vec<u8>>,
+    ) -> Result<(), Error> {
+        self.snapshot.record_absent_directory(dir);
+        if let Some(bytes) = ignore {
+            self.snapshot
+                .insert(crate::status::join(dir, b".gitignore"), bytes);
+        }
+        if let Some(bytes) = attrs {
+            self.snapshot
+                .insert(crate::status::join(dir, b".gitattributes"), bytes);
+        } else if self
+            .lazy
+            .as_ref()
+            .is_some_and(|lazy| !lazy.indexed_attributes.is_empty())
+        {
+            self.index_attributes_fallback(dir, false)?;
+        }
+        Ok(())
     }
 
     /// Record a walked directory's metadata from its held handle and listing.
