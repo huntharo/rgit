@@ -23,6 +23,7 @@ pub(in crate::store) struct PointIndex {
     large_rows: usize,
     pages: Vec<(usize, Vec<u8>)>,
     page_reads: usize,
+    prefix_hint: Option<(usize, usize)>,
     promote_len: usize,
     resident: Option<std::sync::Arc<crate::fsx::Snapshot>>,
     // Loaded only by on-disk size queries. An empty snapshot means absent.
@@ -70,6 +71,7 @@ impl PointIndex {
             large_rows,
             pages: Vec::new(),
             page_reads: 0,
+            prefix_hint: None,
             promote_len: 0,
             resident: None,
             reverse: None,
@@ -87,6 +89,7 @@ impl PointIndex {
             large_rows: self.large_rows,
             pages: Vec::new(),
             page_reads: 0,
+            prefix_hint: None,
             promote_len: 0,
             resident: self.resident.clone(),
             reverse: self.reverse.clone(),
@@ -217,8 +220,8 @@ impl PointIndex {
         // rank. Bounds, not the estimate, determine the actual answer.
         if lo < hi {
             let bytes = id.as_bytes();
-            let fraction = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]));
-            let estimate = lo + (((hi - lo) as u64 * fraction) >> 16) as usize;
+            let (_, estimate) = Self::estimate(bytes, lo, hi, self.prefix_hint);
+            let estimate = estimate.clamp(lo, hi - 1);
             let width = self.pack_hash.kind().byte_len();
             let rows = PAGE_BYTES / width;
             let page = estimate - estimate % rows;
@@ -338,6 +341,26 @@ impl PointIndex {
         Ok(lo)
     }
 
+    // For ascending names the rank error between two neighbors is much
+    // smaller than the error across an entire fanout bucket. A previous
+    // hit shifts the next guess only. Search bounds always come from disk.
+    fn estimate(
+        bytes: &[u8],
+        lo: usize,
+        hi: usize,
+        hint: Option<(usize, usize)>,
+    ) -> (usize, usize) {
+        let fraction = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]));
+        let rank = lo + (((hi - lo) as u64 * fraction) >> 16) as usize;
+        let adjusted = match hint {
+            Some((last, row)) if last >= lo && last <= rank && rank - last < (hi - lo) / 4 => {
+                row + (rank - last)
+            }
+            _ => rank,
+        };
+        (rank, adjusted)
+    }
+
     pub(in crate::store) fn prefix(
         &mut self,
         id: Oid,
@@ -346,7 +369,11 @@ impl PointIndex {
     ) -> Result<(), Error> {
         let whole = digits / 2;
         let prefix = id.as_bytes();
-        for row in self.lower_bound(id)?..self.count() {
+        let first = self.lower_bound(id)?;
+        let bucket = usize::from(prefix[0]);
+        let (lo, hi) = (self.fanout[bucket], self.fanout[bucket + 1]);
+        self.prefix_hint = Some((Self::estimate(prefix, lo, hi, None).0, first));
+        for row in first..self.count() {
             let found = self.id(row)?;
             let bytes = found.as_bytes();
             if !bytes.starts_with(&prefix[..whole])
@@ -683,7 +710,7 @@ impl PointIndex {
     ) -> Result<Vec<Option<Entry>>, Error> {
         // A thousand refs in a medium index usually land within 50 rows
         // of the estimate. Retain wider probes for very large buckets.
-        let oid_window_bytes = if count < 1_500_000 { 2048 } else { 8192 };
+        let oid_window_bytes = if count < 1_500_000 { 2048 } else { 4096 };
         const TABLE_WINDOW_BYTES: usize = 16 * 1024;
         let oid_rows_cap = (oid_window_bytes / width).max(1);
         let mut oid_buf = vec![0u8; oid_rows_cap * width];
@@ -694,10 +721,12 @@ impl PointIndex {
         let mut prev_row = 0usize;
         let mut prev_bucket = usize::MAX;
 
+        let mut hint = None;
         for (idx, &id) in sorted_ids.iter().enumerate() {
             let bytes = id.as_bytes();
             let bucket = bytes[0] as usize;
             let (mut lo, mut hi) = (fanout[bucket], fanout[bucket + 1]);
+            let (rank, estimate) = Self::estimate(bytes, lo, hi, hint);
             if bucket == prev_bucket {
                 lo = lo.max(prev_row);
             } else {
@@ -750,10 +779,6 @@ impl PointIndex {
                 Some(m) => m,
                 None => {
                     // Interpolation estimate centered in the first window.
-                    let b_lo = fanout[bucket];
-                    let b_hi = fanout[bucket + 1];
-                    let fraction = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]));
-                    let estimate = b_lo + (((b_hi - b_lo) as u64 * fraction) >> 16) as usize;
                     let est = estimate.clamp(lo, hi - 1);
                     let load_window = |file: &mut File,
                                        oid_buf: &mut [u8],
@@ -843,6 +868,7 @@ impl PointIndex {
             };
             if let Some(row) = matched {
                 prev_row = row;
+                hint = Some((rank, row));
                 hits.push((idx, row));
             }
         }

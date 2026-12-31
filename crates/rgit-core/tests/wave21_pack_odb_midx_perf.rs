@@ -77,10 +77,65 @@ fn configured_header_batches_bound_pack_and_index_bytes() -> Result {
             "{work:?}"
         );
         assert_eq!(work.point_resident_bytes, 0);
+        let mut abbreviations = repo.abbreviations(Some(7))?;
+        for &id in &ids[1..] {
+            assert_eq!(abbreviations.diff_id(id)?, &id.to_string()[..7]);
+        }
         assert!(
             (count * 1024..=count * 2100).contains(&work.point_index_bytes),
             "{work:?}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_long_listing_reads_one_header_per_distinct_selected_blob() -> Result {
+    use crate::common::git_command;
+    use rgit_core::{BStr, TreeSelection};
+    use std::process::Stdio;
+    for unique in [100, 1000] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        let mut import = git_command(root)
+            .args(["fast-import", "--quiet", "--depth=0"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut pipe = std::io::BufWriter::new(import.stdin.take().ok_or("fast-import")?);
+        writeln!(
+            pipe,
+            "commit refs/heads/main\ncommitter A <a@a> 1700000000 +0000\ndata 1\nx"
+        )?;
+        for i in 0..unique {
+            for copy in 0..42 {
+                writeln!(
+                    pipe,
+                    "M 100644 inline drivers/gpu/d{copy:02}/f{i:04}\ndata 4\n{i:04}"
+                )?;
+            }
+        }
+        writeln!(pipe, "M 100644 inline other/cold\ndata 4\ncold\n\ndone")?;
+        drop(pipe);
+        assert!(import.wait()?.success());
+        let repo = Repository::discover(root)?;
+        reset_hotpath_counters();
+        let rows = repo.list_tree(
+            BStr::new("HEAD"),
+            &TreeSelection {
+                recursive: true,
+                long: true,
+                ..Default::default()
+            },
+            &[b"drivers/gpu".to_vec()],
+        )?;
+        assert_eq!(rows.len(), 42 * unique);
+        assert!(rows.iter().all(|r| r.size == Some(4)));
+        let work = hotpath_counters();
+        assert_eq!(work.header_lookups, unique, "{work:?}");
+        assert_eq!(work.pack_headers, unique, "{work:?}");
+        assert_eq!(work.odb_blob_reads, 0);
+        assert!(work.pack_catalog_opens <= 2, "{work:?}");
     }
     Ok(())
 }
