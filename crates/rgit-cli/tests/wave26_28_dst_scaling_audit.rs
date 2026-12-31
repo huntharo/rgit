@@ -126,6 +126,7 @@ mod scaling {
                 .env("RGIT_TEST_COUNT_IO", "1")
                 .output()?;
             let mut counts = [0; 3];
+            let mut preflight = 0;
             for line in std::str::from_utf8(&out.stderr)?.lines() {
                 if let Some(row) = line.strip_prefix("rgit-test-io ") {
                     let (op, value) = row.split_once(' ').ok_or("missing IO weight")?;
@@ -133,12 +134,23 @@ mod scaling {
                         "scan" => 0,
                         "open_read" => 1,
                         "lstat" | "sub" | "create_new" => 2,
+                        // Logical blob checks are separate from filesystem
+                        // calls. Each changed path has at most one preimage
+                        // and one output, even across parallel batches.
+                        "checkout-preflight" => {
+                            preflight += value.parse::<usize>()?;
+                            continue;
+                        }
                         _ => return Err(row.to_string().into()),
                     };
                     counts[kind] += value.parse::<usize>()?;
                 }
             }
             let bytes = ok(out)?;
+            assert!(
+                preflight <= 2 * n,
+                "{args:?} checked {preflight} blobs at {n}"
+            );
             assert!(
                 counts[1] >= n,
                 "{args:?} missing object or ref reads {counts:?}"
