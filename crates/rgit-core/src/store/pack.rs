@@ -1430,6 +1430,14 @@ struct PackWindow {
     last_used: u64,
 }
 
+/// Only unplanned point lookups graduate to sustained windows.
+#[derive(Clone, Copy)]
+enum HeaderReads {
+    Adaptive(u8),
+    Windowed,
+    Direct,
+}
+
 struct PackWindowCache {
     file_len: u64,
     window_size: usize,
@@ -1439,7 +1447,7 @@ struct PackWindowCache {
     by_offset: HashMap<u64, usize>,
     last_idx: usize,
     clock: u64,
-    header_reads: usize,
+    header_reads: HeaderReads,
     shared: Option<Arc<SharedPackWindows>>,
 }
 
@@ -1468,7 +1476,7 @@ impl PackWindowCache {
             by_offset: HashMap::new(),
             last_idx: 0,
             clock: 0,
-            header_reads: 0,
+            header_reads: HeaderReads::Adaptive(0),
             shared: None,
         }
     }
@@ -1489,7 +1497,7 @@ impl PackWindowCache {
             by_offset,
             last_idx: 0,
             clock: 1,
-            header_reads: 0,
+            header_reads: HeaderReads::Adaptive(0),
             shared: None,
         }
     }
@@ -1510,7 +1518,7 @@ impl PackWindowCache {
             by_offset: HashMap::new(),
             last_idx: 0,
             clock: 0,
-            header_reads: 0,
+            header_reads: HeaderReads::Adaptive(0),
             shared: None,
         }
     }
@@ -2242,40 +2250,32 @@ impl Pack {
         }
     }
 
-    /// Tune the window cache for an ascending-offset header batch based on the
-    /// average byte gap between requested records: dense passes stream in
-    /// reusable 256 KiB windows (1 MiB cap, zero page-fault storm), while sparse
-    /// passes over multi-GiB packs use 8 KiB windows to avoid read amplification.
+    /// Stream nearby headers together. For scattered refs read an unaligned
+    /// prefix directly so even a header straddling a page costs one read.
     pub(super) fn configure_header_batch(&mut self, avg_gap: u64) {
-        self.windows.header_reads = usize::MAX;
+        self.windows.header_reads = HeaderReads::Windowed;
         if self.windows.file_len <= self.windows.whole_pack_threshold {
             return;
         }
-        let (want_size, want_max) =
-            if self.windows.file_len <= 32 * 1024 * 1024 || avg_gap < 8 * 1024 {
-                (128 * 1024, 16)
-            } else {
-                (8 * 1024, 256)
-            };
-        if self.windows.window_size != want_size {
+        let (size, count) = match avg_gap {
+            0..8192 => (128 * 1024, 16),
+            8192..65536 => (8192, 64),
+            _ => {
+                self.windows.header_reads = HeaderReads::Direct;
+                (512, 4)
+            }
+        };
+        if self.windows.window_size != size {
             self.windows.clear_windows();
-            self.windows.window_size = want_size;
-            self.windows.max_windows = want_max;
-        } else if self.windows.max_windows < want_max {
-            self.windows.max_windows = want_max;
+            self.windows.window_size = size;
+            self.windows.max_windows = count;
         }
     }
 
-    /// Worker reader for parallel header-only batch resolution on huge packs.
     #[cfg(unix)]
     pub(super) fn header_only_reader(&self, avg_gap: u64) -> Result<Self, Error> {
-        let (win_size, max_wins) = if avg_gap < 8 * 1024 {
-            (256 * 1024, 4)
-        } else {
-            (8 * 1024, 64)
-        };
-        let mut reader = self.private_window_reader(win_size, max_wins)?;
-        reader.windows.header_reads = usize::MAX;
+        let mut reader = self.private_window_reader(128 * 1024, 16)?;
+        reader.configure_header_batch(avg_gap);
         Ok(reader)
     }
 
@@ -3138,17 +3138,22 @@ impl Pack {
         stream: &mut Option<Inflate>,
     ) -> Result<RecordHeader, Error> {
         super::count_work(|w| w.pack_headers += 1);
-        self.windows.header_reads = self.windows.header_reads.saturating_add(1);
         let len = self.record_len(entry)?;
         let n = len.min(512) as usize;
-        if self.windows.header_reads > 8 {
-            if self.windows.file_len > self.windows.whole_pack_threshold
-                && self.windows.windows.is_empty()
-                && self.windows.window_size < SUSTAINED_PACK_WINDOW_SIZE
-            {
-                self.windows.window_size = SUSTAINED_PACK_WINDOW_SIZE;
-                self.windows.max_windows = self.windows.max_windows.max(256);
+        if let HeaderReads::Adaptive(reads) = &mut self.windows.header_reads {
+            *reads += 1;
+            if *reads > 8 {
+                self.windows.header_reads = HeaderReads::Windowed;
+                if self.windows.file_len > self.windows.whole_pack_threshold
+                    && self.windows.windows.is_empty()
+                    && self.windows.window_size < SUSTAINED_PACK_WINDOW_SIZE
+                {
+                    self.windows.window_size = SUSTAINED_PACK_WINDOW_SIZE;
+                    self.windows.max_windows = self.windows.max_windows.max(256);
+                }
             }
+        }
+        if matches!(self.windows.header_reads, HeaderReads::Windowed) {
             let slice = self.windows.slice_at(&mut self.file, entry.offset)?;
             if slice.len() >= n {
                 if let Some(record) =
@@ -3177,6 +3182,7 @@ impl Pack {
             buf[..n].copy_from_slice(bytes);
         } else {
             file_read_exact_at(&mut self.file, &mut buf[..n], entry.offset)?;
+            super::odb::count_bytes(|perf| perf.direct_header_bytes += n);
         }
         self.header_from(entry.offset, len, &buf[..n], stream)
     }

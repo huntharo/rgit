@@ -103,6 +103,9 @@ const LOOSE_SHARD_BLOOM_MAX_ENTRIES: usize = 8_192;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OdbPerfCounters {
+    pub direct_header_bytes: usize,
+    pub point_index_bytes: usize,
+    pub point_resident_bytes: usize,
     pub pack_file_reads: usize,
     pub pack_window_bytes: usize,
     pub pack_window_fills: usize,
@@ -124,6 +127,9 @@ pub struct OdbPerfCounters {
 std::thread_local! {
     static ODB_PERF_COUNTERS: std::cell::Cell<OdbPerfCounters> =
         const { std::cell::Cell::new(OdbPerfCounters {
+            direct_header_bytes: 0,
+            point_index_bytes: 0,
+            point_resident_bytes: 0,
             pack_file_reads: 0,
             pack_window_bytes: 0,
             pack_window_fills: 0,
@@ -152,6 +158,12 @@ pub fn odb_perf_counters() -> OdbPerfCounters {
     ODB_PERF_COUNTERS.get()
 }
 
+pub(super) fn count_bytes(update: impl FnOnce(&mut OdbPerfCounters)) {
+    let mut perf = odb_perf_counters();
+    update(&mut perf);
+    ODB_PERF_COUNTERS.set(perf);
+}
+
 pub(super) fn bump_pack_file_read() {
     ODB_PERF_COUNTERS.with(|c| {
         let mut v = c.get();
@@ -170,9 +182,12 @@ pub(super) fn bump_pack_window_fill(bytes: usize) {
 }
 
 /// Add a scan worker's thread-local counts to the calling thread's.
-fn add_scan_perf(counters: &OdbPerfCounters) {
+pub(super) fn add_scan_perf(counters: &OdbPerfCounters) {
     // Name every field, so that a new counter cannot be left out.
     let &OdbPerfCounters {
+        direct_header_bytes,
+        point_index_bytes,
+        point_resident_bytes,
         pack_file_reads,
         pack_window_bytes,
         pack_window_fills,
@@ -190,6 +205,9 @@ fn add_scan_perf(counters: &OdbPerfCounters) {
         pack_index_rows,
     } = counters;
     let mut total = odb_perf_counters();
+    total.direct_header_bytes += direct_header_bytes;
+    total.point_index_bytes += point_index_bytes;
+    total.point_resident_bytes += point_resident_bytes;
     total.pack_file_reads += pack_file_reads;
     total.pack_window_bytes += pack_window_bytes;
     total.pack_window_fills += pack_window_fills;
@@ -673,8 +691,7 @@ impl ObjectDatabase {
         Ok(true)
     }
 
-    // Restrict concurrent metadata readers to small numbers of packs.
-    // Avoid replicating a full MIDX, a chain, or large in-memory indexes.
+    // Keep speculative header batches local to simple pack layouts.
     pub(crate) fn parallel_headers(&self) -> bool {
         if self.promisor.is_some() || !self.alternates.is_empty() {
             return false;

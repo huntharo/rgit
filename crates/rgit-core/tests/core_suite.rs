@@ -90,6 +90,7 @@ mod wave19_dag_history_merge_scaling;
 mod wave19_refs_midx_bloom;
 mod wave21_checkout_status_diff_perf;
 mod wave21_history_dag_merge_perf;
+mod wave21_pack_odb_midx_perf;
 mod wave21_reftable_ref_format_perf;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
