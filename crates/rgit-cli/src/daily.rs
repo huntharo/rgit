@@ -223,6 +223,10 @@ impl Log {
             if let Some(n) = s
                 .strip_prefix("--max-count=")
                 .or_else(|| s.strip_prefix("-n"))
+                .or_else(|| {
+                    s.strip_prefix('-')
+                        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                })
                 && !n.is_empty()
             {
                 args.walk.limits.max_count = Some(n.parse().ok()?);
@@ -240,6 +244,18 @@ impl Log {
                 continue;
             }
             match s {
+                "--no-renames" if !args.order.no_renames => args.order.no_renames = true,
+                "--no-abbrev" if !args.order.no_abbrev => {
+                    // Match Log's conditional Clap default without building
+                    // the full command tree or resetting earlier format flags.
+                    use clap::FromArgMatches;
+                    let matches =
+                        pretty::PrettyArgs::augment_args_for_update(crate::ClapCommand::new("log"))
+                            .try_get_matches_from(["log", "--abbrev=64"])
+                            .ok()?;
+                    args.pretty.update_from_arg_matches(&matches).ok()?;
+                    args.order.no_abbrev = true;
+                }
                 "-n" | "--max-count" => {
                     let val = iter.next()?.to_str()?;
                     args.walk.limits.max_count = Some(val.parse().ok()?);
