@@ -3249,6 +3249,9 @@ impl Repository {
         let mut indexed_midpoint = false;
         // Only memoize successful peels. Replay each occurrence with its own
         // side, name and polarity, including tag and non-commit objects.
+        // Keep the first tip inline. A single range can still feed the
+        // same object to both sides, even with just one revision argument.
+        let mut first = None;
         let mut peeled = crate::inspection::IdMap::default();
         let mut add = |id: ObjectId,
                        name: &[u8],
@@ -3261,7 +3264,11 @@ impl Repository {
                 }
                 return Ok(());
             }
-            let (oid, kind) = if let Some(&hit) = peeled.get(&id) {
+            let (oid, kind) = if let Some((key, hit)) = first
+                && key == id
+            {
+                hit
+            } else if let Some(&hit) = peeled.get(&id) {
                 hit
             } else {
                 TIP_PEELS.set(TIP_PEELS.get() + 1);
@@ -3271,7 +3278,9 @@ impl Repository {
                 {
                     walk.check_row(pos, &object.data)?;
                 }
-                if options.has_ref_selectors() || revisions.len() > 1 || options.bisect_refs {
+                if first.is_none() {
+                    first = Some((id, (oid, object.kind)));
+                } else {
                     peeled.insert(id, (oid, object.kind));
                 }
                 (oid, object.kind)

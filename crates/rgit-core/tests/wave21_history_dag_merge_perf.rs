@@ -100,6 +100,13 @@ fn one_peel_per_duplicate_tip_and_one_per_annotated_tag() -> Result {
         )?;
         assert!(list.commits.is_empty());
         assert_eq!(take_walk_counts().0, 1);
+        let list = repo.rev_list(
+            &[BStr::new(b"v1..v1")],
+            &RevListOptions::default(),
+            GraphLimits::default(),
+        )?;
+        assert!(list.commits.is_empty());
+        assert_eq!(take_walk_counts().0, 1);
     }
     Ok(())
 }
