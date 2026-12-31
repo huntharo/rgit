@@ -1217,7 +1217,7 @@ impl Repository {
                 .ok_or(Error::UnsupportedCapability("reference pattern work limit"))?;
             Ok::<_, Error>(())
         };
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(references.len());
         if let RefSource::Branches { locals: true, .. } = query.source
             && let (None, Some(head)) = self.inner.head_reference()?
         {
@@ -1514,7 +1514,7 @@ impl Repository {
                 .iter()
                 .map(|revision| self.resolve(revision))
                 .collect::<Result<HashSet<_>, _>>()?;
-            let mut kept = Vec::new();
+            let mut kept = Vec::with_capacity(candidates.len());
             for candidate in candidates {
                 let mut id = candidate.id;
                 let mut hit = targets.contains(&id);
@@ -1544,7 +1544,7 @@ impl Repository {
             // Two names of the same annotated tag share the whole peel,
             // including the non-commit result. Keep names in listing order.
             let mut commits = IdMap::default();
-            let mut peeled = Vec::new();
+            let mut peeled = Vec::with_capacity(candidates.len());
             for candidate in candidates {
                 let commit = match commits.entry(candidate.id) {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
@@ -1699,7 +1699,7 @@ impl Repository {
                 && candidates.iter().all(|c| c.label.is_none())
                 && candidates.is_sorted_by(|left, right| left.name <= right.name);
             if !already_sorted {
-                candidates.sort_by(|left, right| {
+                candidates.sort_unstable_by(|left, right| {
                     compare_head(left, right).then_with(|| compare_name(left, right))
                 });
             }
@@ -1714,7 +1714,7 @@ impl Repository {
                 }
             }
             let has_label = candidates.iter().any(|c| c.label.is_some());
-            candidates.sort_by(|left, right| {
+            candidates.sort_unstable_by(|left, right| {
                 if has_label {
                     let head = compare_head(left, right);
                     if head != Ordering::Equal {
@@ -1780,7 +1780,7 @@ impl Repository {
         // Batch unconditional metadata in OID order so neighboring lookups
         // reuse positional index pages. Never look past --count or speculate
         // on conditional atoms.
-        if candidates.len().min(limit) >= 64
+        if candidates.len().min(limit) >= 16
             && query.format.nodes.iter().any(|node| {
                 matches!(
                     node,
@@ -1852,6 +1852,14 @@ struct RowObjects {
     peeled: Option<Option<(ObjectId, Loaded)>>,
 }
 
+fn full_hex(id: ObjectId, buf: &mut [u8; 64]) -> &[u8] {
+    let bytes = id.as_bytes();
+    for (pair, &byte) in buf.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        *pair = rgit_kernel::oid::hex_byte(byte);
+    }
+    &buf[..bytes.len() * 2]
+}
+
 fn cached_header(
     objects: &mut InspectionObjects,
     headers: &mut IdMap<(ObjectKind, u64)>,
@@ -1887,7 +1895,12 @@ impl Context<'_> {
             .objects
             .as_mut()
             .ok_or_else(|| Error::Other("object store unavailable".into()))?;
-        objects.batch_headers(ids, &mut self.headers)
+        let resolved = objects.batch_headers_optional(ids)?;
+        for (&id, header) in ids.iter().zip(resolved) {
+            self.headers
+                .insert(id, header.ok_or(Error::MissingObject(id))?);
+        }
+        Ok(())
     }
 
     fn metadata(&mut self, id: ObjectId) -> Result<(ObjectKind, u64), Error> {
@@ -1995,7 +2008,7 @@ impl Context<'_> {
 
     fn id_text(&mut self, id: ObjectId, abbrev: Abbrev) -> Result<Vec<u8>, Error> {
         match abbrev {
-            Abbrev::Full => Ok(id.to_string().into_bytes()),
+            Abbrev::Full => Ok(full_hex(id, &mut [0; 64]).to_vec()),
             Abbrev::Short(length) => self.abbreviate(id, length),
         }
     }
@@ -2569,9 +2582,7 @@ impl Context<'_> {
                         deref: false,
                         field: Field::ObjectName(Abbrev::Full),
                     } => {
-                        for &byte in candidate.id.as_bytes() {
-                            out.extend_from_slice(&rgit_kernel::oid::hex_byte(byte));
-                        }
+                        out.extend_from_slice(full_hex(candidate.id, &mut [0; 64]));
                     }
                     Atom {
                         deref: false,

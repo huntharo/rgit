@@ -125,7 +125,7 @@ impl Repository {
             }
             head => head,
         };
-        let mut candidates = Vec::new();
+        let mut candidates = Vec::with_capacity(refs.len() + 1);
         let matches = |name: &[u8]| {
             options.patterns.is_empty()
                 || options
