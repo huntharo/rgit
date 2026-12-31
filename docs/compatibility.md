@@ -604,6 +604,36 @@ the destination as a status letter and path. Path checkout accepts
 [pathspecs](#pathspecs). Explicit ignored add operands refuse the whole
 command.
 
+## Worktree, reference, history and pack reads (Wave 21, PWR-1287–PWR-1292)
+
+- `checkout` and `switch` probe live reflink support before reading donor
+  indexes. The donor policy for `reset` and `worktree` is unchanged. On Linux,
+  `status` and an unrestricted root `ls-files -o --exclude-standard` share a
+  parallel directory walk. Tracked worktree diffs skip worktree ignore file
+  contents but still check root entry types. The shortcut that returns a
+  proven clean diff before loading attributes is disabled on macOS.
+- `for-each-ref` batches unconditional object headers from 16 rows, respects
+  `--count`, evaluates conditional fields on demand and reports missing
+  objects required by the format. Indexed reftable lookups cache immutable
+  blocks. Bounded pages use 16 KiB read-ahead and a single common layer can
+  stream live names. Automatic append-only reflog updates skip prior log
+  searches. Deletions still inspect prior log keys and case-folded writes
+  still scan the namespace under lock. Pruning checks headers, footer CRCs,
+  section positions and stack ranges under lock without decoding records.
+- The fast parsers for `log` and `rev-list` handle numeric limits (`-N`),
+  `--no-abbrev` and `--no-renames`. The last flag is a no-op for `rev-list`.
+  Counts deduplicate equal tips and graph walks allocate bitsets by touched
+  block. `merge-tree` shares its reader across base selection and traversal.
+  `last-modified` checks changed-path Bloom filters for active paths across
+  directories and bounds retained trees. On Unix, eligible packed history
+  queries can prefetch the first page in parallel.
+- Unix pack scans use up to eight readers. Sparse ref and tree listings
+  can use 512-byte or 8 KiB windows. For packs with at least 131,072 records
+  and 16 MiB of data, parallel `cat-file --batch-all-objects` header scans
+  decode 4,096 records per chunk. `pack-objects --stdout` can reuse verified
+  snapshots of packs up to 4 MiB and combine validated disjoint packs
+  covered by a multi-pack index.
+
 ## Linux history queries (PWR-1070, PWR-1073, PWR-1074)
 
 - `blame --reverse A..B` inverts the relevant parent edges down to the
