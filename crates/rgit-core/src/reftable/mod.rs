@@ -9,7 +9,7 @@ mod linked;
 mod publication;
 pub(crate) mod scan;
 #[doc(hidden)]
-pub use scan::take_record_visits;
+pub use scan::{ScanIo, take_record_visits, take_scan_io};
 
 use std::collections::{BTreeMap, BTreeSet, hash_map::RandomState};
 use std::hash::BuildHasher;
@@ -21,7 +21,7 @@ use crate::fsx::{Anchor, Kind, Root, file_id};
 use crate::write::{LockFile, failpoint};
 pub use rgit_kernel::reftable::{Entry, Hash, LogUpdate, Record, RefValue, Table, split_log_key};
 use rgit_kernel::reftable::{
-    Error as FormatError, Header, Sections, geometric_suffix, log_key, merge, validate_stack,
+    Error as FormatError, Header, geometric_suffix, log_key, merge, validate_stack,
 };
 
 const DIR: &[u8] = b"reftable";
@@ -349,6 +349,7 @@ impl Stack {
                 check_namespaces(live.iter().map(|(name, _)| name), changes, true)?;
             }
             let mut log_entries = prepare_logs(logs, next_update)?;
+            let appended = log_entries.len();
             for (key, live) in prior_logs {
                 if live
                     && refs.get(split_log_key(&key)?.0).is_some_and(|entry| {
@@ -367,7 +368,9 @@ impl Stack {
                     });
                 }
             }
-            log_entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            if log_entries.len() != appended {
+                log_entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            }
             Some(Table {
                 header: Header::unaligned(self.hash, next_update, next_update),
                 refs: refs.into_values().collect(),
@@ -655,11 +658,25 @@ impl Stack {
     pub fn prune(&self) -> Result<usize, Error> {
         let dir = self.git.sub(DIR)?;
         let lock = self.lock(&dir)?;
-        let layers = self.load(&dir, &read(&dir, LIST)?)?;
-        let Some(top) = layers.last() else {
+        // Pruning needs the stack ranges, not the contents of every
+        // ref and reflog. Check each repeated header, footer and CRC under
+        // the manifest lock before considering any unlisted file.
+        let list = read(&dir, LIST)?;
+        let names = table_names(&list)?;
+        let mut headers = Vec::with_capacity(names.len());
+        for name in &names {
+            let (mut file, meta) = match retry_io(|| dir.open_read(name)) {
+                Err(error) if missing(&error) => return Err(Error::MissingTable(name.to_vec())),
+                result => result?,
+            };
+            let len = usize::try_from(meta.len).map_err(|_| FormatError::Truncated)?;
+            headers.push(scan::RefTable::read_layout(&mut file, len, self.hash)?.0);
+        }
+        validate_stack(headers.iter().copied())?;
+        let Some(top) = headers.last() else {
             return Ok(0);
         };
-        let listed: BTreeSet<_> = layers.iter().map(|layer| layer.name.as_slice()).collect();
+        let listed: BTreeSet<_> = names.into_iter().collect();
         let mut removed = 0;
         for (name, kind) in dir.read_dir(b"")? {
             if !matches!(kind, Kind::File { .. })
@@ -674,13 +691,16 @@ impl Stack {
                 Err(crate::Error::Io(error)) if rgit_fs_win::deletion_deferred(&error) => continue,
                 result => result?,
             };
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            drop(file);
-            let Ok((header, _, _)) = Sections::decode(&bytes) else {
+            let Ok(len) = usize::try_from(meta.len) else {
                 continue;
             };
-            if header.hash == self.hash && header.max <= top.table.header.max {
+            let header = match scan::RefTable::read_layout(&mut file, len, self.hash) {
+                Ok((header, _, _)) => header,
+                Err(Error::Format(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            drop(file);
+            if header.max <= top.max {
                 let mut input_lock = name.clone();
                 input_lock.extend_from_slice(b".lock");
                 check_lock(&dir, &lock)?;
@@ -762,7 +782,7 @@ impl Stack {
 }
 
 fn prepare_logs(logs: &[LogChange], update: u64) -> Result<Vec<Entry>, Error> {
-    let mut log_entries = BTreeMap::new();
+    let mut log_entries = Vec::with_capacity(logs.len());
     for log in logs {
         validate_name(&log.name)?;
         let key = log_key(&log.name, update)?;
@@ -780,20 +800,19 @@ fn prepare_logs(logs: &[LogChange], update: u64) -> Result<Vec<Entry>, Error> {
                 log.message.push(b'\n');
             }
         }
-        if log_entries
-            .insert(
-                key.clone(),
-                Entry {
-                    key,
-                    record: Record::Log(value),
-                },
-            )
-            .is_some()
-        {
-            return Err(Error::InvalidBatch);
-        }
+        log_entries.push(Entry {
+            key,
+            record: Record::Log(value),
+        });
     }
-    Ok(log_entries.into_values().collect())
+    log_entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    if log_entries
+        .windows(2)
+        .any(|pair| pair[0].key == pair[1].key)
+    {
+        return Err(Error::InvalidBatch);
+    }
+    Ok(log_entries)
 }
 
 fn check_namespaces<'a>(

@@ -34,7 +34,8 @@ pub(super) fn stage_list_names<'a>(
     check_lock(dir, lock)?;
     let bytes = bytes.into();
     let name = write_table(dir, header, &bytes)?;
-    let mut list = Vec::new();
+    let mut list =
+        Vec::with_capacity(prefix.iter().map(|n| n.len() + 1).sum::<usize>() + name.len() + 1);
     for name in prefix
         .iter()
         .copied()

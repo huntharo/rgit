@@ -42,6 +42,12 @@ const PROBE: usize = 2 * REF_LIMIT;
 /// Whether every byte is common in names and none can break a rule. Other
 /// names take the full validator.
 fn plain(name: &[u8]) -> bool {
+    plain_after_shared(name, 0)
+}
+
+// The caller has already established that the shared prefix belonged to
+// a plain name. Include the byte across the boundary in the slash check.
+pub(super) fn plain_after_shared(name: &[u8], shared: usize) -> bool {
     const PLAIN: [bool; 256] = {
         let mut table = [false; 256];
         let mut byte = 0;
@@ -53,8 +59,8 @@ fn plain(name: &[u8]) -> bool {
         table
     };
     let mut ok = name.starts_with(b"refs/") && name.len() <= REF_LIMIT;
-    let mut previous = b'/';
-    for &byte in name {
+    let mut previous = if shared == 0 { b'/' } else { name[shared - 1] };
+    for &byte in &name[shared..] {
         ok &= PLAIN[usize::from(byte)] & (byte != b'/' || previous != b'/');
         previous = byte;
     }

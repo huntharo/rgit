@@ -6,9 +6,7 @@ use rgit_kernel::reftable::{
     Block, BlockBuilder, BlockKind, Entry, Error as FormatError, MAX_BLOCK_SIZE, Record, Sections,
     Table, block_header,
 };
-use zlib_rs::{
-    DeflateConfig, Inflate, InflateFlush, ReturnCode, Status, compress_bound, compress_slice,
-};
+use zlib_rs::{Deflate, DeflateFlush, Inflate, InflateFlush, Status, compress_bound};
 
 use super::Error;
 
@@ -99,6 +97,7 @@ fn decode_with(
     let mut last_section = Section::Ref;
     let mut first_object = None;
     let mut first_log = None;
+    let mut inflater = LogInflater::default();
     let mut last_object_key = Vec::new();
     while offset < end {
         let prelude = if offset == 0 { header_size } else { 0 };
@@ -118,12 +117,11 @@ fn decode_with(
             previous_key.clear();
         }
         last_section = section;
-        let inflated;
         let (raw, next) = if kind == BlockKind::Log {
             first_log.get_or_insert(position);
-            let (raw, consumed) = inflate(&data[offset..leader + 4], &data[leader + 4..], length)?;
-            inflated = raw;
-            (inflated.as_slice(), leader + 4 + consumed)
+            let (raw, consumed) =
+                inflater.inflate(&data[offset..leader + 4], &data[leader + 4..], length)?;
+            (raw, leader + 4 + consumed)
         } else {
             if matches!(kind, BlockKind::Ref | BlockKind::Object)
                 && header.block_size != 0
@@ -289,24 +287,37 @@ fn append_ordered(target: &mut Vec<Entry>, mut entries: Vec<Entry>) -> Result<()
     Ok(())
 }
 
-pub(super) fn inflate(
-    prefix: &[u8],
-    input: &[u8],
-    length: usize,
-) -> Result<(Vec<u8>, usize), Error> {
-    // One additional byte lets the inflater consume the stream trailer and
-    // distinguishes an overlong stream from one of exactly the declared size.
-    let mut output = vec![0; length + 1];
-    output[..prefix.len()].copy_from_slice(prefix);
-    let mut inflater = Inflate::new(true, 15);
-    let status = inflater
-        .decompress(input, &mut output[prefix.len()..], InflateFlush::Finish)
-        .map_err(|error| Error::Compression(std::io::Error::other(error.as_str()).into()))?;
-    if status != Status::StreamEnd || inflater.total_out() as usize != length - prefix.len() {
-        return Err(FormatError::BlockLength.into());
+#[derive(Default)]
+pub(super) struct LogInflater {
+    stream: Option<Inflate>,
+    output: Vec<u8>,
+}
+
+impl LogInflater {
+    pub(super) fn inflate(
+        &mut self,
+        prefix: &[u8],
+        input: &[u8],
+        length: usize,
+    ) -> Result<(&[u8], usize), Error> {
+        // One extra byte distinguishes an overlong stream and lets the
+        // decoder consume the trailer when output is exactly full.
+        let inflater = self.stream.get_or_insert_with(|| Inflate::new(true, 15));
+        inflater.reset(true);
+        self.output.resize(length + 1, 0);
+        self.output[..prefix.len()].copy_from_slice(prefix);
+        let status = inflater
+            .decompress(
+                input,
+                &mut self.output[prefix.len()..],
+                InflateFlush::Finish,
+            )
+            .map_err(|error| Error::Compression(std::io::Error::other(error.as_str()).into()))?;
+        if status != Status::StreamEnd || inflater.total_out() as usize != length - prefix.len() {
+            return Err(FormatError::BlockLength.into());
+        }
+        Ok((&self.output[..length], inflater.total_in() as usize))
     }
-    output.truncate(length);
-    Ok((output, inflater.total_in() as usize))
 }
 
 pub(super) fn encode(table: &Table) -> Result<Vec<u8>, Error> {
@@ -352,6 +363,8 @@ struct Writer<'a> {
 impl Writer<'_> {
     fn blocks(&mut self, kind: BlockKind, mut entries: &[Entry]) -> Result<Vec<Entry>, Error> {
         let mut index = Vec::new();
+        let mut compressor = None;
+        let mut output = Vec::new();
         let header = self.table.header;
         while !entries.is_empty() {
             let first = self.bytes.len() == header.version.header_size();
@@ -383,15 +396,21 @@ impl Writer<'_> {
             if kind == BlockKind::Log {
                 self.bytes.extend_from_slice(&raw[prelude..prelude + 4]);
                 let input = &raw[prelude + 4..];
-                let mut output = vec![0; compress_bound(input.len())];
-                let (compressed, status) =
-                    compress_slice(&mut output, input, DeflateConfig::default());
-                if status != ReturnCode::Ok {
+                let stream = compressor.get_or_insert_with(|| Deflate::new(6, true, 15));
+                stream.reset();
+                output.resize(compress_bound(input.len()), 0);
+                let status = stream
+                    .compress(input, &mut output, DeflateFlush::Finish)
+                    .map_err(|error| {
+                        Error::Compression(std::io::Error::other(error.as_str()).into())
+                    })?;
+                if status != Status::StreamEnd {
                     return Err(Error::Compression(
                         std::io::Error::other(format!("{status:?}")).into(),
                     ));
                 }
-                self.bytes.extend_from_slice(compressed);
+                self.bytes
+                    .extend_from_slice(&output[..stream.total_out() as usize]);
             } else {
                 self.bytes.extend_from_slice(&raw[prelude..]);
             }

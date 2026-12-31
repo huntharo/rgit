@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::ops::Range;
+use std::sync::Arc;
 
 use rgit_kernel::{
     oid::Oid,
@@ -20,7 +21,22 @@ use super::{
 use crate::store::{HashKind, refs::is_per_worktree};
 
 std::thread_local! {
+    static IO: std::cell::Cell<ScanIo> = const { std::cell::Cell::new(ScanIo { reads: 0, bytes: 0, opens: 0 }) };
     static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Per-thread I/O on anchored reftable handles, excluding the manifest.
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct ScanIo {
+    pub reads: usize,
+    pub bytes: usize,
+    pub opens: usize,
+}
+
+#[doc(hidden)]
+pub fn take_scan_io() -> ScanIo {
+    IO.take()
 }
 
 /// Number of physical ref/log records examined by scans, seeks and
@@ -38,8 +54,34 @@ pub(crate) struct RefTables {
     local: Option<Vec<RefTable>>,
 }
 
+// Per immutable file, bounded even when a table advertises huge blocks.
+// Ordinary 4 KiB indexes and recently visited leaves share the same cache.
+#[derive(Default)]
+struct BlockCache {
+    entries: Vec<(usize, BlockKind, Arc<Vec<u8>>)>,
+    next: usize,
+    lookups: usize,
+}
+
+impl BlockCache {
+    fn insert(&mut self, offset: usize, kind: BlockKind, block: &Arc<Vec<u8>>) {
+        const SLOTS: usize = 8;
+        if block.capacity() > 16 * 1024 {
+            return;
+        }
+        let entry = (offset, kind, Arc::clone(block));
+        if self.entries.len() < SLOTS {
+            self.entries.push(entry);
+        } else {
+            self.entries[self.next] = entry;
+            self.next = (self.next + 1) % SLOTS;
+        }
+    }
+}
+
 struct LazyRefFile {
     file: RefCell<File>,
+    cache: RefCell<BlockCache>,
     ref_end: usize,
     sections: Sections,
     loaded: OnceCell<(Vec<u8>, Vec<Span>)>,
@@ -54,6 +96,8 @@ pub(super) struct RefTable {
     blocks: Vec<Span>,
     lazy: Option<LazyRefFile>,
 }
+
+type IndexedBlock = (Arc<Vec<u8>>, Span);
 
 struct Span {
     /// Record bytes, after the block header.
@@ -168,6 +212,61 @@ impl RefRows {
             }
         }
         out
+    }
+}
+
+// Keep ordinary prefix-compressed keys on the stack. Spill once for
+// long names, including log keys with their binary update suffix.
+struct KeyBuf {
+    inline: [u8; 128],
+    len: usize,
+    spill: Vec<u8>,
+}
+
+impl Default for KeyBuf {
+    fn default() -> Self {
+        Self {
+            inline: [0; 128],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for KeyBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
+
+impl KeyBuf {
+    fn bytes(&self) -> &[u8] {
+        if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.spill.clear();
+    }
+
+    fn set(&mut self, shared: usize, suffix: &[u8]) {
+        let len = shared + suffix.len();
+        if self.spill.is_empty() {
+            if len <= self.inline.len() {
+                self.inline[shared..len].copy_from_slice(suffix);
+                self.len = len;
+                return;
+            }
+            self.spill.extend_from_slice(&self.inline[..shared]);
+        }
+        self.len = 0;
+        self.spill.truncate(shared);
+        self.spill.extend_from_slice(suffix);
     }
 }
 
@@ -383,6 +482,10 @@ impl RefTable {
     /// `ref_index` via positional reads and scans read only the ref section
     /// (skipping object and log blocks).
     fn open_read_only(dir: &Anchor, name: &[u8], hash: Hash) -> Result<Self, Error> {
+        IO.update(|mut counts| {
+            counts.opens += 1;
+            counts
+        });
         let (mut file, meta) = match super::retry_io(|| dir.open_read(name)) {
             Ok(pair) => pair,
             Err(error) if super::missing(&error) => return Err(Error::MissingTable(name.to_vec())),
@@ -396,10 +499,52 @@ impl RefTable {
             table.file_id = Some(meta.id);
             return Ok(table);
         }
+        let (header, sections, end) = Self::read_layout(&mut file, len, hash)?;
+        let header_size = header.version.header_size();
+        let Sections {
+            ref_index,
+            objects,
+            logs,
+            log_index,
+            ..
+        } = sections;
+        let mut ref_end = end;
+        for pos in [ref_index, objects, logs, log_index] {
+            if pos != 0 {
+                ref_end = ref_end.min(pos as usize);
+            }
+        }
+        if end > header_size {
+            let first_kind = Self::peek_block_kind(&mut file, header, 0, end)?;
+            if first_kind != BlockKind::Ref {
+                ref_end = header_size;
+            }
+        }
+        Ok(Self {
+            name: name.to_vec(),
+            bytes: Vec::new(),
+            header,
+            file_len: meta.len,
+            file_id: Some(meta.id),
+            blocks: Vec::new(),
+            lazy: Some(LazyRefFile {
+                file: RefCell::new(file),
+                cache: RefCell::default(),
+                ref_end,
+                sections,
+                loaded: OnceCell::new(),
+            }),
+        })
+    }
+
+    pub(super) fn read_layout(
+        file: &mut File,
+        len: usize,
+        hash: Hash,
+    ) -> Result<(Header, Sections, usize), Error> {
         let mut head = [0u8; 28];
         let head_len = len.min(head.len());
-        read_exact_at(&mut file, &mut head[..head_len], 0)
-            .map_err(|e| Error::Filesystem(e.into()))?;
+        read_exact_at(file, &mut head[..head_len], 0).map_err(|e| Error::Filesystem(e.into()))?;
         let header = Header::decode(&head[..head_len])?;
         if header.hash != hash {
             return Err(FormatError::Hash.into());
@@ -411,10 +556,8 @@ impl RefTable {
             return Err(FormatError::Truncated.into());
         }
         let mut footer = [0u8; 92];
-        read_exact_at(&mut file, &mut footer[..footer_size], end as u64)
+        read_exact_at(file, &mut footer[..footer_size], end as u64)
             .map_err(|e| Error::Filesystem(e.into()))?;
-        // Validate header/footer copy and CRC32 using a minimal synthetic buffer
-        // ONLY for CRC & fields, then check section offsets against actual `end`.
         let (fields, crc) = footer[..footer_size].split_at(footer_size - 4);
         if fields[..header_size] != head[..header_size] || crc32_bytes(fields).to_be_bytes() != crc
         {
@@ -458,37 +601,10 @@ impl RefTable {
                 previous = pos;
             }
         }
-        if (objects != 0 && (object_id_len == 0 || usize::from(object_id_len) > hash.width()))
-            || (objects == 0 && object_index != 0)
-        {
-            return Err(FormatError::Position.into());
-        }
-        let mut ref_end = end;
-        for pos in [ref_index, objects, logs, log_index] {
-            if pos != 0 {
-                ref_end = ref_end.min(pos as usize);
-            }
-        }
-        if end > header_size {
-            let first_kind = Self::peek_block_kind(&mut file, header, 0, end)?;
-            if first_kind != BlockKind::Ref {
-                ref_end = header_size;
-            }
-        }
-        Ok(Self {
-            name: name.to_vec(),
-            bytes: Vec::new(),
-            header,
-            file_len: meta.len,
-            file_id: Some(meta.id),
-            blocks: Vec::new(),
-            lazy: Some(LazyRefFile {
-                file: RefCell::new(file),
-                ref_end,
-                sections,
-                loaded: OnceCell::new(),
-            }),
-        })
+        // Reuse the kernel's object-prefix rules, including the legal
+        // nonzero width in a tombstone-only footer.
+        sections.encode(header)?;
+        Ok((header, sections, end))
     }
 
     fn loaded_refs(&self) -> Result<(&[u8], &[Span]), FormatError> {
@@ -551,7 +667,6 @@ impl RefTable {
         lazy: &LazyRefFile,
         target: &[u8],
     ) -> Result<Option<usize>, FormatError> {
-        let mut file = lazy.file.borrow_mut();
         let mut pos = lazy.sections.ref_index as usize;
         let file_end = usize::try_from(self.file_len)
             .map_err(|_| FormatError::Truncated)?
@@ -566,11 +681,13 @@ impl RefTable {
             if pos >= prev_pos || pos >= limit {
                 return Err(FormatError::Position);
             }
-            if Self::peek_block_kind(&mut file, self.header, pos, limit)? == BlockKind::Ref {
+            if Self::peek_block_kind(&mut lazy.file.borrow_mut(), self.header, pos, limit)?
+                == BlockKind::Ref
+            {
                 return Ok(Some(pos));
             }
             prev_pos = pos;
-            let (kind, buf, prelude) = Self::read_block_at(&mut file, self.header, pos, limit)?;
+            let (kind, buf, prelude) = Self::read_block_at(lazy, self.header, pos, limit)?;
             if kind != BlockKind::Index {
                 return Err(FormatError::BlockType);
             }
@@ -604,15 +721,28 @@ impl RefTable {
         lazy: &LazyRefFile,
         target: &[u8],
         file_end: usize,
+        image: Option<(usize, &[u8])>,
     ) -> Result<Option<usize>, FormatError> {
-        let mut file = lazy.file.borrow_mut();
+        let peek = |pos: usize| {
+            if let Some((start, bytes)) = image {
+                let prelude = if pos == 0 {
+                    self.header.version.header_size()
+                } else {
+                    0
+                };
+                let offset = pos.checked_sub(start).ok_or(FormatError::Position)?;
+                return block_header(bytes.get(offset + prelude..).ok_or(FormatError::Position)?)
+                    .map(|b| b.0);
+            }
+            Self::peek_block_kind(&mut lazy.file.borrow_mut(), self.header, pos, file_end)
+        };
         let mut pos = lazy.sections.log_index as usize;
         let mut prev_pos = usize::MAX;
         for _ in 0..32 {
             if pos >= prev_pos || pos >= file_end {
                 return Err(FormatError::Position);
             }
-            let kind = Self::peek_block_kind(&mut file, self.header, pos, file_end)?;
+            let kind = peek(pos)?;
             if kind == BlockKind::Log {
                 return Ok(Some(pos));
             }
@@ -620,9 +750,20 @@ impl RefTable {
                 return Err(FormatError::BlockType);
             }
             prev_pos = pos;
-            let (_, buf, prelude) = Self::read_block_at(&mut file, self.header, pos, file_end)?;
+            let cached;
+            let buf = if let Some((start, bytes)) = image {
+                let tail = &bytes[pos - start..];
+                let (_, length) = block_header(tail)?;
+                if length < 9 || (self.header.block_size != 0 && length > self.header.block_size) {
+                    return Err(FormatError::BlockLength);
+                }
+                tail.get(..length).ok_or(FormatError::Truncated)?
+            } else {
+                cached = Self::read_block_at(lazy, self.header, pos, file_end)?.1;
+                cached.as_slice()
+            };
             let count = usize::from(u16::from_be_bytes([buf[buf.len() - 2], buf[buf.len() - 1]]));
-            let first = prelude + 4;
+            let first = 4;
             let table = buf
                 .len()
                 .checked_sub(2 + 3 * count)
@@ -633,7 +774,7 @@ impl RefTable {
                 start: 0,
                 restarts: table..buf.len() - 2,
             };
-            match find_index_child(&buf, &span, target)? {
+            match find_index_child(buf, &span, target)? {
                 Some(child) => {
                     pos = usize::try_from(child).map_err(|_| FormatError::Position)?;
                 }
@@ -645,17 +786,18 @@ impl RefTable {
                             + buf.len().div_ceil(self.header.block_size) * self.header.block_size;
                         if aligned <= file_end {
                             let mut pad = [0u8; 1];
-                            if read_exact_at(&mut file, &mut pad, next as u64).is_ok()
-                                && pad[0] == 0
-                            {
+                            if let Some((start, bytes)) = image {
+                                pad[0] = bytes[next - start];
+                            } else {
+                                read_exact_at(&mut lazy.file.borrow_mut(), &mut pad, next as u64)
+                                    .map_err(|_| FormatError::Truncated)?;
+                            }
+                            if pad[0] == 0 {
                                 next = aligned;
                             }
                         }
                     }
-                    if next < file_end
-                        && Self::peek_block_kind(&mut file, self.header, next, file_end)
-                            == Ok(BlockKind::Index)
-                    {
+                    if next < file_end && peek(next) == Ok(BlockKind::Index) {
                         prev_pos = usize::MAX;
                         pos = next;
                         continue;
@@ -704,14 +846,33 @@ impl RefTable {
         if log_start >= log_limit || log_limit > file_end {
             return Err(FormatError::Position.into());
         }
-        if lazy.sections.log_index != 0 && names.len() <= 64 {
+        let mut inflater = super::file::LogInflater::default();
+        if lazy.sections.log_index != 0 {
+            // For large batches, locate blocks in one in-memory image instead
+            // of inflating every unrelated log or seeking per requested key.
+            let mut image = Vec::new();
+            if names.len() > 64 && file_end - log_start <= 16 * 1024 * 1024 {
+                image.resize(file_end - log_start, 0);
+                read_exact_at(&mut lazy.file.borrow_mut(), &mut image, log_start as u64)
+                    .map_err(|e| Error::Filesystem(e.into()))?;
+            }
+            let image = (!image.is_empty()).then_some((log_start, image.as_slice()));
             let mut visited: HashMap<usize, (usize, Vec<u8>)> = HashMap::new();
             let mut target = Vec::new();
+            let mut covered = None;
             for &name in names {
+                // Validation collects all requested keys in a block. Only
+                // its last name may have more history in the next block.
+                if let Some((_, last)) = covered.and_then(|pos| visited.get(&pos))
+                    && name < super::split_log_key(last)?.0
+                {
+                    continue;
+                }
                 target.clear();
                 target.extend_from_slice(name);
                 target.push(0);
-                let Some(mut pos) = self.seek_indexed_log_block_offset(lazy, &target, file_end)?
+                let Some(mut pos) =
+                    self.seek_indexed_log_block_offset(lazy, &target, file_end, image)?
                 else {
                     continue;
                 };
@@ -723,13 +884,21 @@ impl RefTable {
                         }
                         break;
                     }
-                    let Some((next_pos, last_key)) =
-                        self.scan_lazy_log_block(lazy, pos, log_limit, names, &mut keys)?
+                    let Some((next_pos, last_key)) = self.scan_lazy_log_block(
+                        lazy,
+                        pos,
+                        log_limit,
+                        names,
+                        &mut keys,
+                        &mut inflater,
+                        image,
+                    )?
                     else {
                         break;
                     };
                     let cont = last_key.starts_with(&target);
                     visited.insert(pos, (next_pos, last_key));
+                    covered = Some(pos);
                     if cont {
                         pos = next_pos;
                     } else {
@@ -739,7 +908,7 @@ impl RefTable {
             }
             return Ok(keys);
         }
-        // Large batch or unindexed log section: read only the log section bytes
+        // Unindexed log section: read only the log section bytes
         // and stop as soon as the first non-Log block (e.g. leaf log_index) appears.
         let mut raw_logs = vec![0u8; log_limit - log_start];
         read_exact_at(&mut lazy.file.borrow_mut(), &mut raw_logs, log_start as u64)
@@ -760,9 +929,9 @@ impl RefTable {
                 return Err(FormatError::BlockLength.into());
             }
             let (inflated, consumed) =
-                super::file::inflate(&raw_logs[off..leader + 4], &raw_logs[leader + 4..], length)?;
+                inflater.inflate(&raw_logs[off..leader + 4], &raw_logs[leader + 4..], length)?;
             validate_records(
-                &inflated,
+                inflated,
                 self.header,
                 prelude,
                 true,
@@ -775,6 +944,7 @@ impl RefTable {
         Ok(keys)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_lazy_log_block(
         &self,
         lazy: &LazyRefFile,
@@ -782,6 +952,8 @@ impl RefTable {
         log_limit: usize,
         names: &BTreeSet<&[u8]>,
         keys: &mut super::file::LogKeys,
+        inflater: &mut super::file::LogInflater,
+        image: Option<(usize, &[u8])>,
     ) -> Result<Option<(usize, Vec<u8>)>, Error> {
         let mut file = lazy.file.borrow_mut();
         let prelude = if pos == 0 {
@@ -793,9 +965,15 @@ impl RefTable {
         if leader.checked_add(4).is_none_or(|e| e > log_limit) {
             return Err(FormatError::Truncated.into());
         }
-        let mut prefix = [0u8; 32];
-        read_exact_at(&mut file, &mut prefix[..prelude + 4], pos as u64)
-            .map_err(|e| Error::Filesystem(e.into()))?;
+        let mut prefix_buf = [0u8; 32];
+        let prefix = if let Some((start, bytes)) = image {
+            let off = pos.checked_sub(start).ok_or(FormatError::Position)?;
+            &bytes[off..off + prelude + 4]
+        } else {
+            read_exact_at(&mut file, &mut prefix_buf[..prelude + 4], pos as u64)
+                .map_err(|e| Error::Filesystem(e.into()))?;
+            &prefix_buf[..prelude + 4]
+        };
         let head = &prefix[prelude..prelude + 4];
         let (kind, length) = block_header(head)?;
         if kind != BlockKind::Log {
@@ -805,28 +983,35 @@ impl RefTable {
             return Err(FormatError::BlockLength.into());
         }
         let avail = log_limit - (leader + 4);
-        let initial = length.saturating_add(256).min(avail);
-        let mut comp = vec![0u8; initial];
-        read_exact_at(&mut file, &mut comp, (leader + 4) as u64)
-            .map_err(|e| Error::Filesystem(e.into()))?;
-        let (inflated, consumed) = match super::file::inflate(&prefix[..prelude + 4], &comp, length)
-        {
-            Ok(ok) => ok,
-            Err(_) if initial < avail => {
-                comp.resize(avail, 0);
-                read_exact_at(
-                    &mut file,
-                    &mut comp[initial..],
-                    (leader + 4 + initial) as u64,
-                )
+        let (inflated, consumed) = if let Some((start, bytes)) = image {
+            inflater.inflate(
+                prefix,
+                &bytes[leader + 4 - start..log_limit - start],
+                length,
+            )?
+        } else {
+            let initial = length.saturating_add(256).min(avail);
+            let mut comp = vec![0u8; initial];
+            read_exact_at(&mut file, &mut comp, (leader + 4) as u64)
                 .map_err(|e| Error::Filesystem(e.into()))?;
-                super::file::inflate(&prefix[..prelude + 4], &comp, length)?
+            match inflater.inflate(prefix, &comp, length) {
+                Ok(ok) => ok,
+                Err(_) if initial < avail => {
+                    comp.resize(avail, 0);
+                    read_exact_at(
+                        &mut file,
+                        &mut comp[initial..],
+                        (leader + 4 + initial) as u64,
+                    )
+                    .map_err(|e| Error::Filesystem(e.into()))?;
+                    inflater.inflate(prefix, &comp, length)?
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         };
         let mut last_key = Vec::new();
         validate_records(
-            &inflated,
+            inflated,
             self.header,
             prelude,
             true,
@@ -839,37 +1024,61 @@ impl RefTable {
 
     /// Read a single block (index or ref) at `offset` via positional read.
     fn read_block_at(
-        file: &mut File,
+        lazy: &LazyRefFile,
         header: Header,
         offset: usize,
         limit: usize,
-    ) -> Result<(BlockKind, Vec<u8>, usize), FormatError> {
+    ) -> Result<(BlockKind, Arc<Vec<u8>>, usize), FormatError> {
         let prelude = if offset == 0 {
             header.version.header_size()
         } else {
             0
         };
-        let mut head = [0u8; 32];
+        let available = limit.checked_sub(offset).ok_or(FormatError::Position)?;
         let need = prelude + 4;
-        if offset.checked_add(need).is_none_or(|e| e > limit) {
+        if available < need {
             return Err(FormatError::Truncated);
         }
-        read_exact_at(file, &mut head[..need], offset as u64)
-            .map_err(|_| FormatError::Truncated)?;
-        let (kind, length) = block_header(&head[prelude..need])?;
+        let mut cache = lazy.cache.borrow_mut();
+        if let Some((_, kind, bytes)) = cache.entries.iter().find(|entry| entry.0 == offset) {
+            if bytes.len() > available {
+                return Err(FormatError::BlockLength);
+            }
+            return Ok((*kind, Arc::clone(bytes), prelude));
+        }
+        // One positional read normally includes both the header and the body.
+        // Unaligned or unusually large blocks can require one more read.
+        let initial = header.block_size.clamp(4096, 16 * 1024).min(available);
+        let mut buf = vec![0u8; initial];
+        let mut file = lazy.file.borrow_mut();
+        read_exact_at(&mut file, &mut buf, offset as u64).map_err(|_| FormatError::Truncated)?;
+        let (kind, length) = block_header(&buf[prelude..need])?;
         if length < prelude + 9
             || (header.block_size != 0 && length > header.block_size)
-            || offset.checked_add(length).is_none_or(|e| e > limit)
+            || length > available
         {
             return Err(FormatError::BlockLength);
         }
-        let mut buf = vec![0u8; length];
-        buf[..need].copy_from_slice(&head[..need]);
-        if length > need {
-            read_exact_at(file, &mut buf[need..], (offset + need) as u64)
+        buf.resize(length, 0);
+        if length > initial {
+            read_exact_at(&mut file, &mut buf[initial..], (offset + initial) as u64)
                 .map_err(|_| FormatError::Truncated)?;
         }
+        let buf = Arc::new(buf);
+        cache.insert(offset, kind, &buf);
         Ok((kind, buf, prelude))
+    }
+
+    // Promote only after sustained point queries. A short prefix scan or
+    // a few point lookups must never pull in a very large reference section.
+    fn indexed_lookup(&self) -> Option<&LazyRefFile> {
+        let lazy = self.lazy.as_ref()?;
+        if lazy.loaded.get().is_some() || lazy.sections.ref_index == 0 {
+            return None;
+        }
+        let mut cache = lazy.cache.borrow_mut();
+        cache.lookups = cache.lookups.saturating_add(1);
+        (cache.lookups <= 12 || lazy.ref_end > 16 * 1024 * 1024).then_some(lazy)
     }
 
     /// Walk `ref_index` blocks to find the single `Ref` block that could hold `target`
@@ -879,8 +1088,7 @@ impl RefTable {
         &self,
         lazy: &LazyRefFile,
         target: &[u8],
-    ) -> Result<Option<(Vec<u8>, Span)>, FormatError> {
-        let mut file = lazy.file.borrow_mut();
+    ) -> Result<Option<IndexedBlock>, FormatError> {
         let mut pos = lazy.sections.ref_index as usize;
         let limit = lazy
             .sections
@@ -889,8 +1097,7 @@ impl RefTable {
             .filter(|&v| v != 0)
             .or_else(|| (lazy.sections.logs != 0).then_some(lazy.sections.logs))
             .map_or(usize::MAX, |v| v as usize);
-        let file_end = file.metadata().map_err(|_| FormatError::Truncated)?.len() as usize
-            - self.header.version.footer_size();
+        let file_end = self.file_len as usize - self.header.version.footer_size();
         let limit = limit.min(file_end);
         let mut prev_pos = usize::MAX;
         for _ in 0..16 {
@@ -898,7 +1105,7 @@ impl RefTable {
                 return Err(FormatError::Position);
             }
             prev_pos = pos;
-            let (kind, buf, prelude) = Self::read_block_at(&mut file, self.header, pos, limit)?;
+            let (kind, buf, prelude) = Self::read_block_at(lazy, self.header, pos, limit)?;
             let count = usize::from(u16::from_be_bytes([buf[buf.len() - 2], buf[buf.len() - 1]]));
             let first = prelude + 4;
             let table = buf
@@ -973,9 +1180,9 @@ impl RefTable {
         Ok(low.saturating_sub(1))
     }
 
-    /// Append matching rows in key order until the output reaches the limit.
+    /// Append matching rows in key order.
     /// Returns whether any deletion tombstone was appended.
-    fn collect(&self, from: &[u8], limit: usize, out: &mut RefRows) -> Result<bool, FormatError> {
+    fn collect(&self, from: &[u8], out: &mut RefRows) -> Result<bool, FormatError> {
         if !from.is_empty()
             && let Some(lazy) = &self.lazy
             && lazy.loaded.get().is_none()
@@ -1000,7 +1207,7 @@ impl RefTable {
         } else {
             Self::block_for(bytes, blocks, from)?
         };
-        if from.is_empty() && limit == usize::MAX && out.rows.is_empty() {
+        if from.is_empty() && out.rows.is_empty() {
             let est_rows = (bytes.len() / (width + 12)).min(1_000_000);
             out.reserve(est_rows, bytes.len() / 2);
         }
@@ -1110,10 +1317,6 @@ impl RefTable {
                 };
                 if from.is_empty() || key.starts_with(from) {
                     out.push(&key, value);
-                    if out.rows.len() >= limit {
-                        VISITS.set(VISITS.get().saturating_add(block_visits));
-                        return Ok(had_deletion);
-                    }
                 } else if key.as_slice() > from {
                     VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Ok(had_deletion);
@@ -1142,7 +1345,7 @@ impl RefTable {
         };
         let oid = |raw: &[u8]| Oid::from_bytes(kind, raw).map_err(|_| FormatError::Value);
         let width = kind.byte_len();
-        let mut key: Vec<u8> = Vec::with_capacity(target.len().max(64));
+        let mut key = KeyBuf::default();
         let start_block = Self::block_for(bytes, blocks, target)?;
         for (block_idx, block) in blocks[start_block..].iter().enumerate() {
             let restart_chunks = bytes[block.restarts.clone()].as_chunks::<3>().0;
@@ -1211,8 +1414,7 @@ impl RefTable {
                     VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Order);
                 }
-                key.truncate(shared);
-                key.extend_from_slice(suffix);
+                key.set(shared, suffix);
                 if key.is_empty() || suffix.contains(&0) {
                     VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Key);
@@ -1227,27 +1429,33 @@ impl RefTable {
                     VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::UpdateRange);
                 }
-                let value = match packed & 7 {
-                    0 => Found::Deletion,
-                    1 => Found::Direct(oid(input.take(width)?)?, None),
-                    2 => Found::Direct(oid(input.take(width)?)?, Some(oid(input.take(width)?)?)),
+                let tag = packed & 7;
+                let raw = match tag {
+                    0 => &[][..],
+                    1 => input.take(width)?,
+                    2 => input.take(width * 2)?,
                     3 => {
                         let target_ref = input.sized()?;
                         if target_ref.is_empty() || target_ref.contains(&0) {
                             VISITS.set(VISITS.get().saturating_add(block_visits));
                             return Err(FormatError::Key);
                         }
-                        Found::Symbolic(target_ref.to_vec())
+                        target_ref
                     }
                     _ => {
                         VISITS.set(VISITS.get().saturating_add(block_visits));
                         return Err(FormatError::Value);
                     }
                 };
-                match key.as_slice().cmp(target) {
+                match key.bytes().cmp(target) {
                     Ordering::Equal => {
                         VISITS.set(VISITS.get().saturating_add(block_visits));
-                        return Ok(Some(value));
+                        return Ok(Some(match tag {
+                            0 => Found::Deletion,
+                            1 => Found::Direct(oid(raw)?, None),
+                            2 => Found::Direct(oid(&raw[..width])?, Some(oid(&raw[width..])?)),
+                            _ => Found::Symbolic(raw.to_vec()),
+                        }));
                     }
                     Ordering::Greater => {
                         VISITS.set(VISITS.get().saturating_add(block_visits));
@@ -1266,10 +1474,7 @@ impl RefTable {
 
     /// Look up one exact key without allocating a [`RefRows`] buffer.
     pub(super) fn find_exact(&self, target: &[u8]) -> Result<Option<Found>, FormatError> {
-        if let Some(lazy) = &self.lazy
-            && lazy.loaded.get().is_none()
-            && lazy.sections.ref_index != 0
-        {
+        if let Some(lazy) = self.indexed_lookup() {
             return match self.seek_indexed_ref_block(lazy, target)? {
                 Some((buf, span)) => self.find_exact_in_blocks(&buf, &[span], target),
                 None => Ok(None),
@@ -1289,7 +1494,7 @@ impl RefTable {
             return Ok(false);
         }
         let width = self.header.hash.width();
-        let mut key: Vec<u8> = Vec::with_capacity(prefix.len().max(64));
+        let mut key = KeyBuf::default();
         let start_block = Self::block_for(bytes, blocks, prefix)?;
         for (block_idx, block) in blocks[start_block..].iter().enumerate() {
             let restart_chunks = bytes[block.restarts.clone()].as_chunks::<3>().0;
@@ -1359,8 +1564,7 @@ impl RefTable {
                     VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Order);
                 }
-                key.truncate(shared);
-                key.extend_from_slice(suffix);
+                key.set(shared, suffix);
                 if key.is_empty() || suffix.contains(&0) {
                     VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Key);
@@ -1399,7 +1603,7 @@ impl RefTable {
                     VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Ok(true);
                 }
-                if key.as_slice() > prefix {
+                if key.bytes() > prefix {
                     VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Ok(false);
                 }
@@ -1415,9 +1619,7 @@ impl RefTable {
     /// Return whether this table contains any record (live or deletion) whose
     /// key starts with `prefix`, without allocating a [`RefRows`] buffer.
     fn has_prefix(&self, prefix: &[u8]) -> Result<bool, FormatError> {
-        if let Some(lazy) = &self.lazy
-            && lazy.loaded.get().is_none()
-            && lazy.sections.ref_index != 0
+        if let Some(lazy) = self.indexed_lookup()
             && !prefix.is_empty()
         {
             return match self.seek_indexed_ref_block(lazy, prefix)? {
@@ -1452,6 +1654,11 @@ fn read_exact_at(file: &mut File, mut buf: &mut [u8], mut offset: u64) -> std::i
                 "unexpected EOF",
             ));
         }
+        IO.update(|mut counts| {
+            counts.reads += 1;
+            counts.bytes += n;
+            counts
+        });
         buf = &mut buf[n..];
         offset += n as u64;
     }
@@ -1560,7 +1767,7 @@ fn find_index_child(bytes: &[u8], block: &Span, target: &[u8]) -> Result<Option<
         .get(r_idx)
         .map_or(usize::MAX, |&at| block.start + read_u24(at));
     let mut input = Cursor(&bytes[start_offset..block.records.end]);
-    let mut key: Vec<u8> = Vec::with_capacity(64);
+    let mut key = KeyBuf::default();
     let mut first = true;
     while !input.0.is_empty() {
         let at = block.records.end - input.0.len();
@@ -1591,14 +1798,13 @@ fn find_index_child(bytes: &[u8], block: &Span, target: &[u8]) -> Result<Option<
         if !key.is_empty() && tail >= suffix {
             return Err(FormatError::Order);
         }
-        key.truncate(shared);
-        key.extend_from_slice(suffix);
+        key.set(shared, suffix);
         if key.is_empty() {
             return Err(FormatError::Key);
         }
         first = false;
         let child_pos = input.varint()?;
-        if key.as_slice() >= target {
+        if key.bytes() >= target {
             return Ok(Some(child_pos));
         }
     }
@@ -1618,6 +1824,8 @@ struct TableStream<'a> {
     width: usize,
     // Backing data: either borrowed from a loaded table or chunk-buffered from a lazy file.
     source: StreamSource<'a>,
+    chunk_size: usize,
+    shared: usize,
     block_idx: usize,
     // Current block decode state:
     rec_pos: usize,
@@ -1652,6 +1860,18 @@ enum StreamSource<'a> {
 
 impl<'a> TableStream<'a> {
     fn open(table: &'a RefTable, prefix: &'a [u8]) -> Result<Option<Self>, Error> {
+        Self::open_with_chunk(table, prefix, 64 * 1024)
+    }
+
+    fn open_bounded(table: &'a RefTable, prefix: &'a [u8]) -> Result<Option<Self>, Error> {
+        Self::open_with_chunk(table, prefix, 16 * 1024)
+    }
+
+    fn open_with_chunk(
+        table: &'a RefTable,
+        prefix: &'a [u8],
+        chunk_size: usize,
+    ) -> Result<Option<Self>, Error> {
         let kind = match table.header.hash {
             Hash::Sha1 => HashKind::Sha1,
             Hash::Sha256 => HashKind::Sha256,
@@ -1659,12 +1879,18 @@ impl<'a> TableStream<'a> {
         let width = kind.byte_len();
         let source = if let Some(lazy) = &table.lazy
             && lazy.loaded.get().is_none()
-            && !prefix.is_empty()
-            && lazy.sections.ref_index != 0
+            && (chunk_size == 16 * 1024 || (!prefix.is_empty() && lazy.sections.ref_index != 0))
         {
-            let Some(start_off) = table.seek_indexed_ref_block_offset(lazy, prefix)? else {
+            let start_off = if prefix.is_empty() || lazy.sections.ref_index == 0 {
+                0
+            } else if let Some(offset) = table.seek_indexed_ref_block_offset(lazy, prefix)? {
+                offset
+            } else {
                 return Ok(None);
             };
+            if lazy.ref_end <= table.header.version.header_size() {
+                return Ok(None);
+            }
             StreamSource::Chunked {
                 lazy,
                 file_off: start_off,
@@ -1700,6 +1926,8 @@ impl<'a> TableStream<'a> {
             width,
             source,
             block_idx,
+            chunk_size,
+            shared: 0,
             rec_pos: 0,
             rec_end: 0,
             restarts_start: 0,
@@ -1791,7 +2019,7 @@ impl<'a> TableStream<'a> {
                 buf_file_start,
                 block,
             } => {
-                const CHUNK: usize = 64 * 1024;
+                let chunk_size = self.chunk_size;
                 let header = self.table.header;
                 let header_size = header.version.header_size();
                 if *file_off >= lazy.ref_end {
@@ -1810,12 +2038,18 @@ impl<'a> TableStream<'a> {
                         return Ok(());
                     }
                     let want = need_end
-                        .max(file_off.saturating_add(CHUNK))
+                        .max(file_off.saturating_add(chunk_size))
                         .min(lazy.ref_end);
                     let len = want.saturating_sub(file_off);
                     buf.resize(len, 0);
-                    read_exact_at(&mut lazy.file.borrow_mut(), buf, file_off as u64)
+                    for (index, chunk) in buf.chunks_mut(chunk_size).enumerate() {
+                        read_exact_at(
+                            &mut lazy.file.borrow_mut(),
+                            chunk,
+                            (file_off + index * chunk_size) as u64,
+                        )
                         .map_err(|_| FormatError::Truncated)?;
+                    }
                     *buf_file_start = file_off;
                     Ok(())
                 };
@@ -1936,12 +2170,25 @@ impl<'a> TableStream<'a> {
         if aligned == *file_off || aligned > lazy.ref_end {
             return Err(FormatError::Position.into());
         }
-        let pad_len = aligned - *file_off;
-        let mut pad = vec![0u8; pad_len];
-        read_exact_at(&mut lazy.file.borrow_mut(), &mut pad, *file_off as u64)
-            .map_err(|_| FormatError::Truncated)?;
-        if pad.iter().any(|&byte| byte != 0) {
+        let buffered_end = aligned.min(*buf_file_start + buf.len());
+        if buffered_end > *file_off
+            && buf[*file_off - *buf_file_start..buffered_end - *buf_file_start]
+                .iter()
+                .any(|&b| b != 0)
+        {
             return Err(FormatError::Position.into());
+        }
+        let mut cursor = buffered_end.max(*file_off);
+        while cursor < aligned {
+            let len = (aligned - cursor).min(self.chunk_size);
+            buf.resize(len, 0);
+            read_exact_at(&mut lazy.file.borrow_mut(), buf, cursor as u64)
+                .map_err(|_| FormatError::Truncated)?;
+            if buf.iter().any(|&b| b != 0) {
+                return Err(FormatError::Position.into());
+            }
+            *buf_file_start = cursor;
+            cursor += len;
         }
         *file_off = aligned;
         Ok(())
@@ -2008,6 +2255,7 @@ impl<'a> TableStream<'a> {
                 self.block_visits = 0;
                 return Err(FormatError::Order.into());
             }
+            self.shared = shared;
             self.key.truncate(shared);
             self.key.extend_from_slice(suffix);
             if self.key.is_empty() || suffix.contains(&0) {
@@ -2202,15 +2450,13 @@ fn merged(tables: &[RefTable], prefixes: &[&[u8]], drop_deletions: bool) -> Resu
     if tables.len() >= 2 && tables.len() <= 16 {
         return merge_streaming(tables, prefixes, drop_deletions);
     }
-    merge_prefixes(tables, prefixes, drop_deletions, usize::MAX, &mut None)
+    merge_prefixes(tables, prefixes, drop_deletions)
 }
 
 fn merge_prefixes(
     tables: &[RefTable],
     prefixes: &[&[u8]],
     drop_deletions: bool,
-    take: usize,
-    boundary: &mut Option<Vec<u8>>,
 ) -> Result<RefRows, Error> {
     if tables.is_empty() {
         return Ok(RefRows::default());
@@ -2219,13 +2465,7 @@ fn merge_prefixes(
         let mut rows = RefRows::default();
         let mut had_deletion = false;
         for prefix in prefixes {
-            had_deletion |= tables[0].collect(prefix, take, &mut rows)?;
-        }
-        if rows.rows.len() == take
-            && let Some((last, _)) = rows.iter().last()
-            && boundary.as_deref().is_none_or(|key| last < key)
-        {
-            *boundary = Some(last.to_vec());
+            had_deletion |= tables[0].collect(prefix, &mut rows)?;
         }
         if drop_deletions && had_deletion {
             rows.retain(|_, value| *value != Found::Deletion);
@@ -2235,39 +2475,102 @@ fn merge_prefixes(
     // Balanced merges copy each row at most once per level. Tombstones
     // must survive until the final merge, including in the newer half.
     let (older, newer) = tables.split_at(tables.len() / 2);
-    let older = merge_prefixes(older, prefixes, false, take, boundary)?;
-    let newer = merge_prefixes(newer, prefixes, false, take, boundary)?;
+    let older = merge_prefixes(older, prefixes, false)?;
+    let newer = merge_prefixes(newer, prefixes, false)?;
     Ok(RefRows::merge_sorted(&older, &newer, drop_deletions))
 }
 
 impl RefTables {
-    /// Each layer contributes a sorted prefix. Only keys through the
-    /// earliest truncated layer boundary are final. Tombstones or dangling
-    /// links can exhaust that prefix, in which case use the full merge.
-    pub(crate) fn first_rows(&self, limit: usize) -> Result<RefRows, Error> {
-        if self.local.is_some() {
-            return self.rows(&[b"refs/"]);
-        }
-        let mut boundary = None;
-        let mut rows = merge_prefixes(
-            &self.common,
-            &[b"refs/"],
-            true,
-            limit.saturating_add(16),
-            &mut boundary,
-        )?;
-        if let Some(last) = boundary {
-            rows.retain(|name, _| name <= last.as_slice());
-            if rows
-                .iter()
-                .filter(|(_, v)| matches!(v, Found::Direct(..)))
-                .count()
-                < limit
-            {
-                return self.rows(&[b"refs/"]);
+    // Stop after enough direct refs even if preceding symrefs dangle.
+    // For a namespace conflict any live record, including a symref, suffices.
+    fn bounded_rows(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+        direct_only: bool,
+    ) -> Result<RefRows, Error> {
+        let mut streams =
+            Vec::with_capacity(self.common.len() + self.local.as_ref().map_or(0, Vec::len));
+        for (private, layers) in [
+            (false, self.common.as_slice()),
+            (true, self.local.as_deref().unwrap_or_default()),
+        ] {
+            for layer in layers {
+                if let Some(stream) = TableStream::open_bounded(layer, prefix)? {
+                    streams.push((private, stream));
+                }
             }
         }
+        let mut rows = RefRows::default();
+        let mut remaining = limit;
+        while remaining != 0 && !streams.is_empty() {
+            // Last layer wins within the stack owning this name.
+            let mut first = 0;
+            for i in 1..streams.len() {
+                if streams[i].1.key <= streams[first].1.key {
+                    first = i;
+                }
+            }
+            let key = &streams[first].1.key;
+            if let Some((_, winner)) = streams.iter().rev().find(|(private, stream)| {
+                stream.key == *key && (self.local.is_none() || *private == is_per_worktree(key))
+            }) && winner.val_tag != 0
+            {
+                rows.push(key, winner.decode_value()?);
+                if !direct_only || winner.val_tag != 3 {
+                    remaining -= 1;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+            for i in 0..streams.len() {
+                if i != first && streams[i].1.key == streams[first].1.key {
+                    streams[i].1.advance()?;
+                }
+            }
+            streams[first].1.advance()?;
+            streams.retain(|(_, stream)| stream.ready);
+        }
         Ok(rows)
+    }
+
+    pub(crate) fn first_rows(&self, limit: usize) -> Result<RefRows, Error> {
+        self.bounded_rows(b"refs/", limit.saturating_add(16), true)
+    }
+
+    /// Borrow each live name directly from the decoder. No row arena is
+    /// needed when there are no overlays, private refs or tombstone merges.
+    pub(crate) fn visit_single_common<E>(
+        &self,
+        map_error: impl Fn(Error) -> E,
+        mut visit: impl FnMut(&[u8], usize, Found) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let [table] = self.common.as_slice() else {
+            return Ok(false);
+        };
+        if self.local.is_some() {
+            return Ok(false);
+        }
+        if let Some(mut stream) = TableStream::open(table, b"").map_err(&map_error)? {
+            let mut previous_live = false;
+            while stream.ready {
+                if stream.val_tag != 0 {
+                    let shared = if previous_live { stream.shared } else { 0 };
+                    visit(
+                        &stream.key,
+                        shared,
+                        stream
+                            .decode_value()
+                            .map_err(Error::from)
+                            .map_err(&map_error)?,
+                    )?;
+                }
+                previous_live = stream.val_tag != 0;
+                stream.advance().map_err(&map_error)?;
+            }
+        }
+        Ok(true)
     }
 
     /// Current references whose names start with one of `prefixes`, which
@@ -2299,24 +2602,23 @@ impl RefTables {
     /// Return the first live reference strictly below `dir` (which ends in `/`).
     pub(crate) fn first_live_under(&self, dir: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         let mut any = false;
-        for table in &self.common {
-            if table.has_prefix(dir)? {
+        for table in self.common.iter().chain(self.local.iter().flatten()) {
+            // An unindexed lazy table must stream from the start instead
+            // of materializing the full section just to test this prefix.
+            if table
+                .lazy
+                .as_ref()
+                .is_some_and(|lazy| lazy.sections.ref_index == 0 && lazy.loaded.get().is_none())
+                || table.has_prefix(dir)?
+            {
                 any = true;
                 break;
-            }
-        }
-        if !any && let Some(local) = &self.local {
-            for table in local {
-                if table.has_prefix(dir)? {
-                    any = true;
-                    break;
-                }
             }
         }
         if !any {
             return Ok(None);
         }
-        let rows = self.rows(&[dir])?;
+        let rows = self.bounded_rows(dir, 1, false)?;
         Ok(rows.iter().next().map(|(name, _)| name.to_vec()))
     }
 
