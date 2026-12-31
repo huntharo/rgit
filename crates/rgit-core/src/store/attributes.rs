@@ -69,6 +69,22 @@ impl AttributeRules {
         self.name_order.contains_key(name)
     }
 
+    /// Include macro bodies as well as direct assignments. The built-in
+    /// binary macro unsets text even if no rule spells out that attribute.
+    pub(crate) fn affects_checkout(&self) -> bool {
+        [
+            b"text".as_slice(),
+            b"crlf",
+            b"eol",
+            b"ident",
+            b"working-tree-encoding",
+            b"filter",
+            b"binary",
+        ]
+        .iter()
+        .any(|name| self.mentions(name))
+    }
+
     fn record_name(&mut self, name: &[u8]) {
         let next = self.name_order.len();
         self.name_order.entry(name.to_vec()).or_insert(next);

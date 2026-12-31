@@ -886,6 +886,8 @@ impl LocalRepository {
             input.entries.shrink_to_fit();
             Vec::new()
         };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        drop(next);
         drop(source);
         drop(old_tree);
         if let Some(id) = destination.tree {
@@ -957,10 +959,12 @@ impl LocalRepository {
                 // the drive to flush the index and HEAD.
                 if provable && let Ok(modified) = index_lock.modified() {
                     let image = refreshed.as_ref().unwrap_or(&bytes).clone();
+                    let io = crate::fsx::current_io_scope();
                     proof.set(
                         std::thread::Builder::new()
                             .spawn_scoped(scope, move || {
-                                super::carried::proven_clean(self, image, modified)
+                                let _guard = crate::fsx::enter_io_scope(io);
+                                proven_clean_checkout(self, image, modified)
                             })
                             .ok(),
                     );
@@ -1511,10 +1515,12 @@ impl LocalRepository {
                 index_lock.sync_content()?;
                 if provable && let Ok(modified) = index_lock.modified() {
                     let image = bytes.clone();
+                    let io = crate::fsx::current_io_scope();
                     proof.set(
                         std::thread::Builder::new()
                             .spawn_scoped(scope, move || {
-                                super::carried::proven_clean(self, image, modified)
+                                let _guard = crate::fsx::enter_io_scope(io);
+                                proven_clean_checkout(self, image, modified)
                             })
                             .ok(),
                     );
@@ -2102,4 +2108,84 @@ fn index_leaf(entry: &Entry<'_>) -> Leaf {
         mode: entry.stat[6],
         oid: entry.oid,
     }
+}
+
+/// Preserve the full carried-change proof, including the APFS write-generation
+/// gate. On large Unix indexes retain anchored parents across adjacent rows.
+fn proven_clean_checkout(
+    repo: &LocalRepository,
+    image: Vec<u8>,
+    modified: std::time::SystemTime,
+) -> Result<bool, Error> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if image.len() >= 32 * 1024 {
+        use crate::fsx::Kind;
+        use crate::store::index::{Decoded, IndexView};
+        Repository {
+            inner: repo.store.clone(),
+        }
+        .inspection_execution_policy()?;
+        let Decoded::View(index) = IndexView::decode_unchecked(image, repo.hash(), modified)?
+        else {
+            return Ok(false);
+        };
+        let Ok(time) = modified.duration_since(std::time::UNIX_EPOCH) else {
+            return Ok(false);
+        };
+        if !index.fully_staged() || index.extension(b"link").is_some() || time.subsec_nanos() == 0 {
+            return Ok(false);
+        }
+        let wt = repo.workdir()?;
+        let lanes = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(8))
+            .min(index.len() / 512)
+            .max(1);
+        let width = index.len().div_ceil(lanes).max(1);
+        let io = crate::fsx::current_io_scope();
+        let lane = |start| -> Result<bool, Error> {
+            let _guard = crate::fsx::enter_io_scope(io.clone());
+            let mut dirs = crate::status::DirCache::new(wt);
+            for pos in start..index.len().min(start + width) {
+                let Some(row) = index.get(pos) else {
+                    return Ok(false);
+                };
+                if row.assume_valid
+                    || row.skip_worktree
+                    || row.intent_to_add
+                    || row.stat.mtime.nsecs == 0
+                    || (u64::from(row.stat.mtime.secs), row.stat.mtime.nsecs)
+                        >= (time.as_secs(), time.subsec_nanos())
+                {
+                    return Ok(false);
+                }
+                let Some(meta) = dirs.lstat(row.path)? else {
+                    return Ok(false);
+                };
+                let mode = match meta.kind {
+                    Kind::File { executable: true } => 0o100755,
+                    Kind::File { executable: false } => 0o100644,
+                    Kind::Symlink => 0o120000,
+                    Kind::Dir | Kind::Other => return Ok(false),
+                };
+                if row.mode != mode || super::index::stat_of_meta(&meta) != row.stat {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        return std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for start in (width..index.len()).step_by(width) {
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || lane(start))?);
+            }
+            let mut clean = lane(0)?;
+            for worker in workers {
+                clean &= worker
+                    .join()
+                    .map_err(|_| Error::UnsupportedCapability("stat worker panicked"))??;
+            }
+            Ok(clean)
+        });
+    }
+    super::carried::proven_clean(repo, image, modified)
 }
