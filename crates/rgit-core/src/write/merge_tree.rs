@@ -418,15 +418,22 @@ impl Repository {
         let common = self.common_anchor()?;
         check_object_store(&common)?;
         let mut objects = InspectionObjects::new(self, &common)?;
-        objects.expect_long_walk();
+        let resolve_fast =
+            |revs: &[&BStr], objects: &mut InspectionObjects| -> Result<Vec<ObjectId>, Error> {
+                if let Some(ids) = self.resolve_hex_commits_with(revs, objects)? {
+                    Ok(ids)
+                } else {
+                    self.commit_ids(revs)
+                }
+            };
         let (ours_id, theirs_id, bases) = match base {
             Some(base) => {
-                let ids = self.commit_ids(&[ours, theirs, base])?;
+                let ids = resolve_fast(&[ours, theirs, base], &mut objects)?;
                 (ids[0], ids[1], vec![ids[2]])
             }
             None => {
-                let ids = self.commit_ids(&[ours, theirs])?;
-                let bases = self.integration_bases(ids[0], ids[1])?;
+                let ids = resolve_fast(&[ours, theirs], &mut objects)?;
+                let bases = self.integration_bases_with(ids[0], ids[1], &mut objects)?;
                 (ids[0], ids[1], bases)
             }
         };
@@ -452,28 +459,32 @@ impl Repository {
             });
         }
         let ctx = MergeContext::open(self, &common, VirtualOptions::default())?;
-        let ([base, left, right], known_trees, label, virtual_blobs) = if let Some(root) = single {
-            let (trees, known) = merge_snapshots(self, &mut objects, [root, left, right])?;
-            (
-                trees,
-                known,
-                bases[0].to_string().as_bytes()[..7].to_vec(),
-                Pending::new(),
-            )
-        } else {
-            let (base, label, blobs) =
-                VirtualBases::default().fold(self, &mut objects, &ctx, bases, 1)?;
-            (
-                [
-                    base,
-                    snapshot(self, &mut objects, left)?,
-                    snapshot(self, &mut objects, right)?,
-                ],
-                BTreeSet::new(),
-                label,
-                blobs,
-            )
-        };
+        let ([base, left, right], unchanged, known_trees, label, virtual_blobs) =
+            if let Some(root) = single {
+                let (trees, unchanged, known) =
+                    merge_snapshots(self, &mut objects, [root, left, right])?;
+                (
+                    trees,
+                    unchanged,
+                    known,
+                    bases[0].to_string().as_bytes()[..7].to_vec(),
+                    Pending::new(),
+                )
+            } else {
+                let (base, label, blobs) =
+                    VirtualBases::default().fold(self, &mut objects, &ctx, bases, 1)?;
+                (
+                    [
+                        base,
+                        snapshot(self, &mut objects, left)?,
+                        snapshot(self, &mut objects, right)?,
+                    ],
+                    Vec::new(),
+                    BTreeSet::new(),
+                    label,
+                    blobs,
+                )
+            };
         let inputs = MergeInputs {
             base,
             left,
@@ -484,30 +495,42 @@ impl Repository {
             depth: 0,
         };
         let plan = self.plan_merge(&mut objects, &ctx, inputs, virtual_blobs)?;
-        let files = plan
-            .tree
-            .iter()
-            .map(|(path, leaf)| (path.as_slice(), leaf.mode, leaf.oid.into()))
-            .collect::<Vec<_>>();
         let mut checked = BTreeSet::new();
-        for &(_, mode, id) in &files {
-            if mode != 0o160000 && (mode == DIRECTORY || !plan.blobs.contains_key(&id)) {
-                checked.insert((id, mode == DIRECTORY));
+        for leaf in plan.tree.values() {
+            let id = ObjectId::from(leaf.oid);
+            if leaf.mode != 0o160000 && (leaf.mode == DIRECTORY || !plan.blobs.contains_key(&id)) {
+                checked.insert((id, leaf.mode == DIRECTORY));
             }
         }
-        let ids = checked.iter().map(|&(id, _)| id).collect::<Vec<_>>();
-        let mut headers = Default::default();
-        objects.batch_headers(&ids, &mut headers)?;
-        for (id, directory) in checked {
-            let expected = if directory {
-                ObjectKind::Tree
-            } else {
-                ObjectKind::Blob
-            };
-            let actual = headers[&id].0;
-            if actual != expected {
-                return Err(Error::UnexpectedKind { expected, actual });
+        if !checked.is_empty() {
+            let ids = checked.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+            let mut headers = Default::default();
+            objects.batch_headers(&ids, &mut headers)?;
+            for (id, directory) in checked {
+                let expected = if directory {
+                    ObjectKind::Tree
+                } else {
+                    ObjectKind::Blob
+                };
+                let actual = headers[&id].0;
+                if actual != expected {
+                    return Err(Error::UnexpectedKind { expected, actual });
+                }
             }
+        }
+        let mut files = Vec::with_capacity(plan.tree.len() + unchanged.len());
+        files.extend(
+            plan.tree
+                .iter()
+                .map(|(path, leaf)| (path.as_slice(), leaf.mode, leaf.oid.into())),
+        );
+        if !unchanged.is_empty() {
+            files.extend(
+                unchanged
+                    .iter()
+                    .map(|(path, leaf)| (path.as_slice(), leaf.mode, leaf.oid.into())),
+            );
+            files.sort_unstable_by(|a, b| a.0.cmp(b.0));
         }
         let mut trees = Self::plan_trees(self.object_hash(), &files)?;
         if !known_trees.is_empty() {
@@ -1581,15 +1604,17 @@ fn pending_blob(
 
 const DIRECTORY: u32 = 0o040000;
 
-/// Walk corresponding directories together. A resolved directory is a single
-/// entry in all three maps, so it survives tree assembly but never participates
-/// in similarity matching, blob resolution or conflict stages.
+/// Walk corresponding directories together with a 3-way sorted merge-join.
+/// Unchanged files and resolved subtrees stay out of the 3-way BTreeMaps when
+/// no directory rename or conflict can touch them.
+#[allow(clippy::type_complexity)]
 fn merge_snapshots(
     repo: &Repository,
     objects: &mut InspectionObjects,
     roots: [ObjectId; 3],
-) -> Result<([Tree; 3], BTreeSet<ObjectId>), Error> {
+) -> Result<([Tree; 3], Vec<(Vec<u8>, Leaf)>, BTreeSet<ObjectId>), Error> {
     let mut trees = [Tree::new(), Tree::new(), Tree::new()];
+    let mut unchanged = Vec::<(Vec<u8>, Leaf)>::new();
     let mut known_trees = BTreeSet::new();
     let mut pending = vec![(Vec::new(), roots.map(Some), 0)];
     let mut left_only = Vec::new();
@@ -1600,15 +1625,25 @@ fn merge_snapshots(
     let mut shared_deletion = false;
     let mut left_has_add = false;
     let mut right_has_add = false;
+    let mut left_has_del = false;
+    let mut right_has_del = false;
+    let mut has_potential_conflict = false;
     let mut visited = 0u64;
+    let hash = repo.object_hash();
     loop {
         while let Some((dir, ids, depth)) = pending.pop() {
             if depth >= 128 {
                 return Err(Error::UnsupportedCapability("tree plumbing depth limit"));
             }
-            let mut children = BTreeMap::<Vec<u8>, [Option<Leaf>; 3]>::new();
-            for (side, id) in ids.into_iter().enumerate() {
-                let Some(id) = id else { continue };
+            // Read each distinct tree object at most once and parse its entries.
+            let mut raw_bufs: [Option<Vec<u8>>; 3] = [None, None, None];
+            let mut source_idx: [Option<usize>; 3] = [None, None, None];
+            for side in 0..3 {
+                let Some(id) = ids[side] else { continue };
+                if let Some(prev) = (0..side).find(|&other| ids[other] == Some(id)) {
+                    source_idx[side] = source_idx[prev];
+                    continue;
+                }
                 let (actual, data) = objects.read(id)?;
                 if actual != ObjectKind::Tree {
                     return Err(Error::UnexpectedKind {
@@ -1617,34 +1652,172 @@ fn merge_snapshots(
                     });
                 }
                 known_trees.insert(id);
-                for entry in crate::inspection::decode_tree(&data, repo.object_hash())? {
-                    visited += 1;
-                    if visited > u64::from(u32::MAX) {
-                        return Err(Error::UnsupportedCapability("tree plumbing entry limit"));
+                raw_bufs[side] = Some(data);
+                source_idx[side] = Some(side);
+            }
+            let decoded_0 = match &raw_bufs[0] {
+                Some(data) => crate::inspection::decode_tree(data, hash)?,
+                None => Vec::new(),
+            };
+            let decoded_1 = match &raw_bufs[1] {
+                Some(data) => crate::inspection::decode_tree(data, hash)?,
+                None => Vec::new(),
+            };
+            let decoded_2 = match &raw_bufs[2] {
+                Some(data) => crate::inspection::decode_tree(data, hash)?,
+                None => Vec::new(),
+            };
+            let slice_for = |idx: Option<usize>| -> &[rgit_kernel::tree::TreeEntry<'_>] {
+                match idx {
+                    Some(0) => &decoded_0,
+                    Some(1) => &decoded_1,
+                    Some(2) => &decoded_2,
+                    _ => &[],
+                }
+            };
+            let slices = [
+                slice_for(source_idx[0]),
+                slice_for(source_idx[1]),
+                slice_for(source_idx[2]),
+            ];
+            let mut cursors = [0usize; 3];
+            // Validate duplicate-name ordering per tree while performing a
+            // sorted 3-way merge-join by entry name.
+            // Note: Git tree order sorts directories as `name + '/'`, so a
+            // file `foo` and directory `foo` cannot both exist in the same
+            // tree, but CAN exist in different sides at slightly different
+            // positions relative to `foo-bar`. Group by exact byte name using
+            // plain byte order via a small merge buffer ONLY if a name differs
+            // in directory-ness; otherwise advance directly in tree order!
+            // Fast check: in canonical Git trees, entries are sorted by
+            // `tree_key(name, is_dir)`. When advancing by `min(name)`, a
+            // directory `foo` sorts after `foo-bar` (because '/' > '-'), so
+            // comparing by plain `name` across 3 trees could see `foo` (dir)
+            // after `foo-bar`. Using a tiny helper that compares `name` only
+            // works when no side has a directory/file mismatch; for full
+            // exactness we collect into a Vec sorted by `name` (O(N), no
+            // BTreeMap node allocations!) OR advance by `tree_key` and merge
+            // D/F pairs.
+            let mut total_entries = 0usize;
+            for s in &slices {
+                total_entries += s.len();
+            }
+            visited += total_entries as u64;
+            if visited > u64::from(u32::MAX) {
+                return Err(Error::UnsupportedCapability("tree plumbing entry limit"));
+            }
+            // Fast-path: 3-way merge-join in Git tree order! Two entries with
+            // the same `name` and same `is_dir` have identical tree keys. If a
+            // directory `X` on one side and a file `X` on another side ever
+            // have an intervening entry `X-foo` between them, fall back to
+            // `name_buf` for that rare directory.
+            let cmp_key = |a: &rgit_kernel::tree::TreeEntry<'_>,
+                           b: &rgit_kernel::tree::TreeEntry<'_>| {
+                let a_dir = a.mode == rgit_kernel::tree::TreeMode::Tree;
+                let b_dir = b.mode == rgit_kernel::tree::TreeMode::Tree;
+                let shared = a.name.len().min(b.name.len());
+                match a.name[..shared].cmp(&b.name[..shared]) {
+                    std::cmp::Ordering::Equal => {
+                        let na = a.name.get(shared).copied().or(a_dir.then_some(b'/'));
+                        let nb = b.name.get(shared).copied().or(b_dir.then_some(b'/'));
+                        na.cmp(&nb)
                     }
-                    let path = super::branch::join(&dir, entry.name);
+                    other => other,
+                }
+            };
+            // Check whether any entry across the 3 slices has a D/F name
+            // collision where `tree_key` differs from `name` order: that can
+            // only happen if a name is a directory on one side and a file on
+            // another, which we detect if the same name appears twice or if
+            // a side has a missing partner whose name could collide. Actually,
+            // tracking `pending_df` is trivial: if any non-equal entry is a
+            // directory or file with a missing side, collect only the rare
+            // non-identical entries into `name_buf` if needed!
+            // Even cleaner: merge-join by `tree_key` handles EVERY matching
+            // pair `(old == a == b)` directly in O(1) without allocating, and
+            // puts ONLY differing entries into `diff_entries` (typically 1-20
+            // entries per directory!) so D/F pairs always combine cleanly!
+            let mut diff_entries = BTreeMap::<&[u8], [Option<Leaf>; 3]>::new();
+            while cursors[0] < slices[0].len()
+                || cursors[1] < slices[1].len()
+                || cursors[2] < slices[2].len()
+            {
+                let mut min_side = None;
+                for side in 0..3 {
+                    if let Some(entry) = slices[side].get(cursors[side]) {
+                        min_side = Some(match min_side {
+                            None => (side, entry),
+                            Some((ms, me)) => {
+                                if cmp_key(entry, me) == std::cmp::Ordering::Less {
+                                    (side, entry)
+                                } else {
+                                    (ms, me)
+                                }
+                            }
+                        });
+                    }
+                }
+                let Some((_, min_entry)) = min_side else {
+                    break;
+                };
+                let mut entries: [Option<Leaf>; 3] = [None; 3];
+                for side in 0..3 {
+                    if let Some(entry) = slices[side].get(cursors[side])
+                        && entry.name == min_entry.name
+                        && (entry.mode == rgit_kernel::tree::TreeMode::Tree)
+                            == (min_entry.mode == rgit_kernel::tree::TreeMode::Tree)
+                    {
+                        entries[side] = Some(Leaf {
+                            mode: crate::inspection::tree_mode_bits(entry.mode),
+                            oid: entry.oid,
+                        });
+                        cursors[side] += 1;
+                    }
+                }
+                let [old, a, b] = entries;
+                if let Some(leaf) = old
+                    && old == a
+                    && a == b
+                {
+                    let path = super::branch::join(&dir, min_entry.name);
                     crate::inspection::validate_path(&path)?;
-                    let slot = &mut children.entry(path).or_default()[side];
-                    if slot.is_some() {
-                        return Err(rgit_kernel::KernelError::InvalidTreeOrder.into());
+                    if leaf.mode == DIRECTORY {
+                        known_trees.insert(leaf.oid.into());
+                        unchanged.push((path, leaf));
+                    } else if min_entry.name == b".gitattributes" {
+                        for tree in &mut trees {
+                            tree.insert(path.clone(), leaf);
+                        }
+                    } else {
+                        unchanged.push((path, leaf));
                     }
-                    *slot = Some(Leaf {
-                        mode: crate::inspection::tree_mode_bits(entry.mode),
-                        oid: entry.oid,
-                    });
+                    continue;
+                }
+                let slots = diff_entries.entry(min_entry.name).or_default();
+                for (side, item) in entries.into_iter().enumerate() {
+                    if let Some(leaf) = item {
+                        if slots[side].is_some() {
+                            return Err(rgit_kernel::KernelError::InvalidTreeOrder.into());
+                        }
+                        slots[side] = Some(leaf);
+                    }
                 }
             }
-            for (path, entries @ [old, a, b]) in children {
+            for (name, entries @ [old, a, b]) in diff_entries {
+                let path = super::branch::join(&dir, name);
+                crate::inspection::validate_path(&path)?;
                 let subtrees = entries.map(|e| {
                     e.filter(|e| e.mode == DIRECTORY)
                         .map(|e| ObjectId::from(e.oid))
                 });
                 let directory = subtrees.iter().any(Option::is_some);
                 let file = entries.iter().flatten().any(|e| e.mode != DIRECTORY);
-                // Track rename necessity directionally: a left-side rename only
-                // matters if right modified/deleted a path left removed, if both
-                // sides added at the same path, if D/F occurred, or if a shared
-                // deletion can pair with an addition on left.
+                if old.is_some() && a.is_none() {
+                    left_has_del = true;
+                }
+                if old.is_some() && b.is_none() {
+                    right_has_del = true;
+                }
                 if old.is_some() && old != a && old != b {
                     if a == b {
                         if a.is_none() {
@@ -1654,21 +1827,30 @@ fn merge_snapshots(
                         need_left = true;
                         if directory {
                             need_right = true;
+                            has_potential_conflict = true;
                         }
                     } else if b.is_none() {
                         need_right = true;
                         if directory {
                             need_left = true;
+                            has_potential_conflict = true;
                         }
+                    } else if file && a.map(|l| l.mode & 0o170000) != b.map(|l| l.mode & 0o170000) {
+                        // Distinct file-type conflicts (regular/symlink/gitlink) can generate sibling names.
+                        has_potential_conflict = true;
                     }
                 }
                 if old.is_none() && a.is_some() && b.is_some() && a != b {
                     need_left = true;
                     need_right = true;
+                    if file && a.map(|l| l.mode & 0o170000) != b.map(|l| l.mode & 0o170000) {
+                        has_potential_conflict = true;
+                    }
                 }
                 if directory && file {
                     need_left = true;
                     need_right = true;
+                    has_potential_conflict = true;
                 }
                 if a != b {
                     left_has_add |= a.is_some() && (old.is_none() || (directory && old == b));
@@ -1687,9 +1869,7 @@ fn merge_snapshots(
                 if !file && old == a && a == b {
                     if let Some(leaf) = old {
                         known_trees.insert(leaf.oid.into());
-                        for tree in &mut trees {
-                            tree.insert(path.clone(), leaf);
-                        }
+                        unchanged.push((path, leaf));
                     }
                 } else if !file && old == b && a != old {
                     if need_left {
@@ -1750,12 +1930,23 @@ fn merge_snapshots(
     for ((path, _, _), winner) in left_only.into_iter().chain(right_only).chain(both_same) {
         if let Some(leaf) = winner {
             known_trees.insert(leaf.oid.into());
+            unchanged.push((path, leaf));
+        }
+    }
+    // If directory renames or conflict sibling naming might inspect unchanged
+    // occupants, restore `unchanged` into `trees` so `plan_merge` has the
+    // complete view. Clean non-renaming merges bypass `plan_merge` completely!
+    let may_need_unchanged = has_potential_conflict
+        || (left_has_del && right_has_add)
+        || (right_has_del && left_has_add);
+    if may_need_unchanged {
+        for (path, leaf) in unchanged.drain(..) {
             for tree in &mut trees {
                 tree.insert(path.clone(), leaf);
             }
         }
     }
-    Ok((trees, known_trees))
+    Ok((trees, unchanged, known_trees))
 }
 
 fn snapshot(

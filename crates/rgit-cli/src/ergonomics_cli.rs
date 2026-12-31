@@ -1,4 +1,4 @@
-use std::{ffi::OsString, io::Write, path::Path};
+use std::{borrow::Cow, ffi::OsString, io::Write, path::Path};
 
 use clap::{Args, Subcommand};
 use rgit_core::{FileSelection, Repository, TreeSelection};
@@ -47,7 +47,7 @@ pub(crate) struct ShowRefArgs {
 // Flattened groups keep each generated clap builder frame small: x86_64
 // debug frames grow by several KiB per argument, and the parser stack tests
 // run on 256 KiB threads.
-#[derive(Args)]
+#[derive(Args, Default)]
 pub(crate) struct LsFilesArgs {
     #[command(flatten)]
     selection: LsFilesSelection,
@@ -59,7 +59,59 @@ pub(crate) struct LsFilesArgs {
     output: LsFilesOutput,
 }
 
-#[derive(Args)]
+impl LsFilesArgs {
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<Self> {
+        let mut args = Self::default();
+        let mut literal = false;
+        for arg in rest {
+            if literal {
+                args.filters.paths.push(arg.clone());
+                continue;
+            }
+            let s = arg.to_str()?;
+            if s == "--" {
+                literal = true;
+                continue;
+            }
+            if s.is_empty() || s == "-" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                args.filters.paths.push(arg.clone());
+                continue;
+            }
+            match s {
+                "-c" | "--cached" => args.selection.cached = true,
+                "-s" | "--stage" => args.filters.stage = true,
+                "-u" | "--unmerged" => args.filters.unmerged = true,
+                "-o" | "--others" => args.filters.others = true,
+                "-i" | "--ignored" => args.filters.ignored = true,
+                "-m" | "--modified" => args.filters.modified = true,
+                "-d" | "--deleted" => args.filters.deleted = true,
+                "-k" | "--killed" => args.filters.killed = true,
+                "-t" => args.output.tags = true,
+                "-v" => args.output.lowercase_tags = true,
+                "-z" => args.output.nul = true,
+                "--full-name" => args.output.full_name = true,
+                "--deduplicate" => args.selection.deduplicate = true,
+                "--exclude-standard" => args.exclusion.exclude_standard = true,
+                "--directory" => args.exclusion.show_directory = true,
+                "--no-empty-directory" => args.exclusion.no_empty_directory = true,
+                "--error-unmatch" => args.selection.error_unmatch = true,
+                "--sparse" => args.filters.sparse = true,
+                "--eol" => args.output.eol = true,
+                "--no-abbrev" => {
+                    args.output.no_abbrev.no_abbrev = true;
+                    args.output.abbrev = None;
+                }
+                _ => return None,
+            }
+        }
+        Some(args)
+    }
+}
+
+#[derive(Args, Default)]
 #[group(skip)]
 struct LsFilesSelection {
     #[arg(long)]
@@ -80,7 +132,7 @@ struct LsFilesSelection {
     cached: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct LsFilesFilters {
     #[arg(short, long)]
@@ -102,7 +154,7 @@ struct LsFilesFilters {
     paths: Vec<OsString>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub(crate) struct LsFilesExclusion {
     #[arg(long)]
@@ -119,7 +171,7 @@ pub(crate) struct LsFilesExclusion {
     no_empty_directory: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub(crate) struct LsFilesOutput {
     /// Prefix each path with its status tag.
@@ -172,7 +224,7 @@ pub(crate) struct LsTreeArgs {
     paths: Vec<OsString>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub(crate) struct AddArgs {
     #[command(flatten)]
     pub mode: AddMode,
@@ -185,7 +237,53 @@ pub(crate) struct AddArgs {
     pub paths: Vec<OsString>,
 }
 
-#[derive(Args)]
+impl AddArgs {
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<Self> {
+        let mut args = Self::default();
+        let mut literal = false;
+        for arg in rest {
+            if literal {
+                args.paths.push(arg.clone());
+                continue;
+            }
+            let s = arg.to_str()?;
+            if s == "--" {
+                literal = true;
+                continue;
+            }
+            if s.is_empty() || s == "-" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                args.paths.push(arg.clone());
+                continue;
+            }
+            match s {
+                "-A" | "--all" => {
+                    if args.mode.update {
+                        return None;
+                    }
+                    args.mode.all = true;
+                }
+                "-u" | "--update" => {
+                    if args.mode.all {
+                        return None;
+                    }
+                    args.mode.update = true;
+                }
+                "-f" | "--force" => args.mode.force = true,
+                "-n" | "--dry-run" => args.dry_run = true,
+                "-v" | "--verbose" => args.options.verbose = true,
+                "-N" | "--intent-to-add" => args.mode.intent_to_add = true,
+                "--sparse" => args.options.sparse = true,
+                _ => return None,
+            }
+        }
+        Some(args)
+    }
+}
+
+#[derive(Args, Default)]
 #[group(skip)]
 pub(crate) struct AddMode {
     #[arg(short = 'N', long, conflicts_with_all = ["patch", "renormalize"])]
@@ -206,7 +304,7 @@ pub(crate) struct AddMode {
     pub force: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub(crate) struct AddOptions {
     /// Restage tracked files through the current clean conversion (implies
@@ -238,6 +336,10 @@ pub(crate) fn run(
         return Ok(None);
     };
     let repo = Repository::discover_history(directory)?;
+    if !matches!(command, ListingCommand::ShowRef(_)) {
+        let settings = repo.config_stack(directory, None, true, overrides)?;
+        crate::configure_quoting(&settings)?;
+    }
     // Listings can run to millions of lines; write them in large blocks
     // rather than one system call per line.
     let out = &mut std::io::BufWriter::with_capacity(64 * 1024, out);
@@ -442,6 +544,85 @@ fn ls_files(
         .as_deref()
         .map(|fmt| parse_listing_format(fmt, false))
         .transpose()?;
+    let shown_prefix: &[u8] = if args.output.full_name { &[] } else { &prefix };
+    let no_abbrev = args.output.no_abbrev.no_abbrev || args.output.abbrev.is_none();
+    let streaming_cached = format.is_none()
+        && no_abbrev
+        && args.filters.paths.is_empty()
+        && !args.filters.others
+        && !args.filters.modified
+        && !args.filters.deleted
+        && !args.filters.ignored
+        && !args.filters.killed
+        && !args.selection.debug
+        && !args.selection.resolve_undo
+        && !args.selection.recurse_submodules
+        && !args.filters.sparse
+        && !args.output.eol
+        && args.selection.with_tree.is_none();
+    if streaming_cached {
+        let unmerged_only = args.filters.unmerged;
+        let show_stage = args.filters.stage || unmerged_only;
+        let deduplicate = args.selection.deduplicate && !(tagged || show_stage);
+        let dir_prefix = (!prefix.is_empty()).then(|| [prefix.as_slice(), b"/"].concat());
+        let mut previous: Vec<u8> = Vec::new();
+        let mut has_prev = false;
+        let mut io_err: Option<Box<dyn std::error::Error>> = None;
+        let streamed =
+            repo.visit_cached_index(|path, mode, id, stage, assume_unchanged, skip_worktree| {
+                if io_err.is_some() {
+                    return Ok(());
+                }
+                if unmerged_only && stage == 0 {
+                    return Ok(());
+                }
+                if let Some(dir) = &dir_prefix
+                    && !path.starts_with(dir)
+                {
+                    return Ok(());
+                }
+                if deduplicate {
+                    if has_prev && previous.as_slice() == path {
+                        return Ok(());
+                    }
+                    previous.clear();
+                    previous.extend_from_slice(path);
+                    has_prev = true;
+                }
+                let res = (|| -> Result<()> {
+                    if tagged {
+                        let base = if stage != 0 {
+                            b'M'
+                        } else if skip_worktree {
+                            b'S'
+                        } else {
+                            b'H'
+                        };
+                        let tag = if args.output.lowercase_tags && assume_unchanged {
+                            base.to_ascii_lowercase()
+                        } else {
+                            base
+                        };
+                        out.write_all(&[tag, b' '])?;
+                    }
+                    if show_stage {
+                        write_stage_prefix(out, mode, id, stage)?;
+                    }
+                    let shown = relative_cow(shown_prefix, path);
+                    write_entry_path(out, &shown, args.output.nul, false)
+                })();
+                if let Err(err) = res {
+                    io_err = Some(err);
+                }
+                Ok(())
+            })?;
+        if let Some(err) = io_err {
+            return Err(err);
+        }
+        if streamed {
+            return Ok(0);
+        }
+    }
     let needs_eol = format.as_ref().is_some_and(|parts| {
         parts.iter().any(|p| {
             matches!(
@@ -493,7 +674,6 @@ fn ls_files(
         },
         &paths,
     )?;
-    let shown_prefix: &[u8] = if args.output.full_name { &[] } else { &prefix };
     let eol = |out: &mut dyn Write, info: Option<&rgit_core::LineEndings>| -> Result<()> {
         if let Some(info) = info {
             write!(out, "i/{:<5} w/{:<5} attr/", info.index, info.worktree)?;
@@ -855,9 +1035,46 @@ fn listing_paths(prefix: &[u8], paths: &[OsString]) -> Result<Vec<Vec<u8>>> {
     }
 }
 
+fn write_stage_prefix(
+    out: &mut impl Write,
+    mode: u32,
+    id: rgit_core::ObjectId,
+    stage: u8,
+) -> Result<()> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 6 + 1 + 64 + 1 + 1 + 1];
+    let mut pos = 0;
+    for shift in (0..6).rev() {
+        buf[pos] = b'0' + ((mode >> (shift * 3)) & 7) as u8;
+        pos += 1;
+    }
+    buf[pos] = b' ';
+    pos += 1;
+    for &byte in id.as_bytes() {
+        buf[pos] = HEX[usize::from(byte >> 4)];
+        buf[pos + 1] = HEX[usize::from(byte & 0x0f)];
+        pos += 2;
+    }
+    buf[pos] = b' ';
+    buf[pos + 1] = b'0' + stage;
+    buf[pos + 2] = b'\t';
+    pos += 3;
+    out.write_all(&buf[..pos])?;
+    Ok(())
+}
+
 pub(crate) fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+    relative_cow(prefix, path).into_owned()
+}
+
+fn relative_cow<'a>(prefix: &[u8], path: &'a [u8]) -> Cow<'a, [u8]> {
     if prefix.is_empty() {
-        return path.to_vec();
+        return Cow::Borrowed(path);
+    }
+    if let Some(rest) = path.strip_prefix(prefix)
+        && let Some(stripped) = rest.strip_prefix(b"/")
+    {
+        return Cow::Borrowed(stripped);
     }
     let from: Vec<_> = prefix.split(|&b| b == b'/').collect();
     let to: Vec<_> = path.split(|&b| b == b'/').collect();
@@ -868,7 +1085,7 @@ pub(crate) fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
         .count();
     let mut result = b"../".repeat(from.len() - shared);
     result.extend_from_slice(&to[shared..].join(&b'/'));
-    result
+    Cow::Owned(result)
 }
 
 #[derive(Args)]
@@ -1463,7 +1680,7 @@ enum TrackMode {
     Inherit,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub(crate) struct BranchSelection {
     #[arg(long, overrides_with = "no_guess")]
     guess: bool,
@@ -1488,6 +1705,7 @@ impl BranchSelection {
             overwrite_ignored,
             ignore_other_worktrees: false,
             recurse_submodules: false,
+            quiet: false,
             guess: (self.guess || self.no_guess).then_some(self.guess),
             track: match self.track {
                 Some(TrackMode::Direct) => CheckoutTracking::Direct,
@@ -1499,7 +1717,7 @@ impl BranchSelection {
     }
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[command(group(clap::ArgGroup::new("checkout_mode").args([
     "create", "reset_branch", "detach", "ours", "theirs", "orphan",
 ])))]
@@ -1516,7 +1734,79 @@ pub(crate) struct CheckoutArgs {
     targets: CheckoutTargetArgs,
 }
 
-#[derive(Args)]
+impl CheckoutArgs {
+    /// Zero-Clap fast parser for common branch/detached `checkout` invocations.
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<(bool, Self)> {
+        let mut quiet = false;
+        let mut args = Self::default();
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            let s = arg.to_str()?;
+            if s == "--" {
+                // Let Clap handle explicit `--` path separator semantics.
+                return None;
+            }
+            if s.is_empty() {
+                return None;
+            }
+            if !s.starts_with('-') || s == "-" {
+                args.targets.operands.push(arg.clone());
+                continue;
+            }
+            match s {
+                "-q" | "--quiet" => quiet = true,
+                "--detach" => {
+                    if args.branch.create.is_some() || args.branch.reset_branch.is_some() {
+                        return None;
+                    }
+                    args.branch.detach = true;
+                }
+                "-f" | "--force" => {
+                    if args.conflict.merge {
+                        return None;
+                    }
+                    args.conflict.force = true;
+                }
+                "-m" | "--merge" => {
+                    if args.conflict.force {
+                        return None;
+                    }
+                    args.conflict.merge = true;
+                }
+                "-b" => {
+                    if args.branch.detach
+                        || args.branch.create.is_some()
+                        || args.branch.reset_branch.is_some()
+                    {
+                        return None;
+                    }
+                    let name = iter.next()?;
+                    if name.to_str().is_some_and(|n| n.starts_with('-')) {
+                        return None;
+                    }
+                    args.branch.create = Some(name.clone());
+                }
+                "-B" => {
+                    if args.branch.detach
+                        || args.branch.create.is_some()
+                        || args.branch.reset_branch.is_some()
+                    {
+                        return None;
+                    }
+                    let name = iter.next()?;
+                    if name.to_str().is_some_and(|n| n.starts_with('-')) {
+                        return None;
+                    }
+                    args.branch.reset_branch = Some(name.clone());
+                }
+                _ => return None,
+            }
+        }
+        Some((quiet, args))
+    }
+}
+
+#[derive(Args, Default)]
 #[group(skip)]
 struct CheckoutBranchArgs {
     #[arg(long)]
@@ -1540,7 +1830,7 @@ struct CheckoutBranchArgs {
     detach: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct CheckoutConflictArgs {
     /// Point HEAD at a new unborn branch, keeping (or projecting the start
@@ -1560,7 +1850,7 @@ struct CheckoutConflictArgs {
     conflict: Option<String>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 struct CheckoutTargetArgs {
     #[arg(long, overrides_with = "no_overwrite_ignore")]
@@ -1746,8 +2036,13 @@ pub(crate) fn checkout(
         } else {
             SwitchTarget::Existing(start)
         };
+        let mut options = options;
+        let quiet = crate::QUIET_CHECKOUT.get();
+        options.quiet = quiet;
         let outcome = local.checkout_requested(request, options)?;
-        if let rgit_core::write::Switched::Done { clean } = outcome {
+        if let rgit_core::write::Switched::Done { clean } = outcome
+            && !quiet
+        {
             if let Some(name) = &args.conflict.orphan {
                 diagnostic!("Switched to a new branch '{}'", name.to_string_lossy());
             } else if !args.conflict.force && !clean {

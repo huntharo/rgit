@@ -88,6 +88,14 @@ impl Pages {
         }))
     }
 
+    /// Read the already-opened pinned descriptor once into a private immutable
+    /// snapshot, avoiding repeated positional page syscalls on medium graphs.
+    pub(super) fn into_snapshot(self) -> Result<crate::fsx::Snapshot, Error> {
+        let len = self.len;
+        let snapshot = crate::fsx::filled(len, |bytes| self.read(bytes, 0))?;
+        Ok(snapshot)
+    }
+
     // Only called after validating CDAT shape. Preserve the first bytes
     // observed from the header, fanout and trailer during that validation.
     pub(super) fn wide(&mut self, records: Range<usize>, hash: usize) -> Result<(), Error> {
@@ -325,12 +333,12 @@ impl Pages {
             return Ok(bytes);
         }
         *misses += 1;
-        // Parent pairs and timestamps (8 bytes) share CDAT pages.
-        // A frontier touching both repeatedly usually visits the rest
-        // of the group. Keep scattered name probes sparse for longer.
+        // Parent pairs, timestamps and combined 16-byte CDAT records share
+        // CDAT pages. A frontier touching them repeatedly usually visits the
+        // rest of the group. Keep scattered name probes sparse for longer.
         let threshold = if record_len == 0 {
             0
-        } else if matches!(record_len, 4 | 8) {
+        } else if matches!(record_len, 4 | 8 | 16) {
             GROUP / 16
         } else {
             GROUP / 8

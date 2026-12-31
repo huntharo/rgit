@@ -1,8 +1,10 @@
 //! Read references without decoding a table's logs, object map or index.
 //! [`file::decode`](super::file::decode) remains the complete decoder for
 //! updates, compaction and verification.
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
 use std::ops::Range;
 
 use rgit_kernel::{
@@ -35,11 +37,19 @@ pub(crate) struct RefTables {
     local: Option<Vec<RefTable>>,
 }
 
+struct LazyRefFile {
+    file: RefCell<File>,
+    ref_end: usize,
+    sections: Sections,
+    loaded: OnceCell<(Vec<u8>, Vec<Span>)>,
+}
+
 pub(super) struct RefTable {
     pub(super) name: Vec<u8>,
     pub(super) bytes: Vec<u8>,
     pub(super) header: Header,
     blocks: Vec<Span>,
+    lazy: Option<LazyRefFile>,
 }
 
 struct Span {
@@ -79,10 +89,19 @@ pub(crate) struct RefRows {
 }
 
 impl RefRows {
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&[u8], &Found)> {
         self.rows
             .iter()
             .map(|(name, value)| (&self.names[name.clone()], value))
+    }
+
+    fn reserve(&mut self, rows: usize, name_bytes: usize) {
+        self.rows.reserve(rows);
+        self.names.reserve(name_bytes);
     }
 
     fn push(&mut self, name: &[u8], value: Found) {
@@ -349,12 +368,226 @@ impl RefTable {
             bytes,
             header,
             blocks,
+            lazy: None,
         })
     }
 
+    /// Open a table for read-only ref queries. For tables larger than 32 KiB,
+    /// read only the header and footer upfront so point lookups can follow
+    /// `ref_index` via positional reads and scans read only the ref section
+    /// (skipping object and log blocks).
+    fn open_read_only(dir: &Anchor, name: &[u8], hash: Hash) -> Result<Self, Error> {
+        let (mut file, meta) = match super::retry_io(|| dir.open_read(name)) {
+            Ok(pair) => pair,
+            Err(error) if super::missing(&error) => return Err(Error::MissingTable(name.to_vec())),
+            Err(error) => return Err(error.into()),
+        };
+        let len = usize::try_from(meta.len).map_err(|_| FormatError::Truncated)?;
+        if len <= 32 * 1024 {
+            let mut bytes = Vec::with_capacity(len);
+            std::io::Read::read_to_end(&mut file, &mut bytes).map_err(crate::Error::from)?;
+            return Self::open(name.to_vec(), bytes, hash);
+        }
+        let mut head = [0u8; 28];
+        let head_len = len.min(head.len());
+        read_exact_at(&mut file, &mut head[..head_len], 0)
+            .map_err(|e| Error::Filesystem(e.into()))?;
+        let header = Header::decode(&head[..head_len])?;
+        if header.hash != hash {
+            return Err(FormatError::Hash.into());
+        }
+        let header_size = header.version.header_size();
+        let footer_size = header.version.footer_size();
+        let end = len.checked_sub(footer_size).ok_or(FormatError::Truncated)?;
+        if end < header_size {
+            return Err(FormatError::Truncated.into());
+        }
+        let mut footer = [0u8; 92];
+        read_exact_at(&mut file, &mut footer[..footer_size], end as u64)
+            .map_err(|e| Error::Filesystem(e.into()))?;
+        // Validate header/footer copy and CRC32 using a minimal synthetic buffer
+        // ONLY for CRC & fields, then check section offsets against actual `end`.
+        let (fields, crc) = footer[..footer_size].split_at(footer_size - 4);
+        if fields[..header_size] != head[..header_size] || crc32_bytes(fields).to_be_bytes() != crc
+        {
+            return Err(FormatError::Checksum.into());
+        }
+        let u64_at = |off: usize| -> u64 {
+            u64::from_be_bytes([
+                fields[off],
+                fields[off + 1],
+                fields[off + 2],
+                fields[off + 3],
+                fields[off + 4],
+                fields[off + 5],
+                fields[off + 6],
+                fields[off + 7],
+            ])
+        };
+        let ref_index = u64_at(header_size);
+        let obj_raw = u64_at(header_size + 8);
+        let objects = obj_raw >> 5;
+        let object_id_len = (obj_raw & 31) as u8;
+        let object_index = u64_at(header_size + 16);
+        let logs = u64_at(header_size + 24);
+        let log_index = u64_at(header_size + 32);
+        let sections = Sections {
+            ref_index,
+            objects,
+            object_id_len,
+            object_index,
+            logs,
+            log_index,
+        };
+        // Validate section monotonicity and bounds identically to Sections::decode.
+        let mut previous = 0u64;
+        for pos in [ref_index, objects, object_index, logs, log_index] {
+            if pos != 0 {
+                let offset = usize::try_from(pos).map_err(|_| FormatError::Position)?;
+                if pos <= previous || offset < header_size || offset >= end {
+                    return Err(FormatError::Position.into());
+                }
+                previous = pos;
+            }
+        }
+        if (objects != 0 && (object_id_len == 0 || usize::from(object_id_len) > hash.width()))
+            || (objects == 0 && object_index != 0)
+            || (logs == 0 && log_index != 0)
+        {
+            return Err(FormatError::Position.into());
+        }
+        let mut ref_end = end;
+        for pos in [ref_index, objects, logs] {
+            if pos != 0 {
+                ref_end = ref_end.min(pos as usize);
+            }
+        }
+        Ok(Self {
+            name: name.to_vec(),
+            bytes: Vec::new(),
+            header,
+            blocks: Vec::new(),
+            lazy: Some(LazyRefFile {
+                file: RefCell::new(file),
+                ref_end,
+                sections,
+                loaded: OnceCell::new(),
+            }),
+        })
+    }
+
+    fn loaded_refs(&self) -> Result<(&[u8], &[Span]), FormatError> {
+        let Some(lazy) = &self.lazy else {
+            return Ok((&self.bytes, &self.blocks));
+        };
+        if let Some((bytes, blocks)) = lazy.loaded.get() {
+            return Ok((bytes.as_slice(), blocks.as_slice()));
+        }
+        let mut bytes = vec![0u8; lazy.ref_end];
+        read_exact_at(&mut lazy.file.borrow_mut(), &mut bytes, 0)
+            .map_err(|_| FormatError::Truncated)?;
+        let blocks = frame_ref_blocks(&bytes, self.header, lazy.sections, lazy.ref_end)?;
+        let _ = lazy.loaded.set((bytes, blocks));
+        let (bytes, blocks) = lazy.loaded.get().ok_or(FormatError::Truncated)?;
+        Ok((bytes.as_slice(), blocks.as_slice()))
+    }
+
+    /// Read a single block (index or ref) at `offset` via positional read.
+    fn read_block_at(
+        file: &mut File,
+        header: Header,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(BlockKind, Vec<u8>, usize), FormatError> {
+        let prelude = if offset == 0 {
+            header.version.header_size()
+        } else {
+            0
+        };
+        let mut head = [0u8; 32];
+        let need = prelude + 4;
+        if offset.checked_add(need).is_none_or(|e| e > limit) {
+            return Err(FormatError::Truncated);
+        }
+        read_exact_at(file, &mut head[..need], offset as u64)
+            .map_err(|_| FormatError::Truncated)?;
+        let (kind, length) = block_header(&head[prelude..need])?;
+        if length < prelude + 9
+            || (header.block_size != 0 && length > header.block_size)
+            || offset.checked_add(length).is_none_or(|e| e > limit)
+        {
+            return Err(FormatError::BlockLength);
+        }
+        let mut buf = vec![0u8; length];
+        buf[..need].copy_from_slice(&head[..need]);
+        if length > need {
+            read_exact_at(file, &mut buf[need..], (offset + need) as u64)
+                .map_err(|_| FormatError::Truncated)?;
+        }
+        Ok((kind, buf, prelude))
+    }
+
+    /// Walk `ref_index` blocks to find the single `Ref` block that could hold `target`
+    /// (the first block whose last key is `>= target`), or `None` if `target` is
+    /// greater than every key in this table.
+    fn seek_indexed_ref_block(
+        &self,
+        lazy: &LazyRefFile,
+        target: &[u8],
+    ) -> Result<Option<(Vec<u8>, Span)>, FormatError> {
+        let mut file = lazy.file.borrow_mut();
+        let mut pos = lazy.sections.ref_index as usize;
+        let limit = lazy
+            .sections
+            .objects
+            .checked_sub(0)
+            .filter(|&v| v != 0)
+            .or_else(|| (lazy.sections.logs != 0).then_some(lazy.sections.logs))
+            .map_or(usize::MAX, |v| v as usize);
+        let file_end = file.metadata().map_err(|_| FormatError::Truncated)?.len() as usize
+            - self.header.version.footer_size();
+        let limit = limit.min(file_end);
+        let mut prev_pos = usize::MAX;
+        for _ in 0..16 {
+            if pos >= prev_pos || pos >= limit {
+                return Err(FormatError::Position);
+            }
+            prev_pos = pos;
+            let (kind, buf, prelude) = Self::read_block_at(&mut file, self.header, pos, limit)?;
+            let count = usize::from(u16::from_be_bytes([buf[buf.len() - 2], buf[buf.len() - 1]]));
+            let first = prelude + 4;
+            let table = buf
+                .len()
+                .checked_sub(2 + 3 * count)
+                .filter(|&table| count > 0 && table > first)
+                .ok_or(FormatError::Restart)?;
+            let span = Span {
+                records: first..table,
+                start: 0,
+                restarts: table..buf.len() - 2,
+            };
+            match kind {
+                BlockKind::Ref => {
+                    return Ok(Some((buf, span)));
+                }
+                BlockKind::Index => {
+                    let next = find_index_child(&buf, &span, target)?;
+                    match next {
+                        Some(child) => {
+                            pos = usize::try_from(child).map_err(|_| FormatError::Position)?
+                        }
+                        None => return Ok(None),
+                    }
+                }
+                _ => return Err(FormatError::BlockType),
+            }
+        }
+        Err(FormatError::Position)
+    }
+
     /// The first key of a block is stored whole.
-    fn first_key(&self, block: &Span) -> Result<&[u8], FormatError> {
-        let mut input = Cursor(&self.bytes[block.records.clone()]);
+    fn first_key<'b>(bytes: &'b [u8], block: &Span) -> Result<&'b [u8], FormatError> {
+        let mut input = Cursor(&bytes[block.records.clone()]);
         if input.varint()? != 0 {
             return Err(FormatError::Restart);
         }
@@ -363,14 +596,17 @@ impl RefTable {
     }
 
     /// Return the record byte offset and whole key for restart `index`.
-    fn restart_key(&self, block: &Span, index: usize) -> Result<(usize, &[u8]), FormatError> {
+    fn restart_key<'b>(
+        bytes: &'b [u8],
+        block: &Span,
+        index: usize,
+    ) -> Result<(usize, &'b [u8]), FormatError> {
         let off = block.restarts.start + index * 3;
-        let at =
-            block.start + read_u24([self.bytes[off], self.bytes[off + 1], self.bytes[off + 2]]);
+        let at = block.start + read_u24([bytes[off], bytes[off + 1], bytes[off + 2]]);
         if at < block.records.start || at >= block.records.end {
             return Err(FormatError::Restart);
         }
-        let mut input = Cursor(&self.bytes[at..block.records.end]);
+        let mut input = Cursor(&bytes[at..block.records.end]);
         if input.varint()? != 0 {
             return Err(FormatError::Restart);
         }
@@ -379,11 +615,11 @@ impl RefTable {
     }
 
     /// The last block whose first key is not above `key`.
-    fn block_for(&self, key: &[u8]) -> Result<usize, FormatError> {
-        let (mut low, mut high) = (0, self.blocks.len());
+    fn block_for(bytes: &[u8], blocks: &[Span], key: &[u8]) -> Result<usize, FormatError> {
+        let (mut low, mut high) = (0, blocks.len());
         while low < high {
             let middle = low + (high - low) / 2;
-            if self.first_key(&self.blocks[middle])? <= key {
+            if Self::first_key(bytes, &blocks[middle])? <= key {
                 low = middle + 1;
             } else {
                 high = middle;
@@ -393,36 +629,49 @@ impl RefTable {
     }
 
     /// Append matching rows in key order until the output reaches the limit.
-    fn collect(&self, from: &[u8], limit: usize, out: &mut RefRows) -> Result<(), FormatError> {
-        if self.blocks.is_empty() {
-            return Ok(());
+    /// Returns whether any deletion tombstone was appended.
+    fn collect(&self, from: &[u8], limit: usize, out: &mut RefRows) -> Result<bool, FormatError> {
+        if !from.is_empty()
+            && let Some(lazy) = &self.lazy
+            && lazy.loaded.get().is_none()
+            && lazy.sections.ref_index != 0
+            && !self.has_prefix(from)?
+        {
+            return Ok(false);
+        }
+        let (bytes, blocks) = self.loaded_refs()?;
+        if blocks.is_empty() {
+            return Ok(false);
         }
         let kind = match self.header.hash {
             Hash::Sha1 => HashKind::Sha1,
             Hash::Sha256 => HashKind::Sha256,
         };
-        let oid = |bytes: &[u8]| Oid::from_bytes(kind, bytes).map_err(|_| FormatError::Value);
+        let oid = |raw: &[u8]| Oid::from_bytes(kind, raw).map_err(|_| FormatError::Value);
         let width = kind.byte_len();
         let mut key: Vec<u8> = Vec::with_capacity(64);
         let start_block = if from.is_empty() {
             0
         } else {
-            self.block_for(from)?
+            Self::block_for(bytes, blocks, from)?
         };
-        for (block_idx, block) in self.blocks[start_block..].iter().enumerate() {
-            let restart_chunks = self.bytes[block.restarts.clone()].as_chunks::<3>().0;
+        if from.is_empty() && limit == usize::MAX && out.rows.is_empty() {
+            let est_rows = (bytes.len() / (width + 12)).min(1_000_000);
+            out.reserve(est_rows, bytes.len() / 2);
+        }
+        let mut had_deletion = false;
+        for (block_idx, block) in blocks[start_block..].iter().enumerate() {
+            let restart_chunks = bytes[block.restarts.clone()].as_chunks::<3>().0;
             if restart_chunks.first().map(|&at| block.start + read_u24(at))
                 != Some(block.records.start)
             {
                 return Err(FormatError::Restart);
             }
-            // Binary-search the restart table in the first block when seeking to a
-            // non-empty key or prefix so point lookups decode at most one run.
             let start_restart = if block_idx == 0 && !from.is_empty() && restart_chunks.len() > 1 {
                 let (mut low, mut high) = (0usize, restart_chunks.len());
                 while low < high {
                     let mid = low + (high - low) / 2;
-                    let (_, rkey) = self.restart_key(block, mid)?;
+                    let (_, rkey) = Self::restart_key(bytes, block, mid)?;
                     if rkey <= from {
                         low = mid + 1;
                     } else {
@@ -436,27 +685,32 @@ impl RefTable {
             let start_offset = if start_restart == 0 {
                 block.records.start
             } else {
-                self.restart_key(block, start_restart)?.0
+                Self::restart_key(bytes, block, start_restart)?.0
             };
-            let mut restarts = restart_chunks[start_restart..]
-                .iter()
-                .map(|&at| block.start + read_u24(at))
-                .peekable();
-            let mut input = Cursor(&self.bytes[start_offset..block.records.end]);
+            let mut r_idx = start_restart;
+            let mut next_restart = restart_chunks
+                .get(r_idx)
+                .map_or(usize::MAX, |&at| block.start + read_u24(at));
+            let mut input = Cursor(&bytes[start_offset..block.records.end]);
             let mut first = true;
             if start_restart > 0 {
                 key.clear();
             }
+            let mut block_visits = 0usize;
             while !input.0.is_empty() {
-                VISITS.set(VISITS.get().saturating_add(1));
+                block_visits += 1;
                 let at = block.records.end - input.0.len();
                 let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
-                if let Some(&restart) = restarts.peek() {
-                    if restart < at || (restart == at && shared != 0) {
+                if next_restart != usize::MAX {
+                    if next_restart < at || (next_restart == at && shared != 0) {
+                        VISITS.set(VISITS.get().saturating_add(block_visits));
                         return Err(FormatError::Restart);
                     }
-                    if restart == at {
-                        restarts.next();
+                    if next_restart == at {
+                        r_idx += 1;
+                        next_restart = restart_chunks
+                            .get(r_idx)
+                            .map_or(usize::MAX, |&at| block.start + read_u24(at));
                     }
                 }
                 let packed = input.varint()?;
@@ -465,16 +719,18 @@ impl RefTable {
                 if shared > if first { 0 } else { key.len() }
                     || shared.saturating_add(length) > MAX_BLOCK_SIZE
                 {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Key);
                 }
-                // Keys increase within a block and from block to block.
                 let tail = key.get(shared..).ok_or(FormatError::Key)?;
                 if !key.is_empty() && tail >= suffix {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Order);
                 }
                 key.truncate(shared);
                 key.extend_from_slice(suffix);
                 if key.is_empty() || suffix.contains(&0) {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Key);
                 }
                 first = false;
@@ -484,52 +740,67 @@ impl RefTable {
                     .checked_add(input.varint()?)
                     .ok_or(FormatError::UpdateRange)?;
                 if update > self.header.max {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::UpdateRange);
                 }
                 let value = match packed & 7 {
-                    0 => Found::Deletion,
+                    0 => {
+                        had_deletion = true;
+                        Found::Deletion
+                    }
                     1 => Found::Direct(oid(input.take(width)?)?, None),
                     2 => Found::Direct(oid(input.take(width)?)?, Some(oid(input.take(width)?)?)),
                     3 => {
                         let target = input.sized()?;
                         if target.is_empty() || target.contains(&0) {
+                            VISITS.set(VISITS.get().saturating_add(block_visits));
                             return Err(FormatError::Key);
                         }
                         Found::Symbolic(target.to_vec())
                     }
-                    _ => return Err(FormatError::Value),
+                    _ => {
+                        VISITS.set(VISITS.get().saturating_add(block_visits));
+                        return Err(FormatError::Value);
+                    }
                 };
-                if key.starts_with(from) {
+                if from.is_empty() || key.starts_with(from) {
                     out.push(&key, value);
                     if out.rows.len() >= limit {
-                        return Ok(());
+                        VISITS.set(VISITS.get().saturating_add(block_visits));
+                        return Ok(had_deletion);
                     }
                 } else if key.as_slice() > from {
-                    return Ok(());
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
+                    return Ok(had_deletion);
                 }
             }
-            if restarts.next().is_some() {
+            VISITS.set(VISITS.get().saturating_add(block_visits));
+            if r_idx != restart_chunks.len() {
                 return Err(FormatError::Restart);
             }
         }
-        Ok(())
+        Ok(had_deletion)
     }
 
-    /// Look up one exact key without allocating a [`RefRows`] buffer.
-    pub(super) fn find_exact(&self, target: &[u8]) -> Result<Option<Found>, FormatError> {
-        if self.blocks.is_empty() {
+    fn find_exact_in_blocks(
+        &self,
+        bytes: &[u8],
+        blocks: &[Span],
+        target: &[u8],
+    ) -> Result<Option<Found>, FormatError> {
+        if blocks.is_empty() {
             return Ok(None);
         }
         let kind = match self.header.hash {
             Hash::Sha1 => HashKind::Sha1,
             Hash::Sha256 => HashKind::Sha256,
         };
-        let oid = |bytes: &[u8]| Oid::from_bytes(kind, bytes).map_err(|_| FormatError::Value);
+        let oid = |raw: &[u8]| Oid::from_bytes(kind, raw).map_err(|_| FormatError::Value);
         let width = kind.byte_len();
         let mut key: Vec<u8> = Vec::with_capacity(target.len().max(64));
-        let start_block = self.block_for(target)?;
-        for (block_idx, block) in self.blocks[start_block..].iter().enumerate() {
-            let restart_chunks = self.bytes[block.restarts.clone()].as_chunks::<3>().0;
+        let start_block = Self::block_for(bytes, blocks, target)?;
+        for (block_idx, block) in blocks[start_block..].iter().enumerate() {
+            let restart_chunks = bytes[block.restarts.clone()].as_chunks::<3>().0;
             if restart_chunks.first().map(|&at| block.start + read_u24(at))
                 != Some(block.records.start)
             {
@@ -539,7 +810,7 @@ impl RefTable {
                 let (mut low, mut high) = (0usize, restart_chunks.len());
                 while low < high {
                     let mid = low + (high - low) / 2;
-                    let (_, rkey) = self.restart_key(block, mid)?;
+                    let (_, rkey) = Self::restart_key(bytes, block, mid)?;
                     if rkey <= target {
                         low = mid + 1;
                     } else {
@@ -553,27 +824,32 @@ impl RefTable {
             let start_offset = if start_restart == 0 {
                 block.records.start
             } else {
-                self.restart_key(block, start_restart)?.0
+                Self::restart_key(bytes, block, start_restart)?.0
             };
-            let mut restarts = restart_chunks[start_restart..]
-                .iter()
-                .map(|&at| block.start + read_u24(at))
-                .peekable();
-            let mut input = Cursor(&self.bytes[start_offset..block.records.end]);
+            let mut r_idx = start_restart;
+            let mut next_restart = restart_chunks
+                .get(r_idx)
+                .map_or(usize::MAX, |&at| block.start + read_u24(at));
+            let mut input = Cursor(&bytes[start_offset..block.records.end]);
             let mut first = true;
             if start_restart > 0 {
                 key.clear();
             }
+            let mut block_visits = 0usize;
             while !input.0.is_empty() {
-                VISITS.set(VISITS.get().saturating_add(1));
+                block_visits += 1;
                 let at = block.records.end - input.0.len();
                 let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
-                if let Some(&restart) = restarts.peek() {
-                    if restart < at || (restart == at && shared != 0) {
+                if next_restart != usize::MAX {
+                    if next_restart < at || (next_restart == at && shared != 0) {
+                        VISITS.set(VISITS.get().saturating_add(block_visits));
                         return Err(FormatError::Restart);
                     }
-                    if restart == at {
-                        restarts.next();
+                    if next_restart == at {
+                        r_idx += 1;
+                        next_restart = restart_chunks
+                            .get(r_idx)
+                            .map_or(usize::MAX, |&at| block.start + read_u24(at));
                     }
                 }
                 let packed = input.varint()?;
@@ -582,15 +858,18 @@ impl RefTable {
                 if shared > if first { 0 } else { key.len() }
                     || shared.saturating_add(length) > MAX_BLOCK_SIZE
                 {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Key);
                 }
                 let tail = key.get(shared..).ok_or(FormatError::Key)?;
                 if !key.is_empty() && tail >= suffix {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Order);
                 }
                 key.truncate(shared);
                 key.extend_from_slice(suffix);
                 if key.is_empty() || suffix.contains(&0) {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Key);
                 }
                 first = false;
@@ -600,6 +879,7 @@ impl RefTable {
                     .checked_add(input.varint()?)
                     .ok_or(FormatError::UpdateRange)?;
                 if update > self.header.max {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::UpdateRange);
                 }
                 let value = match packed & 7 {
@@ -609,36 +889,65 @@ impl RefTable {
                     3 => {
                         let target_ref = input.sized()?;
                         if target_ref.is_empty() || target_ref.contains(&0) {
+                            VISITS.set(VISITS.get().saturating_add(block_visits));
                             return Err(FormatError::Key);
                         }
                         Found::Symbolic(target_ref.to_vec())
                     }
-                    _ => return Err(FormatError::Value),
+                    _ => {
+                        VISITS.set(VISITS.get().saturating_add(block_visits));
+                        return Err(FormatError::Value);
+                    }
                 };
                 match key.as_slice().cmp(target) {
-                    Ordering::Equal => return Ok(Some(value)),
-                    Ordering::Greater => return Ok(None),
+                    Ordering::Equal => {
+                        VISITS.set(VISITS.get().saturating_add(block_visits));
+                        return Ok(Some(value));
+                    }
+                    Ordering::Greater => {
+                        VISITS.set(VISITS.get().saturating_add(block_visits));
+                        return Ok(None);
+                    }
                     Ordering::Less => {}
                 }
             }
-            if restarts.next().is_some() {
+            VISITS.set(VISITS.get().saturating_add(block_visits));
+            if r_idx != restart_chunks.len() {
                 return Err(FormatError::Restart);
             }
         }
         Ok(None)
     }
 
-    /// Return whether this table contains any record (live or deletion) whose
-    /// key starts with `prefix`, without allocating a [`RefRows`] buffer.
-    fn has_prefix(&self, prefix: &[u8]) -> Result<bool, FormatError> {
-        if self.blocks.is_empty() {
+    /// Look up one exact key without allocating a [`RefRows`] buffer.
+    pub(super) fn find_exact(&self, target: &[u8]) -> Result<Option<Found>, FormatError> {
+        if let Some(lazy) = &self.lazy
+            && lazy.loaded.get().is_none()
+            && lazy.sections.ref_index != 0
+        {
+            return match self.seek_indexed_ref_block(lazy, target)? {
+                Some((buf, span)) => self.find_exact_in_blocks(&buf, &[span], target),
+                None => Ok(None),
+            };
+        }
+        let (bytes, blocks) = self.loaded_refs()?;
+        self.find_exact_in_blocks(bytes, blocks, target)
+    }
+
+    fn has_prefix_in_blocks(
+        &self,
+        bytes: &[u8],
+        blocks: &[Span],
+        prefix: &[u8],
+    ) -> Result<bool, FormatError> {
+        if blocks.is_empty() {
             return Ok(false);
         }
         let width = self.header.hash.width();
         let mut key: Vec<u8> = Vec::with_capacity(prefix.len().max(64));
-        let start_block = self.block_for(prefix)?;
-        for (block_idx, block) in self.blocks[start_block..].iter().enumerate() {
-            let restart_chunks = self.bytes[block.restarts.clone()].as_chunks::<3>().0;
+        let start_block = Self::block_for(bytes, blocks, prefix)?;
+        for (block_idx, block) in blocks[start_block..].iter().enumerate() {
+            let restart_chunks = bytes[block.restarts.clone()].as_chunks::<3>().0;
             if restart_chunks.first().map(|&at| block.start + read_u24(at))
                 != Some(block.records.start)
             {
@@ -649,7 +958,7 @@ impl RefTable {
                 let (mut low, mut high) = (0usize, restart_chunks.len());
                 while low < high {
                     let mid = low + (high - low) / 2;
-                    let (_, rkey) = self.restart_key(block, mid)?;
+                    let (_, rkey) = Self::restart_key(bytes, block, mid)?;
                     if rkey <= prefix {
                         low = mid + 1;
                     } else {
@@ -663,27 +972,32 @@ impl RefTable {
             let start_offset = if start_restart == 0 {
                 block.records.start
             } else {
-                self.restart_key(block, start_restart)?.0
+                Self::restart_key(bytes, block, start_restart)?.0
             };
-            let mut restarts = restart_chunks[start_restart..]
-                .iter()
-                .map(|&at| block.start + read_u24(at))
-                .peekable();
-            let mut input = Cursor(&self.bytes[start_offset..block.records.end]);
+            let mut r_idx = start_restart;
+            let mut next_restart = restart_chunks
+                .get(r_idx)
+                .map_or(usize::MAX, |&at| block.start + read_u24(at));
+            let mut input = Cursor(&bytes[start_offset..block.records.end]);
             let mut first = true;
             if start_restart > 0 {
                 key.clear();
             }
+            let mut block_visits = 0usize;
             while !input.0.is_empty() {
-                VISITS.set(VISITS.get().saturating_add(1));
+                block_visits += 1;
                 let at = block.records.end - input.0.len();
                 let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
-                if let Some(&restart) = restarts.peek() {
-                    if restart < at || (restart == at && shared != 0) {
+                if next_restart != usize::MAX {
+                    if next_restart < at || (next_restart == at && shared != 0) {
+                        VISITS.set(VISITS.get().saturating_add(block_visits));
                         return Err(FormatError::Restart);
                     }
-                    if restart == at {
-                        restarts.next();
+                    if next_restart == at {
+                        r_idx += 1;
+                        next_restart = restart_chunks
+                            .get(r_idx)
+                            .map_or(usize::MAX, |&at| block.start + read_u24(at));
                     }
                 }
                 let packed = input.varint()?;
@@ -692,15 +1006,18 @@ impl RefTable {
                 if shared > if first { 0 } else { key.len() }
                     || shared.saturating_add(length) > MAX_BLOCK_SIZE
                 {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Key);
                 }
                 let tail = key.get(shared..).ok_or(FormatError::Key)?;
                 if !key.is_empty() && tail >= suffix {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Order);
                 }
                 key.truncate(shared);
                 key.extend_from_slice(suffix);
                 if key.is_empty() || suffix.contains(&0) {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::Key);
                 }
                 first = false;
@@ -710,6 +1027,7 @@ impl RefTable {
                     .checked_add(input.varint()?)
                     .ok_or(FormatError::UpdateRange)?;
                 if update > self.header.max {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Err(FormatError::UpdateRange);
                 }
                 match packed & 7 {
@@ -723,24 +1041,226 @@ impl RefTable {
                     3 => {
                         let target_ref = input.sized()?;
                         if target_ref.is_empty() || target_ref.contains(&0) {
+                            VISITS.set(VISITS.get().saturating_add(block_visits));
                             return Err(FormatError::Key);
                         }
                     }
-                    _ => return Err(FormatError::Value),
+                    _ => {
+                        VISITS.set(VISITS.get().saturating_add(block_visits));
+                        return Err(FormatError::Value);
+                    }
                 }
                 if key.starts_with(prefix) {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Ok(true);
                 }
                 if key.as_slice() > prefix {
+                    VISITS.set(VISITS.get().saturating_add(block_visits));
                     return Ok(false);
                 }
             }
-            if restarts.next().is_some() {
+            VISITS.set(VISITS.get().saturating_add(block_visits));
+            if r_idx != restart_chunks.len() {
                 return Err(FormatError::Restart);
             }
         }
         Ok(false)
     }
+
+    /// Return whether this table contains any record (live or deletion) whose
+    /// key starts with `prefix`, without allocating a [`RefRows`] buffer.
+    fn has_prefix(&self, prefix: &[u8]) -> Result<bool, FormatError> {
+        if let Some(lazy) = &self.lazy
+            && lazy.loaded.get().is_none()
+            && lazy.sections.ref_index != 0
+            && !prefix.is_empty()
+        {
+            return match self.seek_indexed_ref_block(lazy, prefix)? {
+                Some((buf, span)) => self.has_prefix_in_blocks(&buf, &[span], prefix),
+                None => Ok(false),
+            };
+        }
+        let (bytes, blocks) = self.loaded_refs()?;
+        self.has_prefix_in_blocks(bytes, blocks, prefix)
+    }
+}
+
+fn read_exact_at(file: &mut File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let n = file.read_at(buf, offset)?;
+        #[cfg(windows)]
+        let n = file.seek_read(buf, offset)?;
+        #[cfg(not(any(unix, windows)))]
+        let n = {
+            use std::io::{Read, Seek, SeekFrom};
+            file.seek(SeekFrom::Start(offset))?;
+            file.read(buf)?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF",
+            ));
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+fn crc32_bytes(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn frame_ref_blocks(
+    bytes: &[u8],
+    header: Header,
+    sections: Sections,
+    end: usize,
+) -> Result<Vec<Span>, FormatError> {
+    let header_size = header.version.header_size();
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    while start < end && end != header_size {
+        let prelude = if start == 0 { header_size } else { 0 };
+        let head = bytes[..end]
+            .get(start + prelude..)
+            .ok_or(FormatError::Truncated)?;
+        let (kind, length) = block_header(head)?;
+        if kind != BlockKind::Ref {
+            break;
+        }
+        #[cfg(test)]
+        super::BLOCK_READS.set(super::BLOCK_READS.get() + 1);
+        let next = start + length;
+        if length < prelude + 9 || (header.block_size != 0 && length > header.block_size) {
+            return Err(FormatError::BlockLength);
+        }
+        if next > end {
+            return Err(FormatError::Truncated);
+        }
+        let count = usize::from(u16::from_be_bytes([bytes[next - 2], bytes[next - 1]]));
+        let first = start + prelude + 4;
+        let table = next
+            .checked_sub(2 + 3 * count)
+            .filter(|&table| count > 0 && table > first)
+            .ok_or(FormatError::Restart)?;
+        blocks.push(Span {
+            records: first..table,
+            start,
+            restarts: table..next - 2,
+        });
+        start = next;
+        if next < end && bytes[next] == 0 {
+            if header.block_size == 0 {
+                return Err(FormatError::Position);
+            }
+            let aligned = next.next_multiple_of(header.block_size);
+            if aligned == next
+                || aligned > end
+                || bytes[next..aligned].iter().any(|&byte| byte != 0)
+            {
+                return Err(FormatError::Position);
+            }
+            start = aligned;
+        }
+    }
+    if header.block_size == 0 && blocks.len() > 1 && sections.ref_index == 0 {
+        return Err(FormatError::Position);
+    }
+    Ok(blocks)
+}
+
+/// Find the child block offset for the first index record whose key is `>= target`.
+fn find_index_child(bytes: &[u8], block: &Span, target: &[u8]) -> Result<Option<u64>, FormatError> {
+    let restart_chunks = bytes[block.restarts.clone()].as_chunks::<3>().0;
+    if restart_chunks.first().map(|&at| block.start + read_u24(at)) != Some(block.records.start) {
+        return Err(FormatError::Restart);
+    }
+    let start_restart = if restart_chunks.len() > 1 {
+        let (mut low, mut high) = (0usize, restart_chunks.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let (_, rkey) = RefTable::restart_key(bytes, block, mid)?;
+            if rkey < target {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low.saturating_sub(1)
+    } else {
+        0
+    };
+    let start_offset = if start_restart == 0 {
+        block.records.start
+    } else {
+        RefTable::restart_key(bytes, block, start_restart)?.0
+    };
+    let mut r_idx = start_restart;
+    let mut next_restart = restart_chunks
+        .get(r_idx)
+        .map_or(usize::MAX, |&at| block.start + read_u24(at));
+    let mut input = Cursor(&bytes[start_offset..block.records.end]);
+    let mut key: Vec<u8> = Vec::with_capacity(64);
+    let mut first = true;
+    while !input.0.is_empty() {
+        let at = block.records.end - input.0.len();
+        let shared = usize::try_from(input.varint()?).map_err(|_| FormatError::Overflow)?;
+        if next_restart != usize::MAX {
+            if next_restart < at || (next_restart == at && shared != 0) {
+                return Err(FormatError::Restart);
+            }
+            if next_restart == at {
+                r_idx += 1;
+                next_restart = restart_chunks
+                    .get(r_idx)
+                    .map_or(usize::MAX, |&at| block.start + read_u24(at));
+            }
+        }
+        let packed = input.varint()?;
+        if packed & 7 != 0 {
+            return Err(FormatError::Value);
+        }
+        let length = usize::try_from(packed >> 3).map_err(|_| FormatError::Overflow)?;
+        let suffix = input.take(length)?;
+        if shared > if first { 0 } else { key.len() }
+            || shared.saturating_add(length) > MAX_BLOCK_SIZE
+        {
+            return Err(FormatError::Key);
+        }
+        let tail = key.get(shared..).ok_or(FormatError::Key)?;
+        if !key.is_empty() && tail >= suffix {
+            return Err(FormatError::Order);
+        }
+        key.truncate(shared);
+        key.extend_from_slice(suffix);
+        if key.is_empty() {
+            return Err(FormatError::Key);
+        }
+        first = false;
+        let child_pos = input.varint()?;
+        if key.as_slice() >= target {
+            return Ok(Some(child_pos));
+        }
+    }
+    if r_idx != restart_chunks.len() {
+        return Err(FormatError::Restart);
+    }
+    Ok(None)
 }
 
 fn merged(tables: &[RefTable], prefixes: &[&[u8]], drop_deletions: bool) -> Result<RefRows, Error> {
@@ -759,8 +1279,9 @@ fn merge_prefixes(
     }
     if tables.len() == 1 {
         let mut rows = RefRows::default();
+        let mut had_deletion = false;
         for prefix in prefixes {
-            tables[0].collect(prefix, take, &mut rows)?;
+            had_deletion |= tables[0].collect(prefix, take, &mut rows)?;
         }
         if rows.rows.len() == take
             && let Some((last, _)) = rows.iter().last()
@@ -768,7 +1289,7 @@ fn merge_prefixes(
         {
             *boundary = Some(last.to_vec());
         }
-        if drop_deletions {
+        if drop_deletions && had_deletion {
             rows.retain(|_, value| *value != Found::Deletion);
         }
         return Ok(rows);
@@ -980,14 +1501,14 @@ impl Stack {
     /// Every reference block of one snapshot of the stack. Rows are decoded
     /// on demand from bytes that no later publication can change.
     pub(crate) fn ref_tables(&self) -> Result<RefTables, Error> {
-        let (_, common) = self.physical_ref_tables()?;
+        let (_, common) = self.physical_ref_tables_with(true)?;
         let Some(local) = &self.local else {
             return Ok(RefTables {
                 common,
                 local: None,
             });
         };
-        let (_, local) = local.physical_ref_tables()?;
+        let (_, local) = local.physical_ref_tables_with(true)?;
         if common.is_empty() || local.is_empty() {
             return Err(Error::InvalidList);
         }
@@ -1012,10 +1533,19 @@ impl Stack {
     }
 
     pub(super) fn physical_ref_tables(&self) -> Result<(Vec<u8>, Vec<RefTable>), Error> {
+        self.physical_ref_tables_with(false)
+    }
+
+    fn physical_ref_tables_with(&self, read_only: bool) -> Result<(Vec<u8>, Vec<RefTable>), Error> {
         let dir = self.git.sub(DIR)?;
         let mut list = read(&dir, LIST)?;
         for _ in 0..16 {
-            match self.open_ref_tables(&dir, &list) {
+            let opened = if read_only {
+                self.open_ref_tables_read_only(&dir, &list)
+            } else {
+                self.open_ref_tables(&dir, &list)
+            };
+            match opened {
                 Ok(tables) => return Ok((list, tables)),
                 Err(error) if reload_after(&error) => {
                     let next = read(&dir, LIST)?;
@@ -1028,6 +1558,15 @@ impl Stack {
             }
         }
         Err(Error::ChangedStack)
+    }
+
+    fn open_ref_tables_read_only(&self, dir: &Anchor, list: &[u8]) -> Result<Vec<RefTable>, Error> {
+        let mut tables = Vec::new();
+        for name in super::table_names(list)? {
+            tables.push(RefTable::open_read_only(dir, name, self.hash)?);
+        }
+        validate_stack(tables.iter().map(|table| table.header))?;
+        Ok(tables)
     }
 
     fn open_ref_tables(&self, dir: &Anchor, list: &[u8]) -> Result<Vec<RefTable>, Error> {

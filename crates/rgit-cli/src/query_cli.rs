@@ -813,6 +813,8 @@ fn rev_list(
     args: &crate::history_cli::RevList,
     filters: Option<&FilterOptions>,
 ) -> Result<u8> {
+    let mut out = std::io::BufWriter::new(out);
+    let out = &mut out;
     let (order, walk) = (&args.order, &args.object_walk);
     let (traversal, display) = (&args.traversal, &args.display);
     let (scope, filter_args) = (&walk.scope, &walk.filter_args);

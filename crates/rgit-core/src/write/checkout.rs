@@ -63,6 +63,7 @@ pub struct CheckoutOptions {
     pub merge: bool,
     pub ignore_other_worktrees: bool,
     pub recurse_submodules: bool,
+    pub quiet: bool,
 }
 
 pub enum SwitchTarget<'a> {
@@ -534,8 +535,34 @@ impl LocalRepository {
                 self.require_unused(name, old == destination.head)?;
             }
         }
-        let mut input = snapshot.decode_for_projection(self, sparse.is_some())?;
         let db = self.store.object_database()?;
+        if !force
+            && !missing_index
+            && sparse.is_none()
+            && !options.merge
+            && receive.is_none()
+            && !orphan
+            && !options.recurse_submodules
+            && !db.has_replacements()
+            && let (Some(old_oid), Some(dest_oid)) = (old_id, destination.tree)
+            && let Some(outcome) = self.try_fast_incremental_checkout(
+                wt,
+                &db,
+                stack.as_ref(),
+                &old,
+                old_oid,
+                &destination,
+                dest_oid,
+                &snapshot,
+                options,
+                journaled,
+                detached_same,
+                allow_revision,
+            )?
+        {
+            return Ok(outcome);
+        }
+        let mut input = snapshot.decode_for_projection(self, sparse.is_some())?;
         // Fast initial checkout into a cone sparse-index repository (e.g.
         // `clone --no-checkout` -> `sparse-checkout init --cone --sparse-index`
         // -> `sparse-checkout set <dir>` -> `checkout HEAD`): walk only the
@@ -887,7 +914,8 @@ impl LocalRepository {
         // Forced checkout and switch --discard-changes never print carried
         // edits. Avoid a second index decode and a full anchored stat walk
         // solely for that optional display proof.
-        let provable = !force
+        let provable = !options.quiet
+            && !force
             && !staged_overlay
             && sparse.is_none()
             && !options.merge
@@ -986,6 +1014,526 @@ impl LocalRepository {
             }
         }
         Ok(Switched::Done { clean })
+    }
+
+    /// O(changed) incremental checkout for ordinary branch/detached switches on
+    /// a plain v2 index: diffs `old_oid` vs `dest_oid` directly by tree OID,
+    /// checks conflicts and refreshes carried stats directly against `IndexView`
+    /// without decoding owned `StoredEntry` rows or building full-repo `BTreeMap`s,
+    /// splices only changed records into the raw index bytes, and updates `TREE`
+    /// and checksum incrementally. Returns `Ok(None)` to fall back cleanly to
+    /// the general path for sparse/split/v3/v4/case-folding-additions/etc.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fast_incremental_checkout(
+        &self,
+        wt: &crate::fsx::Anchor,
+        db: &crate::store::odb::ObjectDatabase,
+        stack: Option<&Stack>,
+        old: &Head,
+        old_oid: Oid,
+        destination: &Destination,
+        dest_oid: Oid,
+        snapshot: &IndexSnapshot,
+        options: CheckoutOptions,
+        journaled: bool,
+        detached_same: bool,
+        allow_revision: bool,
+    ) -> Result<Option<Switched>, Error> {
+        use crate::store::index::{Decoded, IndexView, cache_tree::Cache};
+        use rgit_kernel::index::{Version, encode_body};
+
+        let Some(raw_bytes) = snapshot.bytes() else {
+            return Ok(None);
+        };
+        if !raw_bytes.starts_with(b"DIRC\0\0\0\x02") {
+            return Ok(None);
+        }
+        if self.index_version(Some(raw_bytes))? != 2 {
+            return Ok(None);
+        }
+        if !crate::index_ext::policy::IndexPolicy::read(&self.store)?.keeps_plain_image() {
+            return Ok(None);
+        }
+        let (view, diff_res) = match IndexView::read_for_update(
+            raw_bytes.to_vec(),
+            self.hash(),
+            snapshot.modified(),
+            |_| {
+                let mut reader = crate::store::odb::ReadSession::new(db);
+                self.diff_checkout_trees(&mut reader, old_oid, dest_oid)
+            },
+        )? {
+            Decoded::View((view, diff_res)) => (view, diff_res),
+            Decoded::Sparse(_) => return Ok(None),
+        };
+        if !view.fully_staged() {
+            if (0..view.len()).any(|i| view.stage(i) != 0) {
+                return Err(Error::UnmergedIndex);
+            }
+            return Ok(None);
+        }
+        let extensions = crate::index_ext::extensions(view.extension_bytes())?;
+        if extensions
+            .iter()
+            .any(|(tag, _)| matches!(tag, b"UNTR" | b"REUC"))
+        {
+            return Ok(None);
+        }
+
+        let diff = match diff_res {
+            Err(Error::Other(error))
+                if allow_revision
+                    && matches!(old, Head::Detached(_))
+                    && matches!(
+                        error.downcast_ref::<crate::store::Error>(),
+                        Some(crate::store::Error::MissingObject(id)) if *id == old_oid
+                    ) =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        };
+
+        // Same-tree switches (including `checkout --detach HEAD`) still run
+        // index fsync policy and COW donor sampling in the general path.
+        if diff.changed.is_empty() {
+            return Ok(None);
+        }
+
+        let root_tree_matches_old = view
+            .extension(b"TREE")
+            .and_then(|data| crate::status::cache_tree::CacheTree::parse(data, self.hash()))
+            .and_then(|tree| tree.nodes.first().and_then(|n| n.valid))
+            .is_some_and(|(count, id)| count == view.len() && id.oid() == diff.old_root);
+
+        let mut updates = BTreeSet::new();
+        let mut source_sub = Tree::new();
+        let mut target_sub = Tree::new();
+        let mut added_paths: Vec<&[u8]> = Vec::new();
+        let mut removed_paths: BTreeSet<&[u8]> = BTreeSet::new();
+        let mut saw_staged_diff = false;
+
+        for (path, (old_leaf, new_leaf)) in &diff.changed {
+            let staged = view.stage_zero(path);
+            if staged.is_some_and(|row| row.intent_to_add) {
+                return Err(boxed(CheckoutConflict(
+                    WorkflowError::ChangedPath(path.clone()).into(),
+                )));
+            }
+            let staged_leaf = staged.map(|row| Leaf {
+                mode: row.mode,
+                oid: row.id.oid(),
+            });
+            if staged_leaf != *old_leaf {
+                saw_staged_diff = true;
+            }
+            if staged_leaf != *new_leaf && staged_leaf != *old_leaf {
+                return Err(boxed(CheckoutConflict(
+                    WorkflowError::ChangedPath(path.clone()).into(),
+                )));
+            }
+            if staged_leaf == *new_leaf {
+                continue;
+            }
+            if let Some(leaf) = staged_leaf {
+                source_sub.insert(path.clone(), leaf);
+            }
+            if let Some(leaf) = *new_leaf {
+                target_sub.insert(path.clone(), leaf);
+                if staged_leaf.is_none() {
+                    added_paths.push(path.as_slice());
+                }
+            } else if staged_leaf.is_some() {
+                removed_paths.insert(path.as_slice());
+            }
+            updates.insert(path.clone());
+        }
+
+        if !added_paths.is_empty() && (self.store.settings().ignore_case || cfg!(windows)) {
+            return Ok(None);
+        }
+        for &path in &added_paths {
+            crate::inspection::validate_path(path)?;
+            for parent in super::branch::parents(path) {
+                if view.stage_zero(parent).is_some() && !removed_paths.contains(parent) {
+                    return Err(WorkflowError::ChangedPath(parent.to_vec()).into());
+                }
+            }
+            let (lo, hi) = view.directory_range(path);
+            if (lo..hi).any(|pos| !removed_paths.contains(view.path(pos))) {
+                return Err(WorkflowError::ChangedPath(path.to_vec()).into());
+            }
+        }
+        let mut attr_dirs = BTreeSet::from([b"".as_slice()]);
+        attr_dirs.extend(updates.iter().flat_map(|p| super::branch::parents(p)));
+        for dir in attr_dirs {
+            let attr_path = join(dir, b".gitattributes");
+            if !updates.contains(&attr_path)
+                && let Some(row) = view.stage_zero(&attr_path)
+            {
+                let leaf = Leaf {
+                    mode: row.mode,
+                    oid: row.id.oid(),
+                };
+                source_sub.entry(attr_path.clone()).or_insert(leaf);
+                target_sub.entry(attr_path).or_insert(leaf);
+            }
+        }
+
+        let stale = super::index::stale_view_entries_except(
+            &view,
+            self.hash(),
+            (wt, &self.store),
+            |path| updates.contains(path),
+        );
+
+        let checkout = Checkout::branch(
+            self,
+            &source_sub,
+            &target_sub,
+            &updates,
+            false,
+            options.overwrite_ignored,
+            db,
+        )
+        .map_err(|error| {
+            if matches!(&error, Error::Other(cause)
+                if matches!(cause.downcast_ref(), Some(WorkflowError::ChangedPath(_))))
+            {
+                boxed(CheckoutConflict(error))
+            } else {
+                error
+            }
+        })?;
+
+        let mut projected_lens: BTreeMap<&[u8], u32> = BTreeMap::new();
+        for (path, leaf, len) in checkout.projected_files() {
+            if target_sub.get(path).is_some_and(|t| t.oid == leaf.oid) {
+                projected_lens.insert(path, len as u32);
+            }
+        }
+
+        let original = view.image();
+        let records_end = view.record_offset(view.len());
+        let mut out = Vec::with_capacity(original.len().saturating_add(4096));
+        out.extend_from_slice(&original[..12]);
+        let mut cursor = 12usize;
+        let mut first_dirty = records_end;
+        let mut new_count = 0u32;
+        let mut installed_offsets: Vec<(Vec<u8>, usize)> = Vec::with_capacity(updates.len());
+        let mut stale_iter = stale.iter().copied().peekable();
+        let mut upd_iter = updates.iter().peekable();
+        let mut pos = 0usize;
+        let mut cache_tree = Cache::read(&view, self.hash());
+        if let Some(cache) = &mut cache_tree {
+            for path in &updates {
+                cache.invalidate(path);
+            }
+        }
+
+        while pos < view.len() || upd_iter.peek().is_some() {
+            let next_upd = upd_iter.peek().copied();
+            let cur_path = (pos < view.len()).then(|| view.path(pos));
+            match (cur_path, next_upd) {
+                (Some(cp), Some(up)) if up.as_slice() < cp => {
+                    let Some(up) = upd_iter.next() else {
+                        break;
+                    };
+                    if let Some(&leaf) = target_sub.get(up) {
+                        let start = view.record_offset(pos);
+                        if start > cursor {
+                            out.extend_from_slice(&original[cursor..start]);
+                            cursor = start;
+                        }
+                        let mut row = entry(up, leaf);
+                        if let Some(&len) = projected_lens.get(up.as_slice()) {
+                            row.stat[9] = len;
+                        }
+                        let record = encode_body(&[row], Version::V2, self.hash())?;
+                        let rec_offset = out.len();
+                        first_dirty = first_dirty.min(rec_offset);
+                        out.extend_from_slice(&record[12..]);
+                        installed_offsets.push((up.clone(), rec_offset));
+                        new_count = new_count
+                            .checked_add(1)
+                            .ok_or(Error::UnsupportedCapability("index entry count"))?;
+                    }
+                }
+                (Some(cp), Some(up)) if up.as_slice() == cp => {
+                    let Some(up) = upd_iter.next() else {
+                        break;
+                    };
+                    while stale_iter.peek().is_some_and(|&(si, _)| si <= pos) {
+                        stale_iter.next();
+                    }
+                    let start = view.record_offset(pos);
+                    let end = view.record_offset(pos + 1);
+                    if start > cursor {
+                        out.extend_from_slice(&original[cursor..start]);
+                    }
+                    let rec_offset = out.len();
+                    first_dirty = first_dirty.min(rec_offset);
+                    if let Some(&leaf) = target_sub.get(up) {
+                        let mut row = entry(up, leaf);
+                        if let Some(&len) = projected_lens.get(up.as_slice()) {
+                            row.stat[9] = len;
+                        }
+                        let record = encode_body(&[row], Version::V2, self.hash())?;
+                        out.extend_from_slice(&record[12..]);
+                        installed_offsets.push((up.clone(), rec_offset));
+                        new_count = new_count
+                            .checked_add(1)
+                            .ok_or(Error::UnsupportedCapability("index entry count"))?;
+                    }
+                    cursor = end;
+                    pos += 1;
+                }
+                (Some(_), _) => {
+                    if let Some((_, new_stat)) = stale_iter.next_if(|&(si, _)| si == pos) {
+                        let start = view.record_offset(pos);
+                        let end = view.record_offset(pos + 1);
+                        if start > cursor {
+                            out.extend_from_slice(&original[cursor..start]);
+                        }
+                        let rec_offset = out.len();
+                        first_dirty = first_dirty.min(rec_offset);
+                        out.extend_from_slice(&original[start..end]);
+                        super::index::stat::write_stat_at(&mut out, rec_offset, new_stat)?;
+                        cursor = end;
+                    }
+                    new_count = new_count
+                        .checked_add(1)
+                        .ok_or(Error::UnsupportedCapability("index entry count"))?;
+                    pos += 1;
+                }
+                (None, Some(_)) => {
+                    let Some(up) = upd_iter.next() else {
+                        break;
+                    };
+                    if let Some(&leaf) = target_sub.get(up) {
+                        if records_end > cursor {
+                            out.extend_from_slice(&original[cursor..records_end]);
+                            cursor = records_end;
+                        }
+                        let mut row = entry(up, leaf);
+                        if let Some(&len) = projected_lens.get(up.as_slice()) {
+                            row.stat[9] = len;
+                        }
+                        let record = encode_body(&[row], Version::V2, self.hash())?;
+                        let rec_offset = out.len();
+                        first_dirty = first_dirty.min(rec_offset);
+                        out.extend_from_slice(&record[12..]);
+                        installed_offsets.push((up.clone(), rec_offset));
+                        new_count = new_count
+                            .checked_add(1)
+                            .ok_or(Error::UnsupportedCapability("index entry count"))?;
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+        if records_end > cursor {
+            out.extend_from_slice(&original[cursor..records_end]);
+        }
+        if new_count != view.len() as u32 {
+            first_dirty = 8;
+        }
+        out[8..12].copy_from_slice(&new_count.to_be_bytes());
+        if let Some(mut cache) = cache_tree {
+            let mut p = 0usize;
+            let mut u = updates.iter().peekable();
+            let row_iter = std::iter::from_fn(|| {
+                loop {
+                    let cp = (p < view.len()).then(|| view.path(p));
+                    let up = u.peek().copied();
+                    match (cp, up) {
+                        (Some(cp), Some(up)) if up.as_slice() < cp => {
+                            let up = u.next()?;
+                            if let Some(&leaf) = target_sub.get(up) {
+                                return Some(crate::store::index::EntryRef {
+                                    path: up.as_slice(),
+                                    mode: leaf.mode,
+                                    id: leaf.oid.into(),
+                                    stage: 0,
+                                    assume_valid: false,
+                                    skip_worktree: false,
+                                    intent_to_add: false,
+                                    stat: Default::default(),
+                                });
+                            }
+                        }
+                        (Some(cp), Some(up)) if up.as_slice() == cp => {
+                            let up = u.next()?;
+                            p += 1;
+                            if let Some(&leaf) = target_sub.get(up) {
+                                return Some(crate::store::index::EntryRef {
+                                    path: up.as_slice(),
+                                    mode: leaf.mode,
+                                    id: leaf.oid.into(),
+                                    stage: 0,
+                                    assume_valid: false,
+                                    skip_worktree: false,
+                                    intent_to_add: false,
+                                    stat: Default::default(),
+                                });
+                            }
+                        }
+                        (Some(_), _) => {
+                            let cur = view.get(p);
+                            p += 1;
+                            return cur;
+                        }
+                        (None, Some(_)) => {
+                            let up = u.next()?;
+                            if let Some(&leaf) = target_sub.get(up) {
+                                return Some(crate::store::index::EntryRef {
+                                    path: up.as_slice(),
+                                    mode: leaf.mode,
+                                    id: leaf.oid.into(),
+                                    stage: 0,
+                                    assume_valid: false,
+                                    skip_worktree: false,
+                                    intent_to_add: false,
+                                    stat: Default::default(),
+                                });
+                            }
+                        }
+                        (None, None) => return None,
+                    }
+                }
+            });
+            cache.bind(row_iter);
+            if root_tree_matches_old && !saw_staged_diff {
+                for (dir, &oid) in &diff.new_dirs {
+                    let mut idx = 0usize;
+                    let mut ok = true;
+                    for name in dir.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
+                        if let Some(&child) = cache.dirs[idx].children.get(name) {
+                            idx = child;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && !cache.dirs[idx].rows.is_empty() {
+                        cache.dirs[idx].cached = Some((cache.dirs[idx].rows.len(), oid.into()));
+                    }
+                }
+            }
+            let tree_ext = cache.extension()?;
+            out.extend_from_slice(&tree_ext);
+        }
+        let digest = view.updated_checksum_from(&out, first_dirty)?;
+        out.extend_from_slice(digest.as_slice());
+        let mut bytes = out;
+
+        let donors = super::cow::Donors::discover(self, wt, true)?;
+        drop(source_sub);
+        self.sync_object(dest_oid)?;
+
+        let old_label = match old {
+            Head::Branch(branch) => crate::branch_query::short_ref(branch).to_vec(),
+            Head::Detached(id) => id.to_hex()?,
+        };
+        let message = [
+            b"checkout: moving from ".as_slice(),
+            &old_label,
+            b" to ",
+            &destination.label,
+        ]
+        .concat();
+        let guard = self.worktrees_lock()?;
+        let mut index_lock =
+            LockFile::acquire_at(&self.git, b"index", crate::fsx::FsyncComponent::Index)?;
+        snapshot.confirm(&self.git)?;
+        let provable = !options.quiet
+            && root_tree_matches_old
+            && !saw_staged_diff
+            && !crate::write::object::failpoint_active();
+        let clean = std::thread::scope(|scope| -> Result<bool, Error> {
+            let proof = std::cell::Cell::new(None);
+            let apply = || {
+                failpoint("switch.before-worktree")?;
+                guard.confirm_ownership()?;
+                snapshot.confirm(&self.git)?;
+                index_lock.confirm_ownership()?;
+                if journaled {
+                    checkout.confirm(wt)?;
+                    journal::save(
+                        self,
+                        (!detached_same).then_some((
+                            old,
+                            Some(old_oid),
+                            destination,
+                            message.as_slice(),
+                        )),
+                        &updates,
+                        (&target_sub, &checkout),
+                        snapshot,
+                        Some(&bytes),
+                    )?;
+                    checkout.apply_confirmed(wt, donors.as_ref())?;
+                } else {
+                    checkout.apply(wt, donors.as_ref())?;
+                }
+                failpoint("switch.after-worktree")?;
+                checkout.patch_installed_at_offsets(
+                    &mut bytes,
+                    self.hash(),
+                    &view,
+                    &installed_offsets,
+                    first_dirty,
+                )?;
+                index_lock.write_all(&bytes)?;
+                index_lock.sync_content()?;
+                if provable && let Ok(modified) = index_lock.modified() {
+                    let image = bytes.clone();
+                    proof.set(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                super::carried::proven_clean(self, image, modified)
+                            })
+                            .ok(),
+                    );
+                }
+                snapshot.confirm(&self.git)?;
+                index_lock.publish_synced()?;
+                failpoint("switch.after-index")
+            };
+            if detached_same {
+                apply()?;
+            } else {
+                let publish = || {
+                    if let Some(stack) = stack {
+                        self.publish_checkout_table(
+                            stack,
+                            old,
+                            Some(old_oid),
+                            destination,
+                            &message,
+                            apply,
+                        )
+                    } else {
+                        self.publish_checkout_files(
+                            old,
+                            Some(old_oid),
+                            destination,
+                            &message,
+                            apply,
+                        )
+                    }
+                };
+                self.publish_tracking(destination, publish)?;
+            }
+            Ok(proof
+                .take()
+                .is_some_and(|check| matches!(check.join(), Ok(Ok(true)))))
+        })?;
+        if journaled {
+            journal::clear(self)?;
+        }
+        drop(guard);
+        Ok(Some(Switched::Done { clean }))
     }
 
     fn checkout_unborn(&self, old: &Head, name: &[u8], stack: Option<&Stack>) -> Result<(), Error> {

@@ -276,6 +276,109 @@ pub(super) fn covers(
     Ok(false)
 }
 
+/// Check whether a verified reachability bitmap in any alternate store covers
+/// the complete closure of `wants`. Any corrupt `.idx`, `.pack` trailer, or
+/// `.bitmap` returns an error; uncovered roots return `Ok(false)`.
+pub(crate) fn bitmap_covers_all(
+    objects: &Anchor,
+    db: &super::odb::ObjectDatabase,
+    hash: super::HashKind,
+    wants: &[super::Oid],
+) -> Result<bool, Error> {
+    if wants.is_empty() {
+        return Ok(true);
+    }
+    for store in load(objects)? {
+        let Some(files) = super::bitmap::BitmapFiles::open(&store)? else {
+            continue;
+        };
+        if files
+            .query(
+                db,
+                hash,
+                wants,
+                &[],
+                super::bitmap::Query::Count {
+                    commits_only: false,
+                },
+            )?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Fast parallel single-pack alternate closure check (when no `.bitmap` is
+/// present). Returns `Ok(true)` iff one alternate's verified `.pack`/`.idx`
+/// physically contains the complete closure of `wants` with matching kinds.
+pub(crate) fn single_pack_covers_all(
+    objects: &Anchor,
+    hash: super::HashKind,
+    wants: &[super::Oid],
+    links: impl Fn(&super::odb::Object) -> Result<Vec<(super::Oid, super::ObjectKind)>, crate::Error>,
+) -> Result<bool, crate::Error> {
+    if wants.is_empty() {
+        return Ok(true);
+    }
+    for store in load(objects)? {
+        if store.lstat(b"pack")?.is_none() {
+            continue;
+        }
+        let dir = store.sub(b"pack")?;
+        let mut idx_names: Vec<Vec<u8>> = dir
+            .read_dir_types(b"")?
+            .into_iter()
+            .filter_map(|(name, _)| super::midx::valid_idx(&name, hash).then_some(name))
+            .collect();
+        if idx_names.len() != 1 {
+            continue;
+        }
+        let idx_name = idx_names.pop().ok_or(Error::Malformed("pack index"))?;
+        let stem = &idx_name[..idx_name.len() - 4];
+        let pack_name = [stem, b".pack"].concat();
+        let Some(raw) =
+            super::pack::read_index(&dir, &idx_name, hash, super::odb::PACK_INDEX_LIMIT)?
+        else {
+            continue;
+        };
+        let (file, _) = match dir.open_read(&pack_name) {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        let local_pack = super::pack::transfer::LocalPack::open(file, raw, hash)?;
+        if local_pack.covers_closure(wants, &links)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Verify that every `.idx` file across all alternate stores has its
+/// companion `.pack` with a matching trailer hash.
+pub(crate) fn verify_pack_trailers(objects: &Anchor, hash: super::HashKind) -> Result<(), Error> {
+    for store in load(objects)? {
+        if store.lstat(b"pack")?.is_none() {
+            continue;
+        }
+        let dir = store.sub(b"pack")?;
+        for (name, _) in dir.read_dir_types(b"")? {
+            if !super::midx::valid_idx(&name, hash) {
+                continue;
+            }
+            let stem = &name[..name.len() - 4];
+            let hex = stem
+                .strip_prefix(b"pack-")
+                .ok_or(Error::Malformed("alternate pack index name"))?;
+            let expected = super::oid_from_hex(hash, hex)?;
+            let pack = [stem, b".pack"].concat();
+            super::pack::check_pack_trailer(&dir, &pack, expected)?;
+        }
+    }
+    Ok(())
+}
+
 fn identity(anchor: &Anchor) -> Result<FileId, Error> {
     Ok(anchor.id()?)
 }

@@ -28,9 +28,9 @@ pub(super) use crate::store::pack::MAX_STREAM_PACK;
 pub(super) const MAX_PACK: usize = 512 * 1024 * 1024;
 // A pipe or socket can hold many small packets. Read ahead so framing does not
 // need separate system calls for a header and its payload.
-const READ_AHEAD: usize = 64 * 1024;
+const READ_AHEAD: usize = 256 * 1024;
 // Coalesce small sideband packets. Larger payloads bypass this buffer.
-const WRITE_BEHIND: usize = 32 * 1024;
+const WRITE_BEHIND: usize = 256 * 1024;
 // Do not depend on a peer or middlebox to keep an idle session for longer.
 const MAX_IDLE: Duration = Duration::from_secs(15);
 
@@ -950,7 +950,7 @@ pub(super) fn fetch(
     discovery: Option<Protocol>,
     plan: &FetchRequest<'_>,
     include_tag: bool,
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
 ) -> Result<FetchedPack, Error> {
     // Stateless rounds repeat the wants and the cumulative offered set.
     // wait-for-done guarantees that a probe cannot start a pack response.
@@ -1081,7 +1081,7 @@ fn acknowledgments(
 fn fetch_response(
     reader: &mut Reader<'_>,
     input: &mut (impl Read + ?Sized),
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
     cap: &Capabilities,
     plan: &FetchRequest<'_>,
 ) -> Result<Boundaries, Error> {
@@ -1152,7 +1152,7 @@ fn fetch_response(
 fn sideband_pack(
     reader: &mut Reader<'_>,
     input: &mut (impl Read + ?Sized),
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
 ) -> Result<(), Error> {
     let mut out = BufWriter::with_capacity(WRITE_BEHIND, out);
     let mut total = 0;
@@ -1702,7 +1702,7 @@ fn legacy_fetch_request(
 fn legacy_fetch_response(
     reader: &mut Reader<'_>,
     input: &mut (impl Read + ?Sized),
-    out: &mut impl Write,
+    out: &mut (impl Write + ?Sized),
     legacy: &Legacy,
     plan: &FetchRequest<'_>,
 ) -> Result<(), Error> {

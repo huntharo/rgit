@@ -127,7 +127,7 @@ impl Context<'_> {
     fn count_pairs(&mut self, pairs: &[Pair]) -> Result<Vec<Counts>, Error> {
         let roots: Vec<_> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
         self.repo
-            .with_ref_graph(&roots, &mut self.objects, |graph, starts, indexed| {
+            .with_ref_graph(&roots, self.objects()?, |graph, starts, indexed| {
                 let result = paint(graph, starts, indexed)?;
                 crate::store::count_work(|work| {
                     work.divergence_coverage_positions += result.1.len()

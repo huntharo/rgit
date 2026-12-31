@@ -1597,7 +1597,6 @@ impl Repository {
         });
         let db = self.inner.object_database()?;
         let mut session = crate::store::odb::ReadSession::new(db);
-        session.expect_long_walk();
         let length = match length {
             Some(n) => n,
             None => session.auto_abbrev()?,

@@ -25,7 +25,11 @@ import argparse
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import gzip
 import hashlib
+import http.server
+import socketserver
+import threading
 import json
 import os
 from pathlib import Path
@@ -2901,6 +2905,92 @@ def run_synthetic_refs_group(
     shutil.rmtree(root, ignore_errors=True)
 
 
+class LocalSmartHttpServer:
+    """Ephemeral 127.0.0.1 Smart HTTP v2 Git server wrapping `git upload-pack --stateless-rpc`."""
+
+    def __init__(self, git_bin: str, repo_dir: Path) -> None:
+        self._git_bin = git_bin
+        self._repo_dir = str(repo_dir)
+        self._server: Optional[socketserver.TCPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self.url: str = ""
+
+    def __enter__(self) -> "LocalSmartHttpServer":
+        git_bin = self._git_bin
+        repo_dir = self._repo_dir
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if "service=git-upload-pack" not in self.path:
+                    self.send_error(404)
+                    return
+                env = isolated_env()
+                if "Git-Protocol" in self.headers:
+                    env["GIT_PROTOCOL"] = self.headers["Git-Protocol"]
+                out = subprocess.check_output(
+                    [git_bin, "upload-pack", "--stateless-rpc", "--advertise-refs", repo_dir],
+                    env=env,
+                )
+                body = b"001e# service=git-upload-pack\n0000" + out
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-git-upload-pack-advertisement")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                req_body = self.rfile.read(length)
+                if self.headers.get("Content-Encoding") == "gzip":
+                    req_body = gzip.decompress(req_body)
+                env = isolated_env()
+                if "Git-Protocol" in self.headers:
+                    env["GIT_PROTOCOL"] = self.headers["Git-Protocol"]
+                proc = subprocess.Popen(
+                    [git_bin, "upload-pack", "--stateless-rpc", repo_dir],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    env=env,
+                )
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(req_body)
+                proc.stdin.close()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-git-upload-pack-result")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                while True:
+                    chunk = proc.stdout.read(256 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                proc.stdout.close()
+                proc.wait()
+
+        class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._server = ThreadedTCPServer(("127.0.0.1", 0), Handler)
+        port = self._server.server_address[1]
+        self.url = f"http://127.0.0.1:{port}/repo.git"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+
+
 def run_synthetic_packs_group(
     git_bin: str,
     rgit_bin: str,
@@ -3026,9 +3116,23 @@ def run_synthetic_packs_group(
             case_id="syn_p5601_clone_reference",
             upstream="p5601",
             subsystem="transport",
+            wave_tag="W19-P6",
             description="clone --no-checkout --reference <alt>",
             build_args=lambda b, d, s=single: [
                 b, "clone", "-q", "--no-checkout", "--reference", str(s), str(s), str(d / "dst"),
+            ],
+            mutating=True,
+            check_stdout_parity=False,
+            prepare_trial=lambda tmp: tmp,
+        ),
+        BenchCase(
+            case_id="syn_p5600_clone_filter_tree0",
+            upstream="p5600",
+            subsystem="transport",
+            wave_tag="W19-A",
+            description="clone --no-checkout --filter=tree:0 file://<repo> (W19-A streaming filter)",
+            build_args=lambda b, d, s=single: [
+                b, "clone", "-q", "--no-checkout", "--filter=tree:0", f"file://{s}", str(d / "dst"),
             ],
             mutating=True,
             check_stdout_parity=False,
@@ -3072,20 +3176,51 @@ def run_synthetic_packs_group(
             build_args=lambda b, d: [b, "-C", str(d), "repo", "structure"],
         ),
     ]
-    _run_filtered_cases(
-        cases_single,
-        fixture_name="syn-packs-single",
-        fixture_dir=single,
-        git_bin=git_bin,
-        rgit_bin=rgit_bin,
-        samples=samples,
-        warmup=warmup,
-        timeout=timeout,
-        scratch=scratch,
-        only_filter=only_filter,
-        completed=completed,
-        emit=emit,
-    )
+    with LocalSmartHttpServer(git_bin, single) as http_srv:
+        cases_single.extend(
+            [
+                BenchCase(
+                    case_id="syn_p5600_clone_http_no_checkout",
+                    upstream="p5600",
+                    subsystem="transport",
+                    wave_tag="W19-P1",
+                    description="clone --no-checkout over Smart HTTP v2 (download + parallel pack indexing)",
+                    build_args=lambda b, d, u=http_srv.url: [
+                        b, "clone", "-q", "--no-checkout", u, str(d / "dst"),
+                    ],
+                    mutating=True,
+                    check_stdout_parity=False,
+                    prepare_trial=lambda tmp: tmp,
+                ),
+                BenchCase(
+                    case_id="syn_p5600_clone_http_checkout",
+                    upstream="p5600",
+                    subsystem="transport",
+                    wave_tag="W19-P1",
+                    description="full clone + initial checkout over Smart HTTP v2 (W19-P1 shootout)",
+                    build_args=lambda b, d, u=http_srv.url: [
+                        b, "clone", "-q", u, str(d / "dst"),
+                    ],
+                    mutating=True,
+                    check_stdout_parity=False,
+                    prepare_trial=lambda tmp: tmp,
+                ),
+            ]
+        )
+        _run_filtered_cases(
+            cases_single,
+            fixture_name="syn-packs-single",
+            fixture_dir=single,
+            git_bin=git_bin,
+            rgit_bin=rgit_bin,
+            samples=samples,
+            warmup=warmup,
+            timeout=timeout,
+            scratch=scratch,
+            only_filter=only_filter,
+            completed=completed,
+            emit=emit,
+        )
 
     cases_multi = [
         BenchCase(
@@ -3486,6 +3621,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
     wave13_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W13")]
     wave14_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W14")]
     wave16_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W16")]
+    wave19_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W19")]
     wave18_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W18")]
     wave17_rows = [r for r in rows if (r.get("wave_tag") or "").startswith("W17")]
     wave15_rows = [r for r in rows if r["case_id"] in WAVE15 or (r.get("wave_tag") or "").startswith("W15")]
@@ -3522,6 +3658,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         "wave13": wave13_rows,
         "wave14": wave14_rows,
         "wave15": wave15_rows,
+        "wave19": wave19_rows,
         "wave16": wave16_rows,
         "wave17": wave17_rows,
         "wave18": wave18_rows,
@@ -3548,6 +3685,7 @@ def aggregate_results(input_dir: Path, out_dir: Optional[Path] = None) -> Dict[s
         ("Wave 14 Tracker (`W14`)", wave14_rows),
         ("Wave 15 Tracker (`W15`)", wave15_rows),
         ("Wave 16 Tracker (`W16`)", wave16_rows),
+        ("Wave 19 Tracker (`W19`)", wave19_rows),
         ("Wave 18 Tracker (`W18`)", wave18_rows),
         ("Wave 17 Tracker (`W17`)", wave17_rows),
     ):

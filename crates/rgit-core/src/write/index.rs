@@ -1142,6 +1142,23 @@ impl Repository {
         } else {
             Vec::new()
         };
+        #[cfg(target_os = "linux")]
+        let clean = if tracked.len() >= PARALLEL_ADD_THRESHOLD
+            && matches!(pathspecs, [root] if root.is_empty())
+            && slab.is_some()
+            && !config.tracked_only
+            && !super::object::failpoint_active()
+            && !config.intent_to_add
+            && !config.renormalize
+            && !config.resolved
+            && config.chmod.is_none()
+        {
+            (0..tracked.len())
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let listings = metadata.prescan(
             wt,
             pathspecs,
@@ -1154,6 +1171,8 @@ impl Repository {
                 policy: &stat_policy,
                 clean: &clean,
             }),
+            #[cfg(target_os = "linux")]
+            (!clean.is_empty()).then_some((&stat_policy, clean.as_slice())),
         )?;
 
         // Expand pathspecs into tracked paths to refresh and new paths.
@@ -1244,22 +1263,65 @@ impl Repository {
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
         let mut proven = Vec::new();
         let big_file_threshold = self.big_file_threshold()?;
-        let candidates: Vec<(&[u8], bool)> = selected
-            .iter()
-            .map(|&path| (path, true))
-            .chain(fresh.iter().map(|path| (path.as_slice(), false)))
-            .collect();
-        crate::store::count_work(|work| work.add_candidates += candidates.len());
+        let total_candidates = selected.len() + fresh.len();
+        crate::store::count_work(|work| work.add_candidates += total_candidates);
         // The CLI installs a thread-local launcher even when the complete
         // configuration (including command overrides) defines no drivers.
         // A named filter is then a pass-through. Actual drivers, including
         // required filters, must remain on the launcher's thread.
-        let no_drivers = candidates.len() >= PARALLEL_ADD_THRESHOLD
+        let no_drivers = total_candidates >= PARALLEL_ADD_THRESHOLD
             && crate::filter::enabled()
             && !crate::filter::checkout_config(&self.inner)?
                 .entries()
                 .iter()
                 .any(|entry| entry.section.as_ref() == b"filter");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let fast_skip_clean = !clean.is_empty()
+            && !config.intent_to_add
+            && !config.renormalize
+            && !config.resolved
+            && config.chmod.is_none()
+            && metadata.stat_clean_skips_attributes(no_drivers);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let candidates: Vec<(&[u8], bool)> = if fast_skip_clean {
+            let mut next_row = 0usize;
+            let mut out = Vec::with_capacity(fresh.len());
+            for &path in &selected {
+                let slot = if !matches!(tracked, TrackedIndex::Merged(_))
+                    && next_row < tracked.len()
+                    && tracked.at(next_row).0 == path
+                {
+                    Some(tracked.at(next_row).1)
+                } else {
+                    tracked.get(path)
+                };
+                if let Some(s) = slot
+                    && let Some(pos) = s.stage0
+                {
+                    next_row = pos + 1;
+                    if !s.conflicted && clean.get(pos).is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        continue;
+                    }
+                } else {
+                    next_row = 0;
+                }
+                out.push((path, true));
+            }
+            out.extend(fresh.iter().map(|path| (path.as_slice(), false)));
+            out
+        } else {
+            selected
+                .iter()
+                .map(|&path| (path, true))
+                .chain(fresh.iter().map(|path| (path.as_slice(), false)))
+                .collect()
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let candidates: Vec<(&[u8], bool)> = selected
+            .iter()
+            .map(|&path| (path, true))
+            .chain(fresh.iter().map(|path| (path.as_slice(), false)))
+            .collect();
         #[cfg(target_os = "macos")]
         let needs_preload = preloaded.is_none();
         let mut verify_ctx = VerifyContext {
@@ -1276,7 +1338,7 @@ impl Repository {
             stat_policy,
             #[cfg(target_os = "macos")]
             apfs_guard: std::sync::RwLock::new(preloaded),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             clean: &clean,
         };
         let failpoint_active = super::object::failpoint_active();
@@ -2054,6 +2116,104 @@ pub(super) fn stale_entries_except(
     )
 }
 
+/// Refresh/smudge carried-over rows directly from an [`IndexView`] without
+/// decoding the whole index into owned `StoredEntry` structs.
+pub(super) fn stale_view_entries_except(
+    view: &IndexView,
+    hash: crate::store::HashKind,
+    worktree: stat::Worktree<'_>,
+    skip: impl Fn(&[u8]) -> bool + Sync,
+) -> Vec<(usize, Stat)> {
+    let modified = Some(view.modified());
+    let new = || stat::Racy::new(modified, hash, Some(worktree));
+    let max_lanes = if cfg!(target_os = "macos") { 4 } else { 8 };
+    let workers = if view.len() >= 1024 && !super::object::failpoint_active() {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(max_lanes))
+    } else {
+        1
+    };
+    let suspects: Vec<usize> = if workers <= 1 {
+        let mut racy = new();
+        (0..view.len())
+            .filter(|&i| {
+                if !view.plain(i) || view.mode(i) == 0o160000 || skip(view.path(i)) {
+                    return false;
+                }
+                let Some(entry) = view.get(i) else {
+                    return false;
+                };
+                racy.suspects(&entry.stat) || racy.outdated(entry.path, entry.mode, &entry.stat)
+            })
+            .collect()
+    } else {
+        let ranges = crate::diff::partition_index_by_dir(view, 0, view.len(), workers * 8);
+        let work = std::sync::Mutex::new(ranges.into_iter());
+        let io = crate::fsx::current_io_scope();
+        let mut per_worker: Vec<Vec<usize>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let io = io.clone();
+                let work = &work;
+                let skip = &skip;
+                handles.push(scope.spawn(move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    let mut racy = new();
+                    let mut local = Vec::new();
+                    loop {
+                        let next = work.lock().ok().and_then(|mut it| it.next());
+                        let Some((lo, hi)) = next else { break };
+                        for i in lo..hi {
+                            if !view.plain(i) || view.mode(i) == 0o160000 || skip(view.path(i)) {
+                                continue;
+                            }
+                            let Some(entry) = view.get(i) else {
+                                continue;
+                            };
+                            if racy.suspects(&entry.stat)
+                                || racy.outdated(entry.path, entry.mode, &entry.stat)
+                            {
+                                local.push(i);
+                            }
+                        }
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        let mut all: Vec<usize> = per_worker.drain(..).flatten().collect();
+        all.sort_unstable();
+        all
+    };
+    if suspects.is_empty() {
+        return Vec::new();
+    }
+    in_lanes(&suspects, 32, 8, |rows| {
+        let mut racy = new();
+        rows.iter()
+            .filter_map(|&i| {
+                let entry = view.get(i)?;
+                if let Ok(Some(stat)) =
+                    racy.refreshed(entry.path, &entry.id, entry.mode, &entry.stat)
+                {
+                    return Some((i, stat));
+                }
+                racy.must_smudge(entry.path, &entry.id, &entry.stat)
+                    .then_some((
+                        i,
+                        Stat {
+                            size: 0,
+                            ..entry.stat
+                        },
+                    ))
+            })
+            .collect()
+    })
+}
+
 pub(super) fn apply_stats(state: &mut IndexState, judged: Vec<(usize, Stat)>) {
     for (i, stat) in judged {
         state.entries[i].stat = stat;
@@ -2103,8 +2263,8 @@ fn judge_entries(
     // same directories.
     let suspects = in_lanes(
         &positions,
-        if refresh { 2048 } else { usize::MAX },
-        4,
+        if refresh { 1024 } else { usize::MAX },
+        if cfg!(target_os = "macos") { 4 } else { 8 },
         |rows| {
             let mut racy = new();
             rows.iter()
@@ -2276,7 +2436,7 @@ struct VerifyContext<'a> {
     stat_policy: crate::status::StatPolicy,
     #[cfg(target_os = "macos")]
     apfs_guard: std::sync::RwLock<Option<crate::status::apfs::Inspection<'a>>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     clean: &'a [std::sync::atomic::AtomicBool],
 }
 
@@ -2560,6 +2720,7 @@ fn verify_candidates_chunk(
     let mut cached_bytes = 0usize;
     let mut output = WorkerOutput::default();
     let direct_open = !super::object::failpoint_active() && !config.intent_to_add;
+    let stat_clean_skips_attrs = ctx.metadata.stat_clean_skips_attributes(ctx.no_drivers);
 
     let mut next_row = 0;
     for &(path, is_tracked) in candidates {
@@ -2614,6 +2775,22 @@ fn verify_candidates_chunk(
         // field of the regular-file stat comparison. Keep attribute and
         // conversion refusals ahead of the shortcut, and leave filters,
         // baselines and uncertain observations on the ordinary probe path.
+        #[cfg(target_os = "linux")]
+        if candidate.is_some()
+            && slot
+                .and_then(|s| s.stage0)
+                .and_then(|pos| ctx.clean.get(pos))
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            if stat_clean_skips_attrs {
+                continue;
+            }
+            let attrs = ctx.metadata.attributes(path)?;
+            if ctx.no_drivers || !attrs.contains_key(b"filter".as_slice()) {
+                Conversion::new(config.conversion, &attrs)?;
+                continue;
+            }
+        }
         #[cfg(target_os = "macos")]
         if let Some(entry) = candidate
             && matches!(entry.mode, 0o100644 | 0o100755)
@@ -2630,6 +2807,9 @@ fn verify_candidates_chunk(
                         apfs.guarded_match(&ctx.stat_policy, &entry, false) == Some(true)
                     }))
         {
+            if stat_clean_skips_attrs {
+                continue;
+            }
             let attrs = ctx.metadata.attributes(path)?;
             if ctx.no_drivers || !attrs.contains_key(b"filter".as_slice()) {
                 Conversion::new(config.conversion, &attrs)?;
@@ -2720,6 +2900,31 @@ fn verify_candidates_chunk(
                 },
             ));
             continue;
+        }
+
+        if stat_clean_skips_attrs
+            && let Some(entry) = candidate
+            && ctx.stat_policy.unchanged(&entry, &before)
+        {
+            #[cfg(target_os = "macos")]
+            let stat_safe = {
+                let mut guard = ctx.apfs_guard.write().unwrap_or_else(|e| e.into_inner());
+                let apfs = guard.get_or_insert_with(|| {
+                    crate::status::apfs::Inspection::new(
+                        ctx.repo,
+                        wt,
+                        ctx.anchors.git,
+                        ctx.state.modified,
+                    )
+                });
+                let row = entry;
+                apfs.unchanged(row, config.filemode) || apfs.permits_stat_match(row)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let stat_safe = true;
+            if stat_safe {
+                continue;
+            }
         }
 
         let mut attributes = BTreeMap::new();
@@ -4282,6 +4487,7 @@ impl MetadataSnapshot {
     /// Pre-read the root, every ancestor of each pathspec and of each tracked
     /// path below it, and every directory in a pathspec's subtree (each
     /// nested repository's own files, but not below it).
+    #[allow(clippy::too_many_arguments)]
     fn prescan(
         &mut self,
         wt: &Anchor,
@@ -4290,6 +4496,10 @@ impl MetadataSnapshot {
         tracked_only: bool,
         need_ignore: bool,
         #[cfg(target_os = "macos")] inspection: Option<StageScan<'_, '_>>,
+        #[cfg(target_os = "linux")] linux_clean: Option<(
+            &crate::status::StatPolicy,
+            &[std::sync::atomic::AtomicBool],
+        )>,
     ) -> Result<Listings, Error> {
         let mut dirs = WorktreeDirs::new(wt);
         let mut checked: HashMap<Vec<u8>, bool> = HashMap::new();
@@ -4311,7 +4521,6 @@ impl MetadataSnapshot {
                     1
                 };
             let io = crate::fsx::current_io_scope();
-            let snapshot = std::sync::Mutex::new(&mut *self);
             #[cfg(target_os = "macos")]
             let (compact, inspection) = match inspection {
                 Some(scan) if !scan.clean.is_empty() => (Some(scan), None),
@@ -4319,14 +4528,24 @@ impl MetadataSnapshot {
                 None => (None, None),
             };
             let scanned = AtomicUsize::new(0);
-            let scan = |dirs: &mut WorktreeDirs<'_>, directory: &[u8]| {
+            type MetaFiles = Vec<(Vec<u8>, Vec<u8>)>;
+            type DirEntries = Vec<(Vec<u8>, Kind)>;
+            type LocalDirs = Vec<(Vec<u8>, Option<DirEntries>)>;
+            let scan_one = |dirs: &mut WorktreeDirs<'_>,
+                            directory: &[u8],
+                            meta_out: &mut MetaFiles|
+             -> Result<Option<DirEntries>, Error> {
                 let handle = dirs.get_held(directory)?;
+                #[cfg(target_os = "macos")]
                 if !directory.is_empty() && has_git_marker(&handle, b"")? {
-                    snapshot
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .read_directory_in(&handle, directory, need_ignore)?;
-                    return Ok::<_, Error>(None);
+                    if need_ignore && let Some(bytes) = read_metadata_leaf(&handle, b".gitignore")?
+                    {
+                        meta_out.push((join(directory, b".gitignore"), bytes));
+                    }
+                    if let Some(bytes) = read_metadata_leaf(&handle, b".gitattributes")? {
+                        meta_out.push((join(directory, b".gitattributes"), bytes));
+                    }
+                    return Ok(None);
                 }
                 // Only a complete listing replaces read_dir_types. The same
                 // observations still pass the live generation and stat gates.
@@ -4353,9 +4572,6 @@ impl MetadataSnapshot {
                             path.push(b'/');
                         }
                         let prefix = path.len();
-                        // Classify tracked names while we still have the
-                        // directory batch. Keep metadata leaves for the
-                        // shared preflight, and collect new names as usual.
                         let mut entries = entries;
                         let observed = entries.len();
                         entries.retain(|(name, kind)| {
@@ -4386,7 +4602,63 @@ impl MetadataSnapshot {
                     handle.read_dir_types(b"")?
                 };
                 #[cfg(not(target_os = "macos"))]
-                let entries = handle.read_dir_types(b"")?;
+                let mut entries = handle.read_dir_types(b"")?;
+                #[cfg(not(target_os = "macos"))]
+                if !directory.is_empty()
+                    && entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(b".git"))
+                    && has_git_marker(&handle, b"")?
+                {
+                    if need_ignore && let Some(bytes) = read_metadata_leaf(&handle, b".gitignore")?
+                    {
+                        meta_out.push((join(directory, b".gitignore"), bytes));
+                    }
+                    if let Some(bytes) = read_metadata_leaf(&handle, b".gitattributes")? {
+                        meta_out.push((join(directory, b".gitattributes"), bytes));
+                    }
+                    return Ok(None);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some((policy, clean_flags)) = linux_clean
+                    && let TrackedIndex::Slab(view) = tracked
+                {
+                    let (lo, hi) = if directory.is_empty() {
+                        (0, view.len())
+                    } else {
+                        view.directory_range(directory)
+                    };
+                    if lo < hi {
+                        let mut path = directory.to_vec();
+                        if !path.is_empty() {
+                            path.push(b'/');
+                        }
+                        let prefix_len = path.len();
+                        let observed = entries.len();
+                        entries.retain(|(name, kind)| {
+                            if !matches!(kind, Kind::File { .. }) {
+                                return true;
+                            }
+                            path.truncate(prefix_len);
+                            path.extend_from_slice(name);
+                            let pos = view.lower_bound_in(lo, hi, &path);
+                            if pos < hi
+                                && let Some(entry) = view.get(pos)
+                                && entry.path == path.as_slice()
+                            {
+                                if matches!(entry.mode, 0o100644 | 0o100755)
+                                    && policy.candidate(&entry)
+                                    && let Ok(Some(meta)) = handle.lstat(name)
+                                    && policy.unchanged(&entry, &meta)
+                                {
+                                    clean_flags[pos].store(true, Ordering::Relaxed);
+                                }
+                                return name.eq_ignore_ascii_case(b".gitignore")
+                                    || name.eq_ignore_ascii_case(b".gitattributes");
+                            }
+                            true
+                        });
+                        scanned.fetch_add(observed - entries.len(), Ordering::Relaxed);
+                    }
+                }
                 if scanned
                     .fetch_add(entries.len(), Ordering::Relaxed)
                     .saturating_add(entries.len())
@@ -4396,51 +4668,24 @@ impl MetadataSnapshot {
                         "worktree metadata preflight entry limit",
                     ));
                 }
-                snapshot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .read_listed_directory(&handle, directory, &entries)?;
+                for name in [&b".gitignore"[..], b".gitattributes"] {
+                    if !entries
+                        .iter()
+                        .any(|(entry, _)| entry.eq_ignore_ascii_case(name))
+                    {
+                        continue;
+                    }
+                    if let Some(bytes) = read_metadata_leaf(&handle, name)? {
+                        meta_out.push((join(directory, name), bytes));
+                    }
+                }
                 Ok(Some(entries))
             };
-            while !pending.is_empty() {
-                // Only fan out wide levels. Each worker reuses held ancestors,
-                // and all observations finish before expansion or staging.
-                let lanes = workers.min(pending.len().div_ceil(16));
-                let batch = if lanes == 1 {
-                    let directory = pending
-                        .pop()
-                        .ok_or(Error::Injected("empty directory batch"))?;
-                    let entries = scan(&mut dirs, &directory)?;
-                    vec![(directory, entries)]
-                } else {
-                    let paths = pending.split_off(pending.len().saturating_sub(256));
-                    std::thread::scope(|scope| {
-                        let mut tasks = Vec::new();
-                        for paths in paths.chunks(paths.len().div_ceil(lanes)) {
-                            let io = io.clone();
-                            let scan = &scan;
-                            tasks.push(std::thread::Builder::new().spawn_scoped(
-                                scope,
-                                move || {
-                                    let _guard = crate::fsx::enter_io_scope(io);
-                                    let mut dirs = WorktreeDirs::new(wt);
-                                    paths
-                                        .iter()
-                                        .map(|path| scan(&mut dirs, path))
-                                        .collect::<Result<Vec<_>, _>>()
-                                },
-                            )?);
-                        }
-                        let mut results = Vec::new();
-                        for task in tasks {
-                            results.extend(task.join().map_err(|_| {
-                                Error::UnsupportedCapability("directory scan worker panicked")
-                            })??);
-                        }
-                        Ok::<_, Error>(paths.iter().cloned().zip(results).collect::<Vec<_>>())
-                    })?
-                };
-                for (directory, entries) in batch {
+            if workers <= 1 {
+                let mut meta_out = Vec::new();
+                while let Some(directory) = pending.pop() {
+                    let entries = scan_one(&mut dirs, &directory, &mut meta_out)?;
+                    self.scanned.insert(directory.clone());
                     checked.insert(directory.clone(), true);
                     let Some(entries) = entries else { continue };
                     let mut bytes = directory.len() + 128;
@@ -4455,6 +4700,132 @@ impl MetadataSnapshot {
                         listings.insert(directory, entries);
                     }
                 }
+                for (path, bytes) in meta_out {
+                    self.insert(path, bytes);
+                }
+            } else {
+                // Spawn one persistent worker pool for the entire tree walk so
+                // every worker keeps its held WorktreeDirs cache and avoids
+                // repeated thread creation and per-directory snapshot locking.
+                struct QueueState {
+                    queue: Vec<Vec<u8>>,
+                    active: usize,
+                    aborted: bool,
+                }
+                let queue_mu = std::sync::Mutex::new(QueueState {
+                    queue: pending,
+                    active: 0,
+                    aborted: false,
+                });
+                let queue_cv = std::sync::Condvar::new();
+                let worker_results = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let io = io.clone();
+                        let scan_one = &scan_one;
+                        let queue_mu = &queue_mu;
+                        let queue_cv = &queue_cv;
+                        handles.push(std::thread::Builder::new().spawn_scoped(
+                            scope,
+                            move || -> Result<(LocalDirs, MetaFiles), Error> {
+                                let _guard = crate::fsx::enter_io_scope(io);
+                                let mut dirs = WorktreeDirs::new(wt);
+                                let mut local_dirs = Vec::new();
+                                let mut local_meta = Vec::new();
+                                let mut batch = Vec::with_capacity(16);
+                                let mut children = Vec::new();
+                                loop {
+                                    batch.clear();
+                                    {
+                                        let mut state =
+                                            queue_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                        loop {
+                                            if state.aborted {
+                                                return Ok((local_dirs, local_meta));
+                                            }
+                                            if !state.queue.is_empty() {
+                                                let take =
+                                                    (state.queue.len() / workers).clamp(1, 16);
+                                                let split = state.queue.len() - take;
+                                                batch.extend(state.queue.drain(split..));
+                                                state.active += 1;
+                                                break;
+                                            }
+                                            if state.active == 0 {
+                                                return Ok((local_dirs, local_meta));
+                                            }
+                                            state = queue_cv
+                                                .wait(state)
+                                                .unwrap_or_else(|e| e.into_inner());
+                                        }
+                                    }
+                                    children.clear();
+                                    let mut err = None;
+                                    for directory in batch.drain(..) {
+                                        match scan_one(&mut dirs, &directory, &mut local_meta) {
+                                            Ok(entries) => {
+                                                if let Some(entries) = &entries {
+                                                    for (name, kind) in entries {
+                                                        if *kind == Kind::Dir
+                                                            && !(directory.is_empty()
+                                                                && name == b".git")
+                                                        {
+                                                            children.push(join(&directory, name));
+                                                        }
+                                                    }
+                                                }
+                                                local_dirs.push((directory, entries));
+                                            }
+                                            Err(error) => {
+                                                err = Some(error);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let mut state =
+                                        queue_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                    state.active -= 1;
+                                    if let Some(error) = err {
+                                        state.aborted = true;
+                                        queue_cv.notify_all();
+                                        return Err(error);
+                                    }
+                                    if !children.is_empty() {
+                                        state.queue.append(&mut children);
+                                        queue_cv.notify_all();
+                                    } else if state.queue.is_empty() && state.active == 0 {
+                                        queue_cv.notify_all();
+                                    }
+                                }
+                            },
+                        )?);
+                    }
+                    let mut all = Vec::with_capacity(handles.len());
+                    for handle in handles {
+                        all.push(handle.join().map_err(|_| {
+                            Error::UnsupportedCapability("directory scan worker panicked")
+                        })??);
+                    }
+                    Ok::<_, Error>(all)
+                })?;
+                for (local_dirs, local_meta) in worker_results {
+                    for (directory, entries) in local_dirs {
+                        self.scanned.insert(directory.clone());
+                        checked.insert(directory.clone(), true);
+                        let Some(entries) = entries else { continue };
+                        let mut bytes = directory.len() + 128;
+                        for (name, _) in &entries {
+                            bytes += name.len() + 48;
+                        }
+                        if bytes <= budget {
+                            budget -= bytes;
+                            listings.insert(directory, entries);
+                        }
+                    }
+                    for (path, bytes) in local_meta {
+                        self.insert(path, bytes);
+                    }
+                }
             }
         }
         for spec in pathspecs {
@@ -4465,10 +4836,19 @@ impl MetadataSnapshot {
             if !prefix.is_empty() {
                 prefix.push(b'/');
             }
+            let mut last_dir: Option<&[u8]> = None;
             for (path, _) in tracked
                 .starting_at(&prefix)
                 .take_while(|(path, _)| path.starts_with(&prefix))
             {
+                let dir = split_parent_leaf(path).0;
+                if last_dir == Some(dir) {
+                    continue;
+                }
+                last_dir = Some(dir);
+                if whole && checked.contains_key(dir) {
+                    continue;
+                }
                 self.read_ancestors_cached(&mut dirs, &mut checked, path, false, need_ignore)?;
             }
             if whole
@@ -4698,6 +5078,17 @@ impl MetadataSnapshot {
 
     pub(crate) fn bytes(&self, path: &[u8]) -> Option<&[u8]> {
         self.files.get(path).map(Vec::as_slice)
+    }
+
+    /// True when no loaded attribute source mentions `working-tree-encoding`
+    /// or (if filter drivers may be active) `filter`, so stat-clean files
+    /// cannot be refused or need filter evaluation.
+    pub(crate) fn stat_clean_skips_attributes(&self, no_drivers: bool) -> bool {
+        let sensitive = |rules: &crate::store::attributes::AttributeRules| {
+            rules.mentions(b"working-tree-encoding") || (!no_drivers && rules.mentions(b"filter"))
+        };
+        !self.info_attributes.as_ref().is_some_and(sensitive)
+            && !self.attributes.values().any(sensitive)
     }
 
     pub(crate) fn attributes(&self, path: &[u8]) -> Result<BTreeMap<Vec<u8>, Attribute>, Error> {
@@ -4963,6 +5354,39 @@ impl Repository {
     /// `read_index_view`, running `overlap` on this thread while a large
     /// index is hashed and decoded. `overlap` runs only once the index bytes
     /// were read, and its result is returned only when the index is valid.
+    /// Stream cached index rows directly from the validated index slab without
+    /// allocating per-row `IndexEntry` vectors. Returns `Ok(false)` when a
+    /// sparse checkout with `skip-worktree` entries needs worktree probing.
+    pub fn visit_cached_index(
+        &self,
+        mut visit: impl FnMut(&[u8], u32, ObjectId, u8, bool, bool) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        let git = self.git_dir_anchor()?;
+        let view = match read_index_bytes(&git)? {
+            None => IndexView::empty(self.object_hash()),
+            Some((bytes, modified)) => {
+                crate::write::failpoint("inspect.before-index-read")?;
+                let hash = self.object_hash();
+                match IndexView::read_inline(bytes, hash, modified)? {
+                    crate::store::index::Decoded::View(view) => view,
+                    crate::store::index::Decoded::Sparse(bytes) => {
+                        IndexView::from_state(self.decode_index(&bytes, modified)?)?
+                    }
+                }
+            }
+        };
+        if view.has_skip_worktree()
+            && self.config_bool("core.sparseCheckout")? == Some(true)
+            && self.work_dir().is_some()
+        {
+            return Ok(false);
+        }
+        view.visit_rows(|path, mode, id, stage, assume_valid, skip_worktree| {
+            visit(path, mode, id, stage, assume_valid, skip_worktree)
+        })?;
+        Ok(true)
+    }
+
     pub(crate) fn read_index_view_with<R>(
         &self,
         git: &Anchor,

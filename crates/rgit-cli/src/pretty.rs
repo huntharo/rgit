@@ -99,6 +99,7 @@ pub(crate) struct Format<'a> {
     abbreviate_header: bool,
     abbreviation: Option<usize>,
     color: Color,
+    color_enabled: bool,
     pub(crate) patch_color: bool,
     pub(crate) moved: rgit_core::diff_options::moved::ColorMoved,
     pub(crate) show_parents: bool,
@@ -286,6 +287,7 @@ impl PrettyArgs {
             abbreviate_header: self.format.oneline && !self.display.no_abbrev_commit,
             abbreviation: self.display.abbrev,
             color: self.color.mode_from_settings(b"ui", settings)?,
+            color_enabled: self.color.mode_from_settings(b"ui", settings)?.enabled(),
             show_parents: false,
             children: HashMap::new(),
             moved: crate::external_git::setting(settings, b"diff", None, b"colormoved")
@@ -699,7 +701,7 @@ fn metadata(
     let subject = subject(commit.message);
     match format.layout {
         Layout::Oneline => {
-            if format.color.enabled() {
+            if format.color_enabled {
                 out.write_all(b"\x1b[33m")?;
             }
             if let Some(mark) = entry.mark {
@@ -755,7 +757,7 @@ fn metadata(
             }
         }
         other => {
-            if format.color.enabled() {
+            if format.color_enabled {
                 out.write_all(b"\x1b[33m")?;
             }
             out.write_all(b"commit ")?;
@@ -1809,7 +1811,7 @@ fn finish_header(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>
             write!(out, " (from {parent})")?;
         }
     }
-    if format.color.enabled() {
+    if format.color_enabled {
         out.write_all(b"\x1b[m")?;
         decorate_colored(out, entry, true, &format.decoration_colors)
     } else {

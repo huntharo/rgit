@@ -651,16 +651,24 @@ fn run_action(
                 max_commits: args.max_commits,
                 append: args.append,
             };
+            let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
+            let bloom_version = crate::external_git::setting(
+                &settings,
+                b"commitgraph",
+                None,
+                b"changedpathsversion",
+            )
+            .and_then(|s| s.entry.value.as_deref());
             if args.reachable {
-                repo.write_commit_graph_with(&options)?;
+                repo.write_commit_graph_with_config(&options, bloom_version)?;
             } else if args.stdin_packs {
                 let lines = read_stdin_lines()?;
-                repo.write_commit_graph_from_packs(&lines, &options)?;
+                repo.write_commit_graph_from_packs_with_config(&lines, &options, bloom_version)?;
             } else if args.stdin_commits {
                 let lines = read_stdin_lines()?;
-                repo.write_commit_graph_from_commits(&lines, &options)?;
+                repo.write_commit_graph_from_commits_with_config(&lines, &options, bloom_version)?;
             } else {
-                repo.write_commit_graph_all_packs(&options)?;
+                repo.write_commit_graph_all_packs_with_config(&options, bloom_version)?;
             }
             0
         }

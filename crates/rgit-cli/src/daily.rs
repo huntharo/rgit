@@ -1745,7 +1745,6 @@ pub fn run(
                 )
                 .map(Some);
             }
-            let local = LocalRepository::discover_tags(directory)?;
             let names = args
                 .output
                 .names
@@ -1764,7 +1763,6 @@ pub fn run(
                     && !args.signing.sign
                     && args.signing.local_user.is_none()
             {
-                let _color = args.output.color.mode(b"tag", directory, None, overrides)?;
                 if args.output.format.is_none()
                     && let Some(n @ ..=-2) = args.output.lines
                 {
@@ -1779,8 +1777,13 @@ pub fn run(
                     || args.filters_list()
                     || !args.filters.sort.is_empty()
                 {
+                    let repo = Repository::discover_history(directory)?;
+                    let _color =
+                        args.output
+                            .color
+                            .mode(b"tag", directory, Some(&repo), overrides)?;
                     crate::ref_format::run(
-                        &Repository::discover_history(directory)?,
+                        &repo,
                         &crate::ref_format::Listing {
                             options: None,
                             source: rgit_core::ref_format::RefSource::Tags,
@@ -1795,12 +1798,15 @@ pub fn run(
                         out,
                     )?;
                 } else {
+                    let _color = args.output.color.mode(b"tag", directory, None, overrides)?;
+                    let local = LocalRepository::discover_tags(directory)?;
                     for name in local.tags(&names)? {
                         out.write_all(&name)?;
                         out.write_all(b"\n")?;
                     }
                 }
             } else if args.signing.delete {
+                let local = LocalRepository::discover_tags(directory)?;
                 if names.is_empty() {
                     return Err("tag -d requires a name".into());
                 }
@@ -1811,6 +1817,7 @@ pub fn run(
                     writeln!(out, "' (was {})", &id.to_string()[..7])?;
                 }
             } else {
+                let local = LocalRepository::discover_tags(directory)?;
                 let (name, target) = match names.as_slice() {
                     [name] => (*name, b"HEAD".as_slice()),
                     [name, target] => (*name, *target),

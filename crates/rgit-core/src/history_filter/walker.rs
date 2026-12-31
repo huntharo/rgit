@@ -279,6 +279,7 @@ pub(super) struct WalkOptions<'a> {
     pub(super) first_parent: bool,
     pub(super) since: Option<i64>,
     pub(super) use_bloom: bool,
+    pub(super) max_count: Option<usize>,
     /// Paths that simplify the history. `--follow` has none.
     pub(super) specs: Option<&'a Pathspecs<'a>>,
     pub(super) hash: HashKind,
@@ -295,7 +296,7 @@ pub(super) struct Walker<'a> {
     edges: usize,
     /// Commits whose links are still unread, highest rank first.
     frontier: BinaryHeap<(u64, u32)>,
-    queued: BitSet,
+    queued: Option<BitSet>,
     excluded: BitSet,
     ranged: bool,
     /// Children not shown yet, for orders that wait for them.
@@ -310,6 +311,8 @@ pub(super) struct Walker<'a> {
     sources: Option<HashMap<u32, usize>>,
     decisions: HashMap<u32, (bool, Vec<u32>)>,
     simplified: HashMap<u32, Option<u32>>,
+    #[cfg(unix)]
+    prefetched: usize,
 }
 
 impl<'a> Walker<'a> {
@@ -329,10 +332,15 @@ impl<'a> Walker<'a> {
         {
             return Ok(None);
         }
+        let ranged = !excludes.is_empty();
         let mut walker = Self {
             visited: BitSet::with_bits(bits),
-            queued: BitSet::with_bits(bits),
-            excluded: BitSet::with_bits(bits),
+            queued: (waits || ranged).then(|| BitSet::with_bits(bits)),
+            excluded: if ranged {
+                BitSet::with_bits(bits)
+            } else {
+                BitSet::default()
+            },
             admitted: BitSet::with_bits(bits),
             ready: if options.order == Order::Topo {
                 Ready::Stack(Vec::new())
@@ -346,7 +354,7 @@ impl<'a> Walker<'a> {
             rows: 0,
             edges: 0,
             frontier: BinaryHeap::new(),
-            ranged: !excludes.is_empty(),
+            ranged,
             children: HashMap::new(),
             released: HashMap::new(),
             serial: 0,
@@ -354,6 +362,8 @@ impl<'a> Walker<'a> {
                 .then(|| tips.iter().enumerate().map(|(i, &pos)| (pos, i)).collect()),
             decisions: HashMap::new(),
             simplified: HashMap::new(),
+            #[cfg(unix)]
+            prefetched: 0,
         };
         for &pos in excludes {
             walker.exclude(pos)?;
@@ -367,13 +377,19 @@ impl<'a> Walker<'a> {
             }
             walker.settle(oldest)?;
         }
-        let mut seen_heads = BitSet::with_bits(bits);
-        for &pos in tips {
-            if seen_heads.insert(pos)
-                && !walker.leaves_range(pos)?
-                && !walker.children.contains_key(&pos)
-            {
-                heads.push(pos);
+        if let [pos] = tips {
+            if !walker.leaves_range(*pos)? && !walker.children.contains_key(pos) {
+                heads.push(*pos);
+            }
+        } else {
+            let mut seen_heads = BitSet::with_bits(bits);
+            for &pos in tips {
+                if seen_heads.insert(pos)
+                    && !walker.leaves_range(pos)?
+                    && !walker.children.contains_key(&pos)
+                {
+                    heads.push(pos);
+                }
             }
         }
         if walker.options.order == Order::Topo {
@@ -420,7 +436,12 @@ impl<'a> Walker<'a> {
     }
 
     fn enqueue(&mut self, pos: u32) -> Result<(), Error> {
-        if self.queued.insert(pos) {
+        let bits = self.graph.len();
+        if self
+            .queued
+            .get_or_insert_with(|| BitSet::with_bits(bits))
+            .insert(pos)
+        {
             self.frontier.push((self.graph.rank(pos)?, pos));
         }
         Ok(())
@@ -457,7 +478,12 @@ impl<'a> Walker<'a> {
                 };
                 for &parent in self.graph.parents(pos).iter().take(limit) {
                     *self.children.entry(parent).or_default() += 1;
-                    if self.queued.insert(parent) {
+                    let bits = self.graph.len();
+                    if self
+                        .queued
+                        .get_or_insert_with(|| BitSet::with_bits(bits))
+                        .insert(parent)
+                    {
                         self.frontier.push((self.graph.rank(parent)?, parent));
                     }
                 }
@@ -609,6 +635,14 @@ impl<'a> Walker<'a> {
 
     /// Whether to show `pos`, and which parents the walk follows from it.
     pub(super) fn decide(&mut self, pos: u32) -> Result<(bool, Vec<u32>), Error> {
+        self.decide_with_bloom(pos, false)
+    }
+
+    pub(super) fn decide_with_bloom(
+        &mut self,
+        pos: u32,
+        bloom_already_hit: bool,
+    ) -> Result<(bool, Vec<u32>), Error> {
         let raw = self.graph.parents(pos);
         let mut parents = raw.to_vec();
         if self.options.first_parent {
@@ -623,7 +657,11 @@ impl<'a> Walker<'a> {
         // The changed-path filter describes the first-parent comparison
         // even for merges. A miss proves TREESAME to that parent, which
         // is exactly the lane ordinary path simplification would follow.
-        let result = if !parents.is_empty() && self.options.use_bloom && self.graph.unchanged(pos) {
+        let result = if !bloom_already_hit
+            && !parents.is_empty()
+            && self.options.use_bloom
+            && self.graph.unchanged(pos)
+        {
             parents.truncate(1);
             (false, parents)
         } else {
@@ -639,6 +677,23 @@ impl<'a> Walker<'a> {
                         same = Some(parent);
                         break;
                     }
+                }
+                #[cfg(unix)]
+                if self.prefetched == 0
+                    && !self.waits()
+                    && !self.ranged
+                    && self.options.use_bloom
+                    && self.options.max_count.is_none_or(|n| n >= 16)
+                    && let [item] = specs.items()
+                    && item.is_plain()
+                    && !item.has_wildcards()
+                    && !item.pattern.is_empty()
+                    && !item.pattern.ends_with(b"/")
+                    && !item.pattern.contains(&b'\\')
+                    && let Some(next_pos) = same.or_else(|| parents.first().copied())
+                {
+                    self.prefetched += 1;
+                    self.prefetch_literal_trees(next_pos, &item.pattern);
                 }
                 match same {
                     Some(parent) => (false, vec![parent]),
@@ -713,6 +768,124 @@ impl<'a> Walker<'a> {
         Ok(agrees.then_some(data))
     }
 
+    /// Look ahead along first-parent edges for Bloom-positive commits and
+    /// resolve the single literal path's root-tree entry in parallel across
+    /// anchored read-only pack readers. Populates `changes.memo.recent` only;
+    /// the serial walk still owns all filtering, limits, and error ordering.
+    #[cfg(unix)]
+    fn prefetch_literal_trees(&mut self, start: u32, path: &[u8]) {
+        const MAX_SCAN_STEPS: usize = 4096;
+        const MAX_TREES: usize = 96;
+        const MIN_TREES: usize = 16;
+        const WORKERS: usize = 4;
+
+        let hash = self.options.hash;
+        let path_idx = if let Some(&idx) = self.changes.memo.paths.get(path) {
+            idx
+        } else {
+            let idx = self.changes.memo.paths.len();
+            self.changes.memo.paths.insert(path.to_vec(), idx);
+            idx
+        };
+        let mut seen_trees = super::IdSet::default();
+        let mut trees = Vec::new();
+        let mut cur = start;
+        for _ in 0..MAX_SCAN_STEPS {
+            if trees.len() >= MAX_TREES {
+                break;
+            }
+            let parents = self.graph.parents(cur);
+            let Some(&first) = parents.first() else {
+                break;
+            };
+            if cur != start && self.graph.unchanged(cur) {
+                cur = first;
+                continue;
+            }
+            if let Ok(t) = self.graph.tree(cur)
+                && seen_trees.insert(t)
+                && !self.changes.memo.recent.contains_key(&(t, path_idx, 0))
+            {
+                trees.push(t);
+            }
+            for &p in parents.iter() {
+                if trees.len() >= MAX_TREES {
+                    break;
+                }
+                if let Ok(t) = self.graph.tree(p)
+                    && seen_trees.insert(t)
+                    && !self.changes.memo.recent.contains_key(&(t, path_idx, 0))
+                {
+                    trees.push(t);
+                }
+            }
+            cur = first;
+        }
+        if trees.len() < MIN_TREES {
+            return;
+        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(WORKERS));
+        if workers < 2 {
+            return;
+        }
+        let io = crate::fsx::current_io_scope();
+        let results: Vec<Vec<(ObjectId, usize, TreeSlot)>> = std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            let chunk_len = trees.len().div_ceil(workers);
+            let mut chunks = trees.chunks(chunk_len);
+            let first_chunk = chunks.next().unwrap_or_default();
+            for chunk in chunks {
+                let Some(mut reader) = self.changes.objects.history_reader() else {
+                    break;
+                };
+                let io = io.clone();
+                if let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &root_tree in chunk {
+                        if scan_path_slots(&mut reader, root_tree, path, hash, &mut out).is_err() {
+                            break;
+                        }
+                    }
+                    (out, crate::store::hotpath_counters())
+                }) {
+                    jobs.push(job);
+                }
+            }
+            let mut all = Vec::with_capacity(jobs.len() + 1);
+            if !jobs.is_empty() {
+                let mut local = Vec::with_capacity(first_chunk.len());
+                for &root_tree in first_chunk {
+                    if scan_path_slots(&mut self.changes.objects, root_tree, path, hash, &mut local)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                all.push(local);
+            }
+            for job in jobs {
+                if let Ok((out, counts)) = job.join() {
+                    crate::store::count_work(|work| {
+                        work.pack_record_reads += counts.pack_record_reads;
+                        work.pack_catalog_opens += counts.pack_catalog_opens;
+                    });
+                    all.push(out);
+                }
+            }
+            all
+        });
+        for batch in results {
+            for (tree, start_off, slot) in batch {
+                self.changes
+                    .memo
+                    .recent
+                    .entry((tree, path_idx, start_off))
+                    .or_insert(slot);
+            }
+        }
+    }
+
     /// The commit-graph rows whose content this walk relied on.
     pub(super) fn visited_rows(&self) -> Vec<u32> {
         let mut rows = self.visited.set_positions();
@@ -724,6 +897,7 @@ impl<'a> Walker<'a> {
 impl crate::Repository {
     /// Share log's child-count frontier with the bounded revision listing.
     /// The caller already checked the tips against the commit objects.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ordered_prefix(
         &self,
         rows: &WalkGraph,
@@ -732,13 +906,15 @@ impl crate::Repository {
         excludes: &[ObjectId],
         options: &RevListOptions,
         limits: GraphLimits,
-    ) -> Result<Option<Vec<ListedCommit>>, Error> {
+        objects: InspectionObjects,
+        db: &crate::store::odb::ObjectDatabase,
+    ) -> Result<(Option<Vec<ListedCommit>>, InspectionObjects), Error> {
         let Some(excludes) = excludes
             .iter()
             .map(|id| rows.position(id.oid()))
             .collect::<Option<Vec<_>>>()
         else {
-            return Ok(None);
+            return Ok((None, objects));
         };
         // A path-limited prefix arrives only for a single covered tip and
         // literal keys. Use the same simplified edges for counting children
@@ -749,13 +925,14 @@ impl crate::Repository {
         let damaged = AtomicBool::new(false);
         let Some(mut walker) = Walker::new(
             LogGraph::new(rows),
-            TreeChanges::new(self)?,
+            TreeChanges::with_reader(objects),
             &damaged,
             WalkOptions {
                 order: options.order,
                 first_parent: options.first_parent,
                 since: None,
                 use_bloom: specs.is_some(),
+                max_count: options.max_count,
                 specs: specs.as_ref(),
                 hash: self.object_hash(),
                 limits,
@@ -764,7 +941,7 @@ impl crate::Repository {
             &excludes,
         )?
         else {
-            return Ok(None);
+            return Ok((None, InspectionObjects::new(self, &self.common_anchor()?)?));
         };
         let mut skip = options.skip;
         let mut result = Vec::new();
@@ -777,15 +954,15 @@ impl crate::Repository {
         {
             // A negative probe never needs a cached decision in date
             // traversal. The frontier for topo orders will call decide too.
-            if specs.is_some()
-                && options.order == Order::Default
+            let bloom_checked = specs.is_some() && options.order == Order::Default;
+            if bloom_checked
                 && let Some(&parent) = walker.graph.parents(pos).first()
                 && walker.graph.unchanged(pos)
             {
                 walker.advance(pos, &[parent])?;
                 continue;
             }
-            let (show, parents) = walker.decide(pos)?;
+            let (show, parents) = walker.decide_with_bloom(pos, bloom_checked)?;
             if show
                 && options.selects_parent_count(walker.graph.parents(pos).len())
                 && super::past_skip(&mut skip)
@@ -810,13 +987,14 @@ impl crate::Repository {
                 }
             }
         }
-        if !rows.covered(&self.inner.object_database()?, &named)? {
-            return Ok(None);
+        let objects = walker.changes.objects;
+        if !rows.covered(db, &named)? {
+            return Ok((None, objects));
         }
         if options.reverse {
             result.reverse();
         }
-        Ok(Some(result))
+        Ok((Some(result), objects))
     }
 }
 
@@ -846,6 +1024,7 @@ impl Presence {
         walker: &mut Walker<'_>,
         mut pos: u32,
         path: &[u8],
+        max_steps: usize,
     ) -> Result<bool, Error> {
         self.pending.clear();
         self.unchanged.resize_bits(walker.graph.len());
@@ -858,7 +1037,8 @@ impl Presence {
             if self.pending.len() > walker.graph.len() {
                 return Err(Error::GraphCycle);
             }
-            if walker.graph.unchanged(pos)
+            if self.pending.len() <= max_steps
+                && walker.graph.unchanged(pos)
                 && let Some(&parent) = walker.graph.parents(pos).first()
             {
                 self.unchanged.insert(pos);
@@ -885,10 +1065,11 @@ impl Presence {
         pos: u32,
         parents: &[u32],
         path: &[u8],
+        max_steps: usize,
     ) -> Result<bool, Error> {
-        if self.has_file(walker, pos, path)? {
+        if self.has_file(walker, pos, path, max_steps)? {
             for &parent in parents {
-                if !self.has_file(walker, parent, path)? {
+                if !self.has_file(walker, parent, path, max_steps)? {
                     return Ok(true);
                 }
             }
@@ -1297,26 +1478,71 @@ impl TreeChanges {
         }
         let slot = if let Some(&slot) = self.memo.older.get(&key) {
             slot
+        } else if direct {
+            let owned;
+            let cached;
+            let raw: &[u8] = if let Some(hit) = self.recent.get(tree) {
+                cached = hit;
+                &cached
+            } else {
+                let (kind, bytes) = self.objects.read(tree)?;
+                if kind != ObjectKind::Tree {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Tree,
+                        actual: kind,
+                    });
+                }
+                owned = bytes;
+                &owned
+            };
+            let target = &path[name.clone()];
+            let hash = tree.kind();
+            let width = hash.byte_len();
+            let mut rest = raw;
+            let mut found = None;
+            while !rest.is_empty() {
+                let space = rest
+                    .iter()
+                    .position(|&b| b == b' ')
+                    .ok_or(rgit_kernel::KernelError::InvalidTreeMode)?;
+                let mode = crate::inspection::read_tree_mode(&rest[..space])?;
+                let after_space = &rest[space + 1..];
+                let nul = after_space
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or(rgit_kernel::KernelError::InvalidPath)?;
+                let entry_name = &after_space[..nul];
+                let oid_start = nul + 1;
+                let oid_end = oid_start + width;
+                let Some(oid_bytes) = after_space.get(oid_start..oid_end) else {
+                    return Err(rgit_kernel::KernelError::Truncated.into());
+                };
+                self.tree_rows = self.tree_rows.saturating_add(1);
+                if entry_name == target {
+                    let oid = rgit_kernel::oid::Oid::from_bytes(hash, oid_bytes)?;
+                    found = Some((mode, oid.into()));
+                    break;
+                }
+                let is_dir = mode == rgit_kernel::tree::TreeMode::Tree;
+                let shared = entry_name.len().min(target.len());
+                let ord = match entry_name[..shared].cmp(&target[..shared]) {
+                    std::cmp::Ordering::Equal => {
+                        let na = entry_name.get(shared).copied().or(is_dir.then_some(b'/'));
+                        let nb = target.get(shared).copied().or(Some(b'/'));
+                        na.cmp(&nb)
+                    }
+                    other => other,
+                };
+                if ord == std::cmp::Ordering::Greater {
+                    break;
+                }
+                rest = &after_space[oid_end..];
+            }
+            found
         } else {
             let data = self.read_tree(tree)?;
-            if direct {
-                // Tree records are variable length. Stop at the component,
-                // without constructing a vector of unrelated siblings.
-                let mut rest = data.as_slice();
-                let mut found = None;
-                while !rest.is_empty() {
-                    let entry = crate::inspection::next_tree_entry(&mut rest, tree.kind())?;
-                    self.tree_rows = self.tree_rows.saturating_add(1);
-                    if entry.name == &path[name.clone()] {
-                        found = Some((entry.mode, entry.oid.into()));
-                        break;
-                    }
-                }
-                found
-            } else {
-                self.memo
-                    .lookup((index, name.start), data, tree.kind(), &path[name])?
-            }
+            self.memo
+                .lookup((index, name.start), data, tree.kind(), &path[name])?
         };
         if self.memo.recent.len() >= GENERATION {
             self.memo.older = std::mem::take(&mut self.memo.recent);
@@ -1324,6 +1550,81 @@ impl TreeChanges {
         self.memo.recent.insert(key, slot);
         Ok(slot)
     }
+}
+
+#[cfg(unix)]
+fn scan_path_slots(
+    objects: &mut InspectionObjects,
+    mut tree: ObjectId,
+    path: &[u8],
+    hash: HashKind,
+    out: &mut Vec<(ObjectId, usize, TreeSlot)>,
+) -> Result<(), Error> {
+    let width = hash.byte_len();
+    let mut start = 0usize;
+    while start < path.len() {
+        let end = path[start..]
+            .iter()
+            .position(|&b| b == b'/')
+            .map_or(path.len(), |n| start + n);
+        let target = &path[start..end];
+        let (kind, data) = objects.read(tree)?;
+        if kind != ObjectKind::Tree {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Tree,
+                actual: kind,
+            });
+        }
+        let mut rest = data.as_slice();
+        let mut found = None;
+        while !rest.is_empty() {
+            let space = rest
+                .iter()
+                .position(|&b| b == b' ')
+                .ok_or(rgit_kernel::KernelError::InvalidTreeMode)?;
+            let mode = crate::inspection::read_tree_mode(&rest[..space])?;
+            let after_space = &rest[space + 1..];
+            let nul = after_space
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or(rgit_kernel::KernelError::InvalidPath)?;
+            let entry_name = &after_space[..nul];
+            let oid_start = nul + 1;
+            let oid_end = oid_start + width;
+            let Some(oid_bytes) = after_space.get(oid_start..oid_end) else {
+                return Err(rgit_kernel::KernelError::Truncated.into());
+            };
+            if entry_name == target {
+                let oid = rgit_kernel::oid::Oid::from_bytes(hash, oid_bytes)?;
+                found = Some((mode, oid.into()));
+                break;
+            }
+            let is_dir = mode == rgit_kernel::tree::TreeMode::Tree;
+            let shared = entry_name.len().min(target.len());
+            let ord = match entry_name[..shared].cmp(&target[..shared]) {
+                std::cmp::Ordering::Equal => {
+                    let na = entry_name.get(shared).copied().or(is_dir.then_some(b'/'));
+                    let nb = target.get(shared).copied().or(Some(b'/'));
+                    na.cmp(&nb)
+                }
+                other => other,
+            };
+            if ord == std::cmp::Ordering::Greater {
+                break;
+            }
+            rest = &after_space[oid_end..];
+        }
+        out.push((tree, start, found));
+        let Some((rgit_kernel::tree::TreeMode::Tree, next_tree)) = found else {
+            break;
+        };
+        if end == path.len() {
+            break;
+        }
+        tree = next_tree;
+        start = end + 1;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

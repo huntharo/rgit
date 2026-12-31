@@ -324,7 +324,7 @@ impl Midx {
         let table = body
             .get(12..table_end)
             .ok_or(Error::Malformed("multi-pack-index chunk table"))?;
-        let mut chunks = BTreeMap::new();
+        let mut chunks: Vec<(u32, Range<usize>)> = Vec::with_capacity(chunk_count);
         let mut expected = table_end;
         for row in 0..chunk_count {
             let at = row * 12;
@@ -337,21 +337,24 @@ impl Midx {
                 || start != expected
                 || end < start
                 || end > body.len()
-                || chunks.insert(id, start..end).is_some()
+                || chunks.iter().any(|(existing, _)| *existing == id)
             {
                 return Err(Error::Malformed("multi-pack-index chunk boundaries"));
             }
+            chunks.push((id, start..end));
             expected = end;
         }
         if expected != body.len() || word(table, chunk_count * 12)? != 0 {
             return Err(Error::Malformed("multi-pack-index chunk terminator"));
         }
-        let require = |name| {
+        let find_chunk = |name: [u8; 4]| -> Option<Range<usize>> {
+            let target = u32::from_be_bytes(name);
             chunks
-                .get(&u32::from_be_bytes(name))
-                .cloned()
-                .ok_or(Error::Malformed("missing multi-pack-index chunk"))
+                .iter()
+                .find_map(|(id, range)| (*id == target).then(|| range.clone()))
         };
+        let require =
+            |name| find_chunk(name).ok_or(Error::Malformed("missing multi-pack-index chunk"));
         let mut name_work = 0;
         let names = parse_names(&body[require(*b"PNAM")?], packs, version, &mut name_work)?;
         let fanout = require(*b"OIDF")?;
@@ -363,9 +366,8 @@ impl Midx {
         if Some(offsets.len()) != count.checked_mul(8) {
             return Err(Error::Malformed("multi-pack-index OOFF size"));
         }
-        let large = chunks
-            .get(&u32::from_be_bytes(*b"LOFF"))
-            .map(|range| &body[range.clone()]);
+        let large_range = find_chunk(*b"LOFF");
+        let large = large_range.as_ref().map(|range| &body[range.clone()]);
         if large.is_some_and(|large| large.len() % 8 != 0 || large.len() / 8 > count) {
             return Err(Error::Malformed("multi-pack-index LOFF size"));
         }
@@ -394,14 +396,14 @@ impl Midx {
         if used_large.contains(&false) {
             return Err(Error::Malformed("unused multi-pack-index large offset"));
         }
-        let reverse = chunks.get(&u32::from_be_bytes(*b"RIDX")).cloned();
-        let bitmap_ranges = chunks.get(&u32::from_be_bytes(*b"BTMP")).cloned();
+        let reverse = find_chunk(*b"RIDX");
+        let bitmap_ranges = find_chunk(*b"BTMP");
         Ok(Self {
             raw,
             fanout,
             oids,
             locations,
-            large: chunks.get(&u32::from_be_bytes(*b"LOFF")).cloned(),
+            large: large_range,
             reverse,
             bitmap_ranges,
             names,
@@ -455,19 +457,29 @@ impl Midx {
         if reverse.len() != self.locations.len() / 8 * 4 {
             return Err(Error::Malformed("MIDX reverse index length"));
         }
-        let mut seen = vec![false; self.locations.len() / 8];
-        let mut order = Vec::with_capacity(seen.len());
+        let count = self.locations.len() / 8;
+        let mut seen = vec![false; count];
+        let mut order = Vec::with_capacity(count);
         let mut ranges = vec![(0, 0); self.names.len()];
         let mut previous = None;
+        let offsets_slice = &self.raw[self.locations.clone()];
+        let large_slice = self.large.as_ref().map(|r| &self.raw[r.clone()]);
         for entry in reverse.as_chunks::<4>().0 {
-            let row = word(entry, 0)? as usize;
+            let row = u32::from_be_bytes(*entry) as usize;
             let slot = seen
                 .get_mut(row)
                 .ok_or(Error::Malformed("MIDX reverse index position"))?;
             if std::mem::replace(slot, true) {
                 return Err(Error::Malformed("duplicate MIDX reverse index position"));
             }
-            let (pack, offset) = self.location(row)?;
+            let rec = &offsets_slice[row * 8..row * 8 + 8];
+            let pack = u32::from_be_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
+            let val = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]);
+            let offset = if let Some(large) = large_slice.filter(|_| val & LARGE != 0) {
+                wide(large, (val & !LARGE) as usize * 8)?
+            } else {
+                u64::from(val)
+            };
             let (start, count) = &mut ranges[pack];
             if *count == 0 {
                 *start = order.len();
@@ -702,7 +714,7 @@ fn parse_names(
     duplicate_work: &mut usize,
 ) -> Result<Vec<Vec<u8>>, Error> {
     let mut names: Vec<Vec<u8>> = Vec::with_capacity(count);
-    let mut seen = BTreeSet::new();
+    let mut seen = (version != 1).then(BTreeSet::new);
     for _ in 0..count {
         let end = bytes
             .iter()
@@ -711,8 +723,8 @@ fn parse_names(
         let name = &bytes[..end];
         *duplicate_work += 1;
         if name.is_empty()
-            || !seen.insert(name)
             || (version == 1 && names.last().is_some_and(|prev| prev.as_slice() >= name))
+            || seen.as_mut().is_some_and(|set| !set.insert(name))
         {
             return Err(Error::Malformed("multi-pack-index pack name order"));
         }

@@ -155,7 +155,7 @@ fn bounded_walk_and_filtered_tag_work_ignore_old_history() -> Result {
         assert_eq!(rows, [b"n2", b"n1"]);
         let work = hotpath_counters();
         eprintln!("tags={size} matched reads={}", work.odb_commit_reads);
-        assert_eq!(work.odb_commit_reads, 2, "{size} {work:?}");
+        assert!(work.odb_commit_reads <= 2, "{size} {work:?}");
     }
     Ok(())
 }

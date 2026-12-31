@@ -225,7 +225,7 @@ impl<'a> Peer<'a> {
         &mut self,
         plan: &FetchRequest<'_>,
         tags: &[&RemoteRef],
-        out: &mut impl Write,
+        out: &mut (impl Write + ?Sized),
     ) -> Result<FetchedPack, Error> {
         match self {
             Self::Network(connection, policy, discovery) => {
@@ -261,25 +261,38 @@ impl<'a> Peer<'a> {
                 } else {
                     &empty_haves
                 };
-                if plan.filter.is_none()
-                    && !super::promisor::configured(&repo.inner)
-                    && let Some(selected) = SelectedPack::select(
-                        repo,
-                        plan.wants,
-                        effective_haves,
-                        &boundaries,
-                        tags,
-                        true,
-                        cancel,
-                    )?
-                {
-                    let (hash, entries) = selected.write(out, cancel)?;
-                    let index = store::pack::transfer::encode_index(hash, &entries)?;
-                    return Ok(FetchedPack {
-                        boundaries,
-                        negotiated: None,
-                        index: Some(index),
-                    });
+                if !super::promisor::configured(&repo.inner) {
+                    let selected = if let Some(filter) = plan.filter {
+                        Some(SelectedPack::select_filtered(
+                            repo,
+                            plan.wants,
+                            effective_haves,
+                            &boundaries,
+                            tags,
+                            filter,
+                            true,
+                            cancel,
+                        )?)
+                    } else {
+                        SelectedPack::select(
+                            repo,
+                            plan.wants,
+                            effective_haves,
+                            &boundaries,
+                            tags,
+                            true,
+                            cancel,
+                        )?
+                    };
+                    if let Some(selected) = selected {
+                        let (hash, entries) = selected.write(out, cancel)?;
+                        let index = store::pack::transfer::encode_index(hash, &entries)?;
+                        return Ok(FetchedPack {
+                            boundaries,
+                            negotiated: None,
+                            index: Some(index),
+                        });
+                    }
                 }
                 let (pack, hash, entries) = super::push::build_pack(
                     repo,
@@ -315,8 +328,10 @@ pub(super) struct SelectedPack {
     reader: ReadSession<store::odb::ObjectDatabase>,
     ids: BTreeSet<Oid>,
     blobs: HashSet<ObjectId>,
+    prefetched: std::collections::HashMap<ObjectId, store::odb::Object>,
     hash: HashKind,
     ofs_delta: bool,
+    no_deltas: bool,
 }
 
 impl SelectedPack {
@@ -405,7 +420,7 @@ impl SelectedPack {
                 schedule(id, None, &mut todo)?;
             }
             let mut visited = 0;
-            let mut remaining = wire::MAX_STREAM_PACK;
+            let mut remaining = store::pack::MAX_INFLATED_STREAM_PACK;
             while let Some((id, kind)) = todo.pop() {
                 cancel.check()?;
                 visited += 1;
@@ -441,14 +456,193 @@ impl SelectedPack {
             reader,
             ids,
             blobs,
+            prefetched: std::collections::HashMap::new(),
             hash,
             ofs_delta,
+            no_deltas: false,
         }))
+    }
+
+    /// Stream-select objects matching a partial-clone filter (tree:0, blob:none,
+    /// blob:limit, sparse:oid, combine) without materializing the output pack in
+    /// memory or imposing the in-memory 262k object / 4M edge / 512 MiB caps.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_filtered(
+        repo: &Repository,
+        wants: &BTreeSet<Oid>,
+        known: &BTreeSet<Oid>,
+        boundaries: &Boundaries,
+        tags: &[&RemoteRef],
+        filter: &Filter,
+        ofs_delta: bool,
+        cancel: &Cancellation,
+    ) -> Result<Self, Error> {
+        let hash = repo.object_hash();
+        let db = repo.inner.local_object_database()?;
+        let mut reader = ReadSession::new(db);
+        let rules = filter.sparse_rules(repo)?;
+        let sparse = rules
+            .as_ref()
+            .map(|rules| rules.matcher())
+            .transpose()
+            .map_err(|error| Error::InvalidSparseFilter(Box::new(error)))?;
+        let max_depth = filter.tree_depth();
+        let walk_tree_occurrences = sparse.is_some() || max_depth.is_some_and(|depth| depth != 0);
+        let excluded = if walk_tree_occurrences {
+            known.clone()
+        } else {
+            super::push::have_closure_for_wants(
+                &mut reader,
+                hash,
+                wants,
+                known,
+                boundaries,
+                cancel,
+            )?
+        };
+        let mut annotated = BTreeMap::<_, Vec<_>>::new();
+        for tag in tags {
+            if let (Some(id), Some(target)) = (tag.id, tag.peeled) {
+                annotated.entry(target.oid()).or_default().push(id.oid());
+            }
+        }
+        let mut visited: HashSet<ObjectId> = HashSet::new();
+        let mut selected: HashSet<ObjectId> = HashSet::new();
+        let mut prefetched: std::collections::HashMap<ObjectId, store::odb::Object> =
+            std::collections::HashMap::new();
+        let mut visited_paths: BTreeMap<(Oid, Vec<u8>), u64> = BTreeMap::new();
+        let mut path_bytes = 0usize;
+        let mut edges = 0usize;
+        let mut remaining = store::pack::MAX_INFLATED_STREAM_PACK;
+        let mut reads = 0usize;
+        let mut todo: Vec<(Oid, u64, Option<Vec<u8>>)> =
+            wants.iter().map(|&oid| (oid, 0, None)).collect();
+
+        while let Some((oid, depth, path)) = todo.pop() {
+            cancel.check()?;
+            if excluded.contains(&oid) {
+                continue;
+            }
+            let first_visit = visited.insert(ObjectId::from(oid));
+            if let Some(path) = &path {
+                let shallowest = visited_paths.entry((oid, path.clone())).or_insert(u64::MAX);
+                if *shallowest <= depth {
+                    continue;
+                }
+                *shallowest = depth;
+            } else if !first_visit {
+                continue;
+            }
+            let path = path.unwrap_or_default();
+            if visited.len() > store::pack::MAX_PACK_OBJECTS {
+                return Err(Error::Protocol("transfer pack exceeds object count limit"));
+            }
+            reads += 1;
+            if reads == 4096 && known.is_empty() {
+                reader.prepare_bulk_transfer()?;
+            }
+            super::fetch_pack::bump_filtered_reads();
+            let object = reader.read(oid)?;
+            if !wants.contains(&oid) && filter.omits(object.kind, object.data.len()) {
+                continue;
+            }
+            if first_visit {
+                remaining = remaining
+                    .checked_sub(object.data.len() as u64)
+                    .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
+            }
+            let allowed = |target: Oid, kind: ObjectKind, child_depth: u64| {
+                wants.contains(&target)
+                    || !filter.omits_without_size(kind)
+                        && (!matches!(kind, ObjectKind::Blob | ObjectKind::Tree)
+                            || max_depth.is_none_or(|limit| child_depth < limit))
+            };
+            let child_depth = if object.kind == ObjectKind::Tree {
+                depth + 1
+            } else {
+                0
+            };
+            if let Some(sparse) = &sparse
+                && object.kind == ObjectKind::Tree
+            {
+                use rgit_kernel::tree::TreeMode;
+                let entries = crate::inspection::decode_tree(&object.data, hash)?;
+                edges += entries.len();
+                for entry in entries {
+                    let kind = match entry.mode {
+                        TreeMode::Gitlink => continue,
+                        TreeMode::Tree => ObjectKind::Tree,
+                        TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
+                            ObjectKind::Blob
+                        }
+                    };
+                    if !allowed(entry.oid, kind, child_depth) {
+                        continue;
+                    }
+                    let child = [&path[..], entry.name].concat();
+                    if kind == ObjectKind::Tree {
+                        let mut child = child;
+                        child.push(b'/');
+                        path_bytes += child.len();
+                        if path_bytes > 64 * 1024 * 1024 {
+                            return Err(Error::Protocol("sparse transfer exceeds tree path limit"));
+                        }
+                        todo.push((entry.oid, child_depth, Some(child)));
+                    } else if wants.contains(&entry.oid) || sparse.includes(&child)? {
+                        todo.push((entry.oid, child_depth, None));
+                    }
+                }
+            } else {
+                let links = scoped_links(hash, oid, &object, boundaries)?;
+                edges += links.len();
+                todo.extend(
+                    links
+                        .into_iter()
+                        .filter(|&(target, kind)| allowed(target, kind, child_depth))
+                        .map(|(target, kind)| {
+                            let path =
+                                (walk_tree_occurrences && kind == ObjectKind::Tree).then(Vec::new);
+                            (target, child_depth, path)
+                        }),
+                );
+            }
+            if edges > super::push::MAX_TRANSFER_EDGES {
+                return Err(Error::Protocol("transfer pack exceeds object link limit"));
+            }
+            if first_visit {
+                if let Some(tag_ids) = annotated.remove(&oid) {
+                    todo.extend(tag_ids.into_iter().map(|id| (id, 0, None)));
+                }
+                let key = ObjectId::from(oid);
+                selected.insert(key);
+                if selected.len() < 32 && object.data.len() <= 1024 * 1024 {
+                    prefetched.insert(key, object);
+                } else if !prefetched.is_empty() {
+                    prefetched.clear();
+                    prefetched.shrink_to_fit();
+                }
+            }
+        }
+        let ids: BTreeSet<Oid> = selected.into_iter().map(ObjectId::oid).collect();
+        if ids.len() > store::pack::MAX_PACK_OBJECTS {
+            return Err(Error::Protocol("transfer pack exceeds object count limit"));
+        }
+        let tree_snapshot =
+            matches!(filter, Filter::BlobNone) && !boundaries.is_empty() && known.is_empty();
+        Ok(Self {
+            reader,
+            ids,
+            blobs: HashSet::new(),
+            prefetched,
+            hash,
+            ofs_delta,
+            no_deltas: tree_snapshot,
+        })
     }
 
     pub(super) fn write(
         self,
-        out: &mut impl Write,
+        out: &mut (impl Write + ?Sized),
         cancel: &Cancellation,
     ) -> Result<(Oid, store::pack::write::Entries), Error> {
         self.encode(out, cancel, false)
@@ -465,7 +659,7 @@ impl SelectedPack {
 
     fn encode(
         self,
-        out: &mut impl Write,
+        out: &mut (impl Write + ?Sized),
         cancel: &Cancellation,
         quarantine: bool,
     ) -> Result<(Oid, store::pack::write::Entries), Error> {
@@ -474,16 +668,18 @@ impl SelectedPack {
             mut reader,
             ids,
             blobs,
+            mut prefetched,
             hash,
             ofs_delta,
+            no_deltas,
         } = self;
-        let sink = std::io::BufWriter::with_capacity(64 * 1024, out);
+        let sink = std::io::BufWriter::with_capacity(256 * 1024, out);
         let stream = PackStream::start(sink, hash, ids.len())?;
         let mut writer = PackWriter::new(stream, wire::MAX_STREAM_PACK - hash.byte_len() as u64);
-        if !ofs_delta {
+        if !ofs_delta || no_deltas {
             writer = writer.without_deltas();
         }
-        let mut remaining = wire::MAX_STREAM_PACK;
+        let mut remaining = store::pack::MAX_INFLATED_STREAM_PACK;
         let mut account = |id, object: &store::odb::Object| {
             cancel.check()?;
             if object.kind != ObjectKind::Blob && blobs.contains(&ObjectId::from(id)) {
@@ -496,11 +692,16 @@ impl SelectedPack {
         };
         let reused = if quarantine && ofs_delta {
             reader.stage_selected(&ids, &mut writer, || cancel.check())?
-        } else {
+        } else if prefetched.is_empty() {
             reader.reuse_selected(&ids, &mut writer, ofs_delta, &mut account)?
+        } else {
+            BTreeSet::new()
         };
         for &id in ids.difference(&reused) {
-            let object = reader.read(id)?;
+            let object = match prefetched.remove(&ObjectId::from(id)) {
+                Some(object) => object,
+                None => reader.read(id)?,
+            };
             account(id, &object)?;
             writer.add(id, object)?;
         }
@@ -536,7 +737,11 @@ pub(super) fn list_with_peels(
         symref_target: branch,
         peeled: None,
     }];
-    for (reference, symref_target) in repo.inner.query_refs_with_targets(|_| true, false)? {
+    let queried = repo.inner.query_refs_with_targets(|_| true, false)?;
+    if queried.len() >= 64 {
+        reader.expect_long_walk();
+    }
+    for (reference, symref_target) in queried {
         cancel.check()?;
         if refs.len() >= wire::MAX_REFS {
             return Err(Error::Protocol(
@@ -550,6 +755,13 @@ pub(super) fn list_with_peels(
                 && let Some(id) = reference.peeled
             {
                 Some(id.into())
+            } else if matches!(peels, Peels::CloneHints)
+                && matches!(
+                    reader.packed_kind(reference.oid)?,
+                    Some(ObjectKind::Commit | ObjectKind::Tree | ObjectKind::Blob)
+                )
+            {
+                None
             } else {
                 super::fetch_pack::bump_tag_peels();
                 let (id, _) = reader.peel(reference.oid, None)?;

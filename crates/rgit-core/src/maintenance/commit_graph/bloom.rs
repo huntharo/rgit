@@ -1,5 +1,6 @@
 //! First-parent changed paths in graph row order (gitformat-commit-graph).
-//! Version 2 hashes raw path bytes as unsigned MurmurHash3 x86_32 input.
+//! Version 1 hashes path bytes with signed-byte sign-extension (Git default);
+//! version 2 hashes raw path bytes as unsigned MurmurHash3 x86_32 input.
 use rgit_kernel::{
     KernelError,
     commit_graph::Commit,
@@ -27,15 +28,54 @@ const MAX_DIRS: usize = 1 << 18;
 /// Decoded versions of the current directory held by one reader.
 const TREE_CACHE: usize = 32 * 1024 * 1024;
 
+/// Hash `path` with the requested commit-graph Bloom filter version (1 or 2).
+/// For pure-ASCII paths both versions agree identically, so v1 shares the fast
+/// unsigned path unless a byte has its high bit set.
+fn bloom_hashes_version(path: &[u8], version: u32) -> (u32, u32) {
+    if version == 2 || path.is_ascii() {
+        return bloom_hashes(path);
+    }
+    (murmur_v1(path, 0x293a_e76f), murmur_v1(path, 0x7e64_6e2c))
+}
+
+fn murmur_v1(path: &[u8], mut hash: u32) -> u32 {
+    let mix = |k: u32| {
+        k.wrapping_mul(0xcc9e_2d51)
+            .rotate_left(15)
+            .wrapping_mul(0x1b87_3593)
+    };
+    let (words, tail) = path.as_chunks::<4>();
+    for &[b0, b1, b2, b3] in words {
+        let word = (b0 as i8 as i32 as u32)
+            | (b1 as i8 as i32 as u32).wrapping_shl(8)
+            | (b2 as i8 as i32 as u32).wrapping_shl(16)
+            | (b3 as i8 as i32 as u32).wrapping_shl(24);
+        hash ^= mix(word);
+        hash = hash
+            .rotate_left(13)
+            .wrapping_mul(5)
+            .wrapping_add(0xe654_6b64);
+    }
+    let mut last = 0u32;
+    for &byte in tail.iter().rev() {
+        last = last.wrapping_shl(8) ^ (byte as i8 as i32 as u32);
+    }
+    hash ^= mix(last) ^ path.len() as u32;
+    hash = (hash ^ (hash >> 16)).wrapping_mul(0x85eb_ca6b);
+    hash = (hash ^ (hash >> 13)).wrapping_mul(0xc2b2_ae35);
+    hash ^ (hash >> 16)
+}
+
 pub(super) fn build(
     repo: &Repository,
     base: &Graph,
     commits: &[Commit],
     prior: Option<(&Graph, &[u8], &[u8])>,
+    version: u32,
 ) -> Result<BloomChunks, Error> {
     let mut index = Vec::with_capacity(commits.len() * 4);
     let mut data = Vec::new();
-    for value in [2u32, HASHES, BITS] {
+    for value in [version, HASHES, BITS] {
         data.extend_from_slice(&value.to_be_bytes());
     }
     let prior = prior.filter(|(_, _, bytes)| bytes.starts_with(&data));
@@ -82,7 +122,7 @@ pub(super) fn build(
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let budget = AtomicUsize::new(remaining);
     let run = |walk: &mut BloomWalk, batch: &[Pair], result: &mut Vec<(usize, Vec<u8>)>| {
-        walk.batch(batch, &mut |i, filter| {
+        walk.batch(batch, version, &mut |i, filter| {
             budget
                 .try_update(Relaxed, Relaxed, |n| n.checked_sub(filter.len()))
                 .map_err(|_| crate::store::Error::Limit("commit-graph Bloom data"))?;
@@ -435,13 +475,14 @@ impl BloomWalk {
     fn batch(
         &mut self,
         pairs: &[Pair],
+        version: u32,
         emit: &mut impl FnMut(usize, Vec<u8>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let Some(keys) = self.compare(pairs)? else {
+        let Some(keys) = self.compare(pairs, version)? else {
             // Unusually wide commits. Keep fewer of them pending at once.
             let (left, right) = pairs.split_at(pairs.len() / 2);
-            self.batch(left, emit)?;
-            return self.batch(right, emit);
+            self.batch(left, version, emit)?;
+            return self.batch(right, version, emit);
         };
         for (&(row, _, _), keys) in pairs.iter().zip(keys) {
             emit(row, keys.filter())?;
@@ -451,7 +492,7 @@ impl BloomWalk {
 
     /// Changed paths of each commit, or `None` if several commits together
     /// have too many directories to hold.
-    fn compare(&mut self, pairs: &[Pair]) -> Result<Option<Vec<Keys>>, Error> {
+    fn compare(&mut self, pairs: &[Pair], version: u32) -> Result<Option<Vec<Keys>>, Error> {
         let mut batch = Batch::default();
         batch.keys.resize_with(pairs.len(), Keys::default);
         batch.dirs.push(Dir {
@@ -477,7 +518,7 @@ impl BloomWalk {
                     continue;
                 }
                 let (left, right) = self.pair(&job, &last)?;
-                batch.directory(&mut path, &job, &left, &right, &mut below)?;
+                batch.directory(&mut path, &job, &left, &right, version, &mut below)?;
                 if batch.dirs.len() > MAX_DIRS && pairs.len() > 1 {
                     return Ok(None);
                 }
@@ -504,6 +545,7 @@ impl Batch {
         job: &Job,
         left: &Tree,
         right: &Tree,
+        version: u32,
         below: &mut HashMap<Vec<u8>, Vec<Job>>,
     ) -> Result<(), Error> {
         let hash = job
@@ -549,7 +591,7 @@ impl Batch {
             if !native_component_ok(entry.name) {
                 validate_path(path)?;
             }
-            let key = bloom_hashes(path);
+            let key = bloom_hashes_version(path, version);
             path.truncate(prefix);
             if entry.mode == TreeMode::Tree {
                 let dir = u32::try_from(self.dirs.len())

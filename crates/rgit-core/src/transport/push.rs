@@ -2877,7 +2877,7 @@ pub(super) fn have_closure_for_wants<D: std::borrow::Borrow<crate::store::odb::O
         }
     }
 
-    const MAX_TREE_DIFF_PAIRS: usize = 262_144;
+    const MAX_TREE_DIFF_PAIRS: usize = 1_048_576;
     let mut diff_seen: BTreeSet<(Oid, Oid)> = BTreeSet::new();
     let mut tree_pairs_diffed = 0usize;
     while let Some((new_t, old_t)) = diff_queue.pop() {
@@ -2947,6 +2947,9 @@ pub(super) fn have_closure_for_wants<D: std::borrow::Borrow<crate::store::odb::O
 
     Ok(excluded)
 }
+
+/// Edge budget for streaming/filtered transfer walks (accommodates full Linux-scale histories).
+pub(super) const MAX_TRANSFER_EDGES: usize = crate::store::pack::MAX_PACK_OBJECTS * 16;
 
 pub(super) fn build_pack(
     repo: &Repository,
@@ -3056,7 +3059,7 @@ pub(super) fn build_pack(
             continue;
         }
         let path = path.unwrap_or_default();
-        if visited.len() > 262_144 {
+        if visited.len() > crate::store::pack::MAX_PACK_OBJECTS {
             return Err(Error::Protocol("transfer pack exceeds object count limit"));
         }
         if selection.filter.is_some() {
@@ -3146,7 +3149,7 @@ pub(super) fn build_pack(
                         }),
                 );
             }
-            if edges > 4_000_000 {
+            if edges > MAX_TRANSFER_EDGES {
                 return Err(Error::Protocol("transfer pack exceeds object link limit"));
             }
         }

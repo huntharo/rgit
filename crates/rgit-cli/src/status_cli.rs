@@ -72,6 +72,105 @@ struct StatusChanges {
     ignore_submodules: Option<String>,
 }
 
+impl StatusArgs {
+    /// Zero-Clap fast parser for common `status` invocations. Returns `None`
+    /// on any flag it does not explicitly handle so Clap remains authoritative.
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<Self> {
+        let mut args = Self::default();
+        let mut iter = rest.iter().peekable();
+        let mut literal = false;
+        while let Some(arg) = iter.next() {
+            if literal {
+                args.pathspec.push(arg.clone());
+                continue;
+            }
+            let s = arg.to_str()?;
+            if s == "--" {
+                literal = true;
+                continue;
+            }
+            if s.is_empty() || s == "-" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                args.pathspec.push(arg.clone());
+                continue;
+            }
+            match s {
+                "--porcelain" | "--porcelain=v1" | "--porcelain=1" => {
+                    args.output.porcelain = Some("v1".to_owned());
+                }
+                "--porcelain=v2" | "--porcelain=2" => {
+                    args.output.porcelain = Some("v2".to_owned());
+                }
+                "-s" | "--short" => {
+                    args.output.short = true;
+                    args.output.long = false;
+                }
+                "--long" => {
+                    args.output.long = true;
+                    args.output.short = false;
+                }
+                "-b" | "--branch" => {
+                    args.output.branch = true;
+                    args.output.no_branch = false;
+                }
+                "--no-branch" => {
+                    args.output.no_branch = true;
+                    args.output.branch = false;
+                }
+                "-z" => args.output.nul = true,
+                "-u" | "--untracked-files" => {
+                    if iter
+                        .peek()
+                        .is_some_and(|next| next.to_str().is_none_or(|n| !n.starts_with('-')))
+                    {
+                        return None;
+                    }
+                    args.changes.untracked_files = Some("all".to_owned());
+                }
+                "-uall" | "--untracked-files=all" => {
+                    args.changes.untracked_files = Some("all".to_owned());
+                }
+                "-uno" | "--untracked-files=no" => {
+                    args.changes.untracked_files = Some("no".to_owned());
+                }
+                "-unormal" | "--untracked-files=normal" => {
+                    args.changes.untracked_files = Some("normal".to_owned());
+                }
+                "--ignored" | "--ignored=traditional" => {
+                    args.output.ignored = Some("traditional".to_owned());
+                }
+                "--ignored=matching" => {
+                    args.output.ignored = Some("matching".to_owned());
+                }
+                "--ignored=no" => {
+                    args.output.ignored = Some("no".to_owned());
+                }
+                "--no-renames" => {
+                    args.changes.no_renames = true;
+                    args.changes.renames = false;
+                    args.changes.find_renames = None;
+                }
+                "--renames" => {
+                    args.changes.renames = true;
+                    args.changes.no_renames = false;
+                }
+                "--ahead-behind" => {
+                    args.changes.ahead_behind = true;
+                    args.changes.no_ahead_behind = false;
+                }
+                "--no-ahead-behind" => {
+                    args.changes.no_ahead_behind = true;
+                    args.changes.ahead_behind = false;
+                }
+                _ => return None,
+            }
+        }
+        Some(args)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
     Long,

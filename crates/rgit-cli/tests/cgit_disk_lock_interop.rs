@@ -445,16 +445,32 @@ fn changed_path_filters_match_git() -> Result {
         assert_eq!(history, c(root, &["log", "--format=%H", "--", "nested"])?);
         // Force an independent encode, never let Git reuse rgit's filters.
         fs::remove_file(&path)?;
-        c(root, &["config", "commitGraph.changedPathsVersion", "2"])?;
         c(root, GRAPH)?;
         let control = checked(&path, b"CGPH", hash)?;
         assert_eq!(
             graph_chunk(&native, b"BIDX")?,
             graph_chunk(&control, b"BIDX")?
         );
-        let expected = graph_chunk(&control, b"BDAT")?;
+        assert_eq!(
+            graph_chunk(&native, b"BDAT")?,
+            graph_chunk(&control, b"BDAT")?
+        );
+        // Also check explicit v2 parity when commitGraph.changedPathsVersion=2.
+        c(root, &["config", "commitGraph.changedPathsVersion", "2"])?;
+        fs::remove_file(&path)?;
+        rust(root, GRAPH)?;
+        let native_v2 = checked(&path, b"CGPH", hash)?;
+        c(root, &["commit-graph", "verify"])?;
+        fs::remove_file(&path)?;
+        c(root, GRAPH)?;
+        let control_v2 = checked(&path, b"CGPH", hash)?;
+        assert_eq!(
+            graph_chunk(&native_v2, b"BIDX")?,
+            graph_chunk(&control_v2, b"BIDX")?
+        );
+        let expected = graph_chunk(&control_v2, b"BDAT")?;
         if expected[..4] == 2u32.to_be_bytes() {
-            assert_eq!(graph_chunk(&native, b"BDAT")?, expected);
+            assert_eq!(graph_chunk(&native_v2, b"BDAT")?, expected);
         } else {
             eprintln!("SKIP BDAT byte comparison: Git wrote v1 filters");
         }

@@ -2080,8 +2080,19 @@ fn borrow_store(repo: &Repository, options: &Options) -> Result<Borrowed, Error>
         return Err(Error::Protocol("reference repository exceeds ref limit"));
     }
     let head = repo.inner.head_id()?;
+    let mut seen = std::collections::HashSet::with_capacity(names.len() + 1);
+    if names.len() >= 64 {
+        reader.expect_long_walk();
+    }
     for oid in head.into_iter().chain(names.into_iter().map(|r| r.oid)) {
+        if !seen.insert(ObjectId::from(oid)) {
+            continue;
+        }
         options.cancellation.check()?;
+        if reader.packed_kind(oid)? == Some(rgit_kernel::oid::ObjectKind::Commit) {
+            tips.insert(oid);
+            continue;
+        }
         let (peeled, object) = reader.peel(oid, None)?;
         if object.kind == rgit_kernel::oid::ObjectKind::Commit {
             tips.insert(peeled);
@@ -2313,7 +2324,49 @@ pub fn clone_with_mode(
             borrowed.push(borrow_store(source, options)?);
         }
     }
+    let source_objects = if let Peer::Local(source, _) = &peer {
+        source
+            .inner
+            .common_dir()
+            .join("objects")
+            .canonicalize()
+            .ok()
+    } else {
+        None
+    };
     for reference in clone.references {
+        let same_as_source =
+            if let (Peer::Local(source, _), Some(src_objs)) = (&peer, &source_objects) {
+                let ref_path = options.directory.as_deref().map_or_else(
+                    || reference.path.to_path_buf(),
+                    |base| base.join(reference.path),
+                );
+                let candidate = [ref_path.join("objects"), ref_path.join(".git/objects")]
+                    .into_iter()
+                    .find_map(|p| p.canonicalize().ok());
+                if candidate.as_deref() == Some(src_objs.as_path())
+                    && shallow::read(source, source.inner.shared())?.is_empty()
+                {
+                    let mut tips = BTreeSet::new();
+                    for r in &announced.refs {
+                        if let Some(id) = r.peeled.or(r.id) {
+                            tips.insert(id.oid());
+                        }
+                    }
+                    borrowed.push(Borrowed {
+                        objects: src_objs.clone(),
+                        tips,
+                    });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+        if same_as_source {
+            continue;
+        }
         match open_reference(reference, announced.object_format, options) {
             Ok(opened) => borrowed.push(opened),
             Err(_) if !reference.required => {}
@@ -2778,6 +2831,70 @@ impl Publication<'_> {
             private_files,
             cancel,
         } = *self;
+        // A brand-new private files-backend clone has zero existing refs and no
+        // reflogs to append. Write multi-ref initial sets directly into one
+        // sorted `packed-refs` file (just as C Git's clone does), avoiding
+        // thousands of per-ref openat/mkdir/rename syscalls while preserving
+        // ADR-0003 pack-before-refs ordering and failpoints.
+        let packed_df_clean = || {
+            let names: BTreeSet<&[u8]> = updates.iter().map(|e| e.name.as_slice()).collect();
+            names.len() == updates.len()
+                && !updates.iter().any(|edit| {
+                    let bytes = edit.name.as_slice();
+                    bytes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &b)| b == b'/')
+                        .any(|(idx, _)| names.contains(&bytes[..idx]))
+                })
+        };
+        if private_files
+            && log.is_none()
+            && !protect_head
+            && updates.len() > 1
+            && repo.inner.shared().lstat(b"packed-refs")?.is_none()
+            && updates.iter().all(|edit| {
+                matches!(edit.action, RefAction::Set(_))
+                    && matches!(edit.expected, RefExpectation::MustNotExist)
+                    && edit.name.starts_with(b"refs/")
+                    && !crate::store::refs::is_per_worktree(&edit.name)
+                    && validate_refname(&edit.name).is_ok()
+            })
+            && packed_df_clean()
+        {
+            use crate::store::refs::{PACKED_REFS_LIMIT, REF_COUNT_LIMIT};
+            if updates.len() <= REF_COUNT_LIMIT {
+                let mut bytes = Vec::with_capacity(26 + updates.len().saturating_mul(80));
+                bytes.extend_from_slice(b"# pack-refs with: sorted\n");
+                let mut fits = true;
+                for edit in updates {
+                    cancel.check()?;
+                    let RefAction::Set(id) = edit.action else {
+                        unreachable!();
+                    };
+                    let hex = id.to_string();
+                    if bytes.len() + hex.len() + edit.name.len() + 2 > PACKED_REFS_LIMIT {
+                        fits = false;
+                        break;
+                    }
+                    bytes.extend_from_slice(hex.as_bytes());
+                    bytes.push(b' ');
+                    bytes.extend_from_slice(&edit.name);
+                    bytes.push(b'\n');
+                }
+                if fits {
+                    install()?;
+                    let mut lock = LockFile::acquire_at(
+                        repo.inner.shared(),
+                        b"packed-refs",
+                        crate::fsx::FsyncComponent::Reference,
+                    )?;
+                    lock.write_all(&bytes)?;
+                    lock.commit()?;
+                    return Ok(());
+                }
+            }
+        }
         let limit = (crate::fsx::descriptor_limit() / 4).clamp(1, 256);
         let split = if private_files {
             updates.len().min(limit)
@@ -2938,7 +3055,17 @@ fn receive(
                 wants: &wants,
                 ancestry: None,
             };
-            if super::quarantine::destination_complete(repo.object_hash(), &validation, cancel)? {
+            let complete = if reference_clone {
+                super::quarantine::reference_destination_complete(
+                    repo.object_hash(),
+                    root,
+                    &validation,
+                    cancel,
+                )?
+            } else {
+                super::quarantine::destination_complete(repo.object_hash(), &validation, cancel)?
+            };
+            if complete {
                 wants.clear();
             }
         }
@@ -3046,6 +3173,9 @@ fn receive(
                 None
             };
             let pruned = delta.is_some();
+            let mut scanned_pack: Option<
+                Result<crate::store::pack::ScannedPack, crate::store::Error>,
+            > = None;
             let fetched = if let Some(delta) = delta {
                 plan.haves.extend(delta.common_commits());
                 super::local::FetchedPack {
@@ -3053,6 +3183,31 @@ fn receive(
                     negotiated: None,
                     index: Some(delta.write(&mut file, cancel)?),
                 }
+            } else if matches!(peer, Peer::Network(..)) {
+                let req = FetchRequest {
+                    named: &plan.refs,
+                    hash,
+                    wants: &wants,
+                    previous: &available,
+                    depth: plan.depth,
+                    filter: plan.filter.map(|(filter, _)| filter),
+                    haves: &plan.haves,
+                };
+                let (fetched, scanned) =
+                    cancel.finish(crate::store::pack::stream_and_scan_pack(
+                        &mut file,
+                        hash,
+                        || {
+                            if cancel.is_cancelled() {
+                                Err(std::io::Error::other("Git transport cancelled"))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        |sink| peer.fetch(&req, &plan.optional_tags, sink),
+                    ))?;
+                scanned_pack = Some(scanned);
+                fetched
             } else {
                 cancel.finish(peer.fetch(
                     &FetchRequest {
@@ -3103,13 +3258,15 @@ fn receive(
                 wants: &wants,
                 ancestry: Some(&ancestry),
             };
-            let validated = match fetched.index {
-                Some(index) => quarantine
+            let validated = match (fetched.index, scanned_pack) {
+                (Some(index), _) => quarantine
                     .validate_indexed_with_fsck(hash, index, validation, cancel, false, plan.fsck)
                     .and_then(|staged| {
                         staged.ok_or(Error::Protocol("locally generated pack was not staged"))
                     }),
-                None => quarantine.validate_with_fsck(hash, validation, cancel, plan.fsck),
+                (None, Some(scanned)) => quarantine
+                    .validate_scanned_with_fsck(hash, scanned, validation, cancel, plan.fsck),
+                (None, None) => quarantine.validate_with_fsck(hash, validation, cancel, plan.fsck),
             };
             match cancel.finish(validated) {
                 // A reference clone can have the advertised commit but

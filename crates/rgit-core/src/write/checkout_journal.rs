@@ -82,13 +82,13 @@ pub(super) fn save(
         }
     }
     let original = snapshot.bytes();
-    let index = next_index
+    let index_pair = next_index
         .or(original)
-        .map(|next| (original.map(<[u8]>::to_vec), next.to_vec()));
+        .map(|next| (original.unwrap_or_default(), next));
     let plan = PatchPlan {
         before,
         after,
-        index,
+        index: None,
         staged: Tree::new(),
         blobs: Default::default(),
         private_images,
@@ -121,9 +121,24 @@ pub(super) fn save(
     } else {
         data.push(0);
     }
-    data.extend_from_slice(&plan.encode()?);
+    let plan_head = plan.encode()?;
     drop(plan);
-    if data.len() > JOURNAL_LIMIT {
+    data.extend_from_slice(&plan_head);
+    let total_len = if let Some((old_idx, new_idx)) = index_pair {
+        if let Some(flag) = data.last_mut() {
+            *flag = 1;
+        }
+        let _ = u32::try_from(old_idx.len()).map_err(boxed)?;
+        let _ = u32::try_from(new_idx.len()).map_err(boxed)?;
+        data.len()
+            .saturating_add(4)
+            .saturating_add(old_idx.len())
+            .saturating_add(4)
+            .saturating_add(new_idx.len())
+    } else {
+        data.len()
+    };
+    if total_len > JOURNAL_LIMIT {
         return Err(WorkflowError::Limit("checkout recovery journal").into());
     }
     let mut lock = LockFile::private(&repo.git, STATE, crate::fsx::FsyncComponent::Index)?;
@@ -134,10 +149,16 @@ pub(super) fn save(
         // A length-delimited v1 metadata section followed by authenticated
         // physical images. Never expose private filter output as loose blobs.
         lock.write_all(STREAM_HEADER)?;
-        lock.write_all(&(data.len() as u32).to_be_bytes())?;
+        lock.write_all(&(total_len as u32).to_be_bytes())?;
         lock.write_all(&(seen.len() as u64).to_be_bytes())?;
     }
     lock.write_all(&data)?;
+    if let Some((old_idx, new_idx)) = index_pair {
+        lock.write_all(&(old_idx.len() as u32).to_be_bytes())?;
+        lock.write_all(old_idx)?;
+        lock.write_all(&(new_idx.len() as u32).to_be_bytes())?;
+        lock.write_all(new_idx)?;
+    }
     if private_images {
         for id in seen {
             let bytes = private.read(id)?;

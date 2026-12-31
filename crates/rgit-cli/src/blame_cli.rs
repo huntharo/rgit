@@ -315,34 +315,26 @@ fn blame_inner(
         no_textconv: args.targets.no_textconv,
         ..BlameOptions::default()
     };
-    // An empty name, from either source,
-    // forgets every file named before it.
+    // Configured lists come first, followed by command-line files. An empty
+    // name or `--no-ignore-revs-file` forgets every file named before it.
+    // Match Git 2.56: never load `.git-blame-ignore-revs` unless configured
+    // via `blame.ignoreRevsFile` or passed via `--ignore-revs-file`.
     let top = repo.work_dir().unwrap_or(directory).to_path_buf();
-    let mut use_default = true;
     let mut files = Vec::new();
     for setting in settings.iter().filter(|setting| {
         config_stack::matches_key(&setting.entry, b"blame.ignorerevsfile").unwrap_or(false)
     }) {
         match setting.entry.value.as_deref() {
-            None | Some(b"") => {
-                use_default = false;
-                files.clear();
-            }
+            None | Some(b"") => files.clear(),
             Some(name) => files.push(top.join(native_path(name)?)),
         }
     }
     for name in &args.traversal.ignore_files.0 {
         if name.is_empty() {
-            use_default = false;
             files.clear();
         } else {
             files.push(directory.join(name));
         }
-    }
-    if use_default {
-        options
-            .ignore_revs
-            .extend(repo.blame_default_ignore_revs()?);
     }
     for file in files {
         let data = std::fs::read(&file).map_err(|error| {

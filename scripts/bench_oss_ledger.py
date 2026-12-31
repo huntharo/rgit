@@ -459,7 +459,135 @@ def snapshot(root, sha, binary):
     print("  ]\n}")
 
 
+def clone_shootout(repo: Path, out: Path, binary: str, git_bin: str = "/usr/bin/git") -> dict:
+    """Run a reproducible full-clone + first-checkout head-to-head shootout on `repo`."""
+    repo = repo.resolve()
+    out.mkdir(exist_ok=True, parents=True)
+    pack_dir = repo / ("objects/pack" if (repo / "objects/pack").is_dir() else ".git/objects/pack")
+    packs = sorted(pack_dir.glob("*.pack"))
+    if not packs:
+        raise ValueError(f"Expected at least one packfile in {pack_dir}")
+    pack = max(packs, key=lambda p: p.stat().st_size)
+
+    def prep_bare(tmp: Path) -> Path:
+        bare = tmp / "bare.git"
+        matrix.run_setup([git_bin, "init", "-q", "--bare", str(bare)])
+        return bare
+
+    rows = []
+    with tempfile.TemporaryDirectory() as scratch, matrix.LocalSmartHttpServer(git_bin, repo) as srv:
+        tmp = Path(scratch)
+        cases = [
+            matrix.BenchCase(
+                case_id="shootout_index_pack",
+                upstream="p5302",
+                subsystem="clone_shootout",
+                wave_tag="W19-P1",
+                description="index-pack --stdin (pack indexing phase)",
+                build_args=lambda b, d: [b, "-C", str(d), "index-pack", "--stdin"],
+                stdin_path=pack,
+                mutating=True,
+                prepare_trial=prep_bare,
+            ),
+            matrix.BenchCase(
+                case_id="shootout_clone_http_no_checkout",
+                upstream="p5600",
+                subsystem="clone_shootout",
+                wave_tag="W19-P1",
+                description="clone --no-checkout over Smart HTTP v2 (download + pack indexing)",
+                build_args=lambda b, d, u=srv.url: [b, "clone", "-q", "--no-checkout", u, str(d / "dst")],
+                mutating=True,
+                prepare_trial=lambda d: d,
+            ),
+            matrix.BenchCase(
+                case_id="shootout_clone_http_checkout",
+                upstream="p5600",
+                subsystem="clone_shootout",
+                wave_tag="W19-P1",
+                description="clone over Smart HTTP v2 (download + pack indexing + initial checkout)",
+                build_args=lambda b, d, u=srv.url: [b, "clone", "-q", u, str(d / "dst")],
+                mutating=True,
+                prepare_trial=lambda d: d,
+            ),
+            matrix.BenchCase(
+                case_id="shootout_clone_reference",
+                upstream="p5601",
+                subsystem="clone_shootout",
+                wave_tag="W19-P6",
+                description="clone --no-checkout --reference <repo> <repo>",
+                build_args=lambda b, d, s=repo: [
+                    b, "clone", "-q", "--no-checkout", "--reference", str(s), str(s), str(d / "dst"),
+                ],
+                mutating=True,
+                prepare_trial=lambda d: d,
+            ),
+            matrix.BenchCase(
+                case_id="shootout_clone_filter_tree0",
+                upstream="p5600",
+                subsystem="clone_shootout",
+                wave_tag="W19-A",
+                description="clone --no-checkout --filter=tree:0 file://<repo>",
+                build_args=lambda b, d, s=repo: [
+                    b, "clone", "-q", "--no-checkout", "--filter=tree:0", f"file://{s}", str(d / "dst"),
+                ],
+                mutating=True,
+                prepare_trial=lambda d: d,
+            ),
+        ]
+        log = out / "clone_shootout.jsonl"
+        if log.exists():
+            log.unlink()
+        for case in cases:
+            row = interleaved(
+                case,
+                fixture_name=repo.name,
+                fixture_dir=repo,
+                git_bin=git_bin,
+                rgit_bin=binary,
+                scratch_root=tmp,
+                timeout=1200,
+            )
+            rows.append(row)
+            with log.open("a") as f:
+                print(json.dumps(row), file=f)
+            print(
+                f"{case.case_id:34s} rgit={row['rgit']['wall_ms']:8.1f}ms ({row['rgit']['peak_rss_mib']:5.1f} MiB)  "
+                f"git={row['git']['wall_ms']:8.1f}ms ({row['git']['peak_rss_mib']:5.1f} MiB)  "
+                f"ratio={row['wall_ratio']:.2f}x  parity={row['parity']}",
+                flush=True,
+            )
+
+    by_id = {r["case_id"]: r for r in rows}
+    summary = {"repo": repo.name, "cases": rows}
+    if "shootout_clone_http_checkout" in by_id and "shootout_clone_http_no_checkout" in by_id:
+        co = by_id["shootout_clone_http_checkout"]
+        noco = by_id["shootout_clone_http_no_checkout"]
+        git_co_ms = max(0.0, co["git"]["wall_ms"] - noco["git"]["wall_ms"])
+        rgit_co_ms = max(0.0, co["rgit"]["wall_ms"] - noco["rgit"]["wall_ms"])
+        summary["derived_initial_checkout_ms"] = {
+            "git": round(git_co_ms, 3),
+            "rgit": round(rgit_co_ms, 3),
+            "ratio": round(rgit_co_ms / git_co_ms, 3) if git_co_ms > 0 else None,
+        }
+        print(
+            f"derived_initial_checkout_delta     rgit={rgit_co_ms:8.1f}ms  git={git_co_ms:8.1f}ms",
+            flush=True,
+        )
+    (out / "clone_shootout_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["clone-shootout"]:
+        sp = argparse.ArgumentParser()
+        sp.add_argument("--repo", type=Path, required=True)
+        sp.add_argument("--out", type=Path, required=True)
+        sp.add_argument("--rgit", type=Path, required=True)
+        sp.add_argument("--git", default="/usr/bin/git")
+        sargs = sp.parse_args(sys.argv[2:])
+        matrix.measure_command = measure
+        clone_shootout(sargs.repo, sargs.out, str(sargs.rgit.resolve()), sargs.git)
+        sys.exit(0)
     if sys.argv[1:2] == ["snapshot"]:
         if len(sys.argv) != 5:
             sys.exit("usage: bench_oss_ledger.py snapshot RESULTS SHA RGIT")

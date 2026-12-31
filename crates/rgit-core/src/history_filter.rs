@@ -2523,8 +2523,9 @@ impl Repository {
         if walk.first_parent && waits && tips.len() > 1 {
             return Ok(None);
         }
-        // A path sends the walk through many trees, whatever the count.
-        if options.follow || limited {
+        // Promote pack windows only for unbounded or large walks; small
+        // bounded pages avoid eagerly loading full pack indexes.
+        if (options.follow || limited) && walk.max_count.is_none_or(|n| n > 64) {
             changes.objects.expect_long_walk();
         }
         let positions: Vec<_> = tips.iter().map(|tip| tip.0).collect();
@@ -2539,6 +2540,7 @@ impl Repository {
                 first_parent: walk.first_parent,
                 since: options.filters.since,
                 use_bloom,
+                max_count: walk.max_count,
                 specs: limited.then_some(specs),
                 hash: self.object_hash(),
                 limits,
@@ -2642,8 +2644,9 @@ impl Repository {
                 walker.advance(pos, &[first])?;
                 continue;
             }
+            let bloom_hit = limited && use_bloom && !waits && !rewrite && !replayed;
             let raw_parents = raw_parents.to_vec();
-            let (show, following) = walker.decide(pos)?;
+            let (show, following) = walker.decide_with_bloom(pos, bloom_hit)?;
             let mut data = None;
             let mut selected = replayed
                 || show
@@ -2685,7 +2688,6 @@ impl Repository {
                             && use_bloom
                             && !walk.first_parent
                             && excludes.is_empty()
-                            && walk.max_count.is_none()
                             && options.filters.since.is_none()
                             && track.path(pos).as_ref() == options.paths[0]
                             && !presence.may_rename(
@@ -2693,6 +2695,11 @@ impl Repository {
                                 pos,
                                 &raw_parents[usize::from(untouched)..],
                                 &options.paths[0],
+                                if walk.max_count.is_some() {
+                                    256
+                                } else {
+                                    usize::MAX
+                                },
                             )?)
                 {
                     track.carry(pos, &raw_parents);

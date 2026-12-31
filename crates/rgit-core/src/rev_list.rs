@@ -793,8 +793,7 @@ impl QueryWalk {
         } else {
             crate::graph::ParentOverrides::shallow_only(repo.history_boundaries(&common, limits)?)
         };
-        let mut objects = InspectionObjects::new(repo, &common)?;
-        objects.expect_long_walk();
+        let objects = InspectionObjects::new(repo, &common)?;
         Ok(Self {
             objects,
             overrides,
@@ -820,7 +819,8 @@ impl QueryWalk {
     }
 
     pub(crate) fn node(&mut self, id: ObjectId) -> Result<&CommitNode, Error> {
-        let count = self.nodes.len() + self.rows;
+        let nodes_len = self.nodes.len();
+        let count = nodes_len + self.rows;
         Ok(match self.nodes.entry(id) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -829,6 +829,9 @@ impl QueryWalk {
                         resource: "commits",
                         limit: self.limits.max_commits,
                     });
+                }
+                if nodes_len == 64 {
+                    self.objects.expect_long_walk();
                 }
                 #[cfg(test)]
                 COMMITS_DECODED.with(|work| work.set(work.get() + 1));
@@ -2840,7 +2843,7 @@ impl Repository {
                 .is_none_or(|(_, needs_commit)| !needs_commit)
             && walk.overrides.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
-            && crate::replace::for_reads(&self.inner)?.is_empty()
+            && !walk.objects.has_replacements()
         {
             let objects = self.common_anchor()?.sub(b"objects")?;
             if filter.is_none()
@@ -2966,9 +2969,10 @@ impl Repository {
     ) -> Result<RevList, Error> {
         let limits = walk.limits;
         walk.missing = options.missing;
-        // On smaller graphs keep row validation and selection in the same
-        // pack session. Enter every row, including the negative endpoint,
-        // before trusting the chain in place of a separate HEAD~N peel.
+        // For `rev-list --first-parent HEAD~N..HEAD` on a commit-graph, verify
+        // HEAD once against its commit object, walk the `n` first-parent rows
+        // purely in the commit-graph (validating generations as we go), and
+        // check physical ODB coverage instead of inflating every commit object.
         if walk.graph.len() != 0
             && filter.is_none()
             && options.first_parent_listing()
@@ -2976,19 +2980,90 @@ impl Repository {
             && let [range] = revisions
             && let Some(n) = head_distance(range).filter(|&n| n <= limits.max_commits.min(256))
             && let Ok(tip) = walk.objects.head_commit(self)
+            && let Visit::Row(mut pos) = walk.enter(tip)?
         {
-            let mut id = tip;
+            let mut rows = Vec::with_capacity(n + 1);
+            let mut commits = Vec::with_capacity(n);
+            let mut reached = false;
+            let mut skip = options.skip;
+            let limit = options.max_count.unwrap_or(usize::MAX);
             for depth in 0..=n {
-                let Visit::Row(pos) = walk.enter(id)? else {
-                    break;
-                };
+                rows.push(pos);
                 if depth == n {
-                    return walk.first_parent_cut(tip, id, options);
+                    reached = true;
+                    break;
                 }
-                let Some(&first) = walk.graph.parents(pos).first() else {
+                walk.visit_row(pos)?;
+                let parents = walk.graph.parents(pos);
+                let count = parents.len();
+                let first = parents.first().copied();
+                if options.selects_parent_count(count) && commits.len() < limit {
+                    if skip > 0 {
+                        skip -= 1;
+                    } else {
+                        commits.push(ListedCommit {
+                            time: walk.graph.time(pos),
+                            id: walk.graph.id(pos).into(),
+                            side: Side::Right,
+                            equivalent: false,
+                        });
+                    }
+                }
+                let Some(next) = first else {
                     break;
                 };
-                id = walk.graph.id(first).into();
+                pos = next;
+            }
+            if reached {
+                let covered = if walk.graph.has_alternate() {
+                    let db = self.inner.object_database()?;
+                    walk.graph.covered(&db, &rows)?
+                } else {
+                    let mut check = rows[1..].to_vec();
+                    walk.graph.sort_by_id(&mut check);
+                    let mut all_present = true;
+                    for row in check {
+                        let id: ObjectId = walk.graph.id(row).into();
+                        if !walk.objects.contains_local(id)? {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                    all_present
+                };
+                if covered {
+                    if options.reverse {
+                        commits.reverse();
+                    }
+                    return Ok(RevList {
+                        commits,
+                        ..Default::default()
+                    });
+                }
+                return Err(Error::Other(Box::new(StaleGraph)));
+            }
+        } else if walk.graph.len() == 0
+            && filter.is_none()
+            && options.first_parent_listing()
+            && !options.include_parents
+            && let [range] = revisions
+            && let Some(n) = head_distance(range).filter(|&n| n <= limits.max_commits.min(256))
+            && let Ok(tip) = walk.objects.head_commit(self)
+        {
+            let mut pos = tip;
+            for depth in 0..=n {
+                if depth == n {
+                    if matches!(walk.objects.read(pos), Ok((ObjectKind::Commit, _))) {
+                        return walk.first_parent_cut(tip, pos, options);
+                    }
+                    break;
+                }
+                crate::store::bump_odb_frontier_visits();
+                let Ok(node) = walk.node(pos) else { break };
+                let Some(&first) = node.parents.first() else {
+                    break;
+                };
+                pos = first;
             }
         }
         let mut tips = Vec::new();
@@ -3340,14 +3415,18 @@ impl Repository {
                 .map(|t| walk.graph.position(t.id.oid()))
                 .collect::<Option<Vec<_>>>()
         {
-            self.ordered_prefix(
+            let (found, objects) = self.ordered_prefix(
                 &walk.graph,
                 &starts,
                 tip.side,
                 &explicit_exclusions,
                 options,
                 limits,
-            )?
+                walk.objects,
+                &db,
+            )?;
+            walk.objects = objects;
+            found
         } else {
             None
         };

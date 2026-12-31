@@ -40,6 +40,32 @@ pub(in crate::write) fn smudge_view(
     first_dirty
 }
 
+/// Overwrite the 36-byte stat fields (preserving mode at bytes 24..28) at
+/// `start` inside an encoded index buffer.
+pub(in crate::write) fn write_stat_at(
+    image: &mut [u8],
+    start: usize,
+    new: Stat,
+) -> Result<(), Error> {
+    let record = image
+        .get_mut(start..start + END)
+        .ok_or(Error::Injected("index record out of range"))?;
+    for (at, word) in [
+        (0, new.ctime.secs),
+        (4, new.ctime.nsecs),
+        (8, new.mtime.secs),
+        (12, new.mtime.nsecs),
+        (16, new.dev),
+        (20, new.ino),
+        (TAIL, new.uid),
+        (TAIL + 4, new.gid),
+        (TAIL + 8, new.size),
+    ] {
+        record[at..at + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    Ok(())
+}
+
 /// Replace the stat fields of selected rows in place. Every other byte,
 /// including all extensions, is preserved: none of them covers stat data.
 /// Returns `None` when nothing changes or the layout is not supported.
@@ -158,7 +184,23 @@ pub(in crate::write) struct Racy<'a> {
     // Darwin resolves a whole path without symlinks in one call, for less
     // than opening its directory.
     #[cfg(all(unix, not(target_os = "macos")))]
-    parents: Option<crate::fsx::DirCache<'a>>,
+    parents: Option<RacyDirs<'a>>,
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+enum RacyDirs<'a> {
+    Fast(crate::status::DirCache<'a>),
+    Strict(crate::fsx::DirCache<'a>),
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+impl RacyDirs<'_> {
+    fn lstat(&mut self, path: &[u8]) -> Result<Option<Meta>, Error> {
+        match self {
+            Self::Fast(cache) => cache.lstat(path),
+            Self::Strict(cache) => cache.lstat(path),
+        }
+    }
 }
 
 impl<'a> Racy<'a> {
@@ -184,7 +226,13 @@ impl<'a> Racy<'a> {
             hash,
             worktree,
             #[cfg(all(unix, not(target_os = "macos")))]
-            parents: worktree.map(|(wt, _)| crate::fsx::DirCache::new(wt)),
+            parents: worktree.map(|(wt, _)| {
+                if crate::write::object::failpoint_active() {
+                    RacyDirs::Strict(crate::fsx::DirCache::new(wt))
+                } else {
+                    RacyDirs::Fast(crate::status::DirCache::new(wt))
+                }
+            }),
         }
     }
 

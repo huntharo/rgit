@@ -1051,10 +1051,12 @@ As in Linux Git, `\d` and `\D` match literal letters (PWR-1160).
   Reads stay anchored to that store and check pack coverage for borrowed
   rows. Literal `log -S<string>` batches content comparisons and limits
   rename analysis to candidate changes.
-- As in Git 2.98, blame reads the default `.git-blame-ignore-revs` at the
-  worktree root (from HEAD in a bare repository). An empty ignore file
-  argument or `--no-ignore-revs-file` clears earlier lists, including the
-  default. A subsequent file starts a fresh list. An
+- As in Git 2.56.1, blame does not automatically load a root
+  `.git-blame-ignore-revs` file unless `blame.ignoreRevsFile` or
+  `--ignore-revs-file` is set; relative paths resolve from the worktree
+  root (or from `HEAD` in a bare repository). An empty ignore file
+  argument or `--no-ignore-revs-file` clears earlier lists. A subsequent
+  file starts a fresh list. An
   `[includeIf "hostname:<glob>"]` condition matches the OS hostname without
   consulting DNS or the `HOSTNAME` environment variable.
 - `clone --sparse` starts with root files in cone mode. After
@@ -3556,8 +3558,11 @@ another worktree's private refs; rgit retains them.
   graph converts it into the base layer. A non-split write replaces a
   chain with a single file. Layer files are published before the chain file;
   superseded files are removed afterwards. Results are byte-identical to C
-  Git for the same commits and options. For `--changed-paths` this needs
-  `commitGraph.changedPathsVersion=2` in C Git. The maintenance commit-graph task
+  Git for the same commits and options. For `--changed-paths`, `rgit`
+  honors `commitGraph.changedPathsVersion` (`-1` default preserves an
+  existing graph's Bloom version or defaults to v1, `1` writes v1, and `2`
+  writes v2), matching C Git byte-for-byte on both v1 and v2. The
+  maintenance commit-graph task
   writes a split chain; GC writes a single file. Verification checks every
   layer's layout, chain checksums and commit objects, including corrected
   dates and Bloom filter bounds. MIDX chains remain outside
