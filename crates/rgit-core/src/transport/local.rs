@@ -285,8 +285,9 @@ impl<'a> Peer<'a> {
                         )?
                     };
                     if let Some(selected) = selected {
-                        let (hash, entries) = selected.write(out, cancel)?;
-                        let index = store::pack::transfer::encode_index(hash, &entries)?;
+                        let (hash, entries) = selected.stage_local_fetch(out, cancel)?;
+                        let index =
+                            store::pack::transfer::encode_index_from_sorted(hash, &entries, None)?;
                         return Ok(FetchedPack {
                             boundaries,
                             negotiated: None,
@@ -324,9 +325,16 @@ impl<'a> Peer<'a> {
 /// object IDs and offsets in memory, and stream records directly to the
 /// quarantine file or upload response. Filtered and incremental walks
 /// without bitmap coverage still use the bounded negotiating encoder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EncodeMode {
+    Outgoing,
+    StagePush,
+}
+
 pub(super) struct SelectedPack {
+    objects: crate::fsx::Anchor,
     reader: ReadSession<store::odb::ObjectDatabase>,
-    ids: BTreeSet<Oid>,
+    ids: Vec<Oid>,
     blobs: HashSet<ObjectId>,
     prefetched: std::collections::HashMap<ObjectId, store::odb::Object>,
     hash: HashKind,
@@ -386,10 +394,12 @@ impl SelectedPack {
             None
         };
         let mut reader = ReadSession::new(db);
-        let mut ids = BTreeSet::new();
+        let mut ids = Vec::new();
         let mut blobs = HashSet::new();
         if let Some(rows) = bitmap {
             ids.extend(rows.into_iter().map(|(_, id)| id));
+            ids.sort_unstable();
+            ids.dedup();
         } else {
             let excluded = super::push::have_closure_for_wants(
                 &mut reader,
@@ -448,11 +458,13 @@ impl SelectedPack {
                 }
             }
             ids = seen.into_iter().map(ObjectId::oid).collect();
+            ids.sort_unstable();
         }
         if ids.len() > store::pack::MAX_PACK_OBJECTS {
             return Err(Error::Protocol("transfer pack exceeds object count limit"));
         }
         Ok(Some(Self {
+            objects: repo.inner.shared().sub(b"objects")?,
             reader,
             ids,
             blobs,
@@ -480,6 +492,126 @@ impl SelectedPack {
         let hash = repo.object_hash();
         let db = repo.inner.local_object_database()?;
         let mut reader = ReadSession::new(db);
+        if matches!(filter, Filter::TreeZero)
+            && known.is_empty()
+            && boundaries.is_empty()
+            && repo.config_bool("core.commitgraph")? != Some(false)
+            && let Ok(Some(graph)) = store::commit_graph::WalkGraph::open_listing(
+                &repo.inner.shared().sub(b"objects")?,
+                hash,
+                &[],
+                true,
+            )
+        {
+            graph.prepare_wide_walk();
+            let mut annotated = BTreeMap::<Oid, Vec<Oid>>::new();
+            let mut annotated_in_graph = std::collections::HashMap::<u32, Vec<Oid>>::new();
+            for tag in tags {
+                if let (Some(id), Some(target)) = (tag.id, tag.peeled) {
+                    if let Some(pos) = graph.position(target.oid()) {
+                        annotated_in_graph.entry(pos).or_default().push(id.oid());
+                    } else {
+                        annotated.entry(target.oid()).or_default().push(id.oid());
+                    }
+                }
+            }
+            let mut visited_bits = store::commit_graph::BitSet::with_bits(graph.len());
+            let mut pos_stack = Vec::new();
+            let mut non_graph_todo = Vec::new();
+            let mut extra_selected: HashSet<ObjectId> = HashSet::new();
+            let mut visited_extra: HashSet<ObjectId> = HashSet::new();
+            let mut graph_count = 0usize;
+            for &oid in wants {
+                if let Some(pos) = graph.position(oid) {
+                    if visited_bits.insert(pos) {
+                        graph_count += 1;
+                        pos_stack.push(pos);
+                    }
+                } else {
+                    non_graph_todo.push(oid);
+                }
+            }
+            let mut graph_ok = true;
+            while !pos_stack.is_empty() || !non_graph_todo.is_empty() {
+                while let Some(oid) = non_graph_todo.pop() {
+                    cancel.check()?;
+                    if !visited_extra.insert(ObjectId::from(oid)) {
+                        continue;
+                    }
+                    if graph_count + extra_selected.len() > store::pack::MAX_PACK_OBJECTS {
+                        return Err(Error::Protocol("transfer pack exceeds object count limit"));
+                    }
+                    let object = reader.read(oid)?;
+                    if !wants.contains(&oid) && filter.omits(object.kind, object.data.len()) {
+                        continue;
+                    }
+                    extra_selected.insert(ObjectId::from(oid));
+                    if let Some(tag_ids) = annotated.remove(&oid) {
+                        non_graph_todo.extend(tag_ids);
+                    }
+                    for (target, kind) in scoped_links(hash, oid, &object, boundaries)? {
+                        if !wants.contains(&target) && filter.omits_without_size(kind) {
+                            continue;
+                        }
+                        if kind == ObjectKind::Commit
+                            && let Some(pos) = graph.position(target)
+                        {
+                            if visited_bits.insert(pos) {
+                                graph_count += 1;
+                                pos_stack.push(pos);
+                            }
+                        } else {
+                            non_graph_todo.push(target);
+                        }
+                    }
+                }
+                while let Some(pos) = pos_stack.pop() {
+                    cancel.check()?;
+                    if graph_count + extra_selected.len() > store::pack::MAX_PACK_OBJECTS {
+                        return Err(Error::Protocol("transfer pack exceeds object count limit"));
+                    }
+                    if !annotated_in_graph.is_empty()
+                        && let Some(tag_ids) = annotated_in_graph.remove(&pos)
+                    {
+                        non_graph_todo.extend(tag_ids);
+                    }
+                    for &parent_pos in &*graph.parents(pos) {
+                        if visited_bits.insert(parent_pos) {
+                            graph_count += 1;
+                            pos_stack.push(parent_pos);
+                        }
+                    }
+                }
+            }
+            if graph.check_query().is_err() {
+                graph_ok = false;
+            }
+            if graph_ok {
+                let positions = visited_bits.set_positions();
+                let mut ids = Vec::with_capacity(positions.len() + extra_selected.len());
+                for pos in positions {
+                    ids.push(graph.id(pos));
+                }
+                for id in extra_selected {
+                    ids.push(id.oid());
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.len() > store::pack::MAX_PACK_OBJECTS {
+                    return Err(Error::Protocol("transfer pack exceeds object count limit"));
+                }
+                return Ok(Self {
+                    objects: repo.inner.shared().sub(b"objects")?,
+                    reader,
+                    ids,
+                    blobs: HashSet::new(),
+                    prefetched: std::collections::HashMap::new(),
+                    hash,
+                    ofs_delta,
+                    no_deltas: false,
+                });
+            }
+        }
         let rules = filter.sparse_rules(repo)?;
         let sparse = rules
             .as_ref()
@@ -623,13 +755,15 @@ impl SelectedPack {
                 }
             }
         }
-        let ids: BTreeSet<Oid> = selected.into_iter().map(ObjectId::oid).collect();
+        let mut ids: Vec<Oid> = selected.into_iter().map(ObjectId::oid).collect();
+        ids.sort_unstable();
         if ids.len() > store::pack::MAX_PACK_OBJECTS {
             return Err(Error::Protocol("transfer pack exceeds object count limit"));
         }
         let tree_snapshot =
             matches!(filter, Filter::BlobNone) && !boundaries.is_empty() && known.is_empty();
         Ok(Self {
+            objects: repo.inner.shared().sub(b"objects")?,
             reader,
             ids,
             blobs: HashSet::new(),
@@ -645,7 +779,7 @@ impl SelectedPack {
         out: &mut (impl Write + ?Sized),
         cancel: &Cancellation,
     ) -> Result<(Oid, store::pack::write::Entries), Error> {
-        self.encode(out, cancel, false)
+        self.encode(out, cancel, EncodeMode::Outgoing)
     }
 
     /// The bytes and generated index stay private until validate_indexed.
@@ -654,17 +788,82 @@ impl SelectedPack {
         file: &mut File,
         cancel: &Cancellation,
     ) -> Result<(Oid, store::pack::write::Entries), Error> {
-        self.encode(file, cancel, true)
+        self.encode(file, cancel, EncodeMode::StagePush)
+    }
+
+    /// Stage a local fetch directly into the receiver's private quarantine pack.
+    /// Quarantine validates every record's cryptographic hash and type in parallel
+    /// before publication, so raw compressed records can be copied across both
+    /// local and alternate packs without a redundant inflate+hash pass.
+    pub(super) fn stage_local_fetch(
+        self,
+        out: &mut (impl Write + ?Sized),
+        cancel: &Cancellation,
+    ) -> Result<(Oid, store::pack::write::SortedEntries), Error> {
+        use store::pack::{PackStream, write::PackWriter};
+        let Self {
+            objects,
+            mut reader,
+            ids,
+            blobs,
+            mut prefetched,
+            hash,
+            ofs_delta,
+            no_deltas,
+        } = self;
+        let sink = std::io::BufWriter::with_capacity(256 * 1024, out);
+        let stream = PackStream::start(sink, hash, ids.len())?;
+        let mut writer = PackWriter::new(stream, wire::MAX_STREAM_PACK - hash.byte_len() as u64);
+        if !ofs_delta || no_deltas {
+            writer = writer.without_deltas();
+        }
+        let mut remaining_inflated = store::pack::MAX_INFLATED_STREAM_PACK;
+        let mut account = |id, object: &store::odb::Object| {
+            cancel.check()?;
+            if object.kind != ObjectKind::Blob && blobs.contains(&ObjectId::from(id)) {
+                return Err(Error::Protocol("transfer expected a blob"));
+            }
+            remaining_inflated = remaining_inflated
+                .checked_sub(object.data.len() as u64)
+                .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
+            Ok::<_, Error>(())
+        };
+        let missed: Vec<Oid> = if !prefetched.is_empty() {
+            ids
+        } else if ofs_delta && !no_deltas && !reader.database().has_replacements() {
+            store::alternates::stage_selected_from_stores(
+                &objects,
+                hash,
+                &ids,
+                &mut writer,
+                || cancel.check(),
+            )?
+        } else {
+            let id_set: BTreeSet<Oid> = ids.iter().copied().collect();
+            let reused = reader.reuse_selected(&id_set, &mut writer, ofs_delta, &mut account)?;
+            ids.into_iter().filter(|id| !reused.contains(id)).collect()
+        };
+        for id in missed {
+            let object = match prefetched.remove(&ObjectId::from(id)) {
+                Some(object) => object,
+                None => reader.read(id)?,
+            };
+            account(id, &object)?;
+            writer.add(id, object)?;
+        }
+        let (stream, _, entries) = writer.finish_sorted()?;
+        Ok((stream.finish()?, entries))
     }
 
     fn encode(
         self,
         out: &mut (impl Write + ?Sized),
         cancel: &Cancellation,
-        quarantine: bool,
+        mode: EncodeMode,
     ) -> Result<(Oid, store::pack::write::Entries), Error> {
         use store::pack::{PackStream, write::PackWriter};
         let Self {
+            objects,
             mut reader,
             ids,
             blobs,
@@ -690,14 +889,16 @@ impl SelectedPack {
                 .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
             Ok::<_, Error>(())
         };
-        let reused = if quarantine && ofs_delta {
-            reader.stage_selected(&ids, &mut writer, || cancel.check())?
-        } else if prefetched.is_empty() {
-            reader.reuse_selected(&ids, &mut writer, ofs_delta, &mut account)?
-        } else {
+        let _ = objects;
+        let id_set: BTreeSet<Oid> = ids.into_iter().collect();
+        let reused = if !prefetched.is_empty() {
             BTreeSet::new()
+        } else if mode == EncodeMode::StagePush && ofs_delta && !no_deltas {
+            reader.stage_selected(&id_set, &mut writer, || cancel.check())?
+        } else {
+            reader.reuse_selected(&id_set, &mut writer, ofs_delta, &mut account)?
         };
-        for &id in ids.difference(&reused) {
+        for &id in id_set.difference(&reused) {
             let object = match prefetched.remove(&ObjectId::from(id)) {
                 Some(object) => object,
                 None => reader.read(id)?,
@@ -718,6 +919,9 @@ pub(super) enum Peels {
     Verify,
     Omit,
     CloneHints,
+    /// Return only already-parsed `packed-refs` peel hints with zero ODB I/O.
+    /// Callers must verify any peel they actually rely on against the ODB.
+    PackedHints,
 }
 
 /// Packed peels are selection hints only for a clone. The receiving
@@ -729,8 +933,8 @@ pub(super) fn list_with_peels(
     peels: Peels,
 ) -> Result<RemoteRefs, Error> {
     let (branch, head) = repo.inner.head_reference()?;
-    let db = repo.inner.local_object_database()?;
-    let mut reader = ReadSession::new(&db);
+    let mut reader: Option<ReadSession<store::odb::ObjectDatabase>> = None;
+    let mut odb_lookups = 0usize;
     let mut refs = vec![RemoteRef {
         name: b"HEAD".to_vec(),
         id: head.map(ObjectId::from),
@@ -738,9 +942,6 @@ pub(super) fn list_with_peels(
         peeled: None,
     }];
     let queried = repo.inner.query_refs_with_targets(|_| true, false)?;
-    if queried.len() >= 64 {
-        reader.expect_long_walk();
-    }
     for (reference, symref_target) in queried {
         cancel.check()?;
         if refs.len() >= wire::MAX_REFS {
@@ -751,21 +952,33 @@ pub(super) fn list_with_peels(
         let peeled = if reference.name.starts_with(b"refs/tags/") {
             if matches!(peels, Peels::Omit) {
                 None
+            } else if matches!(peels, Peels::PackedHints) {
+                reference.peeled.map(Into::into)
             } else if matches!(peels, Peels::CloneHints)
                 && let Some(id) = reference.peeled
             {
                 Some(id.into())
-            } else if matches!(peels, Peels::CloneHints)
-                && matches!(
-                    reader.packed_kind(reference.oid)?,
-                    Some(ObjectKind::Commit | ObjectKind::Tree | ObjectKind::Blob)
-                )
-            {
-                None
             } else {
-                super::fetch_pack::bump_tag_peels();
-                let (id, _) = reader.peel(reference.oid, None)?;
-                (id != reference.oid).then(|| id.into())
+                let session = match &mut reader {
+                    Some(session) => session,
+                    None => reader.insert(ReadSession::new(repo.inner.local_object_database()?)),
+                };
+                odb_lookups += 1;
+                if odb_lookups == 1024 {
+                    session.expect_long_walk();
+                }
+                if matches!(peels, Peels::CloneHints)
+                    && matches!(
+                        session.packed_kind(reference.oid)?,
+                        Some(ObjectKind::Commit | ObjectKind::Tree | ObjectKind::Blob)
+                    )
+                {
+                    None
+                } else {
+                    super::fetch_pack::bump_tag_peels();
+                    let (id, _) = session.peel(reference.oid, None)?;
+                    (id != reference.oid).then(|| id.into())
+                }
             }
         } else {
             None

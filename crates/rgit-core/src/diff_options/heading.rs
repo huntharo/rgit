@@ -139,6 +139,20 @@ pub(crate) struct Rule {
 }
 
 impl<'a> Headings<'a> {
+    #[cfg(unix)]
+    pub(crate) fn has_attr_tree_source(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| match &source.attr_tree {
+                AttrTreeState::Unresolved {
+                    explicit,
+                    configured,
+                } => explicit.is_some() || configured.is_some(),
+                AttrTreeState::Default => false,
+                AttrTreeState::Active(_) => true,
+            })
+    }
+
     /// Attributes come from `info/attributes`, `.gitattributes` files, and
     /// `core.attributesFile`. Without an active `--attr-source` /
     /// `GIT_ATTR_SOURCE` / `attr.tree`, worktree `.gitattributes` files are

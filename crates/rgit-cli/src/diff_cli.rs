@@ -24,6 +24,7 @@ use crate::{
 use rgit_core::diff_options::{WordDriver, WordSegment, word_segments_for};
 
 #[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct SimilarityArgs {
     /// Limit exhaustive rename detection (0 for unlimited).
@@ -303,6 +304,7 @@ pub(crate) fn merge_base(repo: &Repository, left: &BStr, right: &BStr) -> Result
 /// Repeated --diff-filter options accumulate. An empty argument alone
 /// leaves history selection (including empty commits) unchanged.
 #[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct DiffFilterArgs {
     #[arg(long, value_name = "FILTER")]
@@ -632,7 +634,8 @@ impl FastDiffArgs {
         let mut args = Self::default();
         let mut separator = false;
         let mut exclusive_used = false;
-        for arg in rest {
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
             if separator {
                 args.selection.paths.push(arg.clone());
                 continue;
@@ -660,6 +663,12 @@ impl FastDiffArgs {
                     }
                     args.summaries.stat = Some(String::new());
                 }
+                "--compact-summary" => {
+                    if exclusive_used {
+                        return None;
+                    }
+                    args.summaries.compact_summary = true;
+                }
                 "--numstat" => {
                     if exclusive_used {
                         return None;
@@ -681,6 +690,7 @@ impl FastDiffArgs {
                 "--name-only" => {
                     if exclusive_used
                         || args.summaries.stat.is_some()
+                        || args.summaries.compact_summary
                         || args.summaries.numstat
                         || args.summaries.shortstat
                         || args.summaries.summary
@@ -696,6 +706,7 @@ impl FastDiffArgs {
                 "--name-status" => {
                     if exclusive_used
                         || args.summaries.stat.is_some()
+                        || args.summaries.compact_summary
                         || args.summaries.numstat
                         || args.summaries.shortstat
                         || args.summaries.summary
@@ -736,7 +747,71 @@ impl FastDiffArgs {
                 "--exit-code" => args.output.exit_code = true,
                 "-z" => args.output.nul = true,
                 "--no-ext-diff" => args.drivers.no_ext_diff = true,
-                _ => return None,
+                "--histogram" => {
+                    args.content.histogram = true;
+                    args.content.patience = false;
+                    args.content.minimal = false;
+                    args.content.diff_algorithm = None;
+                }
+                "--patience" => {
+                    args.content.patience = true;
+                    args.content.histogram = false;
+                    args.content.minimal = false;
+                    args.content.diff_algorithm = None;
+                }
+                "--minimal" => {
+                    args.content.minimal = true;
+                    args.content.histogram = false;
+                    args.content.patience = false;
+                    args.content.diff_algorithm = None;
+                }
+                "--diff-algorithm" => {
+                    let val = iter.next()?.to_str()?;
+                    args.content.diff_algorithm = Some(val.to_owned());
+                    args.content.histogram = false;
+                    args.content.patience = false;
+                    args.content.minimal = false;
+                }
+                "-w" | "--ignore-all-space" => args.content.ignore_all_space = true,
+                "-b" | "--ignore-space-change" => args.content.ignore_space_change = true,
+                "--ignore-blank-lines" => args.content.ignore_blank_lines = true,
+                "--ignore-space-at-eol" => args.content.ignore_space_at_eol = true,
+                "--ignore-cr-at-eol" => args.content.ignore_cr_at_eol = true,
+                "--full-index" => args.output.full_index = true,
+                "--no-abbrev" => {
+                    args.output.no_abbrev.no_abbrev = true;
+                    args.output.abbrev = None;
+                }
+                "--color-moved" => {
+                    args.output.color_moved = Some("default".to_owned());
+                    args.output.no_color_moved = false;
+                }
+                "--no-color-moved" => {
+                    args.output.no_color_moved = true;
+                    args.output.color_moved = None;
+                }
+                _ => {
+                    if let Some(val) = s.strip_prefix("--diff-algorithm=") {
+                        args.content.diff_algorithm = Some(val.to_owned());
+                        args.content.histogram = false;
+                        args.content.patience = false;
+                        args.content.minimal = false;
+                    } else if let Some(val) = s.strip_prefix("--color-moved=") {
+                        args.output.color_moved = Some(val.to_owned());
+                        args.output.no_color_moved = false;
+                    } else if let Some(val) = s.strip_prefix("--unified=") {
+                        args.content.unified = Some(val.parse::<usize>().ok()?);
+                    } else if let Some(val) = s.strip_prefix("-U")
+                        && !val.is_empty()
+                    {
+                        args.content.unified = Some(val.parse::<usize>().ok()?);
+                    } else {
+                        let val = s.strip_prefix("--abbrev=")?;
+                        let n = crate::history_cli::abbreviation(val).ok()?;
+                        args.output.abbrev = Some(n);
+                        args.output.no_abbrev.no_abbrev = false;
+                    }
+                }
             }
         }
         Some((args, separator))

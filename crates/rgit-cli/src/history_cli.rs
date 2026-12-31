@@ -24,7 +24,8 @@ pub enum HistoryCommand {
     Cherry(Box<CherryArgs>),
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct FilterArgs {
     #[arg(long, value_name = "PATTERN")]
     author: Vec<OsString>,
@@ -116,7 +117,8 @@ pub(crate) fn history_date(value: &str) -> Result<i64> {
 /// Graph selection options for `log`. Flattened beside `WalkArgs` and
 /// `ParentArgs`, not inside them, so clap's builder frames stay shallow on
 /// the 256 KiB parser stack.
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub struct GraphArgs {
     /// Include merges that brought a selected change from a later parent.
@@ -151,7 +153,8 @@ pub struct GraphArgs {
 /// Parent-count bounds shared by `log` and `rev-list`. The last of
 /// `--merges`, `--min-parents` and `--no-min-parents` wins, and likewise
 /// for the maximum.
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub struct ParentArgs {
     #[arg(long)]
@@ -230,7 +233,8 @@ impl GraphArgs {
 
 /// Revision options shared by the history commands and accepted by diff.
 /// An explicit negative count still requests a walk in show.
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct WalkLimits {
     #[arg(
@@ -246,7 +250,7 @@ pub(crate) struct WalkLimits {
         allow_negative_numbers = true,
         overrides_with = "skip"
     )]
-    skip: i32,
+    pub(crate) skip: i32,
 }
 
 impl WalkLimits {
@@ -267,26 +271,27 @@ pub(crate) fn abbreviation(value: &str) -> std::result::Result<usize, std::num::
         .map(|n| usize::try_from(n).unwrap_or(HashKind::Sha256.byte_len() * 2))
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct WalkArgs {
     #[arg(long)]
-    all: bool,
+    pub(crate) all: bool,
     #[arg(long)]
-    branches: bool,
+    pub(crate) branches: bool,
     #[arg(long)]
-    tags: bool,
+    pub(crate) tags: bool,
     #[arg(long)]
-    remotes: bool,
+    pub(crate) remotes: bool,
     #[arg(long)]
-    first_parent: bool,
+    pub(crate) first_parent: bool,
     #[arg(long, overrides_with_all = ["min_parents", "no_min_parents"])]
-    merges: bool,
+    pub(crate) merges: bool,
     #[arg(long, overrides_with_all = ["max_parents", "no_max_parents"])]
-    no_merges: bool,
+    pub(crate) no_merges: bool,
     #[command(flatten)]
-    limits: WalkLimits,
+    pub(crate) limits: WalkLimits,
     #[arg(long)]
-    reverse: bool,
+    pub(crate) reverse: bool,
 }
 
 impl WalkArgs {
@@ -317,7 +322,8 @@ impl WalkArgs {
 
 // Keep these groups as siblings. Nesting selectors under the other revision
 // arguments puts both generated clap builders on the 256 KiB stack at once.
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub struct RevList {
     #[command(flatten)]
@@ -341,6 +347,194 @@ pub struct RevList {
 }
 
 impl RevList {
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<(Self, bool)> {
+        let mut args = Self::default();
+        let mut separator = false;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            if separator {
+                args.existing.display.paths.push(arg.clone());
+                continue;
+            }
+            let s = arg.to_str()?;
+            if s == "--" {
+                separator = true;
+                continue;
+            }
+            if s.is_empty() || s == "-" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                let bytes = os_bytes(arg).ok()?;
+                args.existing.display.revisions.push(arg.clone());
+                args.inputs.push(bytes.to_vec());
+                continue;
+            }
+            if let Some(n) = s
+                .strip_prefix("--max-count=")
+                .or_else(|| s.strip_prefix("-n"))
+                && !n.is_empty()
+            {
+                args.existing.traversal.limits.max_count = Some(n.parse().ok()?);
+                continue;
+            }
+            if let Some(n) = s.strip_prefix("--skip=") {
+                args.existing.traversal.limits.skip = n.parse().ok()?;
+                continue;
+            }
+            if let Some(pat) = s.strip_prefix("--branches=") {
+                args.selectors.branches.push(OsString::from(pat));
+                let mut raw = b"--branches".to_vec();
+                if !pat.is_empty() {
+                    raw.push(b'=');
+                    raw.extend_from_slice(pat.as_bytes());
+                }
+                args.inputs.push(raw);
+                continue;
+            }
+            if let Some(pat) = s.strip_prefix("--tags=") {
+                args.selectors.tags.push(OsString::from(pat));
+                let mut raw = b"--tags".to_vec();
+                if !pat.is_empty() {
+                    raw.push(b'=');
+                    raw.extend_from_slice(pat.as_bytes());
+                }
+                args.inputs.push(raw);
+                continue;
+            }
+            if let Some(pat) = s.strip_prefix("--remotes=") {
+                args.selectors.remotes.push(OsString::from(pat));
+                let mut raw = b"--remotes".to_vec();
+                if !pat.is_empty() {
+                    raw.push(b'=');
+                    raw.extend_from_slice(pat.as_bytes());
+                }
+                args.inputs.push(raw);
+                continue;
+            }
+            match s {
+                "-n" | "--max-count" => {
+                    let val = iter.next()?.to_str()?;
+                    args.existing.traversal.limits.max_count = Some(val.parse().ok()?);
+                }
+                "--skip" => {
+                    let val = iter.next()?.to_str()?;
+                    args.existing.traversal.limits.skip = val.parse().ok()?;
+                }
+                "--count" => {
+                    if args.existing.display.count {
+                        return None;
+                    }
+                    args.existing.display.count = true;
+                }
+                "--first-parent" => {
+                    if args.existing.traversal.first_parent {
+                        return None;
+                    }
+                    args.existing.traversal.first_parent = true;
+                }
+                "--merges" => {
+                    if args.existing.traversal.merges {
+                        return None;
+                    }
+                    args.existing.traversal.merges = true;
+                }
+                "--no-merges" => {
+                    if args.existing.traversal.no_merges {
+                        return None;
+                    }
+                    args.existing.traversal.no_merges = true;
+                }
+                "--reverse" => {
+                    if args.existing.traversal.reverse {
+                        return None;
+                    }
+                    args.existing.traversal.reverse = true;
+                }
+                "--left-right" => {
+                    if args.existing.traversal.left_right {
+                        return None;
+                    }
+                    args.existing.traversal.left_right = true;
+                }
+                "--objects" => {
+                    if args.existing.display.objects {
+                        return None;
+                    }
+                    args.existing.display.objects = true;
+                }
+                "--no-object-names" => {
+                    if args.existing.display.no_object_names {
+                        return None;
+                    }
+                    args.existing.display.no_object_names = true;
+                }
+                "--use-bitmap-index" => {
+                    if args.existing.display.use_bitmap_index
+                        || args.existing.display.no_use_bitmap_index
+                    {
+                        return None;
+                    }
+                    args.existing.display.use_bitmap_index = true;
+                }
+                "--no-use-bitmap-index" => {
+                    if args.existing.display.no_use_bitmap_index
+                        || args.existing.display.use_bitmap_index
+                    {
+                        return None;
+                    }
+                    args.existing.display.no_use_bitmap_index = true;
+                }
+                "--topo-order" => {
+                    if args.order.topo_order {
+                        return None;
+                    }
+                    args.order.topo_order = true;
+                    args.order.date_order = false;
+                    args.order.author_date_order = false;
+                }
+                "--date-order" => {
+                    if args.order.date_order {
+                        return None;
+                    }
+                    args.order.date_order = true;
+                    args.order.topo_order = false;
+                    args.order.author_date_order = false;
+                }
+                "--author-date-order" => {
+                    if args.order.author_date_order {
+                        return None;
+                    }
+                    args.order.author_date_order = true;
+                    args.order.topo_order = false;
+                    args.order.date_order = false;
+                }
+                "--all" => {
+                    args.selectors.all.push(OsString::new());
+                    args.inputs.push(b"--all".to_vec());
+                }
+                "--branches" => {
+                    args.selectors.branches.push(OsString::new());
+                    args.inputs.push(b"--branches".to_vec());
+                }
+                "--tags" => {
+                    args.selectors.tags.push(OsString::new());
+                    args.inputs.push(b"--tags".to_vec());
+                }
+                "--remotes" => {
+                    args.selectors.remotes.push(OsString::new());
+                    args.inputs.push(b"--remotes".to_vec());
+                }
+                "--not" => {
+                    args.selectors.not.push(OsString::new());
+                    args.inputs.push(b"--not".to_vec());
+                }
+                _ => return None,
+            }
+        }
+        Some((args, separator))
+    }
+
     pub(crate) fn filters(&self) -> Result<Option<FilterOptions>> {
         self.filters
             .active()

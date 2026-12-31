@@ -55,9 +55,17 @@ pub(super) const fn compressed_limit_for_kind(kind: Kind) -> usize {
 const PACK_WINDOW_SIZE: usize = 1024 * 1024;
 /// Maximum resident windows per open pack (16 MiB bounded LRU cap).
 const PACK_WINDOW_MAX_COUNT: usize = 16;
-/// Packs at or below 8 MiB are buffered in a single whole-pack window so all
-/// records are served without extra file reads.
-const WHOLE_PACK_THRESHOLD: u64 = 8 * 1024 * 1024;
+/// Only tiny packs at or below 64 KiB are buffered in a single whole-pack
+/// window on open. Larger packs always use lazy bounded sliding windows so
+/// cold point reads never allocate or read megabytes of unused pack bytes.
+const WHOLE_PACK_THRESHOLD: u64 = 64 * 1024;
+/// Initial lazy window size for cold point / medium-pack reads (32 KiB).
+const LAZY_PACK_WINDOW_SIZE: usize = 32 * 1024;
+/// Escalated window size for sustained header or history walks (64 KiB).
+const SUSTAINED_PACK_WINDOW_SIZE: usize = 64 * 1024;
+/// Average record size floor above which large (> 8 MiB) unindexed-point packs
+/// immediately use 1 MiB windows instead of small lazy windows.
+const LARGE_OBJECT_AVG_BYTES: u64 = 16 * 1024;
 
 pub(super) fn read_at_file(file: &mut File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
     file_read_at(file, buf, offset)
@@ -658,54 +666,178 @@ pub(crate) fn count_index(
     {
         return Err(Error::Malformed("pack index layout"));
     }
-    // Only probe buckets for actual loose copies. Remove matches so an
-    // object duplicated in several packs is counted just once.
+    // Fast O(1) path: when there are no loose objects left to check for
+    // prune-packable duplicates, the 1,032-byte fanout header already gave us
+    // the exact `in-pack` count without touching the OID table.
     let original = loose.len();
-    // A dense loose set should cost one sequential pass over the names,
-    // not one binary search per loose object in every pack. The v1 stride
-    // includes the following offset, or four bytes of the trailer at EOF.
-    if original >= count.div_ceil(1024).max(32) {
-        let mut buffer = vec![0; STREAM_VERIFY_CHUNK];
-        let mut pos = 0;
-        while pos < count && !loose.is_empty() {
-            let rows = (count - pos).min(buffer.len() / stride);
-            let chunk = &mut buffer[..rows * stride];
-            file_read_exact_at(&mut file, chunk, (start + pos * stride) as u64)?;
-            for row in chunk.chunks_exact(stride) {
-                loose.remove(&crate::ObjectId::from(Oid::from_bytes(
-                    hash,
-                    &row[..width],
-                )?));
-            }
-            pos += rows;
-        }
-        return Ok((count, original - loose.len(), meta.len));
+    if original == 0 || count == 0 {
+        return Ok((count, 0, meta.len));
     }
-    let mut key = [0; 32];
+    let mut fanout_bounds = [0usize; 257];
+    for i in 0..256 {
+        fanout_bounds[i + 1] = word(fanout, i * 4)? as usize;
+    }
+    let mut sorted_loose: Vec<crate::ObjectId> = loose.iter().copied().collect();
+    sorted_loose.sort_unstable();
     let mut matches = Vec::new();
-    if loose.capacity() > original.saturating_mul(4) {
-        loose.shrink_to_fit();
-    }
-    for &id in loose.iter() {
-        let bucket = usize::from(id.as_bytes()[0]);
-        let mut low = if bucket == 0 {
-            0
-        } else {
-            word(fanout, (bucket - 1) * 4)? as usize
-        };
-        let mut high = word(fanout, bucket * 4)? as usize;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            file_read_exact_at(&mut file, &mut key[..width], (start + mid * stride) as u64)?;
-            match key[..width].cmp(id.as_bytes()) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => {
-                    matches.push(id);
-                    break;
+    let oid_pages = (count.saturating_mul(stride)).div_ceil(8192);
+    if original.saturating_mul(2) < oid_pages {
+        // Sparse/moderate loose set: sorted 8 KiB interpolation-windowed lookup.
+        // Reuses the active page across nearby loose OIDs and touches ~1 page per
+        // loose object instead of 12-20 tiny pread64s or scanning the whole .idx.
+        let win_rows = (8192 / stride).max(1);
+        let mut buf = vec![0u8; win_rows * stride];
+        let mut win_start = 0usize;
+        let mut win_len = 0usize;
+        let mut prev_bucket = usize::MAX;
+        let mut prev_row = 0usize;
+        for &id in &sorted_loose {
+            let bytes = id.as_bytes();
+            let bucket = usize::from(bytes[0]);
+            let (mut lo, mut hi) = (fanout_bounds[bucket], fanout_bounds[bucket + 1]);
+            if bucket == prev_bucket {
+                lo = lo.max(prev_row);
+            } else {
+                prev_bucket = bucket;
+            }
+            if lo >= hi {
+                continue;
+            }
+            let mut found = None;
+            if win_len > 0 {
+                let s = lo.max(win_start);
+                let e = hi.min(win_start + win_len);
+                if s < e {
+                    let first_k = &buf[(s - win_start) * stride..][..width];
+                    let last_k = &buf[(e - 1 - win_start) * stride..][..width];
+                    if bytes >= first_k && bytes <= last_k {
+                        let (mut l, mut r) = (s, e);
+                        while l < r {
+                            let mid = l + (r - l) / 2;
+                            if &buf[(mid - win_start) * stride..][..width] < bytes {
+                                l = mid + 1;
+                            } else {
+                                r = mid;
+                            }
+                        }
+                        if l < e && &buf[(l - win_start) * stride..][..width] == bytes {
+                            found = Some(l);
+                        } else {
+                            prev_row = l;
+                            continue;
+                        }
+                    } else if bytes < first_k {
+                        hi = s;
+                    } else {
+                        lo = e;
+                    }
                 }
             }
+            if found.is_none() && lo < hi {
+                let b_lo = fanout_bounds[bucket];
+                let b_hi = fanout_bounds[bucket + 1];
+                let frac = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]));
+                let est = (b_lo + (((b_hi - b_lo) as u64 * frac) >> 16) as usize).clamp(lo, hi - 1);
+                let mut probe = est;
+                loop {
+                    let half = win_rows / 2;
+                    let w_start = probe.saturating_sub(half).max(lo);
+                    let w_len = (hi - w_start).min(win_rows);
+                    let slice = &mut buf[..w_len * stride];
+                    file_read_exact_at(&mut file, slice, (start + w_start * stride) as u64)?;
+                    win_start = w_start;
+                    win_len = w_len;
+                    let first_k = &slice[..width];
+                    let last_k = &slice[(w_len - 1) * stride..][..width];
+                    if bytes < first_k {
+                        hi = w_start;
+                        if lo >= hi {
+                            break;
+                        }
+                        probe = lo + (hi - lo) / 2;
+                    } else if bytes > last_k {
+                        lo = w_start + w_len;
+                        if lo >= hi {
+                            break;
+                        }
+                        probe = lo + (hi - lo) / 2;
+                    } else {
+                        let (mut l, mut r) = (0usize, w_len);
+                        while l < r {
+                            let mid = l + (r - l) / 2;
+                            if &slice[mid * stride..][..width] < bytes {
+                                l = mid + 1;
+                            } else {
+                                r = mid;
+                            }
+                        }
+                        if l < w_len && &slice[l * stride..][..width] == bytes {
+                            found = Some(w_start + l);
+                        } else {
+                            prev_row = w_start + l;
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some(row) = found {
+                prev_row = row + 1;
+                matches.push(id);
+            }
         }
+    } else {
+        // Dense loose set: scan only buckets that contain loose candidates in
+        // 64 KiB sequential chunks and binary-search sorted candidates inside
+        // each chunk (zero per-row HashSet hashing).
+        let chunk_rows = (STREAM_VERIFY_CHUNK / stride).max(1);
+        let mut buffer = vec![0u8; chunk_rows * stride];
+        let mut li = 0usize;
+        while li < sorted_loose.len() {
+            let bucket = usize::from(sorted_loose[li].as_bytes()[0]);
+            let mut l_end = li + 1;
+            while l_end < sorted_loose.len()
+                && usize::from(sorted_loose[l_end].as_bytes()[0]) == bucket
+            {
+                l_end += 1;
+            }
+            let (b_lo, b_hi) = (fanout_bounds[bucket], fanout_bounds[bucket + 1]);
+            let mut pos = b_lo;
+            let mut cur = li;
+            while pos < b_hi && cur < l_end {
+                let rows = (b_hi - pos).min(chunk_rows);
+                let chunk = &mut buffer[..rows * stride];
+                file_read_exact_at(&mut file, chunk, (start + pos * stride) as u64)?;
+                let last_key = &chunk[(rows - 1) * stride..][..width];
+                let mut row_lo = 0usize;
+                while cur < l_end {
+                    let target = sorted_loose[cur].as_bytes();
+                    if target > last_key {
+                        break;
+                    }
+                    let (mut l, mut r) = (row_lo, rows);
+                    while l < r {
+                        let mid = l + (r - l) / 2;
+                        if &chunk[mid * stride..][..width] < target {
+                            l = mid + 1;
+                        } else {
+                            r = mid;
+                        }
+                    }
+                    if l < rows && &chunk[l * stride..][..width] == target {
+                        matches.push(sorted_loose[cur]);
+                        row_lo = l + 1;
+                    } else {
+                        row_lo = l;
+                    }
+                    cur += 1;
+                }
+                pos += rows;
+            }
+            li = l_end;
+        }
+    }
+    if loose.capacity() > original.saturating_mul(4) {
+        loose.shrink_to_fit();
     }
     for id in matches {
         loose.remove(&id);
@@ -1307,6 +1439,7 @@ struct PackWindowCache {
     by_offset: HashMap<u64, usize>,
     last_idx: usize,
     clock: u64,
+    header_reads: usize,
     shared: Option<Arc<SharedPackWindows>>,
 }
 
@@ -1316,8 +1449,11 @@ impl PackWindowCache {
     fn indexed(file_len: u64) -> Self {
         let mut cache = Self::new(file_len);
         if file_len <= 64 * 1024 * 1024 {
-            cache.window_size = 32 * 1024;
+            cache.window_size = LAZY_PACK_WINDOW_SIZE;
             cache.max_windows = 64;
+        } else {
+            cache.window_size = SUSTAINED_PACK_WINDOW_SIZE;
+            cache.max_windows = 128;
         }
         cache
     }
@@ -1332,6 +1468,7 @@ impl PackWindowCache {
             by_offset: HashMap::new(),
             last_idx: 0,
             clock: 0,
+            header_reads: 0,
             shared: None,
         }
     }
@@ -1352,6 +1489,7 @@ impl PackWindowCache {
             by_offset,
             last_idx: 0,
             clock: 1,
+            header_reads: 0,
             shared: None,
         }
     }
@@ -1372,6 +1510,7 @@ impl PackWindowCache {
             by_offset: HashMap::new(),
             last_idx: 0,
             clock: 0,
+            header_reads: 0,
             shared: None,
         }
     }
@@ -2013,10 +2152,24 @@ impl Pack {
                 ..PackWindowCache::new(meta.len)
             },
             None if point.is_some() => PackWindowCache {
-                window_size: 8 * 1024,
+                window_size: 16 * 1024,
+                max_windows: 32,
                 ..PackWindowCache::new(meta.len)
             },
             None if inspection && index.is_some() => PackWindowCache::indexed(meta.len),
+            // Medium packs (64 KiB ..= 8 MiB) or packs dominated by small objects
+            // start with bounded 32 KiB lazy windows so short commands never fault
+            // megabytes of pack data on first touch. Huge-blob packs (> 8 MiB with
+            // >= 16 KiB average record size) retain 1 MiB windows immediately.
+            None if meta.len <= 8 * 1024 * 1024
+                || (count > 0 && meta.len / (count as u64) < LARGE_OBJECT_AVG_BYTES) =>
+            {
+                PackWindowCache {
+                    window_size: LAZY_PACK_WINDOW_SIZE,
+                    max_windows: 64,
+                    ..PackWindowCache::new(meta.len)
+                }
+            }
             None => PackWindowCache::new(meta.len),
         };
         let mut pack = Self {
@@ -2071,18 +2224,59 @@ impl Pack {
     // Long histories revisit nearby delta bases. Retain larger positional
     // windows across commits and trees without reading whole huge packs.
     pub(super) fn history_reads(&mut self) {
-        if self.windows.window_size == 8 * 1024 {
+        if self.windows.file_len > WHOLE_PACK_THRESHOLD
+            && self.windows.window_size < SUSTAINED_PACK_WINDOW_SIZE
+        {
             if self.windows.windows.is_empty() {
-                self.windows.window_size = 32 * 1024;
+                self.windows.window_size = SUSTAINED_PACK_WINDOW_SIZE;
             }
-            self.windows.max_windows = 128;
+            self.windows.max_windows = self.windows.max_windows.max(256);
         }
     }
 
     pub(super) fn sequential_reads(&mut self) {
-        if self.windows.file_len > WHOLE_PACK_THRESHOLD {
+        if self.windows.file_len > WHOLE_PACK_THRESHOLD
+            && self.windows.window_size < PACK_WINDOW_SIZE
+        {
             self.windows = PackWindowCache::new(self.windows.file_len);
         }
+    }
+
+    /// Tune the window cache for an ascending-offset header batch based on the
+    /// average byte gap between requested records: dense passes stream in
+    /// reusable 256 KiB windows (1 MiB cap, zero page-fault storm), while sparse
+    /// passes over multi-GiB packs use 8 KiB windows to avoid read amplification.
+    pub(super) fn configure_header_batch(&mut self, avg_gap: u64) {
+        self.windows.header_reads = usize::MAX;
+        if self.windows.file_len <= self.windows.whole_pack_threshold {
+            return;
+        }
+        let (want_size, want_max) =
+            if self.windows.file_len <= 32 * 1024 * 1024 || avg_gap < 8 * 1024 {
+                (128 * 1024, 16)
+            } else {
+                (8 * 1024, 256)
+            };
+        if self.windows.window_size != want_size {
+            self.windows.clear_windows();
+            self.windows.window_size = want_size;
+            self.windows.max_windows = want_max;
+        } else if self.windows.max_windows < want_max {
+            self.windows.max_windows = want_max;
+        }
+    }
+
+    /// Worker reader for parallel header-only batch resolution on huge packs.
+    #[cfg(unix)]
+    pub(super) fn header_only_reader(&self, avg_gap: u64) -> Result<Self, Error> {
+        let (win_size, max_wins) = if avg_gap < 8 * 1024 {
+            (256 * 1024, 4)
+        } else {
+            (8 * 1024, 64)
+        };
+        let mut reader = self.private_window_reader(win_size, max_wins)?;
+        reader.windows.header_reads = usize::MAX;
+        Ok(reader)
     }
 
     /// Parallel readers share the verified file description, never reopen
@@ -2934,24 +3128,52 @@ impl Pack {
         Ok(())
     }
 
-    /// Read a scattered record without filling a large payload window. Even
-    /// a SHA-256 reference and two ten-byte integers fit in the first read.
+    /// Read a scattered record without filling a large payload window on
+    /// cold single-object probes, then engage the bounded sliding window cache
+    /// on sustained multi-header batches so nearby records and delta bases
+    /// share window fills without issuing one `pread64` per record.
     pub(super) fn header(
         &mut self,
         entry: Entry,
         stream: &mut Option<Inflate>,
     ) -> Result<RecordHeader, Error> {
         super::count_work(|w| w.pack_headers += 1);
+        self.windows.header_reads = self.windows.header_reads.saturating_add(1);
         let len = self.record_len(entry)?;
-        // Cover dynamic Huffman tables and both size varints without
-        // fetching a 1 MiB payload window for scattered header lookups.
-        let mut buf = [0; 512];
-        let n = len.min(buf.len() as u64) as usize;
+        let n = len.min(512) as usize;
+        if self.windows.header_reads > 8 {
+            if self.windows.file_len > self.windows.whole_pack_threshold
+                && self.windows.windows.is_empty()
+                && self.windows.window_size < SUSTAINED_PACK_WINDOW_SIZE
+            {
+                self.windows.window_size = SUSTAINED_PACK_WINDOW_SIZE;
+                self.windows.max_windows = self.windows.max_windows.max(256);
+            }
+            let slice = self.windows.slice_at(&mut self.file, entry.offset)?;
+            if slice.len() >= n {
+                if let Some(record) =
+                    try_header_from_slice(entry.offset, self.hash, &slice[..n], stream)?
+                {
+                    return Ok(record);
+                }
+                let mut buf = [0u8; 512];
+                buf[..n].copy_from_slice(&slice[..n]);
+                return self.header_from(entry.offset, len, &buf[..n], stream);
+            }
+            let mut buf = [0u8; 512];
+            self.windows
+                .read_exact_into(&mut self.file, entry.offset, &mut buf[..n])?;
+            return self.header_from(entry.offset, len, &buf[..n], stream);
+        }
+        let mut buf = [0u8; 512];
         if let Some(bytes) = self.windows.find_window(entry.offset).and_then(|i| {
             let window = &self.windows.windows[i];
             let start = (entry.offset - window.offset) as usize;
             window.data.get(start..start + n)
         }) {
+            if let Some(record) = try_header_from_slice(entry.offset, self.hash, bytes, stream)? {
+                return Ok(record);
+            }
             buf[..n].copy_from_slice(bytes);
         } else {
             file_read_exact_at(&mut self.file, &mut buf[..n], entry.offset)?;
@@ -2975,8 +3197,17 @@ impl Pack {
             .ok_or(Error::Malformed("pack entry range"))?;
         // Enough for the header and the start of most delta streams. A
         // longer Huffman table continues through the window reader.
-        let mut buf = [0; 128];
-        let n = len.min(buf.len() as u64) as usize;
+        let n = len.min(128) as usize;
+        let slice = self.windows.slice_at(&mut self.file, offset)?;
+        if slice.len() >= n {
+            if let Some(record) = try_header_from_slice(offset, self.hash, &slice[..n], stream)? {
+                return Ok(record);
+            }
+            let mut buf = [0u8; 128];
+            buf[..n].copy_from_slice(&slice[..n]);
+            return self.header_from(offset, len, &buf[..n], stream);
+        }
+        let mut buf = [0u8; 128];
         self.windows
             .read_exact_into(&mut self.file, offset, &mut buf[..n])?;
         self.header_from(offset, len, &buf[..n], stream)
@@ -4235,6 +4466,95 @@ fn read_pack_header(input: &mut impl Read) -> Result<usize, Error> {
         return Err(Error::Unsupported("pack format other than v2"));
     }
     Ok(word(&header, 8)? as usize)
+}
+
+/// Zero-copy fast path for `Pack::header` / `Pack::scan_header` directly on a
+/// resident window slice. Returns `Ok(None)` only in the rare case where a
+/// delta's dynamic Huffman table extends past `prefix`.
+fn try_header_from_slice(
+    offset: u64,
+    hash: HashKind,
+    prefix: &[u8],
+    stream: &mut Option<Inflate>,
+) -> Result<Option<RecordHeader>, Error> {
+    let mut input = prefix;
+    let (kind, size) = read_header(&mut input, offset, hash)?;
+    if input.len() < 8
+        || input[0] & 15 != 8
+        || input[0] >> 4 > 7
+        || input[1] & 32 != 0
+        || !u16::from_be_bytes([input[0], input[1]]).is_multiple_of(31)
+    {
+        return Err(Error::Malformed("pack entry zlib header"));
+    }
+    if matches!(kind, Kind::Object(_)) {
+        return Ok(Some(RecordHeader {
+            kind,
+            size,
+            delta: None,
+        }));
+    }
+    let stream = stream.get_or_insert_with(|| Inflate::new(true, 15));
+    stream.reset(true);
+    let Some(delta) = delta_sizes_from_slice(stream, size, input)? else {
+        return Ok(None);
+    };
+    Ok(Some(RecordHeader {
+        kind,
+        size,
+        delta: Some(delta),
+    }))
+}
+
+/// One-shot inflate of up to 20 bytes (the maximum length of two `u64` varints)
+/// directly from a contiguous compressed slice, avoiding per-byte `zlib_rs` calls
+/// and `BufRead`/`Chain` dispatch on 99.99% of delta records.
+fn delta_sizes_from_slice(
+    stream: &mut Inflate,
+    size: usize,
+    input: &[u8],
+) -> Result<Option<(u64, u64)>, Error> {
+    let cap = size.min(20);
+    if cap == 0 {
+        return Err(Error::Malformed("truncated delta header"));
+    }
+    let mut out = [0u8; 20];
+    let status = stream
+        .decompress(input, &mut out[..cap], InflateFlush::NoFlush)
+        .map_err(Error::Inflate)?;
+    let produced = stream.total_out() as usize;
+    if status == Status::StreamEnd && produced != size {
+        return Err(Error::Malformed("pack entry size"));
+    }
+    let mut pos = 0usize;
+    let mut sizes = [0u64; 2];
+    for value in &mut sizes {
+        let mut shift = 0u32;
+        loop {
+            if pos >= produced {
+                if status == Status::StreamEnd || produced >= size {
+                    return Err(Error::Malformed("truncated delta header"));
+                }
+                return Ok(None);
+            }
+            let b = out[pos];
+            pos += 1;
+            *value = codec::append_size_digit(*value, b, shift)?;
+            if !codec::varint_continues(b) {
+                break;
+            }
+            shift += 7;
+        }
+    }
+    let [source, target] = sizes;
+    super::count_work(|w| w.delta_header_bytes += pos);
+    if target > BLOB_OBJECT_LIMIT as u64 {
+        return Err(Error::Limit("delta result size"));
+    }
+    if target != 0 && pos == size {
+        return Err(Error::Malformed("missing delta instructions"));
+    }
+    Ok(Some((source, target)))
 }
 
 /// Decode at most two u64 varints. Never allocate according to either size.

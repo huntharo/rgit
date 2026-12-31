@@ -31,12 +31,44 @@ pub(crate) enum PackPlumbing {
     },
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct CountObjects {
     #[arg(short, long)]
     verbose: bool,
     #[arg(short = 'H', long)]
     human_readable: bool,
+}
+
+impl CountObjects {
+    pub(crate) fn fast_parse(rest: &[std::ffi::OsString]) -> Option<Self> {
+        let mut args = Self::default();
+        for arg in rest {
+            match arg.to_str()? {
+                "-v" | "--verbose" => {
+                    if args.verbose {
+                        return None;
+                    }
+                    args.verbose = true;
+                }
+                "-H" | "--human-readable" => {
+                    if args.human_readable {
+                        return None;
+                    }
+                    args.human_readable = true;
+                }
+                "-vH" | "-Hv" => {
+                    if args.verbose || args.human_readable {
+                        return None;
+                    }
+                    args.verbose = true;
+                    args.human_readable = true;
+                }
+                _ => return None,
+            }
+        }
+        Some(args)
+    }
 }
 
 #[derive(Args)]
@@ -563,49 +595,57 @@ fn output_index(pack: &Path, index: Option<PathBuf>) -> Result<PathBuf> {
 
 fn count_objects(repo: &Repository, args: &CountObjects, out: &mut impl Write) -> Result<()> {
     let result = repo.count_objects(args.verbose)?;
+    let mut buf = Vec::with_capacity(256);
     if args.verbose {
-        writeln!(out, "count: {}", result.loose)?;
+        writeln!(buf, "count: {}", result.loose)?;
         writeln!(
-            out,
+            buf,
             "size: {}",
             size(result.loose_bytes, args.human_readable)
         )?;
-        writeln!(out, "in-pack: {}", result.packed)?;
-        writeln!(out, "packs: {}", result.packs)?;
+        writeln!(buf, "in-pack: {}", result.packed)?;
+        writeln!(buf, "packs: {}", result.packs)?;
         writeln!(
-            out,
+            buf,
             "size-pack: {}",
             size(result.pack_bytes, args.human_readable)
         )?;
-        writeln!(out, "prune-packable: {}", result.prune_packable)?;
-        writeln!(out, "garbage: {}", result.garbage)?;
+        writeln!(buf, "prune-packable: {}", result.prune_packable)?;
+        writeln!(buf, "garbage: {}", result.garbage)?;
         writeln!(
-            out,
+            buf,
             "size-garbage: {}",
             size(result.garbage_bytes, args.human_readable)
         )?;
-        let mut err = crate::runner::Stderr;
-        for path in result.garbage_paths {
-            err.write_all(b"warning: garbage found: ")?;
-            err.write_all(repo.common_dir().as_os_str().as_encoded_bytes())?;
-            err.write_all(b"/objects/")?;
-            err.write_all(&path)?;
-            err.write_all(b"\n")?;
+        out.write_all(&buf)?;
+        if !result.garbage_paths.is_empty() {
+            let mut err_buf = Vec::with_capacity(result.garbage_paths.len() * 64);
+            let common = repo.common_dir().as_os_str().as_encoded_bytes();
+            for path in result.garbage_paths {
+                err_buf.extend_from_slice(b"warning: garbage found: ");
+                err_buf.extend_from_slice(common);
+                err_buf.extend_from_slice(b"/objects/");
+                err_buf.extend_from_slice(&path);
+                err_buf.push(b'\n');
+            }
+            crate::runner::Stderr.write_all(&err_buf)?;
         }
     } else if args.human_readable {
         writeln!(
-            out,
+            buf,
             "{} objects, {}",
             result.loose,
             size(result.loose_bytes, true)
         )?;
+        out.write_all(&buf)?;
     } else {
         writeln!(
-            out,
+            buf,
             "{} objects, {} kilobytes",
             result.loose,
             result.loose_bytes / 1024
         )?;
+        out.write_all(&buf)?;
     }
     Ok(())
 }

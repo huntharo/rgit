@@ -113,6 +113,7 @@ impl StatPolicy {
 pub(crate) struct DirCache<'a> {
     root: &'a Anchor,
     held: Vec<(Vec<u8>, Anchor)>,
+    spare: Vec<Vec<u8>>,
 }
 
 impl<'a> DirCache<'a> {
@@ -122,6 +123,7 @@ impl<'a> DirCache<'a> {
         Self {
             root,
             held: Vec::new(),
+            spare: Vec::new(),
         }
     }
 
@@ -129,7 +131,9 @@ impl<'a> DirCache<'a> {
     /// or special component) leave classification to the caller's slow path.
     pub(crate) fn get(&mut self, directory: &[u8]) -> Result<&Anchor, Error> {
         if directory.is_empty() {
-            self.held.clear();
+            while let Some((buf, _)) = self.held.pop() {
+                self.spare.push(buf);
+            }
             return Ok(self.root);
         }
         while let Some((path, _)) = self.held.last() {
@@ -138,7 +142,9 @@ impl<'a> DirCache<'a> {
             {
                 break;
             }
-            self.held.pop();
+            if let Some((buf, _)) = self.held.pop() {
+                self.spare.push(buf);
+            }
         }
         let start = self.held.last().map_or(0, |(path, _)| path.len() + 1);
         if start <= directory.len() {
@@ -152,7 +158,10 @@ impl<'a> DirCache<'a> {
                     .map_or(self.root, |(_, handle)| handle)
                     .sub(component)?;
                 let end = self.held.last().map_or(0, |(path, _)| path.len() + 1) + component.len();
-                self.held.push((directory[..end].to_vec(), next));
+                let mut key = self.spare.pop().unwrap_or_default();
+                key.clear();
+                key.extend_from_slice(&directory[..end]);
+                self.held.push((key, next));
             }
         }
         Ok(self.held.last().map_or(self.root, |(_, handle)| handle))

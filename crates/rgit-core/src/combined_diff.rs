@@ -415,9 +415,30 @@ fn intersect_parent(
     Ok(true)
 }
 
-fn history_pair(
+fn parent_tree_id(
+    walk: &mut crate::history_filter::TreeChanges,
+    id: crate::ObjectId,
+    hash: crate::store::HashKind,
+    known_trees: &crate::inspection::IdMap<crate::ObjectId>,
+    graph: Option<&crate::store::commit_graph::WalkGraph>,
+) -> Result<crate::ObjectId, crate::Error> {
+    if let Some(&tree) = known_trees.get(&id) {
+        return Ok(tree);
+    }
+    if let Some(graph) = graph
+        && let Some(pos) = graph.position(id.oid())
+        && let Ok(tree) = graph.tree(pos)
+    {
+        return Ok(tree.into());
+    }
+    walk.objects.tree_id(id, hash)
+}
+
+fn history_pair_with_cache(
     walk: &mut crate::history_filter::TreeChanges,
     entry: &crate::log_show::HistoryEntry,
+    known_trees: &crate::inspection::IdMap<crate::ObjectId>,
+    graph: Option<&crate::store::commit_graph::WalkGraph>,
 ) -> Result<Vec<CombinedRow>, crate::Error> {
     let [left, right] = entry.display_parents.as_slice() else {
         return Err(crate::Error::UnsupportedCapability(
@@ -425,25 +446,42 @@ fn history_pair(
         ));
     };
     let hash = entry.id.kind();
-    let result = crate::log_show::Commit::parse(&entry.data, hash)?.tree;
+    let result = match known_trees.get(&entry.id) {
+        Some(&tree) => tree,
+        None => crate::log_show::Commit::parse(&entry.data, hash)?.tree,
+    };
+    let verified_graph = graph.filter(|g| {
+        g.position(entry.id.oid()).is_some_and(|pos| {
+            crate::rev_list::row_matches(g, hash, pos, &entry.data).unwrap_or(false)
+        })
+    });
     let roots = [
-        walk.objects.tree_id(*left, hash)?,
-        walk.objects.tree_id(*right, hash)?,
+        parent_tree_id(walk, *left, hash, known_trees, verified_graph)?,
+        parent_tree_id(walk, *right, hash, known_trees, verified_graph)?,
         result,
     ];
     intersect_pair(walk, roots)
 }
 
-/// Stream three trees in Git tree order. A directory equal to either
-/// parent cannot contribute a combined row. File/directory replacements
-/// sort as distinct entries and therefore compare against a missing side.
+fn history_pair(
+    walk: &mut crate::history_filter::TreeChanges,
+    entry: &crate::log_show::HistoryEntry,
+) -> Result<Vec<CombinedRow>, crate::Error> {
+    history_pair_with_cache(walk, entry, &Default::default(), None)
+}
+
+/// Stream three trees in Git tree order without allocating per-directory entry
+/// vectors. A directory equal to either parent cannot contribute a combined
+/// row. File/directory replacements sort as distinct entries and therefore
+/// compare against a missing side.
 fn intersect_pair(
     walk: &mut crate::history_filter::TreeChanges,
     roots: [crate::ObjectId; 3],
 ) -> Result<Vec<CombinedRow>, crate::Error> {
-    use crate::inspection::{decode_tree, tree_mode_bits, validate_path};
-    use rgit_kernel::tree::{TreeMode, compare};
+    use crate::inspection::{tree_mode_bits, validate_path};
+    use rgit_kernel::tree::{TreeEntry, TreeMode, compare, parse_entry};
 
+    let hash = roots[0].kind();
     let mut out = Vec::new();
     let mut pending = vec![(Vec::new(), roots.map(Some))];
     let mut budget = 16_000_000usize;
@@ -451,38 +489,60 @@ fn intersect_pair(
         if ids[..2].contains(&ids[2]) {
             continue;
         }
-        let [a, b, c] = ids.map(|id| id.map(|id| walk.read_tree(id)).transpose());
-        let data = [a?, b?, c?];
-        let mut trees = [Vec::new(), Vec::new(), Vec::new()];
-        for (tree, data) in trees.iter_mut().zip(&data) {
-            if let Some(data) = data {
-                *tree = decode_tree(data, roots[0].kind())?;
-                budget = budget
-                    .checked_sub(tree.len())
-                    .ok_or(crate::Error::GraphLimit {
-                        resource: "history tree entries",
-                        limit: 16_000_000,
-                    })?;
+        let d0 = ids[0].map(|id| walk.read_tree(id)).transpose()?;
+        let d1 = if ids[1] == ids[0] {
+            d0.clone()
+        } else {
+            ids[1].map(|id| walk.read_tree(id)).transpose()?
+        };
+        let d2 = ids[2].map(|id| walk.read_tree(id)).transpose()?;
+        let mut iters: [&[u8]; 3] = [
+            d0.as_deref().map_or(&[], Vec::as_slice),
+            d1.as_deref().map_or(&[], Vec::as_slice),
+            d2.as_deref().map_or(&[], Vec::as_slice),
+        ];
+        let mut prev: [Option<TreeEntry<'_>>; 3] = [None, None, None];
+        let mut heads: [Option<TreeEntry<'_>>; 3] = [None, None, None];
+        fn step<'a>(
+            slice: &mut &'a [u8],
+            prev: &mut Option<TreeEntry<'a>>,
+            budget: &mut usize,
+            hash: crate::store::HashKind,
+        ) -> Result<Option<TreeEntry<'a>>, crate::Error> {
+            if slice.is_empty() {
+                return Ok(None);
             }
+            let (entry, rest) = parse_entry(slice, hash).map_err(crate::store::Error::from)?;
+            *slice = rest;
+            if prev.is_some_and(|p| !compare(&p, &entry).is_lt()) {
+                return Err(crate::inspection::store_corrupt("Unsorted tree entries"));
+            }
+            *prev = Some(entry);
+            *budget = budget.checked_sub(1).ok_or(crate::Error::GraphLimit {
+                resource: "history tree entries",
+                limit: 16_000_000,
+            })?;
+            Ok(Some(entry))
         }
-        let mut sides = trees.each_ref().map(Vec::as_slice);
-        while let Some(first) = sides
-            .iter()
-            .filter_map(|side| side.first())
-            .min_by(|a, b| compare(a, b))
-        {
-            let row = sides.each_mut().map(|side| {
-                let (head, rest) = side.split_first()?;
-                if !compare(head, first).is_eq() {
-                    return None;
+        for i in 0..3 {
+            heads[i] = step(&mut iters[i], &mut prev[i], &mut budget, hash)?;
+        }
+        while let Some(first) = heads.iter().flatten().min_by(|a, b| compare(a, b)).copied() {
+            let mut row = [None; 3];
+            for i in 0..3 {
+                if let Some(head) = heads[i]
+                    && compare(&head, &first).is_eq()
+                {
+                    row[i] = Some((crate::ObjectId::from(head.oid), head.mode));
+                    heads[i] = step(&mut iters[i], &mut prev[i], &mut budget, hash)?;
                 }
-                *side = rest;
-                Some((crate::ObjectId::from(head.oid), head.mode))
-            });
+            }
             if row[..2].contains(&row[2]) {
                 continue;
             }
-            let mut path = [prefix.as_slice(), first.name].concat();
+            let mut path = Vec::with_capacity(prefix.len() + first.name.len() + 1);
+            path.extend_from_slice(&prefix);
+            path.extend_from_slice(first.name);
             validate_path(&path)?;
             if first.mode == TreeMode::Tree {
                 path.push(b'/');
@@ -522,6 +582,57 @@ impl<'a> CombinedHistory<'a> {
         Self { repo, walk: None }
     }
 
+    fn open_verified_graph(
+        repo: &crate::Repository,
+        entries: &[crate::log_show::HistoryEntry],
+        objects: &mut crate::inspection::InspectionObjects,
+    ) -> Option<crate::store::commit_graph::WalkGraph> {
+        if entries.len() < 32 || objects.has_replacements() {
+            return None;
+        }
+        let common = repo.common_anchor().ok()?;
+        if repo
+            .has_history_overrides(&common, crate::GraphLimits::default())
+            .ok()?
+            || repo.config_bool("core.commitgraph").ok()? == Some(false)
+        {
+            return None;
+        }
+        let graph = crate::store::commit_graph::WalkGraph::open_query(
+            &common.sub(b"objects").ok()?,
+            repo.object_hash(),
+            &[],
+        )
+        .ok()??;
+        let mut parent_positions = Vec::with_capacity(entries.len() * 2);
+        for entry in entries {
+            for &parent in &entry.display_parents {
+                if let Some(pos) = graph.position(parent.oid()) {
+                    parent_positions.push(pos);
+                }
+            }
+        }
+        if !parent_positions.is_empty() {
+            if !graph.has_alternate() && parent_positions.len() <= 512 {
+                parent_positions.sort_unstable();
+                parent_positions.dedup();
+                for &pos in &parent_positions {
+                    if !objects.contains_local(graph.id(pos).into()).ok()? {
+                        return None;
+                    }
+                }
+            } else {
+                parent_positions.sort_unstable();
+                parent_positions.dedup();
+                let db = repo.inner.object_database().ok()?;
+                if !graph.covered(&db, &parent_positions).ok()? {
+                    return None;
+                }
+            }
+        }
+        Some(graph)
+    }
+
     /// Compare consecutive merge runs using independent cursors over
     /// one held local catalog. Keep history order and propagate the first
     /// failing row. Other stores and selection modes use the serial walk.
@@ -530,62 +641,86 @@ impl<'a> CombinedHistory<'a> {
         entries: &[crate::log_show::HistoryEntry],
         selection: &crate::log_show::ShowDiff<'_>,
     ) -> Result<Option<Vec<Vec<CombinedRow>>>, crate::Error> {
-        #[cfg(not(unix))]
+        if entries.is_empty()
+            || !selection.paths.is_empty()
+            || selection.filter.is_some()
+            || selection.similarity.active()
+            || selection.similarity.history_threshold().is_some()
+            || entries.iter().any(|entry| entry.display_parents.len() != 2)
         {
-            let _ = (entries, selection);
-            Ok(None)
+            return Ok(None);
         }
+        let hash = self.repo.object_hash();
+        let mut known_trees = crate::inspection::IdMap::default();
+        known_trees.reserve(entries.len());
+        for entry in entries {
+            if let Ok(commit) = crate::log_show::Commit::parse(&entry.data, hash) {
+                known_trees.insert(entry.id, commit.tree);
+            }
+        }
+        let repo = self.repo;
+        let walk = match &mut self.walk {
+            Some(walk) => walk,
+            None => self
+                .walk
+                .insert(Box::new(crate::history_filter::TreeChanges::new(repo)?)),
+        };
+        let graph = Self::open_verified_graph(repo, entries, &mut walk.objects);
         #[cfg(unix)]
         {
-            if entries.len() < 64
-                || !selection.paths.is_empty()
-                || selection.filter.is_some()
-                || selection.similarity.active()
-                || selection.similarity.history_threshold().is_some()
-                || entries.iter().any(|entry| entry.display_parents.len() != 2)
-            {
-                return Ok(None);
-            }
             let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
-            if workers < 2 {
-                return Ok(None);
+            if entries.len() >= 64 && workers >= 2 {
+                let chunks = entries.chunks(entries.len().div_ceil(workers));
+                if let Some(readers) = (0..chunks.len())
+                    .map(|_| walk.objects.history_reader())
+                    .collect::<Option<Vec<_>>>()
+                {
+                    let known = &known_trees;
+                    let graph_ref = graph.as_ref();
+                    return std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for (chunk, objects) in chunks.zip(readers) {
+                            let io = crate::fsx::current_io_scope();
+                            handles.push(std::thread::Builder::new().spawn_scoped(
+                                scope,
+                                move || {
+                                    let _guard = crate::fsx::enter_io_scope(io);
+                                    let mut walk =
+                                        crate::history_filter::TreeChanges::with_reader(objects);
+                                    chunk
+                                        .iter()
+                                        .map(|entry| {
+                                            history_pair_with_cache(
+                                                &mut walk, entry, known, graph_ref,
+                                            )
+                                        })
+                                        .collect::<Result<Vec<_>, _>>()
+                                },
+                            )?);
+                        }
+                        let mut out = Vec::with_capacity(entries.len());
+                        for handle in handles {
+                            out.extend(handle.join().map_err(|_| {
+                                crate::Error::UnsupportedCapability(
+                                    "combined history worker failed",
+                                )
+                            })??);
+                        }
+                        Ok(Some(out))
+                    });
+                }
             }
-            let Some((first, tail)) = entries.split_first() else {
-                return Ok(None);
-            };
-            let first = self.rows(first, selection)?;
-            let Some(walk) = self.walk.as_ref() else {
-                return Ok(None);
-            };
-            let chunks = tail.chunks(tail.len().div_ceil(workers));
-            let Some(readers) = (0..chunks.len())
-                .map(|_| walk.objects.history_reader())
-                .collect::<Option<Vec<_>>>()
-            else {
-                return Ok(None);
-            };
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for (chunk, objects) in chunks.zip(readers) {
-                    let io = crate::fsx::current_io_scope();
-                    handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                        let _guard = crate::fsx::enter_io_scope(io);
-                        let mut walk = crate::history_filter::TreeChanges::with_reader(objects);
-                        chunk
-                            .iter()
-                            .map(|entry| history_pair(&mut walk, entry))
-                            .collect::<Result<Vec<_>, _>>()
-                    })?);
-                }
-                let mut out = vec![first];
-                for handle in handles {
-                    out.extend(handle.join().map_err(|_| {
-                        crate::Error::UnsupportedCapability("combined history worker failed")
-                    })??);
-                }
-                Ok(Some(out))
-            })
         }
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            out.push(history_pair_with_cache(
+                walk,
+                entry,
+                &known_trees,
+                graph.as_ref(),
+            )?);
+        }
+        Ok(Some(out))
     }
 
     pub fn rows(

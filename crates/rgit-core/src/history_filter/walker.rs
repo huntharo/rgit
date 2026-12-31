@@ -683,7 +683,7 @@ impl<'a> Walker<'a> {
                     && !self.waits()
                     && !self.ranged
                     && self.options.use_bloom
-                    && self.options.max_count.is_none_or(|n| n >= 16)
+                    && self.options.max_count.is_none_or(|n| n > 64)
                     && let [item] = specs.items()
                     && item.is_plain()
                     && !item.has_wildcards()
@@ -701,7 +701,9 @@ impl<'a> Walker<'a> {
                 }
             }
         };
-        self.decisions.insert(pos, result.clone());
+        if self.waits() || self.ranged {
+            self.decisions.insert(pos, result.clone());
+        }
         Ok(result)
     }
 

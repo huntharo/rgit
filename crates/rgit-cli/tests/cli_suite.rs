@@ -201,6 +201,10 @@ mod merge_base_unindexed;
 #[path = "cli_suite/stat_cache_parity.rs"]
 mod stat_cache_parity;
 mod tree_attrs_policy_p1_matrix;
+mod w20_cat_file_count_objects_perf;
+mod w20_clone_shootout_perf;
+mod w20_dag_refs_cli_perf;
+mod w20_status_diff_cli_perf;
 mod w42_history_merge_depth;
 mod w42_inspection_formats;
 mod w42_plumbing_commands;

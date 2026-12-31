@@ -561,6 +561,49 @@ impl LocalPack {
         Ok((*obj).clone())
     }
 
+    /// Create a reusable delta-caching reader state for repeated `read_oid_cached` calls.
+    pub(crate) fn new_read_cache(&self) -> Result<LocalPackCache, Error> {
+        Ok(LocalPackCache {
+            pack: Some(self.pack.concurrent_reader()?),
+            decode: Default::default(),
+            large: None,
+            cached: Default::default(),
+            order: Default::default(),
+            bytes: 0,
+        })
+    }
+
+    /// Read and authenticate one object by OID while retaining the 16 MiB
+    /// decoded delta base cache across calls.
+    pub(crate) fn read_oid_cached(
+        &self,
+        id: Oid,
+        cache: &mut LocalPackCache,
+    ) -> Result<Object, Error> {
+        let entry = self.index.find(id)?.ok_or(Error::MissingObject(id))?;
+        let pack = match cache.pack.take() {
+            Some(pack) => pack,
+            None => self.pack.concurrent_reader()?,
+        };
+        let mut reader = LocalReader {
+            source: self,
+            pack,
+            decode: std::mem::take(&mut cache.decode),
+            large: cache.large.take(),
+            cached: std::mem::take(&mut cache.cached),
+            order: std::mem::take(&mut cache.order),
+            bytes: cache.bytes,
+        };
+        let res = reader.read(entry.position as usize);
+        cache.pack = Some(reader.pack);
+        cache.decode = reader.decode;
+        cache.large = reader.large;
+        cache.cached = reader.cached;
+        cache.order = reader.order;
+        cache.bytes = reader.bytes;
+        Ok((*res?).clone())
+    }
+
     /// Verify the pack trailer once, then traverse every delta tree in parallel
     /// preorder DFS with a bounded ancestor stack (depth <= MAX_DEPTH),
     /// authenticating every object ID and invoking `visit(oid, kind, bytes)`
@@ -829,6 +872,15 @@ impl LocalPack {
             })
         })
     }
+}
+
+pub(crate) struct LocalPackCache {
+    pack: Option<super::Pack>,
+    decode: super::DecodeBuffers,
+    large: Option<(usize, Rc<Object>)>,
+    cached: HashMap<usize, Rc<Object>>,
+    order: VecDeque<usize>,
+    bytes: usize,
 }
 
 struct LocalReader<'a> {
@@ -1207,116 +1259,6 @@ impl LocalPack {
         })?;
         crate::store::count_work(|w| w.rev_list_blob_reads += blobs);
         Ok(selected)
-    }
-
-    /// Verify pack trailer once, then confirm that every commit, tree, tag, and
-    /// blob reachable from `positive` is present in this pack with the expected
-    /// object kind. Walks trees in parallel across worker threads without
-    /// inflating blobs. Returns `Ok(false)` if any reachable object is absent.
-    pub(crate) fn covers_closure(
-        &self,
-        positive: &[Oid],
-        links: impl Fn(&Object) -> Result<Vec<(Oid, ObjectKind)>, crate::Error>,
-    ) -> Result<bool, crate::Error> {
-        use rgit_kernel::tree::TreeMode;
-        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-
-        self.pack.check_trailer()?;
-        let positions = Positions::new(&self.index);
-        let marked: Vec<_> = (0..self.rows.len()).map(|_| AtomicU8::new(0)).collect();
-        let claim = |pos: u32| {
-            let seen = &marked[pos as usize];
-            seen.load(Relaxed) == 0 && seen.compare_exchange(0, 1, Relaxed, Relaxed).is_ok()
-        };
-        let kind_at = |pos: u32| {
-            self.rows[pos as usize]
-                .kind
-                .ok_or(Error::Malformed("missing pack kind"))
-        };
-        let mut reader = self.reader()?;
-        let mut stack = Vec::new();
-        let mut trees = Vec::new();
-        for &id in positive {
-            let Ok(pos) = positions.get(id) else {
-                return Ok(false);
-            };
-            let kind = kind_at(pos)?;
-            if kind == ObjectKind::Tree {
-                trees.push(pos);
-            } else if claim(pos) && kind != ObjectKind::Blob {
-                stack.push(pos);
-            }
-        }
-        while let Some(pos) = stack.pop() {
-            let object = reader.read(pos as usize)?;
-            for (id, kind) in links(&object)? {
-                let Ok(child) = positions.get(id) else {
-                    return Ok(false);
-                };
-                let actual = kind_at(child)?;
-                if actual != kind {
-                    return Err(Error::UnexpectedKind {
-                        expected: kind,
-                        actual,
-                    }
-                    .into());
-                }
-                if kind == ObjectKind::Tree {
-                    trees.push(child);
-                } else if claim(child) && kind != ObjectKind::Blob {
-                    stack.push(child);
-                }
-            }
-        }
-        let missing = AtomicBool::new(false);
-        trees.retain(|&pos| claim(pos));
-        while !trees.is_empty() {
-            if missing.load(Relaxed) {
-                return Ok(false);
-            }
-            trees.sort_unstable();
-            let batches =
-                self.parallel(trees.len(), 2048, |reader, i, batch: &mut TreeBatch| {
-                    if missing.load(Relaxed) {
-                        return Ok(());
-                    }
-                    let tree = reader.read(trees[i] as usize)?;
-                    let entries = crate::inspection::decode_tree(&tree.data, self.index.kind)
-                        .map_err(Error::Filesystem)?;
-                    for entry in entries {
-                        let kind = match entry.mode {
-                            TreeMode::Gitlink => continue,
-                            TreeMode::Tree => ObjectKind::Tree,
-                            TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
-                                ObjectKind::Blob
-                            }
-                        };
-                        let Ok(pos) = batch.lookup(&positions, entry.oid) else {
-                            missing.store(true, Relaxed);
-                            return Ok(());
-                        };
-                        let actual = kind_at(pos)?;
-                        if actual != kind {
-                            return Err(Error::UnexpectedKind {
-                                expected: kind,
-                                actual,
-                            });
-                        }
-                        if kind == ObjectKind::Tree && claim(pos) {
-                            batch.next.push(pos);
-                        }
-                    }
-                    Ok(())
-                })?;
-            if missing.load(Relaxed) {
-                return Ok(false);
-            }
-            trees.clear();
-            for batch in batches {
-                trees.extend(batch.next);
-            }
-        }
-        Ok(true)
     }
 
     pub(crate) fn selected_count(selected: &[u8]) -> usize {

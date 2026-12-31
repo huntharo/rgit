@@ -249,6 +249,7 @@ pub struct UpdateRef {
 }
 
 #[derive(Args)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct ForEachRef {
     #[command(flatten)]
     color: crate::terminal::ColorArgs,
@@ -268,9 +269,106 @@ pub struct ForEachRef {
     patterns: Vec<OsString>,
 }
 
+impl ForEachRef {
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<Self> {
+        let mut args = Self {
+            color: crate::terminal::ColorArgs::default(),
+            count: None,
+            stdin: false,
+            filters: crate::ref_format::RefFilterArgs::default(),
+            options: crate::ref_format::ListOptions::default(),
+            ignore_case: false,
+            format: "%(objectname) %(objecttype)\t%(refname)".to_owned(),
+            patterns: Vec::new(),
+        };
+        let mut seen_format = false;
+        let mut seen_count = false;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            let s = arg.to_str()?;
+            if s.is_empty() || s == "-" || s == "--" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                args.patterns.push(arg.clone());
+                continue;
+            }
+            if args.color.fast_parse_flag(s) {
+                continue;
+            }
+            if let Some(fmt) = s.strip_prefix("--format=") {
+                if seen_format {
+                    return None;
+                }
+                seen_format = true;
+                args.format = fmt.to_owned();
+                continue;
+            }
+            if let Some(key) = s.strip_prefix("--sort=") {
+                args.filters.sort.push(key.to_owned());
+                continue;
+            }
+            if let Some(n) = s.strip_prefix("--count=") {
+                if seen_count {
+                    return None;
+                }
+                seen_count = true;
+                args.count = Some(n.parse().ok()?);
+                continue;
+            }
+            match s {
+                "--format" => {
+                    if seen_format {
+                        return None;
+                    }
+                    let val = iter.next()?.to_str()?;
+                    if val.starts_with('-') {
+                        return None;
+                    }
+                    seen_format = true;
+                    args.format = val.to_owned();
+                }
+                "--sort" => {
+                    let val = iter.next()?.to_str()?;
+                    args.filters.sort.push(val.to_owned());
+                }
+                "--count" => {
+                    if seen_count {
+                        return None;
+                    }
+                    let val = iter.next()?.to_str()?;
+                    seen_count = true;
+                    args.count = Some(val.parse().ok()?);
+                }
+                "--ignore-case" => {
+                    if args.ignore_case {
+                        return None;
+                    }
+                    args.ignore_case = true;
+                }
+                "--omit-empty" => {
+                    if args.filters.omit_empty {
+                        return None;
+                    }
+                    args.filters.omit_empty = true;
+                }
+                "--include-root-refs" => {
+                    if args.options.include_root_refs {
+                        return None;
+                    }
+                    args.options.include_root_refs = true;
+                }
+                _ => return None,
+            }
+        }
+        Some(args)
+    }
+}
+
 // Split into sibling flattened groups so clap's debug augment_args frames
 // stay well within the 256 KiB parser stack budget on x86_64 Linux.
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct CatFile {
     #[command(flatten)]
     mode: CatFileMode,
@@ -280,7 +378,143 @@ pub struct CatFile {
     targets: CatFileTargets,
 }
 
-#[derive(Args)]
+impl CatFile {
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<Self> {
+        let mut args = Self::default();
+        let mut has_mode = false;
+        for arg in rest {
+            let s = arg.to_str()?;
+            if s.is_empty() || s == "-" || s == "--" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                if args.targets.mode_or_object.is_none() {
+                    args.targets.mode_or_object = Some(arg.clone());
+                } else if args.targets.object.is_none() {
+                    args.targets.object = Some(arg.clone());
+                } else {
+                    return None;
+                }
+                continue;
+            }
+            if let Some(fmt) = s.strip_prefix("--batch-check=") {
+                if has_mode {
+                    return None;
+                }
+                has_mode = true;
+                args.batch.batch_check = Some(fmt.to_owned());
+                continue;
+            }
+            if let Some(fmt) = s.strip_prefix("--batch=") {
+                if has_mode {
+                    return None;
+                }
+                has_mode = true;
+                args.batch.batch = Some(fmt.to_owned());
+                continue;
+            }
+            if let Some(fmt) = s.strip_prefix("--batch-command=") {
+                if has_mode {
+                    return None;
+                }
+                has_mode = true;
+                args.batch.batch_command = Some(fmt.to_owned());
+                continue;
+            }
+            match s {
+                "--batch-check" => {
+                    if has_mode {
+                        return None;
+                    }
+                    has_mode = true;
+                    args.batch.batch_check = Some(String::new());
+                }
+                "--batch" => {
+                    if has_mode {
+                        return None;
+                    }
+                    has_mode = true;
+                    args.batch.batch = Some(String::new());
+                }
+                "--batch-command" => {
+                    if has_mode {
+                        return None;
+                    }
+                    has_mode = true;
+                    args.batch.batch_command = Some(String::new());
+                }
+                "--batch-all-objects" => {
+                    if args.targets.batch_all_objects {
+                        return None;
+                    }
+                    args.targets.batch_all_objects = true;
+                }
+                "--unordered" => {
+                    if args.targets.unordered {
+                        return None;
+                    }
+                    args.targets.unordered = true;
+                }
+                "--buffer" => {
+                    if args.targets.buffer {
+                        return None;
+                    }
+                    args.targets.buffer = true;
+                    args.mode.no_buffer = false;
+                }
+                "--no-buffer" => {
+                    args.mode.no_buffer = true;
+                    args.targets.buffer = false;
+                }
+                "-t" => {
+                    if has_mode {
+                        return None;
+                    }
+                    has_mode = true;
+                    args.batch.object_type = true;
+                }
+                "-s" => {
+                    if has_mode {
+                        return None;
+                    }
+                    has_mode = true;
+                    args.batch.size = true;
+                }
+                "-p" => {
+                    if has_mode {
+                        return None;
+                    }
+                    has_mode = true;
+                    args.batch.pretty = true;
+                }
+                "-e" => {
+                    if has_mode {
+                        return None;
+                    }
+                    has_mode = true;
+                    args.mode.exists = true;
+                }
+                "-z" => {
+                    if args.mode.nul_input || args.targets.nul {
+                        return None;
+                    }
+                    args.mode.nul_input = true;
+                }
+                "-Z" => {
+                    if args.targets.nul || args.mode.nul_input {
+                        return None;
+                    }
+                    args.targets.nul = true;
+                }
+                _ => return None,
+            }
+        }
+        Some(args)
+    }
+}
+
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct CatFileMode {
     #[arg(short = 'e', group = "object_mode", conflicts_with = "filters")]
@@ -300,7 +534,8 @@ struct CatFileMode {
     path: Option<OsString>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct CatFileBatch {
     #[arg(short = 't', group = "object_mode")]
@@ -320,7 +555,8 @@ struct CatFileBatch {
     batch_command: Option<String>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct CatFileTargets {
     #[arg(long)]
@@ -1238,7 +1474,83 @@ struct Batch<'a> {
     buffer: bool,
 }
 
+const BATCH_HEX_PAIR: [[u8; 2]; 256] = {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let mut table = [[0u8; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = [H[i >> 4], H[i & 15]];
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn push_batch_hex(buf: &mut Vec<u8>, id: ObjectId) {
+    let mut hex = [0u8; 64];
+    let bytes = id.as_bytes();
+    for (pair, &byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        *pair = BATCH_HEX_PAIR[usize::from(byte)];
+    }
+    buf.extend_from_slice(&hex[..bytes.len() * 2]);
+}
+
+#[inline]
+fn push_batch_decimal(buf: &mut Vec<u8>, mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&digits[at..]);
+}
+
 impl Batch<'_> {
+    fn has_disk_size(&self) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| matches!(piece, BatchPiece::DiskSize))
+    }
+
+    fn split_request<'r>(&self, request: &'r [u8]) -> (&'r [u8], &'r [u8]) {
+        if self.splits_rest {
+            match request.iter().position(u8::is_ascii_whitespace) {
+                Some(at) => (&request[..at], request[at + 1..].trim_ascii_start()),
+                None => (request, &[][..]),
+            }
+        } else {
+            (request, &[][..])
+        }
+    }
+
+    fn append_header_fast(
+        &self,
+        id: ObjectId,
+        info: rgit_core::ObjectInfo,
+        rest: &[u8],
+        disk_size: Option<u64>,
+        remote: bool,
+        buf: &mut Vec<u8>,
+    ) {
+        for piece in &self.pieces {
+            match piece {
+                BatchPiece::Text(text) => buf.extend_from_slice(text),
+                BatchPiece::Name => push_batch_hex(buf, id),
+                BatchPiece::Kind => buf.extend_from_slice(info.kind.as_str().as_bytes()),
+                BatchPiece::Size => push_batch_decimal(buf, info.size),
+                BatchPiece::DiskSize if remote => {}
+                BatchPiece::DiskSize => push_batch_decimal(buf, disk_size.unwrap_or_default()),
+                BatchPiece::Rest => buf.extend_from_slice(rest),
+            }
+        }
+        buf.push(self.delimiter);
+    }
+
     fn header(
         &mut self,
         id: ObjectId,
@@ -1247,20 +1559,14 @@ impl Batch<'_> {
         remote: bool,
         out: &mut impl Write,
     ) -> Result<()> {
-        for piece in &self.pieces {
-            match piece {
-                BatchPiece::Text(text) => out.write_all(text)?,
-                BatchPiece::Name => write!(out, "{}", id)?,
-                BatchPiece::Kind => write!(out, "{}", info.kind)?,
-                BatchPiece::Size => write!(out, "{}", info.size)?,
-                BatchPiece::DiskSize if remote => {}
-                BatchPiece::DiskSize => {
-                    write!(out, "{}", self.reader.disk_size(id)?.unwrap_or_default())?
-                }
-                BatchPiece::Rest => out.write_all(rest)?,
-            }
-        }
-        out.write_all(&[self.delimiter])?;
+        let disk_size = if !remote && self.has_disk_size() {
+            Some(self.reader.disk_size(id)?.unwrap_or_default())
+        } else {
+            None
+        };
+        let mut line = Vec::with_capacity(96);
+        self.append_header_fast(id, info, rest, disk_size, remote, &mut line);
+        out.write_all(&line)?;
         Ok(())
     }
 
@@ -1564,13 +1870,15 @@ fn cat_file(
         let splits_rest = args.mode.filters
             || (!commands && pieces.iter().any(|piece| matches!(piece, BatchPiece::Rest)));
         let mut filter = repo.checkout_filter();
+        let mut reader = ObjectReader::new(repo)?;
+        reader.expect_long_walk();
         let mut batch = Batch {
             repo,
             directory,
             overrides,
             selection: BatchSelection::parse(args.mode.filter.as_deref())?,
             filter: args.mode.filters.then_some(&mut filter),
-            reader: ObjectReader::new(repo)?,
+            reader,
             pieces,
             splits_rest,
             delimiter: if args.targets.nul { b'\0' } else { b'\n' },
@@ -1603,9 +1911,22 @@ fn cat_file(
         } else {
             batch.delimiter
         };
+        let hex_len = repo.object_hash().byte_len() * 2;
+        let has_disk_size = batch.has_disk_size();
         let mut stdin = crate::runner::stdin();
         let mut pending = Vec::new();
-        let mut chunk = vec![0; 8192];
+        let mut chunk = vec![0u8; 512 * 1024];
+        let mut out_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let flush_out = |out_buf: &mut Vec<u8>, out: &mut dyn Write, flush: bool| -> Result<()> {
+            if !out_buf.is_empty() {
+                out.write_all(out_buf)?;
+                out_buf.clear();
+            }
+            if flush {
+                out.flush()?;
+            }
+            Ok(())
+        };
         loop {
             let count = stdin.read(&mut chunk)?;
             if count == 0 && pending.is_empty() {
@@ -1633,14 +1954,177 @@ fn cat_file(
             // A hint over requests already read from stdin. Resolve them in
             // order so a later miss cannot hide an earlier valid result.
             let _ = batch.reader.prefetch_exact(names);
-            for record in records {
-                if count == 0 && record.is_empty() {
-                    continue;
+            if !commands && !contents && !has_disk_size {
+                let mut parsed = Vec::new();
+                let mut exact_ids: Vec<ObjectId> = Vec::new();
+                for record in records {
+                    if count == 0 && record.is_empty() {
+                        continue;
+                    }
+                    let (name, rest) = batch.split_request(record);
+                    let exact = if name.len() == hex_len && name.iter().all(u8::is_ascii_hexdigit) {
+                        ObjectId::from_hex(name).ok().filter(|id| !id.is_null())
+                    } else {
+                        None
+                    };
+                    if let Some(id) = exact {
+                        exact_ids.push(id);
+                    }
+                    parsed.push((record, name, rest, exact));
                 }
-                if commands {
-                    batch.command(record, out)?;
+                if exact_ids.len() >= 4 {
+                    let infos = batch.reader.batch_info_exact(&exact_ids)?;
+                    let mut info_iter = infos.into_iter();
+                    for (record, name, rest, exact) in parsed {
+                        if let Some(id) = exact {
+                            let opt_info = info_iter.next().flatten();
+                            if let Some(info) = opt_info {
+                                if batch.selection.includes(info.kind, info.size) {
+                                    batch.append_header_fast(
+                                        id,
+                                        info,
+                                        rest,
+                                        None,
+                                        false,
+                                        &mut out_buf,
+                                    );
+                                } else {
+                                    out_buf.extend_from_slice(name);
+                                    out_buf.extend_from_slice(b" excluded");
+                                    out_buf.push(batch.delimiter);
+                                }
+                            } else {
+                                out_buf.extend_from_slice(name);
+                                out_buf.extend_from_slice(b" missing");
+                                out_buf.push(batch.delimiter);
+                            }
+                        } else {
+                            flush_out(&mut out_buf, out, false)?;
+                            batch.answer(record, false, out)?;
+                        }
+                        if out_buf.len() >= 64 * 1024 {
+                            flush_out(&mut out_buf, out, false)?;
+                        }
+                    }
+                    if !batch.buffer {
+                        flush_out(&mut out_buf, out, true)?;
+                    }
                 } else {
-                    batch.answer(record, contents, out)?;
+                    for (record, _, _, _) in parsed {
+                        batch.answer(record, false, out)?;
+                    }
+                }
+            } else if !commands && contents && !has_disk_size {
+                let mut parsed = Vec::new();
+                let mut exact_ids: Vec<ObjectId> = Vec::new();
+                let mut all_exact = true;
+                for record in records {
+                    if count == 0 && record.is_empty() {
+                        continue;
+                    }
+                    let (name, rest) = batch.split_request(record);
+                    let exact = if name.len() == hex_len && name.iter().all(u8::is_ascii_hexdigit) {
+                        ObjectId::from_hex(name).ok().filter(|id| !id.is_null())
+                    } else {
+                        None
+                    };
+                    if let Some(id) = exact {
+                        exact_ids.push(id);
+                    } else {
+                        all_exact = false;
+                    }
+                    parsed.push((record, name, rest, exact));
+                }
+                if all_exact && exact_ids.len() >= 4 {
+                    let selection = &batch.selection;
+                    let pieces = &batch.pieces;
+                    let delimiter = batch.delimiter;
+                    let filter = &mut batch.filter;
+                    let append_header =
+                        |id: ObjectId,
+                         info: rgit_core::ObjectInfo,
+                         rest: &[u8],
+                         buf: &mut Vec<u8>| {
+                            for piece in pieces {
+                                match piece {
+                                    BatchPiece::Text(text) => buf.extend_from_slice(text),
+                                    BatchPiece::Name => push_batch_hex(buf, id),
+                                    BatchPiece::Kind => {
+                                        buf.extend_from_slice(info.kind.as_str().as_bytes())
+                                    }
+                                    BatchPiece::Size => push_batch_decimal(buf, info.size),
+                                    BatchPiece::DiskSize => {}
+                                    BatchPiece::Rest => buf.extend_from_slice(rest),
+                                }
+                            }
+                            buf.push(delimiter);
+                        };
+                    batch
+                        .reader
+                        .batch_stream_exact::<Box<dyn std::error::Error>>(
+                            &exact_ids,
+                            |idx, obj| {
+                                let (_, name, rest, _) = parsed[idx];
+                                match obj {
+                                    Some(object) => {
+                                        let info = rgit_core::ObjectInfo {
+                                            kind: object.kind,
+                                            size: object.data.len() as u64,
+                                        };
+                                        if !selection.includes(info.kind, info.size) {
+                                            out_buf.extend_from_slice(name);
+                                            out_buf.extend_from_slice(b" excluded");
+                                            out_buf.push(delimiter);
+                                        } else {
+                                            append_header(object.id, info, rest, &mut out_buf);
+                                            if let Some(filter_fn) = filter.as_deref_mut()
+                                                && object.kind == ObjectKind::Blob
+                                            {
+                                                if rest.is_empty() {
+                                                    return Err(format!(
+                                                        "missing path for '{}'",
+                                                        object.id
+                                                    )
+                                                    .into());
+                                                }
+                                                let converted = filter_fn(rest, object.data)?;
+                                                out_buf.extend_from_slice(&converted);
+                                            } else {
+                                                out_buf.extend_from_slice(&object.data);
+                                            }
+                                            out_buf.push(delimiter);
+                                        }
+                                    }
+                                    None => {
+                                        out_buf.extend_from_slice(name);
+                                        out_buf.extend_from_slice(b" missing");
+                                        out_buf.push(delimiter);
+                                    }
+                                }
+                                if out_buf.len() >= 256 * 1024 {
+                                    flush_out(&mut out_buf, out, false)?;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    if !batch.buffer {
+                        flush_out(&mut out_buf, out, true)?;
+                    }
+                } else {
+                    for (record, _, _, _) in parsed {
+                        batch.answer(record, true, out)?;
+                    }
+                }
+            } else {
+                for record in records {
+                    if count == 0 && record.is_empty() {
+                        continue;
+                    }
+                    if commands {
+                        batch.command(record, out)?;
+                    } else {
+                        batch.answer(record, contents, out)?;
+                    }
                 }
             }
             if count == 0 {
@@ -1648,7 +2132,7 @@ fn cat_file(
             }
             pending.drain(..=last);
         }
-        out.flush()?;
+        flush_out(&mut out_buf, out, true)?;
         return Ok(());
     }
     let first = os_bytes(

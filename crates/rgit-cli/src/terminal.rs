@@ -10,6 +10,7 @@ use rgit_core::Repository;
 use crate::{Result, external_git};
 
 #[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct ColorArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "always", require_equals = true, overrides_with = "no_color")]
@@ -19,6 +20,7 @@ pub(crate) struct ColorArgs {
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum Color {
     Never,
     Auto,
@@ -26,6 +28,32 @@ pub(crate) enum Color {
 }
 
 impl ColorArgs {
+    pub(crate) fn fast_parse_flag(&mut self, s: &str) -> bool {
+        match s {
+            "--no-color" => {
+                self.no_color = true;
+                self.color = None;
+                true
+            }
+            "--color" | "--color=always" => {
+                self.color = Some(Color::Always);
+                self.no_color = false;
+                true
+            }
+            "--color=auto" => {
+                self.color = Some(Color::Auto);
+                self.no_color = false;
+                true
+            }
+            "--color=never" => {
+                self.color = Some(Color::Never);
+                self.no_color = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn mode(
         &self,
         command: &[u8],

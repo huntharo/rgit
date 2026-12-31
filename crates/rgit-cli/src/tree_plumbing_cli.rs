@@ -56,6 +56,7 @@ pub struct MergeIndexArgs {
 }
 
 #[derive(Args)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct MergeTreeArgs {
     #[command(flatten)]
     quiet: crate::shared_args::QuietArg,
@@ -75,6 +76,117 @@ pub struct MergeTreeArgs {
     nul: bool,
     left: OsString,
     right: OsString,
+}
+
+impl MergeTreeArgs {
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<Self> {
+        let mut quiet = crate::shared_args::QuietArg::default();
+        let mut write_tree = false;
+        let mut allow_unrelated_histories = false;
+        let mut merge_base: Option<OsString> = None;
+        let mut name_only = false;
+        let mut messages = false;
+        let mut no_messages = false;
+        let mut nul = false;
+        let mut left: Option<OsString> = None;
+        let mut right: Option<OsString> = None;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            let s = arg.to_str()?;
+            if s.is_empty() || s == "-" || s == "--" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                if left.is_none() {
+                    left = Some(arg.clone());
+                } else if right.is_none() {
+                    right = Some(arg.clone());
+                } else {
+                    return None;
+                }
+                continue;
+            }
+            if let Some(base) = s.strip_prefix("--merge-base=") {
+                if merge_base.is_some() {
+                    return None;
+                }
+                merge_base = Some(OsString::from(base));
+                continue;
+            }
+            match s {
+                "--write-tree" => {
+                    if write_tree {
+                        return None;
+                    }
+                    write_tree = true;
+                }
+                "--allow-unrelated-histories" => {
+                    if allow_unrelated_histories {
+                        return None;
+                    }
+                    allow_unrelated_histories = true;
+                }
+                "--merge-base" => {
+                    if merge_base.is_some() {
+                        return None;
+                    }
+                    let val = iter.next()?;
+                    if val.to_str().is_some_and(|v| v.starts_with('-')) {
+                        return None;
+                    }
+                    merge_base = Some(val.clone());
+                }
+                "--name-only" => {
+                    if name_only {
+                        return None;
+                    }
+                    name_only = true;
+                }
+                "--messages" => {
+                    if messages || no_messages {
+                        return None;
+                    }
+                    messages = true;
+                }
+                "--no-messages" => {
+                    if no_messages || messages {
+                        return None;
+                    }
+                    no_messages = true;
+                }
+                "-z" => {
+                    if nul {
+                        return None;
+                    }
+                    nul = true;
+                }
+                "-q" | "--quiet" => {
+                    quiet.quiet = true;
+                    quiet.no_quiet = false;
+                }
+                "--no-quiet" => {
+                    quiet.no_quiet = true;
+                    quiet.quiet = false;
+                }
+                _ => return None,
+            }
+        }
+        if !write_tree {
+            return None;
+        }
+        Some(Self {
+            quiet,
+            write_tree,
+            allow_unrelated_histories,
+            merge_base,
+            name_only,
+            messages,
+            no_messages,
+            nul,
+            left: left?,
+            right: right?,
+        })
+    }
 }
 
 #[derive(Args)]

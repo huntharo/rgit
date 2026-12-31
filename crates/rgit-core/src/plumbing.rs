@@ -111,6 +111,31 @@ impl<'a> ObjectReader<'a> {
         })
     }
 
+    pub fn expect_long_walk(&mut self) {
+        self.objects.expect_long_walk();
+    }
+
+    pub fn batch_info_exact(
+        &mut self,
+        ids: &[ObjectId],
+    ) -> Result<Vec<Option<crate::ObjectInfo>>, Error> {
+        let headers = self.objects.batch_headers_optional(ids)?;
+        Ok(headers
+            .into_iter()
+            .map(|opt| opt.map(|(kind, size)| crate::ObjectInfo { kind, size }))
+            .collect())
+    }
+
+    pub fn batch_stream_exact<E: From<Error>>(
+        &mut self,
+        ids: &[ObjectId],
+        mut visit: impl FnMut(usize, Option<Object>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.objects.batch_read_exact(ids, |idx, id, obj| {
+            visit(idx, obj.map(|(kind, data)| Object { id, kind, data }))
+        })
+    }
+
     /// Batch already-known full object names. Revision expressions can be
     /// resolved individually without driving a second graph walk here.
     pub fn prefetch_exact<'b>(

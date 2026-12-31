@@ -39,7 +39,8 @@ pub(crate) enum DailyCommand {
 /// `log` decoration flags. Kept out of `Log` so clap's generated builder
 /// frame for `log` stays within the 256 KiB parser stack budget on x86_64
 /// debug builds.
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub struct DecorationArgs {
     #[arg(long, conflicts_with = "no_decorate", num_args = 0..=1, require_equals = true, default_missing_value = "short", value_parser = ["short", "full", "no"])]
@@ -52,7 +53,8 @@ pub struct DecorationArgs {
     decorate_refs_exclude: Vec<OsString>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct LogOptions {
     #[arg(long)]
@@ -75,7 +77,8 @@ struct LogOptions {
 
 // Keep these builders alongside PrettyArgs and WalkArgs. Generating these
 // flags in Log itself overflows the 256 KiB x86_64 debug parser stack.
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct LogSearch {
     #[arg(short = 'S', conflicts_with = "pickaxe_lines")]
@@ -92,7 +95,8 @@ struct LogSearch {
     pickaxe_all: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct LogSearchDisplay {
     #[arg(short = 't')]
@@ -115,7 +119,8 @@ struct LogSearchDisplay {
     follow: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct LogDiffMode {
     #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="", value_name="PARAMS", overrides_with="no_patch")]
@@ -140,7 +145,8 @@ struct LogDiffMode {
     name_status: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct LogTargets {
     #[command(flatten)]
@@ -155,7 +161,8 @@ struct LogTargets {
     paths: Vec<OsString>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[command(mut_arg("abbrev", |arg| arg.default_value_if("no_abbrev", "true", "64")))]
 pub struct Log {
     #[command(flatten)]
@@ -189,6 +196,267 @@ pub struct Log {
 }
 
 impl Log {
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<(Self, bool)> {
+        let mut args = Self::default();
+        let mut separator = false;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            if separator {
+                args.targets.paths.push(arg.clone());
+                continue;
+            }
+            let s = arg.to_str()?;
+            if s == "--" {
+                separator = true;
+                continue;
+            }
+            if s.is_empty() || s == "-" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                args.targets.revisions.push(arg.clone());
+                continue;
+            }
+            if args.pretty.fast_parse_color(s) {
+                continue;
+            }
+            if let Some(n) = s
+                .strip_prefix("--max-count=")
+                .or_else(|| s.strip_prefix("-n"))
+                && !n.is_empty()
+            {
+                args.walk.limits.max_count = Some(n.parse().ok()?);
+                continue;
+            }
+            if let Some(n) = s.strip_prefix("--skip=") {
+                args.walk.limits.skip = n.parse().ok()?;
+                continue;
+            }
+            if let Some(fmt) = s
+                .strip_prefix("--format=")
+                .or_else(|| s.strip_prefix("--pretty="))
+            {
+                args.pretty.push_format(fmt.to_owned());
+                continue;
+            }
+            match s {
+                "-n" | "--max-count" => {
+                    let val = iter.next()?.to_str()?;
+                    args.walk.limits.max_count = Some(val.parse().ok()?);
+                }
+                "--skip" => {
+                    let val = iter.next()?.to_str()?;
+                    args.walk.limits.skip = val.parse().ok()?;
+                }
+                "--oneline" => {
+                    if args.pretty.is_oneline() {
+                        return None;
+                    }
+                    args.pretty.set_oneline();
+                }
+                "--format" | "--pretty" => {
+                    args.pretty.push_format("medium".to_owned());
+                }
+                "--first-parent" => {
+                    if args.walk.first_parent {
+                        return None;
+                    }
+                    args.walk.first_parent = true;
+                }
+                "--merges" => {
+                    if args.walk.merges {
+                        return None;
+                    }
+                    args.walk.merges = true;
+                }
+                "--no-merges" => {
+                    if args.walk.no_merges {
+                        return None;
+                    }
+                    args.walk.no_merges = true;
+                }
+                "--reverse" => {
+                    if args.walk.reverse {
+                        return None;
+                    }
+                    args.walk.reverse = true;
+                }
+                "--all" => {
+                    if args.walk.all {
+                        return None;
+                    }
+                    args.walk.all = true;
+                }
+                "--branches" => {
+                    if args.walk.branches {
+                        return None;
+                    }
+                    args.walk.branches = true;
+                }
+                "--tags" => {
+                    if args.walk.tags {
+                        return None;
+                    }
+                    args.walk.tags = true;
+                }
+                "--remotes" => {
+                    if args.walk.remotes {
+                        return None;
+                    }
+                    args.walk.remotes = true;
+                }
+                "--stat" => {
+                    if args.mode.stat
+                        || args.mode.no_patch
+                        || args.mode.name_only
+                        || args.mode.name_status
+                        || args.order.raw
+                        || args.order.numstat
+                    {
+                        return None;
+                    }
+                    args.mode.stat = true;
+                }
+                "--raw" => {
+                    if args.order.raw
+                        || args.mode.stat
+                        || args.order.numstat
+                        || args.mode.no_patch
+                        || args.mode.name_only
+                        || args.mode.name_status
+                        || args.search_display.follow
+                    {
+                        return None;
+                    }
+                    args.order.raw = true;
+                }
+                "--numstat" => {
+                    if args.order.numstat
+                        || args.mode.stat
+                        || args.order.raw
+                        || args.mode.no_patch
+                        || args.mode.name_only
+                        || args.mode.name_status
+                    {
+                        return None;
+                    }
+                    args.order.numstat = true;
+                }
+                "-p" | "--patch" => {
+                    if args.mode.patch
+                        || args.mode.no_patch
+                        || args.mode.name_only
+                        || args.mode.name_status
+                    {
+                        return None;
+                    }
+                    args.mode.patch = true;
+                }
+                "-s" | "--no-patch" => {
+                    if args.mode.no_patch
+                        || args.mode.patch
+                        || args.mode.name_only
+                        || args.mode.name_status
+                        || args.mode.stat
+                        || args.order.raw
+                        || args.order.numstat
+                    {
+                        return None;
+                    }
+                    args.mode.no_patch = true;
+                }
+                "--name-only" => {
+                    if args.mode.name_only
+                        || args.mode.patch
+                        || args.mode.no_patch
+                        || args.mode.name_status
+                        || args.mode.stat
+                        || args.order.raw
+                        || args.order.numstat
+                    {
+                        return None;
+                    }
+                    args.mode.name_only = true;
+                }
+                "--name-status" => {
+                    if args.mode.name_status
+                        || args.mode.patch
+                        || args.mode.no_patch
+                        || args.mode.name_only
+                        || args.mode.stat
+                        || args.order.raw
+                        || args.order.numstat
+                    {
+                        return None;
+                    }
+                    args.mode.name_status = true;
+                }
+                "-c" => {
+                    if args.search_display.full_combined {
+                        return None;
+                    }
+                    args.search_display.full_combined = true;
+                    args.search_display.cc = false;
+                    args.search_display.split_merges = false;
+                }
+                "--cc" => {
+                    if args.search_display.cc {
+                        return None;
+                    }
+                    args.search_display.cc = true;
+                    args.search_display.full_combined = false;
+                    args.search_display.split_merges = false;
+                }
+                "-m" => {
+                    if args.search_display.split_merges {
+                        return None;
+                    }
+                    args.search_display.split_merges = true;
+                    args.search_display.full_combined = false;
+                    args.search_display.cc = false;
+                }
+                "--follow" => {
+                    if args.search_display.follow || args.order.raw {
+                        return None;
+                    }
+                    args.search_display.follow = true;
+                }
+                "--topo-order" => {
+                    if args.order.topo_order {
+                        return None;
+                    }
+                    args.order.topo_order = true;
+                    args.order.date_order = false;
+                    args.order.author_date_order = false;
+                }
+                "--date-order" => {
+                    if args.order.date_order {
+                        return None;
+                    }
+                    args.order.date_order = true;
+                    args.order.topo_order = false;
+                    args.order.author_date_order = false;
+                }
+                "--author-date-order" => {
+                    if args.order.author_date_order {
+                        return None;
+                    }
+                    args.order.author_date_order = true;
+                    args.order.topo_order = false;
+                    args.order.date_order = false;
+                }
+                "--graph" => {
+                    if args.targets.graph {
+                        return None;
+                    }
+                    args.targets.graph = true;
+                }
+                _ => return None,
+            }
+        }
+        Some((args, separator))
+    }
+
     /// Keep raw records with their commit so the normal log printer owns
     /// graph lanes, templates and separators, including empty merge diffs.
     fn raw_history(
@@ -200,13 +468,16 @@ impl Log {
     ) -> Result<()> {
         use rgit_core::{ObjectId, combined_diff::CombinedHistory};
         let mut combined = CombinedHistory::new(repo);
-        let mut ids = repo.abbreviations(self.pretty.abbrev())?;
+        let full_hex = self.pretty.abbrev() == Some(usize::MAX);
+        let mut ids = (!full_hex)
+            .then(|| repo.abbreviations(self.pretty.abbrev()))
+            .transpose()?;
         let null = ObjectId::null(repo.object_hash());
         // Keep octopus merges on their general path without forcing all
         // neighboring two-parent merges through it too.
         for page in history
             .chunk_by_mut(|a, b| a.display_parents.len() == b.display_parents.len())
-            .flat_map(|run| run.chunks_mut(256))
+            .flat_map(|run| run.chunks_mut(4096))
         {
             let mut pairs = if self.search_display.cc || self.search_display.full_combined {
                 combined
@@ -233,7 +504,16 @@ impl Log {
                         }
                         for version in versions {
                             let id = version.as_ref().map_or(null, |v| v.id);
-                            write!(raw, "{} ", ids.diff_id(id)?)?;
+                            if let Some(ids) = ids.as_mut() {
+                                write!(raw, "{} ", ids.diff_id(id)?)?;
+                            } else {
+                                const HEX: &[u8; 16] = b"0123456789abcdef";
+                                for &byte in id.as_bytes() {
+                                    raw.push(HEX[(byte >> 4) as usize]);
+                                    raw.push(HEX[(byte & 0x0f) as usize]);
+                                }
+                                raw.push(b' ');
+                            }
                         }
                         raw.extend(row.statuses());
                         raw.push(b'\t');
@@ -273,7 +553,8 @@ impl Log {
     }
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct ShowDiffMode {
     #[arg(long, overrides_with_all = ["full", "cc"])]
@@ -290,7 +571,8 @@ struct ShowDiffMode {
     numstat: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct ShowPresentation {
     /// Compare a merge separately with each parent.
@@ -306,7 +588,8 @@ struct ShowPresentation {
     dirstat: Vec<String>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct ShowCombined {
     #[command(flatten)]
@@ -324,7 +607,8 @@ pub(crate) struct ShowCombined {
     no_commit_id: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct ShowTargets {
     #[arg(long)]
@@ -342,7 +626,8 @@ pub(crate) struct ShowTargets {
     paths: Vec<OsString>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[command(args_override_self = true)]
 pub struct Show {
     #[arg(skip)]
@@ -441,6 +726,105 @@ impl ShowOrder {
 }
 
 impl Show {
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<(Self, bool)> {
+        let mut args = Self::default();
+        let mut separator = false;
+        let mut seen_no_patch = false;
+        let mut seen_diff_output = false;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            if separator {
+                args.targets.paths.push(arg.clone());
+                continue;
+            }
+            let s = arg.to_str()?;
+            if s == "--" {
+                separator = true;
+                continue;
+            }
+            if s.is_empty() || s == "-" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                args.targets.revisions.push(arg.clone());
+                continue;
+            }
+            if args.pretty.fast_parse_color(s) {
+                continue;
+            }
+            if let Some(n) = s
+                .strip_prefix("--max-count=")
+                .or_else(|| s.strip_prefix("-n"))
+                && !n.is_empty()
+            {
+                args.limits.max_count = Some(n.parse().ok()?);
+                continue;
+            }
+            if let Some(fmt) = s
+                .strip_prefix("--format=")
+                .or_else(|| s.strip_prefix("--pretty="))
+            {
+                args.pretty.push_format(fmt.to_owned());
+                continue;
+            }
+            match s {
+                "-n" | "--max-count" => {
+                    let val = iter.next()?.to_str()?;
+                    args.limits.max_count = Some(val.parse().ok()?);
+                }
+                "--oneline" => {
+                    args.pretty.set_oneline();
+                }
+                "--format" | "--pretty" => {
+                    args.pretty.push_format("medium".to_owned());
+                }
+                "--stat" => {
+                    seen_diff_output = true;
+                    args.mode.stat = true;
+                }
+                "--numstat" => {
+                    seen_diff_output = true;
+                    args.mode.numstat = true;
+                }
+                "--raw" => {
+                    seen_diff_output = true;
+                    args.mode.raw = true;
+                }
+                "-p" | "--patch" => {
+                    seen_diff_output = true;
+                    args.combined.patch = true;
+                }
+                "--cc" => {
+                    args.combined.cc = true;
+                    args.combined.full = false;
+                    args.mode.remerge_diff = false;
+                }
+                "-c" => {
+                    args.combined.full = true;
+                    args.combined.cc = false;
+                    args.mode.remerge_diff = false;
+                }
+                "-s" | "--no-patch" => {
+                    seen_no_patch = true;
+                    args.targets.no_patch = true;
+                }
+                "--first-parent" => {
+                    args.presentation.first_parent = true;
+                }
+                "--no-commit-id" => {
+                    args.combined.no_commit_id = true;
+                }
+                _ => return None,
+            }
+        }
+        // Let Clap's ShowOrder handle mixed `-s` + diff-output flag ordering/conflicts.
+        if seen_no_patch && seen_diff_output {
+            return None;
+        }
+        args.separated_template = args.pretty.last_format_is_separated_template();
+        Some((args, separator))
+    }
+
     /// Ordinary show preserves the operand order and can display non-commits.
     /// A range or explicit count switches to the same history walk as log.
     fn walked_commits(
@@ -796,14 +1180,17 @@ impl Show {
     }
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum TagCleanup {
+    #[default]
     Strip,
     Whitespace,
     Verbatim,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct TagSigning {
     #[arg(short, long, overrides_with_all = ["no_sign", "local_user"])]
@@ -832,7 +1219,8 @@ fn tag_lines(value: &str) -> std::result::Result<i32, &'static str> {
     i32::try_from(n).map_err(|_| "tag line count out of range")
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct TagOutput {
     /// List the first N message lines (one by default).
@@ -855,7 +1243,8 @@ struct TagOutput {
     names: Vec<OsString>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct Tag {
     #[command(flatten)]
     signing: TagSigning,
@@ -866,6 +1255,62 @@ pub struct Tag {
 }
 
 impl Tag {
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<Self> {
+        let mut args = Self::default();
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            let s = arg.to_str()?;
+            if s.is_empty() || s == "-" || s == "--" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                args.output.names.push(arg.clone());
+                continue;
+            }
+            if args.output.color.fast_parse_flag(s) {
+                continue;
+            }
+            if let Some(key) = s.strip_prefix("--sort=") {
+                args.filters.sort.push(key.to_owned());
+                continue;
+            }
+            if let Some(fmt) = s.strip_prefix("--format=") {
+                if args.output.format.is_some() {
+                    return None;
+                }
+                args.output.format = Some(fmt.to_owned());
+                continue;
+            }
+            match s {
+                "-l" | "--list" => {
+                    args.signing.list = true;
+                }
+                "-i" | "--ignore-case" => {
+                    if args.output.ignore_case {
+                        return None;
+                    }
+                    args.output.ignore_case = true;
+                }
+                "--sort" => {
+                    let val = iter.next()?.to_str()?;
+                    args.filters.sort.push(val.to_owned());
+                }
+                "--format" => {
+                    if args.output.format.is_some() {
+                        return None;
+                    }
+                    let val = iter.next()?.to_str()?;
+                    if val.starts_with('-') {
+                        return None;
+                    }
+                    args.output.format = Some(val.to_owned());
+                }
+                _ => return None,
+            }
+        }
+        Some(args)
+    }
+
     /// Filters that imply list mode.
     fn filters_list(&self) -> bool {
         let filters = &self.filters;

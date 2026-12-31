@@ -1088,7 +1088,8 @@ fn relative_cow<'a>(prefix: &[u8], path: &'a [u8]) -> Cow<'a, [u8]> {
     Cow::Owned(result)
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[command(group(clap::ArgGroup::new("branch_action").args([
     "delete", "force_delete", "move_branch", "set_upstream_to", "unset_upstream", "show_current",
 ])))]
@@ -1108,7 +1109,8 @@ pub(crate) struct BranchArgs {
     upstream: BranchUpstreamArgs,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct BranchCreateArgs {
     #[arg(short,long,conflicts_with_all=["branch_action","list","copy","force_copy","force_move","recurse_submodules"],requires="names")]
@@ -1121,7 +1123,8 @@ struct BranchCreateArgs {
     no_track: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct BranchListingArgs {
     #[arg(short = 'a', long)]
@@ -1138,7 +1141,8 @@ struct BranchListingArgs {
     list: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct BranchUpstreamArgs {
     /// Format each listed branch with `for-each-ref` atoms.
@@ -1154,7 +1158,8 @@ struct BranchUpstreamArgs {
     names: Vec<OsString>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct BranchActions {
     #[arg(short = 'd', long)]
@@ -1180,6 +1185,134 @@ struct BranchActions {
 }
 
 impl BranchArgs {
+    pub(crate) fn fast_parse(rest: &[OsString]) -> Option<(bool, Self, bool)> {
+        let mut args = Self::default();
+        let mut quiet = false;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            let s = arg.to_str()?;
+            if s.is_empty() || s == "-" || s == "--" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                args.upstream.names.push(arg.clone());
+                continue;
+            }
+            if args.color.fast_parse_flag(s) {
+                continue;
+            }
+            if let Some(key) = s.strip_prefix("--sort=") {
+                args.filters.sort.push(key.to_owned());
+                continue;
+            }
+            if let Some(fmt) = s.strip_prefix("--format=") {
+                if args.upstream.format.is_some() {
+                    return None;
+                }
+                args.upstream.format = Some(fmt.to_owned());
+                continue;
+            }
+            match s {
+                "--all" => {
+                    if args.listing.all {
+                        return None;
+                    }
+                    args.listing.all = true;
+                }
+                "--remotes" => {
+                    if args.listing.remotes {
+                        return None;
+                    }
+                    args.listing.remotes = true;
+                }
+                "--verbose" => {
+                    args.listing.verbose = args.listing.verbose.saturating_add(1);
+                }
+                "--list" => {
+                    if args.listing.list {
+                        return None;
+                    }
+                    args.listing.list = true;
+                }
+                "--show-current" => {
+                    if args.listing.show_current {
+                        return None;
+                    }
+                    args.listing.show_current = true;
+                }
+                "--ignore-case" => {
+                    if args.upstream.ignore_case {
+                        return None;
+                    }
+                    args.upstream.ignore_case = true;
+                }
+                "--quiet" => {
+                    if quiet {
+                        return None;
+                    }
+                    quiet = true;
+                }
+                "--sort" => {
+                    let val = iter.next()?.to_str()?;
+                    args.filters.sort.push(val.to_owned());
+                }
+                "--format" => {
+                    if args.upstream.format.is_some() {
+                        return None;
+                    }
+                    let val = iter.next()?.to_str()?;
+                    if val.starts_with('-') {
+                        return None;
+                    }
+                    args.upstream.format = Some(val.to_owned());
+                }
+                _ if !s.starts_with("--") => {
+                    for b in s.as_bytes()[1..].iter().copied() {
+                        match b {
+                            b'a' => {
+                                if args.listing.all {
+                                    return None;
+                                }
+                                args.listing.all = true;
+                            }
+                            b'r' => {
+                                if args.listing.remotes {
+                                    return None;
+                                }
+                                args.listing.remotes = true;
+                            }
+                            b'v' => {
+                                args.listing.verbose = args.listing.verbose.saturating_add(1);
+                            }
+                            b'l' => {
+                                if args.listing.list {
+                                    return None;
+                                }
+                                args.listing.list = true;
+                            }
+                            b'i' => {
+                                if args.upstream.ignore_case {
+                                    return None;
+                                }
+                                args.upstream.ignore_case = true;
+                            }
+                            b'q' => {
+                                if quiet {
+                                    return None;
+                                }
+                                quiet = true;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let show_current = args.listing.show_current;
+        Some((quiet, args, show_current))
+    }
+
     pub(crate) fn lists_branches(&self) -> bool {
         !self.listing.show_current
             && !self.actions.delete
@@ -1675,6 +1808,7 @@ fn display_width(bytes: &[u8]) -> usize {
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum TrackMode {
     Direct,
     Inherit,

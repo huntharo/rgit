@@ -143,19 +143,20 @@ pub struct Describe {
 
 // Keep the repeated ref selectors in their own clap builder frame. Their
 // occurrence order is captured by selectors::ordered_inputs before decoding.
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct RefSelectors {
     #[arg(long, num_args = 0, default_missing_value = "")]
     alternate_refs: Vec<OsString>,
     #[arg(long, num_args = 0, default_missing_value = "")]
-    all: Vec<OsString>,
+    pub(crate) all: Vec<OsString>,
     #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
-    branches: Vec<OsString>,
+    pub(crate) branches: Vec<OsString>,
     #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
-    tags: Vec<OsString>,
+    pub(crate) tags: Vec<OsString>,
     #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
-    remotes: Vec<OsString>,
+    pub(crate) remotes: Vec<OsString>,
     #[arg(long, require_equals = true)]
     glob: Vec<OsString>,
     #[arg(long, require_equals = true)]
@@ -163,65 +164,69 @@ pub(crate) struct RefSelectors {
     #[arg(long, require_equals = true)]
     exclude_hidden: Vec<OsString>,
     #[arg(long, num_args = 0, default_missing_value = "")]
-    not: Vec<OsString>,
+    pub(crate) not: Vec<OsString>,
     #[arg(long, num_args = 0, default_missing_value = "")]
     stdin: Vec<OsString>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct RevList {
     #[command(flatten)]
-    traversal: RevListTraversal,
+    pub(crate) traversal: RevListTraversal,
     #[command(flatten)]
-    display: RevListDisplay,
+    pub(crate) display: RevListDisplay,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
-struct RevListTraversal {
+pub(crate) struct RevListTraversal {
     #[arg(long)]
-    first_parent: bool,
+    pub(crate) first_parent: bool,
     #[arg(long, overrides_with_all = ["min_parents", "no_min_parents"])]
-    merges: bool,
+    pub(crate) merges: bool,
     #[arg(long, overrides_with_all = ["max_parents", "no_max_parents"])]
-    no_merges: bool,
+    pub(crate) no_merges: bool,
     #[command(flatten)]
-    limits: crate::history_cli::WalkLimits,
+    pub(crate) limits: crate::history_cli::WalkLimits,
     #[arg(long)]
-    reverse: bool,
+    pub(crate) reverse: bool,
     #[arg(long)]
-    left_right: bool,
+    pub(crate) left_right: bool,
     #[arg(long, conflicts_with = "cherry_pick")]
     cherry_mark: bool,
     #[arg(long)]
     cherry_pick: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
-struct RevListDisplay {
+pub(crate) struct RevListDisplay {
     #[command(flatten)]
     quiet: crate::shared_args::QuietArg,
     #[arg(long)]
-    count: bool,
+    pub(crate) count: bool,
     #[arg(long)]
     timestamp: bool,
     #[arg(long)]
-    no_object_names: bool,
+    pub(crate) no_object_names: bool,
     #[arg(long)]
-    objects: bool,
+    pub(crate) objects: bool,
     #[arg(long, conflicts_with = "no_use_bitmap_index")]
-    use_bitmap_index: bool,
+    pub(crate) use_bitmap_index: bool,
     #[arg(long)]
-    no_use_bitmap_index: bool,
-    revisions: Vec<OsString>,
+    pub(crate) no_use_bitmap_index: bool,
+    pub(crate) revisions: Vec<OsString>,
     #[arg(last = true)]
-    paths: Vec<OsString>,
+    pub(crate) paths: Vec<OsString>,
 }
 
 // Separate flattened groups keep each generated clap builder frame small;
 // the parser stack tests run on 256 KiB threads.
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct ListOutput {
     #[arg(long, visible_alias="pretty",num_args=0..=1,require_equals=true,default_missing_value="medium",action=clap::ArgAction::Append)]
@@ -275,7 +280,8 @@ impl ListOutput {
     }
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub struct RevListOrder {
     #[arg(long)]
@@ -310,14 +316,15 @@ pub struct RevListOrder {
     )]
     ancestry_path: Vec<OsString>,
     #[arg(long, overrides_with_all = ["date_order", "author_date_order"])]
-    topo_order: bool,
+    pub(crate) topo_order: bool,
     #[arg(long, overrides_with_all = ["topo_order", "author_date_order"])]
-    date_order: bool,
+    pub(crate) date_order: bool,
     #[arg(long, overrides_with_all = ["topo_order", "date_order"])]
-    author_date_order: bool,
+    pub(crate) author_date_order: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub struct RevListObjects {
     #[command(flatten)]
@@ -326,7 +333,8 @@ pub struct RevListObjects {
     filter_args: RevListObjectFilter,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct RevListObjectScope {
     #[arg(long)]
@@ -349,7 +357,8 @@ struct RevListObjectScope {
     objects_edge_aggressive: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct RevListObjectFilter {
     /// Omit objects: blob:none, blob:limit=<n>[kmg], tree:<depth>,
@@ -374,10 +383,70 @@ struct RevListObjectFilter {
     missing: Option<String>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct OrderedArgs {
     #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
     args: Vec<OsString>,
+}
+
+impl OrderedArgs {
+    /// Zero-Clap direct parser for `rev-parse`. Falls back to Clap whenever any
+    /// argument could be intercepted as `-h`/`--help` or a global `CliOptions`
+    /// flag before Clap's `trailing_var_arg` starts.
+    pub(crate) fn fast_parse_rev_parse(rest: &[OsString]) -> Option<Self> {
+        let mut slice = rest;
+        if let Some(first) = slice.first() {
+            if first == "--" {
+                slice = &slice[1..];
+                return Some(Self {
+                    args: slice.to_vec(),
+                });
+            }
+        } else {
+            return Some(Self { args: Vec::new() });
+        }
+        // Only the first token before `trailing_var_arg` activates can be
+        // intercepted by Clap as `-h`/`--help` or a global `CliOptions` flag.
+        // Still guard against any global flag anywhere before `--` for safety.
+        for arg in slice {
+            let Some(s) = arg.to_str() else {
+                continue;
+            };
+            if s == "--" {
+                break;
+            }
+            if matches!(
+                s,
+                "-h" | "--help"
+                    | "-C"
+                    | "-c"
+                    | "-p"
+                    | "--paginate"
+                    | "-P"
+                    | "--no-pager"
+                    | "--no-advice"
+                    | "--no-replace-objects"
+                    | "--glob-pathspecs"
+                    | "--noglob-pathspecs"
+                    | "--literal-pathspecs"
+                    | "--icase-pathspecs"
+            ) || s.starts_with("-h")
+                || s.starts_with("-C")
+                || s.starts_with("-c")
+                || s.starts_with("-p")
+                || s.starts_with("-P")
+                || s.starts_with("--help=")
+                || s.starts_with("--paginate=")
+                || s.starts_with("--no-pager=")
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            args: slice.to_vec(),
+        })
+    }
 }
 
 #[derive(Args)]

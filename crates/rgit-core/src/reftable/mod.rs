@@ -383,7 +383,7 @@ impl Stack {
         let mut sizes: Vec<u64> = observed_tables
             .common
             .iter()
-            .map(|t| t.bytes.len() as u64)
+            .map(|t| t.file_len())
             .collect();
         sizes.push(bytes.len() as u64);
         let mut _input_locks = Vec::new();
@@ -399,7 +399,8 @@ impl Stack {
                     _input_locks = inputs;
                     let mut decoded = Vec::with_capacity(observed_tables.common.len() - candidate);
                     for layer in &observed_tables.common[candidate..] {
-                        let t = file::decode(&layer.bytes)?;
+                        let raw = layer.full_bytes()?;
+                        let t = file::decode(&raw)?;
                         if t.header.hash != self.hash {
                             return Err(FormatError::Hash.into());
                         }
