@@ -37,7 +37,7 @@ a timing as evidence of equivalent work.
 | `rev-list --count HEAD` | 1,532.081 | 870.523 | exact |
 | `log -n 50 --oneline -- init/main.c` | 60.260 | 113.113 | exact |
 | `apply --cached` | 74.349 | 50.936 | state |
-| `write-tree` after apply | 17.466 | 27.340 | exact |
+| `write-tree` after apply | 71.839 | 89.078 | state |
 | `clone --no-checkout --filter=tree:0` (full Linux) | 62,290.454 | 139,290.446 | state |
 
 Full Smart HTTP clone + initial checkout head-to-head results across five OSS
