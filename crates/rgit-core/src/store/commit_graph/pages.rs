@@ -9,8 +9,8 @@ use std::sync::{Mutex, OnceLock};
 // OIDs scatter adjacent commits across the file. Small reads keep a
 // short page of history cheap. Once a group is hot, amortize the remaining
 // system calls with one contiguous read. Each page keeps its first bytes.
-const PAGE: usize = 2048;
-const GROUP: usize = 128;
+const PAGE: usize = 1024;
+const GROUP: usize = 256;
 type Page = OnceLock<Box<[u8]>>;
 struct Group {
     pages: Box<[Page]>,
@@ -333,9 +333,13 @@ impl Pages {
             return Ok(bytes);
         }
         *misses += 1;
-        // A zero-length record requests explicit wide-walk promotion.
-        // Keep short walks sparse even for interleaved CDAT reads.
-        let threshold = if record_len == 0 { 0 } else { GROUP / 8 };
+        // Keep the first 16 scattered CDAT reads within 16 KiB. Path logs
+        // touch many such groups before the wide walk promotes them.
+        let threshold = match record_len {
+            0 => 0, // Explicit wide-walk promotion.
+            4 | 8 | 16 => GROUP / 16,
+            _ => GROUP / 8,
+        };
         // In a sub-group file the fanout, names, dates and CDAT
         // all contribute to the same miss counter, even for a handful
         // of commits. Avoid copying those sparse pages a second time.
@@ -469,6 +473,15 @@ mod tests {
             pages.get(at..at + 16)?;
         }
         assert_eq!(materialized(&pages), (16, 0));
+        let bytes: usize = pages
+            .groups
+            .iter()
+            .filter_map(OnceLock::get)
+            .flat_map(|group| group.pages.iter())
+            .filter_map(OnceLock::get)
+            .map(|page| page.len())
+            .sum();
+        assert!(bytes <= 16 * 1024, "retained {bytes} sparse bytes");
         Ok(())
     }
 
