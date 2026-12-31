@@ -1076,6 +1076,9 @@ impl Repository {
                 use crate::status::cache_tree::{CacheTree, HeadView, head_view};
                 let mut head = match baseline {
                     Some((mut objects, root)) => {
+                        if view.len() >= 512 {
+                            objects.expect_long_walk();
+                        }
                         let cache = CacheTree::for_index(&view, hash)?;
                         head_view(&mut objects, root, hash, &view, Some(&cache))?
                     }
@@ -1199,7 +1202,7 @@ impl Repository {
             Some(objects) => objects,
             None => {
                 let mut objects = InspectionObjects::new(self, &common)?;
-                if changes.len() >= 32 {
+                if changes.len() >= 8 {
                     objects.expect_long_walk();
                 }
                 objects
@@ -1321,28 +1324,255 @@ impl Repository {
         });
         request.order.apply(&mut changes, |c| &c.path)?;
         let worktree = matches!(source, IndexToWorktree | TreeToWorktree(_));
-        // Keep attribute selection, abbreviation, alignment and output on this
-        // thread. Overlap only independent local packed reads, in path order.
-        let mut reads = Vec::new();
-        if cfg!(unix)
-            && patch
-            && matches!(source, Trees(..) | TreesById(..))
-            && changes.len() >= 4096
+        // Parallelize independent tree-to-tree blob reads, line alignment
+        // (Myers/Histogram/Patience/Minimal), and patch/stat formatting across
+        // worker chunks while merging results in exact path order.
+        #[cfg(unix)]
+        if matches!(source, Trees(..) | TreesById(..))
+            && changes.len() >= 64
             && request.submodule == SubmoduleFormat::Short
+            && !interactive
+            && !request.check
+            && request.relative.is_empty()
+            && matches!(
+                style,
+                HistoryDiff::Patch | HistoryDiff::Stat | HistoryDiff::StatPatch
+            )
+            && versions.is_empty()
+            && binary_overrides.is_empty()
+            && !headings.has_attr_tree_source()
             && self.can_overlap_tree_diff()
         {
-            for change in &changes {
-                let path = change.path.as_slice();
-                let from = change.rename.as_ref().map_or(path, |rename| &rename.from);
-                reads.push((
-                    before.get(from).copied().filter(|_| change.code != b'A'),
-                    after.get(path).copied(),
-                ));
+            objects.prepare_parallel_reads(changes.len().saturating_mul(2));
+            let max_lanes = 4usize;
+            let lanes = std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(max_lanes))
+                .min((changes.len() / 32).max(1));
+            if lanes > 1 {
+                let chunk_size = (changes.len() / (lanes * 4)).clamp(8, 64);
+                let chunks: Vec<&[DiffChange]> = changes.chunks(chunk_size).collect();
+                let num_chunks = chunks.len();
+                let active_lanes = lanes.min(num_chunks);
+                let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+                let results: Vec<std::sync::Mutex<Option<DiffReport>>> = (0..num_chunks)
+                    .map(|_| std::sync::Mutex::new(None))
+                    .collect();
+                let io = crate::fsx::current_io_scope();
+                let abbrev_opt = request
+                    .content
+                    .abbreviation
+                    .filter(|_| !request.content.auto_abbrev);
+                let run_lane = |lane_objects: &mut InspectionObjects,
+                                lane_headings: &mut Headings<'_>,
+                                lane_abbrev: &mut Option<crate::log_show::Abbreviations>|
+                 -> Result<(), Error> {
+                    loop {
+                        let idx = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= chunks.len() {
+                            break;
+                        }
+                        let mut local = DiffReport::default();
+                        for change in chunks[idx] {
+                            let path = change.path.as_slice();
+                            let from = change.rename.as_ref().map_or(path, |r| &r.from);
+                            let old_entry = before
+                                .get(from)
+                                .filter(|_| change.code != b'A')
+                                .filter(|entry| !entry.intent_to_add || change.code == b'D');
+                            let new_entry = after.get(path);
+                            let mut stat = None;
+                            if count_files && old_entry.map(|e| e.id) != new_entry.map(|e| e.id) {
+                                local.damage.push(([prefix, path].concat(), 1));
+                            }
+                            if change.code != b'U' && (payload || inspect_lines) {
+                                let (old, new) = diff_blob_pair(
+                                    lane_objects,
+                                    old_entry.copied(),
+                                    new_entry.copied(),
+                                )?;
+                                let path_attrs = lane_headings.for_path(path)?;
+                                let binary = path_attrs.binary.unwrap_or_else(|| {
+                                    request.content.is_binary(
+                                        old.as_ref().map_or(b"".as_slice(), |v| &v.data),
+                                        new.as_ref().map_or(b"".as_slice(), |v| &v.data),
+                                    )
+                                });
+                                let display = change.rename.as_ref().map_or_else(
+                                    || change.path.clone(),
+                                    |rename| rename_stat_path(&rename.from, path),
+                                );
+                                let display = [prefix, display.as_slice()].concat();
+                                let from_shown =
+                                    [prefix, change.rename.as_ref().map_or(path, |r| &r.from)]
+                                        .concat();
+                                let to_shown = [prefix, path].concat();
+                                let same_gitlink =
+                                    old.as_ref().zip(new.as_ref()).is_some_and(|(a, b)| {
+                                        a.mode == GITLINK && b.mode == GITLINK && a.id == b.id
+                                    });
+                                let pair = DiffPair {
+                                    from: &from_shown,
+                                    to: &to_shown,
+                                    old: old.as_ref(),
+                                    new: new.as_ref(),
+                                    rename: change.rename.as_ref(),
+                                    copy: change.code == b'C',
+                                    dissimilarity: change.dissimilarity,
+                                    unhashed: before.contains_key(path) && touched.contains(path),
+                                };
+                                let patch_start = local.diff.patch.len();
+                                stat = report_pair(
+                                    &mut local,
+                                    &pair,
+                                    display,
+                                    change.code,
+                                    request,
+                                    Some(PairAttributes {
+                                        heading: path_attrs.heading,
+                                        binary,
+                                    }),
+                                    lane_abbrev.as_mut(),
+                                )?;
+                                if local.diff.patch.len() > patch_start
+                                    && path_attrs.words != Default::default()
+                                {
+                                    local.word_drivers.push((patch_start, path_attrs.words));
+                                }
+                                if same_gitlink && let Some(row) = &mut stat {
+                                    row.insertions = 0;
+                                    row.deletions = 0;
+                                    if let Some(last) = local.diff.stats.last_mut() {
+                                        last.insertions = 0;
+                                        last.deletions = 0;
+                                    }
+                                }
+                            } else {
+                                local.different = true;
+                            }
+                            if request.raw || style == HistoryDiff::Stat {
+                                local.raw.push(raw_row(
+                                    change,
+                                    old_entry,
+                                    new_entry,
+                                    touched.contains(path) && !hashed.contains(path),
+                                    false,
+                                    stat,
+                                ));
+                            }
+                            local.entries.push(change.clone());
+                        }
+                        *results[idx]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(local);
+                    }
+                    Ok(())
+                };
+                let worker_ok = std::thread::scope(|scope| -> Result<bool, Error> {
+                    let worker_count = active_lanes.saturating_sub(1);
+                    let mut readers = Vec::with_capacity(worker_count);
+                    for _ in 0..worker_count {
+                        let mut lane_objects = match objects.history_reader() {
+                            Some(reader) => reader,
+                            None => InspectionObjects::new(self, &common)?,
+                        };
+                        lane_objects.expect_long_walk();
+                        lane_objects.set_delta_cache_limit(1024 * 1024);
+                        readers.push(lane_objects);
+                    }
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for mut lane_objects in readers {
+                        let io = io.clone();
+                        let run_lane = &run_lane;
+                        let repo = self;
+                        handles.push(std::thread::Builder::new().spawn_scoped(
+                            scope,
+                            move || -> Result<(), Error> {
+                                let _guard = crate::fsx::enter_io_scope(io);
+                                let mut lane_headings = if payload || inspect_lines {
+                                    Headings::new(
+                                        repo,
+                                        request.content.textconv_drivers,
+                                        request.content.config_settings,
+                                        Vec::new(),
+                                        patch,
+                                    )
+                                } else {
+                                    Headings::default()
+                                };
+                                let mut lane_abbrev =
+                                    if patch && request.content.abbreviation.is_some() {
+                                        Some(repo.abbreviations(abbrev_opt)?)
+                                    } else {
+                                        None
+                                    };
+                                run_lane(&mut lane_objects, &mut lane_headings, &mut lane_abbrev)
+                            },
+                        )?);
+                    }
+                    let mut main_abbrev = if patch && request.content.abbreviation.is_some() {
+                        Some(self.abbreviations(abbrev_opt)?)
+                    } else {
+                        None
+                    };
+                    let main_res = run_lane(&mut objects, &mut headings, &mut main_abbrev);
+                    let mut worker_err = None;
+                    for h in handles {
+                        if let Err(err) = h
+                            .join()
+                            .map_err(|_| crate::inspection::store_corrupt("diff worker failed"))?
+                            && worker_err.is_none()
+                        {
+                            worker_err = Some(err);
+                        }
+                    }
+                    main_res?;
+                    if let Some(err) = worker_err {
+                        return Err(err);
+                    }
+                    Ok(true)
+                })?;
+                if worker_ok {
+                    let mut done_chunks = Vec::with_capacity(results.len());
+                    let mut total_patch = 0usize;
+                    let mut total_stats = 0usize;
+                    let mut total_raw = 0usize;
+                    for slot in results {
+                        if let Some(chunk) = slot
+                            .into_inner()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        {
+                            total_patch += chunk.diff.patch.len();
+                            total_stats += chunk.diff.stats.len();
+                            total_raw += chunk.raw.len();
+                            done_chunks.push(chunk);
+                        }
+                    }
+                    report.diff.patch.reserve(total_patch);
+                    report.diff.stats.reserve(total_stats);
+                    report.raw.reserve(total_raw);
+                    report.entries.reserve(changes.len());
+                    for chunk in done_chunks {
+                        let patch_offset = report.diff.patch.len();
+                        for (off, drv) in chunk.word_drivers {
+                            report.word_drivers.push((patch_offset + off, drv));
+                        }
+                        report.diff.patch.extend_from_slice(&chunk.diff.patch);
+                        report.diff.stats.extend(chunk.diff.stats);
+                        report.raw.extend(chunk.raw);
+                        report.damage.extend(chunk.damage);
+                        for _ in 0..chunk.entries.len() {
+                            crate::store::bump_patch_worker_pair();
+                        }
+                        report.entries.extend(chunk.entries);
+                        report.different |= chunk.different;
+                    }
+                    return Ok(report);
+                }
             }
         }
+
         let mut render = |mut change: DiffChange,
-                          objects: &mut InspectionObjects,
-                          ready: Option<PatchRead>|
+                          objects: &mut InspectionObjects|
          -> Result<(), Error> {
             let original;
             let path = if request.relative.is_empty() {
@@ -1418,8 +1648,6 @@ impl Repository {
                         old_entry.map(|e| diff_blob(objects, e)).transpose()?,
                         Some(version),
                     )
-                } else if let Some(pair) = ready {
-                    pair?
                 } else {
                     diff_blob_pair(objects, old_entry.copied(), new_entry.copied())?
                 };
@@ -1553,75 +1781,11 @@ impl Repository {
             report.entries.push(change);
             Ok(())
         };
-        if reads.is_empty() {
-            for change in changes {
-                render(change, &mut objects, None)?;
-            }
-        } else {
-            std::thread::scope(|scope| {
-                let readers = patch_readers(scope, &objects, &reads);
-                for (index, change) in changes.into_iter().enumerate() {
-                    let ready = if !readers.is_empty()
-                        && let Some(reader) = &readers[index % readers.len()]
-                    {
-                        let pair = reader
-                            .recv()
-                            .map_err(|_| crate::inspection::store_corrupt("diff reader failed"))?;
-                        crate::store::bump_patch_worker_pair();
-                        Some(pair)
-                    } else {
-                        None
-                    };
-                    render(change, &mut objects, ready)?;
-                }
-                Ok::<_, Error>(())
-            })?;
+        for change in changes {
+            render(change, &mut objects)?;
         }
         Ok(report)
     }
-}
-
-type PatchRead = Result<(Option<Version>, Option<Version>), Error>;
-
-/// At most one outstanding pair per reader. Dropping the receivers on an
-/// early return cancels the workers before the enclosing scope exits.
-fn patch_readers<'scope>(
-    _scope: &'scope std::thread::Scope<'scope, '_>,
-    _objects: &InspectionObjects,
-    _reads: &'scope [(Option<&IndexEntry>, Option<&IndexEntry>)],
-) -> Vec<Option<std::sync::mpsc::Receiver<PatchRead>>> {
-    #[cfg(unix)]
-    {
-        let count =
-            std::thread::available_parallelism().map_or(0, |n| n.get().saturating_sub(1).min(3));
-        (0..count)
-            .map(|lane| {
-                let mut reader = _objects.history_reader()?;
-                reader.expect_long_walk();
-                let io = crate::fsx::current_io_scope();
-                let (send, receive) = std::sync::mpsc::sync_channel(0);
-                std::thread::Builder::new()
-                    .spawn_scoped(_scope, move || {
-                        let _guard = crate::fsx::enter_io_scope(io);
-                        for &(old, new) in _reads[lane..].iter().step_by(count) {
-                            let result = (|| {
-                                Ok((
-                                    old.map(|e| diff_blob(&mut reader, e)).transpose()?,
-                                    new.map(|e| diff_blob(&mut reader, e)).transpose()?,
-                                ))
-                            })();
-                            if send.send(result).is_err() {
-                                break;
-                            }
-                        }
-                    })
-                    .ok()?;
-                Some(receive)
-            })
-            .collect()
-    }
-    #[cfg(not(unix))]
-    Vec::new()
 }
 
 fn relative_name<'a>(path: &'a [u8], prefix: &[u8]) -> &'a [u8] {
@@ -2360,6 +2524,7 @@ pub(crate) struct ContentChecks<'a> {
     rows: Vec<Result<Check, Error>>,
     stat_start: usize,
     stats: Vec<StatCheck>,
+    all_match: bool,
     trust: &'a crate::status::Trust,
 }
 
@@ -2390,8 +2555,16 @@ impl<'a> ContentChecks<'a> {
             rows: Vec::new(),
             stat_start: 0,
             stats: Vec::new(),
+            all_match: false,
             trust,
         }
+    }
+
+    /// True when the entire index (`0..index.len()`) has already been proven
+    /// stat-clean by a parallel pass and no filesystem monitor overrides it.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn all_entries_proven(&self) -> bool {
+        self.all_match && self.stat_start == 0 && self.stats.len() == self.index.len()
     }
 
     // Only plain regular rows can be proven clean by the parallel pass.
@@ -2546,14 +2719,19 @@ impl<'a> ContentChecks<'a> {
                 }
             })
             .collect();
+        self.all_match = self.stats.len() == self.index.len()
+            && self.stats.iter().all(|&s| s == StatCheck::Match);
     }
 
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn prefetch_stats_detached(&mut self, anchor: &Anchor, start: usize) -> bool {
         if self.workers > 1 && start >= self.stat_start + self.stats.len() {
             self.stat_start = start;
-            let count = (self.index.len() - start).min(Self::WINDOW * 8);
+            let count = (self.index.len() - start).min(Self::WINDOW * 16);
             let (stats, parallel) = self.stat_candidates_at(anchor, start, count);
+            self.all_match = start == 0
+                && stats.len() == self.index.len()
+                && stats.iter().all(|&s| s == StatCheck::Match);
             self.stats = stats;
             return parallel;
         }
@@ -2574,23 +2752,28 @@ impl<'a> ContentChecks<'a> {
         let mut result = vec![StatCheck::Read; count];
         let io_scope = crate::fsx::current_io_scope();
         let mut tail = result.as_mut_slice();
-        let mut work = Vec::with_capacity(ranges.len());
+        type StatChunk<'b> = std::sync::Mutex<Option<(usize, &'b mut [StatCheck])>>;
+        let mut work: Vec<StatChunk<'_>> = Vec::with_capacity(ranges.len());
         for (lo, hi) in ranges {
             let (chunk, rest) = tail.split_at_mut(hi - lo);
             tail = rest;
-            work.push((start + lo, chunk));
+            work.push(std::sync::Mutex::new(Some((start + lo, chunk))));
         }
         let workers = self.workers.min(work.len());
         #[cfg(target_os = "linux")]
-        let workers = workers.min(count.div_ceil(1024).max(2));
-        let work = &std::sync::Mutex::new(work.into_iter());
+        let workers = workers.min(count.div_ceil(512).max(2));
+        let next_idx = &std::sync::atomic::AtomicUsize::new(0);
+        let work = &work;
         std::thread::scope(|scope| {
             let run = move |io_scope| {
                 let _guard = crate::fsx::enter_io_scope(io_scope);
                 let mut dirs = crate::status::DirCache::new(anchor);
                 loop {
-                    let next = work.lock().ok().and_then(|mut work| work.next());
-                    let Some((first, chunk)) = next else { break };
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(slot) = work.get(idx) else { break };
+                    let Some((first, chunk)) = slot.lock().ok().and_then(|mut g| g.take()) else {
+                        continue;
+                    };
                     for (pos, clean) in (first..).zip(chunk) {
                         if index.plain(pos)
                             && matches!(index.mode(pos), 0o100644 | 0o100755)
@@ -2708,7 +2891,7 @@ impl<'a> ContentChecks<'a> {
         // and attribute decisions still use the smaller ordered window.
         if start >= self.stat_start + self.stats.len() {
             self.stat_start = start;
-            let count = (index.len() - start).min(Self::WINDOW * 8);
+            let count = (index.len() - start).min(Self::WINDOW * 16);
             self.stats = self.stat_candidates(reader, start, count);
         }
     }

@@ -406,6 +406,25 @@ impl Repository {
             .transpose()?;
         let mut probe = None;
         let mut ignore_modes = BTreeMap::new();
+        // Single scan over the index to find both stage-0 gitlinks and
+        // indexed `.gitattributes` entries without touching all paths twice.
+        let mut indexed_attrs = Vec::new();
+        let mut index_gitlinks = Vec::new();
+        for position in 0..index.len() {
+            if index.mode(position) == GITLINK && index.stage(position) == 0 {
+                index_gitlinks.push(index.path(position));
+            }
+            let path = index.path(position);
+            if path.len() >= 14
+                && path.last() == Some(&b's')
+                && path.ends_with(b".gitattributes")
+                && let Some(entry) = index.get(position)
+            {
+                indexed_attrs.push(entry.to_index_entry());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let has_indexed_attrs = !indexed_attrs.is_empty();
         // Gitlinks inside directories the cache-tree shares with HEAD are
         // also index rows, so HEAD's remaining rows and the index cover all.
         let gitlinks = head
@@ -413,13 +432,7 @@ impl Repository {
             .iter()
             .filter(|entry| entry.mode == GITLINK && entry.stage == 0)
             .map(|entry| entry.path.as_slice())
-            .chain(
-                (0..index.len())
-                    .filter(|&position| {
-                        index.mode(position) == GITLINK && index.stage(position) == 0
-                    })
-                    .map(|position| index.path(position)),
-            );
+            .chain(index_gitlinks);
         for path in gitlinks {
             if !ignore_modes.contains_key(path) {
                 let probe = match &mut probe {
@@ -443,16 +456,8 @@ impl Repository {
             .filter(|(path, _)| !hidden(path))
             .map(diff_entry)
             .collect::<Vec<_>>();
-        let mut worktree = WorktreeRead::new_lazy_with_case(
-            self,
-            &wt,
-            &common,
-            ignorecase,
-            (0..index.len())
-                .filter(|&position| index.path(position).ends_with(b".gitattributes"))
-                .filter_map(|position| index.get(position))
-                .map(|entry| entry.to_index_entry()),
-        )?;
+        let mut worktree =
+            WorktreeRead::new_lazy_with_case(self, &wt, &common, ignorecase, indexed_attrs)?;
         #[cfg(target_os = "macos")]
         worktree.enable_apfs_cache(&git, index.modified());
         let monitor = if checkout {
@@ -468,6 +473,12 @@ impl Repository {
         // listing reflects the worktree as it stood when status began.
         let (untracked, ignored) = if matches!(options.untracked, UntrackedMode::None) {
             // Nothing below the root is listed when untracked files are hidden.
+            // Still run the parallel anchored stat batch eagerly on non-macOS
+            // when the index is large enough so `-uno` saturates all cores.
+            #[cfg(not(target_os = "macos"))]
+            if checks.parallel_stat() && !checkout && checks.prefetch_stats_detached(&wt, 0) {
+                record_parallel_stat_batch();
+            }
             (BTreeSet::new(), BTreeSet::new())
         } else {
             // The untracked cache records unfiltered collapsed directories,
@@ -493,20 +504,28 @@ impl Repository {
                     // state and never open file contents; overlap them with the
                     // untracked directory walk so both phases finish together.
                     #[cfg(target_os = "linux")]
-                    let walk = if checks.parallel_stat()
+                    let (walk, single_pass) = if checks.parallel_stat()
                         && !checkout
-                        && !worktree.ignorecase
                         && options.ignored == IgnoredMode::No
                         && filter.is_none()
-                        && index.len() >= 8192
+                        && index.len() >= 1024
                         && !crate::diff::failpoint_active()
                     {
-                        walk_status_single_pass(&wt, index, &trust, &mut checks, &mut worktree)?
+                        let (walk, sp) = walk_status_single_pass(
+                            &wt,
+                            index,
+                            &trust,
+                            &mut checks,
+                            &mut worktree,
+                            ignorecase,
+                            has_indexed_attrs,
+                        )?;
+                        (walk, Some(sp))
                     } else if checks.parallel_stat() && !checkout {
                         let io = crate::fsx::current_io_scope();
                         let wt_ref = &wt;
                         let checks_ref = &mut checks;
-                        std::thread::scope(|scope| {
+                        let walk = std::thread::scope(|scope| {
                             let stat_job = std::thread::Builder::new()
                                 .spawn_scoped(scope, move || {
                                     let _guard = crate::fsx::enter_io_scope(io);
@@ -521,9 +540,13 @@ impl Repository {
                                 record_parallel_stat_batch();
                             }
                             walk
-                        })?
+                        })?;
+                        (walk, None)
                     } else {
-                        walk_status(&wt, index.len(), &mut worktree, options.ignored)?
+                        (
+                            walk_status(&wt, index.len(), &mut worktree, options.ignored)?,
+                            None,
+                        )
                     };
                     #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
                     let walk = if checks.parallel_stat() && !checkout {
@@ -559,7 +582,18 @@ impl Repository {
                             worktree.ignored_child(path, directory)
                         }
                     };
-                    if worktree.ignorecase {
+                    #[cfg(target_os = "linux")]
+                    let classified = if let Some(sp) = single_pass {
+                        untracked_paths_single_pass(
+                            &sp,
+                            options.untracked,
+                            options.ignored,
+                            &walk,
+                            worktree.ignorecase,
+                            ignored,
+                            filter,
+                        )?
+                    } else if worktree.ignorecase {
                         untracked_paths_of(
                             (0..index.len()).map(|position| index.path(position)),
                             options.untracked,
@@ -578,7 +612,29 @@ impl Repository {
                             ignored,
                             filter,
                         )?
-                    }
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let classified = if worktree.ignorecase {
+                        untracked_paths_of(
+                            (0..index.len()).map(|position| index.path(position)),
+                            options.untracked,
+                            options.ignored,
+                            &walk,
+                            true,
+                            ignored,
+                            filter,
+                        )?
+                    } else {
+                        untracked_paths_index(
+                            index,
+                            options.untracked,
+                            options.ignored,
+                            &walk,
+                            ignored,
+                            filter,
+                        )?
+                    };
+                    classified
                 }
             }
         };
@@ -593,7 +649,11 @@ impl Repository {
             id: ObjectId::null(hash),
         };
         let parallel_stat = checks.parallel_stat();
-        for position in 0..index.len() {
+        #[cfg(not(target_os = "macos"))]
+        let skip_tracked_loop = parallel_stat && monitor.is_none() && checks.all_entries_proven();
+        #[cfg(target_os = "macos")]
+        let skip_tracked_loop = false;
+        for position in 0..if skip_tracked_loop { 0 } else { index.len() } {
             // Most rows of a monitored worktree need no more than this.
             if cfg!(not(target_os = "macos"))
                 && index.mode(position) != GITLINK
@@ -1176,40 +1236,272 @@ fn record_listing(
 /// Only directory reads run off-thread. Consume them in dispatch order,
 /// keeping metadata, parent links, limits and path validation on the caller.
 #[cfg(target_os = "linux")]
-fn index_find_child(
-    index: &IndexView,
-    lo: usize,
-    hi: usize,
-    dir: &[u8],
-    name: &[u8],
-) -> Option<usize> {
-    let mut left = lo;
-    let mut right = hi;
-    let prefix_len = if dir.is_empty() { 0 } else { dir.len() + 1 };
-    while left < right {
-        let mid = left + (right - left) / 2;
-        let p = index.path(mid);
-        let tail = &p[prefix_len..];
-        match tail.cmp(name) {
-            std::cmp::Ordering::Less => left = mid + 1,
-            std::cmp::Ordering::Greater => right = mid,
-            std::cmp::Ordering::Equal => return Some(mid),
+#[inline]
+fn cmp_ignore_ascii_case(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let len = a.len().min(b.len());
+    for i in 0..len {
+        let ca = rgit_kernel::path::fold_ascii(a[i]);
+        let cb = rgit_kernel::path::fold_ascii(b[i]);
+        if ca != cb {
+            return ca.cmp(&cb);
         }
     }
-    None
+    a.len().cmp(&b.len())
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn eq_ignore_ascii_case_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(&x, &y)| rgit_kernel::path::fold_ascii(x) == rgit_kernel::path::fold_ascii(y))
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && eq_ignore_ascii_case_bytes(&haystack[..prefix.len()], prefix)
+}
+
+#[cfg(target_os = "linux")]
+fn fold_into_buf<'a>(input: &'a [u8], ignorecase: bool, buf: &'a mut Vec<u8>) -> (&'a [u8], bool) {
+    if !ignorecase || !input.iter().any(u8::is_ascii_uppercase) {
+        return (input, false);
+    }
+    buf.clear();
+    buf.extend(input.iter().copied().map(rgit_kernel::path::fold_ascii));
+    (buf.as_slice(), true)
+}
+
+/// Read-only index lookup structure for Linux single-pass status walks.
+/// Avoids copying or sorting index path strings even under `core.ignorecase=true`.
+#[cfg(target_os = "linux")]
+enum SinglePassIndex<'a> {
+    /// Index paths are already sorted in lookup order (`!ignorecase`, or
+    /// `ignorecase && !index_has_upper` where every index path is already lowercase).
+    Exact {
+        index: &'a IndexView,
+        ignorecase: bool,
+    },
+    /// Mixed-case index under `core.ignorecase=true`: 4 bytes/entry sorted order.
+    Folded {
+        index: &'a IndexView,
+        order: Vec<u32>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> SinglePassIndex<'a> {
+    fn new(index: &'a IndexView, ignorecase: bool) -> Self {
+        if !ignorecase {
+            return Self::Exact {
+                index,
+                ignorecase: false,
+            };
+        }
+        let has_upper =
+            (0..index.len()).any(|pos| index.path(pos).iter().any(u8::is_ascii_uppercase));
+        if !has_upper {
+            return Self::Exact {
+                index,
+                ignorecase: true,
+            };
+        }
+        let mut order: Vec<u32> = (0..index.len() as u32).collect();
+        order.sort_unstable_by(|&a, &b| {
+            cmp_ignore_ascii_case(index.path(a as usize), index.path(b as usize))
+        });
+        Self::Folded { index, order }
+    }
+
+    fn directory_range(&self, dir_path: &[u8]) -> (usize, usize) {
+        match self {
+            Self::Exact { index, ignorecase } => {
+                if dir_path.is_empty() {
+                    return (0, index.len());
+                }
+                let mut buf = Vec::new();
+                let (folded, _) = fold_into_buf(dir_path, *ignorecase, &mut buf);
+                index.directory_range(folded)
+            }
+            Self::Folded { index, order } => {
+                if dir_path.is_empty() {
+                    return (0, order.len());
+                }
+                let mut prefix = Vec::with_capacity(dir_path.len() + 1);
+                prefix.extend(dir_path.iter().copied().map(rgit_kernel::path::fold_ascii));
+                prefix.push(b'/');
+                let lo = order.partition_point(|&i| {
+                    cmp_ignore_ascii_case(index.path(i as usize), &prefix).is_lt()
+                });
+                let hi = lo
+                    + order[lo..].partition_point(|&i| {
+                        starts_with_ignore_ascii_case(index.path(i as usize), &prefix)
+                    });
+                (lo, hi)
+            }
+        }
+    }
+
+    /// Find `dir_path/name` in `[lo..hi)`. Returns `(index_pos, exact_byte_match)`.
+    /// `exact_byte_match` is true iff the on-disk spelling matches the indexed path
+    /// byte-for-byte, so the caller may safely compare `held.lstat(&name)` against
+    /// the index entry even on a case-sensitive filesystem with `core.ignorecase=true`.
+    fn find_child(
+        &self,
+        lo: usize,
+        hi: usize,
+        dir_path: &[u8],
+        dir_has_upper: bool,
+        name: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Option<(usize, bool)> {
+        let prefix_len = if dir_path.is_empty() {
+            0
+        } else {
+            dir_path.len() + 1
+        };
+        match self {
+            Self::Exact { index, ignorecase } => {
+                let (folded_name, name_has_upper) = fold_into_buf(name, *ignorecase, scratch);
+                let mut left = lo;
+                let mut right = hi;
+                while left < right {
+                    let mid = left + (right - left) / 2;
+                    let tail = &index.path(mid)[prefix_len..];
+                    match tail.cmp(folded_name) {
+                        std::cmp::Ordering::Less => left = mid + 1,
+                        std::cmp::Ordering::Greater => right = mid,
+                        std::cmp::Ordering::Equal => {
+                            return Some((mid, !dir_has_upper && !name_has_upper));
+                        }
+                    }
+                }
+                None
+            }
+            Self::Folded { index, order } => {
+                let mut left = lo;
+                let mut right = hi;
+                while left < right {
+                    let mid = left + (right - left) / 2;
+                    let pos = order[mid] as usize;
+                    let tail = &index.path(pos)[prefix_len..];
+                    match cmp_ignore_ascii_case(tail, name) {
+                        std::cmp::Ordering::Less => left = mid + 1,
+                        std::cmp::Ordering::Greater => right = mid,
+                        std::cmp::Ordering::Equal => {
+                            // Prefer an exact byte-for-byte spelling if case-colliding
+                            // entries exist in the index.
+                            let mut first = mid;
+                            while first > lo {
+                                let prev = order[first - 1] as usize;
+                                if eq_ignore_ascii_case_bytes(&index.path(prev)[prefix_len..], name)
+                                {
+                                    first -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let mut idx = first;
+                            while idx < hi {
+                                let p = order[idx] as usize;
+                                let full = index.path(p);
+                                if !eq_ignore_ascii_case_bytes(&full[prefix_len..], name) {
+                                    break;
+                                }
+                                let exact_dir =
+                                    dir_path.is_empty() || &full[..dir_path.len()] == dir_path;
+                                if exact_dir && &full[prefix_len..] == name {
+                                    return Some((p, true));
+                                }
+                                idx += 1;
+                            }
+                            return Some((pos, false));
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Check if `folded_key` is a tracked path (`key` is already folded when `ignorecase`).
+    fn contains_key(&self, key: &[u8]) -> bool {
+        match self {
+            Self::Exact { index, .. } => {
+                let start = index.lower_bound(key);
+                start < index.len() && index.path(start) == key
+            }
+            Self::Folded { index, order } => order
+                .binary_search_by(|&i| cmp_ignore_ascii_case(index.path(i as usize), key))
+                .is_ok(),
+        }
+    }
+
+    /// Check if any tracked entry starts with `prefix` (`prefix` ends with `/` and is
+    /// already folded when `ignorecase`).
+    fn has_tracked_below(&self, prefix: &[u8]) -> bool {
+        match self {
+            Self::Exact { index, .. } => {
+                let start = index.lower_bound(prefix);
+                start < index.len() && index.path(start).starts_with(prefix)
+            }
+            Self::Folded { index, order } => {
+                let start = order.partition_point(|&i| {
+                    cmp_ignore_ascii_case(index.path(i as usize), prefix).is_lt()
+                });
+                order
+                    .get(start)
+                    .is_some_and(|&i| starts_with_ignore_ascii_case(index.path(i as usize), prefix))
+            }
+        }
+    }
+}
+
+/// Classify the already-pruned `WalkEntry` list produced by [`walk_status_single_pass`].
+/// Avoids building a full-index `PathBloom` or allocating folded path copies.
+#[cfg(target_os = "linux")]
+fn untracked_paths_single_pass(
+    sp: &SinglePassIndex<'_>,
+    mode: UntrackedMode,
+    include_ignored: IgnoredMode,
+    walk: &[WalkEntry],
+    ignorecase: bool,
+    is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
+    filter: Option<&crate::pathspec::Pathspecs<'_>>,
+) -> Result<OtherPaths, Error> {
+    if matches!(mode, UntrackedMode::None) {
+        return Ok((BTreeSet::new(), BTreeSet::new()));
+    }
+    classify_untracked_filtered(
+        mode,
+        include_ignored,
+        walk,
+        ignorecase,
+        false,
+        |key| sp.contains_key(key),
+        |prefix| sp.has_tracked_below(prefix),
+        is_ignored,
+        filter,
+    )
 }
 
 /// Linux single-pass parallel work-stealing directory walk that reuses each
 /// open directory handle to `lstat` plain regular tracked files directly and
 /// prunes tracked leaves before `WalkEntry` construction and `PathBloom`.
+/// Supports both case-sensitive and `core.ignorecase=true` worktrees, and
+/// parallelizes large flat directories (e.g. 10k+ files in one directory).
 #[cfg(target_os = "linux")]
-fn walk_status_single_pass(
+fn walk_status_single_pass<'a>(
     root: &Anchor,
-    index: &IndexView,
+    index: &'a IndexView,
     trust: &Trust,
     checks: &mut ContentChecks<'_>,
     worktree: &mut WorktreeRead<'_>,
-) -> Result<Vec<WalkEntry>, Error> {
+    ignorecase: bool,
+    has_indexed_attrs: bool,
+) -> Result<(Vec<WalkEntry>, SinglePassIndex<'a>), Error> {
     use std::collections::VecDeque;
     use std::sync::{
         Condvar, Mutex,
@@ -1225,20 +1517,22 @@ fn walk_status_single_pass(
         skipped_tracked: usize,
     }
 
-    let scan_listing = |held: &Anchor,
-                        dir_path: &[u8],
-                        listing: Listing,
-                        matched: &[AtomicU8]|
-     -> Result<DirScan, Error> {
-        let (lo, hi) = if dir_path.is_empty() {
-            (0, index.len())
-        } else {
-            index.directory_range(dir_path)
-        };
+    let sp = SinglePassIndex::new(index, ignorecase);
+    let sp_ref = &sp;
+
+    let scan_slice = |held: &Anchor,
+                      dir_path: &[u8],
+                      lo: usize,
+                      hi: usize,
+                      dir_has_upper: bool,
+                      items: Vec<(Vec<u8>, Kind)>,
+                      matched: &[AtomicU8]|
+     -> Result<(Listing, Listing, usize), Error> {
         let mut meta_files = Vec::new();
         let mut remaining = Vec::new();
         let mut skipped_tracked = 0usize;
-        for (name, kind) in listing {
+        let mut scratch = Vec::new();
+        for (name, kind) in items {
             if name.eq_ignore_ascii_case(b".git") {
                 continue;
             }
@@ -1256,9 +1550,11 @@ fn walk_status_single_pass(
             }
             if kind != Kind::Dir
                 && lo < hi
-                && let Some(pos) = index_find_child(index, lo, hi, dir_path, &name)
+                && let Some((pos, exact_case)) =
+                    sp_ref.find_child(lo, hi, dir_path, dir_has_upper, &name, &mut scratch)
             {
-                if matches!(kind, Kind::File { .. })
+                if exact_case
+                    && matches!(kind, Kind::File { .. })
                     && index.plain(pos)
                     && matches!(index.mode(pos), 0o100644 | 0o100755)
                     && let Some(entry) = index.get(pos)
@@ -1276,6 +1572,18 @@ fn walk_status_single_pass(
             }
             remaining.push((name, kind));
         }
+        Ok((meta_files, remaining, skipped_tracked))
+    };
+
+    let scan_listing = |held: &Anchor,
+                        dir_path: &[u8],
+                        listing: Listing,
+                        matched: &[AtomicU8]|
+     -> Result<DirScan, Error> {
+        let (lo, hi) = sp_ref.directory_range(dir_path);
+        let dir_has_upper = ignorecase && dir_path.iter().any(u8::is_ascii_uppercase);
+        let (meta_files, remaining, skipped_tracked) =
+            scan_slice(held, dir_path, lo, hi, dir_has_upper, listing, matched)?;
         Ok(DirScan {
             held: held.clone(),
             nested: false,
@@ -1286,11 +1594,79 @@ fn walk_status_single_pass(
     };
 
     let matched: Vec<AtomicU8> = (0..index.len()).map(|_| AtomicU8::new(0)).collect();
-    let mut entries = Vec::with_capacity(index.len() / 4);
+    let mut entries = Vec::with_capacity((index.len() / 16).max(64));
     let mut seen = 0usize;
+    let mut recorded_parallel = false;
 
     let root_listing = root.read_dir_types(b"")?;
-    let root_scan = scan_listing(root, b"", root_listing, &matched)?;
+    let root_scan = if root_listing.len() >= 1024 {
+        let (lo, hi) = sp_ref.directory_range(b"");
+        let lanes = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(root_listing.len().div_ceil(512))
+            .min(8);
+        if lanes > 1 {
+            recorded_parallel = true;
+            record_parallel_stat_batch();
+            let chunk_size = root_listing.len().div_ceil(lanes);
+            let mut chunks: Vec<Listing> = Vec::with_capacity(lanes);
+            let mut iter = root_listing.into_iter();
+            loop {
+                let chunk: Listing = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks.push(chunk);
+            }
+            let io = crate::fsx::current_io_scope();
+            let parts =
+                std::thread::scope(|scope| -> Result<Vec<(Listing, Listing, usize)>, Error> {
+                    let mut handles = Vec::with_capacity(chunks.len());
+                    let mut chunks_iter = chunks.into_iter();
+                    let first = chunks_iter.next().unwrap_or_default();
+                    for chunk in chunks_iter {
+                        let io = io.clone();
+                        let matched = &matched;
+                        let scan_slice = &scan_slice;
+                        handles.push(std::thread::Builder::new().spawn_scoped(
+                            scope,
+                            move || {
+                                let _guard = crate::fsx::enter_io_scope(io);
+                                scan_slice(root, b"", lo, hi, false, chunk, matched)
+                            },
+                        )?);
+                    }
+                    let mut out = Vec::with_capacity(handles.len() + 1);
+                    out.push(scan_slice(root, b"", lo, hi, false, first, &matched)?);
+                    for h in handles {
+                        let part = h.join().map_err(|_| {
+                            Error::UnsupportedCapability("directory listing worker failed")
+                        })??;
+                        out.push(part);
+                    }
+                    Ok(out)
+                })?;
+            let mut meta_files = Vec::new();
+            let mut remaining = Vec::new();
+            let mut skipped_tracked = 0usize;
+            for (m, r, s) in parts {
+                meta_files.extend(m);
+                remaining.extend(r);
+                skipped_tracked += s;
+            }
+            DirScan {
+                held: root.clone(),
+                nested: false,
+                meta_files,
+                remaining,
+                skipped_tracked,
+            }
+        } else {
+            scan_listing(root, b"", root_listing, &matched)?
+        }
+    } else {
+        scan_listing(root, b"", root_listing, &matched)?
+    };
     seen += root_scan.skipped_tracked;
     if seen > MAX_WALK_ENTRIES {
         return Err(Error::UnsupportedCapability(
@@ -1330,30 +1706,36 @@ fn walk_status_single_pass(
 
     if initial_jobs.is_empty() {
         checks.seed_prefetched_states(&matched, root);
-        return Ok(entries);
+        return Ok((entries, sp));
     }
 
     let lanes = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .min((index.len() / 2048).clamp(2, 6))
+        .min((index.len() / 512).clamp(2, 8))
         .min(initial_jobs.len().max(2));
-    record_parallel_stat_batch();
+    if !recorded_parallel {
+        record_parallel_stat_batch();
+    }
+
+    use std::sync::atomic::AtomicUsize;
 
     struct Queue {
         items: VecDeque<(Anchor, Vec<u8>, usize)>,
         closed: bool,
     }
+    let initial_len = initial_jobs.len();
     let queue = Mutex::new(Queue {
         items: initial_jobs.into_iter().collect(),
         closed: false,
     });
     let cond = Condvar::new();
-    let (done_tx, done_rx) = mpsc::channel::<(usize, Result<DirScan, Error>)>();
-    let mut in_flight = queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .items
-        .len();
+    let in_flight = AtomicUsize::new(initial_len);
+    let atomic_seen = AtomicUsize::new(seen);
+    enum Msg {
+        Scan(usize, Result<DirScan, Error>),
+        Drained,
+    }
+    let (done_tx, done_rx) = mpsc::channel::<Msg>();
 
     let failed = || Error::UnsupportedCapability("directory listing worker failed");
     let io = crate::fsx::current_io_scope();
@@ -1366,6 +1748,8 @@ fn walk_status_single_pass(
             let cond = &cond;
             let matched = &matched;
             let scan_listing = &scan_listing;
+            let in_flight = &in_flight;
+            let atomic_seen = &atomic_seen;
             workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                 let _guard = crate::fsx::enter_io_scope(io);
                 loop {
@@ -1402,7 +1786,26 @@ fn walk_status_single_pass(
                         }
                         scan_listing(&held, &dir_path, listing, matched)
                     });
-                    if done_tx.send((child_idx, res)).is_err() {
+                    // Fast leaf completion: a tracked leaf directory with no
+                    // untracked children, no subdirectories, no `.git`, and no
+                    // ignore/attribute metadata completes directly on the worker
+                    // without waking the coordinator or sending its fd across threads.
+                    if let Ok(scan) = &res
+                        && !scan.nested
+                        && scan.remaining.is_empty()
+                        && scan.meta_files.is_empty()
+                        && !has_indexed_attrs
+                    {
+                        let total = atomic_seen.fetch_add(scan.skipped_tracked, Ordering::Relaxed)
+                            + scan.skipped_tracked;
+                        if total <= MAX_WALK_ENTRIES {
+                            if in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                let _ = done_tx.send(Msg::Drained);
+                            }
+                            continue;
+                        }
+                    }
+                    if done_tx.send(Msg::Scan(child_idx, res)).is_err() {
                         break;
                     }
                 }
@@ -1412,13 +1815,17 @@ fn walk_status_single_pass(
 
         let mut error: Option<Error> = None;
         let mut batch = Vec::new();
-        while in_flight > 0 {
-            let Ok((child_idx, res)) = done_rx.recv() else {
+        while in_flight.load(Ordering::Acquire) > 0 {
+            let Ok(msg) = done_rx.recv() else {
                 error = Some(failed());
                 break;
             };
-            in_flight -= 1;
+            let (child_idx, res) = match msg {
+                Msg::Drained => break,
+                Msg::Scan(child_idx, res) => (child_idx, res),
+            };
             if error.is_some() {
+                in_flight.fetch_sub(1, Ordering::AcqRel);
                 continue;
             }
             let scan = match res {
@@ -1436,10 +1843,14 @@ fn walk_status_single_pass(
             };
             if scan.nested {
                 entries[child_idx].nested = true;
+                if in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    break;
+                }
                 continue;
             }
-            seen += scan.skipped_tracked;
-            if seen > MAX_WALK_ENTRIES {
+            let total_seen = atomic_seen.fetch_add(scan.skipped_tracked, Ordering::Relaxed)
+                + scan.skipped_tracked;
+            if total_seen > MAX_WALK_ENTRIES {
                 error = Some(Error::UnsupportedCapability(
                     "worktree inspection entry limit",
                 ));
@@ -1463,9 +1874,10 @@ fn walk_status_single_pass(
                 break;
             }
             batch.clear();
+            let mut added_entries = 0usize;
             for (name, kind) in scan.remaining {
-                seen += 1;
-                if seen > MAX_WALK_ENTRIES {
+                added_entries += 1;
+                if total_seen + added_entries > MAX_WALK_ENTRIES {
                     error = Some(Error::UnsupportedCapability(
                         "worktree inspection entry limit",
                     ));
@@ -1498,6 +1910,9 @@ fn walk_status_single_pass(
                     });
                 }
             }
+            if added_entries > 0 {
+                atomic_seen.fetch_add(added_entries, Ordering::Relaxed);
+            }
             if error.is_some() {
                 let mut q = queue
                     .lock()
@@ -1508,12 +1923,20 @@ fn walk_status_single_pass(
                 break;
             }
             if !batch.is_empty() {
+                let added_jobs = batch.len();
+                in_flight.fetch_add(added_jobs, Ordering::AcqRel);
                 let mut q = queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                in_flight += batch.len();
                 q.items.extend(batch.drain(..));
-                cond.notify_all();
+                if added_jobs == 1 {
+                    cond.notify_one();
+                } else {
+                    cond.notify_all();
+                }
+            }
+            if in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                break;
             }
         }
         {
@@ -1533,7 +1956,7 @@ fn walk_status_single_pass(
     })?;
 
     checks.seed_prefetched_states(&matched, root);
-    Ok(entries)
+    Ok((entries, sp))
 }
 
 fn walk_status(

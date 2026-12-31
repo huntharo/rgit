@@ -12,6 +12,7 @@ use rgit_core::{
 use crate::{Result, os_bytes};
 
 #[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct ListOptions {
     #[arg(long)]
@@ -32,6 +33,7 @@ pub(crate) struct ListOptions {
 
 /// Filters and ordering shared by every reference listing.
 #[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct RefFilterArgs {
     #[arg(long)]

@@ -7,6 +7,7 @@ use clap::{ArgAction, Args};
 
 /// `-q` / `--quiet` (plus `--no-quiet` negation).
 #[derive(Args, Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct QuietArg {
     #[arg(short = 'q', long, overrides_with = "no_quiet")]
@@ -56,6 +57,7 @@ impl VerboseCountArg {
 
 /// `--no-abbrev` overriding an existing `--abbrev` flag on the same command.
 #[derive(Args, Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct NoAbbrevArg {
     #[arg(long, overrides_with = "abbrev")]
@@ -65,6 +67,7 @@ pub(crate) struct NoAbbrevArg {
 /// Standalone `--abbrev[=<n>]` and `--no-abbrev` pair for commands that did
 /// not yet define `--abbrev`.
 #[derive(Args, Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct AbbrevArgs {
     #[arg(
@@ -176,6 +179,7 @@ pub(crate) struct SparseToggleArgs {
 
 /// `--dry-run` (long-only, for commands where `-n` is already taken).
 #[derive(Args, Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct DryRunLongArg {
     #[arg(long)]

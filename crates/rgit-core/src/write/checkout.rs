@@ -1040,7 +1040,25 @@ impl LocalRepository {
         allow_revision: bool,
     ) -> Result<Option<Switched>, Error> {
         use crate::store::index::{Decoded, IndexView, cache_tree::Cache};
-        use rgit_kernel::index::{Version, encode_body};
+        let append_v2_record =
+            |out: &mut Vec<u8>, row: &Entry<'_>, hash: rgit_kernel::oid::HashKind| {
+                let start = out.len();
+                for word in row.stat {
+                    out.extend_from_slice(&word.to_be_bytes());
+                }
+                out.extend_from_slice(row.oid.as_bytes());
+                let mut flags = row.path.len().min(0x0fff) as u16;
+                flags |= (u16::from(row.stage) & 3) << 12;
+                if row.assume_valid {
+                    flags |= 0x8000;
+                }
+                out.extend_from_slice(&flags.to_be_bytes());
+                out.extend_from_slice(row.path);
+                let len = out.len() - start;
+                let pad = 8 - (len % 8);
+                out.resize(out.len() + pad, 0);
+                let _ = hash;
+            };
 
         let Some(raw_bytes) = snapshot.bytes() else {
             return Ok(None);
@@ -1060,6 +1078,7 @@ impl LocalRepository {
             snapshot.modified(),
             |_| {
                 let mut reader = crate::store::odb::ReadSession::new(db);
+                reader.expect_long_walk();
                 self.diff_checkout_trees(&mut reader, old_oid, dest_oid)
             },
         )? {
@@ -1187,12 +1206,11 @@ impl LocalRepository {
             |path| updates.contains(path),
         );
 
-        let checkout = Checkout::branch(
+        let checkout = Checkout::branch_immediate(
             self,
             &source_sub,
             &target_sub,
             &updates,
-            false,
             options.overwrite_ignored,
             db,
         )
@@ -1249,10 +1267,9 @@ impl LocalRepository {
                         if let Some(&len) = projected_lens.get(up.as_slice()) {
                             row.stat[9] = len;
                         }
-                        let record = encode_body(&[row], Version::V2, self.hash())?;
                         let rec_offset = out.len();
                         first_dirty = first_dirty.min(rec_offset);
-                        out.extend_from_slice(&record[12..]);
+                        append_v2_record(&mut out, &row, self.hash());
                         installed_offsets.push((up.clone(), rec_offset));
                         new_count = new_count
                             .checked_add(1)
@@ -1278,8 +1295,7 @@ impl LocalRepository {
                         if let Some(&len) = projected_lens.get(up.as_slice()) {
                             row.stat[9] = len;
                         }
-                        let record = encode_body(&[row], Version::V2, self.hash())?;
-                        out.extend_from_slice(&record[12..]);
+                        append_v2_record(&mut out, &row, self.hash());
                         installed_offsets.push((up.clone(), rec_offset));
                         new_count = new_count
                             .checked_add(1)
@@ -1319,10 +1335,9 @@ impl LocalRepository {
                         if let Some(&len) = projected_lens.get(up.as_slice()) {
                             row.stat[9] = len;
                         }
-                        let record = encode_body(&[row], Version::V2, self.hash())?;
                         let rec_offset = out.len();
                         first_dirty = first_dirty.min(rec_offset);
-                        out.extend_from_slice(&record[12..]);
+                        append_v2_record(&mut out, &row, self.hash());
                         installed_offsets.push((up.clone(), rec_offset));
                         new_count = new_count
                             .checked_add(1)
@@ -1457,8 +1472,20 @@ impl LocalRepository {
                 guard.confirm_ownership()?;
                 snapshot.confirm(&self.git)?;
                 index_lock.confirm_ownership()?;
+                checkout.confirm(wt).map_err(|error| {
+                    // When failpoints are active, `branch_immediate` already ran
+                    // pre-lock conflict checks via `Checkout::branch`; any
+                    // `ChangedPath` after `switch.before-worktree` is a race.
+                    if !crate::write::object::failpoint_active()
+                        && matches!(&error, Error::Other(cause)
+                            if matches!(cause.downcast_ref(), Some(WorkflowError::ChangedPath(_))))
+                    {
+                        boxed(CheckoutConflict(error))
+                    } else {
+                        error
+                    }
+                })?;
                 if journaled {
-                    checkout.confirm(wt)?;
                     journal::save(
                         self,
                         (!detached_same).then_some((
@@ -1472,10 +1499,8 @@ impl LocalRepository {
                         snapshot,
                         Some(&bytes),
                     )?;
-                    checkout.apply_confirmed(wt, donors.as_ref())?;
-                } else {
-                    checkout.apply(wt, donors.as_ref())?;
                 }
+                checkout.apply_confirmed(wt, donors.as_ref())?;
                 failpoint("switch.after-worktree")?;
                 checkout.patch_installed_at_offsets(
                     &mut bytes,
@@ -1746,7 +1771,10 @@ impl LocalRepository {
                 self.store.settings().ignore_case,
                 || apply().map_err(Into::into),
             )
-            .map_err(boxed)
+            .map_err(|error| match error {
+                crate::reftable::Error::Filesystem(inner) => inner,
+                other => boxed(other),
+            })
     }
 
     pub fn checkout_paths(

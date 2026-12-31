@@ -28,6 +28,7 @@ const MIN_SAVING: usize = 12;
 pub(crate) const HEADER: &[u8; 8] = b"PACK\0\0\0\x02";
 
 pub(crate) type Entries = BTreeMap<Oid, (u64, u32)>;
+pub(crate) type SortedEntries = Vec<(Oid, u64, u32)>;
 
 pub(crate) struct PackWriter<W> {
     output: W,
@@ -522,6 +523,10 @@ impl<W: Write> PackWriter<W> {
         self.entries = entries;
     }
 
+    pub(in crate::store) fn push_planned(&mut self, id: Oid, offset: u64, crc: u32) {
+        self.planned_entries.push((id, offset, crc));
+    }
+
     fn flush(&mut self) -> Result<(), Error> {
         self.pending_bytes = 0;
         let mut batch = std::mem::take(&mut self.pending);
@@ -736,6 +741,21 @@ impl<W: Write> PackWriter<W> {
             }
         }
         Ok((self.output, self.offset, self.entries))
+    }
+
+    /// Finish writing and return all entries sorted by OID in a flat `Vec`,
+    /// avoiding a per-object `BTreeMap` allocation on large transfers.
+    pub(crate) fn finish_sorted(mut self) -> Result<(W, u64, SortedEntries), Error> {
+        self.flush()?;
+        let mut all = std::mem::take(&mut self.planned_entries);
+        if !self.entries.is_empty() {
+            all.reserve(self.entries.len());
+            for (id, (off, crc)) in self.entries {
+                all.push((id, off, crc));
+            }
+        }
+        all.sort_unstable_by_key(|&(id, _, _)| id);
+        Ok((self.output, self.offset, all))
     }
 }
 

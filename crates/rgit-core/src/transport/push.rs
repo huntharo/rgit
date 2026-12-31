@@ -786,7 +786,8 @@ fn push_one(
             {
                 return Err(Error::Protocol("remote does not support push options"));
             }
-            let mut announced = local::list(&destination, cancel)?;
+            let mut announced =
+                local::list_with_peels(&destination, cancel, local::Peels::PackedHints)?;
             announced
                 .refs
                 .retain(|r| r.name != b"HEAD" && !hidden.is_hidden(&r.name));
@@ -1693,10 +1694,19 @@ fn receive_local(
                     && repo.inner.symbolic_reference(name, false)?.is_none()
                     && repo.inner.exact_ref_id(name)? == Some(id.oid())
                 {
-                    common_tips.insert(tip);
-                    pinned.push(lock);
-                    if pinned.len() == 8 {
-                        break;
+                    let peel_ok = if reference.peeled.is_some() {
+                        ReadSession::new(&db)
+                            .peel(id.oid(), None)
+                            .is_ok_and(|(actual, _)| actual == tip)
+                    } else {
+                        true
+                    };
+                    if peel_ok {
+                        common_tips.insert(tip);
+                        pinned.push(lock);
+                        if pinned.len() == 8 {
+                            break;
+                        }
                     }
                 }
             }

@@ -310,49 +310,303 @@ pub(crate) fn bitmap_covers_all(
     Ok(false)
 }
 
-/// Fast parallel single-pack alternate closure check (when no `.bitmap` is
-/// present). Returns `Ok(true)` iff one alternate's verified `.pack`/`.idx`
-/// physically contains the complete closure of `wants` with matching kinds.
-pub(crate) fn single_pack_covers_all(
+struct AlternatePackEntry {
+    dir: Anchor,
+    pack_name: Vec<u8>,
+    point: super::pack::point::PointIndex,
+    pack: Option<super::pack::Pack>,
+}
+
+/// Verified non-promisor alternate pack indexes with lazy positional kind lookups.
+pub(crate) struct AlternatePackSet {
+    hash: super::HashKind,
+    packs: Vec<AlternatePackEntry>,
+}
+
+impl AlternatePackSet {
+    /// Verify that every alternate store is non-promisor (no `.promisor` markers)
+    /// and that every `.idx` file has a valid v2 header/bounds plus a companion
+    /// `.pack` with a matching trailer hash. Returns `Ok(None)` if any alternate
+    /// has a `.promisor` marker (partial clone donor), or an `Err` on corrupt
+    /// `.idx`/`.pack` trailers.
+    pub(crate) fn open_non_promisor(
+        objects: &Anchor,
+        hash: super::HashKind,
+    ) -> Result<Option<Self>, Error> {
+        let mut budget = 2 * 1024 * 1024 * 1024usize;
+        let mut packs = Vec::new();
+        for store in load(objects)? {
+            if store.lstat(b"pack")?.is_none() {
+                continue;
+            }
+            let dir = store.sub(b"pack")?;
+            let mut idx_files = Vec::new();
+            for (name, _) in dir.read_dir_types(b"")? {
+                if name.ends_with(b".promisor") {
+                    return Ok(None);
+                }
+                if super::midx::valid_idx(&name, hash) {
+                    idx_files.push(name);
+                }
+            }
+            for name in idx_files {
+                let point = super::pack::point::PointIndex::open(&dir, &name, hash, &mut budget)?;
+                let stem = &name[..name.len() - 4];
+                let hex = stem
+                    .strip_prefix(b"pack-")
+                    .ok_or(Error::Malformed("alternate pack index name"))?;
+                let expected = super::oid_from_hex(hash, hex)?;
+                if point.pack_hash != expected {
+                    return Err(Error::Checksum("alternate pack index"));
+                }
+                let pack_name = [stem, b".pack"].concat();
+                super::pack::check_pack_trailer(&dir, &pack_name, expected)?;
+                packs.push(AlternatePackEntry {
+                    dir: dir.clone(),
+                    pack_name,
+                    point,
+                    pack: None,
+                });
+            }
+        }
+        Ok(Some(Self { hash, packs }))
+    }
+
+    /// Resolve an object's kind directly from verified alternate pack headers
+    /// using bounded positional index pages (no full `.idx` load or inflation).
+    /// Returns `Ok(None)` if the object is absent or uses a REF_DELTA base.
+    pub(crate) fn packed_kind(
+        &mut self,
+        oid: super::Oid,
+    ) -> Result<Option<super::ObjectKind>, Error> {
+        for alt in &mut self.packs {
+            let Some(mut entry) = alt.point.find(oid)? else {
+                continue;
+            };
+            if alt.pack.is_none() {
+                alt.pack = Some(super::pack::Pack::open_indexed(
+                    &alt.dir,
+                    &alt.pack_name,
+                    self.hash,
+                    None,
+                    Some(&alt.point),
+                    false,
+                    false,
+                )?);
+            }
+            let pack = alt
+                .pack
+                .as_mut()
+                .ok_or(Error::Malformed("missing alternate pack handle"))?;
+            for _ in 0..=64 {
+                match pack.point_kind(entry)? {
+                    super::pack::Kind::Object(kind) => return Ok(Some(kind)),
+                    super::pack::Kind::Offset(off) => {
+                        entry = super::pack::Entry::from_offset(off, None);
+                    }
+                    super::pack::Kind::Reference(_) => return Ok(None),
+                }
+            }
+            return Err(Error::Limit("delta depth"));
+        }
+        Ok(None)
+    }
+}
+
+/// Stage raw compressed pack records for `selected` (sorted, deduplicated OIDs)
+/// from `objects` and all reachable alternate stores directly into `writer`
+/// (preserving OFS_DELTA chains and loose-object precedence). Returns the sorted
+/// list of OIDs that were NOT staged (loose objects or deltas whose base was
+/// excluded), so the caller can emit those via `ReadSession::read` + `writer.add`.
+/// Callers MUST cryptographically verify every staged record in quarantine.
+pub(crate) fn stage_selected_from_stores<W: std::io::Write, E>(
     objects: &Anchor,
     hash: super::HashKind,
-    wants: &[super::Oid],
-    links: impl Fn(&super::odb::Object) -> Result<Vec<(super::Oid, super::ObjectKind)>, crate::Error>,
-) -> Result<bool, crate::Error> {
-    if wants.is_empty() {
-        return Ok(true);
+    selected: &[super::Oid],
+    writer: &mut super::pack::write::PackWriter<W>,
+    cancel: impl Fn() -> Result<(), E>,
+) -> Result<Vec<super::Oid>, E>
+where
+    E: From<Error> + From<crate::Error>,
+{
+    use std::collections::HashMap;
+
+    if selected.is_empty() {
+        return Ok(Vec::new());
     }
-    for store in load(objects)? {
-        if store.lstat(b"pack")?.is_none() {
+    let mut stores = vec![objects.clone()];
+    stores.extend(load(objects)?);
+
+    let mut remaining: Vec<super::Oid> = selected.to_vec();
+    let mut deferred_loose: Vec<super::Oid> = Vec::new();
+    let mut compressed = Vec::new();
+    writer.reserve_planned(selected.len());
+
+    for store in &stores {
+        if remaining.is_empty() {
+            break;
+        }
+        // Preserve loose-object precedence: defer any OID present as a loose
+        // file in this store so the caller reads the authoritative loose copy.
+        let mut present_shards = [false; 256];
+        let mut any_loose_shard = false;
+        for (name, kind) in store.read_dir(b"").map_err(Error::from)? {
+            if kind == Kind::Dir
+                && name.len() == 2
+                && let (Some(hi), Some(lo)) = (hex_nibble(name[0]), hex_nibble(name[1]))
+            {
+                present_shards[(hi << 4) | lo] = true;
+                any_loose_shard = true;
+            }
+        }
+        if any_loose_shard {
+            let mut loose_cache = super::odb::LooseShardBloomCache::new();
+            let mut kept = Vec::with_capacity(remaining.len());
+            for id in remaining {
+                let shard = id.as_bytes()[0] as usize;
+                if present_shards[shard] {
+                    loose_cache.populate_on_miss(store, id);
+                    if loose_cache.may_contain(id) {
+                        let hex = id.to_hex().map_err(crate::Error::from)?;
+                        let mut rel = Vec::with_capacity(hex.len() + 1);
+                        rel.extend_from_slice(&hex[..2]);
+                        rel.push(b'/');
+                        rel.extend_from_slice(&hex[2..]);
+                        if store.lstat(&rel).map_err(Error::from)?.is_some() {
+                            deferred_loose.push(id);
+                            continue;
+                        }
+                    }
+                }
+                kept.push(id);
+            }
+            remaining = kept;
+        }
+        if remaining.is_empty() || store.lstat(b"pack").map_err(Error::from)?.is_none() {
             continue;
         }
-        let dir = store.sub(b"pack")?;
+        let dir = store.sub(b"pack").map_err(Error::from)?;
         let mut idx_names: Vec<Vec<u8>> = dir
-            .read_dir_types(b"")?
+            .read_dir_types(b"")
+            .map_err(Error::from)?
             .into_iter()
             .filter_map(|(name, _)| super::midx::valid_idx(&name, hash).then_some(name))
             .collect();
-        if idx_names.len() != 1 {
-            continue;
-        }
-        let idx_name = idx_names.pop().ok_or(Error::Malformed("pack index"))?;
-        let stem = &idx_name[..idx_name.len() - 4];
-        let pack_name = [stem, b".pack"].concat();
-        let Some(raw) =
-            super::pack::read_index(&dir, &idx_name, hash, super::odb::PACK_INDEX_LIMIT)?
-        else {
-            continue;
-        };
-        let (file, _) = match dir.open_read(&pack_name) {
-            Ok(pair) => pair,
-            Err(_) => continue,
-        };
-        let local_pack = super::pack::transfer::LocalPack::open(file, raw, hash)?;
-        if local_pack.covers_closure(wants, &links)? {
-            return Ok(true);
+        idx_names.sort();
+
+        for idx_name in idx_names {
+            if remaining.is_empty() {
+                break;
+            }
+            let Some(raw) =
+                super::pack::read_index(&dir, &idx_name, hash, super::odb::PACK_INDEX_LIMIT)?
+            else {
+                continue;
+            };
+            let index = super::pack::Index::parse(hash, raw)?;
+            let count = index.object_count();
+            let mut matched: Vec<(u32, super::Oid)> = Vec::new();
+            let mut unmatched: Vec<super::Oid> = Vec::new();
+            if remaining.len().saturating_mul(8) >= count && count > 0 {
+                // Both `remaining` and `index.raw_oids()` are sorted by OID.
+                // Map OID-table row -> physical pack order in O(N), then merge
+                // linearly with zero binary searches.
+                let mut row_to_order = vec![0u32; count];
+                for order in 0..count {
+                    row_to_order[index.row_at_order(order)] = order as u32;
+                }
+                let width = hash.byte_len();
+                let oids = index.raw_oids();
+                let mut row = 0usize;
+                for &id in &remaining {
+                    let target = id.as_bytes();
+                    while row < count && &oids[row * width..(row + 1) * width] < target {
+                        row += 1;
+                    }
+                    if row < count && &oids[row * width..(row + 1) * width] == target {
+                        matched.push((row_to_order[row], id));
+                        row += 1;
+                    } else {
+                        unmatched.push(id);
+                    }
+                }
+            } else {
+                for &id in &remaining {
+                    if let Some(entry) = index.find(id)? {
+                        matched.push((entry.position, id));
+                    } else {
+                        unmatched.push(id);
+                    }
+                }
+            }
+            if matched.is_empty() {
+                continue;
+            }
+            let stem = &idx_name[..idx_name.len() - 4];
+            let pack_name = [stem, b".pack"].concat();
+            let mut pack = super::pack::Pack::open(&dir, &pack_name, hash, Some(&index))?;
+            pack.check_trailer()?;
+            pack.sequential_reads();
+
+            matched.sort_unstable_by_key(|&(pos, _)| pos);
+            let mut emitted_by_offset: HashMap<u64, (super::Oid, u64, u8)> =
+                HashMap::with_capacity(matched.len());
+            let mut skipped: Vec<super::Oid> = Vec::new();
+            for (pos, id) in matched {
+                cancel()?;
+                let entry = index.entry_at(pos as usize)?;
+                let record = pack.read_compressed(entry, &mut compressed)?;
+                let base = match record.kind {
+                    super::pack::Kind::Object(_) => None,
+                    super::pack::Kind::Offset(base_off) => {
+                        match emitted_by_offset.get(&base_off).copied() {
+                            Some(b) => Some(b),
+                            None => {
+                                skipped.push(id);
+                                continue;
+                            }
+                        }
+                    }
+                    super::pack::Kind::Reference(base_id) => {
+                        match index
+                            .find_offset(base_id)?
+                            .and_then(|off| emitted_by_offset.get(&off).copied())
+                        {
+                            Some(b) => Some(b),
+                            None => {
+                                skipped.push(id);
+                                continue;
+                            }
+                        }
+                    }
+                };
+                if let Some((offset, crc, depth)) = writer.emit_reused(&record, base)? {
+                    emitted_by_offset.insert(entry.offset, (id, offset, depth));
+                    writer.push_planned(id, offset, crc);
+                } else {
+                    skipped.push(id);
+                }
+                if compressed.capacity() > 1024 * 1024 {
+                    compressed = Vec::new();
+                }
+            }
+            if !skipped.is_empty() {
+                unmatched.extend(skipped);
+                unmatched.sort_unstable();
+            }
+            remaining = unmatched;
         }
     }
-    Ok(false)
+    remaining.extend(deferred_loose);
+    Ok(remaining)
+}
+
+fn hex_nibble(byte: u8) -> Option<usize> {
+    match byte {
+        b'0'..=b'9' => Some(usize::from(byte - b'0')),
+        b'a'..=b'f' => Some(usize::from(byte - b'a' + 10)),
+        _ => None,
+    }
 }
 
 /// Verify that every `.idx` file across all alternate stores has its

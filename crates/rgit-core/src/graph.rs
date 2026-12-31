@@ -186,6 +186,311 @@ pub(crate) struct SymmetricListing {
     pub(crate) counts: [usize; 2],
 }
 
+/// Bounded generation-ordered painted walk for `(ahead, behind)` counts over a
+/// verified commit-graph. Stops as soon as zero single-color commits remain in
+/// the priority queue, touching only `O(ahead + behind)` rows.
+fn paint_ahead_behind_graph(
+    graph: &WalkGraph,
+    left: u32,
+    right: u32,
+    limits: GraphLimits,
+) -> Result<Option<(usize, usize, Vec<u32>)>, Error> {
+    const COMMON: u8 = BOTH | COVERED;
+    let mut slabs: Vec<Option<Box<[u8; 1024]>>> = Vec::new();
+    let mut pending: BinaryHeap<(u64, i64, Reverse<usize>, u32)> = BinaryHeap::new();
+    let mut live_uncommon = 0usize;
+    let mut rows = 0usize;
+    let mut links = 0usize;
+    let mut visited = Vec::new();
+
+    let mark = |slabs: &mut Vec<Option<Box<[u8; 1024]>>>,
+                pending: &mut BinaryHeap<(u64, i64, Reverse<usize>, u32)>,
+                live_uncommon: &mut usize,
+                rows: &mut usize,
+                pos: u32,
+                bits: u8|
+     -> Result<bool, Error> {
+        let slab = pos as usize / 1024;
+        if slabs.len() <= slab {
+            slabs.resize_with(slab + 1, || None);
+        }
+        let slot = &mut slabs[slab].get_or_insert_with(|| Box::new([0; 1024]))[pos as usize % 1024];
+        if *slot & POPPED != 0 {
+            return Ok(false);
+        }
+        if !graph.uses_v2() && graph.level(pos) == crate::store::commit_graph::MAX_LEVEL {
+            return Ok(false);
+        }
+        let prev = *slot;
+        if prev == 0 {
+            charge(rows, 1, "commits", limits.max_commits)?;
+            let (rank, time) = graph.rank_and_time(pos);
+            pending.push((rank, time, Reverse(*rows), pos));
+        }
+        let mut next = prev | bits;
+        if next & BOTH == BOTH {
+            next |= COMMON;
+        }
+        let was_live = prev != 0 && (prev & COVERED) == 0;
+        let is_live = next != 0 && (next & COVERED) == 0;
+        *live_uncommon = *live_uncommon - usize::from(was_live) + usize::from(is_live);
+        *slot = next;
+        Ok(true)
+    };
+
+    if !mark(
+        &mut slabs,
+        &mut pending,
+        &mut live_uncommon,
+        &mut rows,
+        left,
+        1,
+    )? || !mark(
+        &mut slabs,
+        &mut pending,
+        &mut live_uncommon,
+        &mut rows,
+        right,
+        2,
+    )? {
+        return Ok(None);
+    }
+
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    while live_uncommon > 0 {
+        let Some((_, _, _, pos)) = pending.pop() else {
+            return Ok(None);
+        };
+        let Some(slab) = &mut slabs[pos as usize / 1024] else {
+            return Ok(None);
+        };
+        let flags = slab[pos as usize % 1024];
+        slab[pos as usize % 1024] = flags | POPPED;
+        visited.push(pos);
+        crate::store::bump_graph_visited_nodes();
+        if flags & COVERED == 0 {
+            live_uncommon -= 1;
+        }
+        let out_bits = if flags & COVERED != 0 {
+            COMMON
+        } else if flags == 1 {
+            ahead += 1;
+            1
+        } else if flags == 2 {
+            behind += 1;
+            2
+        } else {
+            COMMON
+        };
+        let parents = graph.parents(pos);
+        charge(
+            &mut links,
+            parents.len(),
+            "parent links",
+            limits.max_parent_links,
+        )?;
+        if out_bits == COMMON && live_uncommon == 0 {
+            break;
+        }
+        for &parent in parents.iter() {
+            if !mark(
+                &mut slabs,
+                &mut pending,
+                &mut live_uncommon,
+                &mut rows,
+                parent,
+                out_bits,
+            )? {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some((ahead, behind, visited)))
+}
+
+/// Bounded committer-time painted priority-queue walk for `(ahead, behind)`
+/// when no usable commit-graph covers both tips. Uses a bounded slop drain
+/// after all single-color frontier nodes complete, resetting slop on clock-skew
+/// inversions or newly canceled single-color nodes, and falls back to the full
+/// graph only if `node_limit` is exceeded.
+fn odb_ahead_behind_walk(
+    left: ObjectId,
+    right: ObjectId,
+    limits: GraphLimits,
+    node_limit: usize,
+    slop_limit: usize,
+    mut read_commit: impl FnMut(ObjectId) -> Result<(Vec<ObjectId>, i64), Error>,
+) -> Result<Option<(usize, usize)>, Error> {
+    const COMMON: u8 = BOTH | COVERED;
+    struct Node {
+        parents: Vec<ObjectId>,
+        time: i64,
+        flags: u8,
+        pushed: u8,
+        in_queue: bool,
+        links_charged: bool,
+    }
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut by_id: HashMap<ObjectId, usize> = HashMap::new();
+    let mut pending: BinaryHeap<(i64, Reverse<u64>, usize)> = BinaryHeap::new();
+    let mut live_in_queue = 0usize;
+    let mut single_color_total = 0usize;
+    let mut seq = 0u64;
+    let mut rows = 0usize;
+    let mut links = 0usize;
+
+    let discover_or_mark =
+        |nodes: &mut Vec<Node>,
+         by_id: &mut HashMap<ObjectId, usize>,
+         pending: &mut BinaryHeap<(i64, Reverse<u64>, usize)>,
+         live_in_queue: &mut usize,
+         single_color_total: &mut usize,
+         seq: &mut u64,
+         rows: &mut usize,
+         read_commit: &mut dyn FnMut(ObjectId) -> Result<(Vec<ObjectId>, i64), Error>,
+         id: ObjectId,
+         incoming: u8|
+         -> Result<Option<(bool, i64)>, Error> {
+            let bits = if incoming & COVERED != 0 || incoming & BOTH == BOTH {
+                COMMON
+            } else {
+                incoming
+            };
+            if let Some(&idx) = by_id.get(&id) {
+                let node = &mut nodes[idx];
+                let mut next = node.flags | bits;
+                if next & BOTH == BOTH {
+                    next |= COMMON;
+                }
+                let turned_common = (node.flags & COVERED) == 0 && (next & COVERED) != 0;
+                if next != node.flags {
+                    let was_live = node.in_queue && (node.flags & COVERED) == 0;
+                    if turned_common {
+                        *single_color_total -= 1;
+                    }
+                    node.flags = next;
+                    let desired_out = if (node.flags & COVERED) != 0 {
+                        COMMON
+                    } else {
+                        node.flags
+                    };
+                    if (desired_out & !node.pushed) != 0 && !node.in_queue {
+                        node.in_queue = true;
+                        *seq += 1;
+                        pending.push((node.time, Reverse(*seq), idx));
+                    }
+                    let is_live = node.in_queue && (node.flags & COVERED) == 0;
+                    *live_in_queue = *live_in_queue - usize::from(was_live) + usize::from(is_live);
+                }
+                return Ok(Some((turned_common, node.time)));
+            }
+            if nodes.len() >= node_limit {
+                return Ok(None);
+            }
+            charge(rows, 1, "commits", limits.max_commits)?;
+            let (parents, time) = read_commit(id)?;
+            let idx = nodes.len();
+            nodes.push(Node {
+                parents,
+                time,
+                flags: bits,
+                pushed: 0,
+                in_queue: true,
+                links_charged: false,
+            });
+            by_id.insert(id, idx);
+            if (bits & COVERED) == 0 {
+                *live_in_queue += 1;
+                *single_color_total += 1;
+            }
+            *seq += 1;
+            pending.push((time, Reverse(*seq), idx));
+            Ok(Some((false, time)))
+        };
+
+    for (id, color) in [(left, 1u8), (right, 2u8)] {
+        if discover_or_mark(
+            &mut nodes,
+            &mut by_id,
+            &mut pending,
+            &mut live_in_queue,
+            &mut single_color_total,
+            &mut seq,
+            &mut rows,
+            &mut read_commit,
+            id,
+            color,
+        )?
+        .is_none()
+        {
+            return Ok(None);
+        }
+    }
+
+    let mut slop = 0usize;
+    while let Some((_, _, idx)) = pending.pop() {
+        if !nodes[idx].in_queue {
+            continue;
+        }
+        nodes[idx].in_queue = false;
+        let flags = nodes[idx].flags;
+        let is_common = (flags & COVERED) != 0;
+        if !is_common {
+            live_in_queue -= 1;
+            slop = 0;
+        } else if live_in_queue == 0 {
+            if single_color_total == 0 {
+                break;
+            }
+            if slop >= slop_limit {
+                break;
+            }
+            slop += 1;
+        }
+        let out_bits = if is_common { COMMON } else { flags };
+        if (out_bits & !nodes[idx].pushed) == 0 {
+            continue;
+        }
+        nodes[idx].pushed |= out_bits;
+        let node_time = nodes[idx].time;
+        let parents = nodes[idx].parents.clone();
+        if !nodes[idx].links_charged {
+            nodes[idx].links_charged = true;
+            charge(
+                &mut links,
+                parents.len(),
+                "parent links",
+                limits.max_parent_links,
+            )?;
+        }
+        for parent in parents {
+            let Some((turned_common, parent_time)) = discover_or_mark(
+                &mut nodes,
+                &mut by_id,
+                &mut pending,
+                &mut live_in_queue,
+                &mut single_color_total,
+                &mut seq,
+                &mut rows,
+                &mut read_commit,
+                parent,
+                out_bits,
+            )?
+            else {
+                return Ok(None);
+            };
+            if is_common && (turned_common || parent_time > node_time) {
+                slop = 0;
+            }
+        }
+    }
+
+    let ahead = nodes.iter().filter(|n| n.flags == 1).count();
+    let behind = nodes.iter().filter(|n| n.flags == 2).count();
+    Ok(Some((ahead, behind)))
+}
+
 /// Settle colors only down to the next candidate's rank. One heap enforces
 /// the children-before-parents invariant, the other preserves presentation
 /// order even when committer dates run backwards. No merge-base or negative
@@ -1286,10 +1591,101 @@ impl Repository {
         left: ObjectId,
         right: ObjectId,
     ) -> Result<(usize, usize), Error> {
+        self.ahead_behind_with_objects(left, right, None)
+    }
+
+    pub(crate) fn ahead_behind_with_objects(
+        &self,
+        left: ObjectId,
+        right: ObjectId,
+        mut shared_objects: Option<&mut crate::inspection::InspectionObjects>,
+    ) -> Result<(usize, usize), Error> {
         if left == right {
             return Ok((0, 0));
         }
-        let graph = self.commit_graph(&[left, right], GraphLimits::default())?;
+        let limits = GraphLimits::default();
+        let common = self.common_anchor()?;
+        let has_overrides = self.has_history_overrides(&common, limits)?;
+        let no_replacements = match shared_objects.as_deref() {
+            Some(objects) => !objects.has_replacements(),
+            None => crate::replace::for_reads(&self.inner)?.is_empty(),
+        };
+        let distrusted = |error: &crate::store::Error| {
+            matches!(
+                error,
+                crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_)
+            )
+        };
+        // Fast path A: bounded generation-ordered painted walk over commit-graph.
+        if !has_overrides && no_replacements && self.config_bool("core.commitgraph")? != Some(false)
+        {
+            let mut owned_objects = None;
+            let walked = WalkGraph::with_query(
+                &common.sub(b"objects")?,
+                self.object_hash(),
+                &[],
+                |graph, _| -> Result<Option<(usize, usize)>, Error> {
+                    let (Some(pos_l), Some(pos_r)) =
+                        (graph.position(left.oid()), graph.position(right.oid()))
+                    else {
+                        return Ok(None);
+                    };
+                    if !graph.uses_v2()
+                        && (graph.level(pos_l) == crate::store::commit_graph::MAX_LEVEL
+                            || graph.level(pos_r) == crate::store::commit_graph::MAX_LEVEL)
+                    {
+                        return Ok(None);
+                    }
+                    let objects = match shared_objects.as_deref_mut() {
+                        Some(objects) => objects,
+                        None => owned_objects
+                            .insert(crate::inspection::InspectionObjects::new(self, &common)?),
+                    };
+                    if !self.entries_match(graph, &[(pos_l, 1), (pos_r, 2)], objects)? {
+                        return Ok(None);
+                    }
+                    let Some((ahead, behind, visited)) =
+                        paint_ahead_behind_graph(graph, pos_l, pos_r, limits)?
+                    else {
+                        return Ok(None);
+                    };
+                    let covered = if !graph.has_alternate() && visited.len() <= 64 {
+                        let mut ok = true;
+                        for &pos in &visited {
+                            if pos != pos_l
+                                && pos != pos_r
+                                && !objects.contains_local(graph.id(pos).into())?
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok
+                    } else {
+                        graph.covered(&self.inner.object_database()?, &visited)?
+                    };
+                    Ok(covered.then_some((ahead, behind)))
+                },
+            );
+            match walked {
+                Ok(Some(Ok(Some(counts)))) => return Ok(counts),
+                Ok(Some(Ok(None))) | Ok(None) => {}
+                Ok(Some(Err(Error::Other(cause))))
+                    if cause
+                        .downcast_ref::<crate::store::Error>()
+                        .is_some_and(distrusted) => {}
+                Ok(Some(Err(error))) => return Err(error),
+                Err(error) if distrusted(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // Fast path B: bounded committer-time painted priority-queue walk over ODB.
+        if let Some(counts) = self.ahead_behind_odb(&common, left, right, limits, shared_objects)? {
+            return Ok(counts);
+        }
+        let graph = self.commit_graph(&[left, right], limits)?;
         let mut flags = vec![0; graph.nodes.len()];
         for (root, flag) in graph.roots.iter().zip([1, 2]) {
             let mut pending = vec![*root];
@@ -1306,6 +1702,39 @@ impl Repository {
             flags.iter().filter(|&&flag| flag == 1).count(),
             flags.iter().filter(|&&flag| flag == 2).count(),
         ))
+    }
+
+    fn ahead_behind_odb(
+        &self,
+        common: &crate::fsx::Anchor,
+        left: ObjectId,
+        right: ObjectId,
+        limits: GraphLimits,
+        shared_objects: Option<&mut crate::inspection::InspectionObjects>,
+    ) -> Result<Option<(usize, usize)>, Error> {
+        const NODE_LIMIT: usize = 1 << 16;
+        const SLOP_LIMIT: usize = 8;
+        let hash = self.object_hash();
+        let mut overrides = self.parent_overrides(common, limits)?;
+        let mut owned = None;
+        let objects = match shared_objects {
+            Some(objects) => objects,
+            None => owned.insert(crate::inspection::InspectionObjects::new(self, common)?),
+        };
+        odb_ahead_behind_walk(left, right, limits, NODE_LIMIT, SLOP_LIMIT, |id| {
+            #[cfg(test)]
+            ODB_FRONTIER_VISITS.set(ODB_FRONTIER_VISITS.get() + 1);
+            crate::store::bump_odb_frontier_visits();
+            let (actual, data) = objects.read(id)?;
+            if actual != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual,
+                });
+            }
+            let (parents, time) = commit_parents_and_time(&data, hash)?;
+            Ok((overrides.take_parents(id, parents), time))
+        })
     }
 
     pub(crate) fn integration_bases(
@@ -1594,12 +2023,15 @@ impl Repository {
         let mut seen = HashSet::new();
         for &revision in revisions {
             let raw: &[u8] = revision.as_ref();
-            let direct = self.inner.resolve_name_only(raw, &refs)?;
+            let direct_pair = self.inner.resolve_peeled_name_only(raw, &refs)?;
+            let direct = direct_pair.map(|(oid, _)| oid);
             if direct.is_some_and(|id| !seen.insert(ObjectId::from(id))) {
                 continue;
             }
-            if let Some(oid) = direct
-                && let Some(pos) = graph.position(oid)
+            if let Some((oid, peeled)) = direct_pair
+                && let Some(pos) = graph
+                    .position(oid)
+                    .or_else(|| peeled.and_then(|target| graph.position(target)))
             {
                 resolved.push(ResolvedTip::Graph(pos));
                 if all_graphed {

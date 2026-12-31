@@ -1074,12 +1074,22 @@ impl WalkGraph {
         self.alternate.is_some()
     }
 
+    /// Small and medium commit-graphs (up to 4 MiB, ~50k commits) are read in
+    /// one contiguous syscall instead of dozens of paged `pread64`s + locks.
+    /// Large graphs (e.g. `linux.git` ~150 MiB) stay demand-paged.
+    const SNAPSHOT_BUDGET: usize = 4 * 1024 * 1024;
+
     pub(crate) fn open_query(
         objects: &Anchor,
         hash: HashKind,
         paths: &[&[u8]],
     ) -> Result<Option<Self>, Error> {
-        Self::open_query_with_budget(objects, hash, paths, false, 0)
+        let budget = if paths.is_empty() {
+            0
+        } else {
+            Self::SNAPSHOT_BUDGET
+        };
+        Self::open_query_with_budget(objects, hash, paths, false, budget)
     }
 
     pub(crate) fn open_listing(
@@ -1088,7 +1098,12 @@ impl WalkGraph {
         paths: &[&[u8]],
         wide: bool,
     ) -> Result<Option<Self>, Error> {
-        Self::open_query_with_budget(objects, hash, paths, wide, 0)
+        let budget = if wide || paths.is_empty() {
+            0
+        } else {
+            Self::SNAPSHOT_BUDGET
+        };
+        Self::open_query_with_budget(objects, hash, paths, wide, budget)
     }
 
     fn open_query_with_budget(

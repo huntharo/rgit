@@ -105,6 +105,30 @@ impl PointIndex {
         }
     }
 
+    /// Promote a medium index once before forking parallel worker readers so
+    /// every lane shares the same immutable `Arc<Snapshot>` without repeating
+    /// random `.idx` `pread64` syscalls or duplicating table memory.
+    #[cfg(unix)]
+    pub(in crate::store) fn promote_if_beneficial(
+        &mut self,
+        expected_lookups: usize,
+    ) -> Result<(), Error> {
+        if self.resident.is_none()
+            && self.promote_len != 0
+            && self.promote_len <= 8 * 1024 * 1024
+            && expected_lookups.saturating_mul(2) >= (self.promote_len / PAGE_BYTES).max(128)
+        {
+            let file = &mut self.file;
+            let tables = crate::fsx::filled(self.promote_len, |tables| {
+                file_read_exact_at(file, tables, START as u64)
+            })?;
+            self.resident = Some(std::sync::Arc::new(tables));
+            self.pages.clear();
+            self.promote_len = 0;
+        }
+        Ok(())
+    }
+
     fn record(
         &mut self,
         table: usize,
@@ -502,15 +526,88 @@ impl PointIndex {
         if sorted_ids.is_empty() {
             return Ok(Vec::new());
         }
-        if self.resident.is_some() || sorted_ids.len() < 32 {
-            return sorted_ids.iter().map(|&id| self.find(id)).collect();
-        }
         let count = self.count();
         let width = self.pack_hash.kind().byte_len();
+        // For medium indexes (<= 32 MiB) under a large batch that would
+        // already trigger promotion, read the contiguous tables once in a
+        // single sequential syscall and run zero-syscall in-memory lookup.
+        if self.resident.is_none()
+            && self.promote_len != 0
+            && self.promote_len <= 32 * 1024 * 1024
+            && sorted_ids.len().saturating_mul(2) >= (self.promote_len / PAGE_BYTES).max(128)
+        {
+            let file = &mut self.file;
+            let tables = crate::fsx::filled(self.promote_len, |tables| {
+                file_read_exact_at(file, tables, START as u64)
+            })?;
+            self.resident = Some(std::sync::Arc::new(tables));
+            self.pages.clear();
+            self.promote_len = 0;
+        }
+        if let Some(resident) = &self.resident {
+            let crc_base = count * width;
+            let off_base = crc_base + count * 4;
+            let large_base = off_base + count * 4;
+            let mut out = Vec::with_capacity(sorted_ids.len());
+            let mut prev_bucket = usize::MAX;
+            let mut prev_row = 0usize;
+            for &id in sorted_ids {
+                let bytes = id.as_bytes();
+                let bucket = usize::from(bytes[0]);
+                let (mut lo, mut hi) = (self.fanout[bucket], self.fanout[bucket + 1]);
+                if bucket == prev_bucket {
+                    lo = lo.max(prev_row);
+                } else {
+                    prev_bucket = bucket;
+                }
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if &resident[mid * width..][..width] < bytes {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo < self.fanout[bucket + 1] && &resident[lo * width..][..width] == bytes {
+                    prev_row = lo;
+                    let raw_off = word(resident, off_base + lo * 4)?;
+                    let offset = if raw_off & LARGE == 0 {
+                        u64::from(raw_off)
+                    } else {
+                        let li = (raw_off & !LARGE) as usize;
+                        if li >= self.large_rows {
+                            return Err(Error::Malformed("pack index large offset index"));
+                        }
+                        wide(resident, large_base + li * 8)?
+                    };
+                    if offset < PACK_HEADER {
+                        return Err(Error::Malformed("pack index offset"));
+                    }
+                    let mut entry = Entry::from_offset(offset, Some(id));
+                    if need_crc {
+                        super::super::odb::bump_point_crc_read();
+                        entry.stream_crc = Some(word(resident, crc_base + lo * 4)?);
+                    }
+                    out.push(Some(entry));
+                } else {
+                    prev_row = lo;
+                    out.push(None);
+                }
+            }
+            return Ok(out);
+        }
+        if sorted_ids.len() < 32 {
+            return sorted_ids
+                .iter()
+                .map(|&id| self.find_entry(id, need_crc))
+                .collect();
+        }
         let fanout = self.fanout;
         let large_rows = self.large_rows;
+        // Only spawn worker threads on large indexes (>= 524k objects, ~14+ MiB)
+        // where hiding random pread64 latency outweighs thread creation overhead.
         #[cfg(unix)]
-        if sorted_ids.len() >= 512 && count >= 32_768 {
+        if sorted_ids.len() >= 1024 && count >= 524_288 {
             let workers = std::thread::available_parallelism()
                 .map_or(1, |n| n.get().min(8))
                 .min(sorted_ids.len() / 256);

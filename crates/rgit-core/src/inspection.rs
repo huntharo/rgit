@@ -880,6 +880,16 @@ impl InspectionObjects {
         self.packed.expect_long_walk();
     }
 
+    #[cfg(unix)]
+    pub(crate) fn set_delta_cache_limit(&mut self, max_bytes: usize) {
+        self.packed.set_delta_cache_limit(max_bytes);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn prepare_parallel_reads(&mut self, expected_lookups: usize) {
+        self.packed.prepare_parallel_reads(expected_lookups);
+    }
+
     /// Resolve a revision through the same object reader that will walk
     /// its tree. Index stages and revision:path use the full path resolver.
     pub(crate) fn resolve_revision(
@@ -923,6 +933,9 @@ impl InspectionObjects {
         &mut self,
         ids: impl IntoIterator<Item = ObjectId>,
     ) -> Result<(), Error> {
+        if !self.packed.database().has_promisor() {
+            return Ok(());
+        }
         let ids = ids
             .into_iter()
             .filter(|id| !id.is_empty_tree())
@@ -1058,6 +1071,74 @@ impl InspectionObjects {
         }
         let (kind, size) = self.packed.read_header(id.oid())?;
         Ok((kind.into(), size))
+    }
+
+    /// Resolve headers for a batch of exact `ObjectId`s, returning `None` for
+    /// missing objects while preserving exact request order.
+    pub(crate) fn batch_headers_optional(
+        &mut self,
+        ids: &[ObjectId],
+    ) -> Result<Vec<Option<(ObjectKind, u64)>>, Error> {
+        let mut out = vec![None; ids.len()];
+        let mut query_oids = Vec::with_capacity(ids.len());
+        let mut query_indices = Vec::with_capacity(ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            if id.is_empty_tree() {
+                out[i] = Some((ObjectKind::Tree, 0));
+            } else {
+                query_oids.push(id.oid());
+                query_indices.push(i);
+            }
+        }
+        if !query_oids.is_empty() {
+            let resolved = self.packed.read_headers_batch(&query_oids)?;
+            for (idx, hdr) in query_indices.into_iter().zip(resolved) {
+                if let Some((kind, size)) = hdr {
+                    out[idx] = Some((kind.into(), size));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Pre-locate packed objects in sorted/parallel `.idx` order and stream
+    /// each object one at a time in original request order to `visit`.
+    pub(crate) fn batch_read_exact<E: From<Error>>(
+        &mut self,
+        ids: &[ObjectId],
+        mut visit: impl FnMut(usize, ObjectId, Option<(ObjectKind, Vec<u8>)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let raw_oids: Vec<crate::store::Oid> = ids.iter().map(|id| id.oid()).collect();
+        let located = self
+            .packed
+            .batch_locate_packed_for_read(&raw_oids)
+            .map_err(Error::from)?;
+        for (i, (&id, loc)) in ids.iter().zip(located).enumerate() {
+            if id.is_empty_tree() {
+                visit(i, id, Some((ObjectKind::Tree, Vec::new())))?;
+                continue;
+            }
+            if let Some((slot, entry)) = loc {
+                match self.packed.read_located_packed(id.oid(), slot, entry) {
+                    Ok(obj) => {
+                        let kind: ObjectKind = obj.kind.into();
+                        if kind == ObjectKind::Tree {
+                            crate::status::record_tree_read();
+                        }
+                        visit(i, id, Some((kind, obj.data)))?;
+                    }
+                    Err(crate::store::Error::MissingObject(_)) => visit(i, id, None)?,
+                    Err(err) => return Err(Error::from(err).into()),
+                }
+            } else {
+                match self.read(id) {
+                    Ok(obj) => visit(i, id, Some(obj))?,
+                    Err(Error::MissingObject(_)) => visit(i, id, None)?,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A size hint for overlapping a substantial loose read with the other

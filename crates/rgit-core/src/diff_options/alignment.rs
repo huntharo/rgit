@@ -8,7 +8,63 @@
 //! early stop are the simplest reading of that evidence instead: no known
 //! input separates them from their neighbours. A comment marks each.
 
-use std::{collections::HashMap, hash::Hash};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hash, Hasher},
+};
+
+/// Fast non-cryptographic hasher for internal line-interning tables.
+/// Avoids SipHash overhead on every line of large diffs without external crates.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add_word(u64::from_ne_bytes(*chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.add_word(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 use similar::DiffOp;
 
@@ -87,7 +143,10 @@ pub(crate) fn align_text<T: Eq + Hash>(
         changed.new[prefix..new.len() - suffix].fill(true);
         return changed.into_ops(old, new, text, None);
     }
-    let mut intern = HashMap::with_capacity(old.len().max(new.len()).min(65536));
+    let mut intern: FxHashMap<_, _> = FxHashMap::with_capacity_and_hasher(
+        old.len().max(new.len()).min(65536),
+        Default::default(),
+    );
     let mut next = 0u32;
     // The matching ends still participate in anchor selection, but their
     // keys are already known after interning the old side.
@@ -444,7 +503,7 @@ fn occurrences(
         }
         result
     } else {
-        let mut counts: HashMap<u32, [u32; 2]> = HashMap::new();
+        let mut counts: FxHashMap<u32, [u32; 2]> = FxHashMap::default();
         for &id in old {
             counts.entry(id).or_default()[0] += 1;
         }
@@ -1224,8 +1283,10 @@ pub(crate) fn quick_counts(before: &[u8], after: &[u8]) -> Option<(usize, usize)
     if prefix == new_end {
         return Some((0, old_end - prefix));
     }
-    let mut intern: HashMap<&[u8], u32> =
-        HashMap::with_capacity(old_lines.len().max(new_lines.len()).min(65536));
+    let mut intern: FxHashMap<&[u8], u32> = FxHashMap::with_capacity_and_hasher(
+        old_lines.len().max(new_lines.len()).min(65536),
+        Default::default(),
+    );
     let mut next = 0u32;
     let old: Vec<u32> = old_lines
         .iter()
@@ -1329,8 +1390,8 @@ fn myers(lines: Lines<'_>, ops: &mut Vec<DiffOp>) {
     changed.push_ops(lines.a, lines.b, ops);
 }
 
-fn unique_positions(lines: &[u32]) -> HashMap<u32, Option<usize>> {
-    let mut positions = HashMap::new();
+fn unique_positions(lines: &[u32]) -> FxHashMap<u32, Option<usize>> {
+    let mut positions = FxHashMap::default();
     for (index, &id) in lines.iter().enumerate() {
         positions
             .entry(id)

@@ -771,8 +771,14 @@ impl Repository {
                     MergeDiff::Ordinary | MergeDiff::Separate | MergeDiff::Show => break,
                     MergeDiff::Combined | MergeDiff::FullCombined => {
                         entry.files.clear();
-                        entry.diff =
-                            self.log_combined_diff(entry, &selection, options.abbreviation, merge)?;
+                        if selection.style != HistoryDiff::None {
+                            entry.diff = self.log_combined_diff(
+                                entry,
+                                &selection,
+                                options.abbreviation,
+                                merge,
+                            )?;
+                        }
                     }
                     MergeDiff::Remerge => {
                         if let Some(report) =

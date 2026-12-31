@@ -289,7 +289,11 @@ fn append_ordered(target: &mut Vec<Entry>, mut entries: Vec<Entry>) -> Result<()
     Ok(())
 }
 
-fn inflate(prefix: &[u8], input: &[u8], length: usize) -> Result<(Vec<u8>, usize), Error> {
+pub(super) fn inflate(
+    prefix: &[u8],
+    input: &[u8],
+    length: usize,
+) -> Result<(Vec<u8>, usize), Error> {
     // One additional byte lets the inflater consume the stream trailer and
     // distinguishes an overlong stream from one of exactly the declared size.
     let mut output = vec![0; length + 1];

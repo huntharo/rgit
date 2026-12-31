@@ -154,48 +154,65 @@ pub(super) fn transfer(
     // Validate the staged inodes, including every record and every loose
     // object. The destination has no alternates and stays private until all
     // reachable refs and the complete checkout (if requested) are ready.
-    let db = destination.inner.local_object_database()?;
-    let mut replay = ReadSession::new(&db);
-    validate_with_links(
-        hash,
-        &validation,
-        &mut Vec::new(),
-        cancel,
-        |visit| {
-            if pairs.len() == 1
-                && loose_ids.is_empty()
-                && let Some((id, [pack_name, index_name])) = pairs.first_key_value()
-            {
-                let pack_dir = root.sub(b"pack")?;
-                let sink = Mutex::new(&mut *visit);
-                if pack_dir
-                    .lstat(pack_name)?
-                    .is_some_and(|meta| meta.len >= 64 * 1024)
+    if pairs.len() == 1
+        && loose_ids.is_empty()
+        && validation.destination.is_none()
+        && validation.common_tips.is_none()
+        && validation.ancestry.is_none()
+        && let Some((id, [pack_name, index_name])) = pairs.first_key_value()
+        && root
+            .sub(b"pack")?
+            .lstat(pack_name)?
+            .is_some_and(|meta| meta.len >= 64 * 1024)
+    {
+        let pack_dir = root.sub(b"pack")?;
+        let raw_index = crate::store::pack::read_index(
+            &pack_dir,
+            index_name,
+            hash,
+            crate::store::odb::PACK_INDEX_LIMIT,
+        )?
+        .ok_or(Error::Protocol("missing cloned pack index"))?;
+        let (pack_file, _) = pack_dir.open_read(pack_name)?;
+        let local_pack = crate::store::pack::transfer::LocalPack::open(pack_file, raw_index, hash)?;
+        if local_pack.pack_hash() != id.oid() {
+            return Err(Error::Store(Box::new(crate::store::Error::Checksum(
+                "cloned pack index name",
+            ))));
+        }
+        let validator = super::quarantine::SelfContainedValidator::new(validation.filter, false);
+        let gitmodules = Mutex::new(std::collections::BTreeSet::new());
+        let fsck_count = std::sync::atomic::AtomicUsize::new(0);
+        let boundaries = validation.boundaries;
+        local_pack.visit_all(|oid, kind, data| -> Result<(), Error> {
+            cancel.check()?;
+            validator.visit_object(
+                hash,
+                oid,
+                kind,
+                data,
+                boundaries,
+                None,
+                &gitmodules,
+                &fsck_count,
+            )
+        })?;
+        validator.finish(&validation, &mut Vec::new(), cancel, false)?;
+    } else {
+        let db = destination.inner.local_object_database()?;
+        let mut replay = ReadSession::new(&db);
+        validate_with_links(
+            hash,
+            &validation,
+            &mut Vec::new(),
+            cancel,
+            |visit| {
+                if pairs.len() == 1
+                    && loose_ids.is_empty()
+                    && let Some((id, [pack_name, index_name])) = pairs.first_key_value()
                 {
-                    let raw_index = crate::store::pack::read_index(
-                        &pack_dir,
-                        index_name,
-                        hash,
-                        crate::store::odb::PACK_INDEX_LIMIT,
-                    )?
-                    .ok_or(Error::Protocol("missing cloned pack index"))?;
-                    let (pack_file, _) = pack_dir.open_read(pack_name)?;
-                    let local_pack =
-                        crate::store::pack::transfer::LocalPack::open(pack_file, raw_index, hash)?;
-                    if local_pack.pack_hash() != id.oid() {
-                        return Err(Error::Store(Box::new(crate::store::Error::Checksum(
-                            "cloned pack index name",
-                        ))));
-                    }
-                    local_pack.visit_all(|oid, kind, data| -> Result<(), Error> {
-                        cancel.check()?;
-                        let edges = super::quarantine::links_bytes(hash, kind, data)?;
-                        let mut insert = sink
-                            .lock()
-                            .map_err(|_| Error::Protocol("cloned pack worker failed"))?;
-                        insert(oid, kind, edges)
-                    })?;
-                } else {
+                    let pack_dir = root.sub(b"pack")?;
+                    let sink = Mutex::new(&mut *visit);
                     ReadSession::<&crate::store::odb::ObjectDatabase>::inspect_local_pack(
                         &pack_dir,
                         hash,
@@ -211,23 +228,23 @@ pub(super) fn transfer(
                             insert(id, object.kind, edges)
                         },
                     )?;
+                } else {
+                    ReadSession::new(&db).visit_cloned_packs(|id, object| {
+                        cancel.check()?;
+                        visit(id, object.kind, links(hash, object)?)
+                    })?;
                 }
-            } else {
-                ReadSession::new(&db).visit_cloned_packs(|id, object| {
+                for (id, _, _) in &loose_ids {
                     cancel.check()?;
-                    visit(id, object.kind, links(hash, object)?)
-                })?;
-            }
-            for (id, _, _) in &loose_ids {
-                cancel.check()?;
-                let object = loose::read(root, id.oid())?
-                    .ok_or(Error::Protocol("staged local loose object disappeared"))?;
-                visit(id.oid(), object.kind, links(hash, &object)?)?;
-            }
-            Ok(())
-        },
-        |_, id| Ok(replay.read(id)?),
-    )?;
+                    let object = loose::read(root, id.oid())?
+                        .ok_or(Error::Protocol("staged local loose object disappeared"))?;
+                    visit(id.oid(), object.kind, links(hash, &object)?)?;
+                }
+                Ok(())
+            },
+            |_, id| Ok(replay.read(id)?),
+        )?;
+    }
     failpoint("transport.pack-validated")?;
     Ok(true)
 }

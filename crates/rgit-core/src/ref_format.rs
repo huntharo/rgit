@@ -1695,20 +1695,31 @@ impl Repository {
             _ => None,
         };
         if query.sort.is_empty() {
-            candidates.sort_by(|left, right| {
-                compare_head(left, right).then_with(|| compare_name(left, right))
-            });
+            let already_sorted = !fold
+                && candidates.iter().all(|c| c.label.is_none())
+                && candidates.is_sorted_by(|left, right| left.name <= right.name);
+            if !already_sorted {
+                candidates.sort_by(|left, right| {
+                    compare_head(left, right).then_with(|| compare_name(left, right))
+                });
+            }
         } else if let Some((strip, version, descending)) = direct_name_sort {
+            #[inline]
             fn candidate_slice<'a>(c: &'a Candidate<'_>, strip: usize) -> &'a [u8] {
                 match &c.label {
                     Some(label) => label.as_ref(),
+                    None if strip == 0 => &c.name,
+                    None if strip == 2 && c.name.starts_with(b"refs/tags/") => &c.name[10..],
                     None => lstrip_slice(&c.name, strip),
                 }
             }
+            let has_label = candidates.iter().any(|c| c.label.is_some());
             candidates.sort_by(|left, right| {
-                let head = compare_head(left, right);
-                if head != Ordering::Equal {
-                    return head;
+                if has_label {
+                    let head = compare_head(left, right);
+                    if head != Ordering::Equal {
+                        return head;
+                    }
                 }
                 let (a, b) = (candidate_slice(left, strip), candidate_slice(right, strip));
                 let order = if version {
@@ -1769,7 +1780,7 @@ impl Repository {
         // Batch unconditional metadata in OID order so neighboring lookups
         // reuse positional index pages. Never look past --count or speculate
         // on conditional atoms.
-        if candidates.len().min(limit) >= 1024
+        if candidates.len().min(limit) >= 64
             && query.format.nodes.iter().any(|node| {
                 matches!(
                     node,

@@ -398,7 +398,66 @@ fn fetch_with_heads(
         }
     }
     let mut peer = Peer::open(&url, executable, options, Some(repo))?;
-    let announced = peer.list_for_fetch(filter.is_some())?;
+    let local_peer = matches!(peer, Peer::Local(..));
+    let mut announced = match &peer {
+        Peer::Local(source, cancel) => {
+            super::local::list_with_peels(source, cancel, super::local::Peels::PackedHints)?
+        }
+        _ => peer.list_for_fetch(filter.is_some())?,
+    };
+    if local_peer && let Peer::Local(source, cancel) = &peer {
+        let mut source_peeler: Option<
+            crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
+        > = None;
+        let mut source_lookups = 0usize;
+        let follow_tags_preview = !fetch.no_tags
+            && (if requested.is_empty() {
+                !specs.is_empty()
+            } else {
+                requested.iter().any(|spec| spec.target.is_some())
+            });
+        for reference in &mut announced.refs {
+            let Some(new) = reference.id else { continue };
+            if !reference.name.starts_with(b"refs/tags/") {
+                continue;
+            }
+            let selected_by_req = requested.iter().any(|spec| {
+                !spec.negative
+                    && (spec.capture(&reference.name).is_some()
+                        || (options.explicit_tracking_only
+                            && spec.source.len() == repo.object_hash().byte_len() * 2
+                            && spec.source.iter().all(u8::is_ascii_hexdigit)
+                            && spec.source.eq_ignore_ascii_case(new.to_string().as_bytes())))
+            });
+            let selected_by_spec = !explicit
+                && requested.is_empty()
+                && specs
+                    .iter()
+                    .any(|spec| spec.destination(&reference.name).is_some());
+            let candidate_follow = !prefetch
+                && follow_tags_preview
+                && !selected_by_req
+                && !local.contains_key(&reference.name);
+            if selected_by_req || selected_by_spec || fetch.tags || candidate_follow {
+                cancel.check()?;
+                let session = match &mut source_peeler {
+                    Some(session) => session,
+                    None => source_peeler.insert(crate::store::odb::ReadSession::new(
+                        source.inner.local_object_database()?,
+                    )),
+                };
+                source_lookups += 1;
+                if source_lookups == 1024 {
+                    session.expect_long_walk();
+                }
+                super::fetch_pack::bump_tag_peels();
+                let (id, _) = session.peel(new.oid(), None)?;
+                reference.peeled = (id != new.oid()).then(|| id.into());
+            } else {
+                reference.peeled = None;
+            }
+        }
+    }
     if peer.legacy()
         && (depth != Depth::Keep || !shallow::read(repo, repo.inner.shared())?.is_empty())
     {
@@ -2307,7 +2366,7 @@ pub fn clone_with_mode(
 
     let mut peer = Peer::open(&url, executable, options, None)?;
     let announced = match &peer {
-        Peer::Local(source, cancel) if filter.is_some() && single && mode.revision.is_none() => {
+        Peer::Local(source, cancel) => {
             super::local::list_with_peels(source, cancel, super::local::Peels::CloneHints)?
         }
         _ => peer.list_for_fetch(filter.is_some())?,
@@ -3256,7 +3315,7 @@ fn receive(
                     && matches!(peer, Peer::Network(..) | Peer::Local(..)))
                 .then_some(&plan.haves),
                 wants: &wants,
-                ancestry: Some(&ancestry),
+                ancestry: plan.log.is_some().then_some(&ancestry),
             };
             let validated = match (fetched.index, scanned_pack) {
                 (Some(index), _) => quarantine

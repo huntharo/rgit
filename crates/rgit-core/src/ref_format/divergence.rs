@@ -126,6 +126,28 @@ impl Context<'_> {
 
     fn count_pairs(&mut self, pairs: &[Pair]) -> Result<Vec<Counts>, Error> {
         let roots: Vec<_> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        if let Some(counts) = self.repo.with_ref_graph_indexed(
+            &roots,
+            self.objects()?,
+            |graph, starts, indexed| {
+                let result = paint(graph, starts, indexed)?;
+                crate::store::count_work(|work| {
+                    work.divergence_coverage_positions += result.1.len()
+                });
+                Ok(result)
+            },
+        )? {
+            return Ok(counts);
+        }
+        if pairs.len() <= 16 {
+            let repo = self.repo;
+            let objects = self.objects()?;
+            let mut out = Vec::with_capacity(pairs.len());
+            for &(a, b) in pairs {
+                out.push(repo.ahead_behind_with_objects(a, b, Some(objects))?);
+            }
+            return Ok(out);
+        }
         self.repo
             .with_ref_graph(&roots, self.objects()?, |graph, starts, indexed| {
                 let result = paint(graph, starts, indexed)?;
@@ -140,15 +162,15 @@ impl Context<'_> {
 impl crate::Repository {
     /// Share entry checks, loose history and physical coverage across an
     /// entire ref query. A stale graph invalidates the complete result.
-    pub(crate) fn with_ref_graph<T>(
+    pub(crate) fn with_ref_graph_indexed<T>(
         &self,
         roots: &[ObjectId],
         objects: &mut crate::inspection::InspectionObjects,
         walk: impl Fn(&LogGraph<'_>, &[u32], usize) -> Result<(T, Vec<u32>), Error>,
-    ) -> Result<T, Error> {
+    ) -> Result<Option<T>, Error> {
         let common = self.common_anchor()?;
         let limits = GraphLimits::default();
-        let mut cuts = self.parent_overrides(&common, limits)?;
+        let cuts = self.parent_overrides(&common, limits)?;
         let hash = self.object_hash();
         if cuts.is_empty()
             && !objects.has_replacements()
@@ -182,10 +204,26 @@ impl crate::Repository {
             if valid {
                 let (result, visited) = walk(&graph, &starts, rows.len())?;
                 if rows.covered(&self.inner.object_database()?, &visited)? {
-                    return Ok(result);
+                    return Ok(Some(result));
                 }
             }
         }
+        Ok(None)
+    }
+
+    pub(crate) fn with_ref_graph<T>(
+        &self,
+        roots: &[ObjectId],
+        objects: &mut crate::inspection::InspectionObjects,
+        walk: impl Fn(&LogGraph<'_>, &[u32], usize) -> Result<(T, Vec<u32>), Error>,
+    ) -> Result<T, Error> {
+        if let Some(result) = self.with_ref_graph_indexed(roots, objects, &walk)? {
+            return Ok(result);
+        }
+        let common = self.common_anchor()?;
+        let limits = GraphLimits::default();
+        let mut cuts = self.parent_overrides(&common, limits)?;
+        let hash = self.object_hash();
         let rows = WalkGraph::default();
         let mut graph = LogGraph::new(&rows);
         objects.expect_long_walk();

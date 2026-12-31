@@ -41,3 +41,21 @@ debug = "line-tables-only"
 
 [profile.test]
 debug = "line-tables-only"
+
+# Shrink release binary size, `.text` fault-around RSS floor, and cross-crate
+# call overhead while keeping release build times practical in CI.
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+# Keep hot crypto/compression/kernel crates at opt-level = 3 while compiling
+# the large orchestration and CLI crates for code density (`opt-level = "s"`)
+# to shrink `.text` pages, binary size, and Linux 64 KiB fault-around RSS.
+[profile.release.package.rgit-core]
+opt-level = "s"
+codegen-units = 8
+
+[profile.release.package.rgit-cli]
+opt-level = "z"
+codegen-units = 4
+strip = "symbols"

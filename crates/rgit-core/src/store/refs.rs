@@ -550,6 +550,18 @@ impl Repository {
         revision: &[u8],
         refs: &RefView<'_>,
     ) -> Result<Option<Oid>, Error> {
+        Ok(self
+            .resolve_peeled_name_only(revision, refs)?
+            .map(|(oid, _)| oid))
+    }
+
+    /// Resolve a plain ref name or full hex OID, preserving any peeled tag
+    /// target already recorded by `packed-refs` or reftable.
+    pub(crate) fn resolve_peeled_name_only(
+        &self,
+        revision: &[u8],
+        refs: &RefView<'_>,
+    ) -> Result<Option<(Oid, Option<Oid>)>, Error> {
         if revision.len() > REF_LIMIT {
             return Err(Error::Limit("revision name"));
         }
@@ -560,14 +572,14 @@ impl Repository {
         let name = expanded.as_deref().unwrap_or(revision);
         if name.len() == self.format().hash.byte_len() * 2 && name.iter().all(u8::is_ascii_hexdigit)
         {
-            return Ok(Some(oid_from_hex(
-                self.format().hash,
-                &name.to_ascii_lowercase(),
-            )?));
+            return Ok(Some((
+                oid_from_hex(self.format().hash, &name.to_ascii_lowercase())?,
+                None,
+            )));
         }
         let name = if name == b"@" { b"HEAD" } else { name };
-        match refs.resolve_name(name) {
-            Ok((oid, _)) => Ok(Some(oid)),
+        match refs.resolve_name_peeled(name) {
+            Ok((reference, _)) => Ok(Some((reference.oid, reference.peeled))),
             Err(Error::MissingRef(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -1380,16 +1392,21 @@ impl<'a> RefView<'a> {
     }
 
     fn resolve_name<'n>(&self, name: &'n [u8]) -> Result<(Oid, Cow<'n, [u8]>), Error> {
+        let (reference, resolved) = self.resolve_name_peeled(name)?;
+        Ok((reference.oid, resolved))
+    }
+
+    fn resolve_name_peeled<'n>(&self, name: &'n [u8]) -> Result<(PackedRef, Cow<'n, [u8]>), Error> {
         if root_ref(name)
             && let Some(reference) = self.follow(name)?
         {
-            return Ok((reference.oid, Cow::Borrowed(name)));
+            return Ok((reference, Cow::Borrowed(name)));
         }
         if name == b"HEAD" || name.starts_with(b"refs/") || qualified(name)?.is_some() {
             validate_name(name)?;
             return self
                 .follow(name)?
-                .map(|reference| (reference.oid, Cow::Borrowed(name)))
+                .map(|reference| (reference, Cow::Borrowed(name)))
                 .ok_or_else(|| Error::MissingRef(name.to_vec()));
         }
         for prefix in [
@@ -1401,13 +1418,13 @@ impl<'a> RefView<'a> {
             let full = [prefix, name].concat();
             validate_name(&full)?;
             if let Some(reference) = self.follow(&full)? {
-                return Ok((reference.oid, Cow::Owned(full)));
+                return Ok((reference, Cow::Owned(full)));
             }
         }
         let full = [b"refs/remotes/".as_slice(), name, b"/HEAD"].concat();
         validate_name(&full)?;
         self.follow(&full)?
-            .map(|reference| (reference.oid, Cow::Owned(full)))
+            .map(|reference| (reference, Cow::Owned(full)))
             .ok_or_else(|| Error::MissingRef(name.to_vec()))
     }
 }

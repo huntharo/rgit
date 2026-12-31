@@ -113,6 +113,7 @@ struct Cli {
 
 // Clap builds these options in a separate frame before registering subcommands.
 #[derive(Args)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct CliOptions {
     /// Run in this directory. Repeated -C options resolve in order.
@@ -237,7 +238,8 @@ enum TransferCommand {
     FastExport(Box<fast_io::Export>),
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 #[command(group(ArgGroup::new("merge_base_mode").args(["is_ancestor", "octopus", "independent", "fork_point"])))]
 struct MergeBaseArgs {
@@ -252,6 +254,61 @@ struct MergeBaseArgs {
     #[arg(long)]
     fork_point: bool,
     commits: Vec<OsString>,
+}
+
+impl MergeBaseArgs {
+    fn fast_parse(rest: &[OsString]) -> Option<Self> {
+        let mut args = Self::default();
+        let mut mode_set = false;
+        for arg in rest {
+            let s = arg.to_str()?;
+            if s.is_empty() || s == "-" || s == "--" {
+                return None;
+            }
+            if !s.starts_with('-') {
+                args.commits.push(arg.clone());
+                continue;
+            }
+            match s {
+                "-a" | "--all" => {
+                    if args.all || args.is_ancestor || args.independent || args.fork_point {
+                        return None;
+                    }
+                    args.all = true;
+                }
+                "--is-ancestor" => {
+                    if mode_set || args.all {
+                        return None;
+                    }
+                    mode_set = true;
+                    args.is_ancestor = true;
+                }
+                "--octopus" => {
+                    if mode_set {
+                        return None;
+                    }
+                    mode_set = true;
+                    args.octopus = true;
+                }
+                "--independent" => {
+                    if mode_set || args.all {
+                        return None;
+                    }
+                    mode_set = true;
+                    args.independent = true;
+                }
+                "--fork-point" => {
+                    if mode_set || args.all {
+                        return None;
+                    }
+                    mode_set = true;
+                    args.fork_point = true;
+                }
+                _ => return None,
+            }
+        }
+        Some(args)
+    }
 }
 
 #[derive(Args)]
@@ -521,6 +578,7 @@ struct PullMergeArgs {
 }
 
 #[derive(Args)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct QuietArgs<T: Args> {
     #[arg(short, long)]
@@ -2070,7 +2128,7 @@ fn dispatch(
 /// builder `.text` pages) on clean invocations while falling back to Clap for
 /// any unrecognized option, help text, or error diagnostic.
 enum FastParsed {
-    Cli(Cli, bool, &'static str),
+    Cli(Cli, bool, &'static str, bool),
     Diff(CliOptions, Box<diff_cli::FastDiffArgs>, bool),
 }
 
@@ -2140,6 +2198,7 @@ fn fast_parse_cli(argv: &[OsString]) -> Option<FastParsed> {
                 },
                 false,
                 "ls-files",
+                false,
             ))
         }
         "status" => {
@@ -2151,6 +2210,7 @@ fn fast_parse_cli(argv: &[OsString]) -> Option<FastParsed> {
                 },
                 false,
                 "status",
+                false,
             ))
         }
         "diff" => {
@@ -2166,6 +2226,7 @@ fn fast_parse_cli(argv: &[OsString]) -> Option<FastParsed> {
                 },
                 false,
                 "add",
+                false,
             ))
         }
         "stage" => {
@@ -2177,6 +2238,7 @@ fn fast_parse_cli(argv: &[OsString]) -> Option<FastParsed> {
                 },
                 false,
                 "stage",
+                false,
             ))
         }
         "checkout" => {
@@ -2191,6 +2253,151 @@ fn fast_parse_cli(argv: &[OsString]) -> Option<FastParsed> {
                 },
                 false,
                 "checkout",
+                false,
+            ))
+        }
+        "rev-parse" => {
+            let args = query_cli::OrderedArgs::fast_parse_rev_parse(rest)?;
+            let sep = argv.iter().any(|arg| arg == "--");
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::MetadataQuery(query_cli::MetadataQuery::RevParse(Box::new(
+                        args,
+                    ))),
+                },
+                sep,
+                "rev-parse",
+                false,
+            ))
+        }
+        "count-objects" => {
+            let args = pack_plumbing_cli::CountObjects::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::PackPlumbing(pack_plumbing_cli::PackPlumbing::CountObjects(
+                        Box::new(args),
+                    )),
+                },
+                false,
+                "count-objects",
+                false,
+            ))
+        }
+        "cat-file" => {
+            let args = plumbing_cli::CatFile::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Object(plumbing_cli::ObjectCommand::CatFile(Box::new(args))),
+                },
+                false,
+                "cat-file",
+                false,
+            ))
+        }
+        "merge-base" => {
+            let args = MergeBaseArgs::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Core(CoreCommand::MergeBase(Box::new(args))),
+                },
+                false,
+                "merge-base",
+                false,
+            ))
+        }
+        "rev-list" => {
+            let (args, sep) = history_cli::RevList::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Core(CoreCommand::RevList(Box::new(args))),
+                },
+                sep,
+                "rev-list",
+                false,
+            ))
+        }
+        "tag" => {
+            let args = daily::Tag::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Daily(daily::DailyCommand::Tag(Box::new(args))),
+                },
+                false,
+                "tag",
+                false,
+            ))
+        }
+        "branch" => {
+            let (quiet, args, show_current) = ergonomics_cli::BranchArgs::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Core(CoreCommand::Branch(Box::new(QuietArgs {
+                        quiet,
+                        args,
+                    }))),
+                },
+                false,
+                "branch",
+                show_current,
+            ))
+        }
+        "for-each-ref" => {
+            let args = plumbing_cli::ForEachRef::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Object(plumbing_cli::ObjectCommand::ForEachRef(Box::new(
+                        args,
+                    ))),
+                },
+                false,
+                "for-each-ref",
+                false,
+            ))
+        }
+        "merge-tree" => {
+            let args = tree_plumbing_cli::MergeTreeArgs::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::TreePlumbing(
+                        tree_plumbing_cli::TreePlumbingCommand::MergeTree(Box::new(args)),
+                    ),
+                },
+                false,
+                "merge-tree",
+                false,
+            ))
+        }
+        "log" => {
+            let (args, sep) = daily::Log::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::History(history_cli::HistoryCommand::Log(Box::new(args))),
+                },
+                sep,
+                "log",
+                false,
+            ))
+        }
+        "show" => {
+            let (args, sep) = daily::Show::fast_parse(rest)?;
+            Some(FastParsed::Cli(
+                Cli {
+                    options,
+                    command: Command::Daily(daily::DailyCommand::Show(Box::new(args))),
+                },
+                sep,
+                "show",
+                false,
             ))
         }
         _ => None,
@@ -2361,7 +2568,9 @@ fn dispatch_args(
         let (mut cli, separator, subcommand, show_current) =
             if let Some(parsed) = fast_parse_cli(&argv) {
                 match parsed {
-                    FastParsed::Cli(cli, sep, name) => (cli, sep, name.to_owned(), false),
+                    FastParsed::Cli(cli, sep, name, show_current) => {
+                        (cli, sep, name.to_owned(), show_current)
+                    }
                     FastParsed::Diff(mut options, mut diff_args, sep) => {
                         if options.directory.as_ref() == Path::new(".") {
                             options.directory = start.into();
@@ -2774,8 +2983,8 @@ fn run_with_pager(
 
 fn run(
     cli: Cli,
-    out: &mut impl Write,
-    err: &mut impl Write,
+    mut out: &mut dyn Write,
+    mut err: &mut dyn Write,
     initial_fsync: Option<(
         Vec<rgit_core::store::config::Entry>,
         Vec<rgit_core::store::config::Entry>,
@@ -2811,7 +3020,7 @@ fn run(
             env_command,
             has_conditional_include,
             base_policy,
-            || run_inner(cli, out, err),
+            || run_inner(cli, &mut out, &mut err),
         )
     };
     if is_config_cmd {
@@ -2821,7 +3030,7 @@ fn run(
     }
 }
 
-fn run_inner(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
+fn run_inner(cli: Cli, mut out: &mut dyn Write, mut err: &mut dyn Write) -> Result<u8> {
     struct Restore(rgit_core::pathspec::Defaults, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -2860,7 +3069,7 @@ fn run_inner(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8>
     }
     let autoupdate = rerere_autoupdate_setting(&cli)?;
     let (result, notices) = rgit_core::write::with_rerere_session(autoupdate, || {
-        let invoke = |cli: Cli, out: &mut _, err: &mut _| {
+        let invoke = |cli: Cli, out: &mut dyn Write, err: &mut dyn Write| {
             if no_replace {
                 rgit_core::without_replace_objects(|| run_configured(cli, out, err))
             } else {
@@ -2868,10 +3077,10 @@ fn run_inner(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8>
             }
         };
         if cli.options.config_overrides.is_empty() {
-            invoke(cli, out, err)
+            invoke(cli, &mut out, &mut err)
         } else {
             let overrides = cli.options.config_overrides.clone();
-            match rgit_core::with_config_overrides(&overrides, || invoke(cli, out, err)) {
+            match rgit_core::with_config_overrides(&overrides, || invoke(cli, &mut out, &mut err)) {
                 Ok(result) => result,
                 Err(error) => Err(error.into()),
             }
@@ -2882,7 +3091,7 @@ fn run_inner(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8>
     result
 }
 
-fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
+fn run_configured(cli: Cli, mut out: &mut dyn Write, mut err: &mut dyn Write) -> Result<u8> {
     let directory = cli.options.directory.to_path_buf();
     if matches!(
         cli.command,
@@ -2970,15 +3179,15 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                                 directory.clone(),
                                 cli.options.config_overrides.clone(),
                                 external_git::FsmonitorHook,
-                                || run_in_directory(cli, directory, out, err),
+                                || run_in_directory(cli, directory, &mut out, &mut err),
                             )
                         } else {
-                            run_in_directory(cli, directory, out, err)
+                            run_in_directory(cli, directory, &mut out, &mut err)
                         }
                     },
                 )
             } else {
-                run_in_directory(cli, directory, out, err)
+                run_in_directory(cli, directory, &mut out, &mut err)
             }
         },
     )
@@ -8122,6 +8331,315 @@ mod tests {
             ]);
             assert_eq!(out.status_code, 0);
             assert!(out.stdout.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_parse_matches_clap_for_all_w20_subcommands() -> Result<()> {
+        let fast_cases: &[&[&str]] = &[
+            // rev-parse
+            &["rgit", "rev-parse", "HEAD"],
+            &["rgit", "rev-parse", "--short", "HEAD"],
+            &["rgit", "rev-parse", "--short=12", "--verify", "HEAD"],
+            &["rgit", "rev-parse", "--git-dir"],
+            &["rgit", "rev-parse", "--show-toplevel"],
+            &["rgit", "rev-parse", "--is-inside-work-tree"],
+            &["rgit", "rev-parse", "--abbrev-ref", "HEAD"],
+            &["rgit", "rev-parse", "--", "foo", "--bar"],
+            &["rgit", "rev-parse", "HEAD", "--", "file.txt"],
+            &[
+                "rgit",
+                "-c",
+                "core.abbrev=8",
+                "rev-parse",
+                "--short",
+                "HEAD",
+            ],
+            // count-objects
+            &["rgit", "count-objects"],
+            &["rgit", "count-objects", "-v"],
+            &["rgit", "count-objects", "-H"],
+            &["rgit", "count-objects", "--verbose", "--human-readable"],
+            &["rgit", "count-objects", "-vH"],
+            &["rgit", "count-objects", "-Hv"],
+            // cat-file
+            &["rgit", "cat-file", "--batch-check"],
+            &[
+                "rgit",
+                "cat-file",
+                "--batch-check=%(objectname) %(objectsize)",
+            ],
+            &["rgit", "cat-file", "--batch"],
+            &[
+                "rgit",
+                "cat-file",
+                "--batch-check",
+                "--batch-all-objects",
+                "--unordered",
+            ],
+            &["rgit", "cat-file", "--batch", "--buffer", "-z"],
+            &["rgit", "cat-file", "--batch-check", "-Z", "--no-buffer"],
+            &["rgit", "cat-file", "-t", "HEAD"],
+            &["rgit", "cat-file", "-s", "HEAD"],
+            &["rgit", "cat-file", "-p", "HEAD"],
+            &["rgit", "cat-file", "-e", "HEAD"],
+            &["rgit", "cat-file", "commit", "HEAD"],
+            // merge-base
+            &["rgit", "merge-base", "HEAD", "main"],
+            &["rgit", "merge-base", "--is-ancestor", "HEAD~5", "HEAD"],
+            &["rgit", "merge-base", "--independent", "a", "b", "c"],
+            &["rgit", "merge-base", "--all", "a", "b"],
+            &["rgit", "merge-base", "-a", "--octopus", "a", "b", "c"],
+            &["rgit", "merge-base", "--fork-point", "main", "topic"],
+            // rev-list
+            &["rgit", "rev-list", "HEAD"],
+            &["rgit", "rev-list", "--count", "HEAD"],
+            &["rgit", "rev-list", "--first-parent", "-n", "10", "HEAD"],
+            &["rgit", "rev-list", "-50", "--reverse", "HEAD"],
+            &["rgit", "rev-list", "--max-count=5", "--topo-order", "--all"],
+            &[
+                "rgit",
+                "rev-list",
+                "--date-order",
+                "--branches=main*",
+                "--tags",
+                "--remotes",
+            ],
+            &[
+                "rgit",
+                "rev-list",
+                "HEAD",
+                "--not",
+                "main",
+                "--",
+                "src/lib.rs",
+            ],
+            &[
+                "rgit",
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                "--use-bitmap-index",
+                "HEAD",
+            ],
+            // tag
+            &["rgit", "tag"],
+            &["rgit", "tag", "-l"],
+            &["rgit", "tag", "--list", "--sort=-v:refname", "v*"],
+            &[
+                "rgit",
+                "tag",
+                "--sort",
+                "creatordate",
+                "--format=%(refname:short)",
+            ],
+            &["rgit", "tag", "-i", "--no-color", "v1*"],
+            // branch
+            &["rgit", "branch"],
+            &["rgit", "branch", "-a"],
+            &["rgit", "branch", "-r", "--no-color"],
+            &["rgit", "branch", "-v"],
+            &["rgit", "branch", "-vv"],
+            &["rgit", "branch", "-avv"],
+            &["rgit", "branch", "--show-current"],
+            &[
+                "rgit",
+                "branch",
+                "--list",
+                "--sort=-committerdate",
+                "feat/*",
+            ],
+            // for-each-ref
+            &["rgit", "for-each-ref"],
+            &[
+                "rgit",
+                "for-each-ref",
+                "--format=%(refname:short) %(objectname:short)",
+                "refs/heads",
+            ],
+            &[
+                "rgit",
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--count=10",
+                "refs/tags",
+            ],
+            &[
+                "rgit",
+                "for-each-ref",
+                "--ignore-case",
+                "--omit-empty",
+                "--include-root-refs",
+            ],
+            // merge-tree
+            &["rgit", "merge-tree", "--write-tree", "HEAD", "main"],
+            &[
+                "rgit",
+                "merge-tree",
+                "--write-tree",
+                "--messages",
+                "--name-only",
+                "a",
+                "b",
+            ],
+            &[
+                "rgit",
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                "--merge-base=base",
+                "a",
+                "b",
+            ],
+            &[
+                "rgit",
+                "merge-tree",
+                "--write-tree",
+                "-z",
+                "--allow-unrelated-histories",
+                "a",
+                "b",
+            ],
+            // log
+            &["rgit", "log"],
+            &["rgit", "log", "-n", "10", "--oneline"],
+            &["rgit", "log", "-50", "--first-parent", "--", "src/lib.rs"],
+            &["rgit", "log", "--stat", "--merges", "-c", "HEAD~5..HEAD"],
+            &["rgit", "log", "--raw", "--cc", "--topo-order", "HEAD"],
+            &["rgit", "log", "--follow", "--oneline", "--", "README.md"],
+            &[
+                "rgit",
+                "log",
+                "--format=%H %s",
+                "--date-order",
+                "-n20",
+                "HEAD",
+            ],
+            // show
+            &["rgit", "show"],
+            &["rgit", "show", "HEAD"],
+            &["rgit", "show", "--stat", "HEAD"],
+            &["rgit", "show", "--oneline", "--cc", "HEAD"],
+            &["rgit", "show", "-s", "--format=format:%H%n%s", "HEAD"],
+            &["rgit", "show", "--no-patch", "HEAD~1"],
+            &["rgit", "show", "--raw", "HEAD", "--", "Cargo.toml"],
+        ];
+
+        for raw in fast_cases {
+            let argv = normalize_args(raw.iter().map(OsString::from));
+            let fast = fast_parse_cli(&argv)
+                .unwrap_or_else(|| panic!("expected fast_parse_cli to accept {raw:?}"));
+            let FastParsed::Cli(f_cli, f_sep, f_name, f_show_current) = fast else {
+                panic!("expected FastParsed::Cli for {raw:?}");
+            };
+            let mut err_out = Vec::new();
+            let ClapFallback::Parsed(c_cli, c_sep, c_name, c_show_current) =
+                parse_clap_fallback(&argv, &mut err_out)?
+            else {
+                panic!("expected ClapFallback::Parsed for {raw:?}");
+            };
+            assert_eq!(f_cli.options, c_cli.options, "options mismatch for {raw:?}");
+            assert_eq!(f_sep, c_sep, "separator mismatch for {raw:?}");
+            assert_eq!(f_name, c_name, "subcommand mismatch for {raw:?}");
+            assert_eq!(
+                f_show_current, c_show_current,
+                "show_current mismatch for {raw:?}"
+            );
+            match (f_cli.command, c_cli.command) {
+                (
+                    Command::MetadataQuery(query_cli::MetadataQuery::RevParse(a)),
+                    Command::MetadataQuery(query_cli::MetadataQuery::RevParse(b)),
+                ) => assert_eq!(a, b, "rev-parse mismatch for {raw:?}"),
+                (
+                    Command::PackPlumbing(pack_plumbing_cli::PackPlumbing::CountObjects(a)),
+                    Command::PackPlumbing(pack_plumbing_cli::PackPlumbing::CountObjects(b)),
+                ) => assert_eq!(a, b, "count-objects mismatch for {raw:?}"),
+                (
+                    Command::Object(plumbing_cli::ObjectCommand::CatFile(a)),
+                    Command::Object(plumbing_cli::ObjectCommand::CatFile(b)),
+                ) => assert_eq!(a, b, "cat-file mismatch for {raw:?}"),
+                (
+                    Command::Core(CoreCommand::MergeBase(a)),
+                    Command::Core(CoreCommand::MergeBase(b)),
+                ) => assert_eq!(a, b, "merge-base mismatch for {raw:?}"),
+                (
+                    Command::Core(CoreCommand::RevList(a)),
+                    Command::Core(CoreCommand::RevList(b)),
+                ) => assert_eq!(a, b, "rev-list mismatch for {raw:?}"),
+                (
+                    Command::Daily(daily::DailyCommand::Tag(a)),
+                    Command::Daily(daily::DailyCommand::Tag(b)),
+                ) => assert_eq!(a, b, "tag mismatch for {raw:?}"),
+                (Command::Core(CoreCommand::Branch(a)), Command::Core(CoreCommand::Branch(b))) => {
+                    assert_eq!(a, b, "branch mismatch for {raw:?}")
+                }
+                (
+                    Command::Object(plumbing_cli::ObjectCommand::ForEachRef(a)),
+                    Command::Object(plumbing_cli::ObjectCommand::ForEachRef(b)),
+                ) => assert_eq!(a, b, "for-each-ref mismatch for {raw:?}"),
+                (
+                    Command::TreePlumbing(tree_plumbing_cli::TreePlumbingCommand::MergeTree(a)),
+                    Command::TreePlumbing(tree_plumbing_cli::TreePlumbingCommand::MergeTree(b)),
+                ) => assert_eq!(a, b, "merge-tree mismatch for {raw:?}"),
+                (
+                    Command::History(history_cli::HistoryCommand::Log(a)),
+                    Command::History(history_cli::HistoryCommand::Log(b)),
+                ) => assert_eq!(a, b, "log mismatch for {raw:?}"),
+                (
+                    Command::Daily(daily::DailyCommand::Show(a)),
+                    Command::Daily(daily::DailyCommand::Show(b)),
+                ) => assert_eq!(a, b, "show mismatch for {raw:?}"),
+                _ => panic!("command variant mismatch for {raw:?}"),
+            }
+        }
+
+        // Cases that MUST fall back to Clap (`None`) so help, conflicts, errors,
+        // or complex options stay 100% Clap-authoritative.
+        let fallback_cases: &[&[&str]] = &[
+            &["rgit", "rev-parse", "--help"],
+            &["rgit", "rev-parse", "-h"],
+            &["rgit", "rev-parse", "-p", "HEAD"],
+            &["rgit", "count-objects", "--help"],
+            &["rgit", "count-objects", "-v", "-v"],
+            &["rgit", "count-objects", "extra"],
+            &["rgit", "cat-file", "-t", "-s", "HEAD"],
+            &["rgit", "cat-file", "--filters", "HEAD"],
+            &["rgit", "cat-file", "-z", "-Z", "--batch-check"],
+            &["rgit", "merge-base", "-a", "--is-ancestor", "a", "b"],
+            &["rgit", "merge-base", "--octopus", "--independent", "a", "b"],
+            &["rgit", "rev-list", "--stdin"],
+            &["rgit", "rev-list", "-"],
+            &["rgit", "rev-list", ""],
+            &["rgit", "tag", "-a", "v1", "-m", "msg"],
+            &["rgit", "tag", "-d", "v1"],
+            &["rgit", "branch", "-d", "topic"],
+            &["rgit", "branch", "-u", "origin/main"],
+            &["rgit", "for-each-ref", "--stdin"],
+            &["rgit", "for-each-ref", "--shell"],
+            &["rgit", "merge-tree", "a", "b"],
+            &[
+                "rgit",
+                "merge-tree",
+                "--write-tree",
+                "--messages",
+                "--no-messages",
+                "a",
+                "b",
+            ],
+            &["rgit", "log", "--stat", "--raw"],
+            &["rgit", "log", "-S", "needle"],
+            &["rgit", "log", "-"],
+            &["rgit", "show", "-s", "--name-only", "HEAD"],
+            &["rgit", "show", "-s", "--stat", "HEAD"],
+            &["rgit", "show", "--remerge-diff", "HEAD"],
+        ];
+        for raw in fallback_cases {
+            let argv = normalize_args(raw.iter().map(OsString::from));
+            assert!(
+                fast_parse_cli(&argv).is_none(),
+                "expected fast_parse_cli to fall back to Clap for {raw:?}"
+            );
         }
         Ok(())
     }

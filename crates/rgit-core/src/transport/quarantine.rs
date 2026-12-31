@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -172,23 +172,28 @@ impl<'a> Quarantine<'a> {
             quarantine: &'a Quarantine<'a>,
             hash: HashKind,
             received: crate::store::pack::ReceivedPack,
-            opened: Option<crate::store::pack::transfer::LocalPack>,
+            opened: Option<(
+                crate::store::pack::transfer::LocalPack,
+                crate::store::pack::transfer::LocalPackCache,
+            )>,
         }
         impl LazyReload<'_> {
             fn read(&mut self, id: Oid) -> Result<Object, Error> {
                 if self.opened.is_none() {
                     let file = self.quarantine.open_pack()?;
-                    self.opened = Some(crate::store::pack::transfer::LocalPack::open(
+                    let pack = crate::store::pack::transfer::LocalPack::open(
                         file,
                         self.received.index.clone(),
                         self.hash,
-                    )?);
+                    )?;
+                    let cache = pack.new_read_cache()?;
+                    self.opened = Some((pack, cache));
                 }
-                Ok(self
+                let (pack, cache) = self
                     .opened
-                    .as_ref()
-                    .ok_or(Error::Protocol("missing lazy reload pack"))?
-                    .read_oid(id)?)
+                    .as_mut()
+                    .ok_or(Error::Protocol("missing lazy reload pack"))?;
+                Ok(pack.read_oid_cached(id, cache)?)
             }
         }
 
@@ -209,6 +214,87 @@ impl<'a> Quarantine<'a> {
         let lenient_trees = fsck.is_some_and(IncomingFsck::allows_lenient_tree_modes);
         let gitmodules = Mutex::new(BTreeSet::new());
         let fsck_count = AtomicUsize::new(0);
+
+        if validation.destination.is_none()
+            && validation.common_tips.is_none()
+            && validation.ancestry.is_none()
+        {
+            let validator = SelfContainedValidator::new(validation.filter, false);
+            let visit_cb = |oid: Oid, kind: ObjectKind, data: &[u8]| -> Result<(), Error> {
+                cancel.check()?;
+                validator.visit_object(
+                    hash,
+                    oid,
+                    kind,
+                    data,
+                    boundaries,
+                    fsck,
+                    &gitmodules,
+                    &fsck_count,
+                )
+            };
+            let received = match scanned {
+                Some(scanned) => crate::store::pack::index_scanned_with_visitor(
+                    self.open_pack()?,
+                    scanned,
+                    bases,
+                    &check,
+                    true,
+                    visit_cb,
+                )?,
+                None => crate::store::pack::index_received_with_visitor(
+                    self.open_pack()?,
+                    hash,
+                    bases,
+                    &check,
+                    true,
+                    visit_cb,
+                )?,
+            };
+            if received.thickened {
+                return self
+                    .validate_indexed_with_fsck(
+                        hash,
+                        received.index,
+                        validation,
+                        cancel,
+                        false,
+                        fsck,
+                    )?
+                    .ok_or(Error::Protocol("received pack was not staged"));
+            }
+            validator.finish(&validation, &mut followed, cancel, false)?;
+            let mut lazy = LazyReload {
+                quarantine: self,
+                hash,
+                received,
+                opened: None,
+            };
+            if let Some(fsck) = fsck {
+                let checked = fsck_count.load(Ordering::Relaxed);
+                let gm_ids = gitmodules
+                    .into_inner()
+                    .map_err(|_| Error::Protocol("gitmodules collector poisoned"))?;
+                let gm_count = gm_ids.len();
+                bump(|counters| {
+                    counters.fsck_objects += checked;
+                    counters.fsck_gitmodules += gm_count;
+                });
+                validate_gitmodules_blobs(
+                    fsck,
+                    &gm_ids,
+                    |oid| validator.is_present(oid),
+                    &validation,
+                    cancel,
+                    |id| lazy.read(id),
+                )?;
+                failpoint("transport.fsck-before-stage")?;
+            }
+            self.stage_index(&lazy.received.index)?;
+            failpoint("transport.pack-validated")?;
+            return Ok((lazy.received.hash, followed));
+        }
+
         let mut graph = Connectivity::default();
         let mut parents = validation.ancestry.map(|_| Ancestry::new());
         let mut budget = 262_144usize;
@@ -344,9 +430,14 @@ impl<'a> Quarantine<'a> {
                 counters.fsck_objects += checked;
                 counters.fsck_gitmodules += gm_count;
             });
-            validate_gitmodules_blobs(fsck, &gm_ids, &graph, &validation, cancel, |id| {
-                lazy.read(id)
-            })?;
+            validate_gitmodules_blobs(
+                fsck,
+                &gm_ids,
+                |oid| graph.get(&oid).is_some_and(|node| node.received),
+                &validation,
+                cancel,
+                |id| lazy.read(id),
+            )?;
             failpoint("transport.fsck-before-stage")?;
         }
         self.stage_index(&lazy.received.index)?;
@@ -398,6 +489,66 @@ impl<'a> Quarantine<'a> {
         let lenient_trees = fsck.is_some_and(IncomingFsck::allows_lenient_tree_modes);
         let gitmodules = Mutex::new(BTreeSet::new());
         let fsck_count = AtomicUsize::new(0);
+        if validation.destination.is_none()
+            && validation.common_tips.is_none()
+            && validation.ancestry.is_none()
+            && index.len() >= 64 * 1024
+        {
+            let validator = SelfContainedValidator::new(validation.filter, only_wants);
+            let local_pack =
+                crate::store::pack::transfer::LocalPack::open(self.open_pack()?, index, hash)?;
+            local_pack.visit_all(|oid, kind, data| -> Result<(), Error> {
+                cancel.check()?;
+                validator.visit_object(
+                    hash,
+                    oid,
+                    kind,
+                    data,
+                    boundaries,
+                    fsck,
+                    &gitmodules,
+                    &fsck_count,
+                )
+            })?;
+            let ok = validator.finish(&validation, &mut followed, cancel, only_wants)?;
+            if let Some(fsck) = fsck {
+                let checked = fsck_count.load(Ordering::Relaxed);
+                let gm_ids = gitmodules
+                    .into_inner()
+                    .map_err(|_| Error::Protocol("gitmodules collector poisoned"))?;
+                let gm_count = gm_ids.len();
+                bump(|counters| {
+                    counters.fsck_objects += checked;
+                    counters.fsck_gitmodules += gm_count;
+                });
+                let mut cache = if gm_ids.is_empty() {
+                    None
+                } else {
+                    Some(local_pack.new_read_cache()?)
+                };
+                validate_gitmodules_blobs(
+                    fsck,
+                    &gm_ids,
+                    |oid| validator.is_present(oid),
+                    &validation,
+                    cancel,
+                    |id| {
+                        let cache = cache
+                            .as_mut()
+                            .ok_or(Error::Protocol("missing pack read cache"))?;
+                        Ok(local_pack.read_oid_cached(id, cache)?)
+                    },
+                )?;
+                failpoint("transport.fsck-before-stage")?;
+            }
+            if !ok {
+                return Ok(None);
+            }
+            let (hash, index) = local_pack.into_index();
+            self.stage_index(&index)?;
+            failpoint("transport.pack-validated")?;
+            return Ok(Some((hash, followed)));
+        }
         let (mut pack, graph) = validate_with_links_inner(
             hash,
             &validation,
@@ -502,9 +653,14 @@ impl<'a> Quarantine<'a> {
                 counters.fsck_objects += checked;
                 counters.fsck_gitmodules += gm_count;
             });
-            validate_gitmodules_blobs(fsck, &gm_ids, &graph, &validation, cancel, |id| {
-                pack.read(id)
-            })?;
+            validate_gitmodules_blobs(
+                fsck,
+                &gm_ids,
+                |oid| graph.get(&oid).is_some_and(|node| node.received),
+                &validation,
+                cancel,
+                |id| pack.read(id),
+            )?;
             failpoint("transport.fsck-before-stage")?;
         }
         // In a finite acyclic graph every node descends from a source.
@@ -1128,6 +1284,568 @@ impl Connectivity {
     }
 }
 
+static VALIDATOR_GENERATION: AtomicU64 = AtomicU64::new(1);
+const EDGE_CACHE_SLOTS: usize = 4096;
+
+struct ThreadEdgeCache {
+    generation: u64,
+    slots: Vec<(Oid, u8)>,
+}
+
+thread_local! {
+    static THREAD_EDGE_CACHE: std::cell::RefCell<ThreadEdgeCache> =
+        const { std::cell::RefCell::new(ThreadEdgeCache { generation: 0, slots: Vec::new() }) };
+}
+
+const SHARD_KIND_MASK: u8 = 0x07;
+const SHARD_PRESENT: u8 = 0x08;
+const SHARD_REFERENCED: u8 = 0x10;
+const SHARD_REQUIRED: u8 = 0x20;
+
+#[inline]
+const fn kind_to_code(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Blob => 1,
+        ObjectKind::Tree => 2,
+        ObjectKind::Commit => 3,
+        ObjectKind::Tag => 4,
+    }
+}
+
+#[inline]
+const fn code_to_kind(code: u8) -> Option<ObjectKind> {
+    match code & SHARD_KIND_MASK {
+        1 => Some(ObjectKind::Blob),
+        2 => Some(ObjectKind::Tree),
+        3 => Some(ObjectKind::Commit),
+        4 => Some(ObjectKind::Tag),
+        _ => None,
+    }
+}
+
+struct ShardEntry {
+    id: Oid,
+    flags: u8,
+}
+
+#[derive(Default)]
+struct ShardTable {
+    positions: Vec<u32>,
+    entries: Vec<ShardEntry>,
+}
+
+impl ShardTable {
+    const EMPTY: u32 = u32::MAX;
+
+    #[inline]
+    fn hash(seed: u64, id: Oid) -> usize {
+        let b = id.as_bytes();
+        let v = u64::from_le_bytes([b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]]);
+        let h = (v ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (h ^ (h >> 32)) as usize
+    }
+
+    #[inline]
+    fn probe(&self, seed: u64, id: Oid) -> usize {
+        let mask = self.positions.len() - 1;
+        let mut at = Self::hash(seed, id) & mask;
+        loop {
+            let row = self.positions[at];
+            if row == Self::EMPTY || self.entries[row as usize].id == id {
+                return at;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self, seed: u64) {
+        let size = (self.positions.len() * 2).max(16);
+        self.positions = vec![Self::EMPTY; size];
+        for (i, entry) in self.entries.iter().enumerate() {
+            let slot = self.probe(seed, entry.id);
+            self.positions[slot] = i as u32;
+        }
+    }
+
+    fn get(&self, seed: u64, id: Oid) -> Option<&ShardEntry> {
+        if self.positions.is_empty() {
+            return None;
+        }
+        let row = self.positions[self.probe(seed, id)];
+        (row != Self::EMPTY).then(|| &self.entries[row as usize])
+    }
+
+    fn intern(
+        &mut self,
+        seed: u64,
+        id: Oid,
+        expected_code: u8,
+        add_flags: u8,
+        total_nodes: &AtomicUsize,
+    ) -> Result<bool, Error> {
+        if self.entries.len() * 4 >= self.positions.len() * 3 {
+            self.grow(seed);
+        }
+        let slot = self.probe(seed, id);
+        let row = self.positions[slot];
+        if row != Self::EMPTY {
+            let entry = &mut self.entries[row as usize];
+            let prev_code = entry.flags & SHARD_KIND_MASK;
+            if prev_code != 0 && expected_code != 0 && prev_code != expected_code {
+                return Err(Error::Protocol(
+                    "pack object points to a missing or mistyped object",
+                ));
+            }
+            let was_present = (entry.flags & SHARD_PRESENT) != 0;
+            if prev_code == 0 {
+                entry.flags |= expected_code;
+            }
+            entry.flags |= add_flags;
+            return Ok(!was_present);
+        }
+        let prev_total = total_nodes.fetch_add(1, Ordering::Relaxed);
+        if prev_total >= crate::store::pack::MAX_PACK_OBJECTS {
+            return Err(Error::Protocol("pack connectivity exceeds object limit"));
+        }
+        let row = self.entries.len() as u32;
+        self.positions[slot] = row;
+        self.entries.push(ShardEntry {
+            id,
+            flags: expected_code | add_flags,
+        });
+        Ok(true)
+    }
+}
+
+/// Parallel, 256-sharded connectivity validator for cryptographically
+/// SHA-1/SHA-256-verified self-contained packs (`destination.is_none()`).
+///
+/// Uses a per-thread 4096-slot direct-mapped edge cache (keyed by monotonic
+/// `generation`) so repeated tree entries across delta chains hit L1/L2 cache
+/// with zero lock acquisitions or hash-table probes.
+pub(super) struct SelfContainedValidator {
+    generation: u64,
+    seed: u64,
+    skip_omitted_trees: bool,
+    skip_omitted_blobs: bool,
+    shards: Box<[Mutex<ShardTable>; 256]>,
+    node_count: AtomicUsize,
+    tag_targets: Mutex<Vec<(Oid, Oid)>>,
+}
+
+impl SelfContainedValidator {
+    pub(super) fn new(filter: Option<&Filter>, only_wants: bool) -> Self {
+        let generation = VALIDATOR_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let seed = RandomState::new().hash_one(generation);
+        let shards: Vec<Mutex<ShardTable>> = (0..256)
+            .map(|_| Mutex::new(ShardTable::default()))
+            .collect();
+        let shards: Box<[Mutex<ShardTable>; 256]> = match shards.try_into() {
+            Ok(arr) => arr,
+            Err(_) => unreachable!(),
+        };
+        let skip_omitted_trees =
+            !only_wants && filter.is_some_and(|f| f.may_omit(ObjectKind::Tree));
+        let skip_omitted_blobs =
+            !only_wants && filter.is_some_and(|f| f.may_omit(ObjectKind::Blob));
+        Self {
+            generation,
+            seed,
+            skip_omitted_trees,
+            skip_omitted_blobs,
+            shards,
+            node_count: AtomicUsize::new(0),
+            tag_targets: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn mark_present(&self, id: Oid, kind: ObjectKind) -> Result<bool, Error> {
+        let mut shard = self.shards[id.as_bytes()[0] as usize]
+            .lock()
+            .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+        shard.intern(
+            self.seed,
+            id,
+            kind_to_code(kind),
+            SHARD_PRESENT,
+            &self.node_count,
+        )
+    }
+
+    #[inline]
+    fn mark_edge_uncached(&self, id: Oid, code: u8) -> Result<(), Error> {
+        let mut shard = self.shards[id.as_bytes()[0] as usize]
+            .lock()
+            .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+        shard.intern(self.seed, id, code, SHARD_REFERENCED, &self.node_count)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn record_edges_cached(
+        &self,
+        edges: impl IntoIterator<Item = (Oid, ObjectKind)>,
+    ) -> Result<(), Error> {
+        THREAD_EDGE_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.generation != self.generation || cache.slots.len() != EDGE_CACHE_SLOTS {
+                cache.slots.clear();
+                cache
+                    .slots
+                    .resize(EDGE_CACHE_SLOTS, (Oid::Sha1([0; 20]), 0));
+                cache.generation = self.generation;
+            }
+            for (target, kind) in edges {
+                let code = kind_to_code(kind);
+                let b = target.as_bytes();
+                let idx = (u16::from_le_bytes([b[0], b[1]]) as usize) & (EDGE_CACHE_SLOTS - 1);
+                if cache.slots[idx] == (target, code) {
+                    continue;
+                }
+                self.mark_edge_uncached(target, code)?;
+                cache.slots[idx] = (target, code);
+            }
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn visit_object(
+        &self,
+        hash: HashKind,
+        oid: Oid,
+        kind: ObjectKind,
+        data: &[u8],
+        boundaries: &Boundaries,
+        fsck: Option<&IncomingFsck>,
+        gitmodules: &Mutex<BTreeSet<Oid>>,
+        fsck_count: &AtomicUsize,
+    ) -> Result<(), Error> {
+        if let Some(fsck) = fsck {
+            let edges = extract_links_with_fsck_bytes(
+                hash,
+                oid,
+                kind,
+                data,
+                boundaries,
+                Some(fsck),
+                gitmodules,
+                fsck_count,
+            )?;
+            let newly_present = self.mark_present(oid, kind)?;
+            if !newly_present {
+                return Ok(());
+            }
+            if kind == ObjectKind::Tag
+                && let Some(&(target, _)) = edges.first()
+            {
+                self.tag_targets
+                    .lock()
+                    .map_err(|_| Error::Protocol("tag collector poisoned"))?
+                    .push((oid, target));
+            }
+            if !edges.is_empty() {
+                self.record_edges_cached(edges)?;
+            }
+            return Ok(());
+        }
+
+        let newly_present = self.mark_present(oid, kind)?;
+        if !newly_present {
+            return Ok(());
+        }
+        match kind {
+            ObjectKind::Blob => {
+                if boundaries.contains(&oid) {
+                    return Err(Error::Protocol("shallow boundary must name a commit"));
+                }
+                Ok(())
+            }
+            ObjectKind::Tree => {
+                if boundaries.contains(&oid) {
+                    return Err(Error::Protocol("shallow boundary must name a commit"));
+                }
+                let entries = decode_tree(data, hash)?;
+                let skip_trees = self.skip_omitted_trees;
+                let skip_blobs = self.skip_omitted_blobs;
+                self.record_edges_cached(entries.into_iter().filter_map(|entry| {
+                    let kind = match entry.mode {
+                        TreeMode::Tree => {
+                            if skip_trees {
+                                return None;
+                            }
+                            ObjectKind::Tree
+                        }
+                        TreeMode::Gitlink => return None,
+                        TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
+                            if skip_blobs {
+                                return None;
+                            }
+                            ObjectKind::Blob
+                        }
+                    };
+                    Some((entry.oid, kind))
+                }))
+            }
+            ObjectKind::Commit => {
+                let mut lines = data.split(|&byte| byte == b'\n');
+                let tree = lines
+                    .next()
+                    .and_then(|line| line.strip_prefix(b"tree "))
+                    .ok_or(Error::Protocol("commit has no tree"))?;
+                let tree_oid = wire::id(hash, tree)?;
+                let mut inline_parents = [Oid::Sha1([0; 20]); 2];
+                let mut inline_len = 0usize;
+                let mut overflow_parents = Vec::new();
+                let mut valid_identity = false;
+                while let Some(header) = lines.next() {
+                    if let Some(hex) = header.strip_prefix(b"parent ") {
+                        let parent = wire::id(hash, hex)?;
+                        if inline_len < inline_parents.len() {
+                            inline_parents[inline_len] = parent;
+                            inline_len += 1;
+                        } else {
+                            overflow_parents.push(parent);
+                        }
+                    } else {
+                        if header.starts_with(b"author ")
+                            && lines
+                                .next()
+                                .is_some_and(|line| line.starts_with(b"committer "))
+                        {
+                            valid_identity = true;
+                        }
+                        break;
+                    }
+                }
+                if !valid_identity {
+                    return Err(crate::Error::Store(Box::new(crate::store::Error::Malformed(
+                        "Malformed commit identity headers",
+                    )))
+                    .into());
+                }
+                let shallow = boundaries.contains(&oid);
+                let tree_edge = (!self.skip_omitted_trees).then_some((tree_oid, ObjectKind::Tree));
+                if shallow {
+                    if let Some(edge) = tree_edge {
+                        self.record_edges_cached(std::iter::once(edge))?;
+                    }
+                    return Ok(());
+                }
+                if overflow_parents.is_empty() {
+                    self.record_edges_cached(
+                        tree_edge.into_iter().chain(
+                            inline_parents[..inline_len]
+                                .iter()
+                                .map(|&p| (p, ObjectKind::Commit)),
+                        ),
+                    )
+                } else {
+                    self.record_edges_cached(
+                        tree_edge
+                            .into_iter()
+                            .chain(inline_parents.iter().map(|&p| (p, ObjectKind::Commit)))
+                            .chain(
+                                overflow_parents
+                                    .into_iter()
+                                    .map(|p| (p, ObjectKind::Commit)),
+                            ),
+                    )
+                }
+            }
+            ObjectKind::Tag => {
+                if boundaries.contains(&oid) {
+                    return Err(Error::Protocol("shallow boundary must name a commit"));
+                }
+                let mut lines = data.split(|&byte| byte == b'\n');
+                let id = lines
+                    .next()
+                    .and_then(|line| line.strip_prefix(b"object "))
+                    .ok_or(Error::Protocol("tag has no target"))?;
+                let target_kind = match lines.next() {
+                    Some(b"type commit") => ObjectKind::Commit,
+                    Some(b"type tree") => ObjectKind::Tree,
+                    Some(b"type tag") => ObjectKind::Tag,
+                    Some(b"type blob") => ObjectKind::Blob,
+                    _ => return Err(Error::Protocol("tag has invalid target type")),
+                };
+                if lines
+                    .next()
+                    .and_then(|line| line.strip_prefix(b"tag "))
+                    .is_none_or(<[u8]>::is_empty)
+                {
+                    return Err(Error::Protocol("tag has no name"));
+                }
+                let target_oid = wire::id(hash, id)?;
+                self.tag_targets
+                    .lock()
+                    .map_err(|_| Error::Protocol("tag collector poisoned"))?
+                    .push((oid, target_oid));
+                self.record_edges_cached(std::iter::once((target_oid, target_kind)))
+            }
+        }
+    }
+
+    fn is_present(&self, id: Oid) -> bool {
+        self.shards[id.as_bytes()[0] as usize]
+            .lock()
+            .ok()
+            .and_then(|shard| {
+                shard
+                    .get(self.seed, id)
+                    .map(|e| (e.flags & SHARD_PRESENT) != 0)
+            })
+            .unwrap_or(false)
+    }
+
+    fn get_flags(&self, id: Oid) -> Result<Option<u8>, Error> {
+        let shard = self.shards[id.as_bytes()[0] as usize]
+            .lock()
+            .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+        Ok(shard.get(self.seed, id).map(|e| e.flags))
+    }
+
+    fn mark_required(&self, id: Oid, expected: Option<ObjectKind>) -> Result<(), Error> {
+        let mut shard = self.shards[id.as_bytes()[0] as usize]
+            .lock()
+            .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+        shard.intern(
+            self.seed,
+            id,
+            expected.map_or(0, kind_to_code),
+            SHARD_REQUIRED,
+            &self.node_count,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn finish<'r>(
+        &self,
+        validation: &Validation<'_, 'r>,
+        followed: &mut Vec<&'r RemoteRef>,
+        cancel: &Cancellation,
+        only_wants: bool,
+    ) -> Result<bool, Error> {
+        followed.extend(
+            validation
+                .optional
+                .iter()
+                .copied()
+                .filter(|reference| reference.id.is_some_and(|id| self.is_present(id.oid()))),
+        );
+        for &oid in validation
+            .boundaries
+            .symmetric_difference(validation.previous)
+        {
+            self.mark_required(oid, Some(ObjectKind::Commit))?;
+        }
+        for oid in validation
+            .required
+            .iter()
+            .filter_map(|r| r.id.map(ObjectId::oid))
+            .chain(validation.wants.iter().copied())
+        {
+            self.mark_required(oid, None)?;
+        }
+
+        let tag_pairs = self
+            .tag_targets
+            .lock()
+            .map_err(|_| Error::Protocol("tag collector poisoned"))?;
+        let tag_map: std::collections::HashMap<ObjectId, Oid> = if tag_pairs.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            tag_pairs
+                .iter()
+                .map(|&(tag, target)| (ObjectId::from(tag), target))
+                .collect()
+        };
+        drop(tag_pairs);
+
+        let mut total_rows = 0usize;
+        let mut keep_pack = true;
+        for shard_lock in self.shards.iter() {
+            cancel.check()?;
+            let shard = shard_lock
+                .lock()
+                .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+            total_rows += shard.entries.len();
+            for entry in &shard.entries {
+                let present = (entry.flags & SHARD_PRESENT) != 0;
+                if !present {
+                    let required = (entry.flags & SHARD_REQUIRED) != 0;
+                    let optional = !required
+                        && code_to_kind(entry.flags).is_some_and(|kind| {
+                            validation
+                                .filter
+                                .is_some_and(|filter| filter.may_omit(kind))
+                        });
+                    if !optional {
+                        return Err(Error::Protocol(
+                            "pack object points to a missing or mistyped object",
+                        ));
+                    }
+                }
+                if only_wants {
+                    if (entry.flags & SHARD_REFERENCED) == 0
+                        && !validation.wants.contains(&entry.id)
+                    {
+                        keep_pack = false;
+                    }
+                    if !present {
+                        return Err(crate::Error::MissingObject(entry.id.into()).into());
+                    }
+                }
+            }
+        }
+
+        for reference in validation.required.iter().chain(followed.iter()).copied() {
+            cancel.check()?;
+            let Some(id) = reference.id else {
+                continue;
+            };
+            let mut oid = id.oid();
+            let mut seen = BTreeSet::new();
+            loop {
+                let flags = self
+                    .get_flags(oid)?
+                    .filter(|&f| (f & SHARD_PRESENT) != 0)
+                    .ok_or(crate::Error::MissingObject(oid.into()))?;
+                let kind = code_to_kind(flags);
+                if (reference.name == b"HEAD" || reference.name.starts_with(b"refs/heads/"))
+                    && kind != Some(ObjectKind::Commit)
+                {
+                    return Err(Error::Protocol("branch reference does not name a commit"));
+                }
+                if kind != Some(ObjectKind::Tag) {
+                    if reference.peeled.is_some_and(|target| target.oid() != oid) {
+                        return Err(Error::Protocol("advertised tag peel does not match pack"));
+                    }
+                    break;
+                }
+                if !seen.insert(oid) || seen.len() > 64 {
+                    return Err(Error::Protocol("tag peeling cycle or depth limit"));
+                }
+                let target = tag_map
+                    .get(&ObjectId::from(oid))
+                    .copied()
+                    .ok_or(Error::Protocol("tag has no target"))?;
+                oid = target;
+                if !self.is_present(oid) {
+                    if reference.peeled.is_some_and(|target| target.oid() != oid) {
+                        return Err(Error::Protocol("advertised tag peel does not match pack"));
+                    }
+                    break;
+                }
+            }
+        }
+
+        bump(|counters| counters.rows += total_rows);
+        Ok(keep_pack)
+    }
+}
+
 pub(super) fn validate_with_links<'r, T>(
     hash: HashKind,
     validation: &Validation<'_, 'r>,
@@ -1224,10 +1942,14 @@ pub(super) fn destination_complete(
 /// alternates:
 /// 1. When a verified alternate `.pack`/`.idx`/`.bitmap` covers every wanted
 ///    tip, verify all required ref types and tag peels directly in O(refs).
-/// 2. Otherwise verify alternate pack trailers once, promote indexes
-///    immediately, walk trees in parallel, and check packed alternate blobs via
-///    their verified `.idx` + pack-header type (falling back to full reads for
-///    loose or missing objects so incomplete alternates always trigger transfer).
+/// 2. When every alternate pack is a verified non-promisor pack (valid `.idx`
+///    v2 header/bounds and matching `.pack` trailer, no `.promisor` markers),
+///    verify all required ref types and tag peels in O(refs) using bounded
+///    positional index reads. Any tip or peeled target stored outside those
+///    verified packs (loose objects) is walked completely down to packed
+///    boundaries, so incomplete or damaged loose alternates still trigger
+///    transfer or fail closed.
+/// 3. Otherwise (e.g., promisor alternates), fall back to the full graph walk.
 pub(super) fn reference_destination_complete(
     hash: HashKind,
     objects: &Anchor,
@@ -1247,16 +1969,53 @@ pub(super) fn reference_destination_complete(
         }
         wants.sort_unstable();
         wants.dedup();
-        let covered = crate::store::alternates::bitmap_covers_all(objects, db, hash, &wants)?
-            || crate::store::alternates::single_pack_covers_all(objects, hash, &wants, |obj| {
-                links(hash, obj).map_err(|err| match err {
-                    Error::Repository(e) => *e,
-                    other => crate::Error::Other(Box::new(other)),
-                })
-            })?;
-        if covered {
+        let bitmap_covered =
+            crate::store::alternates::bitmap_covers_all(objects, db, hash, &wants)?;
+        let mut alt_packs = if bitmap_covered {
+            None
+        } else {
+            crate::store::alternates::AlternatePackSet::open_non_promisor(objects, hash)?
+        };
+        if bitmap_covered || alt_packs.is_some() {
             let mut reader = ReadSession::new(db);
-            reader.expect_long_walk();
+            let mut lookups = 0usize;
+            let mut loose_roots: Vec<(Oid, Option<ObjectKind>)> = Vec::new();
+            let mut checked_tips: std::collections::HashMap<ObjectId, (ObjectKind, bool)> =
+                std::collections::HashMap::with_capacity(wants.len());
+
+            let check_oid =
+                |reader: &mut ReadSession<&ObjectDatabase>,
+                 alt_packs: &mut Option<crate::store::alternates::AlternatePackSet>,
+                 lookups: &mut usize,
+                 checked_tips: &mut std::collections::HashMap<ObjectId, (ObjectKind, bool)>,
+                 oid: Oid|
+                 -> Result<Option<(ObjectKind, bool)>, Error> {
+                    if let Some(&cached) = checked_tips.get(&ObjectId::from(oid)) {
+                        return Ok(Some(cached));
+                    }
+                    *lookups += 1;
+                    if *lookups == 4096 {
+                        reader.expect_long_walk();
+                    }
+                    let packed_kind = match reader.packed_kind(oid)? {
+                        Some(kind) => Some(kind),
+                        None => match alt_packs.as_mut() {
+                            Some(packs) => packs.packed_kind(oid)?,
+                            None => None,
+                        },
+                    };
+                    let result = match packed_kind {
+                        Some(kind) => (kind, true),
+                        None => match reader.read(oid) {
+                            Ok(obj) => (obj.kind, false),
+                            Err(crate::store::Error::MissingObject(_)) => return Ok(None),
+                            Err(err) => return Err(err.into()),
+                        },
+                    };
+                    checked_tips.insert(ObjectId::from(oid), result);
+                    Ok(Some(result))
+                };
+
             for reference in validation.required {
                 cancel.check()?;
                 let Some(id) = reference.id else {
@@ -1267,16 +2026,21 @@ pub(super) fn reference_destination_complete(
                     reference.name == b"HEAD" || reference.name.starts_with(b"refs/heads/");
                 let mut seen = BTreeSet::new();
                 loop {
-                    let kind = match reader.packed_kind(oid)? {
-                        Some(kind) => kind,
-                        None => match reader.read(oid) {
-                            Ok(obj) => obj.kind,
-                            Err(crate::store::Error::MissingObject(_)) => return Ok(false),
-                            Err(err) => return Err(err.into()),
-                        },
+                    let Some((kind, packed)) = check_oid(
+                        &mut reader,
+                        &mut alt_packs,
+                        &mut lookups,
+                        &mut checked_tips,
+                        oid,
+                    )?
+                    else {
+                        return Ok(false);
                     };
                     if branch && kind != ObjectKind::Commit {
                         return Err(Error::Protocol("branch reference does not name a commit"));
+                    }
+                    if !packed && !bitmap_covered {
+                        loose_roots.push((oid, Some(kind)));
                     }
                     if kind != ObjectKind::Tag {
                         if reference.peeled.is_some_and(|target| target.oid() != oid) {
@@ -1297,6 +2061,63 @@ pub(super) fn reference_destination_complete(
                         return Err(Error::Protocol("tag has no target"));
                     };
                     oid = target;
+                }
+            }
+            for &want in &wants {
+                cancel.check()?;
+                let Some((kind, packed)) = check_oid(
+                    &mut reader,
+                    &mut alt_packs,
+                    &mut lookups,
+                    &mut checked_tips,
+                    want,
+                )?
+                else {
+                    return Ok(false);
+                };
+                if !packed && !bitmap_covered {
+                    loose_roots.push((want, Some(kind)));
+                }
+            }
+
+            if !loose_roots.is_empty() {
+                let mut seen_loose: std::collections::HashSet<ObjectId> =
+                    std::collections::HashSet::new();
+                while let Some((oid, expected)) = loose_roots.pop() {
+                    cancel.check()?;
+                    if !seen_loose.insert(ObjectId::from(oid)) {
+                        continue;
+                    }
+                    let packed_kind = match reader.packed_kind(oid)? {
+                        Some(kind) => Some(kind),
+                        None => match alt_packs.as_mut() {
+                            Some(packs) => packs.packed_kind(oid)?,
+                            None => None,
+                        },
+                    };
+                    if let Some(actual) = packed_kind {
+                        if expected.is_some_and(|exp| exp != actual) {
+                            return Err(Error::Protocol(
+                                "pack object points to a missing or mistyped object",
+                            ));
+                        }
+                        continue;
+                    }
+                    let obj = match reader.read(oid) {
+                        Ok(obj) => obj,
+                        Err(crate::store::Error::MissingObject(_)) => return Ok(false),
+                        Err(err) => return Err(err.into()),
+                    };
+                    if expected.is_some_and(|exp| exp != obj.kind) {
+                        return Err(Error::Protocol(
+                            "pack object points to a missing or mistyped object",
+                        ));
+                    }
+                    for (target, kind) in links(hash, &obj)? {
+                        if !seen_loose.contains(&ObjectId::from(target)) {
+                            loose_roots.push((target, Some(kind)));
+                        }
+                    }
                 }
             }
             return Ok(true);
@@ -2751,7 +3572,7 @@ fn inspect_tag_fsck(
 fn validate_gitmodules_blobs(
     fsck: &IncomingFsck,
     ids: &BTreeSet<Oid>,
-    graph: &Connectivity,
+    is_received: impl Fn(Oid) -> bool,
     validation: &Validation<'_, '_>,
     cancel: &Cancellation,
     mut reload: impl FnMut(Oid) -> Result<Object, Error>,
@@ -2765,7 +3586,7 @@ fn validate_gitmodules_blobs(
     let mut reader = validation.destination.map(ReadSession::new);
     for &oid in ids {
         cancel.check()?;
-        let object = if graph.get(&oid).is_some_and(|node| node.received) {
+        let object = if is_received(oid) {
             reload(oid)?
         } else if let Some(reader) = &mut reader {
             match reader.read(oid) {

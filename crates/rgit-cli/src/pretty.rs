@@ -30,6 +30,7 @@ use crate::{
 // Split into sibling flattened groups so Log/Show/PrettyArgs stay well within
 // the 256 KiB parser stack budget on x86_64 Linux debug builds.
 #[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub(crate) struct PrettyArgs {
     #[command(flatten)]
@@ -40,7 +41,33 @@ pub(crate) struct PrettyArgs {
     color: ColorArgs,
 }
 
+impl PrettyArgs {
+    pub(crate) fn is_oneline(&self) -> bool {
+        self.format.oneline
+    }
+
+    pub(crate) fn set_oneline(&mut self) {
+        self.format.oneline = true;
+    }
+
+    pub(crate) fn push_format(&mut self, value: String) {
+        self.format.format.push(value);
+    }
+
+    pub(crate) fn last_format_is_separated_template(&self) -> bool {
+        self.format
+            .format
+            .last()
+            .is_some_and(|spec| spec.starts_with("format:"))
+    }
+
+    pub(crate) fn fast_parse_color(&mut self, flag: &str) -> bool {
+        self.color.fast_parse_flag(flag)
+    }
+}
+
 #[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct PrettyFormat {
     #[arg(long)]
@@ -56,6 +83,7 @@ struct PrettyFormat {
 }
 
 #[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 struct PrettyDisplay {
     #[arg(long, overrides_with = "expand_tabs")]
@@ -319,7 +347,8 @@ impl PrettyArgs {
     }
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct NotesArgs {
     #[arg(long, visible_alias = "show-notes", overrides_with = "no_notes", num_args = 0..=1, require_equals = true, default_missing_value = "")]
     notes: Vec<OsString>,

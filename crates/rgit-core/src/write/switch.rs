@@ -418,12 +418,12 @@ impl LocalRepository {
             if let Some(id) = new_oid {
                 diff.new_dirs.insert(prefix.clone(), id);
             }
-            let decode = |reader: &mut ReadSession<&ObjectDatabase>,
-                          oid: Option<Oid>,
-                          sync: &mut BTreeSet<Oid>|
-             -> Result<Vec<(Vec<u8>, TreeMode, Oid)>, Error> {
+            let load_tree = |reader: &mut ReadSession<&ObjectDatabase>,
+                             oid: Option<Oid>,
+                             sync: &mut BTreeSet<Oid>|
+             -> Result<Option<crate::store::odb::Object>, Error> {
                 let Some(oid) = oid else {
-                    return Ok(Vec::new());
+                    return Ok(None);
                 };
                 let (object, loose) = reader.read_with_origin(oid).map_err(boxed)?;
                 if loose {
@@ -432,14 +432,18 @@ impl LocalRepository {
                 if object.kind != ObjectKind::Tree {
                     return Err(WorkflowError::Malformed("tree type").into());
                 }
-                let mut rows = Vec::new();
-                for entry in crate::inspection::decode_tree(&object.data, self.hash())? {
-                    rows.push((entry.name.to_vec(), entry.mode, entry.oid));
-                }
-                Ok(rows)
+                Ok(Some(object))
             };
-            let old_entries = decode(reader, old_oid, &mut sync)?;
-            let new_entries = decode(reader, new_oid, &mut sync)?;
+            let old_obj = load_tree(reader, old_oid, &mut sync)?;
+            let new_obj = load_tree(reader, new_oid, &mut sync)?;
+            let old_entries = match &old_obj {
+                Some(obj) => crate::inspection::decode_tree(&obj.data, self.hash())?,
+                None => Vec::new(),
+            };
+            let new_entries = match &new_obj {
+                Some(obj) => crate::inspection::decode_tree(&obj.data, self.hash())?,
+                None => Vec::new(),
+            };
             let mode_bits = |mode: TreeMode| match mode {
                 TreeMode::File => 0o100644,
                 TreeMode::Executable => 0o100755,
@@ -447,29 +451,15 @@ impl LocalRepository {
                 TreeMode::Gitlink => 0o160000,
                 TreeMode::Tree => 0o040000,
             };
-            let cmp_key = |name: &[u8], mode: TreeMode, other_name: &[u8], other_mode: TreeMode| {
-                tree::compare(
-                    &tree::TreeEntry {
-                        name,
-                        mode,
-                        oid: old_root,
-                    },
-                    &tree::TreeEntry {
-                        name: other_name,
-                        mode: other_mode,
-                        oid: old_root,
-                    },
-                )
-            };
             let mut i = 0;
             let mut j = 0;
             while i < old_entries.len() || j < new_entries.len() {
                 let ord = match (old_entries.get(i), new_entries.get(j)) {
-                    (Some((an, am, _)), Some((bn, bm, _))) => {
-                        if an == bn {
+                    (Some(a), Some(b)) => {
+                        if a.name == b.name {
                             std::cmp::Ordering::Equal
                         } else {
-                            cmp_key(an, *am, bn, *bm)
+                            tree::compare(a, b)
                         }
                     }
                     (Some(_), None) => std::cmp::Ordering::Less,
@@ -478,44 +468,44 @@ impl LocalRepository {
                 };
                 match ord {
                     std::cmp::Ordering::Equal => {
-                        let (name, om, oo) = &old_entries[i];
-                        let (_, nm, no) = &new_entries[j];
+                        let old_e = &old_entries[i];
+                        let new_e = &new_entries[j];
                         i += 1;
                         j += 1;
-                        if om == nm && oo == no {
+                        if old_e.mode == new_e.mode && old_e.oid == new_e.oid {
                             continue;
                         }
                         count += 1;
-                        let path = join(&prefix, name);
+                        let path = join(&prefix, old_e.name);
                         path_bytes = path_bytes.saturating_add(path.len());
                         if count > TREE_ENTRY_LIMIT || path_bytes > INDEX_LIMIT {
                             return Err(WorkflowError::Limit("checkout tree").into());
                         }
-                        match (*om, *nm) {
+                        match (old_e.mode, new_e.mode) {
                             (TreeMode::Tree, TreeMode::Tree) => {
-                                stack.push((path, Some(*oo), Some(*no), depth + 1));
+                                stack.push((path, Some(old_e.oid), Some(new_e.oid), depth + 1));
                             }
                             (TreeMode::Tree, _) => {
-                                stack.push((path.clone(), Some(*oo), None, depth + 1));
+                                stack.push((path.clone(), Some(old_e.oid), None, depth + 1));
                                 diff.changed.insert(
                                     path,
                                     (
                                         None,
                                         Some(Leaf {
-                                            mode: mode_bits(*nm),
-                                            oid: *no,
+                                            mode: mode_bits(new_e.mode),
+                                            oid: new_e.oid,
                                         }),
                                     ),
                                 );
                             }
                             (_, TreeMode::Tree) => {
-                                stack.push((path.clone(), None, Some(*no), depth + 1));
+                                stack.push((path.clone(), None, Some(new_e.oid), depth + 1));
                                 diff.changed.insert(
                                     path,
                                     (
                                         Some(Leaf {
-                                            mode: mode_bits(*om),
-                                            oid: *oo,
+                                            mode: mode_bits(old_e.mode),
+                                            oid: old_e.oid,
                                         }),
                                         None,
                                     ),
@@ -526,12 +516,12 @@ impl LocalRepository {
                                     path,
                                     (
                                         Some(Leaf {
-                                            mode: mode_bits(*om),
-                                            oid: *oo,
+                                            mode: mode_bits(old_e.mode),
+                                            oid: old_e.oid,
                                         }),
                                         Some(Leaf {
-                                            mode: mode_bits(*nm),
-                                            oid: *no,
+                                            mode: mode_bits(new_e.mode),
+                                            oid: new_e.oid,
                                         }),
                                     ),
                                 );
@@ -539,23 +529,23 @@ impl LocalRepository {
                         }
                     }
                     std::cmp::Ordering::Less => {
-                        let (name, om, oo) = &old_entries[i];
+                        let old_e = &old_entries[i];
                         i += 1;
                         count += 1;
-                        let path = join(&prefix, name);
+                        let path = join(&prefix, old_e.name);
                         path_bytes = path_bytes.saturating_add(path.len());
                         if count > TREE_ENTRY_LIMIT || path_bytes > INDEX_LIMIT {
                             return Err(WorkflowError::Limit("checkout tree").into());
                         }
-                        if *om == TreeMode::Tree {
-                            stack.push((path, Some(*oo), None, depth + 1));
+                        if old_e.mode == TreeMode::Tree {
+                            stack.push((path, Some(old_e.oid), None, depth + 1));
                         } else {
                             diff.changed.insert(
                                 path,
                                 (
                                     Some(Leaf {
-                                        mode: mode_bits(*om),
-                                        oid: *oo,
+                                        mode: mode_bits(old_e.mode),
+                                        oid: old_e.oid,
                                     }),
                                     None,
                                 ),
@@ -563,24 +553,24 @@ impl LocalRepository {
                         }
                     }
                     std::cmp::Ordering::Greater => {
-                        let (name, nm, no) = &new_entries[j];
+                        let new_e = &new_entries[j];
                         j += 1;
                         count += 1;
-                        let path = join(&prefix, name);
+                        let path = join(&prefix, new_e.name);
                         path_bytes = path_bytes.saturating_add(path.len());
                         if count > TREE_ENTRY_LIMIT || path_bytes > INDEX_LIMIT {
                             return Err(WorkflowError::Limit("checkout tree").into());
                         }
-                        if *nm == TreeMode::Tree {
-                            stack.push((path, None, Some(*no), depth + 1));
+                        if new_e.mode == TreeMode::Tree {
+                            stack.push((path, None, Some(new_e.oid), depth + 1));
                         } else {
                             diff.changed.insert(
                                 path,
                                 (
                                     None,
                                     Some(Leaf {
-                                        mode: mode_bits(*nm),
-                                        oid: *no,
+                                        mode: mode_bits(new_e.mode),
+                                        oid: new_e.oid,
                                     }),
                                 ),
                             );
@@ -1665,7 +1655,7 @@ struct VerifiedBlob {
 impl Write for VerifiedBlob {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         self.size += data.len() as u64;
-        if self.size > 128 * 1024 {
+        if self.size > 256 * 1024 {
             self.bytes = None;
         }
         if let Some(bytes) = &mut self.bytes {
@@ -1859,6 +1849,10 @@ enum CheckoutMode {
     /// before its first change. Planning does not need to do so too.
     Immediate,
     OverwriteIgnored,
+    /// Branch checkout whose caller runs `confirm(wt)` once under the
+    /// worktree/index locks before journaling or mutating anything.
+    WorktreeImmediate,
+    OverwriteIgnoredImmediate,
     Merge,
     FastForward,
     SparseProjection,
@@ -1955,8 +1949,15 @@ impl Checkout {
         per_lane: usize,
         budget: usize,
     ) -> Result<BTreeMap<Oid, VerifiedBlob>, Error> {
-        let outputs: BTreeSet<_> = self.write.values().map(|c| c.leaf.oid).collect();
+        let outputs: HashSet<crate::ObjectId> = self
+            .write
+            .values()
+            .map(|c| crate::ObjectId::from(c.leaf.oid))
+            .collect();
         let mut hints = ReadSession::new(db);
+        if ids.len() >= 64 {
+            hints.expect_long_walk();
+        }
         if per_lane >= 512 {
             ids.sort_unstable();
             ids.dedup();
@@ -1965,8 +1966,8 @@ impl Checkout {
             // Looking up every position first would wait for the same index
             // pages one at a time. Path order already keeps both versions of
             // a file, and so usually their shared delta base, together.
-            let mut seen = HashSet::new();
-            ids.retain(|id| seen.insert(id.as_bytes().to_vec()));
+            let mut seen = HashSet::with_capacity(ids.len());
+            ids.retain(|&id| seen.insert(crate::ObjectId::from(id)));
             if let Some(&first) = ids.first() {
                 // Opening the catalog bounds the number of readers.
                 hints.is_packed(first).map_err(boxed)?;
@@ -1975,6 +1976,7 @@ impl Checkout {
         let lanes = hints.reader_lanes(if cfg!(target_os = "macos") { 4 } else { 8 });
         drop(hints);
         let io = crate::fsx::current_io_scope();
+        let long_walk = ids.len() >= 64;
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
             // Delta chains and large payloads cluster by pack offset.
@@ -1988,9 +1990,12 @@ impl Checkout {
                     let _guard = crate::fsx::enter_io_scope(io);
                     let mut remaining = budget / lanes;
                     let mut reader = ReadSession::new(db);
+                    if long_walk {
+                        reader.expect_long_walk();
+                    }
                     let mut verified = Vec::new();
                     for &id in runs.flatten() {
-                        let is_output = outputs.contains(&id);
+                        let is_output = outputs.contains(&crate::ObjectId::from(id));
                         if !is_output
                             && !super::object::failpoint_active()
                             && reader.replacement_oid(id).map_err(boxed)? == id
@@ -2145,6 +2150,44 @@ impl Checkout {
 
     /// Only branch checkout may opt into replacing ignored, untracked files.
     /// The same identity checks cover them as for tracked replacements.
+    /// Like [`Self::branch`], skipping the pre-lock `plan.confirm(wt)` pass
+    /// when failpoints are inactive because the caller runs `confirm(wt)` once
+    /// under `worktrees_lock` + `index_lock` before journaling or mutating.
+    pub(super) fn branch_immediate(
+        repo: &LocalRepository,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        overwrite_ignored: bool,
+        db: &ObjectDatabase,
+    ) -> Result<Self, Error> {
+        if super::object::failpoint_active() {
+            return Self::branch(repo, source, target, paths, false, overwrite_ignored, db);
+        }
+        let wt = repo.workdir()?;
+        let plan = Self::plan(
+            repo,
+            Some(wt),
+            source,
+            target,
+            paths,
+            true,
+            (db, None),
+            None,
+            Images::default(),
+            true,
+            if overwrite_ignored {
+                CheckoutMode::OverwriteIgnoredImmediate
+            } else {
+                CheckoutMode::WorktreeImmediate
+            },
+        )?;
+        if !overwrite_ignored {
+            plan.refuse_untracked_overwrites(source)?;
+        }
+        Ok(plan)
+    }
+
     pub(super) fn branch(
         repo: &LocalRepository,
         source: &Tree,
@@ -2608,7 +2651,11 @@ impl Checkout {
                 wt,
                 source,
                 require_clean,
-                (mode == CheckoutMode::OverwriteIgnored).then_some(repo),
+                matches!(
+                    mode,
+                    CheckoutMode::OverwriteIgnored | CheckoutMode::OverwriteIgnoredImmediate
+                )
+                .then_some(repo),
                 matches!(mode, CheckoutMode::Merge | CheckoutMode::FastForward)
                     && require_clean
                     && repo.store.settings().ignore_case,
@@ -2628,11 +2675,18 @@ impl Checkout {
             CheckoutMode::SparseProjection if paths.len() >= 2048 => (2048, 512, 8 * 1024 * 1024),
             CheckoutMode::SparseProjection => (64, 32, 4 * 1024 * 1024),
             CheckoutMode::Merge => (64, 32, 8 * 1024 * 1024),
-            CheckoutMode::Worktree | CheckoutMode::OverwriteIgnored if convert => {
+            CheckoutMode::Worktree
+            | CheckoutMode::OverwriteIgnored
+            | CheckoutMode::WorktreeImmediate
+            | CheckoutMode::OverwriteIgnoredImmediate
+                if convert =>
+            {
                 if total_changes >= 2048 {
-                    (128, 512, 8 * 1024 * 1024)
+                    (128, 512, 64 * 1024 * 1024)
+                } else if total_changes >= 512 {
+                    (128, 64, 32 * 1024 * 1024)
                 } else {
-                    (128, 32, 8 * 1024 * 1024)
+                    (128, 32, 16 * 1024 * 1024)
                 }
             }
             _ => (usize::MAX, 1, 0),
@@ -2724,7 +2778,13 @@ impl Checkout {
             expected.pin(oid);
         }
         if let Some(wt) = wt
-            && !matches!(mode, CheckoutMode::FreshClone | CheckoutMode::Immediate)
+            && !matches!(
+                mode,
+                CheckoutMode::FreshClone
+                    | CheckoutMode::Immediate
+                    | CheckoutMode::WorktreeImmediate
+                    | CheckoutMode::OverwriteIgnoredImmediate
+            )
         {
             plan.confirm(wt)?;
         }
@@ -3430,6 +3490,7 @@ impl Checkout {
     ) -> Result<(), Error> {
         #[cfg(unix)]
         let mut parents = crate::fsx::DirCache::new(wt);
+        let mut scratch = Vec::new();
         for (path, expected) in files {
             let prior = self.observed.get(path);
             if prior.map_or_else(|| self.was_missing(path), Option::is_none) {
@@ -3457,7 +3518,7 @@ impl Checkout {
             };
             #[cfg(not(unix))]
             let name = path.as_slice();
-            let matches = self.matches_preimage(wt, name, expected, prior)?;
+            let matches = self.matches_preimage_buf(wt, name, expected, prior, &mut scratch)?;
             if !matches {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
@@ -3465,12 +3526,13 @@ impl Checkout {
         Ok(())
     }
 
-    fn matches_preimage(
+    fn matches_preimage_buf(
         &self,
         parent: &Anchor,
         name: &[u8],
         expected: &Change,
         prior: Option<&Option<Meta>>,
+        scratch: &mut Vec<u8>,
     ) -> Result<bool, Error> {
         if expected.is_symlink() || super::object::failpoint_active() {
             return matches_content(parent, name, expected, self.trust_mode);
@@ -3482,7 +3544,14 @@ impl Checkout {
             return Ok(false);
         }
         // Re-read live content on every check, even for a stat match.
-        matches_regular(file, meta, expected, self.trust_mode, Some(&self.images))
+        matches_regular_buf(
+            file,
+            meta,
+            expected,
+            self.trust_mode,
+            Some(&self.images),
+            scratch,
+        )
     }
 
     pub(super) fn was_missing(&self, path: &[u8]) -> bool {
@@ -3570,6 +3639,7 @@ impl Checkout {
         let remove = |paths: &[&Vec<u8>]| -> Result<(), Error> {
             #[cfg(unix)]
             let mut cache = crate::fsx::DirCache::new(wt);
+            let mut hash_scratch = Vec::new();
             for &path in paths {
                 if let Some(Some(expected)) = self.observed.get(path)
                     && expected.kind != Kind::Dir
@@ -3595,8 +3665,13 @@ impl Checkout {
                     let parent = parent.as_ref().unwrap_or(wt);
                     #[cfg(unix)]
                     let parent = &parent;
-                    require_identity(parent, leaf, Some(*expected))?;
-                    self.confirm_leaf(path, parent, leaf)?;
+                    if !self.clean.contains_key(path)
+                        || expected.kind == Kind::Symlink
+                        || super::object::failpoint_active()
+                    {
+                        require_identity(parent, leaf, Some(*expected))?;
+                    }
+                    self.confirm_leaf_buf(path, parent, leaf, &mut hash_scratch)?;
                     parent.unlink(leaf)?;
                     parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
                     failpoint("checkout.after-leaf")?;
@@ -3606,7 +3681,7 @@ impl Checkout {
         };
         let paths: Vec<_> = self.remove.iter().collect();
         if cfg!(unix)
-            && paths.len() >= 1024
+            && paths.len() >= 128
             && self.case_moves.is_empty()
             && !super::object::failpoint_active()
         {
@@ -3847,7 +3922,9 @@ impl Checkout {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let run = || -> Result<(), Error> {
             let mut reader = ReadSession::new(&self.db);
+            reader.expect_long_walk();
             let mut scratch = Vec::new();
+            let mut local_installed: Vec<(Vec<u8>, Meta)> = Vec::new();
             while let Some(&(stage, files)) =
                 jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
             {
@@ -3863,6 +3940,9 @@ impl Checkout {
                             .filter(|m| m.kind == Kind::Symlink)
                             .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
                         stage.record(name, meta.id);
+                        if self.stamps {
+                            local_installed.push((path.clone(), meta));
+                        }
                     } else {
                         let mode = if change.leaf.mode == 0o100755 {
                             0o777
@@ -3872,12 +3952,17 @@ impl Checkout {
                         let mut file = parent.create_new(leaf, mode)?;
                         stage.record(name, crate::fsx::file_id(&file)?);
                         self.write_content(&mut file, change, &mut reader, &mut scratch)?;
-                    }
-                    if self.stamps {
-                        self.record_installed(path, parent.lstat(leaf)?);
+                        if self.stamps
+                            && let Some(meta) = parent.lstat(leaf)?
+                        {
+                            local_installed.push((path.clone(), meta));
+                        }
                     }
                 }
                 parents.leave_until(&stage.root, b"")?;
+            }
+            if !local_installed.is_empty() {
+                self.record_installed_batch(local_installed);
             }
             Ok(())
         };
@@ -3917,8 +4002,117 @@ impl Checkout {
         // Bound live temp files and parent descriptors across lanes.
         let mut handles = Vec::new();
         let mut reader = ReadSession::new(&self.db);
+        if files.len() >= 32 {
+            reader.expect_long_walk();
+        }
         let mut scratch = Vec::new();
         let cloning = donors.filter(|donors| donors.has_donor());
+        let mut local_installed: Vec<(Vec<u8>, Meta)> = Vec::new();
+        let need_worktree_sync =
+            crate::fsx::current_fsync_policy().should_sync(crate::fsx::FsyncComponent::Worktree);
+        // When worktree fsync is off (default Git policy) and no CoW donor or
+        // batch failpoint is active, publish each temp file in a single pass
+        // so ancestor handles are validated once instead of twice per leaf.
+        if !need_worktree_sync && !batch_cut() && cloning.is_none() {
+            for &(path, change) in files {
+                let (parent, leaf) = cached_publication_parent(
+                    wt,
+                    path,
+                    (&self.observed, &self.held),
+                    &mut created,
+                    &mut handles,
+                )?;
+                let parent = parent.as_ref().unwrap_or(wt);
+                let expected = self
+                    .observed
+                    .get(path)
+                    .copied()
+                    .flatten()
+                    .filter(|m| m.kind != Kind::Dir);
+                let preimage_checks_regular = expected
+                    .is_some_and(|m| matches!(m.kind, Kind::File { .. }))
+                    && self.clean.get(path).is_some_and(|c| !c.is_symlink())
+                    && !self.was_missing(path)
+                    && !change.is_symlink();
+                if !preimage_checks_regular || {
+                    #[cfg(target_os = "linux")]
+                    {
+                        change.reuse_identical
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        false
+                    }
+                } {
+                    require_identity(parent, leaf, expected)?;
+                }
+                #[cfg(target_os = "linux")]
+                if change.reuse_identical
+                    && let Some(meta) = expected
+                    && matches!(meta.kind, Kind::File { .. })
+                    && meta.len == change.len()
+                    && let Ok((file, opened)) = parent.open_read(leaf)
+                    && opened == meta
+                    && let Ok(info) = file.metadata()
+                    && std::os::unix::fs::MetadataExt::nlink(&info) == 1
+                    && std::os::unix::fs::MetadataExt::mode(&info) == change.leaf.mode
+                    && matches_regular(file, opened, change, true, Some(&self.images))?
+                    && parent.lstat(leaf)? == expected
+                {
+                    self.confirm_leaf(path, parent, leaf)?;
+                    if self.stamps {
+                        local_installed.push((path.clone(), meta));
+                    }
+                    continue;
+                }
+                if change.is_symlink() {
+                    self.confirm_leaf(path, parent, leaf)?;
+                    let (_, meta) = publish_file(parent, leaf, change, expected, None, None, None)?;
+                    if self.stamps
+                        && let Some(meta) = meta
+                    {
+                        local_installed.push((path.clone(), meta));
+                    }
+                    continue;
+                }
+                self.confirm_leaf_buf(path, parent, leaf, &mut scratch)?;
+                let name = checkout_temp_name();
+                let mode = if change.leaf.mode == 0o100755 {
+                    0o777
+                } else {
+                    0o666
+                };
+                let file = parent.create_new(&name, mode)?;
+                let mut temp = StagedLeaf {
+                    parent: parent.clone(),
+                    file,
+                    name,
+                    published: false,
+                };
+                self.write_content(&mut temp.file, change, &mut reader, &mut scratch)?;
+                let before = if self.stamps {
+                    temp.owned_meta()?
+                } else {
+                    None
+                };
+                require_identity(parent, leaf, expected)?;
+                if expected.is_some() {
+                    parent.replace_worktree(&temp.name, leaf)?;
+                } else {
+                    parent.rename_noreplace(&temp.name, leaf)?;
+                }
+                temp.published = true;
+                if self.stamps
+                    && let Some(meta) = installed_meta(before, parent.lstat(leaf)?)
+                {
+                    local_installed.push((path.clone(), meta));
+                }
+            }
+            if !local_installed.is_empty() {
+                self.record_installed_batch(local_installed);
+            }
+            return Ok(());
+        }
         // A staged clone also keeps its donor open.
         let budget = lanes * if cloning.is_some() { 2 } else { 1 };
         for batch in files.chunks(checkout_batch(crate::fsx::descriptor_limit(), budget)) {
@@ -4143,10 +4337,38 @@ impl Checkout {
         }
     }
 
+    #[cfg(unix)]
+    fn record_installed_batch(&self, batch: Vec<(Vec<u8>, Meta)>) {
+        let mut installed = self
+            .installed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (path, meta) in batch {
+            installed.insert(path, meta);
+        }
+    }
+
     fn confirm_leaf(&self, path: &[u8], parent: &Anchor, leaf: &[u8]) -> Result<(), Error> {
+        let mut scratch = Vec::new();
+        self.confirm_leaf_buf(path, parent, leaf, &mut scratch)
+    }
+
+    fn confirm_leaf_buf(
+        &self,
+        path: &[u8],
+        parent: &Anchor,
+        leaf: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), Error> {
         if let Some(expected) = self.clean.get(path)
             && !self.was_missing(path)
-            && !self.matches_preimage(parent, leaf, expected, self.observed.get(path))?
+            && !self.matches_preimage_buf(
+                parent,
+                leaf,
+                expected,
+                self.observed.get(path),
+                scratch,
+            )?
         {
             return Err(WorkflowError::ChangedPath(path.to_vec()).into());
         }
@@ -4604,6 +4826,18 @@ fn matches_regular(
     trust_mode: bool,
     images: Option<&Images>,
 ) -> Result<bool, Error> {
+    let mut scratch = Vec::new();
+    matches_regular_buf(file, meta, expected, trust_mode, images, &mut scratch)
+}
+
+fn matches_regular_buf(
+    file: File,
+    meta: Meta,
+    expected: &Change,
+    trust_mode: bool,
+    images: Option<&Images>,
+    scratch: &mut Vec<u8>,
+) -> Result<bool, Error> {
     let Kind::File { executable } = meta.kind else {
         return Ok(false);
     };
@@ -4617,17 +4851,27 @@ fn matches_regular(
     }
     if let Some((id, len)) = expected.clean_worktree {
         if let Some(data) = images.and_then(|images| images.cached(id)) {
-            return file_matches(file, data);
+            return file_matches_buf(file, data, scratch);
         }
         let size =
             usize::try_from(len).map_err(|_| WorkflowError::Limit("clean comparison bytes"))?;
-        Ok(hash_file(file, id.kind(), size)? == Some(id))
+        Ok(hash_file_buf(file, id.kind(), size, scratch)? == Some(id))
     } else {
-        file_matches(file, &expected.data)
+        file_matches_buf(file, &expected.data, scratch)
     }
 }
 
 pub(super) fn hash_file(file: File, hash: HashKind, size: usize) -> Result<Option<Oid>, Error> {
+    let mut scratch = Vec::new();
+    hash_file_buf(file, hash, size, &mut scratch)
+}
+
+fn hash_file_buf(
+    file: File,
+    hash: HashKind,
+    size: usize,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<Oid>, Error> {
     let len = size as u64;
     let mut digest = crate::store::loose::Checksum::new(hash);
     digest.update(
@@ -4639,25 +4883,38 @@ pub(super) fn hash_file(file: File, hash: HashKind, size: usize) -> Result<Optio
     );
     if size < 64 * 1024 {
         let mut file = file;
-        let mut bytes = Vec::new();
-        if !crate::fsx::read_regular_into_bounded(&mut file, len, len, &mut bytes)?
-            || bytes.len() != size
+        scratch.clear();
+        if !crate::fsx::read_regular_into_bounded(&mut file, len, len, scratch)?
+            || scratch.len() != size
         {
             return Ok(None);
         }
-        digest.update(&bytes);
+        digest.update(scratch);
         return Ok(Some(digest.finish()?));
     }
     let mut input = file.take(len + 1);
-    let mut buffer = vec![0; 64 * 1024];
+    scratch.resize(64 * 1024, 0);
     loop {
-        let count = input.read(&mut buffer)?;
+        let count = input.read(scratch)?;
         if count == 0 {
             break;
         }
-        digest.update(&buffer[..count]);
+        digest.update(&scratch[..count]);
     }
     Ok((input.limit() == 1).then(|| digest.finish()).transpose()?)
+}
+
+fn file_matches_buf(mut file: File, expected: &[u8], scratch: &mut Vec<u8>) -> Result<bool, Error> {
+    let len = expected.len() as u64;
+    scratch.clear();
+    if len > 128 * 1024 {
+        file.take(len + 1).read_to_end(scratch)?;
+        return Ok(scratch.as_slice() == expected);
+    }
+    Ok(
+        crate::fsx::read_regular_into_bounded(&mut file, len, len, scratch)?
+            && scratch.as_slice() == expected,
+    )
 }
 
 fn file_matches(mut file: File, expected: &[u8]) -> Result<bool, Error> {

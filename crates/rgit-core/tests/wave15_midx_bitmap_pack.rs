@@ -517,9 +517,16 @@ fn w15_p8_pack_objects_sparse_range_blob_none_scaling_and_parity() -> Result {
                 &mut filtered_pack,
             )?;
             let work = store::hotpath_counters();
+            let idx_len = fs::read_dir(root.join(".git/objects/pack"))?
+                .filter_map(std::result::Result::ok)
+                .find(|entry| entry.path().extension().is_some_and(|ext| ext == "idx"))
+                .ok_or("missing pack index")?
+                .metadata()?
+                .len();
+            let expected_verifies = usize::from(idx_len < 64 * 1024);
             assert_eq!(
-                work.pack_verifies, 1,
-                "{hash}/{base_commits}: small resident index must verify its source pack: {work:?}"
+                work.pack_verifies, expected_verifies,
+                "{hash}/{base_commits}: idx_len={idx_len} expected pack_verifies={expected_verifies}: {work:?}"
             );
             assert_eq!(
                 work.odb_blob_reads, 0,
