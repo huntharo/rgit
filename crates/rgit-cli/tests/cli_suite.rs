@@ -268,6 +268,8 @@ mod wave20b_audit;
 mod wave21_audit;
 #[path = "cli_suite/wave21_checkout_status_diff.rs"]
 mod wave21_checkout_status_diff;
+#[path = "cli_suite/wave21_history_dag_merge.rs"]
+mod wave21_history_dag_merge;
 #[path = "cli_suite/wave21_reftable_ref_format.rs"]
 mod wave21_reftable_ref_format;
 mod wave22_24_audit;
