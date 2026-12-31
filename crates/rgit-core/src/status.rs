@@ -29,6 +29,7 @@ pub struct StatusPerfCounters {
     pub bloom_dir_negatives: usize,
     pub index_dir_probes: usize,
     pub attribute_lookups: usize,
+    pub clean_diff_exits: usize,
     pub single_pass_directories: usize,
     pub single_pass_jobs: usize,
     pub tree_reads: usize,
@@ -72,6 +73,11 @@ fn bump_status_perf(update: impl FnOnce(&mut StatusPerfCounters)) {
 
 pub(crate) fn record_index_path_range(width: usize) {
     bump_status_perf(|c| c.max_index_path_range = c.max_index_path_range.max(width));
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn record_clean_diff() {
+    bump_status_perf(|c| c.clean_diff_exits += 1);
 }
 
 pub(crate) fn record_attribute_lookup() {
