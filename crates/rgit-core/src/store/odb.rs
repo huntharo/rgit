@@ -2678,6 +2678,23 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         })
     }
 
+    pub(super) fn prepare_tag_reads(&mut self, tags: usize) -> Result<(), Error> {
+        if tags < 64 {
+            return Ok(());
+        }
+        self.with_points(|_, catalog| {
+            if let Some(catalog) = catalog
+                && let [slot] = &mut catalog.slots[..]
+                && let Some(point) = slot.point.as_mut()
+            {
+                let mut budget = 2 * 1024 * 1024;
+                point.allow_resident(&mut budget);
+                point.promote_if_beneficial(tags.saturating_mul(3))?;
+            }
+            Ok(())
+        })
+    }
+
     fn with_points<T>(
         &mut self,
         read: impl FnMut(&ObjectDatabase, Option<&mut Catalog>) -> Result<T, CatalogError>,
@@ -5875,7 +5892,7 @@ impl Catalog {
             return Err(Error::Malformed("duplicate multi-pack-index pack"));
         }
         let mut on_disk = BTreeMap::new();
-        for (name, kind) in pack_dir.read_dir(b"")? {
+        for (name, kind) in pack_dir.read_dir_types(b"")? {
             // A temporary index is a physical index only when MIDX publishes
             // its exact name. Ignore unrelated orphan repack temporary files.
             if valid_idx(&name, hash) || referenced.contains(&name) {

@@ -124,7 +124,6 @@ impl PointIndex {
     /// Promote a medium index once before forking parallel worker readers so
     /// every lane shares the same immutable `Arc<Snapshot>` without repeating
     /// random `.idx` `pread64` syscalls or duplicating table memory.
-    #[cfg(unix)]
     pub(in crate::store) fn promote_if_beneficial(
         &mut self,
         expected_lookups: usize,

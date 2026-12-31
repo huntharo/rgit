@@ -711,6 +711,7 @@ impl<'a> Bitmap<'a> {
         let mut deferred = Vec::new();
         let mut read = ReadSession::new(db);
         let mut reach = Bits::new(objects);
+        let mut first_tag = true;
         while let Some(root) = pending_roots.pop() {
             let Some(row) = find_row(root)? else {
                 return Ok(false);
@@ -724,6 +725,12 @@ impl<'a> Bitmap<'a> {
                 continue;
             }
             if self.types[3].has(position) {
+                if first_tag && roots.len() >= 64 {
+                    // Annotated tags require authenticated bodies, so
+                    // expect a name, offset and CRC probe for each.
+                    read.prepare_tag_reads(roots.len().min(self.types[3].count()))?;
+                    first_tag = false;
+                }
                 let object = read.read(root)?;
                 if object.kind != ObjectKind::Tag {
                     return Err(Error::Malformed("bitmap tag type"));
@@ -1134,7 +1141,7 @@ impl BitmapFiles {
         }
         let pack = objects.sub(b"pack")?;
         let mut names = pack
-            .read_dir(b"")?
+            .read_dir_types(b"")?
             .into_iter()
             .filter_map(|(name, _)| name.ends_with(b".bitmap").then_some(name))
             .collect::<Vec<_>>();
