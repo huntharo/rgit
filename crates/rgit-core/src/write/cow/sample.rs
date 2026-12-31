@@ -24,7 +24,7 @@ impl Donors {
         len: usize,
         entry_at: impl Fn(usize) -> Entry<'a>,
     ) -> Result<(), Error> {
-        if len < MIN_PRIVATE || !self.has_donor() {
+        if len < MIN_PRIVATE || self.clone_supported.get() == Some(&false) || !self.has_donor() {
             return Ok(());
         }
         let wt = repo.workdir()?;

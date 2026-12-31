@@ -3615,6 +3615,18 @@ impl Checkout {
         self.apply_confirmed(wt, donors)
     }
 
+    /// Choose the writer for a confirmed checkout or switch. Reset and
+    /// worktree creation have independent donor selection policies.
+    pub(super) fn apply_checkout_confirmed(
+        &self,
+        wt: &Anchor,
+        donors: Option<&Donors>,
+    ) -> Result<(), Error> {
+        #[cfg(unix)]
+        let donors = donors.filter(|d| !self.write.is_empty() && d.usable_for_checkout(wt));
+        self.apply_confirmed(wt, donors)
+    }
+
     /// [`Self::apply`] directly after [`Self::confirm`]. Each path is still
     /// compared again just before it changes.
     pub(super) fn apply_confirmed(

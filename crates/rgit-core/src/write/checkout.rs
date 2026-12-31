@@ -930,8 +930,8 @@ impl LocalRepository {
                 snapshot.confirm(&self.git)?;
                 index_lock.confirm_ownership()?;
                 super::submodule::project_children(&children, force)?;
+                checkout.confirm(wt)?;
                 if journaled {
-                    checkout.confirm(wt)?;
                     journal::save(
                         self,
                         (!detached_same).then_some((
@@ -945,10 +945,8 @@ impl LocalRepository {
                         &snapshot,
                         Some(&bytes),
                     )?;
-                    checkout.apply_confirmed(wt, donors.as_ref())?;
-                } else {
-                    checkout.apply(wt, donors.as_ref())?;
                 }
+                checkout.apply_checkout_confirmed(wt, donors.as_ref())?;
                 failpoint("switch.after-worktree")?;
                 // The journal pins `bytes`. Recovery accepts this image as its
                 // postimage because only stat fields differ.
@@ -1500,7 +1498,7 @@ impl LocalRepository {
                         Some(&bytes),
                     )?;
                 }
-                checkout.apply_confirmed(wt, donors.as_ref())?;
+                checkout.apply_checkout_confirmed(wt, donors.as_ref())?;
                 failpoint("switch.after-worktree")?;
                 checkout.patch_installed_at_offsets(
                     &mut bytes,
