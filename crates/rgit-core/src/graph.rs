@@ -772,7 +772,7 @@ impl Repository {
         limits: GraphLimits,
         order: BaseOrder,
         indexed_only: bool,
-        shared_objects: Option<&mut crate::inspection::InspectionObjects>,
+        mut shared_objects: Option<&mut crate::inspection::InspectionObjects>,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         let common = self.common_anchor()?;
         if roots.len() < 2 || self.has_history_overrides(&common, limits)? {
@@ -793,15 +793,15 @@ impl Repository {
                     | crate::store::Error::Checksum(_)
             )
         };
-        let fallback = || {
+        let fallback = |objects| {
             if indexed_only {
                 Ok(None)
             } else {
-                self.painted_bases_odb(&common, roots, limits)
+                self.painted_bases_odb(&common, roots, limits, objects)
             }
         };
         if self.config_bool("core.commitgraph")? == Some(false) {
-            return fallback();
+            return fallback(shared_objects);
         }
         match WalkGraph::with_query(
             &common.sub(b"objects")?,
@@ -811,7 +811,7 @@ impl Repository {
                 if indexed_only && roots.iter().any(|id| graph.position(id.oid()).is_none()) {
                     return Ok(None);
                 }
-                match shared_objects {
+                match shared_objects.as_deref_mut() {
                     Some(objects) => self.paint_graph(graph, roots, limits, objects, order),
                     None => {
                         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
@@ -825,11 +825,11 @@ impl Repository {
                     .downcast_ref::<crate::store::Error>()
                     .is_some_and(distrusted) =>
             {
-                fallback()
+                fallback(shared_objects)
             }
             Ok(Some(walked)) => walked,
-            Ok(None) => fallback(),
-            Err(error) if distrusted(&error) => fallback(),
+            Ok(None) => fallback(shared_objects),
+            Err(error) if distrusted(&error) => fallback(shared_objects),
             Err(error) => Err(error.into()),
         }
     }
@@ -1051,8 +1051,9 @@ impl Repository {
         common: &crate::fsx::Anchor,
         roots: &[ObjectId],
         limits: GraphLimits,
+        objects: Option<&mut crate::inspection::InspectionObjects>,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
-        match self.odb_frontier_walk(common, roots, limits, false)? {
+        match self.odb_frontier_walk(common, roots, limits, false, objects)? {
             OdbFrontierOutcome::Exact(bases) => Ok(Some(bases)),
             OdbFrontierOutcome::Ancestor(_) | OdbFrontierOutcome::Fallback => Ok(None),
         }
@@ -1069,7 +1070,7 @@ impl Repository {
         roots: [ObjectId; 2],
         limits: GraphLimits,
     ) -> Result<Option<bool>, Error> {
-        match self.odb_frontier_walk(common, &roots, limits, true)? {
+        match self.odb_frontier_walk(common, &roots, limits, true, None)? {
             OdbFrontierOutcome::Ancestor(answer) => Ok(Some(answer)),
             OdbFrontierOutcome::Exact(_) | OdbFrontierOutcome::Fallback => Ok(None),
         }
@@ -1081,11 +1082,19 @@ impl Repository {
         roots: &[ObjectId],
         limits: GraphLimits,
         stop_on_left_reached: bool,
+        shared: Option<&mut crate::inspection::InspectionObjects>,
     ) -> Result<OdbFrontierOutcome, Error> {
         const LIMIT: usize = 1 << 16;
         const COVERED_DRAIN_LIMIT: usize = 256;
         let hash = self.object_hash();
-        let mut objects = crate::inspection::InspectionObjects::new(self, common)?;
+        let mut owned;
+        let objects = match shared {
+            Some(objects) => objects,
+            None => {
+                owned = crate::inspection::InspectionObjects::new(self, common)?;
+                &mut owned
+            }
+        };
         objects.expect_long_walk();
         odb_frontier_walk_with(
             roots,
@@ -2171,6 +2180,24 @@ impl Repository {
         Ok(self
             .resolve_commit_with_refs(revision, &refs, &mut reader)?
             .into())
+    }
+
+    /// Resolve a history endpoint without opening a second pack catalog.
+    pub(crate) fn inspection_commit(
+        &self,
+        revision: &BStr,
+        objects: &mut crate::inspection::InspectionObjects,
+    ) -> Result<ObjectId, Error> {
+        let id = objects.resolve_revision(self, revision)?;
+        let (oid, object) = objects.peel_tags(id)?;
+        if object.kind != ObjectKind::Commit.kernel() {
+            return Err(crate::store::Error::UnexpectedKind {
+                expected: ObjectKind::Commit.kernel(),
+                actual: object.kind,
+            }
+            .into());
+        }
+        Ok(oid.into())
     }
 
     pub(crate) fn commit_ids(&self, revisions: &[&BStr]) -> Result<Vec<ObjectId>, Error> {

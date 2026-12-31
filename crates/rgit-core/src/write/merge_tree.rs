@@ -423,7 +423,9 @@ impl Repository {
                 if let Some(ids) = self.resolve_hex_commits_with(revs, objects)? {
                     Ok(ids)
                 } else {
-                    self.commit_ids(revs)
+                    revs.iter()
+                        .map(|rev| self.inspection_commit(rev, objects))
+                        .collect()
                 }
             };
         let (ours_id, theirs_id, bases) = match base {
@@ -440,14 +442,29 @@ impl Repository {
         if bases.is_empty() && !allow_unrelated {
             return Err(Error::UnsupportedHistory("unrelated merge-tree histories"));
         }
-        let left = tree_root(self, &mut objects, ours_id)?;
-        let right = tree_root(self, &mut objects, theirs_id)?;
+        let left = objects.tree_id(ours_id, self.object_hash())?;
+        let right = objects.tree_id(theirs_id, self.object_hash())?;
         let single = match bases.as_slice() {
-            [id] => Some(tree_root(self, &mut objects, *id)?),
+            [id] => Some(objects.tree_id(*id, self.object_hash())?),
             _ => None,
         };
         self.conflict_style()?;
         if left == right || single.is_some_and(|base| base == left || base == right) {
+            // No snapshot traversal on a trivial merge. Still validate
+            // every distinct root before returning an existing tree.
+            for root in [Some(left), Some(right), single]
+                .into_iter()
+                .flatten()
+                .collect::<BTreeSet<_>>()
+            {
+                let (actual, _) = objects.read(root)?;
+                if actual != ObjectKind::Tree {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Tree,
+                        actual,
+                    });
+                }
+            }
             return Ok(MergeTree {
                 id: if left == right || single == Some(right) {
                     left
