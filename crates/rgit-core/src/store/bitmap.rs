@@ -808,7 +808,13 @@ impl<'a> Bitmap<'a> {
     ) -> Result<Option<Answer>, Error> {
         let mut included = Bits::new(layout.ids.len());
         let mut excluded = Bits::new(layout.ids.len());
-        let omit_blobs = matches!(query, Query::Pack { omit_blobs: true });
+        let omit_blobs = matches!(
+            query,
+            Query::Pack {
+                omit_blobs: true,
+                ..
+            }
+        );
         if !(self.add_roots(db, positive, layout, &mut included, omit_blobs)?
             && self.add_roots(db, negative, layout, &mut excluded, false)?)
         {
@@ -959,15 +965,21 @@ fn pack_links(oid: Oid, object: &super::odb::Object) -> Result<Vec<(Oid, ObjectK
 /// What a bitmap query computes over the included minus excluded closure.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Query {
-    Count { commits_only: bool },
+    Count {
+        commits_only: bool,
+    },
     List,
-    Pack { omit_blobs: bool },
+    Pack {
+        omit_blobs: bool,
+        reuse_offsets: Option<bool>,
+    },
     Transfer,
 }
 
 #[derive(Debug)]
 pub(crate) enum Answer {
     Count(usize),
+    Chunks(usize, Vec<Vec<u8>>),
     Objects(Vec<(ObjectKind, Oid)>),
 }
 
@@ -1210,11 +1222,14 @@ impl BitmapFiles {
                             indexed &= pack.lstat(index)?.is_some();
                         }
                     }
-                    if indexed && matches!(query, Query::Pack { .. } | Query::Transfer) {
-                        // Check MIDX positions against the physical indexes before
-                        // using them to select data for a new pack.
-                        ReadSession::new(db).validate_bitmap_inventory(&midx, &order)?;
-                    }
+                    let disjoint =
+                        if indexed && matches!(query, Query::Pack { .. } | Query::Transfer) {
+                            // Check MIDX positions against the physical indexes before
+                            // using them to select data for a new pack.
+                            ReadSession::new(db).validate_bitmap_inventory(&midx, &order)?
+                        } else {
+                            None
+                        };
                     // The first root examined by add_roots may be loose.
                     // On a miss, avoid expanding the MIDX into a second
                     // array of every OID. All structural checks ran above.
@@ -1224,6 +1239,28 @@ impl BitmapFiles {
                             None => true,
                         }
                     {
+                        // A full positive closure over validated, disjoint packs
+                        // proves exact membership without a second catalog or
+                        // a pair of per-object sets. Still verify every record.
+                        if let Query::Pack {
+                            omit_blobs: false,
+                            reuse_offsets: Some(offsets),
+                        } = query
+                            && negative.is_empty()
+                            && let Some(packs) = disjoint
+                            && let Some(Answer::Count(count)) = bitmap.answer_count(
+                                db,
+                                order.len(),
+                                |oid| midx.find_row(oid),
+                                positive,
+                                negative,
+                                false,
+                            )?
+                            && count == order.len()
+                            && let Some(chunks) = packs.complete_chunks(db, offsets)?
+                        {
+                            return Ok(Some(Answer::Chunks(count, chunks)));
+                        }
                         let answer = match query {
                             Query::Count { commits_only } => bitmap.answer_count(
                                 db,

@@ -397,6 +397,16 @@ struct LocalRow {
 }
 
 impl LocalPack {
+    pub(crate) fn open_for_selection(
+        file: File,
+        raw: Vec<u8>,
+        hash: HashKind,
+    ) -> Result<Box<Self>, Error> {
+        let mut pack = Box::new(Self::open(file, raw, hash)?);
+        pack.pack.verify()?;
+        Ok(pack)
+    }
+
     pub(crate) fn open(mut file: File, raw: Vec<u8>, hash: HashKind) -> Result<Self, Error> {
         let index = super::Index::parse(hash, raw)?;
         let len = file.metadata()?.len();

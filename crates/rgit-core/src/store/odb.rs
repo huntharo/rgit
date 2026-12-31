@@ -3725,7 +3725,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         &self,
         midx: &Midx,
         order: &[usize],
-    ) -> Result<(), Error> {
+    ) -> Result<Option<DisjointPacks>, Error> {
         let db = self.db.borrow();
         if let [name] = midx.pack_names()
             && let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)?
@@ -3738,7 +3738,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if index.pack_hash() != idx_oid(name, db.kind)? {
                 return Err(Error::Checksum("pack index name"));
             }
-            return midx.validate_single_index(index);
+            midx.validate_single_index(index)?;
+            return Ok(None);
         }
         if midx.pack_names().len() > 1
             && let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)?
@@ -3761,10 +3762,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
             if indexes.iter().map(|idx| idx.object_count()).sum::<usize>() == midx.object_count() {
                 let indexes: Vec<_> = indexes.iter().map(AsRef::as_ref).collect();
-                return midx.validate_disjoint(db.kind, &indexes);
+                midx.validate_disjoint(db.kind, &indexes)?;
+                return Ok(Some(DisjointPacks(catalog)));
             }
         }
-        midx.validate_inventory(db.kind, &self.physical_pack_inventory(false)?)
+        midx.validate_inventory(db.kind, &self.physical_pack_inventory(false)?)?;
+        Ok(None)
     }
 
     pub(crate) fn physical_pack_inventory(&self, verify: bool) -> Result<PackInventory, Error> {
@@ -5670,6 +5673,29 @@ fn reader_budget(limit: usize, slots: usize) -> usize {
 // transient file/ref locks even at a low RLIMIT_NOFILE.
 fn open_pack_budget() -> usize {
     (crate::fsx::descriptor_limit() / 8).clamp(1, PACK_LIMIT)
+}
+
+/// Every MIDX name and offset matches these physical indexes exactly once.
+pub(super) struct DisjointPacks(Catalog);
+
+impl DisjointPacks {
+    pub(super) fn complete_chunks(
+        mut self,
+        db: &ObjectDatabase,
+        offsets: bool,
+    ) -> Result<Option<Vec<Vec<u8>>>, Error> {
+        if !db.replacements.is_empty()
+            || !db.alternates.is_empty()
+            || ReadSession::new(db).shards().0 != [0; 4]
+        {
+            return Ok(None);
+        }
+        ReadSession::<&ObjectDatabase>::pack_batches(
+            &mut self.0,
+            pack_batches::Batch::Disjoint { offsets },
+        )
+        .map_err(Error::from)
+    }
 }
 
 struct Catalog {
