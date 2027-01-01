@@ -1,6 +1,6 @@
 //! Attribute lines by carrying matching spans back through their commit parents.
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::sync::mpsc;
@@ -176,7 +176,7 @@ const BATCH_WORKERS: usize = 4;
 #[cfg(unix)]
 const MAX_BATCH: usize = 16 * 1024;
 /// Upper bound on prefetched raw blob bytes buffered in the background pipeline.
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 const MAX_PREFETCH_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1410,6 +1410,7 @@ impl Repository {
         let mut graph_seen = BitSet::with_bits(commit_graph.map_or(0, WalkGraph::len));
         let mut seen_commits = 0usize;
         let mut cached_files = IdMap::default();
+        #[cfg(unix)]
         let mut prefetched_blobs = PrefetchedBlobs::default();
         #[cfg(unix)]
         let mut upcoming_blobs: VecDeque<ObjectId> = VecDeque::new();
@@ -1607,6 +1608,7 @@ impl Repository {
                     read_file(
                         &mut objects,
                         &mut cached_files,
+                        #[cfg(unix)]
                         &mut prefetched_blobs,
                         #[cfg(unix)]
                         blob_prefetcher.as_mut(),
@@ -2000,6 +2002,7 @@ impl Repository {
                 let previous = read_file(
                     &mut objects,
                     &mut cached_files,
+                    #[cfg(unix)]
                     &mut prefetched_blobs,
                     #[cfg(unix)]
                     blob_prefetcher.as_mut(),
@@ -2034,6 +2037,7 @@ impl Repository {
                         read_file(
                             &mut objects,
                             &mut cached_files,
+                            #[cfg(unix)]
                             &mut prefetched_blobs,
                             #[cfg(unix)]
                             blob_prefetcher.as_mut(),
@@ -2244,6 +2248,7 @@ fn batch_tree_entries(
 /// Bounded FIFO map of prefetched raw blob payloads. Guarantees resident
 /// unconsumed bytes never exceed `MAX_PREFETCH_BYTES` even when history walks
 /// skip prefetched lookahead entries or encounter revisions larger than HEAD.
+#[cfg(any(unix, test))]
 #[derive(Default)]
 struct PrefetchedBlobs {
     map: IdMap<Vec<u8>>,
@@ -2251,6 +2256,7 @@ struct PrefetchedBlobs {
     bytes: usize,
 }
 
+#[cfg(any(unix, test))]
 impl PrefetchedBlobs {
     fn contains_key(&self, id: &ObjectId) -> bool {
         self.map.contains_key(id)
@@ -2880,7 +2886,7 @@ fn regular_entry(path: Vec<u8>, id: ObjectId, executable: bool) -> crate::IndexE
 fn read_file(
     objects: &mut InspectionObjects,
     cache: &mut IdMap<Weak<File>>,
-    prefetched: &mut PrefetchedBlobs,
+    #[cfg(unix)] prefetched: &mut PrefetchedBlobs,
     #[cfg(unix)] prefetcher: Option<&mut BlobPrefetcher>,
     lines: &mut LineKeys,
     id: ObjectId,
@@ -2889,22 +2895,16 @@ fn read_file(
     if let Some(file) = cache.get(&id).and_then(Weak::upgrade) {
         return Ok(file);
     }
-    let from_prefetch = {
-        #[cfg(unix)]
-        {
-            if let Some(data) = prefetched.remove(&id) {
-                Some(data)
-            } else if let Some(worker) = prefetcher {
-                worker.wait_for(id, prefetched)
-            } else {
-                None
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            prefetched.remove(&id)
-        }
+    #[cfg(unix)]
+    let from_prefetch = if let Some(data) = prefetched.remove(&id) {
+        Some(data)
+    } else if let Some(worker) = prefetcher {
+        worker.wait_for(id, prefetched)
+    } else {
+        None
     };
+    #[cfg(not(unix))]
+    let from_prefetch: Option<Vec<u8>> = None;
     let data = if let Some(data) = from_prefetch {
         #[cfg(test)]
         PREFETCHED_BLOB_HITS.set(PREFETCHED_BLOB_HITS.get() + 1);
