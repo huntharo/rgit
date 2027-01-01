@@ -1127,6 +1127,20 @@ fn blame_missing_path_classification_and_safety_match_c_git() -> Result {
                 Some(b"override\n"),
                 &format!("{label} --contents staged_only"),
             )?;
+            agree_uncommitted(
+                root,
+                &[
+                    "blame",
+                    "--porcelain",
+                    "--contents",
+                    "-",
+                    "HEAD~1",
+                    "--",
+                    "staged_only.txt",
+                ],
+                Some(b"override\n"),
+                &format!("{label} --contents HEAD~1 staged_only"),
+            )?;
 
             // Subdirectory relative missing paths match C Git verbatim.
             let sub = root.join("sub");
@@ -1418,6 +1432,82 @@ fn blame_missing_and_edge_path_seeded_mbt_matches_c_git() -> Result {
                 "step={step} {args:?} falsely reported unsafe repository path: {rgit_err}"
             );
         }
+    }
+    Ok(())
+}
+
+/// Failpoint DST boundary test (`--features failpoints`): proves worktree
+/// blame propagates index-read and leaf-open faults for tracked and
+/// `rm --cached` files, while missing/untracked paths never reach worktree
+/// leaf-open and committed HEAD blame never reads the index.
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn blame_failpoints_enforce_index_and_leaf_open_boundaries() -> Result {
+    let dir = init("sha1")?;
+    let root = dir.path();
+    fs::write(root.join("tracked.txt"), b"hello\n")?;
+    fs::write(root.join("rm_cached.txt"), b"cached\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "c1"])?;
+    git(root, &["rm", "--cached", "-q", "rm_cached.txt"])?;
+    fs::write(root.join("untracked.txt"), b"untracked\n")?;
+
+    let run_fp = |args: &[&str], fp: &str| -> Result<std::process::Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env("RGIT_FAILPOINT", fp)
+            .output()?)
+    };
+
+    // Index-read failpoint propagates for worktree blame (tracked + missing),
+    // and is not touched by committed HEAD blame.
+    for path in ["tracked.txt", "third_party/sqlite/amalgamation/sqlite3.c"] {
+        let out = run_fp(&["blame", "--", path], "inspect.before-index-read:error")?;
+        assert_eq!(out.status.code(), Some(128));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("inspect.before-index-read"),
+            "expected index-read failpoint for {path}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let head_out = run_fp(
+        &[
+            "blame",
+            "HEAD",
+            "--",
+            "third_party/sqlite/amalgamation/sqlite3.c",
+        ],
+        "inspect.before-index-read:error",
+    )?;
+    assert_eq!(head_out.status.code(), Some(128));
+    let head_err = String::from_utf8_lossy(&head_out.stderr);
+    assert!(head_err.contains("no such path") && !head_err.contains("inspect.before-index-read"));
+
+    // Leaf-open failpoint trips for tracked and `rm --cached` files,
+    // and NEVER trips for missing or untracked paths.
+    for path in ["tracked.txt", "rm_cached.txt"] {
+        let out = run_fp(&["blame", "--", path], "inspect.before-leaf-open:error")?;
+        assert_eq!(out.status.code(), Some(128));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("inspect.before-leaf-open"),
+            "expected leaf-open failpoint for {path}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for path in ["third_party/sqlite/amalgamation/sqlite3.c", "untracked.txt"] {
+        let out = run_fp(&["blame", "--", path], "inspect.before-leaf-open:error")?;
+        assert_eq!(out.status.code(), Some(128));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("no such path") && !err.contains("inspect.before-leaf-open"),
+            "missing/untracked {path} must not reach leaf-open failpoint, got: {err}"
+        );
     }
     Ok(())
 }

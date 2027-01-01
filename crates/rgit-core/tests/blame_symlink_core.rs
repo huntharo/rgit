@@ -419,10 +419,20 @@ fn core_blame_missing_path_scales_independently_of_history_depth() -> Result {
         fs::write(&graph, b"BROKEN")?;
 
         let repo = Repository::discover_history(root)?;
-        for rev in [None, Some(BStr::new(b"HEAD"))] {
+        for (rev, opts) in [
+            (None, BlameOptions::default()),
+            (Some(BStr::new(b"HEAD")), BlameOptions::default()),
+            (
+                Some(BStr::new(b"HEAD")),
+                BlameOptions {
+                    copies: Some((1, rgit_core::blame::DEFAULT_COPY_SCORE)),
+                    ..BlameOptions::default()
+                },
+            ),
+        ] {
             reset_hotpath_counters();
             let err = repo
-                .blame(rev, missing, None)
+                .blame_with_options(rev, missing, &opts)
                 .err()
                 .ok_or("expected missing-path error")?;
             let work = hotpath_counters();
@@ -432,13 +442,95 @@ fn core_blame_missing_path_scales_independently_of_history_depth() -> Result {
                     Error::MissingPath { path, revision }
                         if path == missing && revision == b"HEAD"
                 ),
-                "depth={depth} rev={rev:?}: {err:?}"
+                "depth={depth} rev={rev:?} copies={:?}: {err:?}",
+                opts.copies
             );
             assert!(
                 work.odb_commit_reads <= 1 && work.odb_tree_reads <= 2 && work.odb_blob_reads == 0,
-                "depth={depth} rev={rev:?} should do O(path depth) work, got {work:?}"
+                "depth={depth} rev={rev:?} copies={:?} should do O(path depth) work, got {work:?}",
+                opts.copies
             );
         }
+    }
+
+    // Scale tracked index size N = 100, 200, 400 and path nesting depth D = 2, 4, 8.
+    for count in [100usize, 200, 400] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        let mut stream = String::from(
+            "commit refs/heads/main\nmark :1\n\
+             author A <a@x.invalid> 1700000000 +0000\n\
+             committer C <c@x.invalid> 1700000000 +0000\n\
+             data 2\nc1\n",
+        );
+        for i in 0..count {
+            stream.push_str(&format!(
+                "M 100644 inline pkg_{:02}/file_{:04}.txt\ndata 2\nx\n",
+                i % 10,
+                i
+            ));
+        }
+        stream.push('\n');
+        fast_import(root, stream.as_bytes())?;
+        git(root, &["checkout", "-f", "-q", "main"])?;
+        let repo = Repository::discover_history(root)?;
+        reset_hotpath_counters();
+        let err = repo
+            .blame(None, missing, None)
+            .err()
+            .ok_or("expected missing-path error")?;
+        let work = hotpath_counters();
+        assert!(matches!(err, Error::MissingPath { .. }));
+        assert!(
+            work.odb_commit_reads <= 1 && work.odb_tree_reads <= 1 && work.odb_blob_reads == 0,
+            "index_size={count}: expected O(1) ODB reads when top dir absent, got {work:?}"
+        );
+    }
+
+    for depth in [2usize, 4, 8] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        let prefix: String = (0..depth).map(|i| format!("d{i}/")).collect();
+        let existing = format!("{prefix}present.txt");
+        let absent_leaf = format!("{prefix}missing.c");
+        let absent_top = format!("nope/{prefix}missing.c");
+        let stream = format!(
+            "commit refs/heads/main\nmark :1\n\
+             author A <a@x.invalid> 1700000000 +0000\n\
+             committer C <c@x.invalid> 1700000000 +0000\n\
+             data 2\nc1\n\
+             M 100644 inline {existing}\ndata 2\nx\n\n"
+        );
+        fast_import(root, stream.as_bytes())?;
+        git(root, &["checkout", "-f", "-q", "main"])?;
+        let repo = Repository::discover_history(root)?;
+
+        reset_hotpath_counters();
+        assert!(matches!(
+            repo.blame(None, absent_top.as_bytes(), None),
+            Err(Error::MissingPath { .. })
+        ));
+        let top_work = hotpath_counters();
+        assert_eq!(
+            top_work.blame_tree_scans, 1,
+            "depth={depth} missing top dir should scan only root tree, got {top_work:?}"
+        );
+        assert_eq!(top_work.odb_blob_reads, 0);
+
+        reset_hotpath_counters();
+        assert!(matches!(
+            repo.blame(None, absent_leaf.as_bytes(), None),
+            Err(Error::MissingPath { .. })
+        ));
+        let leaf_work = hotpath_counters();
+        assert_eq!(
+            leaf_work.blame_tree_scans,
+            depth + 1,
+            "depth={depth} missing leaf should scan exactly depth+1 trees, got {leaf_work:?}"
+        );
+        assert_eq!(leaf_work.odb_blob_reads, 0);
     }
     Ok(())
 }

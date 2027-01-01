@@ -1994,19 +1994,16 @@ impl Repository {
         let use_graph = shallow.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
             && !objects.has_replacements();
-        let single_rev: Option<&[u8]> = if !trailing_slash
-            && !options.reverse
-            && options.contents.is_none()
-            && options.copies.is_none()
-        {
-            match revision {
-                Some(name) if !name.windows(2).any(|pair| pair == b"..") => Some(name.as_ref()),
-                None if self.work_dir().is_none() => Some(b"HEAD".as_slice()),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let single_rev: Option<&[u8]> =
+            if !trailing_slash && !options.reverse && options.contents.is_none() {
+                match revision {
+                    Some(name) if !name.windows(2).any(|pair| pair == b"..") => Some(name.as_ref()),
+                    None if self.work_dir().is_none() => Some(b"HEAD".as_slice()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
         let mut prepared = if use_graph && let Some(name) = single_rev {
             let id = if name == b"HEAD" {
                 objects.head_commit(self)?
@@ -2034,7 +2031,8 @@ impl Repository {
             // A link introduced by this commit has no history to walk.
             // Prove it against the actual trees, including exact renames,
             // before paying to open and verify a repository-wide graph.
-            let new_link = if let Some((TreeMode::Symlink, target)) = entry
+            let new_link = if options.copies.is_none()
+                && let Some((TreeMode::Symlink, target)) = entry
                 && let [parent] = revision.parents.as_slice()
             {
                 let old = read_commit(&mut objects, *parent, &shallow)?;
@@ -2554,7 +2552,7 @@ impl Repository {
                 revisions.insert(commit, parent);
             }
         }
-        if !found_in_parents && options.contents.is_some() && !(use_worktree && in_index) {
+        if !found_in_parents && options.contents.is_some() && !in_index {
             return Err(Error::MissingPath {
                 path: path.to_vec(),
                 revision: rev_label.to_vec(),
