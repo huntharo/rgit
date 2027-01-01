@@ -67,6 +67,7 @@ struct Export<'a> {
     format: ArchiveFormat,
     options: ArchiveOptions,
     buffered: bool,
+    available_space: Option<u64>,
 }
 
 enum Pass<'a> {
@@ -107,6 +108,7 @@ impl Repository {
             format,
             options,
             buffered: true,
+            available_space: None,
         };
         self.stream_export(&export, &mut bytes)?;
         Ok(bytes.0)
@@ -129,6 +131,7 @@ impl Repository {
             format,
             options,
             buffered: false,
+            available_space: None,
         };
         self.stream_export(&export, output)
     }
@@ -149,6 +152,7 @@ impl Repository {
             format,
             options,
             buffered,
+            available_space,
         } = *export;
         validate_literal_paths(paths)?;
         // Preserve an explicit relative root in archive names, but validate
@@ -251,13 +255,18 @@ impl Repository {
             .map(|bytes| AttributeRules::new(&bytes, fold, true)),
             AttributeSource::Worktree(_) => None,
         };
+        let policy = crate::bomb_guard::BombGuardPolicy::for_repo(self)?;
+        let mut dag_guard = crate::bomb_guard::DagTracker::new(policy, "archive");
+        let live_budget =
+            crate::bomb_guard::LiveWriteBudget::new(policy, "archive", available_space);
+        let mut blob_sizes = std::collections::HashMap::<ObjectId, u64>::new();
+        let mut projected_bytes: u64 = 0;
+        let mut projected_saturated = false;
         let mut attribute_roots: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0, selection.all)];
         let mut zip_directories: Vec<(usize, Vec<u8>)> = Vec::new();
-        let mut visited = 0usize;
         while let Some((path, mode, id, depth, subtree)) = pending.pop() {
-            visited += 1;
-            if depth > 256 || visited > 1_000_000 {
+            if depth > 256 {
                 return Err(store_corrupt("Archive tree traversal limit exceeded"));
             }
             if !path.is_empty() {
@@ -337,8 +346,17 @@ impl Repository {
                             member(id, &directory, b'5', 0o755, b"", b"")?;
                         }
                     }
+                    let hash = self.object_hash();
+                    if !path.is_empty() {
+                        dag_guard.on_tree_edge(tree, id, hash, selection.all, &mut |oid| {
+                            read_kind(&mut objects, oid, ObjectKind::Tree)
+                        })?;
+                    }
                     let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
-                    for entry in decode_tree(&data, self.object_hash())?.into_iter().rev() {
+                    let entries = decode_tree(&data, hash)?;
+                    dag_guard.charge_entries(entries.len() as u64)?;
+                    crate::bomb_guard::try_reserve_entries(&mut pending, entries.len(), "archive")?;
+                    for entry in entries.into_iter().rev() {
                         let child = if path.is_empty() {
                             entry.name.to_vec()
                         } else {
@@ -378,9 +396,55 @@ impl Repository {
                         .unwrap_or(data))
                     };
                     let data = match (&mut prepared, subst) {
-                        (Prepared::Save(..), None) => continue,
+                        (Prepared::Save(..), None) => {
+                            if policy.enabled
+                                && (policy.write_byte_cap().is_some() || policy.check_free_space)
+                            {
+                                let size = match blob_sizes.get(&id) {
+                                    Some(&size) => size,
+                                    None => {
+                                        let (actual, size) = objects.header(id)?;
+                                        if actual != ObjectKind::Blob {
+                                            return Err(Error::UnexpectedKind {
+                                                expected: ObjectKind::Blob,
+                                                actual,
+                                            });
+                                        }
+                                        blob_sizes.insert(id, size);
+                                        size
+                                    }
+                                };
+                                let (next, ov) = projected_bytes.overflowing_add(size);
+                                if ov {
+                                    projected_bytes = u64::MAX;
+                                    projected_saturated = true;
+                                } else {
+                                    projected_bytes = next;
+                                }
+                                policy.check_write_budget(
+                                    "archive",
+                                    projected_bytes,
+                                    projected_saturated,
+                                    available_space,
+                                )?;
+                            }
+                            continue;
+                        }
                         (Prepared::Save(writer, total), Some(subst)) => {
                             let data = subst.expand(&convert()?)?;
+                            let (next, ov) = projected_bytes.overflowing_add(data.len() as u64);
+                            if ov {
+                                projected_bytes = u64::MAX;
+                                projected_saturated = true;
+                            } else {
+                                projected_bytes = next;
+                            }
+                            policy.check_write_budget(
+                                "archive",
+                                projected_bytes,
+                                projected_saturated,
+                                available_space,
+                            )?;
                             *total = total.saturating_add(data.len());
                             if buffered && *total > MAX_ARCHIVE {
                                 return Err(store_corrupt("Archive exceeds output limit"));
@@ -394,6 +458,7 @@ impl Repository {
                         (Prepared::Replay(reader), Some(_)) => read_substitution(*reader, &path)?,
                         (Prepared::Replay(_), None) => convert()?,
                     };
+                    live_budget.charge(data.len() as u64)?;
                     let permissions = if mode == TreeMode::Executable {
                         0o755
                     } else {
@@ -403,12 +468,44 @@ impl Repository {
                 }
                 TreeMode::Symlink => {
                     if checking {
+                        if policy.enabled
+                            && (policy.write_byte_cap().is_some() || policy.check_free_space)
+                        {
+                            let size = match blob_sizes.get(&id) {
+                                Some(&size) => size,
+                                None => {
+                                    let (actual, size) = objects.header(id)?;
+                                    if actual != ObjectKind::Blob {
+                                        return Err(Error::UnexpectedKind {
+                                            expected: ObjectKind::Blob,
+                                            actual,
+                                        });
+                                    }
+                                    blob_sizes.insert(id, size);
+                                    size
+                                }
+                            };
+                            let (next, ov) = projected_bytes.overflowing_add(size);
+                            if ov {
+                                projected_bytes = u64::MAX;
+                                projected_saturated = true;
+                            } else {
+                                projected_bytes = next;
+                            }
+                            policy.check_write_budget(
+                                "archive",
+                                projected_bytes,
+                                projected_saturated,
+                                available_space,
+                            )?;
+                        }
                         continue;
                     }
                     let target = read_kind(&mut objects, id, ObjectKind::Blob)?;
                     if target.is_empty() || target.contains(&0) {
                         return Err(store_corrupt("Invalid archived symlink target"));
                     }
+                    live_budget.charge(target.len() as u64)?;
                     member(id, &name, b'2', 0o777, &target, b"")?;
                 }
                 TreeMode::Gitlink => {
@@ -472,6 +569,12 @@ impl Repository {
             Ok(digest)
         };
         let baseline = snapshot()?;
+        let policy = crate::bomb_guard::BombGuardPolicy::for_repo(self)?;
+        let available_space = if policy.enforces_free_space() {
+            dir.available_space()?
+        } else {
+            None
+        };
         let export = Export {
             id: self.resolve(revision)?,
             prefix,
@@ -479,6 +582,7 @@ impl Repository {
             format,
             options,
             buffered: false,
+            available_space,
         };
         let temp = std::cell::OnceCell::new();
         let mut substitutions = Spool::new(&temp);

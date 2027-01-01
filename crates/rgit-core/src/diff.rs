@@ -1141,7 +1141,14 @@ impl Repository {
                             objects.expect_long_walk();
                         }
                         let cache = CacheTree::for_index(&view, hash)?;
-                        let result = head_view(&mut objects, root, hash, &view, Some(&cache))?;
+                        let result = head_view(
+                            &mut objects,
+                            root,
+                            hash,
+                            &view,
+                            Some(&cache),
+                            crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                        )?;
                         tree_objects = Some(objects);
                         result
                     }

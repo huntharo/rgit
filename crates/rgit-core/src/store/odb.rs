@@ -6608,6 +6608,15 @@ impl Catalog {
             }
             self.recent.push_back(slot);
         }
+        // A MIDX header-only lookup (`with_crc = false`) leaves `slot.index`
+        // unloaded until the first full read. Load the pack's `.idx` when one
+        // exists so `Pack::open_indexed` checks the `.idx` trailer instead of
+        // scanning and hashing the entire packfile on a routine header preflight.
+        if self.slots.get(slot).is_some_and(|s| {
+            s.pack.is_none() && s.has_index && s.index.is_none() && s.point.is_none()
+        }) {
+            let _ = self.index(slot)?;
+        }
         let slot = self
             .slots
             .get_mut(slot)

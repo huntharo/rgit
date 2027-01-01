@@ -407,6 +407,10 @@ impl Dir {
         let (volume, index) = self.held.identity()?;
         Ok(FileId { volume, index })
     }
+
+    pub(crate) fn available_space(&self) -> Result<Option<u64>, Error> {
+        Ok(Some(self.held.available_space()?))
+    }
 }
 
 pub(crate) fn delete_lock(file: &File) -> Result<(), Error> {

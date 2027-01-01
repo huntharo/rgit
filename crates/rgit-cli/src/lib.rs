@@ -102,6 +102,7 @@ fn stdout_result<T>(result: std::result::Result<T, rgit_core::Error>) -> Result<
     name = "rgit",
     version,
     about = "An experimental rewrite of Git using Rust.",
+    after_help = "Bomb-guard global options (default ON; overrides are UNSAFE on untrusted repos):\n  --bomb-guard-max-entries=<n>       Raise/lower logical tree-entry cap (default 4000000)\n  --bomb-guard-max-write-bytes=<sz>  Raise/lower projected write-byte cap (default 32G)\n  --unsafe-disable-bomb-guard        UNSAFE: disable entry, write-size, and free-space guards",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -1976,8 +1977,39 @@ pub fn initialize_umask() {
     STARTUP_UMASK.get_or_init(rgit_core::environment::capture_startup_umask);
 }
 
+static REAL_BINARY_PROCESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn install_process_memory_backstop_if_binary(
+    directory: &Path,
+    overrides: &[OsString],
+    pre_repo: &[rgit_core::store::config::Entry],
+    env_command: &[rgit_core::store::config::Entry],
+) -> Result<()> {
+    if !REAL_BINARY_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mut policy = rgit_core::BombGuardPolicy::default();
+    policy.apply_entries(pre_repo)?;
+    if let Ok(repo) = Repository::discover_history(directory) {
+        policy = rgit_core::BombGuardPolicy::for_repo(&repo)?;
+    } else {
+        policy.apply_entries(env_command)?;
+        for pair in overrides {
+            if let Some(limit) =
+                rgit_core::bomb_guard::parse_memory_limit_override(pair.as_encoded_bytes())?
+            {
+                policy.memory_limit = Some(limit);
+            }
+        }
+    }
+    let _ = rgit_core::apply_process_memory_backstop(policy.memory_limit)?;
+    Ok(())
+}
+
 /// Run the executable with native process arguments and streams.
 pub fn run_cli() -> ExitCode {
+    REAL_BINARY_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
     ExitCode::from(execute(
         Path::new("."),
         std::env::args_os(),
@@ -2578,6 +2610,13 @@ fn dispatch_args(
                             options.directory = dunce::canonicalize(cwd.join(&options.directory))?
                                 .into_boxed_path();
                         }
+                        let initial_bomb_guard = if let Some(initial) = settings.as_deref()
+                            && options.directory.as_ref() == start
+                        {
+                            Some(extract_external_bomb_guard(initial))
+                        } else {
+                            None
+                        };
                         if let Some(initial) = settings.take()
                             && options.config_overrides.is_empty()
                             && options.directory.as_ref() == start
@@ -2590,7 +2629,7 @@ fn dispatch_args(
                             )?;
                         }
                         diff_args.path_separator = sep;
-                        return run_fast_diff(options, diff_args, out);
+                        return run_fast_diff(options, diff_args, out, initial_bomb_guard);
                     }
                 }
             } else {
@@ -2618,12 +2657,15 @@ fn dispatch_args(
                 run(cli, out, &mut runner::Stderr, None)
             });
         }
-        let initial_fsync = if let Some(initial) = settings.as_deref()
+        let (initial_fsync, initial_bomb_guard) = if let Some(initial) = settings.as_deref()
             && cli.options.directory.as_ref() == start
         {
-            Some(extract_external_fsync(initial))
+            (
+                Some(extract_external_fsync(initial)),
+                Some(extract_external_bomb_guard(initial)),
+            )
         } else {
-            None
+            (None, None)
         };
         if !matches!(
             subcommand.as_str(),
@@ -2666,7 +2708,7 @@ fn dispatch_args(
             _ => {}
         }
         let Command::External(args) = &cli.command else {
-            return run_with_pager(cli, &subcommand, out, initial_fsync);
+            return run_with_pager(cli, &subcommand, out, initial_fsync, initial_bomb_guard);
         };
         let (name, rest) = args.split_first().ok_or("missing external command")?;
         let key = os_bytes(name)?;
@@ -2804,6 +2846,28 @@ fn dispatch_args(
     }
 }
 
+fn extract_external_bomb_guard(
+    settings: &[rgit_core::store::config_stack::Setting],
+) -> (
+    Vec<rgit_core::store::config::Entry>,
+    Vec<rgit_core::store::config::Entry>,
+) {
+    use rgit_core::store::config_stack::Scope;
+    let mut pre_repo = Vec::new();
+    let mut env_command = Vec::new();
+    for setting in settings {
+        if !rgit_core::is_bomb_guard_config_entry(&setting.entry) {
+            continue;
+        }
+        match setting.scope {
+            Scope::System | Scope::Global => pre_repo.push(setting.entry.clone()),
+            Scope::Command => env_command.push(setting.entry.clone()),
+            Scope::Local | Scope::Worktree => {}
+        }
+    }
+    (pre_repo, env_command)
+}
+
 fn extract_external_fsync(
     settings: &[rgit_core::store::config_stack::Setting],
 ) -> (
@@ -2841,8 +2905,19 @@ fn run_fast_diff(
     options: CliOptions,
     args: Box<diff_cli::FastDiffArgs>,
     out: &mut impl Write,
+    initial_bomb_guard: Option<(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+    )>,
 ) -> Result<u8> {
     let directory = options.directory.to_path_buf();
+    let (bg_pre_repo, bg_env_command) = match initial_bomb_guard {
+        Some(pair) => pair,
+        None => {
+            let loaded = rgit_core::store::config_stack::load(&directory, None, None, true, &[])?;
+            extract_external_bomb_guard(&loaded)
+        }
+    };
     let run_it = |out: &mut dyn Write| -> Result<u8> {
         let mut out_wrap = out;
         struct Restore(rgit_core::pathspec::Defaults, bool);
@@ -2862,29 +2937,42 @@ fn run_fast_diff(
         let overrides = options.config_overrides.clone();
         let dir_for_promisor = directory.clone();
         let overrides_for_promisor = overrides.clone();
-        let invoke = || {
-            transport::with_promisor_options(
-                move || {
-                    transport_options(&dir_for_promisor, Some(&overrides_for_promisor))
-                        .map_err(|error| std::io::Error::other(error.to_string()).into())
-                },
-                || {
-                    let overrides_launcher = overrides.clone();
-                    rgit_core::filter::with_launcher(
-                        directory.clone(),
-                        overrides.clone(),
-                        external_git::FilterLauncher {
-                            overrides: overrides_launcher,
+        let invoke = || -> Result<u8> {
+            rgit_core::with_external_bomb_guard_config(
+                bg_pre_repo.clone(),
+                bg_env_command.clone(),
+                || -> Result<u8> {
+                    install_process_memory_backstop_if_binary(
+                        &directory,
+                        &overrides,
+                        &bg_pre_repo,
+                        &bg_env_command,
+                    )?;
+                    transport::with_promisor_options(
+                        move || {
+                            transport_options(&dir_for_promisor, Some(&overrides_for_promisor))
+                                .map_err(|error| std::io::Error::other(error.to_string()).into())
                         },
                         || {
-                            rgit_core::fsmonitor::with_hook(
+                            let overrides_launcher = overrides.clone();
+                            rgit_core::filter::with_launcher(
                                 directory.clone(),
                                 overrides.clone(),
-                                external_git::FsmonitorHook,
+                                external_git::FilterLauncher {
+                                    overrides: overrides_launcher,
+                                },
                                 || {
-                                    let code = args.run(&directory, &overrides, &mut out_wrap)?;
-                                    out_wrap.flush()?;
-                                    Ok(code)
+                                    rgit_core::fsmonitor::with_hook(
+                                        directory.clone(),
+                                        overrides.clone(),
+                                        external_git::FsmonitorHook,
+                                        || {
+                                            let code =
+                                                args.run(&directory, &overrides, &mut out_wrap)?;
+                                            out_wrap.flush()?;
+                                            Ok(code)
+                                        },
+                                    )
                                 },
                             )
                         },
@@ -2942,6 +3030,10 @@ fn run_with_pager(
         Vec<rgit_core::store::config::Entry>,
         bool,
     )>,
+    initial_bomb_guard: Option<(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+    )>,
 ) -> Result<u8> {
     use daily::DailyCommand;
     use history_cli::HistoryCommand;
@@ -2956,7 +3048,7 @@ fn run_with_pager(
     let mut err = crate::runner::Stderr;
     if cli.options.no_pager || name.is_empty() && !cli.options.paginate || !terminal::is_terminal()
     {
-        return run(cli, out, &mut err, initial_fsync);
+        return run_with_external(cli, out, &mut err, initial_fsync, initial_bomb_guard);
     }
     let directory = cli.options.directory.to_path_buf();
     let Some(mut pager) = external_git::pager(
@@ -2967,10 +3059,10 @@ fn run_with_pager(
         &cli.options.config_overrides,
     )?
     else {
-        return run(cli, out, &mut err, initial_fsync);
+        return run_with_external(cli, out, &mut err, initial_fsync, initial_bomb_guard);
     };
     let result = if let Some(mut input) = pager.stdin.take() {
-        run(cli, &mut input, &mut err, initial_fsync)
+        run_with_external(cli, &mut input, &mut err, initial_fsync, initial_bomb_guard)
     } else {
         Err(io::Error::other("pager input unavailable").into())
     };
@@ -2983,6 +3075,19 @@ fn run_with_pager(
 
 fn run(
     cli: Cli,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    initial_fsync: Option<(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+        bool,
+    )>,
+) -> Result<u8> {
+    run_with_external(cli, out, err, initial_fsync, None)
+}
+
+fn run_with_external(
+    cli: Cli,
     mut out: &mut dyn Write,
     mut err: &mut dyn Write,
     initial_fsync: Option<(
@@ -2990,23 +3095,34 @@ fn run(
         Vec<rgit_core::store::config::Entry>,
         bool,
     )>,
+    initial_bomb_guard: Option<(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+    )>,
 ) -> Result<u8> {
     let is_config_cmd = matches!(cli.command, Command::Daily(daily::DailyCommand::Config(_)));
+    let loaded_external = if initial_fsync.is_none() || initial_bomb_guard.is_none() {
+        match rgit_core::store::config_stack::load(&cli.options.directory, None, None, true, &[]) {
+            Ok(loaded) => Some(loaded),
+            Err(_) if is_config_cmd => None,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
     let (pre_repo, env_command, has_conditional_include) = match initial_fsync {
         Some(triple) => triple,
-        None => {
-            match rgit_core::store::config_stack::load(
-                &cli.options.directory,
-                None,
-                None,
-                true,
-                &[],
-            ) {
-                Ok(loaded) => extract_external_fsync(&loaded),
-                Err(_) if is_config_cmd => (Vec::new(), Vec::new(), false),
-                Err(error) => return Err(error.into()),
-            }
-        }
+        None => match loaded_external.as_deref() {
+            Some(loaded) => extract_external_fsync(loaded),
+            None => (Vec::new(), Vec::new(), false),
+        },
+    };
+    let (bg_pre_repo, bg_env_command) = match initial_bomb_guard {
+        Some(pair) => pair,
+        None => match loaded_external.as_deref() {
+            Some(loaded) => extract_external_bomb_guard(loaded),
+            None => (Vec::new(), Vec::new()),
+        },
     };
     let base_policy =
         match rgit_core::FsyncPolicy::resolve_entries(pre_repo.iter().chain(env_command.iter())) {
@@ -3015,12 +3131,33 @@ fn run(
             Err(error) => return Err(error.into()),
         };
     let execute = || {
-        rgit_core::with_external_fsync_config_and_includes(
-            pre_repo,
-            env_command,
-            has_conditional_include,
-            base_policy,
-            || run_inner(cli, &mut out, &mut err),
+        let dir = cli.options.directory.to_path_buf();
+        let overrides = cli.options.config_overrides.clone();
+        rgit_core::with_external_bomb_guard_config(
+            bg_pre_repo.clone(),
+            bg_env_command.clone(),
+            || {
+                let apply_backstop = || {
+                    install_process_memory_backstop_if_binary(
+                        &dir,
+                        &overrides,
+                        &bg_pre_repo,
+                        &bg_env_command,
+                    )
+                };
+                if overrides.is_empty() {
+                    apply_backstop()?;
+                } else {
+                    rgit_core::with_config_overrides(&overrides, apply_backstop)??;
+                }
+                rgit_core::with_external_fsync_config_and_includes(
+                    pre_repo,
+                    env_command,
+                    has_conditional_include,
+                    base_policy,
+                    || run_inner(cli, &mut out, &mut err),
+                )
+            },
         )
     };
     if is_config_cmd {
