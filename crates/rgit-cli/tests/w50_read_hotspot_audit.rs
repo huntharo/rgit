@@ -407,9 +407,15 @@ fn count_scenario(hash: &str, seed: u64, large: bool) -> Result {
             global_commits.push(commit);
         }
     }
+    struct GraphFault {
+        kind: &'static str,
+        bytes: Vec<u8>,
+        edited_edge: Option<(usize, u32)>,
+        must_odb: bool,
+    }
     for path in &layers {
         let original = fs::read(path)?;
-        let mut faults: Vec<(&str, Vec<u8>, Option<(usize, u32)>, bool)> = Vec::new();
+        let mut faults = Vec::new();
         // Redirect first parents, which an unverified walk would follow.
         let oidl = chunk(&original, b"OIDL")?;
         let data = chunk(&original, b"CDAT")?;
@@ -434,30 +440,46 @@ fn count_scenario(hash: &str, seed: u64, large: bool) -> Result {
             }
             let new_parent = u32::from_be_bytes(bad[at..at + 4].try_into()?);
             let edited_oid = &original[oidl + row * width..oidl + (row + 1) * width];
-            let edited_commit = id_bytes
+            let edited_edge = id_bytes
                 .iter()
                 .position(|bytes| bytes == edited_oid)
                 .map(|commit| (commit, new_parent));
-            faults.push(("edge", bad, edited_commit, false));
+            faults.push(GraphFault {
+                kind: "edge",
+                bytes: bad,
+                edited_edge,
+                must_odb: false,
+            });
         }
         for _ in 0..3 {
             let mut bad = original.clone();
             let at = rng.below(bad.len());
             bad[at] ^= 1 << rng.below(8);
-            let checked_region = at < 8
+            let must_odb = at < 8
                 || base_range.as_ref().is_some_and(|range| range.contains(&at))
                 || (layers.len() > 1 && at >= trailer_start);
-            faults.push(("flip", bad, None, checked_region));
+            faults.push(GraphFault {
+                kind: "flip",
+                bytes: bad,
+                edited_edge: None,
+                must_odb,
+            });
         }
         for _ in 0..3 {
-            faults.push((
-                "cut",
-                original[..rng.below(original.len())].to_vec(),
-                None,
-                true,
-            ));
+            faults.push(GraphFault {
+                kind: "cut",
+                bytes: original[..rng.below(original.len())].to_vec(),
+                edited_edge: None,
+                must_odb: true,
+            });
         }
-        for (kind, bad, edited_edge, must_odb) in faults {
+        for GraphFault {
+            kind,
+            bytes: bad,
+            edited_edge,
+            must_odb,
+        } in faults
+        {
             overwrite(path, &bad)?;
             let verify = rgit(root, &["commit-graph", "verify"])?;
             assert!(
