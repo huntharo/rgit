@@ -127,6 +127,21 @@ struct PathProbe {
     limit: usize,
     hashes: u32,
     keys: Vec<PathKey>,
+    common_directory: Option<(u32, u32)>,
+}
+
+fn common_directory(paths: &[&[u8]]) -> Option<(u32, u32)> {
+    let [first, rest @ ..] = paths else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let end = first.iter().position(|&b| b == b'/')?;
+    let prefix = &first[..=end];
+    rest.iter()
+        .all(|path| path.starts_with(prefix))
+        .then(|| bloom_hashes(&first[..end]))
 }
 
 struct PathKey {
@@ -451,7 +466,20 @@ impl WalkLayer {
             return Ok(false);
         }
         let filter = self.raw.get(probe.filters + begin..probe.filters + end)?;
-        let misses = |key| bloom_misses(&filter, probe.hashes, key);
+        let misses = |key| {
+            #[cfg(debug_assertions)]
+            if active.is_some() {
+                crate::store::count_work(|work| work.active_bloom_probes += 1);
+            }
+            bloom_misses(&filter, probe.hashes, key)
+        };
+        // A miss for the shared directory excludes every subset in one
+        // probe. A hit still needs the individual active path checks.
+        if active.is_some_and(|indices| indices.len() > 1)
+            && probe.common_directory.is_some_and(misses)
+        {
+            return Ok(true);
+        }
         let absent = |key: &PathKey| misses(key.full) || key.directory.is_some_and(misses);
         Ok(match active {
             Some(indices) => indices
@@ -837,6 +865,7 @@ impl WalkGraph {
                     filters: b.start + 12,
                     limit: b.end,
                     hashes,
+                    common_directory: common_directory(paths),
                     keys: paths.iter().map(|path| PathKey::new(path)).collect(),
                 })
             }

@@ -2201,6 +2201,15 @@ impl Repository {
     }
 
     pub(crate) fn commit_ids(&self, revisions: &[&BStr]) -> Result<Vec<ObjectId>, Error> {
+        let db = self.inner.object_database()?;
+        self.commit_ids_with(revisions, &mut crate::store::odb::ReadSession::new(&db))
+    }
+
+    pub(crate) fn commit_ids_with<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
+        &self,
+        revisions: &[&BStr],
+        reader: &mut crate::store::odb::ReadSession<D>,
+    ) -> Result<Vec<ObjectId>, Error> {
         let refs = if revisions
             .iter()
             .all(|rev| rev.split(|&b| matches!(b, b'^' | b'~')).next() == Some(b"HEAD"))
@@ -2209,13 +2218,11 @@ impl Repository {
         } else {
             self.inner.lookup_view()?
         };
-        let db = self.inner.object_database()?;
-        let mut reader = crate::store::odb::ReadSession::new(&db);
         revisions
             .iter()
             .map(|revision| {
                 Ok(self
-                    .resolve_commit_with_refs(revision, &refs, &mut reader)?
+                    .resolve_commit_with_refs(revision, &refs, reader)?
                     .into())
             })
             .collect()

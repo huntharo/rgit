@@ -859,6 +859,14 @@ impl InspectionObjects {
         Ok(self.packed.peel(id.oid(), None)?)
     }
 
+    pub(crate) fn commit_ids(
+        &mut self,
+        repo: &Repository,
+        revisions: &[&crate::BStr],
+    ) -> Result<Vec<ObjectId>, Error> {
+        repo.commit_ids_with(revisions, &mut self.packed)
+    }
+
     pub(crate) fn head_commit(&mut self, repo: &Repository) -> Result<ObjectId, Error> {
         let refs = repo.inner.head_view()?;
         Ok(repo

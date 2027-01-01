@@ -13,6 +13,10 @@ use std::{io::Write, path::Path, process::Stdio};
 
 fn fixture(root: &Path, hash: &str, n: usize, merges: bool) -> Result<Repository> {
     git(root, &["init", "-qb", "main", "--object-format", hash])?;
+    fixture_with_stable(root, n, merges, 0)
+}
+
+fn fixture_with_stable(root: &Path, n: usize, merges: bool, stable: usize) -> Result<Repository> {
     let mut stream = Vec::new();
     for i in 1..=n {
         writeln!(
@@ -24,6 +28,9 @@ fn fixture(root: &Path, hash: &str, n: usize, merges: bool) -> Result<Repository
             writeln!(stream, "merge :1")?;
         }
         if i == 1 {
+            for f in 0..stable {
+                writeln!(stream, "M 100644 inline stable/sub/f{f}\ndata 1\ns")?;
+            }
             writeln!(
                 stream,
                 "M 100644 inline a/old\ndata 1\na\nM 100644 inline b/old\ndata 1\nb"
@@ -257,6 +264,75 @@ fn three_distinct_roots_are_read_once_in_one_database() -> Result {
             assert_eq!(io.tree_reads, 3, "{hash} {indexed} {io:?}");
             assert_eq!(hotpath_counters().odb_opens, 1, "{hash} {indexed}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn named_merge_opens_one_reftable_snapshot() -> Result {
+    use rgit_core::reftable::take_scan_io;
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(
+            root,
+            &[
+                "init",
+                "-qb",
+                "main",
+                "--ref-format=reftable",
+                "--object-format",
+                hash,
+            ],
+        )?;
+        git(root, &["commit", "--allow-empty", "-qm", "base"])?;
+        git(root, &["branch", "other"])?;
+        git(root, &["pack-refs", "--all"])?;
+        let repo = Repository::discover_history(root)?;
+        take_scan_io();
+        let id = repo.resolve(BStr::new(b"main"))?.to_string();
+        let one = take_scan_io();
+        assert!(one.opens > 0);
+        // Subtract ref lookups common to both calls (e.g. replace refs).
+        let hex = BStr::new(id.as_bytes());
+        repo.merge_tree(hex, hex, Some(hex))?;
+        let setup = take_scan_io();
+        let main = BStr::new(b"main");
+        repo.merge_tree(main, BStr::new(b"other"), Some(main))?;
+        let combined = take_scan_io();
+        assert_eq!(
+            combined.opens,
+            setup.opens + one.opens,
+            "{hash} {one:?} {setup:?} {combined:?}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn negative_directory_bloom_cost_is_independent_of_file_count() -> Result {
+    for files in [10, 100, 1000] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-qb", "main"])?;
+        let repo = fixture_with_stable(root, 100, false, files)?;
+        git(
+            root,
+            &["commit-graph", "write", "--reachable", "--changed-paths"],
+        )?;
+        reset_hotpath_counters();
+        let rows = repo.last_modified(&LastModifiedOptions {
+            recursive: true,
+            paths: vec![b"stable/".to_vec()],
+            ..Default::default()
+        })?;
+        assert_eq!(rows.len(), files);
+        let work = hotpath_counters();
+        assert!(
+            (99..=112).contains(&work.active_bloom_probes),
+            "{files} {work:?}"
+        );
     }
     Ok(())
 }

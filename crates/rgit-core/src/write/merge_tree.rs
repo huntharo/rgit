@@ -423,9 +423,8 @@ impl Repository {
                 if let Some(ids) = self.resolve_hex_commits_with(revs, objects)? {
                     Ok(ids)
                 } else {
-                    revs.iter()
-                        .map(|rev| self.inspection_commit(rev, objects))
-                        .collect()
+                    // Resolve every named operand against the same ref snapshot.
+                    objects.commit_ids(self, revs)
                 }
             };
         let (ours_id, theirs_id, bases) = match base {
