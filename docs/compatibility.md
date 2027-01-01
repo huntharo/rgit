@@ -6158,3 +6158,61 @@ parsed metadata or incurring full-object RAM spikes:
   - Wire protocol advertisements and control sections (`wire::MAX_REFS =
     1,000,000`, `wire::MAX_CONTROL_BYTES = 128 MiB`) fail closed at
     `limit + 1` before allocating additional lines.
+
+## Wave 22 performance and interoperability notes (PWR-1303..PWR-1308)
+
+- **History, path-log, combined diff, topo, merge-base, and describe (`PWR-1303`, `PWR-1304`)**:
+  - Commit-graph lookups use parallel suffix promotion, OIDL interpolation
+    search, and a bounded CDAT cache without changing commit-graph checksum or
+    generation validation rules.
+  - `describe --tags` defers lightweight graph tag loading until needed and
+    uses adaptive BitSet reachability lookups while preserving exact Git tag
+    selection and tie-breaking.
+  - Combined diffs share tree caches across work-stealing batches and batch
+    mixed revision ranges; `merge-tree`, `rev-list`, and path-filtered `log`
+    tighten unchanged-subtree checks while keeping bit-identical output across
+    SHA-1 and SHA-256.
+- **Worktree status, cached diff, `write-tree`, `sparse-checkout`, and `blame` (`PWR-1305`, `PWR-1306`)**:
+  - `status --no-ahead-behind` skips commit-graph divergence walks; default
+    `status` overlaps branch ahead/behind computation with worktree stat scans.
+  - `diff --cached` repairs partial cache-tree metadata in memory, reuses
+    cached diff objects, and targets attribute lookups to affected paths.
+  - `write-tree` binds cache-tree entries on a stack without redundant cold
+    checks and overlaps blob verification with tree construction.
+  - `sparse-checkout set` uses non-racy index stat verification on non-macOS
+    when no conversion, filter, or attributes rules apply, while retaining full
+    content and APFS generation verification on macOS and whenever conversion,
+    dirty, or racy files exist. Sparse-index collapse uses pack-aware parallel
+    tree lookups.
+  - `blame` prefetches blobs in parallel, bypasses zero-overlap hunks cleanly,
+    and uses lazy Bloom-filtered tree probes without altering line attribution.
+- **`fast-import`, `fast-export`, `repack`, MIDX bitmaps, `cat-file --batch-check`, and `count-objects` (`PWR-1307`)**:
+  - `fast-import` streams newly created objects directly into a single
+    quarantined packfile and publishes atomically via lock-then-rename (zero
+    loose objects; malformed or truncated streams leave refs and
+    `objects/pack` untouched).
+  - `fast-export --all` emits canonical deterministic mark and ref ordering
+    that re-imports to 100% bit-identical OIDs and refs across SHA-1 and
+    SHA-256.
+  - Verified single-pack and MIDX bitmap `pack-objects --stdout` bypass
+    double-buffering in `Spool` only after `records_end` and pack checksum
+    verification (`REQ-PERF-965`).
+  - `cat-file --batch-check` caches shared delta bases via a bounded LRU and
+    skips hex scanning when no promisor remotes are configured.
+  - `count-objects -v` single-reads `.idx` OID tables `<= 4 MiB` (when
+    `>= 32` loose objects exist) and parallelizes loose fanout scans (up to 4
+    threads on Unix).
+- **Files ref contention, `for-each-ref --count`, reftable, and clone RSS (`PWR-1308`)**:
+  - `files`-backend `update-ref` and `refs update` scope `.git/HEAD.lock` to
+    transactions touching `HEAD`, its symbolic target, an alias chain through
+    `HEAD`, or an `expected_head` guard (matching Git 2.56.1 and eliminating
+    spurious `HEAD.lock` contention while preserving ADR-0003 lock-then-rename
+    CAS and `core.filesRefLockTimeout`/`core.packedRefsTimeout`).
+  - `for-each-ref --count` short-circuits sorted `packed-refs` and loose ref
+    walks in exact byte order without duplicate `packed-refs` scans.
+  - `rev-list --all` without `--exclude` streams and deduplicates tip OIDs
+    without per-ref name allocation, and reftable streaming decode avoids
+    redundant copies.
+  - Fresh clone checkout bounds verified blob buffers to 4 MiB (streaming
+    blobs `> 4 MiB`), `SelfContainedValidator` uses compact hash-specialized
+    256-entry slabs, and plain `http://` skips initializing `rustls`/`ring`.

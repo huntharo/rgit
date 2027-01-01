@@ -1188,6 +1188,63 @@ impl BitmapFiles {
         Ok(Some(Self { pack, names }))
     }
 
+    /// Direct ordinal-space bitmap selection for an already-opened single
+    /// `LocalPack` (no negative roots), returning the unverified selection mask
+    /// so the caller can overlap `verify_selected_mask` with snapshot assembly.
+    pub(crate) fn select_single_pack_unverified(
+        &self,
+        db: &ObjectDatabase,
+        local: &super::pack::transfer::LocalPack,
+        positive: &[Oid],
+        omit_blobs: bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let pack_hash = local.pack_hash();
+        let bitmap_name = format!("pack-{}.bitmap", crate::ObjectId::from(pack_hash));
+        if self
+            .names
+            .binary_search_by(|n| n.as_slice().cmp(bitmap_name.as_bytes()))
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let Some(bytes) = read(&self.pack, bitmap_name.as_bytes())? else {
+            return Ok(None);
+        };
+        let index = local.index();
+        let count = index.object_count();
+        let order: Vec<usize> = index.by_offset().iter().map(|&r| r as usize).collect();
+        let bitmap = Bitmap::parse(pack_hash, &bytes, &order)?;
+        let mut included = Bits::new(count);
+        if !bitmap.add_roots_with(
+            db,
+            positive,
+            count,
+            |oid| index.row_of(oid),
+            &mut included,
+            omit_blobs,
+        )? {
+            return Ok(None);
+        }
+        let mut selected = vec![0u8; count];
+        for pos in included.positions() {
+            let expected = if bitmap.types[0].has(pos) {
+                ObjectKind::Commit
+            } else if bitmap.types[1].has(pos) {
+                ObjectKind::Tree
+            } else if bitmap.types[2].has(pos) {
+                ObjectKind::Blob
+            } else {
+                ObjectKind::Tag
+            };
+            let actual = local.kind_at(pos)?;
+            if actual != expected {
+                return Err(Error::UnexpectedKind { expected, actual });
+            }
+            selected[pos] = 2; // INCLUDED
+        }
+        Ok(Some(selected))
+    }
+
     pub(crate) fn query(
         self,
         db: &ObjectDatabase,
@@ -1214,6 +1271,7 @@ impl BitmapFiles {
                         .ok_or(Error::Malformed("MIDX bitmap without a reverse index"))?;
                     let bitmap = Bitmap::parse(id, &bytes, &order)?;
                     let mut indexed = true;
+                    let check_idx = matches!(query, Query::Pack { .. } | Query::Transfer);
                     for index in &midx.names {
                         let stem = index
                             .strip_prefix(b"pack-")
@@ -1222,7 +1280,7 @@ impl BitmapFiles {
                         let oid = super::oid_from_hex(kind, stem)?;
                         let name = [b"pack-".as_slice(), stem, b".pack"].concat();
                         check_pack_trailer(&pack, &name, oid)?;
-                        if matches!(query, Query::Pack { .. } | Query::Transfer) {
+                        if check_idx {
                             indexed &= pack.lstat(index)?.is_some();
                         }
                     }

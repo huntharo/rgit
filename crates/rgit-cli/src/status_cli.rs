@@ -296,6 +296,7 @@ pub(crate) fn run_selected(
         untracked,
         ignored,
         branch: branch || format == Format::Long,
+        no_ahead_behind: !ahead_behind,
         rename_threshold,
         ignore_submodules: changes
             .ignore_submodules

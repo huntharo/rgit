@@ -180,7 +180,8 @@ pub(super) fn transfer(
                 "cloned pack index name",
             ))));
         }
-        let validator = super::quarantine::SelfContainedValidator::new(validation.filter, false);
+        let validator =
+            super::quarantine::SelfContainedValidator::new(hash, validation.filter, false);
         let gitmodules = Mutex::new(std::collections::BTreeSet::new());
         let fsck_count = std::sync::atomic::AtomicUsize::new(0);
         let boundaries = validation.boundaries;

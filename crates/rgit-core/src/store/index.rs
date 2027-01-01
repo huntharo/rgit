@@ -217,7 +217,7 @@ pub(crate) fn verify_checksum(data: &[u8], hash: HashKind) -> Result<(), Error> 
 
 fn checkpoint_step(len: usize) -> usize {
     // At most 64 states, even for multi-gigabyte images.
-    len.div_ceil(64).max(256 * 1024)
+    len.div_ceil(64).max(128 * 1024)
 }
 
 fn fork_checksum(state: &Checksum) -> Checksum {
@@ -228,7 +228,8 @@ fn fork_checksum(state: &Checksum) -> Checksum {
 }
 
 fn verified_prefixes(data: &[u8], hash: HashKind) -> Result<Vec<Checksum>, Error> {
-    if data.len() < PARALLEL_CHECKSUM {
+    const CHECKPOINT_MIN: usize = 128 * 1024;
+    if data.len() < CHECKPOINT_MIN {
         verify_checksum(data, hash)?;
         return Ok(Vec::new());
     }
@@ -611,7 +612,92 @@ impl IndexView {
         )))
     }
 
+    /// Open `.git/index` through `git` and decode a sparse index directly into
+    /// a visible-only [`IndexView`] when every `0o040000` sparse directory row
+    /// is stage-0, skip-worktree, and absent on disk — avoiding the owned
+    /// `StoredEntry` decode and v3 re-encode round-trip. Returns `Ok(None)` if
+    /// missing, non-regular, not sparse, split, or if any sparse directory
+    /// exists on disk.
+    pub(crate) fn read_sparse_visible_at(
+        git: &Anchor,
+        hash: HashKind,
+        wt: &Anchor,
+    ) -> Result<Option<Self>, Error> {
+        use std::io::Read;
+        let crate::fsx::OpenRegular::File(mut file, meta) = git.open_regular(b"index")? else {
+            return Ok(None);
+        };
+        let Ok(len) = usize::try_from(meta.len) else {
+            return Ok(None);
+        };
+        if len > 512 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let modified = if meta.mtime.0 >= 0 {
+            SystemTime::UNIX_EPOCH + std::time::Duration::new(meta.mtime.0 as u64, meta.mtime.1)
+        } else {
+            file.metadata()?.modified()?
+        };
+        let mut data = Vec::with_capacity(len);
+        file.read_to_end(&mut data)?;
+        Self::read_sparse_visible(data, hash, modified, wt)
+    }
+
+    pub(crate) fn read_sparse_visible(
+        data: Vec<u8>,
+        hash: HashKind,
+        modified: SystemTime,
+        wt: &Anchor,
+    ) -> Result<Option<Self>, Error> {
+        verify_checksum(&data, hash)?;
+        let mut parts = Self::decode_parts_raw(&data, hash, usize::MAX)?;
+        if !parts.sparse || parts.split {
+            return Ok(None);
+        }
+        let width = hash.byte_len();
+        let mut collapsed = false;
+        let mut dirs = crate::status::DirCache::new(wt);
+        for &row in &parts.rows {
+            if word(&data, row.record as usize + 24) != SPARSE_DIRECTORY {
+                continue;
+            }
+            let path = parts.path(&data, row);
+            let Some(dir) = path.strip_suffix(b"/") else {
+                return Ok(None);
+            };
+            let flags = halfword(&data, row.record as usize + STAT_LEN + width);
+            let stage = (flags >> 12) & 0x3;
+            let skip_worktree = flags & EXTENDED != 0
+                && halfword(&data, row.record as usize + STAT_LEN + width + 2) & SKIP_WORKTREE != 0;
+            if !skip_worktree || stage != 0 || !matches!(dirs.lstat(dir), Ok(None)) {
+                return Ok(None);
+            }
+            collapsed = true;
+        }
+        if !collapsed {
+            return Ok(None);
+        }
+        parts
+            .rows
+            .retain(|row| word(&data, row.record as usize + 24) != SPARSE_DIRECTORY);
+        parts.validate(&data, hash)?;
+        let mut view = parts.view(Arc::new(data), hash, modified, None);
+        view.extensions = (0, 0);
+        if let Some(token) = &mut view.fsmonitor {
+            token.forget_entry_flags();
+        }
+        Ok(Some(view))
+    }
+
     fn decode_parts(data: &[u8], hash: HashKind, budget: usize) -> Result<Parts, Error> {
+        let parts = Self::decode_parts_raw(data, hash, budget)?;
+        if !parts.split {
+            parts.validate(data, hash)?;
+        }
+        Ok(parts)
+    }
+
+    fn decode_parts_raw(data: &[u8], hash: HashKind, budget: usize) -> Result<Parts, Error> {
         let width = hash.byte_len();
         let end = data
             .len()
@@ -760,10 +846,8 @@ impl IndexView {
             v4_paths,
             extensions,
             sparse: sparse_rows || split,
+            split,
         };
-        if !split {
-            parts.validate(data, hash)?;
-        }
         Ok(parts)
     }
 
@@ -1084,6 +1168,7 @@ struct Parts {
     v4_paths: Vec<u8>,
     extensions: (usize, usize),
     sparse: bool,
+    split: bool,
 }
 
 impl Parts {

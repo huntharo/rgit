@@ -128,20 +128,28 @@ struct PackRoots {
 type PathGroups = BTreeMap<Oid, (u32, u32)>;
 
 fn emit_chunks(
-    mut stream: PackStream<impl Write>,
+    output: impl Write,
+    hash: HashKind,
+    count: usize,
     chunks: Vec<Vec<u8>>,
     records_end: u64,
 ) -> Result<Option<EncodedPack>, Error> {
     let mut end = 12u64;
-    for chunk in chunks {
+    for chunk in &chunks {
         end = end
             .checked_add(chunk.len() as u64)
             .filter(|&n| n <= records_end)
             .ok_or(store::Error::Limit("pack size"))?;
+    }
+    let mut buffered = io::BufWriter::with_capacity(256 * 1024, output);
+    let mut stream = PackStream::start(&mut buffered, hash, count)?;
+    for chunk in chunks {
         stream.write_all(&chunk)?;
     }
+    let id = stream.finish()?.into();
+    buffered.flush()?;
     Ok(Some(EncodedPack {
-        id: stream.finish()?.into(),
+        id,
         data: Vec::new(),
         index: Vec::new(),
         mtimes: None,
@@ -153,6 +161,8 @@ enum Selection {
     Chunks(usize, Vec<Vec<u8>>),
     Ids(BTreeSet<Oid>, PathGroups),
     Indexed(Box<LocalPack>, Vec<u8>),
+    /// Single-pack bitmap selection awaiting parallel verification + snapshot assembly.
+    IndexedUnverified(Box<LocalPack>, Vec<u8>),
     SparseRange(PackRoots, Box<store::commit_graph::WalkGraph>),
 }
 
@@ -341,30 +351,107 @@ impl Repository {
         }
         let mut counts = ObjectCounts::default();
         let mut loose_ids = HashSet::new();
+        let mut prefix_dirs = Vec::new();
+        let mut has_pack = false;
         for (prefix, kind) in objects.read_dir_types(b"")? {
+            if kind == Kind::Dir && prefix == b"pack" {
+                has_pack = true;
+                continue;
+            }
             if kind != Kind::Dir || prefix.len() != 2 || !prefix.iter().copied().all(lower_hex) {
                 continue;
             }
-            let dir = objects.sub(&prefix)?;
-            for (suffix, kind) in dir.read_dir_types(b"")? {
-                let Some(meta) = dir.lstat(&suffix)? else {
-                    continue;
-                };
-                if matches!(kind, Kind::File { .. })
-                    && suffix.len() == hash.byte_len() * 2 - 2
-                    && suffix.iter().copied().all(lower_hex)
-                {
-                    counts.loose += 1;
-                    counts.loose_bytes += meta.disk_bytes;
-                    if verbose {
-                        loose_ids.insert(ObjectId::from_hex(&[&prefix[..], &suffix].concat())?);
+            prefix_dirs.push(prefix);
+        }
+        let suffix_len = hash.byte_len() * 2 - 2;
+        let scan_chunk = |prefixes: &[Vec<u8>]| -> Result<(ObjectCounts, Vec<ObjectId>), Error> {
+            let mut local = ObjectCounts::default();
+            let mut ids = Vec::new();
+            let mut hex = [0u8; 64];
+            for prefix in prefixes {
+                let dir = objects.sub(prefix)?;
+                for (suffix, kind) in dir.read_dir_types(b"")? {
+                    let Some(meta) = dir.lstat(&suffix)? else {
+                        continue;
+                    };
+                    if matches!(kind, Kind::File { .. })
+                        && suffix.len() == suffix_len
+                        && suffix.iter().copied().all(lower_hex)
+                    {
+                        local.loose += 1;
+                        local.loose_bytes += meta.disk_bytes;
+                        if verbose {
+                            hex[..2].copy_from_slice(prefix);
+                            hex[2..2 + suffix_len].copy_from_slice(&suffix);
+                            if let Some(id) =
+                                crate::plumbing::parse_exact_oid(hash, &hex[..2 + suffix_len])
+                            {
+                                ids.push(id);
+                            } else {
+                                ids.push(ObjectId::from_hex(&hex[..2 + suffix_len])?);
+                            }
+                        }
+                    } else if verbose {
+                        garbage(&mut local, prefix, &suffix, meta.len);
                     }
-                } else if verbose {
-                    garbage(&mut counts, &prefix, &suffix, meta.len);
                 }
             }
+            Ok((local, ids))
+        };
+        #[cfg(unix)]
+        let workers = if prefix_dirs.len() >= 32 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(4))
+                .min(prefix_dirs.len() / 8)
+        } else {
+            1
+        };
+        #[cfg(not(unix))]
+        let workers = 1;
+        if workers >= 2 {
+            prefix_dirs.sort_unstable();
+            let chunk_len = prefix_dirs.len().div_ceil(workers);
+            let io_scope = crate::fsx::current_io_scope();
+            let mut chunks = prefix_dirs.chunks(chunk_len);
+            let first = chunks.next().unwrap_or(&[]);
+            let parts: Vec<Result<(ObjectCounts, Vec<ObjectId>), Error>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+                    for slice in chunks {
+                        let io = io_scope.clone();
+                        let scan = &scan_chunk;
+                        handles.push(scope.spawn(move || {
+                            let _guard = crate::fsx::enter_io_scope(io);
+                            scan(slice)
+                        }));
+                    }
+                    let mut out = Vec::with_capacity(workers);
+                    out.push(scan_chunk(first));
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(res) => out.push(res),
+                            Err(_) => {
+                                out.push(Err(store::Error::Malformed("count worker failed").into()))
+                            }
+                        }
+                    }
+                    out
+                });
+            for part in parts {
+                let (local, ids) = part?;
+                counts.loose += local.loose;
+                counts.loose_bytes += local.loose_bytes;
+                counts.garbage += local.garbage;
+                counts.garbage_bytes += local.garbage_bytes;
+                counts.garbage_paths.extend(local.garbage_paths);
+                loose_ids.extend(ids);
+            }
+        } else {
+            let (local, ids) = scan_chunk(&prefix_dirs)?;
+            counts = local;
+            loose_ids.extend(ids);
         }
-        if verbose && objects.lstat(b"pack")?.is_some() {
+        if verbose && has_pack {
             count_packs(&objects, hash, &mut counts, &mut loose_ids)?;
         }
         Ok(counts)
@@ -734,7 +821,15 @@ impl Repository {
     ) -> Result<EncodedPack, Error> {
         let mut data = Vec::new();
         let mut pack = self
-            .encode_pack(input, options, false, &mut data, MAX_BUFFERED_PACK, true)?
+            .encode_pack(
+                input,
+                options,
+                false,
+                &mut data,
+                None,
+                MAX_BUFFERED_PACK,
+                true,
+            )?
             .ok_or(store::Error::Malformed("missing output pack"))?;
         pack.data = data;
         Ok(pack)
@@ -758,6 +853,7 @@ impl Repository {
                 options,
                 non_empty,
                 &mut file.writer,
+                None,
                 MAX_STREAM_PACK,
                 true,
             )?
@@ -770,27 +866,35 @@ impl Repository {
         } else {
             // REQ-PERF-965: no bytes of a failed source verification may
             // escape to a caller, including when a later pack is corrupt.
+            // Pre-verified complete outputs (`Chunks` / `verify_and_build_snapshot`)
+            // check `records_end` before touching `direct_out` and bypass `Spool`.
             let temp = std::cell::OnceCell::new();
             let mut stream = Spool::with_memory_limit(&temp, 24 * 1024 * 1024);
+            let mut wrote_direct = false;
             self.encode_pack(
                 input,
                 options,
                 non_empty,
                 &mut stream,
+                Some((output, &mut wrote_direct)),
                 MAX_STREAM_PACK,
                 false,
             )?;
-            stream.finish(output)?;
+            if !wrote_direct {
+                stream.finish(output)?;
+            }
             Ok(None)
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_pack(
         &self,
         input: impl Read,
         options: PackOptions,
         non_empty: bool,
         output: &mut dyn Write,
+        direct_out: Option<(&mut dyn Write, &mut bool)>,
         limit: u64,
         build_index: bool,
     ) -> Result<Option<EncodedPack>, Error> {
@@ -856,20 +960,47 @@ impl Repository {
                     if count == 0 && non_empty {
                         return Ok(None);
                     }
-                    return emit_chunks(
-                        PackStream::start(output, self.object_hash(), count)?,
-                        chunks,
-                        records_end,
-                    );
+                    if let Some((direct, wrote_direct)) = direct_out {
+                        let res =
+                            emit_chunks(direct, self.object_hash(), count, chunks, records_end)?;
+                        *wrote_direct = true;
+                        return Ok(res);
+                    }
+                    return emit_chunks(output, self.object_hash(), count, chunks, records_end);
                 }
                 Selection::Ids(ids, listed) => {
                     groups = listed;
                     (ids, None)
                 }
-                Selection::Indexed(pack, selected) => {
+                Selection::IndexedUnverified(pack, selected) => {
                     let count = LocalPack::selected_count(&selected);
                     if count == 0 && non_empty {
+                        pack.verify_selected_mask(&selected)?;
                         return Ok(None);
+                    }
+                    if !build_index && options.depth.is_none() && options.window.is_none() {
+                        if let Some((packet, id)) = pack.verify_and_build_snapshot(
+                            &selected,
+                            options.delta_base_offset,
+                            records_end,
+                        )? {
+                            if let Some((direct, wrote_direct)) = direct_out {
+                                direct.write_all(&packet)?;
+                                direct.flush()?;
+                                *wrote_direct = true;
+                            } else {
+                                output.write_all(&packet)?;
+                            }
+                            return Ok(Some(EncodedPack {
+                                id: id.into(),
+                                data: Vec::new(),
+                                index: Vec::new(),
+                                mtimes: None,
+                                reverse: None,
+                            }));
+                        }
+                    } else {
+                        pack.verify_selected_mask(&selected)?;
                     }
                     let reverse = match options.write_rev_index {
                         Some(value) => value,
@@ -877,10 +1008,86 @@ impl Repository {
                     };
                     let mut stream = PackStream::start(output, self.object_hash(), count)?;
                     if !build_index
-                        && !options.delta_base_offset
                         && options.depth.is_none()
                         && options.window.is_none()
-                        && pack.stream_snapshot(&selected, &mut stream, records_end)?
+                        && pack.stream_snapshot(
+                            &selected,
+                            options.delta_base_offset,
+                            &mut stream,
+                            records_end,
+                        )?
+                    {
+                        return Ok(Some(EncodedPack {
+                            id: stream.finish()?.into(),
+                            data: Vec::new(),
+                            index: Vec::new(),
+                            mtimes: None,
+                            reverse: None,
+                        }));
+                    }
+                    let mut writer =
+                        PackWriter::new(stream, records_end).with_compression(compression);
+                    if !options.delta_base_offset {
+                        writer = writer.without_deltas();
+                    }
+                    let result = pack.emit(
+                        &selected,
+                        writer.with_limits(options.depth, options.window),
+                        options.offset_limit,
+                        reverse,
+                        build_index,
+                    )?;
+                    return Ok(Some(EncodedPack {
+                        id: result.hash.into(),
+                        data: Vec::new(),
+                        index: result.index,
+                        mtimes: None,
+                        reverse: result.reverse,
+                    }));
+                }
+                Selection::Indexed(pack, selected) => {
+                    let count = LocalPack::selected_count(&selected);
+                    if count == 0 && non_empty {
+                        return Ok(None);
+                    }
+                    if !build_index
+                        && options.depth.is_none()
+                        && options.window.is_none()
+                        && let Some((packet, id)) = pack.build_snapshot_packet(
+                            &selected,
+                            options.delta_base_offset,
+                            records_end,
+                        )?
+                    {
+                        if let Some((direct, wrote_direct)) = direct_out {
+                            direct.write_all(&packet)?;
+                            direct.flush()?;
+                            *wrote_direct = true;
+                        } else {
+                            output.write_all(&packet)?;
+                        }
+                        return Ok(Some(EncodedPack {
+                            id: id.into(),
+                            data: Vec::new(),
+                            index: Vec::new(),
+                            mtimes: None,
+                            reverse: None,
+                        }));
+                    }
+                    let reverse = match options.write_rev_index {
+                        Some(value) => value,
+                        None => write_rev_index_configured(Some(self))?,
+                    };
+                    let mut stream = PackStream::start(output, self.object_hash(), count)?;
+                    if !build_index
+                        && options.depth.is_none()
+                        && options.window.is_none()
+                        && pack.stream_snapshot(
+                            &selected,
+                            options.delta_base_offset,
+                            &mut stream,
+                            records_end,
+                        )?
                     {
                         return Ok(Some(EncodedPack {
                             id: stream.finish()?.into(),
@@ -930,6 +1137,7 @@ impl Repository {
                         }
                         Selection::Chunks(..)
                         | Selection::Indexed(..)
+                        | Selection::IndexedUnverified(..)
                         | Selection::SparseRange(..) => {
                             return Err(store::Error::Malformed("unexpected pack selection").into());
                         }
@@ -985,15 +1193,20 @@ impl Repository {
         if non_empty && ids.is_empty() {
             return Ok(None);
         }
-        let stream = PackStream::start(output, self.object_hash(), ids.len())?;
         // Stdout needs neither a new index nor per-object output positions.
         // Join whole verified packs only when every object appears once
         // and no option requires changing the delta plan.
         if can_join_packs
             && let Some(chunks) = read.complete_pack_chunks(&ids, options.delta_base_offset)?
         {
-            return emit_chunks(stream, chunks, records_end);
+            if let Some((direct, wrote_direct)) = direct_out {
+                let res = emit_chunks(direct, self.object_hash(), ids.len(), chunks, records_end)?;
+                *wrote_direct = true;
+                return Ok(res);
+            }
+            return emit_chunks(output, self.object_hash(), ids.len(), chunks, records_end);
         }
+        let stream = PackStream::start(output, self.object_hash(), ids.len())?;
         let mut writer = PackWriter::new(stream, records_end).with_compression(compression);
         if options.delta_islands {
             // A full record is independent of every other island. Do not
@@ -1248,10 +1461,56 @@ impl Repository {
                 None
             };
             let hash = self.object_hash();
-            let has_bitmap = files.is_some();
-            let query = || {
-                let Some(files) = files else { return Ok(None) };
-                files.query(
+            // A negative range may take the sparse graph walk instead.
+            // Otherwise the physical index, record headers and pack digest
+            // are independent of bitmap traversal. Join before selecting.
+            let single = if can_index && roots.negative.is_empty() {
+                db.single_pack(MAX_STREAM_PACK)?
+            } else {
+                None
+            };
+            if let Some((file, index)) = single {
+                let pack = LocalPack::open_for_selection(file, index, hash)?;
+                if let Some(files) = files {
+                    if let Some(selected) = files.select_single_pack_unverified(
+                        &db,
+                        &pack,
+                        &roots.positive,
+                        omit_blobs,
+                    )? {
+                        return Ok(Selection::IndexedUnverified(pack, selected));
+                    }
+                    if let Some(answer) = files.query(
+                        &db,
+                        hash,
+                        &roots.positive,
+                        &roots.negative,
+                        store::bitmap::Query::Pack {
+                            omit_blobs,
+                            reuse_offsets: (can_join_packs && !options.include_tag)
+                                .then_some(options.delta_base_offset),
+                        },
+                    )? {
+                        match answer {
+                            store::bitmap::Answer::Chunks(count, chunks) => {
+                                return Ok(Selection::Chunks(count, chunks));
+                            }
+                            store::bitmap::Answer::Objects(objects) => {
+                                let selected = pack.bitmap_selection(objects)?;
+                                return Ok(Selection::Indexed(pack, selected));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let selected =
+                    pack.reachable(&roots.positive, &roots.negative, omit_blobs, |object| {
+                        links(self.object_hash(), object).map_err(boxed)
+                    })?;
+                return Ok(Selection::Indexed(pack, selected));
+            }
+            let answer = match files {
+                Some(files) => files.query(
                     &db,
                     hash,
                     &roots.positive,
@@ -1261,47 +1520,10 @@ impl Repository {
                         reuse_offsets: (can_join_packs && !options.include_tag)
                             .then_some(options.delta_base_offset),
                     },
-                )
+                )?,
+                None => None,
             };
-            // A negative range may take the sparse graph walk instead.
-            // Otherwise the physical index, record headers and pack digest
-            // are independent of bitmap traversal. Join before selecting.
-            let single = if can_index && roots.negative.is_empty() {
-                db.single_pack(MAX_STREAM_PACK)?
-            } else {
-                None
-            };
-            let (answer, prepared) = if let Some((file, index)) = single {
-                let overlap = has_bitmap && index.len() >= 128 * 1024;
-                let open = || LocalPack::open_for_selection(file, index, hash);
-                if cfg!(unix)
-                    && overlap
-                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
-                {
-                    let io = crate::fsx::current_io_scope();
-                    std::thread::scope(|scope| -> Result<_, Error> {
-                        let task = std::thread::Builder::new().spawn_scoped(scope, move || {
-                            let _guard = crate::fsx::enter_io_scope(io);
-                            (
-                                open(),
-                                store::hotpath_counters(),
-                                store::odb::odb_perf_counters(),
-                            )
-                        })?;
-                        let result = query();
-                        let (pack, work, perf) = task
-                            .join()
-                            .map_err(|_| store::Error::Malformed("pack reader failed"))?;
-                        store::add_scan_work(&work);
-                        store::odb::add_scan_perf(&perf);
-                        Ok((result?, Some(pack?)))
-                    })?
-                } else {
-                    (query()?, Some(open()?))
-                }
-            } else {
-                (query()?, None)
-            };
+            let prepared: Option<Box<LocalPack>> = None;
             let bitmap = match answer {
                 Some(store::bitmap::Answer::Chunks(count, chunks)) => {
                     return Ok(Selection::Chunks(count, chunks));
@@ -3451,6 +3673,7 @@ fn complete_pack_limits_include_the_trailer() -> Result<(), Box<dyn std::error::
             PackOptions::default(),
             false,
             &mut output,
+            None,
             limit,
             true,
         )?;

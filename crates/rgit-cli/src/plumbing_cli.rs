@@ -1528,6 +1528,19 @@ impl Batch<'_> {
         }
     }
 
+    fn is_default_format(&self) -> bool {
+        matches!(
+            self.pieces.as_slice(),
+            [
+                BatchPiece::Name,
+                BatchPiece::Text(a),
+                BatchPiece::Kind,
+                BatchPiece::Text(b),
+                BatchPiece::Size,
+            ] if a.as_slice() == b" " && b.as_slice() == b" "
+        )
+    }
+
     fn append_header_fast(
         &self,
         id: ObjectId,
@@ -1894,12 +1907,15 @@ fn cat_file(
         } else {
             batch.delimiter
         };
-        let hex_len = repo.object_hash().byte_len() * 2;
+        let hash = repo.object_hash();
+        let hex_len = hash.byte_len() * 2;
         let has_disk_size = batch.has_disk_size();
+        let default_format = batch.is_default_format();
         let mut stdin = crate::runner::stdin();
         let mut pending = Vec::new();
         let mut chunk = vec![0u8; 512 * 1024];
-        let mut out_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut out_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut exact_ids: Vec<ObjectId> = Vec::new();
         let flush_out = |out_buf: &mut Vec<u8>, out: &mut dyn Write, flush: bool| -> Result<()> {
             if !out_buf.is_empty() {
                 out.write_all(out_buf)?;
@@ -1938,18 +1954,16 @@ fn cat_file(
             // order so a later miss cannot hide an earlier valid result.
             let _ = batch.reader.prefetch_exact(names);
             if !commands && !contents && !has_disk_size {
-                let mut parsed = Vec::new();
-                let mut exact_ids: Vec<ObjectId> = Vec::new();
+                let est = (last / (hex_len + 1)).max(16);
+                let mut parsed = Vec::with_capacity(est);
+                exact_ids.clear();
+                exact_ids.reserve(est);
                 for record in records {
                     if count == 0 && record.is_empty() {
                         continue;
                     }
                     let (name, rest) = batch.split_request(record);
-                    let exact = if name.len() == hex_len && name.iter().all(u8::is_ascii_hexdigit) {
-                        ObjectId::from_hex(name).ok().filter(|id| !id.is_null())
-                    } else {
-                        None
-                    };
+                    let exact = rgit_core::plumbing::parse_exact_oid(hash, name);
                     if let Some(id) = exact {
                         exact_ids.push(id);
                     }
@@ -1963,14 +1977,23 @@ fn cat_file(
                             let opt_info = info_iter.next().flatten();
                             if let Some(info) = opt_info {
                                 if batch.selection.includes(info.kind, info.size) {
-                                    batch.append_header_fast(
-                                        id,
-                                        info,
-                                        rest,
-                                        None,
-                                        false,
-                                        &mut out_buf,
-                                    );
+                                    if default_format {
+                                        push_batch_hex(&mut out_buf, id);
+                                        out_buf.push(b' ');
+                                        out_buf.extend_from_slice(info.kind.as_str().as_bytes());
+                                        out_buf.push(b' ');
+                                        push_batch_decimal(&mut out_buf, info.size);
+                                        out_buf.push(batch.delimiter);
+                                    } else {
+                                        batch.append_header_fast(
+                                            id,
+                                            info,
+                                            rest,
+                                            None,
+                                            false,
+                                            &mut out_buf,
+                                        );
+                                    }
                                 } else {
                                     out_buf.extend_from_slice(name);
                                     out_buf.extend_from_slice(b" excluded");
@@ -1985,7 +2008,7 @@ fn cat_file(
                             flush_out(&mut out_buf, out, false)?;
                             batch.answer(record, false, out)?;
                         }
-                        if out_buf.len() >= 64 * 1024 {
+                        if out_buf.len() >= 256 * 1024 {
                             flush_out(&mut out_buf, out, false)?;
                         }
                     }
@@ -1998,19 +2021,17 @@ fn cat_file(
                     }
                 }
             } else if !commands && contents && !has_disk_size {
-                let mut parsed = Vec::new();
-                let mut exact_ids: Vec<ObjectId> = Vec::new();
+                let est = (last / (hex_len + 1)).max(16);
+                let mut parsed = Vec::with_capacity(est);
+                exact_ids.clear();
+                exact_ids.reserve(est);
                 let mut all_exact = true;
                 for record in records {
                     if count == 0 && record.is_empty() {
                         continue;
                     }
                     let (name, rest) = batch.split_request(record);
-                    let exact = if name.len() == hex_len && name.iter().all(u8::is_ascii_hexdigit) {
-                        ObjectId::from_hex(name).ok().filter(|id| !id.is_null())
-                    } else {
-                        None
-                    };
+                    let exact = rgit_core::plumbing::parse_exact_oid(hash, name);
                     if let Some(id) = exact {
                         exact_ids.push(id);
                     } else {

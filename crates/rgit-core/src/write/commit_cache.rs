@@ -132,19 +132,6 @@ impl Repository {
                     ))?;
             }
         }
-        let mut plan = TreePlan {
-            root: ObjectId::empty_tree(hash),
-            objects: Vec::new(),
-            seen: HashSet::new(),
-            refresh: None,
-        };
-        let mut batch = TreeBatch {
-            parallel: true,
-            ..TreeBatch::default()
-        };
-        let mut blobs = Vec::new();
-        let mut entries = Vec::new();
-        let mut dirty = false;
         let mut included = vec![root == 0; cache.dirs.len()];
         if root != 0 {
             included[root] = true;
@@ -157,135 +144,206 @@ impl Repository {
             }
         }
         let covered = check_cache(anchors, &mut cache, hash, parent, &included)?;
-        for i in (root..cache.dirs.len()).rev() {
-            if !included[i] {
-                continue;
-            }
-            let node = &cache.dirs[i];
-            if i != 0 && node.rows.is_empty() {
-                if i == root && node.cached.is_none() {
-                    return Err(WorkflowError::Malformed(
-                        "write-tree prefix does not name a directory",
-                    )
-                    .into());
-                }
-                continue;
-            }
-            if node.cached.is_some() && (covered[i] || plumbing) {
-                continue;
-            }
-            entries.clear();
-            let mut p = node.rows.start;
-            while p < node.rows.end {
-                let row = view.get(p).ok_or(Error::Injected("missing tree row"))?;
-                let name = row
-                    .path
-                    .get(node.prefix_len..)
-                    .ok_or(Error::Injected("invalid cache-tree prefix"))?;
-                if let Some(slash) = name.iter().position(|&b| b == b'/') {
-                    let child = node
-                        .children
-                        .get(&name[..slash])
-                        .and_then(|&i| cache.dirs.get(i))
-                        .filter(|child| child.rows.start == p && child.rows.end > p)
-                        .ok_or(Error::Injected("invalid cache-tree child range"))?;
-                    let (count, id) = child
-                        .cached
-                        .ok_or(Error::Injected("unplanned child tree"))?;
-                    p = child.rows.end;
-                    if count == 0 {
-                        // Every row below this directory was intent-to-add.
-                        continue;
-                    }
-                    entries.push(TreeEntry {
-                        name: &name[..slash],
-                        mode: TreeMode::Tree,
-                        oid: id.oid(),
-                    });
-                } else if row.intent_to_add {
-                    p += 1;
-                } else {
-                    if !missing_ok
-                        && row.mode != 0o160000
-                        && !staged.is_some_and(|ids| ids.contains(&row.id))
-                    {
+        let any_cached = cache
+            .dirs
+            .iter()
+            .enumerate()
+            .any(|(i, node)| included[i] && node.cached.is_some());
+        let mut blobs = Vec::new();
+        if !missing_ok {
+            if root == 0 && !any_cached && view.fully_staged() {
+                blobs.reserve(view.len());
+                for p in 0..view.len() {
+                    let Some(row) = view.get(p) else {
+                        return Err(Error::Injected("missing tree row"));
+                    };
+                    if row.mode != 0o160000 && !staged.is_some_and(|ids| ids.contains(&row.id)) {
                         blobs.push((p, row.id));
                     }
-                    entries.push(TreeEntry {
-                        name,
-                        mode: crate::inspection::tree_mode(row.mode)?,
-                        oid: row.id.oid(),
-                    });
-                    p += 1;
+                }
+            } else {
+                for i in (root..cache.dirs.len()).rev() {
+                    if !included[i] {
+                        continue;
+                    }
+                    let node = &cache.dirs[i];
+                    if (i != 0 && node.rows.is_empty())
+                        || (node.cached.is_some() && (covered[i] || plumbing))
+                    {
+                        continue;
+                    }
+                    let mut p = node.rows.start;
+                    while p < node.rows.end {
+                        let row = view.get(p).ok_or(Error::Injected("missing tree row"))?;
+                        let name = row
+                            .path
+                            .get(node.prefix_len..)
+                            .ok_or(Error::Injected("invalid cache-tree prefix"))?;
+                        if let Some(slash) = name.iter().position(|&b| b == b'/') {
+                            let child = node
+                                .children
+                                .get(&name[..slash])
+                                .and_then(|&i| cache.dirs.get(i))
+                                .filter(|child| child.rows.start == p && child.rows.end > p)
+                                .ok_or(Error::Injected("invalid cache-tree child range"))?;
+                            p = child.rows.end;
+                        } else if row.intent_to_add {
+                            p += 1;
+                        } else {
+                            if row.mode != 0o160000
+                                && !staged.is_some_and(|ids| ids.contains(&row.id))
+                            {
+                                blobs.push((p, row.id));
+                            }
+                            p += 1;
+                        }
+                    }
+                }
+                // Large batches are sorted by (id, position) in verify_staged,
+                // including the earliest position for each duplicate. Only its
+                // serial path relies on arriving in index order.
+                if blobs.len() < 1024 || object::failpoint_active() {
+                    blobs.sort_unstable_by_key(|row| row.0);
                 }
             }
-            if node.cached.is_some() {
-                continue;
-            }
-            dirty = true;
-            if i != root && entries.is_empty() {
-                // No empty subtree should be materialized or linked. This
-                // temporary result is invalidated before serializing TREE.
-                cache.dirs[i].cached = Some((0, ObjectId::empty_tree(hash)));
-                continue;
-            }
-            let bytes = crate::inspection::encode_tree(&entries, hash)?;
-            crate::store::count_work(|w| w.tree_hashes += 1);
-            let id = object::hash_object(hash, ObjectKind::Tree, &bytes)?;
-            let count = node.rows.len();
-            // Rebuilding a parent drops directories with no index rows,
-            // including a last deletion and explicit empty subtrees.
-            let mut children = std::mem::take(&mut cache.dirs[i].children);
-            children.retain(|_, child| !cache.dirs[*child].rows.is_empty());
-            cache.dirs[i].children = children;
-            cache.dirs[i].cached = Some((count, id));
-            if plan.seen.insert(id) {
-                batch.bytes += bytes.len();
-                batch.rows.push((id, bytes));
-                if batch.bytes >= 4 * 1024 * 1024 || batch.rows.len() >= 8192 {
-                    batch.flush(hash, anchors, &mut plan)?;
+        }
+        self.verify_staged(anchors, blobs, move || {
+            let mut plan = TreePlan {
+                root: ObjectId::empty_tree(hash),
+                objects: Vec::new(),
+                seen: HashSet::new(),
+                refresh: None,
+            };
+            let mut batch = TreeBatch {
+                parallel: true,
+                ..TreeBatch::default()
+            };
+            let mut entries = Vec::new();
+            let mut dirty = false;
+            for i in (root..cache.dirs.len()).rev() {
+                if !included[i] {
+                    continue;
+                }
+                let node = &cache.dirs[i];
+                if i != 0 && node.rows.is_empty() {
+                    if i == root && node.cached.is_none() {
+                        return Err(WorkflowError::Malformed(
+                            "write-tree prefix does not name a directory",
+                        )
+                        .into());
+                    }
+                    continue;
+                }
+                if node.cached.is_some() && (covered[i] || plumbing) {
+                    continue;
+                }
+                if node.cached.is_some() {
+                    continue;
+                }
+                entries.clear();
+                let mut p = node.rows.start;
+                while p < node.rows.end {
+                    let row = view.get(p).ok_or(Error::Injected("missing tree row"))?;
+                    let name = row
+                        .path
+                        .get(node.prefix_len..)
+                        .ok_or(Error::Injected("invalid cache-tree prefix"))?;
+                    if let Some(slash) = name.iter().position(|&b| b == b'/') {
+                        let child = node
+                            .children
+                            .get(&name[..slash])
+                            .and_then(|&i| cache.dirs.get(i))
+                            .filter(|child| child.rows.start == p && child.rows.end > p)
+                            .ok_or(Error::Injected("invalid cache-tree child range"))?;
+                        let (count, id) = child
+                            .cached
+                            .ok_or(Error::Injected("unplanned child tree"))?;
+                        p = child.rows.end;
+                        if count == 0 {
+                            // Every row below this directory was intent-to-add.
+                            continue;
+                        }
+                        entries.push(TreeEntry {
+                            name: &name[..slash],
+                            mode: TreeMode::Tree,
+                            oid: id.oid(),
+                        });
+                    } else if row.intent_to_add {
+                        p += 1;
+                    } else {
+                        entries.push(TreeEntry {
+                            name,
+                            mode: crate::inspection::tree_mode(row.mode)?,
+                            oid: row.id.oid(),
+                        });
+                        p += 1;
+                    }
+                }
+                dirty = true;
+                if i != root && entries.is_empty() {
+                    // No empty subtree should be materialized or linked. This
+                    // temporary result is invalidated before serializing TREE.
+                    cache.dirs[i].cached = Some((0, ObjectId::empty_tree(hash)));
+                    continue;
+                }
+                let bytes = crate::inspection::encode_tree(&entries, hash)?;
+                crate::store::count_work(|w| w.tree_hashes += 1);
+                let id = object::hash_object(hash, ObjectKind::Tree, &bytes)?;
+                let count = node.rows.len();
+                // Rebuilding a parent drops directories with no index rows,
+                // including a last deletion and explicit empty subtrees.
+                if cache.dirs[i]
+                    .children
+                    .values()
+                    .any(|&child| cache.dirs[child].rows.is_empty())
+                {
+                    let mut children = std::mem::take(&mut cache.dirs[i].children);
+                    children.retain(|_, child| !cache.dirs[*child].rows.is_empty());
+                    cache.dirs[i].children = children;
+                }
+                cache.dirs[i].cached = Some((count, id));
+                if plan.seen.insert(id) {
+                    batch.bytes += bytes.len();
+                    batch.rows.push((id, bytes));
+                    if batch.bytes >= 4 * 1024 * 1024 || batch.rows.len() >= 8192 {
+                        batch.flush(hash, anchors, &mut plan)?;
+                    }
                 }
             }
-        }
-        batch.flush(hash, anchors, &mut plan)?;
-        plan.root = cache.dirs[root]
-            .cached
-            .ok_or(Error::Injected("missing root tree"))?
-            .1;
-        if dirty
-            && root == 0
-            && !missing_ok
-            && !matches!(input, Input::CachedImage)
-            && view.can_refresh()
-        {
-            // The computed IDs describe the commit, while the index still
-            // holds every intent row. Keep those ancestors invalid and
-            // retain valid sibling subtrees for the next staging operation.
-            if !view.fully_staged() {
-                cache.bind(view.iter());
+            batch.flush(hash, anchors, &mut plan)?;
+            plan.root = cache.dirs[root]
+                .cached
+                .ok_or(Error::Injected("missing root tree"))?
+                .1;
+            if dirty
+                && root == 0
+                && !missing_ok
+                && !matches!(input, Input::CachedImage)
+                && view.can_refresh()
+            {
+                // The computed IDs describe the commit, while the index still
+                // holds every intent row. Keep those ancestors invalid and
+                // retain valid sibling subtrees for the next staging operation.
+                if !view.fully_staged() {
+                    cache.bind(view.iter());
+                }
+                // Smudge before the one output checksum. For commit -a and
+                // --include prepare_add already guarded unchanged rows.
+                let image = cache.replace_with(&view, |image| {
+                    let first_dirty = if staged.is_none() {
+                        index::stat::smudge_view(&view, hash, image)
+                    } else {
+                        None
+                    };
+                    Ok(first_dirty)
+                })?;
+                plan.refresh = Some(Refresh {
+                    original: view.into_image(),
+                    image,
+                });
             }
-            // Smudge before the one output checksum. For commit -a and
-            // --include prepare_add already guarded unchanged rows.
-            let image = cache.replace_with(&view, |image| {
-                let first_dirty = if staged.is_none() {
-                    index::stat::smudge_view(&view, hash, image)
-                } else {
-                    None
-                };
-                Ok(first_dirty)
-            })?;
-            plan.refresh = Some(Refresh {
-                original: view.into_image(),
-                image,
-            });
-        }
-        // Large batches are sorted by (id, position) in verify_staged,
-        // including the earliest position for each duplicate. Only its
-        // serial path relies on arriving in index order.
-        if blobs.len() < 1024 || object::failpoint_active() {
-            blobs.sort_unstable_by_key(|row| row.0);
-        }
-        self.verify_staged(anchors, blobs, || Ok(plan))
+            Ok(plan)
+        })
     }
 }
 
@@ -299,6 +357,14 @@ fn check_cache(
     included: &[bool],
 ) -> Result<Vec<bool>, Error> {
     let mut covered = vec![false; cache.dirs.len()];
+    if !cache
+        .dirs
+        .iter()
+        .enumerate()
+        .any(|(i, node)| included[i] && node.cached.is_some())
+    {
+        return Ok(covered);
+    }
     let mut exists = vec![false; cache.dirs.len()];
     let mut has_cached_descendants = vec![false; cache.dirs.len()];
     let mut previous = vec![None; cache.dirs.len()];

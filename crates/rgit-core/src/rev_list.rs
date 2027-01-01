@@ -2822,7 +2822,9 @@ impl Repository {
     /// Drop an unknown revision argument as a unit, including both sides
     /// of a range. Keep failures reading or decoding a known object visible.
     pub fn existing_revisions<'a>(&self, revisions: &[&'a BStr]) -> Result<Vec<&'a BStr>, Error> {
-        let mut kept = Vec::new();
+        let refs = self.inner.lookup_view()?;
+        let mut reader = crate::store::odb::ReadSession::new(self.inner.object_database()?);
+        let mut kept = Vec::with_capacity(revisions.len());
         'args: for &revision in revisions {
             let raw = revision.strip_prefix(b"^").unwrap_or(revision);
             let (left, right) = match range_prefix(raw).windows(2).position(|w| w == b"..") {
@@ -2834,11 +2836,18 @@ impl Repository {
             };
             for name in std::iter::once(left).chain(right) {
                 let name = if name.is_empty() { b"HEAD" } else { name };
-                match self
-                    .expand_revision(name)
-                    .and_then(|expr| self.resolve(BStr::new(&expr)))
-                {
-                    Ok(_) => (),
+                let resolved = self.expand_revision(name).and_then(|expr| {
+                    if expr.contains(&b':') {
+                        self.resolve(BStr::new(&expr)).map(|_| ())
+                    } else {
+                        self.inner
+                            .resolve_with_refs(&expr, &refs, &mut reader)
+                            .map(|_| ())
+                            .map_err(Error::from)
+                    }
+                });
+                match resolved {
+                    Ok(()) => (),
                     Err(Error::MissingObject(_)) => continue 'args,
                     Err(Error::Store(e))
                         if matches!(
@@ -2899,53 +2908,6 @@ impl Repository {
             && !walk.objects.has_replacements()
         {
             let objects = self.common_anchor()?.sub(b"objects")?;
-            if filter.is_none()
-                && options.first_parent_listing()
-                && !options.include_parents
-                && let Ok(true) = WalkGraph::large_base(&objects, self.object_hash())
-                && let [range] = revisions
-                && range.windows(2).any(|w| w == b"..")
-            {
-                // For HEAD~N..HEAD the endpoint is the proof itself. Read
-                // the chain once, retaining its nodes for selection.
-                let distance = head_distance(range).filter(|&n| n <= 256);
-                let endpoints = if let Some(n) = distance {
-                    walk.objects
-                        .head_commit(self)
-                        .ok()
-                        .map(|tip| (tip, None, n))
-                } else {
-                    self.short_range(revisions)
-                        .ok()
-                        .flatten()
-                        .map(|[bottom, tip]| (tip, Some(bottom), 255))
-                };
-                if let Some((tip, bottom, bound)) = endpoints {
-                    let mut pos = tip;
-                    for depth in 0..=bound.min(limits.max_commits) {
-                        if bottom.map_or(depth == bound, |id| pos == id) {
-                            let bottom = pos;
-                            if distance.is_some()
-                                && !matches!(walk.objects.read(bottom), Ok((ObjectKind::Commit, _)))
-                            {
-                                break;
-                            }
-                            return walk.first_parent_cut(tip, bottom, options);
-                        }
-                        if depth == bound {
-                            break;
-                        }
-                        crate::store::bump_odb_frontier_visits();
-                        let Ok(node) = walk.node(pos) else { break };
-                        let Some(&first) = node.parents.first() else {
-                            break;
-                        };
-                        pos = first;
-                    }
-                }
-                // Speculative nodes must not be charged again as graph rows.
-                walk = QueryWalk::open(self, limits, options.read_grafts)?;
-            }
             let specs = if !options.paths.is_empty()
                 && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
             {

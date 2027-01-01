@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 enum Storage {
     Snapshot(Arc<crate::fsx::Snapshot>),
+    Bytes(Box<[u8]>),
     Paged(Pages),
 }
 
@@ -15,6 +16,7 @@ impl Storage {
     fn snapshot(&self) -> Result<&[u8], Error> {
         match self {
             Self::Snapshot(bytes) => Ok(bytes),
+            Self::Bytes(bytes) => Ok(bytes),
             Self::Paged(_) => Err(Error::Malformed("verification needs a complete graph")),
         }
     }
@@ -22,6 +24,7 @@ impl Storage {
     fn len(&self) -> usize {
         match self {
             Self::Snapshot(bytes) => bytes.len(),
+            Self::Bytes(bytes) => bytes.len(),
             Self::Paged(pages) => pages.len,
         }
     }
@@ -33,12 +36,61 @@ impl Storage {
                 .get(range)
                 .map(Cow::Borrowed)
                 .ok_or(Error::Malformed("commit-graph range")),
+            Self::Bytes(bytes) => bytes
+                .get(range)
+                .map(Cow::Borrowed)
+                .ok_or(Error::Malformed("commit-graph range")),
             Self::Paged(pages) => pages.get(range),
         }
     }
 
+    #[inline]
+    fn read_small(&self, at: usize, buf: &mut [u8]) -> Result<(), Error> {
+        let end = at
+            .checked_add(buf.len())
+            .ok_or(Error::Malformed("commit-graph range"))?;
+        match self {
+            Self::Snapshot(bytes) => {
+                let slice = bytes
+                    .get(at..end)
+                    .ok_or(Error::Malformed("commit-graph range"))?;
+                buf.copy_from_slice(slice);
+                Ok(())
+            }
+            Self::Bytes(bytes) => {
+                let slice = bytes
+                    .get(at..end)
+                    .ok_or(Error::Malformed("commit-graph range"))?;
+                buf.copy_from_slice(slice);
+                Ok(())
+            }
+            Self::Paged(pages) => {
+                if let Some(slice) = pages.get_promoted(at..end)? {
+                    buf.copy_from_slice(slice);
+                    return Ok(());
+                }
+                // On large demand-paged graphs (>= 4 MiB), avoid allocating
+                // 1 KiB pages and 256 KiB groups for sparse row reads before
+                // chunk promotion; issue one tiny stack `pread64` directly.
+                if pages.len >= 4 * 1024 * 1024 && pages.read_uncached(at, buf)? {
+                    return Ok(());
+                }
+                buf.copy_from_slice(&pages.get(at..end)?);
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    fn read_fixed<const N: usize>(&self, at: usize) -> Result<[u8; N], Error> {
+        let mut buf = [0u8; N];
+        self.read_small(at, &mut buf)?;
+        Ok(buf)
+    }
+
+    #[inline]
     fn word(&self, at: usize) -> Result<u32, Error> {
-        Ok(be(&self.get(at..at + 4)?, 0))
+        Ok(u32::from_be_bytes(self.read_fixed::<4>(at)?))
     }
 }
 
@@ -96,12 +148,41 @@ pub(crate) struct WalkGraph {
     fault: Mutex<Option<Error>>,
     damaged: AtomicBool,
     checked: Vec<OnceLock<Box<[AtomicU64; WORDS]>>>,
-    #[cfg(target_os = "linux")]
     rank_count: AtomicU64,
+}
+
+const CDAT_CACHE_SLOTS: usize = 2048;
+
+/// Tiny 40 KiB direct-mapped cache of 16-byte `CDAT` suffixes `(parents +
+/// level + time)` used on large unpromoted paged graphs so consecutive parent
+/// validation, admission, and bloom-decision reads of the same commit issue
+/// one `pread64` instead of four.
+struct CdatRowCache {
+    entries: Box<[(u32, [u8; 16]); CDAT_CACHE_SLOTS]>,
+}
+
+impl CdatRowCache {
+    fn new() -> Self {
+        Self {
+            entries: Box::new([(u32::MAX, [0u8; 16]); CDAT_CACHE_SLOTS]),
+        }
+    }
+
+    #[inline]
+    fn get(&self, row: u32) -> Option<[u8; 16]> {
+        let (key, val) = self.entries[(row as usize) & (CDAT_CACHE_SLOTS - 1)];
+        (key == row).then_some(val)
+    }
+
+    #[inline]
+    fn put(&mut self, row: u32, val: [u8; 16]) {
+        self.entries[(row as usize) & (CDAT_CACHE_SLOTS - 1)] = (row, val);
+    }
 }
 
 struct WalkLayer {
     raw: Storage,
+    cdat_cache: Option<Mutex<CdatRowCache>>,
     lazy_bucket: bool,
     hash: HashKind,
     checksum: Oid,
@@ -200,7 +281,10 @@ impl WalkLayer {
     fn id(&self, row: usize) -> Result<Oid, Error> {
         let width = self.hash.byte_len();
         let at = self.names + row * width;
-        let id = Oid::from_bytes(self.hash, &self.raw.get(at..at + width)?)?;
+        let mut buf = [0u8; 32];
+        let slice = &mut buf[..width];
+        self.raw.read_small(at, slice)?;
+        let id = Oid::from_bytes(self.hash, slice)?;
         let bucket = id.as_bytes()[0] as usize;
         if self.lazy_bucket
             && (row >= self.fanout[bucket] as usize
@@ -222,10 +306,65 @@ impl WalkLayer {
         } else {
             self.fanout[bucket - 1] as usize
         };
+        if lo == hi {
+            return Ok(None);
+        }
         // The search interval already proves bucket membership. Compare
         // names in place and check the first byte instead of reconstructing
         // an OID and re-reading two fanout words at every binary-search step.
         let width = self.hash.byte_len();
+        let target = id.as_bytes();
+        // On a demand-paged large layer, interpolate the expected slot from
+        // the next 4 bytes of the uniformly distributed hash and read one
+        // small stack window (zero heap/group allocations or 256 KiB group
+        // promotions). Falls back cleanly to exact binary search on skewed
+        // buckets or already-cached ranges.
+        if let Storage::Paged(pages) = &self.raw
+            && hi - lo > 32
+        {
+            let frac = u64::from(u32::from_be_bytes([
+                target[1], target[2], target[3], target[4],
+            ]));
+            let span = (hi - lo) as u64;
+            let guess = lo + ((frac * span) >> 32).min(span - 1) as usize;
+            const HALF_ROWS: usize = 128; // <= 256 * 32 = 8 KiB on stack
+            let w_lo = guess.saturating_sub(HALF_ROWS).max(lo);
+            let w_hi = (guess + HALF_ROWS).min(hi);
+            let byte_start = self.names + w_lo * width;
+            let byte_len = (w_hi - w_lo) * width;
+            let mut stack = [0u8; HALF_ROWS * 2 * 32];
+            let buf = &mut stack[..byte_len];
+            if pages.read_uncached(byte_start, buf)? {
+                let first = &buf[..width];
+                let last = &buf[byte_len - width..byte_len];
+                if first[0] as usize != bucket || last[0] as usize != bucket {
+                    return Err(Error::Malformed("commit-graph OIDL bucket"));
+                }
+                if target < first {
+                    hi = w_lo;
+                } else if target > last {
+                    lo = w_hi;
+                } else {
+                    let mut a = 0usize;
+                    let mut b = w_hi - w_lo;
+                    while a < b {
+                        let m = a + (b - a) / 2;
+                        let entry = &buf[m * width..(m + 1) * width];
+                        if entry[0] as usize != bucket {
+                            return Err(Error::Malformed("commit-graph OIDL bucket"));
+                        }
+                        match entry.cmp(target) {
+                            std::cmp::Ordering::Less => a = m + 1,
+                            std::cmp::Ordering::Greater => b = m,
+                            std::cmp::Ordering::Equal => {
+                                return Ok(Some((self.start + w_lo + m) as u32));
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
+            }
+        }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let start = self.names + mid * width;
@@ -233,7 +372,7 @@ impl WalkLayer {
             if bytes[0] as usize != bucket {
                 return Err(Error::Malformed("commit-graph OIDL bucket"));
             }
-            match bytes.as_ref().cmp(id.as_bytes()) {
+            match bytes.as_ref().cmp(target) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => return Ok(Some((self.start + mid) as u32)),
@@ -264,9 +403,34 @@ impl WalkLayer {
         self.data + row * (self.hash.byte_len() + 16) + self.hash.byte_len()
     }
 
-    fn parents(&self, row: usize) -> Result<Parents<'_>, Error> {
+    #[inline]
+    fn read_cdat_suffix(&self, row: usize) -> Result<[u8; 16], Error> {
         let at = self.record(row);
-        let pair = self.raw.get(at..at + 8)?;
+        if let Storage::Paged(pages) = &self.raw {
+            if let Some(slice) = pages.get_promoted(at..at + 16)? {
+                let mut rec = [0u8; 16];
+                rec.copy_from_slice(slice);
+                return Ok(rec);
+            }
+            if let Some(cache) = &self.cdat_cache {
+                let key = row as u32;
+                if let Ok(guard) = cache.lock()
+                    && let Some(hit) = guard.get(key)
+                {
+                    return Ok(hit);
+                }
+                let rec = self.raw.read_fixed::<16>(at)?;
+                if let Ok(mut guard) = cache.lock() {
+                    guard.put(key, rec);
+                }
+                return Ok(rec);
+            }
+        }
+        self.raw.read_fixed::<16>(at)
+    }
+
+    fn parents(&self, row: usize) -> Result<Parents<'_>, Error> {
+        let pair = self.read_cdat_suffix(row)?;
         let a = be(&pair, 0);
         let b = be(&pair, 4);
         if a == NONE && b != NONE {
@@ -342,13 +506,13 @@ impl WalkLayer {
     }
 
     fn level(&self, row: usize) -> Result<u64, Error> {
-        Ok(u64::from(self.raw.word(self.record(row) + 8)? >> 2))
+        let rec = self.read_cdat_suffix(row)?;
+        Ok(u64::from(be(&rec, 8) >> 2))
     }
 
     fn time(&self, row: usize) -> Result<u64, Error> {
-        let at = self.record(row);
-        let data = self.raw.get(at + 8..at + 16)?;
-        Ok((u64::from(data[3] & 3) << 32) | u64::from(be(&data, 4)))
+        let rec = self.read_cdat_suffix(row)?;
+        Ok((u64::from(rec[11] & 3) << 32) | u64::from(be(&rec, 12)))
     }
 
     fn date(&self, row: usize) -> Result<u64, Error> {
@@ -366,7 +530,7 @@ impl WalkLayer {
                 return Err(Error::Malformed("commit-graph GDO2 position"));
             }
             let at = self.wide.start + 8 * pos;
-            wide(&self.raw.get(at..at + 8)?, 0)?
+            wide(&self.raw.read_fixed::<8>(at)?, 0)?
         } else {
             0
         };
@@ -378,11 +542,10 @@ impl WalkLayer {
 
     #[inline]
     fn generations(&self, row: usize, v2: bool) -> Result<(u64, u64, u64), Error> {
-        let at = self.record(row) + 8;
-        let bytes = self.raw.get(at..at + 8)?;
-        let upper = be(&bytes, 0);
+        let rec = self.read_cdat_suffix(row)?;
+        let upper = be(&rec, 8);
         let level = u64::from(upper >> 2);
-        let time = (u64::from(upper & 3) << 32) | u64::from(be(&bytes, 4));
+        let time = (u64::from(upper & 3) << 32) | u64::from(be(&rec, 12));
         let date = match self.offsets {
             Some(start) if v2 => self.corrected(start, row, time)?,
             _ => 0,
@@ -398,8 +561,7 @@ impl WalkLayer {
         row: usize,
         v2: bool,
     ) -> Result<(Parents<'_>, u64, u64, u64), Error> {
-        let at = self.record(row);
-        let rec = self.raw.get(at..at + 16)?;
+        let rec = self.read_cdat_suffix(row)?;
         let a = be(&rec, 0);
         let b = be(&rec, 4);
         let upper = be(&rec, 8);
@@ -455,23 +617,33 @@ impl WalkLayer {
             (0, self.raw.word(probe.index)? as usize)
         } else {
             let at = probe.index + 4 * row - 4;
-            let bytes = self.raw.get(at..at + 8)?;
+            let bytes = self.raw.read_fixed::<8>(at)?;
             (be(&bytes, 0) as usize, be(&bytes, 4) as usize)
         };
         if begin > end || end > probe.limit - probe.filters {
             return Err(Error::Malformed("commit-graph BIDX offsets"));
         }
         // Bound the copy even for a valid but unusually large spanning filter.
-        if begin == end || end - begin > 1024 * 1024 {
+        let flen = end - begin;
+        if flen == 0 || flen > 1024 * 1024 {
             return Ok(false);
         }
-        let filter = self.raw.get(probe.filters + begin..probe.filters + end)?;
+        let mut stack = [0u8; 64];
+        let owned;
+        let filter: &[u8] = if flen <= stack.len() {
+            let slice = &mut stack[..flen];
+            self.raw.read_small(probe.filters + begin, slice)?;
+            slice
+        } else {
+            owned = self.raw.get(probe.filters + begin..probe.filters + end)?;
+            &owned
+        };
         let misses = |key| {
             #[cfg(debug_assertions)]
             if active.is_some() {
                 crate::store::count_work(|work| work.active_bloom_probes += 1);
             }
-            bloom_misses(&filter, probe.hashes, key)
+            bloom_misses(filter, probe.hashes, key)
         };
         // A miss for the shared directory excludes every subset in one
         // probe. A hit still needs the individual active path checks.
@@ -871,8 +1043,11 @@ impl WalkGraph {
             }
             _ => return Err(Error::Malformed("commit-graph Bloom chunks")),
         };
+        let cdat_cache = matches!(&raw, Storage::Paged(pages) if pages.len >= 4 * 1024 * 1024)
+            .then(|| Mutex::new(CdatRowCache::new()));
         let mut layer = WalkLayer {
             raw,
+            cdat_cache,
             lazy_bucket: !eager,
             hash,
             checksum,
@@ -1081,11 +1256,12 @@ impl WalkGraph {
     }
     pub(crate) fn tree(&self, pos: u32) -> Result<Oid, Error> {
         let (l, i) = self.local(pos);
-        let end = l.record(i);
-        Ok(Oid::from_bytes(
-            l.hash,
-            &l.raw.get(end - l.hash.byte_len()..end)?,
-        )?)
+        let width = l.hash.byte_len();
+        let start = l.record(i) - width;
+        let mut buf = [0u8; 32];
+        let slice = &mut buf[..width];
+        l.raw.read_small(start, slice)?;
+        Ok(Oid::from_bytes(l.hash, slice)?)
     }
     pub(crate) fn parents(&self, pos: u32) -> Parents<'_> {
         let (l, i) = self.local(pos);
@@ -1113,9 +1289,11 @@ impl WalkGraph {
         self.alternate.is_some()
     }
 
-    /// Small and medium commit-graphs (up to 4 MiB, ~50k commits) are read in
-    /// one contiguous syscall instead of dozens of paged `pread64`s + locks.
-    /// Large graphs (e.g. `linux.git` ~150 MiB) stay demand-paged.
+    /// Small and medium commit-graphs (up to 4 MiB for path walks) are read in
+    /// one contiguous syscall into a private heap buffer instead of repeated
+    /// paged `pread64`s. General queries stay demand-paged (so unread pages
+    /// detect in-place truncation), promoting hot chunks once a wide walk
+    /// amortizes parallel loading.
     const SNAPSHOT_BUDGET: usize = 4 * 1024 * 1024;
 
     pub(crate) fn open_query(
@@ -1201,8 +1379,7 @@ impl WalkGraph {
                 return Ok(None);
             };
             if pages.len > 0 && pages.len <= budget {
-                let snap = pages.into_snapshot()?;
-                return Ok(Some(Storage::Snapshot(Arc::new(snap))));
+                return Ok(Some(Storage::Bytes(pages.into_bytes()?)));
             }
             Ok(Some(Storage::Paged(pages)))
         };
@@ -1223,7 +1400,7 @@ impl WalkGraph {
             for id in parse_chain(hash, &chain)? {
                 let raw = open_layer(&layer_path(id), remaining)?
                     .ok_or(Error::Malformed("missing commit-graph chain layer"))?;
-                if matches!(raw, Storage::Snapshot(_)) {
+                if matches!(raw, Storage::Bytes(_)) {
                     remaining = remaining.saturating_sub(raw.len());
                 }
                 graph.append_storage(raw, hash, Some(id), paths, true, false)?;
@@ -1312,18 +1489,52 @@ impl WalkGraph {
                 "commit-graph corrected commit date",
             ));
         }
-        // Sparse histories never reach the threshold. On a large single
-        // layer wait for several distinct pages per parent-array group
-        // before copying active groups in parallel.
-        #[cfg(target_os = "linux")]
+        // Sparse and medium walks stay on direct uncached stack `pread64`s
+        // (zero page/group allocations, zero `munmap` TLB shootdowns). Once a
+        // wide walk validates enough commits to amortize parallel loading:
+        // - Non-path DAG walks (`merge-base`, `topo-order`, `describe`,
+        //   `left-right`) promote compact 16B `CDAT` suffixes + `GDA2` at 512.
+        // - Path/pickaxe walks promote compact `GDA2` + `BIDX` (~12 MiB,
+        //   ~1.5 ms) at 256 so 1k–5k commit walks eliminate half of all
+        //   syscalls without paying 70 MiB `CDAT`/`BDAT` copy + `munmap`,
+        //   promoting `CDAT` suffixes + `BDAT` only past 12,288 commits.
         if self.layers.len() == 1
-            && (250_000..=2_000_000).contains(&layer.end)
-            && self.rank_count.fetch_add(1, Ordering::Relaxed) == (layer.end / 768) as u64
+            && (32_768..=2_500_000).contains(&layer.end)
             && let Storage::Paged(pages) = &layer.raw
         {
-            pages.promote_active(
-                layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
-            )?;
+            let seen = self.rank_count.fetch_add(1, Ordering::Relaxed);
+            if layer.probe.is_none() {
+                if seen == 512 {
+                    let cdat = (
+                        layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
+                        layer.hash.byte_len(),
+                    );
+                    let mut chunks = Vec::with_capacity(1);
+                    if let Some(at) = layer.offsets {
+                        chunks.push((0, at..at + layer.end * 4));
+                    }
+                    pages.promote_hot(Some(cdat), &chunks)?;
+                }
+            } else if seen == 256 {
+                let mut chunks = Vec::with_capacity(2);
+                if let Some(at) = layer.offsets {
+                    chunks.push((0, at..at + layer.end * 4));
+                }
+                if let Some(bidx) = &layer.bloom.0 {
+                    chunks.push((1, bidx.clone()));
+                }
+                pages.promote_hot(None, &chunks)?;
+            } else if seen == 12_288 {
+                let cdat = (
+                    layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
+                    layer.hash.byte_len(),
+                );
+                let mut chunks = Vec::with_capacity(1);
+                if let Some(bdat) = &layer.bloom.1 {
+                    chunks.push((2, bdat.clone()));
+                }
+                pages.promote_hot(Some(cdat), &chunks)?;
+            }
         }
         self.checked[pos / BITS].get_or_init(|| Box::new([const { AtomicU64::new(0) }; WORDS]))
             [pos / 64 % WORDS]

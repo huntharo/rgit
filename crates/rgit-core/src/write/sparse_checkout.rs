@@ -18,6 +18,7 @@ pub(crate) struct SparsePerfCounters {
     pub(crate) sparse_dirs_expanded: usize,
     pub(crate) non_cone_wildcard_evals: usize,
     pub(crate) non_cone_parent_cache_hits: usize,
+    pub(crate) fast_stat_removals: usize,
 }
 
 #[cfg(test)]
@@ -61,6 +62,7 @@ struct SparsePerfCountersStub {
     sparse_dirs_expanded: usize,
     non_cone_wildcard_evals: usize,
     non_cone_parent_cache_hits: usize,
+    fast_stat_removals: usize,
 }
 
 use super::branch::{WorkflowError, parents, preflight_path, read, sync_parent};
@@ -567,7 +569,9 @@ impl Repository {
         if self.config_bool("core.splitIndex")? == Some(true) {
             return Err(Error::UnsupportedCapability("split index"));
         }
-        let index_bytes = read(&repo.git, INDEX, INDEX_LIMIT)?;
+        let index_snapshot = super::index::read_index_bytes(&repo.git)?;
+        let index_modified = index_snapshot.as_ref().map(|(_, modified)| *modified);
+        let index_bytes = index_snapshot.map(|(bytes, _)| bytes);
         let patterns = read(&repo.git, PATTERNS, LIMIT)?;
         let pending = read(&repo.git, JOURNAL, LIMIT + 2)?;
         let enabled = self.config_bool("core.sparseCheckout")?.unwrap_or(false);
@@ -640,7 +644,7 @@ impl Repository {
             let raw = crate::inspection::decode_index(
                 bytes,
                 self.object_hash(),
-                SystemTime::UNIX_EPOCH,
+                index_modified.unwrap_or(SystemTime::UNIX_EPOCH),
                 Some(&repo.git),
             )?;
             // In non-cone mode (or Disable), expand any sparse directory entries
@@ -706,6 +710,44 @@ impl Repository {
         let mut absent_dirs: HashSet<Vec<u8>> = HashSet::new();
         let trust_mode = self.config_bool("core.fileMode")?.unwrap_or(!cfg!(windows));
         let mut index_changed = false;
+        let failpoints_on = super::object::failpoint_active();
+        let mut dirs = (!failpoints_on).then(|| crate::status::DirCache::new(wt));
+        // On non-macOS, clean worktree removals whose non-racy index stat
+        // matches disk (and with no conversion/filter/attributes active) do not
+        // need to open, read, and hash every file before unlinking it. macOS
+        // retains full content/APFS verification per ADR-0010.
+        let fast_stat_policy = if cfg!(not(target_os = "macos"))
+            && !failpoints_on
+            && pending.is_none()
+            && let Some(modified) = index_modified
+            && self
+                .config_value("core.autocrlf")
+                .is_none_or(|v| v.eq_ignore_ascii_case(b"false"))
+            && self.config_value("core.attributesfile").is_none()
+            && !self
+                .inner
+                .config()
+                .entries()
+                .iter()
+                .any(|e| e.section.eq_ignore_ascii_case(b"filter"))
+            && !self.inner.worktree_config().is_some_and(|c| {
+                c.entries()
+                    .iter()
+                    .any(|e| e.section.eq_ignore_ascii_case(b"filter"))
+            })
+            && wt.lstat(b".gitattributes")?.is_none()
+            && repo.common.lstat(b"info/attributes")?.is_none()
+        {
+            Some(crate::status::StatPolicy::read_with_modes(
+                self,
+                modified,
+                trust_mode,
+                repo.store.settings().symlinks,
+            )?)
+        } else {
+            None
+        };
+        let mut fast_removals: Vec<(Vec<u8>, crate::fsx::Meta, Leaf)> = Vec::new();
 
         let mut process_leaf = |entry: &mut StoredEntry,
                                 matcher: &Matcher<'_>,
@@ -714,6 +756,7 @@ impl Repository {
                                 reader: &mut crate::store::odb::ReadSession<
             &crate::store::odb::ObjectDatabase,
         >,
+                                dirs: &mut Option<crate::status::DirCache<'_>>,
                                 index_changed: &mut bool|
          -> Result<(), Error> {
             if entry.stage != 0 {
@@ -735,7 +778,7 @@ impl Repository {
                 let meta = if skip && dir_known_absent(wt, &entry.path, &mut absent_dirs)? {
                     None
                 } else {
-                    wt.lstat(&entry.path)?
+                    lstat_cached(wt, dirs.as_mut(), &entry.path)?
                 };
                 let present = meta.is_some();
                 // A skipped regular file recreated by the user has no
@@ -753,7 +796,30 @@ impl Repository {
                     return Ok(());
                 }
                 if skip && present {
-                    source.insert(entry.path.clone(), leaf);
+                    let fast_clean = if let (Some(policy), Some(m)) = (&fast_stat_policy, meta)
+                        && matches!(entry.mode, 0o100644 | 0o100755)
+                        && !entry.assume_valid
+                        && indexed_attributes.is_empty()
+                    {
+                        let entry_ref = crate::store::index::EntryRef {
+                            path: &entry.path,
+                            mode: entry.mode,
+                            id: entry.id,
+                            stage: entry.stage,
+                            assume_valid: entry.assume_valid,
+                            skip_worktree: entry.skip_worktree,
+                            intent_to_add: entry.intent_to_add,
+                            stat: entry.stat,
+                        };
+                        policy.unchanged(&entry_ref, &m)
+                    } else {
+                        false
+                    };
+                    if fast_clean && let Some(m) = meta {
+                        fast_removals.push((entry.path.clone(), m, leaf));
+                    } else {
+                        source.insert(entry.path.clone(), leaf);
+                    }
                     paths.insert(entry.path.clone());
                     // Each listed directory already has every ancestor in
                     // the set. Siblings need just one lookup, even at depth.
@@ -761,8 +827,7 @@ impl Repository {
                         if prune.contains_key(parent) {
                             break;
                         }
-                        let meta = wt
-                            .lstat(parent)?
+                        let meta = lstat_cached(wt, dirs.as_mut(), parent)?
                             .ok_or_else(|| WorkflowError::ChangedPath(parent.to_vec()))?;
                         prune.insert(parent.to_vec(), meta.id);
                     }
@@ -795,7 +860,7 @@ impl Repository {
                     && projection.sparse
                     && pending.is_none()
                     && cone.dir_state(dir, fold) == ConeDir::Outside
-                    && wt.lstat(dir)?.is_none()
+                    && lstat_cached(wt, dirs.as_mut(), dir)?.is_none()
                 {
                     // Untouched sparse directory remains completely outside the
                     // cone and absent on disk: preserve verbatim with zero ODB reads.
@@ -836,6 +901,7 @@ impl Repository {
                             &mut match_budget,
                             &mut parent_cache,
                             &mut reader,
+                            &mut dirs,
                             &mut index_changed,
                         )?;
                         entries.push(child);
@@ -850,9 +916,37 @@ impl Repository {
                 &mut match_budget,
                 &mut parent_cache,
                 &mut reader,
+                &mut dirs,
                 &mut index_changed,
             )?;
             entries.push(entry);
+        }
+        let mut has_worktree_subdir_attributes = false;
+        if !fast_removals.is_empty() && indexed_attributes.is_empty() {
+            let mut attr_path = Vec::new();
+            for dir in prune.keys() {
+                attr_path.clear();
+                attr_path.extend_from_slice(dir);
+                attr_path.extend_from_slice(b"/.gitattributes");
+                if lstat_cached(wt, dirs.as_mut(), &attr_path)?.is_some() {
+                    has_worktree_subdir_attributes = true;
+                    break;
+                }
+            }
+        }
+        drop(dirs);
+        // If any indexed or untracked worktree `.gitattributes` was discovered,
+        // fall back to full content and attribute verification for all removals.
+        if (!indexed_attributes.is_empty() || has_worktree_subdir_attributes)
+            && !fast_removals.is_empty()
+        {
+            for (path, _, leaf) in fast_removals.drain(..) {
+                source.insert(path, leaf);
+            }
+        }
+        if !fast_removals.is_empty() {
+            let count = fast_removals.len();
+            bump_sparse_perf(|c| c.fast_stat_removals += count);
         }
         validate_names(
             &repo,
@@ -981,6 +1075,18 @@ impl Repository {
         failpoint("sparse-checkout.prepared")?;
         confirm()?;
         checkout.confirm(wt)?;
+        confirm_fast_removals(wt, &fast_removals)?;
+        if !trees.is_empty() {
+            let mut packed_trees = Vec::new();
+            for &id in trees.keys() {
+                if reader.is_packed(id.oid())? {
+                    packed_trees.push(id);
+                }
+            }
+            for id in packed_trees {
+                trees.remove(&id);
+            }
+        }
         self.install_prepared(
             &repo.common,
             trees
@@ -1007,12 +1113,14 @@ impl Repository {
         let effects = || {
             failpoint("sparse-checkout.journaled")?;
             checkout.apply(wt, None)?;
+            apply_fast_removals(wt, &fast_removals)?;
+            let mut prune_dirs =
+                (cfg!(unix) && !failpoints_on).then(|| crate::status::DirCache::new(wt));
             for (path, expected) in prune.iter().rev() {
-                if let Some(meta) = wt.lstat(path)?
+                let meta = lstat_cached(wt, prune_dirs.as_mut(), path)?;
+                if let Some(meta) = meta
                     && meta.kind == Kind::Dir
                     && meta.id == *expected
-                    && wt.read_dir(path)?.is_empty()
-                    && wt.lstat(path)? == Some(meta)
                 {
                     match wt.rmdir(path) {
                         Ok(()) => sync_parent(wt, path, crate::fsx::FsyncComponent::Worktree)?,
@@ -1061,6 +1169,158 @@ impl Repository {
             .into()
         })
     }
+}
+
+fn lstat_cached(
+    wt: &Anchor,
+    dirs: Option<&mut crate::status::DirCache<'_>>,
+    path: &[u8],
+) -> Result<Option<crate::fsx::Meta>, Error> {
+    if let Some(cache) = dirs {
+        match cache.lstat(path) {
+            Ok(meta) => return Ok(meta),
+            Err(_) => return wt.lstat(path),
+        }
+    }
+    wt.lstat(path)
+}
+
+fn confirm_fast_removals(
+    wt: &Anchor,
+    removals: &[(Vec<u8>, crate::fsx::Meta, Leaf)],
+) -> Result<(), Error> {
+    if removals.is_empty() {
+        return Ok(());
+    }
+    let check_slice = |slice: &[(Vec<u8>, crate::fsx::Meta, Leaf)]| -> Result<(), Error> {
+        let mut dirs = crate::status::DirCache::new(wt);
+        for (path, expected, _) in slice {
+            if lstat_cached(wt, Some(&mut dirs), path)? != Some(*expected) {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            }
+        }
+        Ok(())
+    };
+    let workers = if removals.len() >= 512 {
+        std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return check_slice(removals);
+    }
+    let io = crate::fsx::current_io_scope();
+    let chunk_size = removals.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in removals.chunks(chunk_size) {
+            let io = io.clone();
+            handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                check_slice(chunk)
+            })?);
+        }
+        for handle in handles {
+            handle.join().map_err(|_| {
+                Error::UnsupportedCapability("sparse removal confirm worker panicked")
+            })??;
+        }
+        Ok(())
+    })
+}
+
+fn dir_of(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(slash) => &path[..slash],
+        None => b"",
+    }
+}
+
+fn apply_fast_removals(
+    wt: &Anchor,
+    removals: &[(Vec<u8>, crate::fsx::Meta, Leaf)],
+) -> Result<(), Error> {
+    if removals.is_empty() {
+        return Ok(());
+    }
+    let unlink_slice = |slice: &[(Vec<u8>, crate::fsx::Meta, Leaf)]| -> Result<(), Error> {
+        let mut dirs = crate::status::DirCache::new(wt);
+        for (path, _, _) in slice {
+            #[cfg(unix)]
+            let result = match path.iter().rposition(|&b| b == b'/') {
+                Some(slash) => match dirs.get(&path[..slash]) {
+                    Ok(parent) => parent.unlink(&path[slash + 1..]),
+                    Err(Error::UnsupportedCapability("directory cache depth")) => wt.unlink(path),
+                    Err(error) => Err(error),
+                },
+                None => wt.unlink(path),
+            };
+            #[cfg(not(unix))]
+            let result = {
+                let _ = &mut dirs;
+                wt.unlink(path)
+            };
+            match result {
+                Ok(()) => {}
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    };
+    let workers = if removals.len() >= 512 {
+        std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        unlink_slice(removals)?;
+    } else {
+        // Partition on parent directory boundaries so concurrent workers never
+        // contend on the same kernel directory inode mutex.
+        let target = removals.len().div_ceil(workers);
+        let mut slices = Vec::with_capacity(workers);
+        let mut start = 0;
+        while start < removals.len() {
+            let mut end = (start + target).min(removals.len());
+            if end < removals.len() {
+                let boundary_dir = dir_of(&removals[end - 1].0);
+                while end < removals.len() && dir_of(&removals[end].0) == boundary_dir {
+                    end += 1;
+                }
+            }
+            slices.push(&removals[start..end]);
+            start = end;
+        }
+        let io = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(slices.len());
+            for slice in slices {
+                let io = io.clone();
+                handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    unlink_slice(slice)
+                })?);
+            }
+            for handle in handles {
+                handle.join().map_err(|_| {
+                    Error::UnsupportedCapability("sparse removal unlink worker panicked")
+                })??;
+            }
+            Ok::<_, Error>(())
+        })?;
+    }
+    if crate::fsx::current_fsync_policy().should_sync(crate::fsx::FsyncComponent::Worktree) {
+        let mut last_dir: Option<&[u8]> = None;
+        for (path, _, _) in removals {
+            let dir = dir_of(path);
+            if last_dir != Some(dir) {
+                sync_parent(wt, path, crate::fsx::FsyncComponent::Worktree)?;
+                last_dir = Some(dir);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn dir_known_absent(
@@ -1222,6 +1482,7 @@ fn collapse_entries_preserving(
     trees: &mut BTreeMap<ObjectId, Vec<u8>>,
 ) -> Result<Vec<StoredEntry>, Error> {
     let mut collapsed = Vec::with_capacity(entries.len());
+    let mut to_plan: Vec<(usize, Vec<u8>, Vec<StoredEntry>)> = Vec::new();
     let mut entries = entries.into_iter().peekable();
     while let Some(entry) = entries.next() {
         let raw_path = entry.path.strip_suffix(b"/").unwrap_or(&entry.path);
@@ -1279,6 +1540,20 @@ fn collapse_entries_preserving(
             collapsed.push(group.remove(0));
             continue;
         }
+        let slot = collapsed.len();
+        collapsed.push(StoredEntry {
+            path: directory.clone(),
+            id: ObjectId::null(hash),
+            mode: 0o040000,
+            stage: 0,
+            assume_valid: false,
+            skip_worktree: true,
+            intent_to_add: false,
+            stat: Stat::default(),
+        });
+        to_plan.push((slot, directory, group));
+    }
+    let plan_group = |directory: &[u8], group: &[StoredEntry]| {
         let relative: Vec<_> = group
             .iter()
             .map(|entry| {
@@ -1291,18 +1566,45 @@ fn collapse_entries_preserving(
                 (rel, entry.mode, entry.id)
             })
             .collect();
-        let plan = Repository::plan_trees(hash, &relative)?;
-        trees.extend(plan.objects);
-        collapsed.push(StoredEntry {
-            path: directory,
-            id: plan.root,
-            mode: 0o040000,
-            stage: 0,
-            assume_valid: false,
-            skip_worktree: true,
-            intent_to_add: false,
-            stat: Stat::default(),
-        });
+        Repository::plan_trees(hash, &relative)
+    };
+    let workers = if to_plan.len() >= 16 && !super::object::failpoint_active() {
+        std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (slot, directory, group) in to_plan {
+            let plan = plan_group(&directory, &group)?;
+            collapsed[slot].id = plan.root;
+            trees.extend(plan.objects);
+        }
+    } else {
+        let planned = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let chunk_size = to_plan.len().div_ceil(workers);
+            for chunk in to_plan.chunks(chunk_size) {
+                handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (slot, directory, group) in chunk {
+                        let plan = plan_group(directory, group)?;
+                        out.push((*slot, plan.root, plan.objects));
+                    }
+                    Ok::<_, Error>(out)
+                })?);
+            }
+            let mut all = Vec::with_capacity(to_plan.len());
+            for handle in handles {
+                all.extend(handle.join().map_err(|_| {
+                    Error::UnsupportedCapability("sparse tree planning worker panicked")
+                })??);
+            }
+            Ok::<_, Error>(all)
+        })?;
+        for (slot, root, objects) in planned {
+            collapsed[slot].id = root;
+            trees.extend(objects);
+        }
     }
     Ok(collapsed)
 }

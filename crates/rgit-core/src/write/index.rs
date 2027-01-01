@@ -4601,8 +4601,10 @@ impl MetadataSnapshot {
                 } else {
                     handle.read_dir_types(b"")?
                 };
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
                 let mut entries = handle.read_dir_types(b"")?;
+                #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+                let entries = handle.read_dir_types(b"")?;
                 #[cfg(not(target_os = "macos"))]
                 if !directory.is_empty()
                     && entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(b".git"))

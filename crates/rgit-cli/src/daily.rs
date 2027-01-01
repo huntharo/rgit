@@ -244,6 +244,9 @@ impl Log {
                 continue;
             }
             match s {
+                "--ignore-missing" if !args.order.ignore_missing => {
+                    args.order.ignore_missing = true;
+                }
                 "--no-renames" if !args.order.no_renames => args.order.no_renames = true,
                 "--no-abbrev" if !args.order.no_abbrev => {
                     // Match Log's conditional Clap default without building
@@ -489,15 +492,20 @@ impl Log {
             .then(|| repo.abbreviations(self.pretty.abbrev()))
             .transpose()?;
         let null = ObjectId::null(repo.object_hash());
-        // Keep octopus merges on their general path without forcing all
-        // neighboring two-parent merges through it too.
-        for page in history
-            .chunk_by_mut(|a, b| a.display_parents.len() == b.display_parents.len())
-            .flat_map(|run| run.chunks_mut(4096))
-        {
-            let mut pairs = if self.search_display.cc || self.search_display.full_combined {
+        // Batch all two-parent merges across each 4,096-commit page in one
+        // parallel pass so interspersed octopus merges never split the worker
+        // pool or force repeated commit-graph / pack-catalog setup.
+        let use_combined = self.search_display.cc || self.search_display.full_combined;
+        for page in history.chunks_mut(4096) {
+            let mut pairs = if use_combined {
+                let two_parent: Vec<usize> = page
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.display_parents.len() == 2)
+                    .map(|(idx, _)| idx)
+                    .collect();
                 combined
-                    .pairs(page, selection)?
+                    .pairs_indexed(page, &two_parent, selection)?
                     .unwrap_or_default()
                     .into_iter()
             } else {
@@ -506,10 +514,14 @@ impl Log {
             for entry in page {
                 let merge = entry.display_parents.len() > 1;
                 let mut raw = Vec::new();
-                if merge && (self.search_display.cc || self.search_display.full_combined) {
-                    let rows = match pairs.next() {
-                        Some(rows) => rows,
-                        None => combined.rows(entry, selection)?,
+                if merge && use_combined {
+                    let rows = if entry.display_parents.len() == 2 {
+                        match pairs.next() {
+                            Some(rows) => rows,
+                            None => combined.rows(entry, selection)?,
+                        }
+                    } else {
+                        combined.rows(entry, selection)?
                     };
                     entry.diff.combined = Some(Vec::new());
                     for row in rows {
@@ -1791,6 +1803,50 @@ pub fn run(
                 similarity.history_renames = Some(false);
                 similarity.copies = None;
                 similarity.copies_harder = false;
+            }
+            // Fast path for pure commit-OID listings (`log --format=%H` with
+            // no diff, graph, filters, pathspecs, notes, or per-commit metadata):
+            // check the compiled format directly (`is_pure_full_hash`) and stream
+            // commit IDs via `rev_list` + commit-graph without inflating commit
+            // objects or scanning loose fanouts for unused abbreviations.
+            if diff == HistoryDiff::None
+                && !args.pretty.is_oneline()
+                && format.is_pure_full_hash()
+                && !args.order.raw
+                && !args.targets.graph
+                && !display.follow
+                && !display.show_parents
+                && !display.children
+                && !display.show_trees
+                && !args.mode.show_signature
+                && !args.mode.remerge_diff
+                && args.mode.dirstat.is_none()
+                && !args.selection.show_pulls
+                && paths.is_empty()
+                && !args.filters.active()
+                && filter.is_none()
+                && search.pickaxe.is_none()
+                && search.pickaxe_lines.is_none()
+                && search.find_object.is_none()
+                && line_trace.is_none()
+                && decoration_filter.is_empty()
+            {
+                let hex_len = repo.object_hash().byte_len() * 2;
+                let rev_args: Vec<&rgit_core::BStr> =
+                    if revisions.is_empty() && !walk.has_ref_selectors() {
+                        vec![rgit_core::BStr::new(b"HEAD")]
+                    } else {
+                        revisions.clone()
+                    };
+                let listed = repo.rev_list(&rev_args, &walk, rgit_core::GraphLimits::default())?;
+                if listed.graph_warning.is_none() {
+                    let mut buf = Vec::with_capacity(listed.commits.len() * (hex_len + 1));
+                    for commit in listed.commits {
+                        writeln!(buf, "{}", commit.id)?;
+                    }
+                    out.write_all(&buf)?;
+                    return Ok(Some(0));
+                }
             }
             let (mut history, needed) = repo.history_diff_report(
                 &revisions,

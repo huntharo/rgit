@@ -136,6 +136,9 @@ pub struct StatusOptions {
     pub untracked: UntrackedMode,
     pub ignored: IgnoredMode,
     pub branch: bool,
+    /// Skip ahead/behind graph walks while still reporting whether the branch
+    /// matches its upstream (`--no-ahead-behind`).
+    pub no_ahead_behind: bool,
     pub rename_threshold: Option<u8>,
     /// Override `submodule.<name>.ignore` and `diff.ignoreSubmodules`.
     pub ignore_submodules: Option<crate::submodule::IgnoreSubmodules>,
@@ -275,8 +278,15 @@ impl Repository {
         wt: &Anchor,
         head: Option<ObjectId>,
     ) -> Result<Option<IndexView>, Error> {
+        if head.is_none()
+            && !crate::diff::failpoint_active()
+            && let Some(view) = IndexView::read_sparse_visible_at(git, self.object_hash(), wt)?
+        {
+            return Ok(Some(view));
+        }
         let mut state = self.read_index_raw_anchored(git)?;
         let mut collapsed = false;
+        let mut dirs = DirCache::new(wt);
         for row in &state.entries {
             if row.mode != 0o040000 {
                 continue;
@@ -284,7 +294,7 @@ impl Repository {
             let Some(path) = row.path.strip_suffix(b"/") else {
                 return Ok(None);
             };
-            if !row.skip_worktree || row.stage != 0 || !matches!(wt.lstat(path), Ok(None)) {
+            if !row.skip_worktree || row.stage != 0 || !matches!(dirs.lstat(path), Ok(None)) {
                 return Ok(None);
             }
             collapsed = true;
@@ -358,15 +368,55 @@ impl Repository {
             && matches!(options.untracked, UntrackedMode::Normal)
             && options.ignored == IgnoredMode::No;
         let slot = std::sync::OnceLock::new();
-        let resolve_head = || -> Result<_, Error> {
-            let (head_name, head_id) = self.inner.head_reference()?;
-            let id = head_id.map(ObjectId::from);
-            let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
-            let root = id.map(|id| objects.tree_id(id, hash)).transpose()?;
-            Ok((head_name, id, objects, root))
+        // Resolve HEAD once up front when reporting branch tracking so
+        // `ahead_behind` can overlap with index verification and worktree
+        // statting instead of running serially after them.
+        let pre_head = if options.branch && preview.is_none() {
+            Some(self.inner.head_reference()?)
+        } else {
+            None
         };
-        let sparse =
-            if preview.is_none() && !checkout && self.config_bool("index.sparse")? == Some(true) {
+        let needs_parallel_branch = pre_head
+            .as_ref()
+            .filter(|_| !checkout && !options.no_ahead_behind && !crate::diff::failpoint_active())
+            .and_then(|(name, id)| {
+                let id = (*id).map(ObjectId::from)?;
+                let short = name.as_deref()?.strip_prefix(b"refs/heads/")?;
+                let (display, upstream_ref) = upstream(self.inner.config(), short)?;
+                let target = self.inner.exact_ref_id(&upstream_ref).ok()??;
+                let target = ObjectId::from(target);
+                (id != target).then(|| (short.to_vec(), id, display, target))
+            });
+        let io_scope = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let branch_job = needs_parallel_branch.map(|(short, id, display, target)| {
+                let io_scope = io_scope.clone();
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io_scope);
+                    let counts = self.ahead_behind(id, target)?;
+                    Ok::<BranchStatus, Error>(BranchStatus {
+                        id: Some(id),
+                        name: Some(short),
+                        upstream: Some(display),
+                        ahead_behind: Some(counts),
+                    })
+                })
+            });
+            let mut pre_head = pre_head;
+            let mut resolve_head = || -> Result<_, Error> {
+                let (head_name, head_id) = match pre_head.take() {
+                    Some(pair) => pair,
+                    None => self.inner.head_reference()?,
+                };
+                let id = head_id.map(ObjectId::from);
+                let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+                let root = id.map(|id| objects.tree_id(id, hash)).transpose()?;
+                Ok((head_name, id, objects, root))
+            };
+            let sparse = if preview.is_none()
+                && !checkout
+                && self.config_bool("index.sparse")? == Some(true)
+            {
                 let (name, id, objects, root) = resolve_head()?;
                 if let Some(root) = root
                     && !objects.has_replacements()
@@ -379,556 +429,642 @@ impl Repository {
             } else {
                 None
             };
-        let (index, head_name, id, head, prepared, mut objects) = if let Some(view) = preview {
-            let (name, id, mut objects, root) = resolve_head()?;
-            let index = slot.get_or_init(|| view);
-            let head = match root {
-                Some(root) => cache_tree::head_view(&mut objects, root, hash, index, None)?,
-                None => cache_tree::HeadView::empty(),
-            };
-            (index, name, id, head, None, objects)
-        } else if let Some((view, name, id, objects)) = sparse {
-            let head = cache_tree::HeadView::shared_index(view.len());
-            (slot.get_or_init(|| view), name, id, head, None, objects)
-        } else {
-            let (index, head_tree, analysis) =
-                self.read_index_view_into(&git, &slot, resolve_head, |index| {
-                    let cache_tree = cache_tree::CacheTree::for_index(index, hash);
-                    let prepared = untracked_cache
-                        .then(|| crate::status::untracked_cache::prepare(index, hash, ignorecase));
-                    (cache_tree, prepared)
-                })?;
-            let (head_name, id, mut objects, root) = head_tree?;
-            let (cache_tree, prepared) = analysis;
-            let head = match root {
-                Some(root) => {
-                    cache_tree::head_view(&mut objects, root, hash, index, Some(&cache_tree?))?
+            let collect_attrs_eager = !matches!(options.untracked, UntrackedMode::None);
+            let scan_index_meta = |index: &IndexView| -> (Vec<usize>, Vec<usize>) {
+                let mut gitlinks = Vec::new();
+                let mut attrs = Vec::new();
+                if collect_attrs_eager {
+                    for position in 0..index.len() {
+                        if index.mode(position) == GITLINK && index.stage(position) == 0 {
+                            gitlinks.push(position);
+                        }
+                        let path = index.path(position);
+                        if path.len() >= 14
+                            && path.last() == Some(&b's')
+                            && path
+                                .strip_suffix(b".gitattributes")
+                                .is_some_and(|dir| dir.is_empty() || dir.ends_with(b"/"))
+                        {
+                            attrs.push(position);
+                        }
+                    }
+                } else if index.fully_staged() {
+                    for position in 0..index.len() {
+                        if index.mode(position) == GITLINK {
+                            gitlinks.push(position);
+                        }
+                    }
+                } else {
+                    for position in 0..index.len() {
+                        if index.mode(position) == GITLINK && index.stage(position) == 0 {
+                            gitlinks.push(position);
+                        }
+                    }
                 }
-                None => cache_tree::HeadView::empty(),
+                (gitlinks, attrs)
             };
-            (index, head_name, id, head, prepared, objects)
-        };
-        let branch = options
-            .branch
-            .then(|| self.status_branch(head_name, id))
-            .transpose()?;
-        let mut probe = None;
-        let mut ignore_modes = BTreeMap::new();
-        // Single scan over the index to find both stage-0 gitlinks and
-        // indexed `.gitattributes` entries without touching all paths twice.
-        let mut indexed_attrs = Vec::new();
-        let mut index_gitlinks = Vec::new();
-        for position in 0..index.len() {
-            if index.mode(position) == GITLINK && index.stage(position) == 0 {
-                index_gitlinks.push(index.path(position));
-            }
-            let path = index.path(position);
-            if path.len() >= 14
-                && path.last() == Some(&b's')
-                && path.ends_with(b".gitattributes")
-                && let Some(entry) = index.get(position)
-            {
-                indexed_attrs.push(entry.to_index_entry());
-            }
-        }
-        // Gitlinks inside directories the cache-tree shares with HEAD are
-        // also index rows, so HEAD's remaining rows and the index cover all.
-        let gitlinks = head
-            .entries
-            .iter()
-            .filter(|entry| entry.mode == GITLINK && entry.stage == 0)
-            .map(|entry| entry.path.as_slice())
-            .chain(index_gitlinks);
-        for path in gitlinks {
-            if !ignore_modes.contains_key(path) {
-                let probe = match &mut probe {
-                    Some(probe) => probe,
-                    None if checkout => probe.insert(GitlinkProbe::for_checkout(self, depth)?),
-                    None => probe.insert(GitlinkProbe::new(self, depth)?),
+            let (
+                index,
+                head_name,
+                id,
+                head,
+                prepared,
+                index_gitlink_pos,
+                index_attr_pos,
+                mut objects,
+            ) = if let Some(view) = preview {
+                let (name, id, mut objects, root) = resolve_head()?;
+                let index = slot.get_or_init(|| view);
+                let head = match root {
+                    Some(root) => cache_tree::head_view(&mut objects, root, hash, index, None)?,
+                    None => cache_tree::HeadView::empty(),
                 };
-                let mode =
-                    probe.ignore_for(path, options.ignore_submodules, IgnoreSubmodules::None)?;
-                ignore_modes.insert(path.to_vec(), mode);
+                let (gitlinks, attrs) = scan_index_meta(index);
+                (index, name, id, head, None, gitlinks, attrs, objects)
+            } else if let Some((view, name, id, objects)) = sparse {
+                let head = cache_tree::HeadView::shared_index(view.len());
+                let index = slot.get_or_init(|| view);
+                let (gitlinks, attrs) = scan_index_meta(index);
+                (index, name, id, head, None, gitlinks, attrs, objects)
+            } else {
+                let (index, head_tree, analysis) =
+                    self.read_index_view_into(&git, &slot, resolve_head, |index| {
+                        let cache_tree = cache_tree::CacheTree::for_index(index, hash);
+                        let prepared = untracked_cache.then(|| {
+                            crate::status::untracked_cache::prepare(index, hash, ignorecase)
+                        });
+                        let (gitlinks, attrs) = scan_index_meta(index);
+                        (cache_tree, prepared, gitlinks, attrs)
+                    })?;
+                let (head_name, id, mut objects, root) = head_tree?;
+                let (cache_tree, prepared, gitlinks, attrs) = analysis;
+                let head = match root {
+                    Some(root) => {
+                        cache_tree::head_view(&mut objects, root, hash, index, Some(&cache_tree?))?
+                    }
+                    None => cache_tree::HeadView::empty(),
+                };
+                (
+                    index, head_name, id, head, prepared, gitlinks, attrs, objects,
+                )
+            };
+            let mut probe = None;
+            let mut ignore_modes = BTreeMap::new();
+            // Gitlinks inside directories the cache-tree shares with HEAD are
+            // also index rows, so HEAD's remaining rows and the index cover all.
+            let gitlinks = head
+                .entries
+                .iter()
+                .filter(|entry| entry.mode == GITLINK && entry.stage == 0)
+                .map(|entry| entry.path.as_slice())
+                .chain(index_gitlink_pos.iter().map(|&pos| index.path(pos)));
+            for path in gitlinks {
+                if !ignore_modes.contains_key(path) {
+                    let probe = match &mut probe {
+                        Some(probe) => probe,
+                        None if checkout => probe.insert(GitlinkProbe::for_checkout(self, depth)?),
+                        None => probe.insert(GitlinkProbe::new(self, depth)?),
+                    };
+                    let mode = probe.ignore_for(
+                        path,
+                        options.ignore_submodules,
+                        IgnoreSubmodules::None,
+                    )?;
+                    ignore_modes.insert(path.to_vec(), mode);
+                }
             }
-        }
-        // Configured ignore modes control worktree dirt. Only an explicit
-        // --ignore-submodules=all suppresses staged changes in status.
-        let hidden = |path: &[u8]| {
-            (checkout || options.ignore_submodules == Some(IgnoreSubmodules::All))
-                && ignore_modes.get(path) == Some(&IgnoreSubmodules::All)
-        };
-        let mut staged = staged_against(&head, index)
-            .into_iter()
-            .filter(|(path, _)| !hidden(path))
-            .map(diff_entry)
-            .collect::<Vec<_>>();
-        let mut worktree =
-            WorktreeRead::new_lazy_with_case(self, &wt, &common, ignorecase, indexed_attrs)?;
-        #[cfg(target_os = "macos")]
-        worktree.enable_apfs_cache(&git, index.modified());
-        let monitor = if checkout {
-            None
-        } else {
-            crate::fsmonitor::precise(self, &git, index.fsmonitor())
-        };
-        // Reported paths always recheck metadata while reading content.
-        worktree.set_monitor(monitor.clone().unwrap_or_default());
-        let trust = Trust::new(self, index, monitor.as_ref(), worktree.ignorecase)?;
-        let mut checks = ContentChecks::new(index, &trust, filter.is_none());
-        // Classify untracked paths before opening any tracked file, so the
-        // listing reflects the worktree as it stood when status began.
-        let (untracked, ignored) = if matches!(options.untracked, UntrackedMode::None) {
-            // Nothing below the root is listed when untracked files are hidden.
-            // Still run the parallel anchored stat batch eagerly on non-macOS
-            // when the index is large enough so `-uno` saturates all cores.
-            #[cfg(not(target_os = "macos"))]
-            if checks.parallel_stat() && !checkout && checks.prefetch_stats_detached(&wt, 0) {
-                record_parallel_stat_batch();
-            }
-            (BTreeSet::new(), BTreeSet::new())
-        } else {
-            // The untracked cache records unfiltered collapsed directories,
-            // so a pathspec always walks.
-            let cached = if untracked_cache {
-                trust.untracked_from_cache(
+            // Configured ignore modes control worktree dirt. Only an explicit
+            // --ignore-submodules=all suppresses staged changes in status.
+            let hidden = |path: &[u8]| {
+                (checkout || options.ignore_submodules == Some(IgnoreSubmodules::All))
+                    && ignore_modes.get(path) == Some(&IgnoreSubmodules::All)
+            };
+            let mut staged = staged_against(&head, index)
+                .into_iter()
+                .filter(|(path, _)| !hidden(path))
+                .map(diff_entry)
+                .collect::<Vec<_>>();
+            let monitor = if checkout {
+                None
+            } else {
+                crate::fsmonitor::precise(self, &git, index.fsmonitor())
+            };
+            let build_worktree = || -> Result<WorktreeRead<'_>, Error> {
+                let indexed_attrs: Vec<IndexEntry> = if collect_attrs_eager {
+                    index_attr_pos
+                        .iter()
+                        .filter_map(|&pos| index.get(pos))
+                        .map(|entry| entry.to_index_entry())
+                        .collect()
+                } else {
+                    (0..index.len())
+                        .filter(|&pos| {
+                            let path = index.path(pos);
+                            path.len() >= 14
+                                && path.last() == Some(&b's')
+                                && path
+                                    .strip_suffix(b".gitattributes")
+                                    .is_some_and(|dir| dir.is_empty() || dir.ends_with(b"/"))
+                        })
+                        .filter_map(|pos| index.get(pos))
+                        .map(|entry| entry.to_index_entry())
+                        .collect()
+                };
+                let mut wt_reader = WorktreeRead::new_lazy_with_case(
                     self,
                     &wt,
                     &common,
-                    index,
-                    prepared
-                        .as_ref()
-                        .map(|prepared| (ignorecase, prepared.as_ref())),
-                    &mut worktree,
-                )?
+                    ignorecase,
+                    indexed_attrs,
+                )?;
+                #[cfg(target_os = "macos")]
+                wt_reader.enable_apfs_cache(&git, index.modified());
+                // Reported paths always recheck metadata while reading content.
+                wt_reader.set_monitor(monitor.clone().unwrap_or_default());
+                Ok(wt_reader)
+            };
+            let trust = Trust::new(self, index, monitor.as_ref(), ignorecase)?;
+            let mut checks = ContentChecks::new(index, &trust, filter.is_none());
+            // Classify untracked paths before opening any tracked file, so the
+            // listing reflects the worktree as it stood when status began.
+            let mut worktree: Option<WorktreeRead<'_>> = None;
+            let (untracked, ignored) = if matches!(options.untracked, UntrackedMode::None) {
+                // Nothing below the root is listed when untracked files are hidden.
+                // Still run the parallel anchored stat batch eagerly on non-macOS
+                // when the index is large enough so `-uno` saturates all cores.
+                #[cfg(not(target_os = "macos"))]
+                if checks.parallel_stat() && !checkout && checks.prefetch_stats_detached(&wt, 0) {
+                    record_parallel_stat_batch();
+                }
+                (BTreeSet::new(), BTreeSet::new())
             } else {
-                None
-            };
-            match cached {
-                Some(untracked) => (untracked, BTreeSet::new()),
-                None => {
-                    // On Linux, tracked stat checks only read immutable index/trust
-                    // state and never open file contents; overlap them with the
-                    // untracked directory walk so both phases finish together.
-                    #[cfg(target_os = "linux")]
-                    let (walk, single_pass) = if checks.parallel_stat()
-                        && !checkout
-                        && options.ignored == IgnoredMode::No
-                        && filter.is_none()
-                        && index.len() >= 1024
-                        && !crate::diff::failpoint_active()
-                    {
-                        let (walk, sp) = walk_status_single_pass(
-                            &wt,
-                            index,
-                            &trust,
-                            &mut checks,
-                            &mut worktree,
-                            ignorecase,
-                        )?;
-                        (walk, Some(sp))
-                    } else if checks.parallel_stat() && !checkout {
-                        let io = crate::fsx::current_io_scope();
-                        let wt_ref = &wt;
-                        let checks_ref = &mut checks;
-                        let walk = std::thread::scope(|scope| {
-                            let stat_job = std::thread::Builder::new()
-                                .spawn_scoped(scope, move || {
-                                    let _guard = crate::fsx::enter_io_scope(io);
-                                    checks_ref.prefetch_stats_detached(wt_ref, 0)
-                                })
-                                .ok();
-                            let walk =
-                                walk_status(&wt, index.len(), &mut worktree, options.ignored);
-                            if let Some(handle) = stat_job
-                                && matches!(handle.join(), Ok(true))
-                            {
-                                record_parallel_stat_batch();
-                            }
-                            walk
-                        })?;
-                        (walk, None)
-                    } else {
-                        (
-                            walk_status(&wt, index.len(), &mut worktree, options.ignored)?,
-                            None,
-                        )
-                    };
-                    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
-                    let walk = if checks.parallel_stat() && !checkout {
-                        let io = crate::fsx::current_io_scope();
-                        let wt_ref = &wt;
-                        let checks_ref = &mut checks;
-                        std::thread::scope(|scope| {
-                            let stat_job = std::thread::Builder::new()
-                                .spawn_scoped(scope, move || {
-                                    let _guard = crate::fsx::enter_io_scope(io);
-                                    checks_ref.prefetch_stats_detached(wt_ref, 0)
-                                })
-                                .ok();
-                            let walk =
-                                walk_status(&wt, index.len(), &mut worktree, options.ignored);
-                            if let Some(handle) = stat_job
-                                && matches!(handle.join(), Ok(true))
-                            {
-                                record_parallel_stat_batch();
-                            }
-                            walk
-                        })?
-                    } else {
-                        walk_status(&wt, index.len(), &mut worktree, options.ignored)?
-                    };
-                    #[cfg(target_os = "macos")]
-                    let walk = walk_status(&wt, index.len(), &mut worktree, options.ignored)?;
-                    // A normal walk already tested every directory before dispatch.
-                    let ignored = |path: &[u8], directory| {
-                        if directory && options.ignored == IgnoredMode::No {
-                            Ok(false)
+                let worktree = worktree.insert(build_worktree()?);
+                // The untracked cache records unfiltered collapsed directories,
+                // so a pathspec always walks.
+                let cached = if untracked_cache {
+                    trust.untracked_from_cache(
+                        self,
+                        &wt,
+                        &common,
+                        index,
+                        prepared
+                            .as_ref()
+                            .map(|prepared| (ignorecase, prepared.as_ref())),
+                        worktree,
+                    )?
+                } else {
+                    None
+                };
+                match cached {
+                    Some(untracked) => (untracked, BTreeSet::new()),
+                    None => {
+                        // On Linux, tracked stat checks only read immutable index/trust
+                        // state and never open file contents; overlap them with the
+                        // untracked directory walk so both phases finish together.
+                        #[cfg(target_os = "linux")]
+                        let (walk, single_pass) = if checks.parallel_stat()
+                            && !checkout
+                            && options.ignored == IgnoredMode::No
+                            && filter.is_none()
+                            && index.len() >= 1024
+                            && !crate::diff::failpoint_active()
+                        {
+                            let (walk, sp) = walk_status_single_pass(
+                                &wt,
+                                index,
+                                &trust,
+                                &mut checks,
+                                worktree,
+                                ignorecase,
+                            )?;
+                            (walk, Some(sp))
+                        } else if checks.parallel_stat() && !checkout {
+                            let io = crate::fsx::current_io_scope();
+                            let wt_ref = &wt;
+                            let checks_ref = &mut checks;
+                            let walk = std::thread::scope(|scope| {
+                                let stat_job = std::thread::Builder::new()
+                                    .spawn_scoped(scope, move || {
+                                        let _guard = crate::fsx::enter_io_scope(io);
+                                        checks_ref.prefetch_stats_detached(wt_ref, 0)
+                                    })
+                                    .ok();
+                                let walk = walk_status(&wt, index.len(), worktree, options.ignored);
+                                if let Some(handle) = stat_job
+                                    && matches!(handle.join(), Ok(true))
+                                {
+                                    record_parallel_stat_batch();
+                                }
+                                walk
+                            })?;
+                            (walk, None)
                         } else {
-                            worktree.ignored_child(path, directory)
-                        }
-                    };
-                    #[cfg(target_os = "linux")]
-                    let classified = if let Some(sp) = single_pass {
-                        untracked_paths_single_pass(
-                            &sp,
-                            options.untracked,
-                            options.ignored,
-                            &walk,
-                            worktree.ignorecase,
-                            filter,
-                        )?
-                    } else if worktree.ignorecase {
-                        untracked_paths_of(
-                            (0..index.len()).map(|position| index.path(position)),
-                            options.untracked,
-                            options.ignored,
-                            &walk,
-                            true,
-                            ignored,
-                            filter,
-                        )?
-                    } else {
-                        untracked_paths_index(
-                            index,
-                            options.untracked,
-                            options.ignored,
-                            &walk,
-                            ignored,
-                            filter,
-                        )?
-                    };
-                    #[cfg(not(target_os = "linux"))]
-                    let classified = if worktree.ignorecase {
-                        untracked_paths_of(
-                            (0..index.len()).map(|position| index.path(position)),
-                            options.untracked,
-                            options.ignored,
-                            &walk,
-                            true,
-                            ignored,
-                            filter,
-                        )?
-                    } else {
-                        untracked_paths_index(
-                            index,
-                            options.untracked,
-                            options.ignored,
-                            &walk,
-                            ignored,
-                            filter,
-                        )?
-                    };
-                    classified
-                }
-            }
-        };
-        let mut dirs = DirCache::new(&wt);
-        let mut conflicts = BTreeMap::new();
-        let mut working_modes = BTreeMap::new();
-        let mut added_versions = BTreeMap::new();
-        let mut unstaged = Vec::new();
-        let mut submodules = BTreeMap::new();
-        let absent = StatusVersion {
-            mode: 0,
-            id: ObjectId::null(hash),
-        };
-        let parallel_stat = checks.parallel_stat();
-        #[cfg(not(target_os = "macos"))]
-        let skip_tracked_loop = parallel_stat && monitor.is_none() && checks.all_entries_proven();
-        #[cfg(target_os = "macos")]
-        let skip_tracked_loop = false;
-        for position in 0..if skip_tracked_loop { 0 } else { index.len() } {
-            // Most rows of a monitored worktree need no more than this.
-            if cfg!(not(target_os = "macos"))
-                && index.mode(position) != GITLINK
-                && index.plain(position)
-                && trust.monitor_clean(position, index.path(position))
-            {
-                continue;
-            }
-            // Reuse the same ordered, guarded stat window as worktree diff.
-            // A proven plain row needs neither a second decode nor a
-            // content plan. Monitor changes and racy rows still fall through.
-            if parallel_stat && checks.proven(&mut worktree, position) {
-                continue;
-            }
-            let Some(row) = index.get(position) else {
-                continue;
-            };
-            if row.stage != 0 {
-                let slots = conflicts.entry(row.path).or_insert([None, None, None]);
-                if let Some(slot) = slots.get_mut(usize::from(row.stage - 1)) {
-                    *slot = Some(row.to_index_entry());
-                }
-                continue;
-            }
-            if row.mode == GITLINK && !row.intent_to_add {
-                let ignore = ignore_modes.get(row.path).copied().unwrap_or_default();
-                if ignore == IgnoreSubmodules::All {
-                    continue;
-                }
-                let probe = match &mut probe {
-                    Some(probe) => probe,
-                    None => probe.insert(GitlinkProbe::new(self, depth)?),
-                };
-                // Without untracked files (`-uno`), untracked content inside a
-                // submodule is not reported either, as in Git (PWR-504).
-                let scan = if matches!(options.untracked, UntrackedMode::None) {
-                    ignore.max(IgnoreSubmodules::Untracked)
-                } else {
-                    ignore
-                };
-                match probe.observe(row.path, scan)? {
-                    GitlinkObservation::Missing => {
-                        working_modes.insert(row.path, 0);
-                        unstaged.push(diff_entry((row.path.to_vec(), b'D')));
-                        continue;
-                    }
-                    GitlinkObservation::Unpopulated => continue,
-                    GitlinkObservation::Populated(observed) => {
-                        let flags = SubmoduleFlags {
-                            commit_changed: observed.head != row.id,
-                            modified: observed.modified,
-                            untracked: observed.untracked,
+                            (
+                                walk_status(&wt, index.len(), worktree, options.ignored)?,
+                                None,
+                            )
                         };
-                        if flags != SubmoduleFlags::default() {
-                            working_modes.insert(row.path, GITLINK);
-                            submodules.insert(row.path, flags);
-                            unstaged.push(diff_entry((row.path.to_vec(), b'M')));
+                        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+                        let walk = if checks.parallel_stat() && !checkout {
+                            let io = crate::fsx::current_io_scope();
+                            let wt_ref = &wt;
+                            let checks_ref = &mut checks;
+                            std::thread::scope(|scope| {
+                                let stat_job = std::thread::Builder::new()
+                                    .spawn_scoped(scope, move || {
+                                        let _guard = crate::fsx::enter_io_scope(io);
+                                        checks_ref.prefetch_stats_detached(wt_ref, 0)
+                                    })
+                                    .ok();
+                                let walk = walk_status(&wt, index.len(), worktree, options.ignored);
+                                if let Some(handle) = stat_job
+                                    && matches!(handle.join(), Ok(true))
+                                {
+                                    record_parallel_stat_batch();
+                                }
+                                walk
+                            })?
+                        } else {
+                            walk_status(&wt, index.len(), worktree, options.ignored)?
+                        };
+                        #[cfg(target_os = "macos")]
+                        let walk = walk_status(&wt, index.len(), worktree, options.ignored)?;
+                        // A normal walk already tested every directory before dispatch.
+                        let ignored = |path: &[u8], directory| {
+                            if directory && options.ignored == IgnoredMode::No {
+                                Ok(false)
+                            } else {
+                                worktree.ignored_child(path, directory)
+                            }
+                        };
+                        #[cfg(target_os = "linux")]
+                        let classified = if let Some(sp) = single_pass {
+                            untracked_paths_single_pass(
+                                &sp,
+                                options.untracked,
+                                options.ignored,
+                                &walk,
+                                worktree.ignorecase,
+                                filter,
+                            )?
+                        } else if worktree.ignorecase {
+                            untracked_paths_of(
+                                (0..index.len()).map(|position| index.path(position)),
+                                options.untracked,
+                                options.ignored,
+                                &walk,
+                                true,
+                                ignored,
+                                filter,
+                            )?
+                        } else {
+                            untracked_paths_index(
+                                index,
+                                options.untracked,
+                                options.ignored,
+                                &walk,
+                                ignored,
+                                filter,
+                            )?
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let classified = if worktree.ignorecase {
+                            untracked_paths_of(
+                                (0..index.len()).map(|position| index.path(position)),
+                                options.untracked,
+                                options.ignored,
+                                &walk,
+                                true,
+                                ignored,
+                                filter,
+                            )?
+                        } else {
+                            untracked_paths_index(
+                                index,
+                                options.untracked,
+                                options.ignored,
+                                &walk,
+                                ignored,
+                                filter,
+                            )?
+                        };
+                        classified
+                    }
+                }
+            };
+            let mut dirs = DirCache::new(&wt);
+            let mut conflicts = BTreeMap::new();
+            let mut working_modes = BTreeMap::new();
+            let mut added_versions = BTreeMap::new();
+            let mut unstaged = Vec::new();
+            let mut submodules = BTreeMap::new();
+            let absent = StatusVersion {
+                mode: 0,
+                id: ObjectId::null(hash),
+            };
+            let parallel_stat = checks.parallel_stat();
+            #[cfg(not(target_os = "macos"))]
+            let skip_tracked_loop =
+                parallel_stat && monitor.is_none() && checks.all_entries_proven();
+            #[cfg(target_os = "macos")]
+            let skip_tracked_loop = false;
+            if skip_tracked_loop {
+                if worktree.is_none() {
+                    crate::diff::verify_clean_status_metadata(self, &wt, &common)?;
+                }
+            } else {
+                let worktree = match &mut worktree {
+                    Some(wt_reader) => wt_reader,
+                    None => worktree.insert(build_worktree()?),
+                };
+                for position in 0..index.len() {
+                    // Most rows of a monitored worktree need no more than this.
+                    if cfg!(not(target_os = "macos"))
+                        && index.mode(position) != GITLINK
+                        && index.plain(position)
+                        && trust.monitor_clean(position, index.path(position))
+                    {
+                        continue;
+                    }
+                    // Reuse the same ordered, guarded stat window as worktree diff.
+                    // A proven plain row needs neither a second decode nor a
+                    // content plan. Monitor changes and racy rows still fall through.
+                    if parallel_stat && checks.proven(worktree, position) {
+                        continue;
+                    }
+                    let Some(row) = index.get(position) else {
+                        continue;
+                    };
+                    if row.stage != 0 {
+                        let slots = conflicts.entry(row.path).or_insert([None, None, None]);
+                        if let Some(slot) = slots.get_mut(usize::from(row.stage - 1)) {
+                            *slot = Some(row.to_index_entry());
                         }
                         continue;
                     }
-                    GitlinkObservation::Replaced => {}
+                    if row.mode == GITLINK && !row.intent_to_add {
+                        let ignore = ignore_modes.get(row.path).copied().unwrap_or_default();
+                        if ignore == IgnoreSubmodules::All {
+                            continue;
+                        }
+                        let probe = match &mut probe {
+                            Some(probe) => probe,
+                            None => probe.insert(GitlinkProbe::new(self, depth)?),
+                        };
+                        // Without untracked files (`-uno`), untracked content inside a
+                        // submodule is not reported either, as in Git (PWR-504).
+                        let scan = if matches!(options.untracked, UntrackedMode::None) {
+                            ignore.max(IgnoreSubmodules::Untracked)
+                        } else {
+                            ignore
+                        };
+                        match probe.observe(row.path, scan)? {
+                            GitlinkObservation::Missing => {
+                                working_modes.insert(row.path, 0);
+                                unstaged.push(diff_entry((row.path.to_vec(), b'D')));
+                                continue;
+                            }
+                            GitlinkObservation::Unpopulated => continue,
+                            GitlinkObservation::Populated(observed) => {
+                                let flags = SubmoduleFlags {
+                                    commit_changed: observed.head != row.id,
+                                    modified: observed.modified,
+                                    untracked: observed.untracked,
+                                };
+                                if flags != SubmoduleFlags::default() {
+                                    working_modes.insert(row.path, GITLINK);
+                                    submodules.insert(row.path, flags);
+                                    unstaged.push(diff_entry((row.path.to_vec(), b'M')));
+                                }
+                                continue;
+                            }
+                            GitlinkObservation::Replaced => {}
+                        }
+                    }
+                    // Gitlinks are never trusted from stat data.
+                    if row.mode != GITLINK
+                        && (!parallel_stat
+                            || !index.plain(position)
+                            || !matches!(row.mode, 0o100644 | 0o100755))
+                        && trust.unchanged(position, &row, &mut dirs)
+                        && worktree.stat_match_safe(row)
+                    {
+                        continue;
+                    }
+                    if let Some((code, version)) = checks.change(worktree, position, row)? {
+                        working_modes
+                            .insert(row.path, version.as_ref().map_or(0, |version| version.mode));
+                        if options.rename_threshold.is_some()
+                            && code == b'A'
+                            && let Some(version) = version
+                        {
+                            added_versions.insert(row.path, version);
+                        }
+                        unstaged.push(diff_entry((row.path.to_vec(), code)));
+                    }
                 }
             }
-            // Gitlinks are never trusted from stat data.
-            if row.mode != GITLINK
-                && (!parallel_stat
-                    || !index.plain(position)
-                    || !matches!(row.mode, 0o100644 | 0o100755))
-                && trust.unchanged(position, &row, &mut dirs)
-                && worktree.stat_match_safe(row)
-            {
-                continue;
-            }
-            if let Some((code, version)) = checks.change(&mut worktree, position, row)? {
-                working_modes.insert(row.path, version.as_ref().map_or(0, |version| version.mode));
-                if options.rename_threshold.is_some()
-                    && code == b'A'
-                    && let Some(version) = version
-                {
-                    added_versions.insert(row.path, version);
-                }
-                unstaged.push(diff_entry((row.path.to_vec(), code)));
-            }
-        }
-        drop(dirs);
-        let mut pairs = BTreeMap::new();
-        if let Some(threshold) = options.rename_threshold {
-            let old_rows: Vec<IndexEntry> = staged
-                .iter()
-                .filter_map(|change| head.get(&change.path, index))
-                .collect();
-            let old: BTreeMap<&[u8], &IndexEntry> = old_rows
-                .iter()
-                .map(|entry| (entry.path.as_slice(), entry))
-                .collect();
-            let index_rows: Vec<IndexEntry> = staged
-                .iter()
-                .chain(&unstaged)
-                .filter_map(|change| index.stage_zero(&change.path))
-                .map(|entry| entry.to_index_entry())
-                .collect();
-            let index: BTreeMap<&[u8], &IndexEntry> = index_rows
-                .iter()
-                .map(|entry| (entry.path.as_slice(), entry))
-                .collect();
-            let renames = detect_renames(&staged, &old, &index, threshold, |entry| {
-                Ok(diff_blob(&mut objects, entry)?.data)
-            })?;
-            attach_renames(&mut staged, renames);
-            let added = unstaged
-                .iter()
-                .filter(|change| change.code == b'A')
-                .filter_map(|change| {
-                    let path = change.path.as_slice();
-                    let version = added_versions.get(path)?;
-                    let mut entry = (*index.get(path)?).clone();
-                    entry.id = version.id;
-                    entry.mode = version.mode;
-                    entry.intent_to_add = false;
-                    Some(entry)
-                })
-                .collect::<Vec<_>>();
-            let after = stage_zero(&added);
-            // An unstaged rename can consume a deletion only if reporting it
-            // at the new pathname would not hide an independent staged change.
-            let staged_paths: BTreeSet<_> =
-                staged.iter().map(|change| change.path.as_slice()).collect();
-            let candidates = unstaged
-                .iter()
-                .filter(|change| !staged_paths.contains(change.path.as_slice()))
-                .cloned()
-                .collect::<Vec<_>>();
-            let renames = detect_renames(&candidates, &index, &after, threshold, |entry| {
-                if let Some(version) = added_versions.remove(entry.path.as_slice()) {
-                    Ok(version.data)
-                } else {
-                    Ok(diff_blob(&mut objects, entry)?.data)
-                }
-            })?;
-            attach_renames(&mut unstaged, renames);
-        }
-        for change in staged {
-            pairs.insert(change.path, (change.code, b' ', change.rename));
-        }
-        for change in unstaged {
-            let row = pairs
-                .entry(change.path)
-                .or_insert((b' ', b' ', change.rename));
-            row.1 = change.code;
-        }
-        let mut tracked = BTreeMap::new();
-        for (path, (x, y, rename)) in pairs {
-            let source = rename
-                .as_ref()
-                .map_or(path.as_slice(), |rename| &rename.from);
-            let index_path = if y == b'R' { source } else { path.as_slice() };
-            let index_entry = index.stage_zero(index_path);
-            let index_mode = index_entry.map_or(0, |entry| entry.mode);
-            tracked.insert(
-                path.clone(),
-                TrackedStatus {
-                    head: head
-                        .get(source, index)
-                        .map_or(absent, |entry| (&entry).into()),
-                    index: index_entry.filter(|entry| !entry.intent_to_add).map_or(
-                        absent,
-                        |entry| StatusVersion {
-                            mode: entry.mode,
-                            id: entry.id,
-                        },
-                    ),
-                    worktree_mode: working_modes
-                        .get(path.as_slice())
-                        .copied()
-                        .unwrap_or(index_mode),
-                    submodule: None,
-                    entry: StatusEntry {
-                        path,
-                        index: x,
-                        worktree: y,
-                    },
-                    stages: None,
-                    rename,
-                },
-            );
-        }
-        for (path, stages) in conflicts {
-            let mask = stages.iter().enumerate().fold(0, |mask, (index, stage)| {
-                mask | (u8::from(stage.is_some()) << index)
-            });
-            let xy = match mask {
-                1 => *b"DD",
-                2 => *b"AU",
-                3 => *b"UD",
-                4 => *b"UA",
-                5 => *b"DU",
-                6 => *b"AA",
-                _ => *b"UU",
-            };
-            let mut mode = 0;
-            if let Some(entry) = stages.iter().flatten().next() {
-                mode = worktree.version(entry)?.map_or(0, |version| version.mode);
-            }
-            let stages = stages.map(|entry| entry.as_ref().map_or(absent, StatusVersion::from));
-            tracked.insert(
-                path.to_vec(),
-                TrackedStatus {
-                    entry: StatusEntry {
-                        path: path.to_vec(),
-                        index: xy[0],
-                        worktree: xy[1],
-                    },
-                    head: absent,
-                    index: absent,
-                    worktree_mode: mode,
-                    stages: Some(stages),
-                    rename: None,
-                    submodule: None,
-                },
-            );
-        }
-        for row in tracked.values_mut() {
-            let gitlink = row.head.mode == GITLINK
-                || row.index.mode == GITLINK
-                || row.worktree_mode == GITLINK
-                || row
-                    .stages
+            drop(dirs);
+            let mut pairs = BTreeMap::new();
+            if let Some(threshold) = options.rename_threshold {
+                let old_rows: Vec<IndexEntry> = staged
                     .iter()
-                    .flatten()
-                    .any(|stage| stage.mode == GITLINK);
-            if gitlink {
-                row.submodule = Some(
-                    submodules
-                        .get(row.entry.path.as_slice())
-                        .copied()
-                        .unwrap_or_default(),
+                    .filter_map(|change| head.get(&change.path, index))
+                    .collect();
+                let old: BTreeMap<&[u8], &IndexEntry> = old_rows
+                    .iter()
+                    .map(|entry| (entry.path.as_slice(), entry))
+                    .collect();
+                let index_rows: Vec<IndexEntry> = staged
+                    .iter()
+                    .chain(&unstaged)
+                    .filter_map(|change| index.stage_zero(&change.path))
+                    .map(|entry| entry.to_index_entry())
+                    .collect();
+                let index: BTreeMap<&[u8], &IndexEntry> = index_rows
+                    .iter()
+                    .map(|entry| (entry.path.as_slice(), entry))
+                    .collect();
+                let renames = detect_renames(&staged, &old, &index, threshold, |entry| {
+                    Ok(diff_blob(&mut objects, entry)?.data)
+                })?;
+                attach_renames(&mut staged, renames);
+                let added = unstaged
+                    .iter()
+                    .filter(|change| change.code == b'A')
+                    .filter_map(|change| {
+                        let path = change.path.as_slice();
+                        let version = added_versions.get(path)?;
+                        let mut entry = (*index.get(path)?).clone();
+                        entry.id = version.id;
+                        entry.mode = version.mode;
+                        entry.intent_to_add = false;
+                        Some(entry)
+                    })
+                    .collect::<Vec<_>>();
+                let after = stage_zero(&added);
+                // An unstaged rename can consume a deletion only if reporting it
+                // at the new pathname would not hide an independent staged change.
+                let staged_paths: BTreeSet<_> =
+                    staged.iter().map(|change| change.path.as_slice()).collect();
+                let candidates = unstaged
+                    .iter()
+                    .filter(|change| !staged_paths.contains(change.path.as_slice()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let renames = detect_renames(&candidates, &index, &after, threshold, |entry| {
+                    if let Some(version) = added_versions.remove(entry.path.as_slice()) {
+                        Ok(version.data)
+                    } else {
+                        Ok(diff_blob(&mut objects, entry)?.data)
+                    }
+                })?;
+                attach_renames(&mut unstaged, renames);
+            }
+            for change in staged {
+                pairs.insert(change.path, (change.code, b' ', change.rename));
+            }
+            for change in unstaged {
+                let row = pairs
+                    .entry(change.path)
+                    .or_insert((b' ', b' ', change.rename));
+                row.1 = change.code;
+            }
+            let mut tracked = BTreeMap::new();
+            for (path, (x, y, rename)) in pairs {
+                let source = rename
+                    .as_ref()
+                    .map_or(path.as_slice(), |rename| &rename.from);
+                let index_path = if y == b'R' { source } else { path.as_slice() };
+                let index_entry = index.stage_zero(index_path);
+                let index_mode = index_entry.map_or(0, |entry| entry.mode);
+                tracked.insert(
+                    path.clone(),
+                    TrackedStatus {
+                        head: head
+                            .get(source, index)
+                            .map_or(absent, |entry| (&entry).into()),
+                        index: index_entry.filter(|entry| !entry.intent_to_add).map_or(
+                            absent,
+                            |entry| StatusVersion {
+                                mode: entry.mode,
+                                id: entry.id,
+                            },
+                        ),
+                        worktree_mode: working_modes
+                            .get(path.as_slice())
+                            .copied()
+                            .unwrap_or(index_mode),
+                        submodule: None,
+                        entry: StatusEntry {
+                            path,
+                            index: x,
+                            worktree: y,
+                        },
+                        stages: None,
+                        rename,
+                    },
                 );
             }
-        }
-        if let Some(filter) = filter {
-            let mut kept = BTreeMap::new();
-            for (path, row) in tracked {
-                let source = row.rename.as_ref().map(|rename| rename.from.as_slice());
-                if filter.is_match(&path)?
-                    || source.map_or(Ok(false), |from| filter.is_match(from))?
-                {
-                    kept.insert(path, row);
+            for (path, stages) in conflicts {
+                let mask = stages.iter().enumerate().fold(0, |mask, (index, stage)| {
+                    mask | (u8::from(stage.is_some()) << index)
+                });
+                let xy = match mask {
+                    1 => *b"DD",
+                    2 => *b"AU",
+                    3 => *b"UD",
+                    4 => *b"UA",
+                    5 => *b"DU",
+                    6 => *b"AA",
+                    _ => *b"UU",
+                };
+                let mut mode = 0;
+                if let Some(entry) = stages.iter().flatten().next() {
+                    let wt_reader = match &mut worktree {
+                        Some(wt_reader) => wt_reader,
+                        None => worktree.insert(build_worktree()?),
+                    };
+                    mode = wt_reader.version(entry)?.map_or(0, |version| version.mode);
+                }
+                let stages = stages.map(|entry| entry.as_ref().map_or(absent, StatusVersion::from));
+                tracked.insert(
+                    path.to_vec(),
+                    TrackedStatus {
+                        entry: StatusEntry {
+                            path: path.to_vec(),
+                            index: xy[0],
+                            worktree: xy[1],
+                        },
+                        head: absent,
+                        index: absent,
+                        worktree_mode: mode,
+                        stages: Some(stages),
+                        rename: None,
+                        submodule: None,
+                    },
+                );
+            }
+            for row in tracked.values_mut() {
+                let gitlink = row.head.mode == GITLINK
+                    || row.index.mode == GITLINK
+                    || row.worktree_mode == GITLINK
+                    || row
+                        .stages
+                        .iter()
+                        .flatten()
+                        .any(|stage| stage.mode == GITLINK);
+                if gitlink {
+                    row.submodule = Some(
+                        submodules
+                            .get(row.entry.path.as_slice())
+                            .copied()
+                            .unwrap_or_default(),
+                    );
                 }
             }
-            tracked = kept;
-        }
-        #[cfg(target_os = "macos")]
-        if !checkout {
-            worktree.finish_apfs_cache();
-        }
-        // A directory may replace an indexed leaf. Git still walks it (and
-        // can cache its name in UNTR), but suppresses the collapsed row
-        // when the exact name without '/' is in the index. Keep individual
-        // children selected by -uall, ignore rules or a pathspec.
-        let report_other = |path: &Vec<u8>| {
-            let Some(name) = path.strip_suffix(b"/") else {
-                return true;
+            if let Some(filter) = filter {
+                let mut kept = BTreeMap::new();
+                for (path, row) in tracked {
+                    let source = row.rename.as_ref().map(|rename| rename.from.as_slice());
+                    if filter.is_match(&path)?
+                        || source.map_or(Ok(false), |from| filter.is_match(from))?
+                    {
+                        kept.insert(path, row);
+                    }
+                }
+                tracked = kept;
+            }
+            #[cfg(target_os = "macos")]
+            if !checkout && let Some(wt_reader) = &mut worktree {
+                wt_reader.finish_apfs_cache();
+            }
+            // A directory may replace an indexed leaf. Git still walks it (and
+            // can cache its name in UNTR), but suppresses the collapsed row
+            // when the exact name without '/' is in the index. Keep individual
+            // children selected by -uall, ignore rules or a pathspec.
+            let report_other = |path: &Vec<u8>| {
+                let Some(name) = path.strip_suffix(b"/") else {
+                    return true;
+                };
+                let pos = index.lower_bound(name);
+                pos == index.len() || index.path(pos) != name
             };
-            let pos = index.lower_bound(name);
-            pos == index.len() || index.path(pos) != name
-        };
-        Ok(StatusReport {
-            branch,
-            tracked: tracked.into_values().collect(),
-            untracked: untracked.into_iter().filter(report_other).collect(),
-            ignored: ignored.into_iter().filter(report_other).collect(),
+            let branch = match branch_job {
+                Some(Ok(handle)) => Some(handle.join().map_err(|_| {
+                    Error::UnsupportedCapability("status branch worker panicked")
+                })??),
+                Some(Err(_)) | None => options
+                    .branch
+                    .then(|| self.status_branch(head_name, id, !options.no_ahead_behind))
+                    .transpose()?,
+            };
+            Ok(StatusReport {
+                branch,
+                tracked: tracked.into_values().collect(),
+                untracked: untracked.into_iter().filter(report_other).collect(),
+                ignored: ignored.into_iter().filter(report_other).collect(),
+            })
         })
     }
 
@@ -936,6 +1072,7 @@ impl Repository {
         &self,
         name: Option<Vec<u8>>,
         id: Option<ObjectId>,
+        compute_ahead_behind: bool,
     ) -> Result<BranchStatus, Error> {
         let name = name.and_then(|name| name.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec));
         let mut branch = BranchStatus {
@@ -948,7 +1085,12 @@ impl Repository {
             && let Some((display, upstream)) = upstream(self.inner.config(), name)
         {
             if let (Some(id), Some(target)) = (id, self.inner.exact_ref_id(&upstream)?) {
-                branch.ahead_behind = Some(self.ahead_behind(id, target.into())?);
+                let target = ObjectId::from(target);
+                branch.ahead_behind = Some(if !compute_ahead_behind {
+                    if id == target { (0, 0) } else { (1, 1) }
+                } else {
+                    self.ahead_behind(id, target)?
+                });
             }
             branch.upstream = Some(display);
         }

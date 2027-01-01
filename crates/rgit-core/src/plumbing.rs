@@ -14,6 +14,59 @@ use crate::{
     store::{self, HashKind},
 };
 
+/// Single-pass exact full-length hex OID parser (accepts ASCII upper/lower hex,
+/// rejects null OIDs). Avoids intermediate lowercasing allocations in batch loops.
+pub fn parse_exact_oid(hash: HashKind, hex: &[u8]) -> Option<ObjectId> {
+    const HEX: [u8; 256] = {
+        let mut table = [0xffu8; 256];
+        let mut i = b'0';
+        while i <= b'9' {
+            table[i as usize] = i - b'0';
+            i += 1;
+        }
+        let mut i = b'a';
+        while i <= b'f' {
+            table[i as usize] = i - b'a' + 10;
+            i += 1;
+        }
+        let mut i = b'A';
+        while i <= b'F' {
+            table[i as usize] = i - b'A' + 10;
+            i += 1;
+        }
+        table
+    };
+    let width = hash.byte_len();
+    if hex.len() != width * 2 {
+        return None;
+    }
+    let mut raw = [0u8; 32];
+    let mut nonzero = 0u8;
+    let mut i = 0usize;
+    while i < width {
+        let hi = HEX[hex[i * 2] as usize];
+        let lo = HEX[hex[i * 2 + 1] as usize];
+        if (hi | lo) & 0xf0 != 0 {
+            return None;
+        }
+        let byte = (hi << 4) | lo;
+        raw[i] = byte;
+        nonzero |= byte;
+        i += 1;
+    }
+    if nonzero == 0 {
+        return None;
+    }
+    match hash {
+        HashKind::Sha1 => {
+            let mut out = [0u8; 20];
+            out.copy_from_slice(&raw[..20]);
+            Some(ObjectId::Sha1(out))
+        }
+        HashKind::Sha256 => Some(ObjectId::Sha256(raw)),
+    }
+}
+
 pub fn parse_kind(kind: &[u8]) -> Result<ObjectKind, Error> {
     match kind {
         b"blob" => Ok(ObjectKind::Blob),
@@ -142,13 +195,14 @@ impl<'a> ObjectReader<'a> {
         &mut self,
         names: impl IntoIterator<Item = &'b [u8]>,
     ) -> Result<(), Error> {
-        let width = self.repo.object_hash().byte_len() * 2;
+        if !crate::transport::promisor::configured(&self.repo.inner) {
+            return Ok(());
+        }
+        let hash = self.repo.object_hash();
         self.objects.prefetch(
             names
                 .into_iter()
-                .filter(|name| name.len() == width && name.iter().all(u8::is_ascii_hexdigit))
-                .filter_map(|name| ObjectId::from_hex(&name.to_ascii_lowercase()).ok())
-                .filter(|id| !id.is_null()),
+                .filter_map(|name| parse_exact_oid(hash, name)),
         )
     }
 

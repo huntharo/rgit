@@ -921,37 +921,39 @@ impl LocalRepository {
         lock.sync_content()?;
         drop(bytes);
         failpoint("reset.before-worktree")?;
+        const BATCH_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_CACHED_BLOB: usize = 4 * 1024 * 1024;
         let empty = Tree::new();
         let mut remaining = target.iter().peekable();
         while remaining.peek().is_some() {
             let mut paths = BTreeSet::new();
-            let mut blobs = BTreeMap::new();
+            let mut images = Images::default();
             let mut loaded = 0usize;
             while let Some(&(path, &leaf)) = remaining.peek() {
                 if paths.len() == BATCH || (!paths.is_empty() && breaks.contains(path.as_slice())) {
                     break;
                 }
                 remaining.next();
-                let object = reader.read(leaf.oid).map_err(boxed)?;
-                let change = checked_content(object, leaf)?;
-                loaded += change.data.len();
-                self.sync_object(leaf.oid)?;
                 paths.insert(path.clone());
-                blobs.insert(leaf.oid, change.data);
-                if loaded >= 32 * 1024 * 1024 {
-                    break;
-                }
-            }
-            // A parent attribute file can belong to an earlier batch. Read
-            // it through the same verified catalog as the batch payloads.
-            let mut dirs = BTreeSet::from([b"".as_slice()]);
-            dirs.extend(paths.iter().flat_map(|path| parents(path)));
-            for dir in dirs {
-                if let Some(&leaf) = target.get(&join(dir, b".gitattributes"))
-                    && let std::collections::btree_map::Entry::Vacant(entry) = blobs.entry(leaf.oid)
-                {
-                    let object = reader.read(leaf.oid).map_err(boxed)?;
-                    entry.insert(checked_content(object, leaf)?.data);
+                if leaf.mode != 0o120000 && !images.contains(leaf.oid) {
+                    let (object, loose) = reader.read_with_origin(leaf.oid).map_err(boxed)?;
+                    let change = checked_content(object, leaf)?;
+                    if loose {
+                        self.sync_object(leaf.oid)?;
+                    }
+                    let size = change.data.len();
+                    if size <= MAX_CACHED_BLOB {
+                        loaded += size;
+                        images.cache_verified(leaf.oid, change.data);
+                        if loaded >= BATCH_BYTES {
+                            break;
+                        }
+                    } else {
+                        // Drop oversized blobs (>4 MiB) so Checkout::plan and
+                        // create_batch stream them directly instead of holding
+                        // multi-megabyte buffers alongside the batch.
+                        break;
+                    }
                 }
             }
             let plan = Checkout::plan(
@@ -961,9 +963,9 @@ impl LocalRepository {
                 &target,
                 &paths,
                 false,
-                (&db, Some(&blobs)),
+                (&db, None),
                 None,
-                Images::default(),
+                images,
                 true,
                 CheckoutMode::FreshClone,
             )?;
@@ -2779,11 +2781,11 @@ impl Checkout {
                 if convert =>
             {
                 if total_changes >= 2048 {
-                    (128, 512, 64 * 1024 * 1024)
+                    (128, 512, 16 * 1024 * 1024)
                 } else if total_changes >= 512 {
-                    (128, 64, 32 * 1024 * 1024)
+                    (128, 64, 8 * 1024 * 1024)
                 } else {
-                    (128, 32, 16 * 1024 * 1024)
+                    (128, 32, 4 * 1024 * 1024)
                 }
             }
             _ => (usize::MAX, 1, 0),
@@ -2902,7 +2904,8 @@ impl Checkout {
                 change.deferred = true;
                 continue;
             }
-            if !convert
+            if (!convert
+                || (mode == CheckoutMode::FreshClone && !rule.is_some_and(ConversionRule::active)))
                 && leaf.mode != 0o120000
                 && let Some(data) = plan.images.cached(leaf.oid)
             {
@@ -2918,6 +2921,12 @@ impl Checkout {
             } else if let Some(data) = provided {
                 change.data = data;
                 change.emulate_link = leaf.mode == 0o120000 && !repo.store.settings().symlinks;
+            } else if mode == CheckoutMode::FreshClone
+                && leaf.mode != 0o120000
+                && let Some(data) = plan.images.cached(leaf.oid)
+            {
+                change.data = data.to_vec();
+                change.emulate_link = false;
             } else if leaf.mode == 0o120000 || rule.is_some_and(ConversionRule::active) {
                 let (object, loose) = reader.read_with_origin(leaf.oid).map_err(boxed)?;
                 *change = checked_content(object, leaf)?;
@@ -3802,20 +3811,39 @@ impl Checkout {
     /// caller syncs the index and publishes the entire directory at once.
     fn create_batch(&self, wt: &Anchor, donors: Option<&Donors>) -> Result<(), Error> {
         let mut parents = CloneParents::default();
+        let mut reader = ReadSession::new(&self.db);
+        let mut scratch = Vec::new();
         for (path, change) in &self.write {
             failpoint("checkout.before-leaf")?;
             let (parent, leaf) = parents.open(wt, path, |_, _| {})?;
             if change.is_symlink() {
                 parent.symlink(&change.data, leaf)?;
-            } else if let Some(donor) = write_file(
-                parent,
-                leaf,
-                change,
-                donors.map(|d| (d, path.as_slice())),
-                Publication::PrivateClone,
-            )? && let Some(donors) = donors
-            {
-                donors.record(parent, leaf, &donor);
+            } else {
+                let mut cloned = false;
+                if let Some(donors) = donors {
+                    let bytes: std::borrow::Cow<'_, [u8]> = if !change.deferred {
+                        std::borrow::Cow::Borrowed(&change.data)
+                    } else if let Some(cached) = self.images.cached(change.leaf.oid) {
+                        std::borrow::Cow::Borrowed(cached)
+                    } else {
+                        std::borrow::Cow::Owned(change.resolve(&mut reader, &self.images)?)
+                    };
+                    if let Some(donor) =
+                        donors.materialize(parent, leaf, path, change.leaf, &bytes, false)?
+                    {
+                        donors.record(parent, leaf, &donor);
+                        cloned = true;
+                    }
+                }
+                if !cloned {
+                    let mode = if change.leaf.mode == 0o100755 {
+                        0o777
+                    } else {
+                        0o666
+                    };
+                    let mut file = parent.create_new(leaf, mode)?;
+                    self.write_content(&mut file, change, &mut reader, &mut scratch)?;
+                }
             }
             failpoint("checkout.after-leaf")?;
         }
@@ -4075,7 +4103,6 @@ impl Checkout {
         Ok(())
     }
 
-    #[cfg(unix)]
     fn write_content(
         &self,
         file: &mut File,
@@ -5467,7 +5494,6 @@ fn installed_meta(staged: Option<Meta>, published: Option<Meta>) -> Option<Meta>
 
 enum Publication<'a, 'db> {
     Temporary(Option<&'a mut ReadSession<&'db ObjectDatabase>>),
-    PrivateClone,
 }
 
 fn write_file(
@@ -5477,10 +5503,9 @@ fn write_file(
     clone: Option<(&Donors, &[u8])>,
     publication: Publication<'_, '_>,
 ) -> Result<Option<DonorFile>, Error> {
-    let sync = !matches!(publication, Publication::PrivateClone);
     if let Some((donors, path)) = clone
         && let Some(donor) =
-            donors.materialize(parent, name, path, change.leaf, &change.data, sync)?
+            donors.materialize(parent, name, path, change.leaf, &change.data, true)?
     {
         return Ok(Some(donor));
     }
@@ -5490,10 +5515,6 @@ fn write_file(
         0o666
     };
     let mut file = parent.create_new(name, mode)?;
-    if !sync {
-        file.write_all(&change.data)?;
-        return Ok(None);
-    }
     let result = (|| {
         if let Publication::Temporary(Some(reader)) = publication {
             reader

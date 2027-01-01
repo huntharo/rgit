@@ -98,7 +98,7 @@ pub fn run(
         Command::Transfer(TransferCommand::FastImport(args)) => {
             let repo = Repository::discover_scripting(directory)?;
             let stats = repo.fast_import(
-                crate::runner::stdin(),
+                std::io::BufReader::with_capacity(256 * 1024, crate::runner::stdin()),
                 &ImportOptions {
                     force: args.force,
                     import_marks_if_exists: relative(&args.import_marks_if_exists).as_deref(),

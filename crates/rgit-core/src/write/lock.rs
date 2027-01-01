@@ -338,10 +338,19 @@ pub(super) fn retry_on_lock_contention<T>(
     limit: std::time::Duration,
     mut attempt: impl FnMut() -> Result<T, Error>,
 ) -> Result<T, Error> {
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::{Duration, Instant},
+    };
+
+    static CONTENTION_NONCE: AtomicU64 = AtomicU64::new(1);
 
     let start = Instant::now();
-    let mut delay = Duration::from_micros(250);
+    let mut delay = Duration::from_micros(100);
+    let mut state = u64::from(std::process::id())
+        ^ CONTENTION_NONCE
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
     loop {
         match attempt() {
             Err(error @ Error::Locked(_)) => {
@@ -349,11 +358,18 @@ pub(super) fn retry_on_lock_contention<T>(
                 if remaining.is_zero() {
                     return Err(error);
                 }
-                // Stagger competing processes and keep short critical
-                // sections from disappearing into a 32 ms sleep.
-                let jitter = Duration::from_micros(u64::from(std::process::id() % 251));
+                // SplitMix64 bounded jitter staggers both competing processes
+                // and sibling threads while keeping short critical sections
+                // from disappearing into coarse sleeps.
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                let max_jitter = (delay.as_micros() as u64).max(64);
+                let jitter = Duration::from_micros(z % max_jitter);
                 std::thread::sleep((delay + jitter).min(remaining));
-                delay = (delay * 2).min(Duration::from_millis(4));
+                delay = (delay * 2).min(Duration::from_millis(2));
             }
             result => return result,
         }

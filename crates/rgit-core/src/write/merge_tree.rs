@@ -475,14 +475,15 @@ impl Repository {
             });
         }
         let ctx = MergeContext::open(self, &common, VirtualOptions::default())?;
-        let ([base, left, right], unchanged, known_trees, label, virtual_blobs) =
+        let ([base, left, right], unchanged, known_trees, untouched, label, virtual_blobs) =
             if let Some(root) = single {
-                let (trees, unchanged, known) =
+                let (trees, unchanged, known, untouched) =
                     merge_snapshots(self, &mut objects, [root, left, right])?;
                 (
                     trees,
                     unchanged,
                     known,
+                    untouched,
                     bases[0].to_string().as_bytes()[..7].to_vec(),
                     Pending::new(),
                 )
@@ -497,6 +498,7 @@ impl Repository {
                     ],
                     Vec::new(),
                     BTreeSet::new(),
+                    crate::history_filter::IdSet::default(),
                     label,
                     blobs,
                 )
@@ -514,7 +516,10 @@ impl Repository {
         let mut checked = BTreeSet::new();
         for leaf in plan.tree.values() {
             let id = ObjectId::from(leaf.oid);
-            if leaf.mode != 0o160000 && (leaf.mode == DIRECTORY || !plan.blobs.contains_key(&id)) {
+            if leaf.mode != 0o160000
+                && !untouched.contains(&id)
+                && (leaf.mode == DIRECTORY || !plan.blobs.contains_key(&id))
+            {
                 checked.insert((id, leaf.mode == DIRECTORY));
             }
         }
@@ -1628,7 +1633,15 @@ fn merge_snapshots(
     repo: &Repository,
     objects: &mut InspectionObjects,
     roots: [ObjectId; 3],
-) -> Result<([Tree; 3], Vec<(Vec<u8>, Leaf)>, BTreeSet<ObjectId>), Error> {
+) -> Result<
+    (
+        [Tree; 3],
+        Vec<(Vec<u8>, Leaf)>,
+        BTreeSet<ObjectId>,
+        crate::history_filter::IdSet,
+    ),
+    Error,
+> {
     let mut trees = [Tree::new(), Tree::new(), Tree::new()];
     let mut unchanged = Vec::<(Vec<u8>, Leaf)>::new();
     let mut known_trees = BTreeSet::new();
@@ -1951,18 +1964,25 @@ fn merge_snapshots(
     }
     // If directory renames or conflict sibling naming might inspect unchanged
     // occupants, restore `unchanged` into `trees` so `plan_merge` has the
-    // complete view. Clean non-renaming merges bypass `plan_merge` completely!
+    // complete view, while recording their IDs so `merge_tree_with_policy`
+    // skips redundant `batch_headers` lookups on untouched entries (matching
+    // the clean-merge path where `unchanged` bypasses `plan_merge`).
+    // A directory rename on one side requires that side to have BOTH a
+    // deletion and an addition (a file rename) while the other side adds files.
     let may_need_unchanged = has_potential_conflict
-        || (left_has_del && right_has_add)
-        || (right_has_del && left_has_add);
+        || (left_has_del && left_has_add && right_has_add)
+        || (right_has_del && right_has_add && left_has_add);
+    let mut untouched = crate::history_filter::IdSet::default();
     if may_need_unchanged {
+        untouched.reserve(unchanged.len());
         for (path, leaf) in unchanged.drain(..) {
+            untouched.insert(leaf.oid.into());
             for tree in &mut trees {
                 tree.insert(path.clone(), leaf);
             }
         }
     }
-    Ok((trees, unchanged, known_trees))
+    Ok((trees, unchanged, known_trees, untouched))
 }
 
 fn snapshot(

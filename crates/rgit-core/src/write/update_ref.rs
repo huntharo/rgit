@@ -874,10 +874,21 @@ impl Repository {
                 }
             }
         }
-        let head_lock = self.inner.lock_ref(&anchors.git, HEAD)?;
-        if read_loose(&anchors.git, HEAD, hash)? != head_before {
-            return Err(symbolic_conflict(HEAD));
-        }
+        let needs_head_lock = expected_head.is_some()
+            || edits.contains_key(HEAD)
+            || links.contains_key(HEAD)
+            || head_target
+                .as_ref()
+                .is_some_and(|target| edits.contains_key(target));
+        let mut head_lock = if needs_head_lock {
+            let lock = self.inner.lock_ref(&anchors.git, HEAD)?;
+            if read_loose(&anchors.git, HEAD, hash)? != head_before {
+                return Err(symbolic_conflict(HEAD));
+            }
+            Some(lock)
+        } else {
+            None
+        };
         let mut alias_locks = Vec::new();
         for (name, expected) in &links {
             if name != HEAD {
@@ -910,7 +921,6 @@ impl Repository {
         let ref_lock_timeout = self.inner.files_ref_timeout()?;
 
         let mut staged = Vec::with_capacity(edits.len());
-        let mut head_lock = Some(head_lock);
         let mut deletes = BTreeSet::new();
         let mut oid_buf = [0u8; 65];
         for (name, edit) in &edits {
@@ -1199,12 +1209,12 @@ impl PackedStore {
         let store = Self::open(common, hash)?;
         if let Self::Sorted(sorted) = &store {
             for name in names {
-                // A stale sorted header cannot prove absence. Before checking
-                // availability for a new name, index all rows (including
-                // potential ancestor and descendant conflicts).
+                // A stale sorted header cannot prove absence. Verify strict
+                // ascending order in a streaming pass (no PackedIndex
+                // allocation) and only fall back to a full index if an
+                // out-of-order or malformed line is found.
                 if !is_per_worktree_ref(name) && sorted.value(name)?.is_none() {
-                    sorted.ensure_fallback()?;
-                    sorted.record_cache.borrow_mut().clear();
+                    sorted.verify_sorted_or_fallback()?;
                     break;
                 }
             }
@@ -1558,6 +1568,91 @@ impl SortedPackedFile {
             let bytes = read_file_range(&mut self.file.borrow_mut(), 0..self.len)?;
             let parsed = PackedIndex::parse(bytes, self.hash)?;
             *self.fallback.borrow_mut() = Some(parsed);
+        }
+        Ok(())
+    }
+
+    /// Stream through the declared-sorted file in fixed 64 KiB chunks to prove
+    /// every reference name is strictly ascending. If all lines are ordered,
+    /// O(log N) positional probes remain exact without allocating a full
+    /// `PackedIndex` or re-scanning the file under `packed-refs.lock`. If any
+    /// line is out of order or malformed, fall back to `PackedIndex::parse`.
+    fn verify_sorted_or_fallback(&self) -> Result<(), Error> {
+        if self.fallback.borrow().is_some() {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; PACKED_STREAM_BUF];
+        let mut carry = Vec::new();
+        let mut prev_name: Vec<u8> = Vec::new();
+        let mut pos = self.first;
+        let mut disorder = false;
+        {
+            let mut file = self.file.borrow_mut();
+            while pos < self.len {
+                let n = (self.len - pos).min(buf.len());
+                read_exact_at_file(&mut file, &mut buf[..n], pos as u64)?;
+                crate::store::bump_packed_refs_read(n);
+                pos += n;
+                let data: &[u8] = if carry.is_empty() {
+                    &buf[..n]
+                } else {
+                    carry.extend_from_slice(&buf[..n]);
+                    &carry
+                };
+                let mut at = 0usize;
+                while at < data.len() {
+                    let Some(rel_end) = data[at..].find_byte(b'\n') else {
+                        if pos == self.len {
+                            let line = data[at..].strip_suffix(b"\r").unwrap_or(&data[at..]);
+                            if !line.is_empty()
+                                && !line.starts_with(b"#")
+                                && !line.starts_with(b"^")
+                            {
+                                if line.get(self.hex_len) != Some(&b' ') {
+                                    disorder = true;
+                                } else {
+                                    let name = &line[self.hex_len + 1..];
+                                    if !prev_name.is_empty() && name <= prev_name.as_slice() {
+                                        disorder = true;
+                                    }
+                                }
+                            }
+                            at = data.len();
+                        }
+                        break;
+                    };
+                    let end = at + rel_end;
+                    let line = data[at..end].strip_suffix(b"\r").unwrap_or(&data[at..end]);
+                    at = end + 1;
+                    if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"^") {
+                        continue;
+                    }
+                    if line.get(self.hex_len) != Some(&b' ') {
+                        disorder = true;
+                        break;
+                    }
+                    let name = &line[self.hex_len + 1..];
+                    if !prev_name.is_empty() && name <= prev_name.as_slice() {
+                        disorder = true;
+                        break;
+                    }
+                    prev_name.clear();
+                    prev_name.extend_from_slice(name);
+                }
+                if disorder {
+                    break;
+                }
+                if at < data.len() {
+                    let rem = data[at..].to_vec();
+                    carry = rem;
+                } else {
+                    carry.clear();
+                }
+            }
+        }
+        if disorder {
+            self.ensure_fallback()?;
+            self.record_cache.borrow_mut().clear();
         }
         Ok(())
     }

@@ -1156,6 +1156,18 @@ struct Row<'a> {
 }
 
 impl Repository {
+    /// Return deduplicated object IDs of all live references (plus `HEAD` when
+    /// `include_head` is true) in first-seen order without materializing
+    /// per-reference name strings.
+    pub fn all_ref_tips(&self, include_head: bool) -> Result<Vec<ObjectId>, Error> {
+        Ok(self
+            .inner
+            .all_ref_tips(include_head)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
     /// Format the exact tag bytes that passed verification, even if the
     /// caller supplied a raw object ID or a ref moved during verification.
     pub fn format_verified_tag(
@@ -1444,14 +1456,27 @@ impl Repository {
                 version: false,
             }]
         );
+        let exact_prefix_patterns = match query.source {
+            RefSource::All => {
+                query.patterns.is_empty()
+                    || (query.patterns.len() == 1 && {
+                        let pat = &query.patterns[0];
+                        pat.ends_with(b"/")
+                            && !pat.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+                    })
+            }
+            RefSource::Tags => query.patterns.is_empty(),
+            RefSource::Branches { locals, remotes } => {
+                query.patterns.is_empty() && (locals ^ remotes)
+            }
+        };
         let limit = query.count.filter(|&n| {
             n > 0
                 && ordered
-                && matches!(query.source, RefSource::All)
+                && exact_prefix_patterns
                 && !query.ignore_case
                 && !query.include_root
                 && !shortens
-                && query.patterns.is_empty()
                 && query.exclude.is_empty()
                 && query.start_after.is_none()
                 && query.points_at.is_empty()
@@ -1486,12 +1511,14 @@ impl Repository {
             Vec::new()
         };
         let mut candidates = self.ref_candidates(query, references)?;
-        let no_table_replacements = if needs_objects {
+        let need_open_objects =
+            needs_objects && (!candidates.is_empty() || !query.points_at.is_empty() || filtering);
+        let no_table_replacements = if need_open_objects {
             refs.no_table_replacements()?
         } else {
             false
         };
-        let mut objects = if needs_objects {
+        let mut objects = if need_open_objects {
             let common = self.common_anchor()?;
             let open = || InspectionObjects::new(self, &common);
             Some(if no_table_replacements {

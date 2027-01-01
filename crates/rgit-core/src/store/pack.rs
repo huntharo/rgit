@@ -568,6 +568,8 @@ pub(super) struct Index {
     crc: usize,
     offsets: Vec<u64>,
     by_offset: Vec<u32>,
+    sorted_offsets: Vec<u64>,
+    row_to_order: Vec<u32>,
     pack_hash: Oid,
 }
 
@@ -680,8 +682,40 @@ pub(crate) fn count_index(
     let mut sorted_loose: Vec<crate::ObjectId> = loose.iter().copied().collect();
     sorted_loose.sort_unstable();
     let mut matches = Vec::new();
-    let oid_pages = (count.saturating_mul(stride)).div_ceil(8192);
-    if original.saturating_mul(2) < oid_pages {
+    let oid_table_bytes = count.saturating_mul(stride);
+    let oid_pages = oid_table_bytes.div_ceil(8192);
+    if oid_table_bytes <= 4 * 1024 * 1024 && original >= 32 {
+        // Small/medium OID table with dozens+ loose objects: one sequential read
+        // avoids up to 256 per-bucket `pread64` syscalls.
+        let mut table = vec![0u8; oid_table_bytes];
+        file_read_exact_at(&mut file, &mut table, start as u64)?;
+        let mut prev_bucket = usize::MAX;
+        let mut prev_row = 0usize;
+        for &id in &sorted_loose {
+            let bytes = id.as_bytes();
+            let bucket = usize::from(bytes[0]);
+            let (mut lo, mut hi) = (fanout_bounds[bucket], fanout_bounds[bucket + 1]);
+            if bucket == prev_bucket {
+                lo = lo.max(prev_row);
+            } else {
+                prev_bucket = bucket;
+            }
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if &table[mid * stride..][..width] < bytes {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < fanout_bounds[bucket + 1] && &table[lo * stride..][..width] == bytes {
+                matches.push(id);
+                prev_row = lo + 1;
+            } else {
+                prev_row = lo;
+            }
+        }
+    } else if original.saturating_mul(2) < oid_pages {
         // Sparse/moderate loose set: sorted 8 KiB interpolation-windowed lookup.
         // Reuses the active page across nearby loose OIDs and touches ~1 page per
         // loose object instead of 12-20 tiny pread64s or scanning the whole .idx.
@@ -910,12 +944,13 @@ impl PackPositions {
     const SHIFT: u32 = 12;
 
     pub(super) fn new(index: &Index) -> Self {
-        let pages = index.by_offset.last().map_or(0, |&row| {
-            (index.offsets[row as usize] >> Self::SHIFT) as usize + 1
-        });
+        let pages = index
+            .sorted_offsets
+            .last()
+            .map_or(0, |&off| (off >> Self::SHIFT) as usize + 1);
         let mut first = Vec::with_capacity(pages + 1);
-        for (pos, &row) in index.by_offset.iter().enumerate() {
-            let page = (index.offsets[row as usize] >> Self::SHIFT) as usize;
+        for (pos, &off) in index.sorted_offsets.iter().enumerate() {
+            let page = (off >> Self::SHIFT) as usize;
             if page >= first.len() {
                 first.resize(page + 1, pos as u32);
             }
@@ -935,10 +970,11 @@ impl PackPositions {
         let Some(&end) = self.first.get(page + 1) else {
             return Err(invalid);
         };
-        let start = self.first[page];
-        (start..end)
-            .find(|&pos| index.offsets[index.by_offset[pos as usize] as usize] == offset)
-            .map(|pos| pos as usize)
+        let start = self.first[page] as usize;
+        index.sorted_offsets[start..end as usize]
+            .iter()
+            .position(|&off| off == offset)
+            .map(|rel| start + rel)
             .ok_or(invalid)
     }
 }
@@ -1097,6 +1133,12 @@ impl Index {
         {
             return Err(Error::Malformed("pack index offsets"));
         }
+        let mut sorted_offsets = Vec::with_capacity(count);
+        let mut row_to_order = vec![0u32; count];
+        for (order_idx, &row) in by_offset.iter().enumerate() {
+            sorted_offsets.push(offsets[row as usize]);
+            row_to_order[row as usize] = order_idx as u32;
+        }
         let pack_hash = Oid::from_bytes(kind, &body[trailer..])?;
         Ok(Self {
             kind,
@@ -1105,6 +1147,8 @@ impl Index {
             crc,
             offsets,
             by_offset,
+            sorted_offsets,
+            row_to_order,
             pack_hash,
         })
     }
@@ -1131,21 +1175,20 @@ impl Index {
 
     #[inline]
     pub(super) fn offset_at_order(&self, order: usize) -> u64 {
-        self.offsets[self.by_offset[order] as usize]
+        self.sorted_offsets[order]
     }
 
     #[inline]
     pub(super) fn offset_at_order_end(&self, order: usize, data_end: u64) -> u64 {
-        self.by_offset
+        self.sorted_offsets
             .get(order + 1)
-            .map_or(data_end, |&row| self.offsets[row as usize])
+            .copied()
+            .unwrap_or(data_end)
     }
 
     #[inline]
     pub(super) fn order_of_offset(&self, offset: u64) -> Option<usize> {
-        self.by_offset
-            .binary_search_by_key(&offset, |&row| self.offsets[row as usize])
-            .ok()
+        self.sorted_offsets.binary_search(&offset).ok()
     }
 
     pub(super) fn offsets(&self) -> impl Iterator<Item = u64> + '_ {
@@ -1159,8 +1202,9 @@ impl Index {
     }
 
     /// The physical position of the record named by OID-table row `row`.
+    #[inline]
     pub(super) fn order_of_row(&self, row: usize) -> Option<usize> {
-        self.order_of_offset(*self.offsets.get(row)?)
+        self.row_to_order.get(row).map(|&o| o as usize)
     }
 
     /// The OID-table row naming `oid`, if this pack stores it.
@@ -1193,6 +1237,27 @@ impl Index {
         Ok(Oid::from_bytes(self.kind, name)?)
     }
 
+    #[inline]
+    pub(super) fn oid_at_order(&self, order: usize) -> Result<Oid, Error> {
+        let row = self.by_offset[order] as usize;
+        let width = self.kind.byte_len();
+        Ok(Oid::from_bytes(
+            self.kind,
+            &self.raw[self.oids.start + row * width..][..width],
+        )?)
+    }
+
+    #[inline]
+    pub(super) fn crc_at_order(&self, order: usize) -> Result<u32, Error> {
+        let row = self.by_offset[order] as usize;
+        word(&self.raw, self.crc + row * 4)
+    }
+
+    #[inline]
+    pub(super) fn by_offset(&self) -> &[u32] {
+        &self.by_offset
+    }
+
     pub(super) fn rows(&self) -> impl Iterator<Item = Result<(Oid, u64), Error>> + '_ {
         self.raw[self.oids.clone()]
             .chunks_exact(self.kind.byte_len())
@@ -1210,9 +1275,11 @@ impl Index {
     }
 
     pub(super) fn find(&self, oid: Oid) -> Result<Option<Entry>, Error> {
-        self.find_offset(oid)?
-            .map(|offset| self.at(offset))
-            .transpose()
+        let Some(row) = self.row_of(oid)? else {
+            return Ok(None);
+        };
+        let order = self.row_to_order[row] as usize;
+        self.entry_at(order).map(Some)
     }
 
     pub(super) fn with_prefix<'a>(
@@ -1227,8 +1294,8 @@ impl Index {
         #[cfg(test)]
         OFFSET_SEARCHES.set(OFFSET_SEARCHES.get() + 1);
         let order = self
-            .by_offset
-            .binary_search_by_key(&offset, |&row| self.offsets[row as usize])
+            .sorted_offsets
+            .binary_search(&offset)
             .map_err(|_| Error::Malformed("pack offset outside index"))?;
         self.entry_at(order)
     }
@@ -1251,16 +1318,13 @@ impl Index {
     pub(super) fn entry_at(&self, order: usize) -> Result<Entry, Error> {
         super::odb::bump_pack_index_row();
         let row = self.by_offset[order] as usize;
-        let offset = self.offsets[row];
+        let offset = self.sorted_offsets[order];
         let width = self.kind.byte_len();
         let oid = Oid::from_bytes(
             self.kind,
             &self.raw[self.oids.start + row * width..][..width],
         )?;
-        let end = self
-            .by_offset
-            .get(order + 1)
-            .map(|&row| self.offsets[row as usize]);
+        let end = self.sorted_offsets.get(order + 1).copied();
         let crc = word(&self.raw, self.crc + row * 4)?;
         Ok(Entry {
             position: order as u32,
@@ -1834,6 +1898,42 @@ impl DecodeBuffers {
         result
     }
 
+    pub(super) fn inflate_bytes_into(
+        &mut self,
+        mut input: &[u8],
+        size: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.stream.reset(true);
+        if size <= 128 * 1024 {
+            out.resize(size + 1, 0);
+            let status = self
+                .stream
+                .decompress(input, out, InflateFlush::Finish)
+                .map_err(Error::Inflate)?;
+            let written = self.stream.total_out() as usize;
+            if written > size {
+                return Err(Error::Limit("inflated object size"));
+            }
+            if status != Status::StreamEnd {
+                return Err(Error::Malformed("truncated zlib stream"));
+            }
+            input = &input[self.stream.total_in() as usize..];
+            out.truncate(written);
+        } else if size > 2 * 1024 * 1024 {
+            *out = self.inflate_large(&mut input, size)?;
+        } else {
+            *out = inflate_buffered(&mut input, size, &mut self.stream, &mut self.scratch)?;
+        }
+        if !input.is_empty() {
+            return Err(Error::Malformed("trailing zlib data"));
+        }
+        if out.len() != size {
+            return Err(Error::Malformed("pack entry size"));
+        }
+        Ok(())
+    }
+
     fn inflate_bytes(&mut self, mut input: &[u8], size: usize) -> Result<Vec<u8>, Error> {
         self.stream.reset(true);
         let data = if size <= 128 * 1024 {
@@ -2276,8 +2376,11 @@ impl Pack {
 
     #[cfg(unix)]
     pub(super) fn header_only_reader(&self, avg_gap: u64) -> Result<Self, Error> {
-        let mut reader = self.private_window_reader(128 * 1024, 16)?;
+        let mut reader = self.private_window_reader(128 * 1024, 4)?;
         reader.configure_header_batch(avg_gap);
+        if reader.windows.window_size == 128 * 1024 {
+            reader.windows.max_windows = 4;
+        }
         Ok(reader)
     }
 
@@ -2399,6 +2502,21 @@ impl Pack {
                 work.pack_verifies += 1;
                 work.pack_verify_bytes += self.end;
             });
+            let width = self.hash.byte_len();
+            if let Some(whole) = self.windows.whole_pack_slice()
+                && whole.len() as u64 == self.end + width as u64
+            {
+                let end = self.end as usize;
+                let actual = super::loose::checksum(self.hash, &whole[..end])?;
+                if actual != self.expected || &whole[end..] != actual.as_bytes() {
+                    return Err(Error::Checksum("pack"));
+                }
+                if file_read_at(&mut self.file, &mut [0], self.end + width as u64)? != 0 {
+                    return Err(Error::Malformed("pack grew during read"));
+                }
+                self.verified = true;
+                return Ok(());
+            }
             let mut digest = super::loose::Checksum::new(self.hash);
             let mut buf = vec![0u8; self.end.min(1024 * 1024) as usize];
             let mut pos = 0u64;
@@ -2417,7 +2535,6 @@ impl Pack {
             }
             let actual = digest.finish()?;
             let mut trailer = [0u8; 32];
-            let width = self.hash.byte_len();
             let bytes = &mut trailer[..width];
             file_read_exact_at(&mut self.file, bytes, self.end)?;
             if actual != self.expected || bytes != actual.as_bytes() {
@@ -2429,6 +2546,109 @@ impl Pack {
             self.verified = true;
         }
         Ok(())
+    }
+
+    /// Read the entire pack into `buf` with one positional read, verify the
+    /// pack trailer digest against `self.expected` on `buf`, and check EOF.
+    /// Reusing `buf` across packs eliminates per-pack heap churn and extra reads.
+    pub(super) fn read_whole_and_verify(&mut self, buf: &mut Vec<u8>) -> Result<(), Error> {
+        let len = usize::try_from(self.windows.file_len).map_err(|_| Error::Limit("pack size"))?;
+        buf.resize(len, 0);
+        file_read_exact_at(&mut self.file, buf, 0)?;
+        if file_read_at(&mut self.file, &mut [0], self.windows.file_len)? != 0 {
+            return Err(Error::Malformed("pack grew during read"));
+        }
+        if !self.verified {
+            #[cfg(test)]
+            FULL_SCANS.set(FULL_SCANS.get() + 1);
+            super::count_work(|work| {
+                work.pack_verifies += 1;
+                work.pack_verify_bytes += self.end;
+            });
+            let end = self.end as usize;
+            let width = self.hash.byte_len();
+            if end + width != len {
+                return Err(Error::Malformed("pack trailer"));
+            }
+            let actual = checksum(self.hash, &buf[..end])?;
+            if actual != self.expected || &buf[end..] != actual.as_bytes() {
+                return Err(Error::Checksum("pack"));
+            }
+            self.verified = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn end_offset(&self) -> u64 {
+        self.end
+    }
+
+    #[inline]
+    pub(super) fn bump_record_read() {
+        #[cfg(test)]
+        RECORD_READS.set(RECORD_READS.get() + 1);
+        super::bump_pack_record_reads();
+    }
+
+    /// Like `read`, but inflates into the caller's reusable `out` buffer so
+    /// tight verification loops avoid per-object `Vec` allocations.
+    pub(super) fn read_into(
+        &mut self,
+        entry: Entry,
+        decode: &mut DecodeBuffers,
+        limit: Option<usize>,
+        out: &mut Vec<u8>,
+    ) -> Result<Kind, Error> {
+        #[cfg(test)]
+        RECORD_READS.set(RECORD_READS.get() + 1);
+        super::bump_pack_record_reads();
+        if let Some(crc) = entry.crc {
+            let len = self.record_len(entry)?;
+            if limit.is_some() || len > COMPRESSED_LIMIT as u64 {
+                let (kind, size) = self.record_header(entry)?;
+                if len > compressed_limit_for_kind(kind) as u64 {
+                    return Err(Error::Limit("compressed pack entry size"));
+                }
+                if let Kind::Object(obj_kind) = kind
+                    && size > limit_for_kind(obj_kind, limit)
+                {
+                    return Err(Error::Limit("object size"));
+                }
+            }
+            if let Some(slice) =
+                self.windows
+                    .single_window_range(&mut self.file, entry.offset, len as usize)?
+            {
+                if crc32fast::hash(slice) != crc {
+                    return Err(Error::Checksum("pack entry"));
+                }
+                let mut rest = slice;
+                let (kind, size) = read_header(&mut rest, entry.offset, self.hash)?;
+                if let Kind::Object(obj_kind) = kind
+                    && size > limit_for_kind(obj_kind, limit)
+                {
+                    return Err(Error::Limit("object size"));
+                }
+                decode.inflate_bytes_into(rest, size, out)?;
+                return Ok(kind);
+            }
+            let (kind, size, start) = self.read_record(entry, &mut decode.compressed)?;
+            if let Kind::Object(obj_kind) = kind
+                && size > limit_for_kind(obj_kind, limit)
+            {
+                return Err(Error::Limit("object size"));
+            }
+            let data = decode.inflate(start, size)?;
+            if decode.compressed.capacity() > 1024 * 1024 {
+                decode.compressed = Vec::new();
+            }
+            *out = data;
+            return Ok(kind);
+        }
+        let (kind, data, end) = self.read_stream(entry, decode, limit)?;
+        self.verify_record_crc(entry, end)?;
+        *out = data;
+        Ok(kind)
     }
 
     pub(super) fn read(
@@ -4627,7 +4847,11 @@ fn delta_sizes(
     Ok((source, target))
 }
 
-fn read_header(input: &mut impl Read, offset: u64, hash: HashKind) -> Result<(Kind, usize), Error> {
+pub(super) fn read_header(
+    input: &mut impl Read,
+    offset: u64,
+    hash: HashKind,
+) -> Result<(Kind, usize), Error> {
     let first = byte(input)?;
     let size = integer(
         input,
@@ -4735,11 +4959,22 @@ pub(super) fn stream_blob_delta(
 
 pub(crate) fn apply_delta_bounded(
     base: &[u8],
-    mut delta: &[u8],
+    delta: &[u8],
     limit: usize,
 ) -> Result<Vec<u8>, Error> {
-    let target = delta_target(base, &mut delta, limit)?;
     let mut result = Vec::new();
+    apply_delta_bounded_into(base, delta, limit, &mut result)?;
+    Ok(result)
+}
+
+pub(crate) fn apply_delta_bounded_into(
+    base: &[u8],
+    mut delta: &[u8],
+    limit: usize,
+    result: &mut Vec<u8>,
+) -> Result<(), Error> {
+    result.clear();
+    let target = delta_target(base, &mut delta, limit)?;
     // Avoid a sequence of large reallocations for a single delta. Walk
     // its instructions before allocating so a bogus length alone cannot
     // reserve a large output. Small results grow only as bytes are proved.
@@ -4756,7 +4991,7 @@ pub(crate) fn apply_delta_bounded(
         result.extend_from_slice(data);
         Ok(())
     })?;
-    Ok(result)
+    Ok(())
 }
 
 fn delta_target(base: &[u8], delta: &mut &[u8], limit: usize) -> Result<usize, Error> {

@@ -219,7 +219,7 @@ impl<'a> Quarantine<'a> {
             && validation.common_tips.is_none()
             && validation.ancestry.is_none()
         {
-            let validator = SelfContainedValidator::new(validation.filter, false);
+            let validator = SelfContainedValidator::new(hash, validation.filter, false);
             let visit_cb = |oid: Oid, kind: ObjectKind, data: &[u8]| -> Result<(), Error> {
                 cancel.check()?;
                 validator.visit_object(
@@ -252,6 +252,7 @@ impl<'a> Quarantine<'a> {
                 )?,
             };
             if received.thickened {
+                drop(validator);
                 return self
                     .validate_indexed_with_fsck(
                         hash,
@@ -264,6 +265,12 @@ impl<'a> Quarantine<'a> {
                     .ok_or(Error::Protocol("received pack was not staged"));
             }
             validator.finish(&validation, &mut followed, cancel, false)?;
+            if fsck.is_none() {
+                drop(validator);
+                self.stage_index(&received.index)?;
+                failpoint("transport.pack-validated")?;
+                return Ok((received.hash, followed));
+            }
             let mut lazy = LazyReload {
                 quarantine: self,
                 hash,
@@ -288,6 +295,7 @@ impl<'a> Quarantine<'a> {
                     cancel,
                     |id| lazy.read(id),
                 )?;
+                drop(validator);
                 failpoint("transport.fsck-before-stage")?;
             }
             self.stage_index(&lazy.received.index)?;
@@ -494,7 +502,7 @@ impl<'a> Quarantine<'a> {
             && validation.ancestry.is_none()
             && index.len() >= 64 * 1024
         {
-            let validator = SelfContainedValidator::new(validation.filter, only_wants);
+            let validator = SelfContainedValidator::new(hash, validation.filter, only_wants);
             let local_pack =
                 crate::store::pack::transfer::LocalPack::open(self.open_pack()?, index, hash)?;
             local_pack.visit_all(|oid, kind, data| -> Result<(), Error> {
@@ -539,7 +547,10 @@ impl<'a> Quarantine<'a> {
                         Ok(local_pack.read_oid_cached(id, cache)?)
                     },
                 )?;
+                drop(validator);
                 failpoint("transport.fsck-before-stage")?;
+            } else {
+                drop(validator);
             }
             if !ok {
                 return Ok(None);
@@ -1285,16 +1296,22 @@ impl Connectivity {
 }
 
 static VALIDATOR_GENERATION: AtomicU64 = AtomicU64::new(1);
-const EDGE_CACHE_SLOTS: usize = 4096;
+const EDGE_CACHE_SLOTS: usize = 2048;
+
+enum EdgeCacheSlots {
+    Empty,
+    Sha1(Vec<([u8; 20], u8)>),
+    Sha256(Vec<([u8; 32], u8)>),
+}
 
 struct ThreadEdgeCache {
     generation: u64,
-    slots: Vec<(Oid, u8)>,
+    slots: EdgeCacheSlots,
 }
 
 thread_local! {
     static THREAD_EDGE_CACHE: std::cell::RefCell<ThreadEdgeCache> =
-        const { std::cell::RefCell::new(ThreadEdgeCache { generation: 0, slots: Vec::new() }) };
+        const { std::cell::RefCell::new(ThreadEdgeCache { generation: 0, slots: EdgeCacheSlots::Empty }) };
 }
 
 const SHARD_KIND_MASK: u8 = 0x07;
@@ -1323,35 +1340,73 @@ const fn code_to_kind(code: u8) -> Option<ObjectKind> {
     }
 }
 
-struct ShardEntry {
-    id: Oid,
+/// Compact shard entry: byte 0 of the OID is implicit in the 256-way shard
+/// index, leaving 19 bytes + 1 flag byte = 20 bytes exact for SHA-1 and
+/// 31 bytes + 1 flag byte = 32 bytes exact for SHA-256 (alignment 1, zero pad).
+#[derive(Clone, Copy)]
+struct CompactEntry<const TAIL: usize> {
+    tail: [u8; TAIL],
     flags: u8,
 }
 
-#[derive(Default)]
-struct ShardTable {
+const _: () = {
+    assert!(std::mem::size_of::<CompactEntry<19>>() == 20);
+    assert!(std::mem::size_of::<CompactEntry<31>>() == 32);
+};
+
+/// Chunked slab table: the first chunk grows incrementally up to `CHUNK_SIZE`
+/// (256 entries) so small packs stay tiny, and subsequent chunks allocate exact
+/// 256-entry slabs with zero `Vec` doubling waste or 2x reallocation spikes.
+struct CompactShard<const TAIL: usize> {
     positions: Vec<u32>,
-    entries: Vec<ShardEntry>,
+    chunks: Vec<Vec<CompactEntry<TAIL>>>,
+    len: usize,
 }
 
-impl ShardTable {
-    const EMPTY: u32 = u32::MAX;
+impl<const TAIL: usize> Default for CompactShard<TAIL> {
+    fn default() -> Self {
+        Self {
+            positions: Vec::new(),
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+}
 
-    #[inline]
-    fn hash(seed: u64, id: Oid) -> usize {
-        let b = id.as_bytes();
-        let v = u64::from_le_bytes([b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]]);
+impl<const TAIL: usize> CompactShard<TAIL> {
+    const EMPTY: u32 = u32::MAX;
+    const CHUNK_SHIFT: usize = 8;
+    const CHUNK_SIZE: usize = 1 << Self::CHUNK_SHIFT;
+    const CHUNK_MASK: usize = Self::CHUNK_SIZE - 1;
+
+    #[inline(always)]
+    fn hash(seed: u64, tail: &[u8; TAIL]) -> usize {
+        let v = u64::from_le_bytes([
+            tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
+        ]);
         let h = (v ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (h ^ (h >> 32)) as usize
     }
 
+    #[inline(always)]
+    fn entry(&self, row: u32) -> &CompactEntry<TAIL> {
+        let idx = row as usize;
+        &self.chunks[idx >> Self::CHUNK_SHIFT][idx & Self::CHUNK_MASK]
+    }
+
+    #[inline(always)]
+    fn entry_mut(&mut self, row: u32) -> &mut CompactEntry<TAIL> {
+        let idx = row as usize;
+        &mut self.chunks[idx >> Self::CHUNK_SHIFT][idx & Self::CHUNK_MASK]
+    }
+
     #[inline]
-    fn probe(&self, seed: u64, id: Oid) -> usize {
+    fn probe(&self, seed: u64, tail: &[u8; TAIL]) -> usize {
         let mask = self.positions.len() - 1;
-        let mut at = Self::hash(seed, id) & mask;
+        let mut at = Self::hash(seed, tail) & mask;
         loop {
             let row = self.positions[at];
-            if row == Self::EMPTY || self.entries[row as usize].id == id {
+            if row == Self::EMPTY || self.entry(row).tail == *tail {
                 return at;
             }
             at = (at + 1) & mask;
@@ -1360,36 +1415,63 @@ impl ShardTable {
 
     fn grow(&mut self, seed: u64) {
         let size = (self.positions.len() * 2).max(16);
+        // Free the old index table before allocating the new one to avoid a
+        // transient 2x peak during growth.
+        self.positions = Vec::new();
         self.positions = vec![Self::EMPTY; size];
-        for (i, entry) in self.entries.iter().enumerate() {
-            let slot = self.probe(seed, entry.id);
-            self.positions[slot] = i as u32;
+        let mask = size - 1;
+        let mut row = 0u32;
+        for chunk in &self.chunks {
+            for entry in chunk {
+                let mut at = Self::hash(seed, &entry.tail) & mask;
+                while self.positions[at] != Self::EMPTY {
+                    at = (at + 1) & mask;
+                }
+                self.positions[at] = row;
+                row += 1;
+            }
         }
     }
 
-    fn get(&self, seed: u64, id: Oid) -> Option<&ShardEntry> {
+    fn push_entry(&mut self, entry: CompactEntry<TAIL>) -> u32 {
+        let row = self.len as u32;
+        let chunk_idx = self.len >> Self::CHUNK_SHIFT;
+        if chunk_idx == self.chunks.len() {
+            let cap = if chunk_idx == 0 { 16 } else { Self::CHUNK_SIZE };
+            self.chunks.push(Vec::with_capacity(cap));
+        } else if chunk_idx == 0 && self.chunks[0].len() == self.chunks[0].capacity() {
+            let cur_len = self.chunks[0].len();
+            let next_cap = (self.chunks[0].capacity() * 4).min(Self::CHUNK_SIZE);
+            self.chunks[0].reserve_exact(next_cap - cur_len);
+        }
+        self.chunks[chunk_idx].push(entry);
+        self.len += 1;
+        row
+    }
+
+    fn get(&self, seed: u64, tail: &[u8; TAIL]) -> Option<&CompactEntry<TAIL>> {
         if self.positions.is_empty() {
             return None;
         }
-        let row = self.positions[self.probe(seed, id)];
-        (row != Self::EMPTY).then(|| &self.entries[row as usize])
+        let row = self.positions[self.probe(seed, tail)];
+        (row != Self::EMPTY).then(|| self.entry(row))
     }
 
     fn intern(
         &mut self,
         seed: u64,
-        id: Oid,
+        tail: [u8; TAIL],
         expected_code: u8,
         add_flags: u8,
         total_nodes: &AtomicUsize,
     ) -> Result<bool, Error> {
-        if self.entries.len() * 4 >= self.positions.len() * 3 {
+        if self.len * 5 >= self.positions.len() * 4 {
             self.grow(seed);
         }
-        let slot = self.probe(seed, id);
+        let slot = self.probe(seed, &tail);
         let row = self.positions[slot];
         if row != Self::EMPTY {
-            let entry = &mut self.entries[row as usize];
+            let entry = self.entry_mut(row);
             let prev_code = entry.flags & SHARD_KIND_MASK;
             if prev_code != 0 && expected_code != 0 && prev_code != expected_code {
                 return Err(Error::Protocol(
@@ -1407,43 +1489,144 @@ impl ShardTable {
         if prev_total >= crate::store::pack::MAX_PACK_OBJECTS {
             return Err(Error::Protocol("pack connectivity exceeds object limit"));
         }
-        let row = self.entries.len() as u32;
-        self.positions[slot] = row;
-        self.entries.push(ShardEntry {
-            id,
+        let row = self.push_entry(CompactEntry {
+            tail,
             flags: expected_code | add_flags,
         });
+        self.positions[slot] = row;
         Ok(true)
+    }
+
+    fn for_each(
+        &self,
+        mut f: impl FnMut(&CompactEntry<TAIL>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for chunk in &self.chunks {
+            for entry in chunk {
+                f(entry)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum ShardTables {
+    Sha1(Box<[Mutex<CompactShard<19>>; 256]>),
+    Sha256(Box<[Mutex<CompactShard<31>>; 256]>),
+}
+
+impl ShardTables {
+    fn new(hash: HashKind) -> Self {
+        match hash {
+            HashKind::Sha1 => {
+                let shards: Vec<Mutex<CompactShard<19>>> = (0..256)
+                    .map(|_| Mutex::new(CompactShard::default()))
+                    .collect();
+                Self::Sha1(match shards.try_into() {
+                    Ok(arr) => arr,
+                    Err(_) => unreachable!(),
+                })
+            }
+            HashKind::Sha256 => {
+                let shards: Vec<Mutex<CompactShard<31>>> = (0..256)
+                    .map(|_| Mutex::new(CompactShard::default()))
+                    .collect();
+                Self::Sha256(match shards.try_into() {
+                    Ok(arr) => arr,
+                    Err(_) => unreachable!(),
+                })
+            }
+        }
+    }
+
+    #[inline]
+    fn intern(
+        &self,
+        seed: u64,
+        id: Oid,
+        expected_code: u8,
+        add_flags: u8,
+        total_nodes: &AtomicUsize,
+    ) -> Result<bool, Error> {
+        match (self, id) {
+            (Self::Sha1(shards), Oid::Sha1(bytes)) => {
+                let mut tail = [0u8; 19];
+                tail.copy_from_slice(&bytes[1..]);
+                let mut shard = shards[bytes[0] as usize]
+                    .lock()
+                    .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+                shard.intern(seed, tail, expected_code, add_flags, total_nodes)
+            }
+            (Self::Sha256(shards), Oid::Sha256(bytes)) => {
+                let mut tail = [0u8; 31];
+                tail.copy_from_slice(&bytes[1..]);
+                let mut shard = shards[bytes[0] as usize]
+                    .lock()
+                    .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+                shard.intern(seed, tail, expected_code, add_flags, total_nodes)
+            }
+            _ => Err(Error::Protocol("pack object hash mismatch")),
+        }
+    }
+
+    fn get_flags(&self, seed: u64, id: Oid) -> Result<Option<u8>, Error> {
+        match (self, id) {
+            (Self::Sha1(shards), Oid::Sha1(bytes)) => {
+                let mut tail = [0u8; 19];
+                tail.copy_from_slice(&bytes[1..]);
+                let shard = shards[bytes[0] as usize]
+                    .lock()
+                    .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+                Ok(shard.get(seed, &tail).map(|e| e.flags))
+            }
+            (Self::Sha256(shards), Oid::Sha256(bytes)) => {
+                let mut tail = [0u8; 31];
+                tail.copy_from_slice(&bytes[1..]);
+                let shard = shards[bytes[0] as usize]
+                    .lock()
+                    .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+                Ok(shard.get(seed, &tail).map(|e| e.flags))
+            }
+            _ => Err(Error::Protocol("pack object hash mismatch")),
+        }
     }
 }
 
 /// Parallel, 256-sharded connectivity validator for cryptographically
 /// SHA-1/SHA-256-verified self-contained packs (`destination.is_none()`).
 ///
-/// Uses a per-thread 4096-slot direct-mapped edge cache (keyed by monotonic
-/// `generation`) so repeated tree entries across delta chains hit L1/L2 cache
-/// with zero lock acquisitions or hash-table probes.
+/// Stores compact hash-specialized entries (20B SHA-1 / 32B SHA-256) in
+/// fixed-size 256-entry slabs and uses a per-thread 2048-slot direct-mapped
+/// edge cache (keyed by monotonic `generation`) so repeated tree entries
+/// across delta chains hit L1/L2 cache with zero lock acquisitions.
 pub(super) struct SelfContainedValidator {
     generation: u64,
     seed: u64,
+    hash: HashKind,
     skip_omitted_trees: bool,
     skip_omitted_blobs: bool,
-    shards: Box<[Mutex<ShardTable>; 256]>,
+    shards: ShardTables,
     node_count: AtomicUsize,
     tag_targets: Mutex<Vec<(Oid, Oid)>>,
 }
 
+impl Drop for SelfContainedValidator {
+    fn drop(&mut self) {
+        let _ = THREAD_EDGE_CACHE.try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut()
+                && cache.generation == self.generation
+            {
+                cache.slots = EdgeCacheSlots::Empty;
+                cache.generation = 0;
+            }
+        });
+    }
+}
+
 impl SelfContainedValidator {
-    pub(super) fn new(filter: Option<&Filter>, only_wants: bool) -> Self {
+    pub(super) fn new(hash: HashKind, filter: Option<&Filter>, only_wants: bool) -> Self {
         let generation = VALIDATOR_GENERATION.fetch_add(1, Ordering::Relaxed);
         let seed = RandomState::new().hash_one(generation);
-        let shards: Vec<Mutex<ShardTable>> = (0..256)
-            .map(|_| Mutex::new(ShardTable::default()))
-            .collect();
-        let shards: Box<[Mutex<ShardTable>; 256]> = match shards.try_into() {
-            Ok(arr) => arr,
-            Err(_) => unreachable!(),
-        };
         let skip_omitted_trees =
             !only_wants && filter.is_some_and(|f| f.may_omit(ObjectKind::Tree));
         let skip_omitted_blobs =
@@ -1451,9 +1634,10 @@ impl SelfContainedValidator {
         Self {
             generation,
             seed,
+            hash,
             skip_omitted_trees,
             skip_omitted_blobs,
-            shards,
+            shards: ShardTables::new(hash),
             node_count: AtomicUsize::new(0),
             tag_targets: Mutex::new(Vec::new()),
         }
@@ -1461,10 +1645,7 @@ impl SelfContainedValidator {
 
     #[inline]
     fn mark_present(&self, id: Oid, kind: ObjectKind) -> Result<bool, Error> {
-        let mut shard = self.shards[id.as_bytes()[0] as usize]
-            .lock()
-            .map_err(|_| Error::Protocol("pack validator poisoned"))?;
-        shard.intern(
+        self.shards.intern(
             self.seed,
             id,
             kind_to_code(kind),
@@ -1475,10 +1656,8 @@ impl SelfContainedValidator {
 
     #[inline]
     fn mark_edge_uncached(&self, id: Oid, code: u8) -> Result<(), Error> {
-        let mut shard = self.shards[id.as_bytes()[0] as usize]
-            .lock()
-            .map_err(|_| Error::Protocol("pack validator poisoned"))?;
-        shard.intern(self.seed, id, code, SHARD_REFERENCED, &self.node_count)?;
+        self.shards
+            .intern(self.seed, id, code, SHARD_REFERENCED, &self.node_count)?;
         Ok(())
     }
 
@@ -1489,22 +1668,54 @@ impl SelfContainedValidator {
     ) -> Result<(), Error> {
         THREAD_EDGE_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
-            if cache.generation != self.generation || cache.slots.len() != EDGE_CACHE_SLOTS {
-                cache.slots.clear();
-                cache
-                    .slots
-                    .resize(EDGE_CACHE_SLOTS, (Oid::Sha1([0; 20]), 0));
-                cache.generation = self.generation;
-            }
-            for (target, kind) in edges {
-                let code = kind_to_code(kind);
-                let b = target.as_bytes();
-                let idx = (u16::from_le_bytes([b[0], b[1]]) as usize) & (EDGE_CACHE_SLOTS - 1);
-                if cache.slots[idx] == (target, code) {
-                    continue;
+            match self.hash {
+                HashKind::Sha1 => {
+                    let needs_reset = cache.generation != self.generation
+                        || !matches!(&cache.slots, EdgeCacheSlots::Sha1(v) if v.len() == EDGE_CACHE_SLOTS);
+                    if needs_reset {
+                        cache.slots = EdgeCacheSlots::Sha1(vec![([0u8; 20], 0); EDGE_CACHE_SLOTS]);
+                        cache.generation = self.generation;
+                    }
+                    let EdgeCacheSlots::Sha1(slots) = &mut cache.slots else {
+                        unreachable!()
+                    };
+                    for (target, kind) in edges {
+                        let code = kind_to_code(kind);
+                        let Oid::Sha1(b) = target else {
+                            return Err(Error::Protocol("pack object hash mismatch"));
+                        };
+                        let idx = (u16::from_le_bytes([b[0], b[1]]) as usize) & (EDGE_CACHE_SLOTS - 1);
+                        if slots[idx] == (b, code) {
+                            continue;
+                        }
+                        self.mark_edge_uncached(target, code)?;
+                        slots[idx] = (b, code);
+                    }
                 }
-                self.mark_edge_uncached(target, code)?;
-                cache.slots[idx] = (target, code);
+                HashKind::Sha256 => {
+                    let needs_reset = cache.generation != self.generation
+                        || !matches!(&cache.slots, EdgeCacheSlots::Sha256(v) if v.len() == EDGE_CACHE_SLOTS);
+                    if needs_reset {
+                        cache.slots =
+                            EdgeCacheSlots::Sha256(vec![([0u8; 32], 0); EDGE_CACHE_SLOTS]);
+                        cache.generation = self.generation;
+                    }
+                    let EdgeCacheSlots::Sha256(slots) = &mut cache.slots else {
+                        unreachable!()
+                    };
+                    for (target, kind) in edges {
+                        let code = kind_to_code(kind);
+                        let Oid::Sha256(b) = target else {
+                            return Err(Error::Protocol("pack object hash mismatch"));
+                        };
+                        let idx = (u16::from_le_bytes([b[0], b[1]]) as usize) & (EDGE_CACHE_SLOTS - 1);
+                        if slots[idx] == (b, code) {
+                            continue;
+                        }
+                        self.mark_edge_uncached(target, code)?;
+                        slots[idx] = (b, code);
+                    }
+                }
             }
             Ok(())
         })
@@ -1688,29 +1899,19 @@ impl SelfContainedValidator {
     }
 
     fn is_present(&self, id: Oid) -> bool {
-        self.shards[id.as_bytes()[0] as usize]
-            .lock()
+        self.shards
+            .get_flags(self.seed, id)
             .ok()
-            .and_then(|shard| {
-                shard
-                    .get(self.seed, id)
-                    .map(|e| (e.flags & SHARD_PRESENT) != 0)
-            })
-            .unwrap_or(false)
+            .flatten()
+            .is_some_and(|flags| (flags & SHARD_PRESENT) != 0)
     }
 
     fn get_flags(&self, id: Oid) -> Result<Option<u8>, Error> {
-        let shard = self.shards[id.as_bytes()[0] as usize]
-            .lock()
-            .map_err(|_| Error::Protocol("pack validator poisoned"))?;
-        Ok(shard.get(self.seed, id).map(|e| e.flags))
+        self.shards.get_flags(self.seed, id)
     }
 
     fn mark_required(&self, id: Oid, expected: Option<ObjectKind>) -> Result<(), Error> {
-        let mut shard = self.shards[id.as_bytes()[0] as usize]
-            .lock()
-            .map_err(|_| Error::Protocol("pack validator poisoned"))?;
-        shard.intern(
+        self.shards.intern(
             self.seed,
             id,
             expected.map_or(0, kind_to_code),
@@ -1765,37 +1966,66 @@ impl SelfContainedValidator {
 
         let mut total_rows = 0usize;
         let mut keep_pack = true;
-        for shard_lock in self.shards.iter() {
-            cancel.check()?;
-            let shard = shard_lock
-                .lock()
-                .map_err(|_| Error::Protocol("pack validator poisoned"))?;
-            total_rows += shard.entries.len();
-            for entry in &shard.entries {
-                let present = (entry.flags & SHARD_PRESENT) != 0;
-                if !present {
-                    let required = (entry.flags & SHARD_REQUIRED) != 0;
-                    let optional = !required
-                        && code_to_kind(entry.flags).is_some_and(|kind| {
-                            validation
-                                .filter
-                                .is_some_and(|filter| filter.may_omit(kind))
-                        });
-                    if !optional {
-                        return Err(Error::Protocol(
-                            "pack object points to a missing or mistyped object",
-                        ));
-                    }
+        let mut check_entry = |flags: u8, make_id: &dyn Fn() -> Oid| -> Result<(), Error> {
+            let present = (flags & SHARD_PRESENT) != 0;
+            if !present {
+                let required = (flags & SHARD_REQUIRED) != 0;
+                let optional = !required
+                    && code_to_kind(flags).is_some_and(|kind| {
+                        validation
+                            .filter
+                            .is_some_and(|filter| filter.may_omit(kind))
+                    });
+                if !optional {
+                    return Err(Error::Protocol(
+                        "pack object points to a missing or mistyped object",
+                    ));
                 }
-                if only_wants {
-                    if (entry.flags & SHARD_REFERENCED) == 0
-                        && !validation.wants.contains(&entry.id)
-                    {
-                        keep_pack = false;
-                    }
-                    if !present {
-                        return Err(crate::Error::MissingObject(entry.id.into()).into());
-                    }
+            }
+            if only_wants {
+                let id = make_id();
+                if (flags & SHARD_REFERENCED) == 0 && !validation.wants.contains(&id) {
+                    keep_pack = false;
+                }
+                if !present {
+                    return Err(crate::Error::MissingObject(id.into()).into());
+                }
+            }
+            Ok(())
+        };
+        match &self.shards {
+            ShardTables::Sha1(shards) => {
+                for (prefix, shard_lock) in shards.iter().enumerate() {
+                    cancel.check()?;
+                    let shard = shard_lock
+                        .lock()
+                        .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+                    total_rows += shard.len;
+                    shard.for_each(|entry| {
+                        check_entry(entry.flags, &|| {
+                            let mut bytes = [0u8; 20];
+                            bytes[0] = prefix as u8;
+                            bytes[1..].copy_from_slice(&entry.tail);
+                            Oid::Sha1(bytes)
+                        })
+                    })?;
+                }
+            }
+            ShardTables::Sha256(shards) => {
+                for (prefix, shard_lock) in shards.iter().enumerate() {
+                    cancel.check()?;
+                    let shard = shard_lock
+                        .lock()
+                        .map_err(|_| Error::Protocol("pack validator poisoned"))?;
+                    total_rows += shard.len;
+                    shard.for_each(|entry| {
+                        check_entry(entry.flags, &|| {
+                            let mut bytes = [0u8; 32];
+                            bytes[0] = prefix as u8;
+                            bytes[1..].copy_from_slice(&entry.tail);
+                            Oid::Sha256(bytes)
+                        })
+                    })?;
                 }
             }
         }

@@ -13,10 +13,37 @@ mod bounded;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
-    hash::Hash,
+    hash::{BuildHasherDefault, Hash, Hasher},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+/// Fast deterministic hasher for `u32` commit-graph positions. Positions are
+/// dense OID-sorted integers, so one golden-ratio multiply avoids SipHash
+/// overhead in topo/date child-count maps.
+#[derive(Default)]
+struct PosHasher(u64);
+
+impl Hasher for PosHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type PosMap<V> = HashMap<u32, V, BuildHasherDefault<PosHasher>>;
 
 use super::{Change, Changes, TreeChanges};
 use crate::{
@@ -300,17 +327,17 @@ pub(super) struct Walker<'a> {
     excluded: BitSet,
     ranged: bool,
     /// Children not shown yet, for orders that wait for them.
-    children: HashMap<u32, u32>,
+    children: PosMap<u32>,
     // Stack candidates can overtake earlier releases of the same parent.
     // Count releases when pushed, then settle only the winning candidate.
-    released: HashMap<u32, u32>,
+    released: PosMap<u32>,
     ready: Ready,
     admitted: BitSet,
     serial: usize,
     /// Which tip first reached a commit, when there are several.
-    sources: Option<HashMap<u32, usize>>,
-    decisions: HashMap<u32, (bool, Vec<u32>)>,
-    simplified: HashMap<u32, Option<u32>>,
+    sources: Option<PosMap<usize>>,
+    decisions: PosMap<(bool, Vec<u32>)>,
+    simplified: PosMap<Option<u32>>,
     #[cfg(unix)]
     prefetched: usize,
 }
@@ -355,13 +382,13 @@ impl<'a> Walker<'a> {
             edges: 0,
             frontier: BinaryHeap::new(),
             ranged,
-            children: HashMap::new(),
-            released: HashMap::new(),
+            children: PosMap::default(),
+            released: PosMap::default(),
             serial: 0,
             sources: (tips.len() > 1)
                 .then(|| tips.iter().enumerate().map(|(i, &pos)| (pos, i)).collect()),
-            decisions: HashMap::new(),
-            simplified: HashMap::new(),
+            decisions: PosMap::default(),
+            simplified: PosMap::default(),
             #[cfg(unix)]
             prefetched: 0,
         };
@@ -411,14 +438,14 @@ impl<'a> Walker<'a> {
         since.is_some_and(|since| self.graph.time(pos) < since)
     }
 
-    fn visit(&mut self, pos: u32) -> Result<(), Error> {
+    fn visit_with_edge_count(&mut self, pos: u32, parent_count: usize) -> Result<(), Error> {
         if self.damaged.load(Ordering::Relaxed) {
             return Err(store_corrupt("damaged commit-graph"));
         }
         if self.visited.insert(pos) {
             crate::store::bump_graph_visited_nodes();
             self.rows += 1;
-            self.edges = self.edges.saturating_add(self.graph.parents(pos).len());
+            self.edges = self.edges.saturating_add(parent_count);
             if self.rows > self.options.limits.max_commits {
                 return Err(Error::GraphLimit {
                     resource: "commits",
@@ -431,6 +458,17 @@ impl<'a> Walker<'a> {
                     limit: self.options.limits.max_parent_links,
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, pos: u32) -> Result<(), Error> {
+        if self.damaged.load(Ordering::Relaxed) {
+            return Err(store_corrupt("damaged commit-graph"));
+        }
+        if !self.visited.contains(pos) {
+            let count = self.graph.parents(pos).len();
+            self.visit_with_edge_count(pos, count)?;
         }
         Ok(())
     }
@@ -458,40 +496,58 @@ impl<'a> Walker<'a> {
     /// a commit of that rank has all its children counted, and it is known
     /// whether the range excludes it.
     fn settle(&mut self, rank: u64) -> Result<(), Error> {
+        let bits = self.graph.len();
         while let Some(&(top, pos)) = self.frontier.peek()
             && top > rank
         {
             self.frontier.pop();
-            self.visit(pos)?;
             if self.excluded.contains(pos) {
-                for parent in self.graph.parents(pos).to_vec() {
+                let parents = self.graph.parents(pos).to_vec();
+                self.visit_with_edge_count(pos, parents.len())?;
+                for parent in parents {
                     self.exclude(parent)?;
                 }
             } else if self.waits() && !self.too_old(pos) && self.options.specs.is_none() {
                 // A plain topo/date frontier counts every selected edge.
-                // Update the disjoint queue fields without allocating a
-                // parent vector for each row passed on the way to a page.
+                // Read parents once and update disjoint queue fields without
+                // allocating a parent vector for each row passed on the way.
                 let limit = if self.options.first_parent {
                     1
                 } else {
                     usize::MAX
                 };
-                for &parent in self.graph.parents(pos).iter().take(limit) {
+                let (parents_buf, parent_len, take_len) = {
+                    let raw = self.graph.parents(pos);
+                    if raw.len() <= 2 {
+                        let mut pair = [0u32; 2];
+                        pair[..raw.len()].copy_from_slice(&raw);
+                        (
+                            Parents::Pair(pair, raw.len()),
+                            raw.len(),
+                            raw.len().min(limit),
+                        )
+                    } else {
+                        let owned = raw.to_vec();
+                        let len = owned.len();
+                        (Parents::Octopus(owned), len, len.min(limit))
+                    }
+                };
+                self.visit_with_edge_count(pos, parent_len)?;
+                let queued = self.queued.get_or_insert_with(|| BitSet::with_bits(bits));
+                for &parent in &parents_buf[..take_len] {
                     *self.children.entry(parent).or_default() += 1;
-                    let bits = self.graph.len();
-                    if self
-                        .queued
-                        .get_or_insert_with(|| BitSet::with_bits(bits))
-                        .insert(parent)
-                    {
+                    if queued.insert(parent) {
                         self.frontier.push((self.graph.rank(parent)?, parent));
                     }
                 }
             } else if self.waits() && !self.too_old(pos) {
+                self.visit(pos)?;
                 for parent in self.decide(pos)?.1 {
                     *self.children.entry(parent).or_default() += 1;
                     self.enqueue(parent)?;
                 }
+            } else {
+                self.visit(pos)?;
             }
         }
         Ok(())
@@ -643,12 +699,11 @@ impl<'a> Walker<'a> {
         pos: u32,
         bloom_already_hit: bool,
     ) -> Result<(bool, Vec<u32>), Error> {
-        let raw = self.graph.parents(pos);
-        let mut parents = raw.to_vec();
-        if self.options.first_parent {
-            parents.truncate(1);
-        }
         let Some(specs) = self.options.specs else {
+            let mut parents = self.graph.parents(pos).to_vec();
+            if self.options.first_parent {
+                parents.truncate(1);
+            }
             return Ok((true, parents));
         };
         if let Some(cached) = self.decisions.get(&pos) {
@@ -657,14 +712,23 @@ impl<'a> Walker<'a> {
         // The changed-path filter describes the first-parent comparison
         // even for merges. A miss proves TREESAME to that parent, which
         // is exactly the lane ordinary path simplification would follow.
-        let result = if !bloom_already_hit
-            && !parents.is_empty()
-            && self.options.use_bloom
-            && self.graph.unchanged(pos)
-        {
-            parents.truncate(1);
-            (false, parents)
+        let first_if_unchanged = if !bloom_already_hit && self.options.use_bloom {
+            let raw = self.graph.parents(pos);
+            if !raw.is_empty() && self.graph.unchanged(pos) {
+                Some(raw[0])
+            } else {
+                None
+            }
         } else {
+            None
+        };
+        let result = if let Some(first) = first_if_unchanged {
+            (false, vec![first])
+        } else {
+            let mut parents = self.graph.parents(pos).to_vec();
+            if self.options.first_parent {
+                parents.truncate(1);
+            }
             let tree = self.graph.tree(pos)?;
             if parents.is_empty() {
                 let show = !self.changes.between_with(None, tree, specs)?.is_empty();
@@ -775,9 +839,9 @@ impl<'a> Walker<'a> {
     /// the serial walk still owns all filtering, limits, and error ordering.
     #[cfg(unix)]
     fn prefetch_literal_trees(&mut self, start: u32, path: &[u8]) {
-        const MAX_SCAN_STEPS: usize = 4096;
+        const MAX_SCAN_STEPS: usize = 8192;
         const MAX_TREES: usize = 96;
-        const MIN_TREES: usize = 16;
+        const MIN_TREES: usize = 12;
         const WORKERS: usize = 4;
 
         // A sparse literal may take thousands of Bloom probes to fill a
@@ -843,7 +907,8 @@ impl<'a> Walker<'a> {
         if trees.len() < MIN_TREES {
             return;
         }
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(WORKERS));
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(WORKERS).min(trees.len() / 2));
         if workers < 2 {
             return;
         }
