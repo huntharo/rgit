@@ -102,6 +102,7 @@ fn stdout_result<T>(result: std::result::Result<T, rgit_core::Error>) -> Result<
     name = "rgit",
     version,
     about = "An experimental rewrite of Git using Rust.",
+    after_help = "Bomb-guard global options (default ON; overrides are UNSAFE on untrusted repos):\n  --bomb-guard-max-entries=<n>       Raise/lower logical tree-entry cap (default 4000000)\n  --bomb-guard-max-write-bytes=<sz>  Raise/lower projected write-byte cap (default 32G)\n  --unsafe-disable-bomb-guard        UNSAFE: disable entry, write-size, and free-space guards",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -1978,11 +1979,32 @@ pub fn initialize_umask() {
 
 /// Run the executable with native process arguments and streams.
 pub fn run_cli() -> ExitCode {
-    ExitCode::from(execute(
-        Path::new("."),
-        std::env::args_os(),
-        &mut io::stdout().lock(),
-    ))
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let memory_limit = parse_cli_memory_limit(&args);
+    let _ = rgit_core::apply_process_memory_backstop(memory_limit);
+    ExitCode::from(execute(Path::new("."), args, &mut io::stdout().lock()))
+}
+
+fn parse_cli_memory_limit(args: &[OsString]) -> Option<u64> {
+    let mut explicit = None;
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let raw = arg.as_encoded_bytes();
+        if !raw.starts_with(b"-") {
+            break;
+        }
+        let pair = if arg == "-c" {
+            iter.next().map(|v| v.as_encoded_bytes())
+        } else {
+            raw.strip_prefix(b"-c")
+        };
+        if let Some(pair) = pair
+            && let Some(limit) = rgit_core::bomb_guard::parse_memory_limit_override(pair)
+        {
+            explicit = Some(limit);
+        }
+    }
+    explicit
 }
 
 fn execute(cwd: &Path, args: impl IntoIterator<Item = OsString>, out: &mut impl Write) -> u8 {
@@ -2618,12 +2640,15 @@ fn dispatch_args(
                 run(cli, out, &mut runner::Stderr, None)
             });
         }
-        let initial_fsync = if let Some(initial) = settings.as_deref()
+        let (initial_fsync, initial_bomb_guard) = if let Some(initial) = settings.as_deref()
             && cli.options.directory.as_ref() == start
         {
-            Some(extract_external_fsync(initial))
+            (
+                Some(extract_external_fsync(initial)),
+                Some(extract_external_bomb_guard(initial)),
+            )
         } else {
-            None
+            (None, None)
         };
         if !matches!(
             subcommand.as_str(),
@@ -2666,7 +2691,7 @@ fn dispatch_args(
             _ => {}
         }
         let Command::External(args) = &cli.command else {
-            return run_with_pager(cli, &subcommand, out, initial_fsync);
+            return run_with_pager(cli, &subcommand, out, initial_fsync, initial_bomb_guard);
         };
         let (name, rest) = args.split_first().ok_or("missing external command")?;
         let key = os_bytes(name)?;
@@ -2802,6 +2827,28 @@ fn dispatch_args(
         }
         argv = normalize_args(argv);
     }
+}
+
+fn extract_external_bomb_guard(
+    settings: &[rgit_core::store::config_stack::Setting],
+) -> (
+    Vec<rgit_core::store::config::Entry>,
+    Vec<rgit_core::store::config::Entry>,
+) {
+    use rgit_core::store::config_stack::Scope;
+    let mut pre_repo = Vec::new();
+    let mut env_command = Vec::new();
+    for setting in settings {
+        if !rgit_core::is_bomb_guard_config_entry(&setting.entry) {
+            continue;
+        }
+        match setting.scope {
+            Scope::System | Scope::Global => pre_repo.push(setting.entry.clone()),
+            Scope::Command => env_command.push(setting.entry.clone()),
+            Scope::Local | Scope::Worktree => {}
+        }
+    }
+    (pre_repo, env_command)
 }
 
 fn extract_external_fsync(
@@ -2942,6 +2989,10 @@ fn run_with_pager(
         Vec<rgit_core::store::config::Entry>,
         bool,
     )>,
+    initial_bomb_guard: Option<(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+    )>,
 ) -> Result<u8> {
     use daily::DailyCommand;
     use history_cli::HistoryCommand;
@@ -2956,7 +3007,7 @@ fn run_with_pager(
     let mut err = crate::runner::Stderr;
     if cli.options.no_pager || name.is_empty() && !cli.options.paginate || !terminal::is_terminal()
     {
-        return run(cli, out, &mut err, initial_fsync);
+        return run_with_external(cli, out, &mut err, initial_fsync, initial_bomb_guard);
     }
     let directory = cli.options.directory.to_path_buf();
     let Some(mut pager) = external_git::pager(
@@ -2967,10 +3018,10 @@ fn run_with_pager(
         &cli.options.config_overrides,
     )?
     else {
-        return run(cli, out, &mut err, initial_fsync);
+        return run_with_external(cli, out, &mut err, initial_fsync, initial_bomb_guard);
     };
     let result = if let Some(mut input) = pager.stdin.take() {
-        run(cli, &mut input, &mut err, initial_fsync)
+        run_with_external(cli, &mut input, &mut err, initial_fsync, initial_bomb_guard)
     } else {
         Err(io::Error::other("pager input unavailable").into())
     };
@@ -2983,6 +3034,19 @@ fn run_with_pager(
 
 fn run(
     cli: Cli,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    initial_fsync: Option<(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+        bool,
+    )>,
+) -> Result<u8> {
+    run_with_external(cli, out, err, initial_fsync, None)
+}
+
+fn run_with_external(
+    cli: Cli,
     mut out: &mut dyn Write,
     mut err: &mut dyn Write,
     initial_fsync: Option<(
@@ -2990,23 +3054,34 @@ fn run(
         Vec<rgit_core::store::config::Entry>,
         bool,
     )>,
+    initial_bomb_guard: Option<(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+    )>,
 ) -> Result<u8> {
     let is_config_cmd = matches!(cli.command, Command::Daily(daily::DailyCommand::Config(_)));
+    let loaded_external = if initial_fsync.is_none() || initial_bomb_guard.is_none() {
+        match rgit_core::store::config_stack::load(&cli.options.directory, None, None, true, &[]) {
+            Ok(loaded) => Some(loaded),
+            Err(_) if is_config_cmd => None,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
     let (pre_repo, env_command, has_conditional_include) = match initial_fsync {
         Some(triple) => triple,
-        None => {
-            match rgit_core::store::config_stack::load(
-                &cli.options.directory,
-                None,
-                None,
-                true,
-                &[],
-            ) {
-                Ok(loaded) => extract_external_fsync(&loaded),
-                Err(_) if is_config_cmd => (Vec::new(), Vec::new(), false),
-                Err(error) => return Err(error.into()),
-            }
-        }
+        None => match loaded_external.as_deref() {
+            Some(loaded) => extract_external_fsync(loaded),
+            None => (Vec::new(), Vec::new(), false),
+        },
+    };
+    let (bg_pre_repo, bg_env_command) = match initial_bomb_guard {
+        Some(pair) => pair,
+        None => match loaded_external.as_deref() {
+            Some(loaded) => extract_external_bomb_guard(loaded),
+            None => (Vec::new(), Vec::new()),
+        },
     };
     let base_policy =
         match rgit_core::FsyncPolicy::resolve_entries(pre_repo.iter().chain(env_command.iter())) {
@@ -3015,13 +3090,15 @@ fn run(
             Err(error) => return Err(error.into()),
         };
     let execute = || {
-        rgit_core::with_external_fsync_config_and_includes(
-            pre_repo,
-            env_command,
-            has_conditional_include,
-            base_policy,
-            || run_inner(cli, &mut out, &mut err),
-        )
+        rgit_core::with_external_bomb_guard_config(bg_pre_repo, bg_env_command, || {
+            rgit_core::with_external_fsync_config_and_includes(
+                pre_repo,
+                env_command,
+                has_conditional_include,
+                base_policy,
+                || run_inner(cli, &mut out, &mut err),
+            )
+        })
     };
     if is_config_cmd {
         rgit_core::with_permissive_fsync_config(execute)

@@ -1659,6 +1659,10 @@ fn merge_snapshots(
     let mut has_potential_conflict = false;
     let mut visited = 0u64;
     let hash = repo.object_hash();
+    let mut guard = crate::bomb_guard::DagTracker::new(
+        crate::bomb_guard::BombGuardPolicy::for_repo(repo)?,
+        "merge-tree",
+    );
     loop {
         while let Some((dir, ids, depth)) = pending.pop() {
             if depth >= 128 {
@@ -1732,8 +1736,25 @@ fn merge_snapshots(
                 total_entries += s.len();
             }
             visited += total_entries as u64;
+            guard.charge_entries(total_entries as u64)?;
             if visited > u64::from(u32::MAX) {
                 return Err(Error::UnsupportedCapability("tree plumbing entry limit"));
+            }
+            for (side, slice) in slices.iter().enumerate() {
+                for entry in *slice {
+                    if entry.mode == rgit_kernel::tree::TreeMode::Tree {
+                        guard.on_tree_edge(roots[side], entry.oid.into(), hash, &mut |oid| {
+                            let (kind, bytes) = objects.read(oid)?;
+                            if kind != ObjectKind::Tree {
+                                return Err(Error::UnexpectedKind {
+                                    expected: ObjectKind::Tree,
+                                    actual: kind,
+                                });
+                            }
+                            Ok(bytes)
+                        })?;
+                    }
+                }
             }
             // Fast-path: 3-way merge-join in Git tree order! Two entries with
             // the same `name` and same `is_dir` have identical tree keys. If a

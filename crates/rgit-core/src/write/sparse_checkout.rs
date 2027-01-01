@@ -249,6 +249,8 @@ impl<'a> SparseWorking<'a> {
                 "sparse index requires cone mode",
             ));
         };
+        let policy = crate::bomb_guard::BombGuardPolicy::from_store(&repo.store)?;
+        let mut guard = crate::bomb_guard::DagTracker::new(policy, "sparse-checkout");
         let mut visible = super::switch::Tree::new();
         let mut entries = Vec::new();
         let mut budget = TreeBudget::default();
@@ -264,6 +266,7 @@ impl<'a> SparseWorking<'a> {
             &mut entries,
             &mut budget,
             Some(&mut sync),
+            Some(&mut guard),
         )?;
         super::switch::validate_names(
             repo,
@@ -878,6 +881,8 @@ impl Repository {
                 } else {
                     None
                 };
+                let policy = crate::bomb_guard::BombGuardPolicy::for_repo(self)?;
+                let mut dag_guard = crate::bomb_guard::DagTracker::new(policy, "sparse-checkout");
                 expand_sparse_dir_selectively(
                     &mut reader,
                     wt,
@@ -889,6 +894,7 @@ impl Repository {
                     &mut expanded,
                     &mut tree_budget,
                     None,
+                    Some(&mut dag_guard),
                 )?;
                 expanded.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
                 for mut child in expanded {
@@ -1398,7 +1404,9 @@ fn expand_sparse_dir_selectively(
     out: &mut Vec<StoredEntry>,
     budget: &mut TreeBudget,
     mut sync: Option<&mut BTreeSet<rgit_kernel::oid::Oid>>,
+    mut guard: Option<&mut crate::bomb_guard::DagTracker>,
 ) -> Result<(), Error> {
+    let root_id = ObjectId::from(tree_oid);
     let mut pending = vec![(tree_oid, prefix.to_vec())];
     while let Some((tree_oid, prefix)) = pending.pop() {
         if let Some(ids) = sync.as_deref_mut()
@@ -1419,6 +1427,9 @@ fn expand_sparse_dir_selectively(
             } else {
                 [prefix.as_slice(), b"/", row.name].concat()
             };
+            if let Some(dag) = guard.as_deref_mut() {
+                dag.charge_entries(1)?;
+            }
             budget
                 .charge(path.len() + usize::from(row.mode == rgit_kernel::tree::TreeMode::Tree))?;
             validate_path(&path)?;
@@ -1445,6 +1456,18 @@ fn expand_sparse_dir_selectively(
                         stat: Stat::default(),
                     });
                 } else {
+                    if let Some(dag) = guard.as_deref_mut() {
+                        dag.on_tree_edge(root_id, row.oid.into(), hash, &mut |id| {
+                            let child_obj = reader.read(id.oid())?;
+                            if child_obj.kind != rgit_kernel::oid::ObjectKind::Tree {
+                                return Err(Error::UnexpectedKind {
+                                    expected: ObjectKind::Tree,
+                                    actual: child_obj.kind.into(),
+                                });
+                            }
+                            Ok(child_obj.data)
+                        })?;
+                    }
                     pending.push((row.oid, path));
                 }
             } else {

@@ -1306,8 +1306,24 @@ impl Repository {
         )?;
         let symlinks = local.store.settings().symlinks && !cfg!(windows);
         let trust_mode = self.config_bool("core.filemode")?.unwrap_or(!cfg!(windows));
+        let policy = crate::bomb_guard::BombGuardPolicy::for_repo(self)?;
         let mut files = Vec::new();
         let mut objects = InspectionObjects::new(self, &anchors.common)?;
+        let target_anchor = if options.prefix.is_empty() { wt } else { &root };
+        let available_space = target_anchor.available_space()?;
+        crate::bomb_guard::preflight_inspection_write_bytes(
+            policy,
+            "checkout-index",
+            groups
+                .iter()
+                .flatten()
+                .filter(|row| row.mode != 0o160000)
+                .map(|row| row.id),
+            &mut objects,
+            available_space,
+        )?;
+        let live_budget =
+            crate::bomb_guard::LiveWriteBudget::new(policy, "checkout-index", available_space);
         let mut bytes = 0usize;
         for row in groups.into_iter().flatten() {
             if row.mode == 0o160000 && temporary {
@@ -1363,6 +1379,7 @@ impl Repository {
                     (data, Some(rule))
                 }
             };
+            live_budget.charge(data.len() as u64)?;
             bytes = bytes.saturating_add(data.len());
             if bytes > CHECKOUT_INDEX_LIMIT {
                 return Err(WorkflowError::Limit("checkout-index bytes").into());

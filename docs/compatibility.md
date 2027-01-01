@@ -6220,3 +6220,54 @@ parsed metadata or incurring full-object RAM spikes:
   - Fresh clone checkout bounds verified blob buffers to 4 MiB (streaming
     blobs `> 4 MiB`), `SelfContainedValidator` uses compact hash-specialized
     256-entry slabs, and plain `http://` skips initializing `rustls`/`ring`.
+
+## Tree-expansion and write-size bomb guard
+
+`rgit` enables a 3-layer defense by default against pathological Git tree-DAG
+bombs (such as exponentially expanding shared-subtree repositories) and
+decompression/write-size bombs (such as zlib bombs whose projected checkout
+exceeds disk space or safe write limits). Every refusal returns a typed
+`Error::BombGuard` (CLI exit 128) naming the limit hit, the observed or
+estimated value, and the explicit override:
+
+1. **Logical tree-entry cap** (`rgit.bombGuardMaxEntries`, default
+   `4000000`; CLI `--bomb-guard-max-entries=<n>`):
+   Protects recursive tree walkers (`ls-tree -r`, `status`, `checkout`,
+   `switch`, `clone`, `reset`, `restore`, `read-tree`, `archive`, `diff`,
+   `diff-tree`, `grep <tree-ish>`, `merge-tree`, `sparse-checkout`, and
+   history-filter walks). Normal non-DAG repositories incur zero extra tree
+   reads; on repeated tree OIDs (DAG sharing), an iterative post-order
+   memoized `O(unique_trees)` saturating count refuses runaway expansion before
+   allocating or walking the expanded tree. Cheap commit/object inspection
+   (`clone --no-checkout`, `log`, `rev-list HEAD`, `cat-file -p HEAD`) remains
+   unaffected.
+2. **Projected write-byte cap & destination free-space preflight**
+   (`rgit.bombGuardMaxWriteBytes`, default `32G`; CLI
+   `--bomb-guard-max-write-bytes=<size>`; `rgit.bombGuardCheckFreeSpace`,
+   default `true`):
+   Before creating the first file on `clone`, `checkout`, `switch`, `reset`,
+   `restore`, `read-tree -u`, `checkout-index`, `worktree add`, `merge`,
+   `stash apply/pop`, or `archive`, deduplicated header-only ODB lookups
+   estimate total uncompressed write bytes (zero blob inflation) and refuse
+   when the projected write exceeds available destination free disk space (via
+   `fstatvfs` on Unix / `GetDiskFreeSpaceExW` on Windows, retaining a small
+   headroom reserve) or exceeds `rgit.bombGuardMaxWriteBytes`.
+3. **In-process backstop** (`rgit.bombGuardMemoryLimit`, optional; default
+   auto-derived from Linux cgroup/RAM at 85% `RLIMIT_AS` in the `rgit` CLI
+   binary, plus live atomic streaming byte/entry counters and `try_reserve`
+   checks in walkers and file writers):
+   Ensures that even a bad estimate or unsafe override terminates cleanly
+   in-process rather than triggering the OS OOM killer.
+
+### Overrides (UNSAFE on untrusted repositories)
+
+- **Ordinary numeric override**: raise `rgit.bombGuardMaxEntries` or
+  `rgit.bombGuardMaxWriteBytes` via `-c` / `git config` or global CLI flags
+  `--bomb-guard-max-entries=<n>` and `--bomb-guard-max-write-bytes=<size>`.
+  Setting either numeric cap to `0` removes that cap (UNSAFE).
+- **Explicit unsafe bypass**: `--unsafe-disable-bomb-guard` or
+  `-c rgit.bombGuard=false` disables Layers 1 and 2 (logical-entry, write-byte,
+  and free-space checks) while keeping Layer 3's process memory backstop active
+  unless `rgit.bombGuardMemoryLimit=0` is also set.
+  `-c rgit.bombGuardCheckFreeSpace=false` disables only the destination
+  free-space preflight (UNSAFE).

@@ -782,3 +782,24 @@ pub fn process_missing(pid: u32) -> bool {
     drop(unsafe { OwnedHandle::from_raw_handle(handle) });
     false
 }
+
+/// Free bytes available to the caller on the volume containing `path`.
+#[cfg(windows)]
+pub fn available_space(path: &Path) -> io::Result<u64> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free_bytes_available = 0u64;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `free_bytes_available` is a valid writable u64.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available,
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(free_bytes_available)
+}

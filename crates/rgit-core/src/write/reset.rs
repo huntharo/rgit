@@ -179,6 +179,17 @@ impl LocalRepository {
         if trees.next().is_some() {
             return Err(WorkflowError::Malformed("duplicate commit tree").into());
         }
+        let policy = crate::bomb_guard::BombGuardPolicy::from_store(&self.store)?;
+        let mut guard = crate::bomb_guard::DagTracker::new(policy, "reset");
+        let effective_entry_limit = match policy.entry_cap() {
+            Some(cap) if entry_limit == super::switch::TREE_ENTRY_LIMIT => {
+                usize::try_from(cap).unwrap_or(usize::MAX)
+            }
+            None if entry_limit == super::switch::TREE_ENTRY_LIMIT => usize::MAX,
+            _ => entry_limit,
+        };
+        let root_id = crate::ObjectId::from(root);
+        let hash = self.hash();
         let mut pending = vec![(Vec::new(), root, 0)];
         let mut leaves = Tree::new();
         let mut directories = std::collections::BTreeMap::new();
@@ -191,14 +202,23 @@ impl LocalRepository {
             if object.kind != ObjectKind::Tree {
                 return Err(WorkflowError::Malformed("reset tree type").into());
             }
-            for row in crate::inspection::decode_tree(&object.data, self.hash())? {
+            for row in crate::inspection::decode_tree(&object.data, hash)? {
                 count += 1;
+                guard.charge_entries(1)?;
                 let path = join(&prefix, row.name);
                 path_bytes = path_bytes.saturating_add(path.len());
-                if depth >= 128 || count > entry_limit || path_bytes > path_byte_limit {
+                if depth >= 128 || count > effective_entry_limit || path_bytes > path_byte_limit {
                     return Err(WorkflowError::Limit("reset tree").into());
                 }
                 if row.mode == TreeMode::Tree {
+                    guard.on_tree_edge(root_id, row.oid.into(), hash, &mut |id| {
+                        let obj = db.read_one(id.oid()).map_err(boxed)?;
+                        if obj.kind != ObjectKind::Tree {
+                            return Err(WorkflowError::Malformed("reset tree type").into());
+                        }
+                        Ok(obj.data)
+                    })?;
+                    crate::bomb_guard::try_reserve_entries(&mut pending, 1, "reset")?;
                     pending.push((path, row.oid, depth + 1));
                 } else {
                     leaves.insert(

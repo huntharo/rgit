@@ -42,6 +42,35 @@ pub(super) fn prepare(
         if arg == "--no-optional-locks" {
             // Read-only operations never acquire optional index locks.
             continue;
+        } else if arg == "--unsafe-disable-bomb-guard" {
+            argv.extend(["-c".into(), "rgit.bombGuard=false".into()]);
+            continue;
+        } else if arg == "--bomb-guard-max-entries" {
+            let value = args.next().ok_or_else(|| {
+                usage("no value given for '--bomb-guard-max-entries' option".into())
+            })?;
+            let mut pair = OsString::from("rgit.bombGuardMaxEntries=");
+            pair.push(value);
+            argv.extend(["-c".into(), pair]);
+            continue;
+        } else if let Some(value) = raw.strip_prefix(b"--bomb-guard-max-entries=") {
+            let mut pair = OsString::from("rgit.bombGuardMaxEntries=");
+            pair.push(native_path(value)?);
+            argv.extend(["-c".into(), pair]);
+            continue;
+        } else if arg == "--bomb-guard-max-write-bytes" {
+            let value = args.next().ok_or_else(|| {
+                usage("no value given for '--bomb-guard-max-write-bytes' option".into())
+            })?;
+            let mut pair = OsString::from("rgit.bombGuardMaxWriteBytes=");
+            pair.push(value);
+            argv.extend(["-c".into(), pair]);
+            continue;
+        } else if let Some(value) = raw.strip_prefix(b"--bomb-guard-max-write-bytes=") {
+            let mut pair = OsString::from("rgit.bombGuardMaxWriteBytes=");
+            pair.push(native_path(value)?);
+            argv.extend(["-c".into(), pair]);
+            continue;
         } else if arg == "--bare" {
             bare = true;
             git.get_or_insert_with(|| start.clone());
@@ -493,6 +522,11 @@ pub(crate) const CONFIG_KEYS: &[&str] = &[
     "receive.autoGC",
     "remote.<name>.url",
     "repack.plannerMemoryLimit",
+    "rgit.bombGuard",
+    "rgit.bombGuardCheckFreeSpace",
+    "rgit.bombGuardMaxEntries",
+    "rgit.bombGuardMaxWriteBytes",
+    "rgit.bombGuardMemoryLimit",
     "rgit.repackAutoBloatMinBytes",
     "rgit.repackPlanner",
     "safe.bareRepository",

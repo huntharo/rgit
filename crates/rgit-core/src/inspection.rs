@@ -86,10 +86,16 @@ impl Repository {
         let mut objects = InspectionObjects::new(self, common)?;
         objects.expect_long_walk();
         let kind = self.object_hash();
-        let mut pending = vec![(Vec::new(), objects.tree(id, kind)?)];
+        let root_id = objects.tree_id(id, kind)?;
+        let mut guard = crate::bomb_guard::DagTracker::new(
+            crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+            "tree traversal",
+        );
+        let mut pending = vec![(Vec::new(), objects.tree(root_id, kind)?)];
         let mut entries = Vec::new();
         while let Some((directory, data)) = pending.pop() {
             for entry in decode_tree(&data, kind)? {
+                guard.charge_entries(1)?;
                 let mut path = directory.clone();
                 path.extend_from_slice(entry.name);
                 validate_path(&path)?;
@@ -98,6 +104,16 @@ impl Repository {
                     if !descend(&path) {
                         continue;
                     }
+                    guard.on_tree_edge(root_id, id, kind, &mut |oid| {
+                        let (actual, bytes) = objects.read(oid)?;
+                        if actual != ObjectKind::Tree {
+                            return Err(Error::UnexpectedKind {
+                                expected: ObjectKind::Tree,
+                                actual,
+                            });
+                        }
+                        Ok(bytes)
+                    })?;
                     let (actual, data) = objects.read(id)?;
                     if actual != ObjectKind::Tree {
                         return Err(Error::UnexpectedKind {
@@ -106,9 +122,11 @@ impl Repository {
                         });
                     }
                     path.push(b'/');
+                    crate::bomb_guard::try_reserve_entries(&mut pending, 1, "tree traversal")?;
                     pending.push((path, data));
                     continue;
                 }
+                crate::bomb_guard::try_reserve_entries(&mut entries, 1, "tree traversal")?;
                 entries.push(IndexEntry {
                     path,
                     id,

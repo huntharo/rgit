@@ -152,7 +152,13 @@ impl fmt::Display for ObjectKind {
 
 pub mod archive;
 pub mod blame;
+pub mod bomb_guard;
 mod branch_query;
+pub use bomb_guard::{
+    BombGuardError, BombGuardLimit, BombGuardPolicy, DEFAULT_MAX_LOGICAL_ENTRIES,
+    DEFAULT_MAX_WRITE_BYTES, apply_process_memory_backstop, is_bomb_guard_config_entry,
+    with_external_bomb_guard_config,
+};
 pub mod bundle;
 pub mod check_meta;
 pub mod cherry;
@@ -283,6 +289,8 @@ pub enum Error {
     Other(Box<dyn std::error::Error + Send + Sync + 'static>),
     /// A test-only failpoint injected this error (feature `failpoints`).
     Injected(&'static str),
+    /// Default-on tree-expansion or write-size bomb guard refused the operation.
+    BombGuard(Box<bomb_guard::BombGuardError>),
 }
 
 impl std::fmt::Display for Error {
@@ -347,6 +355,7 @@ impl std::fmt::Display for Error {
             Self::NothingToCommit => write!(f, "nothing to commit"),
             Self::Other(error) => write!(f, "{error}"),
             Self::Injected(name) => write!(f, "injected failure at {name}"),
+            Self::BombGuard(error) => write!(f, "{error}"),
         }
     }
 }
@@ -357,6 +366,7 @@ impl std::error::Error for Error {
             Self::Store(error) => Some(error.as_ref()),
             Self::Io(error) => Some(error),
             Self::Other(error) => Some(error.as_ref()),
+            Self::BombGuard(error) => Some(error.as_ref()),
             _ => None,
         }
     }

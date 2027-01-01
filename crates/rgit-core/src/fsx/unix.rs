@@ -355,6 +355,19 @@ impl Dir {
         &self.path
     }
 
+    /// Free bytes available to unprivileged callers on the filesystem backing
+    /// this held directory descriptor (`fstatvfs`, zero path re-resolution).
+    #[allow(clippy::unnecessary_cast)] // Field widths differ across Unix targets.
+    pub(crate) fn available_space(&self) -> Result<Option<u64>, Error> {
+        let stat = rustix::fs::fstatvfs(&self.fd).map_err(io)?;
+        let unit = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        Ok(Some((stat.f_bavail as u64).saturating_mul(unit)))
+    }
+
     /// Open the validated relative ancestry without following a symlink.
     /// Linux and Darwin can refuse symlinks in every component of a single
     /// call. Older kernels, and other systems, walk one component at a time.

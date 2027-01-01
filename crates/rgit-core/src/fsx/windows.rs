@@ -407,6 +407,10 @@ impl Dir {
         let (volume, index) = self.held.identity()?;
         Ok(FileId { volume, index })
     }
+
+    pub(crate) fn available_space(&self) -> Result<Option<u64>, Error> {
+        Ok(Some(rgit_fs_win::available_space(&self.path)?))
+    }
 }
 
 pub(crate) fn delete_lock(file: &File) -> Result<(), Error> {

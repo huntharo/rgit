@@ -313,7 +313,14 @@ impl Repository {
             if cached && prune && paths.is_empty() && !objects.has_replacements() {
                 use crate::status::cache_tree::{CacheTree, head_view};
                 let cache = CacheTree::for_index(&index, hash)?;
-                let head = head_view(&mut objects, root, hash, &index, Some(&cache))?;
+                let head = head_view(
+                    &mut objects,
+                    root,
+                    hash,
+                    &index,
+                    Some(&cache),
+                    crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                )?;
                 positions = Some(head.outside_shared(index.len()));
                 old = head.entries;
             } else {
@@ -663,6 +670,12 @@ fn tree_snapshots(
     let show_trees = listing.is_some_and(|options| options.show_trees);
     let specs = validate_paths(paths)?;
     let prune = listing.is_some_and(|options| !options.similarity.copies_harder);
+    let mut guard = crate::bomb_guard::DagTracker::new(
+        crate::bomb_guard::BombGuardPolicy::for_repo(repo)?,
+        "diff-tree",
+    );
+    let guard_root = roots[0].or(roots[1]);
+    let hash = repo.object_hash();
     let mut pending = vec![(Vec::<u8>::new(), roots, 0)];
     let mut rows = [Vec::new(), Vec::new()];
     let mut visited = 0;
@@ -706,6 +719,7 @@ fn tree_snapshots(
             };
             for entry in entries {
                 visited += 1;
+                guard.charge_entries(1)?;
                 if visited > u32::MAX as usize {
                     return Err(Error::UnsupportedCapability("tree plumbing entry limit"));
                 }
@@ -759,6 +773,7 @@ fn tree_snapshots(
                     path.truncate(next);
                 }
                 if matches {
+                    crate::bomb_guard::try_reserve_entries(&mut rows[side], 1, "diff-tree")?;
                     rows[side].push(IndexEntry {
                         path,
                         id: entry.oid.into(),
@@ -773,6 +788,22 @@ fn tree_snapshots(
         }
         for (path, pair) in children {
             if !prune || pair[0] != pair[1] {
+                for (side, child_opt) in pair.into_iter().enumerate() {
+                    if let Some(child_id) = child_opt {
+                        let root_for_side = roots[side].or(guard_root).unwrap_or(child_id);
+                        guard.on_tree_edge(root_for_side, child_id, hash, &mut |oid| {
+                            let (kind, bytes) = objects.read(oid)?;
+                            if kind != ObjectKind::Tree {
+                                return Err(Error::UnexpectedKind {
+                                    expected: ObjectKind::Tree,
+                                    actual: kind,
+                                });
+                            }
+                            Ok(bytes)
+                        })?;
+                    }
+                }
+                crate::bomb_guard::try_reserve_entries(&mut pending, 1, "diff-tree")?;
                 pending.push((path, pair, depth + 1));
             }
         }

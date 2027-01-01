@@ -578,10 +578,12 @@ pub(crate) fn head_view(
     hash: HashKind,
     index: &IndexView,
     cache: Option<&CacheTree<'_>>,
+    policy: crate::bomb_guard::BombGuardPolicy,
 ) -> Result<HeadView, Error> {
     let mut view = HeadView::empty();
     let root_node = cache.filter(|cache| !cache.nodes.is_empty()).map(|_| 0);
     let mut pending = vec![(Vec::new(), root, root_node, 0)];
+    let mut guard = crate::bomb_guard::DagTracker::new(policy, "status");
     let mut visited = 0u32;
     while let Some((directory, id, node, depth)) = pending.pop() {
         if depth >= 128 {
@@ -605,10 +607,12 @@ pub(crate) fn head_view(
             (Some(cache), Some(node)) => cache.child_index(node),
             _ => Vec::new(),
         };
-        for row in decode_tree(&data, hash)? {
+        let rows = decode_tree(&data, hash)?;
+        for row in rows {
             visited = visited
                 .checked_add(1)
                 .ok_or(Error::UnsupportedCapability("tree plumbing entry limit"))?;
+            guard.charge_entries(1)?;
             let path = crate::status::join(&directory, row.name);
             validate_path(&path)?;
             if row.mode == tree::TreeMode::Tree {
@@ -617,8 +621,28 @@ pub(crate) fn head_view(
                     .ok()
                     .and_then(|found| children.get(found))
                     .map(|&(_, child)| child);
-                pending.push((path, row.oid.into(), child, depth + 1));
+                let child_id: ObjectId = row.oid.into();
+                // Skip DAG preflight if this child is already shared with the cache-tree.
+                let is_shared_child = matches!(
+                    (cache, child),
+                    (Some(c), Some(n)) if shared_range(c, n, &path, child_id, index).is_some()
+                );
+                if !is_shared_child {
+                    guard.on_tree_edge(root, child_id, hash, &mut |oid| {
+                        let (kind, bytes) = objects.read(oid)?;
+                        if kind != ObjectKind::Tree {
+                            return Err(Error::UnexpectedKind {
+                                expected: ObjectKind::Tree,
+                                actual: kind,
+                            });
+                        }
+                        Ok(bytes)
+                    })?;
+                }
+                crate::bomb_guard::try_reserve_entries(&mut pending, 1, "status")?;
+                pending.push((path, child_id, child, depth + 1));
             } else {
+                crate::bomb_guard::try_reserve_entries(&mut view.entries, 1, "status")?;
                 view.entries.push(IndexEntry {
                     path,
                     id: row.oid.into(),

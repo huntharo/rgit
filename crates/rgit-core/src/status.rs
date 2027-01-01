@@ -476,7 +476,14 @@ impl Repository {
                 let (name, id, mut objects, root) = resolve_head()?;
                 let index = slot.get_or_init(|| view);
                 let head = match root {
-                    Some(root) => cache_tree::head_view(&mut objects, root, hash, index, None)?,
+                    Some(root) => cache_tree::head_view(
+                        &mut objects,
+                        root,
+                        hash,
+                        index,
+                        None,
+                        crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                    )?,
                     None => cache_tree::HeadView::empty(),
                 };
                 let (gitlinks, attrs) = scan_index_meta(index);
@@ -499,9 +506,14 @@ impl Repository {
                 let (head_name, id, mut objects, root) = head_tree?;
                 let (cache_tree, prepared, gitlinks, attrs) = analysis;
                 let head = match root {
-                    Some(root) => {
-                        cache_tree::head_view(&mut objects, root, hash, index, Some(&cache_tree?))?
-                    }
+                    Some(root) => cache_tree::head_view(
+                        &mut objects,
+                        root,
+                        hash,
+                        index,
+                        Some(&cache_tree?),
+                        crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                    )?,
                     None => cache_tree::HeadView::empty(),
                 };
                 (
