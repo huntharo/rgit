@@ -3,6 +3,38 @@ use crate::support::{Result, fixture, git, same_subprocess};
 use std::fs;
 
 #[test]
+fn standard_others_enforces_the_same_metadata_limits_with_and_without_paths() -> Result {
+    let tmp = fixture("sha1")?;
+    let root = tmp.path();
+    let refuses = |path: &str| -> Result {
+        let args = ["ls-files", "-o", "--exclude-standard"];
+        for extra in [&["--", path][..], &[]] {
+            let out = crate::support::rgit_subprocess(root, &[&args[..], extra].concat())?;
+            assert_eq!(out.status.code(), Some(128), "{extra:?}");
+            assert!(out.stdout.is_empty());
+        }
+        Ok(())
+    };
+    fs::create_dir(root.join("d"))?;
+    fs::write(root.join("d/x"), b"untracked")?;
+    let comment = vec![b'#'; 5 * 1024 * 1024];
+    fs::write(root.join(".gitignore"), &comment)?;
+    fs::write(root.join("d/.gitignore"), &comment)?;
+    refuses("d/x")?;
+    fs::remove_file(root.join(".gitignore"))?;
+    fs::remove_file(root.join("d/.gitignore"))?;
+    #[cfg(unix)]
+    {
+        let parent = "a/".repeat(128);
+        fs::create_dir_all(root.join(&parent))?;
+        let path = format!("{parent}x");
+        fs::write(root.join(&path), b"untracked")?;
+        refuses(&path)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn nested_rules_untracked_directories_symlinks_and_dirty_stat() -> Result {
     for hash in ["sha1", "sha256"] {
         let tmp = fixture(hash)?;

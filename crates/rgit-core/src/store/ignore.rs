@@ -375,6 +375,9 @@ pub(crate) struct IgnoreStack {
     offset: usize,
     rules: Arc<IgnoreRules>,
     fold: bool,
+    // A listing charges info/exclude and all ancestor ignore files per
+    // path. Sibling directories inherit independent copies of the balance.
+    listing_budget: Option<usize>,
 }
 
 impl IgnoreStack {
@@ -397,24 +400,33 @@ impl IgnoreStack {
             parent: None,
             offset: 0,
             rules: global.unwrap_or_default(),
+            listing_budget: listing.map(|_| METADATA_LIMIT),
             fold,
         });
         for bytes in [exclude, ignore].into_iter().flatten() {
-            root = root.push(0, bytes);
+            root = root.push(0, bytes)?;
         }
         Ok(root)
     }
 
-    pub(crate) fn push(self: &Arc<Self>, offset: usize, bytes: &[u8]) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn push(self: &Arc<Self>, offset: usize, bytes: &[u8]) -> Result<Arc<Self>, Error> {
+        let mut listing_budget = self.listing_budget;
+        if let Some(remaining) = &mut listing_budget {
+            glob::charge_metadata(remaining, bytes.len())?;
+        }
+        Ok(Arc::new(Self {
+            listing_budget,
             parent: Some(self.clone()),
             offset,
             rules: Arc::new(IgnoreRules::new(bytes, self.fold)),
             fold: self.fold,
-        })
+        }))
     }
 
     pub(crate) fn ignored(&self, path: &[u8], directory: bool) -> Result<bool, Error> {
+        if self.listing_budget.is_some() {
+            glob::validate_path(path)?;
+        }
         let mut budget = glob::budget();
         let mut source = Some(self);
         while let Some(frame) = source {

@@ -1761,7 +1761,7 @@ fn walk_visible<'a>(
                 let mut local = crate::write::MetadataSnapshot::new(ignorecase, None, None);
                 local.read_listed_directory(&scan.held, b"", &scan.meta_files)?;
                 if let Some(bytes) = local.bytes(b".gitignore") {
-                    rules = rules.push(path.len() + 1, bytes);
+                    rules = rules.push(path.len() + 1, bytes)?;
                     if status {
                         ignore = Some(bytes.to_vec());
                     }

@@ -416,17 +416,15 @@ impl LocalRepository {
             if depth >= 128 {
                 return Err(WorkflowError::Limit("checkout tree").into());
             }
-            let width = queue
-                .iter()
-                .take(32)
-                .take_while(|frame| frame.3 == depth)
-                .count();
-            let ids: Vec<_> = queue
-                .iter()
-                .take(width)
-                .flat_map(|(_, old, new, _)| [*old, *new].into_iter().flatten())
-                .collect();
-            let mut objects = read_level(reader, &mut lanes, &ids)?.into_iter();
+            let (width, ids) = checkout_tree_batch(
+                queue
+                    .iter()
+                    .take_while(|frame| frame.3 == depth)
+                    .map(|frame| [frame.1, frame.2]),
+                |id| reader.read_header(id).map(|(_, size)| size).map_err(boxed),
+            )?;
+            let payloads = read_level(reader, &mut lanes, &ids)?;
+            let objects: BTreeMap<_, _> = ids.into_iter().zip(payloads).collect();
             for _ in 0..width {
                 let (prefix, old_oid, new_oid, _) = queue
                     .pop_front()
@@ -436,9 +434,9 @@ impl LocalRepository {
                 }
                 let mut load_tree = |oid: Oid| -> Result<_, Error> {
                     let (object, loose) = objects
-                        .next()
+                        .get(&oid)
                         .ok_or(WorkflowError::Malformed("missing checkout tree"))?;
-                    if loose {
+                    if *loose {
                         sync.insert(oid);
                     }
                     if object.kind != ObjectKind::Tree {
@@ -1460,6 +1458,54 @@ pub(super) fn loose_objects(objects: &Anchor, ids: &BTreeSet<Oid>) -> Result<BTr
 /// graph by the lane count, and keep fetches and replacements serial.
 fn parallel_checkout_reads(db: &ObjectDatabase) -> bool {
     !db.has_promisor() && !db.has_replacements() && db.alternate_count() <= 1
+}
+
+/// Share repeated subtrees within a batch. Never split an old/new pair,
+/// even when that pair alone is larger than the read-ahead budget.
+fn checkout_tree_batch(
+    frames: impl Iterator<Item = [Option<Oid>; 2]>,
+    mut size: impl FnMut(Oid) -> Result<u64, Error>,
+) -> Result<(usize, Vec<Oid>), Error> {
+    const BUDGET: u64 = 16 * 1024 * 1024;
+    let mut ids = Vec::new();
+    let mut width = 0;
+    let mut bytes = 0u64;
+    let mut measured = 0;
+    for pair in frames.take(32) {
+        let before = ids.len();
+        for id in pair.into_iter().flatten() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        // The root pair and arbitrarily many aliases need no size reads.
+        if ids.len() > 2 && ids.len() != before {
+            for &id in &ids[measured..] {
+                bytes = bytes.saturating_add(size(id)?);
+                if bytes > BUDGET {
+                    ids.truncate(before);
+                    return Ok((width, ids));
+                }
+            }
+            measured = ids.len();
+        }
+        width += 1;
+    }
+    Ok((width, ids))
+}
+
+#[test]
+fn checkout_diff_charges_distinct_subtrees_before_read_ahead() -> Result<(), Error> {
+    let pair = |n| [Some(Oid::Sha1([n; 20])), Some(Oid::Sha1([n + 1; 20]))];
+    let (width, ids) =
+        checkout_tree_batch(std::iter::repeat_n(pair(0), 32), |_| panic!("duplicate"))?;
+    assert_eq!((width, ids.len()), (32, 2));
+    for (mib, expected) in [(1, 8), (4, 2), (32, 1)] {
+        let (width, ids) =
+            checkout_tree_batch((0..32).map(|i| pair(2 * i)), |_| Ok(mib * 1024 * 1024))?;
+        assert_eq!((width, ids.len()), (expected, 2 * expected));
+    }
+    Ok(())
 }
 
 /// Read the trees of one level, several at a time if there are enough. Their
