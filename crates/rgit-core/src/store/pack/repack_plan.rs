@@ -60,8 +60,12 @@ const PAYLOAD_READ_CACHE_BYTES: usize = 256 * 1024;
 const WORKER_FLUSH_BYTES: usize = 2 * 1024 * 1024;
 const WORKER_FLUSH_RECS: usize = 2048;
 const SINGLETON_CHUNK_SIZE: usize = 128;
-const SMALL_GROUP_THRESHOLD: usize = 512;
-const SMALL_GROUP_CHUNK_SIZE: usize = 16;
+const SMALL_GROUP_THRESHOLD: usize = 128;
+const SMALL_GROUP_CHUNK_OBJECTS: usize = 256;
+const SMALL_GROUP_CHUNK_MAX_GROUPS: usize = 16;
+const MAX_COMMIT_GROUP_CHUNK: usize = 256;
+const MAX_CONTENT_GROUP_CHUNK: usize = 512;
+const CONTENT_GROUP_SPLIT_THRESHOLD: usize = 768;
 const STAGE4_DEPTH_HEADROOM: u8 = 4;
 const MAX_TREE_WALK_DEPTH: usize = 256;
 const MAX_DIFF_TREE_DEPTH: usize = 32;
@@ -885,6 +889,19 @@ struct WorkerScratch {
     delta_zbuf: Vec<u8>,
     full_zbuf: Vec<u8>,
     lru: RawObjectLru,
+    active_members: Vec<u32>,
+    group_members_in: Vec<GroupMember>,
+    local_roles: Vec<ObjectRole>,
+    g2l: HashMap<u32, u32, OidBuildHasher>,
+    local_hist_off: Vec<u32>,
+    local_hist_tgt: Vec<u32>,
+    local_hist_edges: Vec<(u32, u32)>,
+    emitted: Vec<bool>,
+    emitted_depth: Vec<u8>,
+    emitted_parent_l: Vec<u32>,
+    emitted_comp_len: Vec<u32>,
+    planned_children: Vec<u32>,
+    recent_q: VecDeque<u32>,
 }
 
 impl WorkerScratch {
@@ -899,6 +916,19 @@ impl WorkerScratch {
             delta_zbuf: Vec::new(),
             full_zbuf: Vec::new(),
             lru: RawObjectLru::new(lru_bytes),
+            active_members: Vec::new(),
+            group_members_in: Vec::new(),
+            local_roles: Vec::new(),
+            g2l: HashMap::with_hasher(OidBuildHasher),
+            local_hist_off: Vec::new(),
+            local_hist_tgt: Vec::new(),
+            local_hist_edges: Vec::new(),
+            emitted: Vec::new(),
+            emitted_depth: Vec::new(),
+            emitted_parent_l: Vec::new(),
+            emitted_comp_len: Vec::new(),
+            planned_children: Vec::new(),
+            recent_q: VecDeque::with_capacity(32),
         }
     }
 }
@@ -1667,16 +1697,53 @@ impl<'a> PlannedPack<'a> {
                 if run_len == 1 {
                     singletons.push((kind, rep_pid, tier1_keys[cursor].2));
                 } else {
-                    let start = group_members.len() as u32;
-                    for &(_, _, gi) in &tier1_keys[cursor..end] {
-                        group_members.push(gi);
+                    let split_cap = match kind {
+                        ObjectKind::Commit if run_len > MAX_COMMIT_GROUP_CHUNK => {
+                            Some(MAX_COMMIT_GROUP_CHUNK)
+                        }
+                        ObjectKind::Tree | ObjectKind::Blob
+                            if run_len > CONTENT_GROUP_SPLIT_THRESHOLD =>
+                        {
+                            Some(MAX_CONTENT_GROUP_CHUNK)
+                        }
+                        _ => None,
+                    };
+                    if let Some(chunk_cap) = split_cap {
+                        // Deterministically split giant monolithic groups (e.g.
+                        // single-author commits or root trees) in recency order so
+                        // multi-core workers stay saturated and per-group planning
+                        // stays bounded, strictly independent of `config.threads`.
+                        let mut ordered: Vec<u32> = tier1_keys[cursor..end]
+                            .iter()
+                            .map(|&(_, _, gi)| gi)
+                            .collect();
+                        ordered.sort_unstable_by_key(|&gi| (recency[gi as usize], gi));
+                        for chunk in ordered.chunks(chunk_cap) {
+                            if chunk.len() == 1 {
+                                singletons.push((kind, rep_pid, chunk[0]));
+                            } else {
+                                let start = group_members.len() as u32;
+                                group_members.extend_from_slice(chunk);
+                                group_descs.push(GroupDesc {
+                                    kind,
+                                    rep_pid,
+                                    start,
+                                    len: chunk.len() as u32,
+                                });
+                            }
+                        }
+                    } else {
+                        let start = group_members.len() as u32;
+                        for &(_, _, gi) in &tier1_keys[cursor..end] {
+                            group_members.push(gi);
+                        }
+                        group_descs.push(GroupDesc {
+                            kind,
+                            rep_pid,
+                            start,
+                            len: run_len as u32,
+                        });
                     }
-                    group_descs.push(GroupDesc {
-                        kind,
-                        rep_pid,
-                        start,
-                        len: run_len as u32,
-                    });
                 }
             }
             cursor = end;
@@ -1723,7 +1790,7 @@ impl<'a> PlannedPack<'a> {
 
         if !small_commits.is_empty() {
             small_commits.sort_unstable_by_key(|&gi| (recency[gi as usize], gi));
-            for chunk in small_commits.chunks(4096) {
+            for chunk in small_commits.chunks(MAX_COMMIT_GROUP_CHUNK) {
                 if chunk.len() == 1 {
                     singletons.push((ObjectKind::Commit, 0, chunk[0]));
                 } else {
@@ -1778,7 +1845,7 @@ impl<'a> PlannedPack<'a> {
 
         let mut work_units: Vec<WorkUnit> = Vec::with_capacity(
             large_count
-                + (group_table.groups.len() - large_count).div_ceil(SMALL_GROUP_CHUNK_SIZE)
+                + (group_table.groups.len() - large_count)
                 + singletons.len().div_ceil(SINGLETON_CHUNK_SIZE),
         );
         for i in 0..large_count {
@@ -1786,7 +1853,15 @@ impl<'a> PlannedPack<'a> {
         }
         let mut g_pos = large_count;
         while g_pos < group_table.groups.len() {
-            let g_end = (g_pos + SMALL_GROUP_CHUNK_SIZE).min(group_table.groups.len());
+            let mut g_end = g_pos;
+            let mut objs = 0usize;
+            while g_end < group_table.groups.len()
+                && g_end - g_pos < SMALL_GROUP_CHUNK_MAX_GROUPS
+                && (objs == 0 || objs + group_table.groups[g_end].len as usize <= SMALL_GROUP_CHUNK_OBJECTS)
+            {
+                objs += group_table.groups[g_end].len as usize;
+                g_end += 1;
+            }
             work_units.push(WorkUnit::GroupChunk(g_pos, g_end));
             g_pos = g_end;
         }
@@ -2948,9 +3023,10 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
     }
 
     ws.lru.clear();
-    let mut active_members: Vec<u32> = Vec::with_capacity(members.len());
-    let mut group_members_in: Vec<GroupMember> = Vec::with_capacity(members.len());
-    let mut local_roles: Vec<ObjectRole> = Vec::with_capacity(members.len());
+    ws.active_members.clear();
+    ws.group_members_in.clear();
+    ws.local_roles.clear();
+    let mut any_commit_delta_eligible = kind != ObjectKind::Commit;
     for &gi in members {
         let oid = remaining[gi as usize];
         let obj = read.read_arc(oid)?;
@@ -2982,13 +3058,16 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
             });
             continue;
         }
-        let li = active_members.len() as u32;
+        if kind == ObjectKind::Commit && obj.data.len() >= 120 {
+            any_commit_delta_eligible = true;
+        }
+        let li = ws.active_members.len() as u32;
         let sk = sketch_object(kind, hash, &obj.data);
         ws.lru.insert_loaded(li, obj);
         let role = roles[gi as usize];
-        active_members.push(gi);
-        local_roles.push(role);
-        group_members_in.push(GroupMember {
+        ws.active_members.push(gi);
+        ws.local_roles.push(role);
+        ws.group_members_in.push(GroupMember {
             oid,
             sketch: sk,
             recency: recency[gi as usize],
@@ -2996,16 +3075,16 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
         });
     }
 
-    let members = active_members.as_slice();
-    let gn = members.len();
+    let gn = ws.active_members.len();
     if gn == 0 {
         return Ok(());
     }
     if gn == 1 {
+        let only_gi = ws.active_members[0];
         return encode_singleton(
             kind,
             path,
-            members[0],
+            only_gi,
             hash,
             remaining,
             roles,
@@ -3018,54 +3097,112 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
         );
     }
 
-    let mut g2l: HashMap<u32, u32, OidBuildHasher> =
-        HashMap::with_capacity_and_hasher(gn, OidBuildHasher);
-    for (li, &gi) in members.iter().enumerate() {
-        g2l.insert(gi, li as u32);
+    // If every commit in this group is shorter than `120` bytes, `best_delta_len`
+    // is `< 8` for every member so no commit can ever pass the delta gate.
+    if kind == ObjectKind::Commit && !any_commit_delta_eligible {
+        for lu in 0..gn {
+            let gi = ws.active_members[lu];
+            let tgt = ws.lru.get_or_read(lu as u32, remaining[gi as usize], read)?;
+            let rel_offset = batch.comp.len();
+            ws.deflater.reset();
+            compress_with(
+                &mut batch.comp,
+                b"",
+                &tgt.data,
+                &mut ws.deflater,
+                &mut ws.z_scratch,
+            )?;
+            let comp_len = (batch.comp.len() - rel_offset) as u32;
+            batch.recs.push(GroupOutRecord {
+                global_idx: gi,
+                rel_offset,
+                raw_pack: None,
+                comp_len,
+                raw_len: tgt.data.len() as u32,
+                parent_idx: NO_PARENT,
+            });
+        }
+        return Ok(());
     }
 
-    let mut local_hist: Vec<Vec<u32>> = vec![Vec::new(); gn];
-    let mut local_hist_edges: Vec<(u32, u32)> = Vec::new();
-    for (li, &gi) in members.iter().enumerate() {
+    ws.g2l.clear();
+    if ws.g2l.capacity() < gn {
+        ws.g2l.reserve(gn - ws.g2l.len());
+    }
+    for (li, &gi) in ws.active_members.iter().enumerate() {
+        ws.g2l.insert(gi, li as u32);
+    }
+
+    ws.local_hist_off.clear();
+    ws.local_hist_off.reserve(gn + 1);
+    ws.local_hist_tgt.clear();
+    ws.local_hist_edges.clear();
+    for li in 0..gn {
+        let gi = ws.active_members[li];
+        let start = ws.local_hist_tgt.len();
+        ws.local_hist_off.push(start as u32);
         for &nb in history_adj.neighbors(gi) {
-            if let Some(&lj) = g2l.get(&nb)
+            if let Some(&lj) = ws.g2l.get(&nb)
                 && lj as usize != li
             {
-                local_hist[li].push(lj);
-                local_hist_edges.push((li as u32, lj));
+                ws.local_hist_tgt.push(lj);
+                ws.local_hist_edges.push((li as u32, lj));
             }
         }
-        local_hist[li].sort_unstable_by_key(|&lj| members[lj as usize]);
-        local_hist[li].dedup();
+        let end = ws.local_hist_tgt.len();
+        if end - start > 1 {
+            let active_ref = &ws.active_members;
+            ws.local_hist_tgt[start..end].sort_unstable_by_key(|&lj| active_ref[lj as usize]);
+            let mut write = start;
+            let mut prev = u32::MAX;
+            for read_pos in start..end {
+                let v = ws.local_hist_tgt[read_pos];
+                if v != prev {
+                    ws.local_hist_tgt[write] = v;
+                    write += 1;
+                    prev = v;
+                }
+            }
+            ws.local_hist_tgt.truncate(write);
+        }
     }
+    ws.local_hist_off.push(ws.local_hist_tgt.len() as u32);
 
-    let plan = plan_group(&group_members_in, &local_hist_edges, intra_budgets)
+    let plan = plan_group(&ws.group_members_in, &ws.local_hist_edges, intra_budgets)
         .map_err(crate::store::Error::from)?;
     let commit_gate = CommitDeltaGate::default();
 
-    let mut emitted = vec![false; gn];
-    let mut emitted_depth = vec![0u8; gn];
-    let mut emitted_parent_l = vec![NO_PARENT; gn];
-    let mut emitted_comp_len = vec![0u32; gn];
-    let mut recent_q: VecDeque<u32> = VecDeque::with_capacity(32);
+    ws.emitted.clear();
+    ws.emitted.resize(gn, false);
+    ws.emitted_depth.clear();
+    ws.emitted_depth.resize(gn, 0);
+    ws.emitted_parent_l.clear();
+    ws.emitted_parent_l.resize(gn, NO_PARENT);
+    ws.emitted_comp_len.clear();
+    ws.emitted_comp_len.resize(gn, 0);
+    ws.recent_q.clear();
 
-    let mut planned_children = vec![0u32; gn];
+    ws.planned_children.clear();
+    ws.planned_children.resize(gn, 0);
     for &p in &plan.parent {
         if p != NO_PARENT {
-            planned_children[p as usize] += 1;
+            ws.planned_children[p as usize] += 1;
         }
     }
 
     for &lu_u32 in &plan.dfs_order {
         let lu = lu_u32 as usize;
-        let gi = members[lu];
+        let gi = ws.active_members[lu];
         let tgt = ws.lru.get_or_read(lu_u32, remaining[gi as usize], read)?;
         let planned_p = plan.parent[lu];
         let node_max_depth = plan.max_root_depth[lu];
         let is_hub = plan.subtree_height[lu] > 0;
 
         let (win_parent_l, win_parent_g, win_depth, win_raw_len, win_zbytes_is_delta) =
-            if planned_p == NO_PARENT || node_max_depth == 0 {
+            if planned_p == NO_PARENT
+                || node_max_depth == 0
+                || (kind == ObjectKind::Commit && tgt.data.len() < 120)
+            {
                 ws.full_zbuf.clear();
                 ws.deflater.reset();
                 compress_with(
@@ -3077,131 +3214,11 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
                 )?;
                 (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
             } else {
-                // Any chosen parent `p` must have `emitted_depth[p] + 1 <= node_max_depth`
-                // so neither `lu` nor any planned descendant exceeds its role budget or `max_depth`.
-                let max_p_depth = node_max_depth - 1;
-                let mut cands: Vec<u32> = Vec::with_capacity(6);
-                if emitted[planned_p as usize] && emitted_depth[planned_p as usize] <= max_p_depth {
-                    cands.push(planned_p);
-                }
-                for &hn in &local_hist[lu] {
-                    if hn != planned_p
-                        && emitted[hn as usize]
-                        && ws.lru.contains(hn)
-                        && emitted_depth[hn as usize] <= max_p_depth
-                        && !cands.contains(&hn)
-                        && cands.len() < 4
-                    {
-                        cands.push(hn);
-                    }
-                }
-                if !recent_q.is_empty() {
-                    let mut scored: Vec<(u64, u32, u32)> = Vec::with_capacity(recent_q.len());
-                    for &rn in recent_q.iter().rev() {
-                        if rn != planned_p
-                            && emitted[rn as usize]
-                            && ws.lru.contains(rn)
-                            && emitted_depth[rn as usize] <= max_p_depth
-                            && !cands.contains(&rn)
-                        {
-                            let est = group_members_in[lu]
-                                .sketch
-                                .est_symmetric_diff_bytes(&group_members_in[rn as usize].sketch);
-                            scored.push((est, members[rn as usize], rn));
-                        }
-                    }
-                    scored.sort_unstable();
-                    let extra = if kind == ObjectKind::Tree { 4 } else { 2 };
-                    for &(_, _, rn) in scored.iter().take(extra) {
-                        cands.push(rn);
-                    }
-                }
-
-                let mut best_delta_len = if kind == ObjectKind::Commit {
-                    (tgt.data.len().saturating_mul(75) / 100)
-                        .min(tgt.data.len().saturating_sub(112))
-                } else {
-                    tgt.data.len().saturating_sub(12)
-                }
-                .min(crate::store::odb::OBJECT_LIMIT);
-                let mut best_meta: Option<(u32, u8)> = None;
-
-                for (ci, &cand) in cands.iter().enumerate() {
-                    let c_depth = emitted_depth[cand as usize];
-                    if c_depth > max_p_depth {
-                        continue;
-                    }
-                    let eff_limit = if is_hub
-                        && ci > 0
-                        && best_meta.is_some_and(|b| c_depth > b.1.saturating_sub(1))
-                    {
-                        best_delta_len * 95 / 100
-                    } else {
-                        best_delta_len
-                    };
-                    if eff_limit < 8 {
-                        break;
-                    }
-                    let ok = ws.lru.make_delta_from(
-                        cand,
-                        remaining[members[cand as usize] as usize],
-                        kind,
-                        hash,
-                        &tgt.data,
-                        eff_limit,
-                        planned_children[cand as usize],
-                        read,
-                        &mut ws.delta_scratch,
-                        &mut ws.cand_delta,
-                    )?;
-                    if ok && ws.cand_delta.len() < eff_limit {
-                        best_delta_len = ws.cand_delta.len();
-                        best_meta = Some((cand, c_depth + 1));
-                        std::mem::swap(&mut ws.best_delta, &mut ws.cand_delta);
-                        if (kind == ObjectKind::Tree && best_delta_len <= 64)
-                            || (kind != ObjectKind::Tree
-                                && (best_delta_len * 32 <= tgt.data.len() || best_delta_len <= 48))
-                        {
-                            break;
-                        }
-                    }
-                }
-
-                if let Some((win_l, win_d)) = best_meta {
-                    let d_len = ws.best_delta.len();
-                    ws.delta_zbuf.clear();
-                    ws.deflater.reset();
-                    compress_with(
-                        &mut ws.delta_zbuf,
-                        b"",
-                        &ws.best_delta,
-                        &mut ws.deflater,
-                        &mut ws.z_scratch,
-                    )?;
-                    if kind != ObjectKind::Commit && d_len.saturating_mul(4) < tgt.data.len() {
-                        (win_l, members[win_l as usize], win_d, d_len as u32, true)
-                    } else {
-                        ws.full_zbuf.clear();
-                        ws.deflater.reset();
-                        compress_with(
-                            &mut ws.full_zbuf,
-                            b"",
-                            &tgt.data,
-                            &mut ws.deflater,
-                            &mut ws.z_scratch,
-                        )?;
-                        let accept = if kind == ObjectKind::Commit {
-                            commit_gate.accepts(ws.full_zbuf.len(), ws.delta_zbuf.len())
-                        } else {
-                            ws.delta_zbuf.len().saturating_add(16) <= ws.full_zbuf.len()
-                        };
-                        if accept {
-                            (win_l, members[win_l as usize], win_d, d_len as u32, true)
-                        } else {
-                            (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
-                        }
-                    }
-                } else {
+                // Commits always need `ws.full_zbuf` to evaluate `CommitDeltaGate`
+                // (`>= 96 B` compressed savings). Deflating `tgt.data` once up front
+                // lets us skip all delta attempts when `full_zbuf` is too small to
+                // ever pass the gate (any valid zlib-wrapped delta is >= 10 bytes).
+                let commit_full_ready = if kind == ObjectKind::Commit {
                     ws.full_zbuf.clear();
                     ws.deflater.reset();
                     compress_with(
@@ -3211,7 +3228,244 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
                         &mut ws.deflater,
                         &mut ws.z_scratch,
                     )?;
+                    true
+                } else {
+                    false
+                };
+                if commit_full_ready && ws.full_zbuf.len() < 106 {
                     (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
+                } else {
+                    // Any chosen parent `p` must have `emitted_depth[p] + 1 <= node_max_depth`
+                    // so neither `lu` nor any planned descendant exceeds its role budget or `max_depth`.
+                    let max_p_depth = node_max_depth - 1;
+                    let mut primary = [u32::MAX; 4];
+                    let mut primary_len = 0usize;
+                    if ws.emitted[planned_p as usize]
+                        && ws.emitted_depth[planned_p as usize] <= max_p_depth
+                    {
+                        primary[primary_len] = planned_p;
+                        primary_len += 1;
+                    }
+                    let h_start = ws.local_hist_off[lu] as usize;
+                    let h_end = ws.local_hist_off[lu + 1] as usize;
+                    for idx in h_start..h_end {
+                        if primary_len >= 4 {
+                            break;
+                        }
+                        let hn = ws.local_hist_tgt[idx];
+                        if hn != planned_p
+                            && ws.emitted[hn as usize]
+                            && ws.lru.contains(hn)
+                            && ws.emitted_depth[hn as usize] <= max_p_depth
+                            && !primary[..primary_len].contains(&hn)
+                        {
+                            primary[primary_len] = hn;
+                            primary_len += 1;
+                        }
+                    }
+
+                    let mut best_delta_len = if kind == ObjectKind::Commit {
+                        (tgt.data.len().saturating_mul(75) / 100)
+                            .min(tgt.data.len().saturating_sub(112))
+                    } else {
+                        tgt.data.len().saturating_sub(12)
+                    }
+                    .min(crate::store::odb::OBJECT_LIMIT);
+                    let mut best_meta: Option<(u32, u8)> = None;
+                    let mut early_exit = false;
+                    let mut tried = 0usize;
+
+                    // Phase 1: try `planned_p` and `local_hist` first. Only score `recent_q`
+                    // if none of these hit the early-exit threshold (bit-for-bit identical).
+                    for &cand in &primary[..primary_len] {
+                        let ci = tried;
+                        tried += 1;
+                        let c_depth = ws.emitted_depth[cand as usize];
+                        if c_depth > max_p_depth {
+                            continue;
+                        }
+                        let eff_limit = if is_hub
+                            && ci > 0
+                            && best_meta.is_some_and(|b| c_depth > b.1.saturating_sub(1))
+                        {
+                            best_delta_len * 95 / 100
+                        } else {
+                            best_delta_len
+                        };
+                        if eff_limit < 8 {
+                            early_exit = true;
+                            break;
+                        }
+                        let ok = ws.lru.make_delta_from(
+                            cand,
+                            remaining[ws.active_members[cand as usize] as usize],
+                            kind,
+                            hash,
+                            &tgt.data,
+                            eff_limit,
+                            ws.planned_children[cand as usize],
+                            read,
+                            &mut ws.delta_scratch,
+                            &mut ws.cand_delta,
+                        )?;
+                        if ok && ws.cand_delta.len() < eff_limit {
+                            best_delta_len = ws.cand_delta.len();
+                            best_meta = Some((cand, c_depth + 1));
+                            std::mem::swap(&mut ws.best_delta, &mut ws.cand_delta);
+                            if (kind == ObjectKind::Tree && best_delta_len <= 64)
+                                || (kind != ObjectKind::Tree
+                                    && (best_delta_len * 32 <= tgt.data.len()
+                                        || best_delta_len <= 48))
+                            {
+                                early_exit = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Phase 2: lazily select top-K (`<= 4`) candidates from `recent_q`
+                    // using a stack-allocated fixed buffer (zero heap Vec, zero quicksort).
+                    if !early_exit && best_delta_len >= 8 && !ws.recent_q.is_empty() {
+                        let extra = if kind == ObjectKind::Tree { 4 } else { 2 };
+                        let mut top = [(u64::MAX, u32::MAX, u32::MAX); 4];
+                        let mut top_len = 0usize;
+                        let lu_sketch = &ws.group_members_in[lu].sketch;
+                        for &rn in ws.recent_q.iter().rev() {
+                            if rn != planned_p
+                                && ws.emitted[rn as usize]
+                                && ws.lru.contains(rn)
+                                && ws.emitted_depth[rn as usize] <= max_p_depth
+                                && !primary[..primary_len].contains(&rn)
+                            {
+                                let est = lu_sketch.est_symmetric_diff_bytes(
+                                    &ws.group_members_in[rn as usize].sketch,
+                                );
+                                let key = (est, ws.active_members[rn as usize], rn);
+                                if top_len < extra {
+                                    let mut pos = top_len;
+                                    while pos > 0 && key < top[pos - 1] {
+                                        top[pos] = top[pos - 1];
+                                        pos -= 1;
+                                    }
+                                    top[pos] = key;
+                                    top_len += 1;
+                                } else if key < top[extra - 1] {
+                                    let mut pos = extra - 1;
+                                    while pos > 0 && key < top[pos - 1] {
+                                        top[pos] = top[pos - 1];
+                                        pos -= 1;
+                                    }
+                                    top[pos] = key;
+                                }
+                            }
+                        }
+                        for &(_, _, cand) in &top[..top_len] {
+                            let ci = tried;
+                            tried += 1;
+                            let c_depth = ws.emitted_depth[cand as usize];
+                            if c_depth > max_p_depth {
+                                continue;
+                            }
+                            let eff_limit = if is_hub
+                                && ci > 0
+                                && best_meta.is_some_and(|b| c_depth > b.1.saturating_sub(1))
+                            {
+                                best_delta_len * 95 / 100
+                            } else {
+                                best_delta_len
+                            };
+                            if eff_limit < 8 {
+                                break;
+                            }
+                            let ok = ws.lru.make_delta_from(
+                                cand,
+                                remaining[ws.active_members[cand as usize] as usize],
+                                kind,
+                                hash,
+                                &tgt.data,
+                                eff_limit,
+                                ws.planned_children[cand as usize],
+                                read,
+                                &mut ws.delta_scratch,
+                                &mut ws.cand_delta,
+                            )?;
+                            if ok && ws.cand_delta.len() < eff_limit {
+                                best_delta_len = ws.cand_delta.len();
+                                best_meta = Some((cand, c_depth + 1));
+                                std::mem::swap(&mut ws.best_delta, &mut ws.cand_delta);
+                                if (kind == ObjectKind::Tree && best_delta_len <= 64)
+                                    || (kind != ObjectKind::Tree
+                                        && (best_delta_len * 32 <= tgt.data.len()
+                                            || best_delta_len <= 48))
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((win_l, win_d)) = best_meta {
+                        let d_len = ws.best_delta.len();
+                        ws.delta_zbuf.clear();
+                        ws.deflater.reset();
+                        compress_with(
+                            &mut ws.delta_zbuf,
+                            b"",
+                            &ws.best_delta,
+                            &mut ws.deflater,
+                            &mut ws.z_scratch,
+                        )?;
+                        if kind != ObjectKind::Commit && d_len.saturating_mul(4) < tgt.data.len() {
+                            (
+                                win_l,
+                                ws.active_members[win_l as usize],
+                                win_d,
+                                d_len as u32,
+                                true,
+                            )
+                        } else {
+                            if !commit_full_ready {
+                                ws.full_zbuf.clear();
+                                ws.deflater.reset();
+                                compress_with(
+                                    &mut ws.full_zbuf,
+                                    b"",
+                                    &tgt.data,
+                                    &mut ws.deflater,
+                                    &mut ws.z_scratch,
+                                )?;
+                            }
+                            let accept = if kind == ObjectKind::Commit {
+                                commit_gate.accepts(ws.full_zbuf.len(), ws.delta_zbuf.len())
+                            } else {
+                                ws.delta_zbuf.len().saturating_add(16) <= ws.full_zbuf.len()
+                            };
+                            if accept {
+                                (
+                                    win_l,
+                                    ws.active_members[win_l as usize],
+                                    win_d,
+                                    d_len as u32,
+                                    true,
+                                )
+                            } else {
+                                (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
+                            }
+                        }
+                    } else {
+                        if !commit_full_ready {
+                            ws.full_zbuf.clear();
+                            ws.deflater.reset();
+                            compress_with(
+                                &mut ws.full_zbuf,
+                                b"",
+                                &tgt.data,
+                                &mut ws.deflater,
+                                &mut ws.z_scratch,
+                            )?;
+                        }
+                        (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
+                    }
                 }
             };
 
@@ -3232,37 +3486,37 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
             parent_idx: win_parent_g,
         });
 
-        emitted[lu] = true;
-        emitted_depth[lu] = win_depth;
-        emitted_parent_l[lu] = win_parent_l;
-        emitted_comp_len[lu] = comp_len;
+        ws.emitted[lu] = true;
+        ws.emitted_depth[lu] = win_depth;
+        ws.emitted_parent_l[lu] = win_parent_l;
+        ws.emitted_comp_len[lu] = comp_len;
 
-        if recent_q.len() == 32 {
-            recent_q.pop_front();
+        if ws.recent_q.len() == 32 {
+            ws.recent_q.pop_front();
         }
-        recent_q.push_back(lu_u32);
+        ws.recent_q.push_back(lu_u32);
     }
 
     // Recompute exact bottom-up `subtree_height` and `max_root_depth` via kernel
     // using `final_budgets` so Stage 4 strictly obeys `max_depth` and all role caps.
     if matches!(kind, ObjectKind::Tree | ObjectKind::Blob) {
-        let bounds = compute_subtree_bounds(&emitted_parent_l, &local_roles, final_budgets)
+        let bounds = compute_subtree_bounds(&ws.emitted_parent_l, &ws.local_roles, final_budgets)
             .map_err(crate::store::Error::from)?;
         for lu in 0..gn {
-            if emitted_parent_l[lu] == NO_PARENT
-                && group_members_in[lu].sketch.size >= 64
+            if ws.emitted_parent_l[lu] == NO_PARENT
+                && ws.group_members_in[lu].sketch.size >= 64
                 && (kind != ObjectKind::Blob
-                    || (group_members_in[lu].sketch.size as usize) < LARGE_RAW_COPY_MIN_BYTES)
+                    || (ws.group_members_in[lu].sketch.size as usize) < LARGE_RAW_COPY_MIN_BYTES)
             {
-                let gi = members[lu];
+                let gi = ws.active_members[lu];
                 batch.roots.push(RootBaseInfo {
                     global_idx: gi,
                     kind,
                     subtree_height: bounds.subtree_height[lu],
                     max_root_depth: bounds.max_root_depth[lu],
-                    role: local_roles[lu],
-                    comp_len: emitted_comp_len[lu],
-                    sketch: group_members_in[lu].sketch,
+                    role: ws.local_roles[lu],
+                    comp_len: ws.emitted_comp_len[lu],
+                    sketch: ws.group_members_in[lu].sketch,
                 });
             }
         }
