@@ -1,7 +1,12 @@
 //! A flat, sorted view of `packed-refs`. Names stay in the file's bytes,
 //! so listing many references allocates one row table instead of a map node
 //! and a name per reference.
-use std::{cell::RefCell, collections::BTreeMap, fs::File, ops::Range};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::BTreeMap,
+    fs::File,
+    ops::Range,
+};
 
 use bstr::ByteSlice;
 
@@ -32,6 +37,17 @@ enum Store {
         file: RefCell<File>,
         first: usize,
         len: usize,
+        /// Cached leading bytes from offset 0 (`head.len() <= len`), reused by
+        /// `first_rows`, `get`, and `has_prefix` without issuing a second `pread64`.
+        head: Vec<u8>,
+        /// Lazily cached final ref name from a 512-byte tail read, allowing
+        /// `get` and `has_prefix` probes beyond the last sorted ref to return
+        /// absent without binary-searching the whole file.
+        tail_last: OnceCell<Option<Vec<u8>>>,
+        /// Cached final line-aligned window `(start, bytes)` from the most
+        /// recent binary search (`bytes.len() <= 16 KiB`), accelerating
+        /// sequential/clustered `get` probes (such as `%(refname:short)`).
+        last_window: RefCell<Option<(usize, Vec<u8>)>>,
     },
 }
 
@@ -217,15 +233,28 @@ impl PackedRefs {
     }
 
     /// Search a file that declares name order without reading all of it.
-    pub(super) fn open(mut file: File, len: u64, kind: HashKind) -> Result<Self, Error> {
+    #[cfg(test)]
+    pub(super) fn open(file: File, len: u64, kind: HashKind) -> Result<Self, Error> {
+        Self::open_with_hint(file, len, kind, 256)
+    }
+
+    pub(super) fn open_with_hint(
+        mut file: File,
+        len: u64,
+        kind: HashKind,
+        head_hint: usize,
+    ) -> Result<Self, Error> {
         let len = checked_len(len)?;
-        Ok(match sorted_lines(&mut file, len)? {
-            Some(first) => Self {
+        Ok(match sorted_lines(&mut file, len, head_hint)? {
+            Some((first, head)) => Self {
                 kind,
                 store: Store::Sorted {
                     file: RefCell::new(file),
                     first,
                     len,
+                    head,
+                    tail_last: OnceCell::new(),
+                    last_window: RefCell::new(None),
                 },
             },
             None => Self::parse(read_range(&mut file, 0..len)?, kind)?,
@@ -234,10 +263,23 @@ impl PackedRefs {
 
     /// Open `packed-refs` for searching. A missing file holds no names.
     pub(super) fn open_in(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
+        Ok(Self::open_in_with_meta(shared, kind, 256)?.0)
+    }
+
+    /// Open `packed-refs` and return its `Meta` from the same `open_read` call,
+    /// avoiding a redundant preceding `lstat` syscall.
+    pub(super) fn open_in_with_meta(
+        shared: &Anchor,
+        kind: HashKind,
+        head_hint: usize,
+    ) -> Result<(Self, Option<crate::fsx::Meta>), Error> {
         match shared.open_read(b"packed-refs") {
-            Ok((file, meta)) => Self::open(file, meta.len, kind),
+            Ok((file, meta)) => Ok((
+                Self::open_with_hint(file, meta.len, kind, head_hint)?,
+                Some(meta),
+            )),
             Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(Self::empty(kind))
+                Ok((Self::empty(kind), None))
             }
             Err(error) => Err(error.into()),
         }
@@ -246,16 +288,53 @@ impl PackedRefs {
     /// Read through the last requested record, including a peeled line.
     /// Inspect one byte of the next record before deciding it is complete.
     pub(super) fn first_rows(&self, count: usize) -> Result<Option<Self>, Error> {
-        let Store::Sorted { file, first, len } = &self.store else {
+        let Store::Sorted {
+            file,
+            first,
+            len,
+            head,
+            ..
+        } = &self.store
+        else {
             return Ok(None);
         };
+        if head.len() > *first {
+            let slice = &head[*first..];
+            let mut seen = 0;
+            let mut at = 0;
+            while at < slice.len() {
+                if seen >= count && slice[at] != b'^' {
+                    return Self::parse(slice[..at].to_vec(), self.kind).map(Some);
+                }
+                let end = line_end(slice, at);
+                if end == slice.len() && head.len() < *len {
+                    break;
+                }
+                if end != at && !matches!(slice[at], b'^' | b'#' | b'\r') {
+                    seen += 1;
+                }
+                at = end + 1;
+            }
+            if head.len() == *len {
+                return Self::parse(slice.to_vec(), self.kind).map(Some);
+            }
+        }
         let line_est = self.kind.byte_len() * 2 + 28;
         let mut size = count.saturating_mul(line_est).clamp(4096, 65536);
+        let mut bytes = if head.len() > *first {
+            head[*first..].to_vec()
+        } else {
+            Vec::new()
+        };
         loop {
-            let mut bytes = read_range(
-                &mut file.borrow_mut(),
-                *first..(*len).min(first.saturating_add(size)),
-            )?;
+            let want = (*len - *first).min(size);
+            if bytes.len() < want {
+                let more = read_range(
+                    &mut file.borrow_mut(),
+                    (*first + bytes.len())..(*first + want),
+                )?;
+                bytes.extend_from_slice(&more);
+            }
             let mut seen = 0;
             let mut at = 0;
             while at < bytes.len() {
@@ -288,7 +367,10 @@ impl PackedRefs {
         if prefix.is_empty() {
             return self.first_rows(count);
         }
-        let Store::Sorted { file, first, len } = &self.store else {
+        let Store::Sorted {
+            file, first, len, ..
+        } = &self.store
+        else {
             return Ok(None);
         };
         let digits = self.kind.byte_len() * 2;
@@ -348,18 +430,44 @@ impl PackedRefs {
     pub(super) fn has_prefix(&self, prefix: &[u8]) -> Result<Option<bool>, Error> {
         match &self.store {
             Store::All { .. } => Ok(Some(self.range(prefix).next().is_some())),
-            Store::Sorted { file, first, len } => {
+            Store::Sorted {
+                file,
+                first,
+                len,
+                head,
+                tail_last,
+                last_window,
+            } => {
                 if *first >= *len {
                     return Ok(Some(false));
                 }
                 let digits = self.kind.byte_len() * 2;
+                if let Some(found) =
+                    head_has_prefix(head, *first, head.len() == *len, digits, prefix)
+                {
+                    return Ok(Some(found));
+                }
+                if let Some((win_start, win_bytes)) = last_window.borrow().as_ref()
+                    && let Some((first_name, _)) = line_name(win_bytes, 0, digits)
+                    && prefix >= first_name
+                    && let Some(last_win_name) = last_ref_name_in_slice(win_bytes, true, digits)
+                    && prefix <= last_win_name
+                    && let Some(found) = head_has_prefix(
+                        win_bytes,
+                        0,
+                        *win_start + win_bytes.len() == *len,
+                        digits,
+                        prefix,
+                    )
+                {
+                    return Ok(Some(found));
+                }
                 let mut file = file.borrow_mut();
                 // Fast tail bound: if the final ref line in the sorted file is
                 // already `< prefix` (e.g., all `refs/heads/*` < `refs/replace/`),
-                // a single 512-byte tail read proves absence without binary search.
-                let tail_start = (*len).saturating_sub(512).max(*first);
-                let tail = read_range(&mut file, tail_start..*len)?;
-                if let Some(last_name) = last_ref_name_in_slice(&tail, tail_start == *first, digits)
+                // a single cached 512-byte tail read proves absence without binary search.
+                let last_name = cached_tail_last(tail_last, &mut file, *first, *len, digits)?;
+                if let Some(last_name) = last_name
                     && last_name < prefix
                 {
                     return Ok(Some(false));
@@ -369,7 +477,11 @@ impl PackedRefs {
                 else {
                     return Ok(None);
                 };
+                let win_start = start - at;
                 if start == *len {
+                    if buf.len() <= 16 * 1024 {
+                        *last_window.borrow_mut() = Some((win_start, buf));
+                    }
                     return Ok(Some(false));
                 }
                 let slice_tail = &buf[at..];
@@ -382,9 +494,12 @@ impl PackedRefs {
                 } else {
                     slice_tail
                 };
-                Ok(Some(
-                    line_name(line, 0, digits).is_some_and(|(name, _)| name.starts_with(prefix)),
-                ))
+                let found =
+                    line_name(line, 0, digits).is_some_and(|(name, _)| name.starts_with(prefix));
+                if buf.len() <= 16 * 1024 {
+                    *last_window.borrow_mut() = Some((win_start, buf));
+                }
+                Ok(Some(found))
             }
         }
     }
@@ -431,24 +546,74 @@ impl PackedRefs {
                 })
                 .ok()
                 .map(|at| rows[at].value)),
-            Store::Sorted { file, first, len } => {
+            Store::Sorted {
+                file,
+                first,
+                len,
+                head,
+                tail_last,
+                last_window,
+            } => {
+                if *first >= *len {
+                    return Ok(None);
+                }
                 let digits = self.kind.byte_len() * 2;
-                let Some((start, buf, at)) =
-                    seek_with_tail(&mut file.borrow_mut(), digits, *first..*len, name)?
+                // Zero-syscall fast path over cached leading bytes (`head`):
+                // proves absence for any name strictly before a ref already in
+                // `head` (e.g. `refs/heads/*` or `refs/remotes/*` before
+                // `refs/tags/*`), and resolves early matches directly.
+                if let Some(early) = head_get(head, *first, head.len() == *len, self.kind, name)? {
+                    return Ok(early);
+                }
+                // Zero-syscall fast path over the most recent search window:
+                // sequential/clustered probes (e.g. `%(refname:short)` across
+                // sorted branch names) hit the same 4-8 KiB window.
+                if let Some((win_start, win_bytes)) = last_window.borrow().as_ref()
+                    && let Some((first_name, _)) = line_name(win_bytes, 0, digits)
+                    && name >= first_name
+                    && let Some(last_win_name) = last_ref_name_in_slice(win_bytes, true, digits)
+                    && name <= last_win_name
+                    && let Some(hit) = head_get(
+                        win_bytes,
+                        0,
+                        *win_start + win_bytes.len() == *len,
+                        self.kind,
+                        name,
+                    )?
+                {
+                    return Ok(hit);
+                }
+                let mut file = file.borrow_mut();
+                // Cached 512-byte tail check: any probe strictly after the last
+                // sorted ref (e.g. DWIM `refs/<tag>` > `refs/tags/...`) skips
+                // binary search completely.
+                if let Some(last_name) =
+                    cached_tail_last(tail_last, &mut file, *first, *len, digits)?
+                    && last_name < name
+                {
+                    return Ok(None);
+                }
+                let Some((start, buf, at)) = seek_with_tail(&mut file, digits, *first..*len, name)?
                 else {
+                    drop(file);
                     return self.complete()?.get(name);
                 };
+                let win_start = start - at;
                 if start == *len {
+                    if buf.len() <= 16 * 1024 {
+                        *last_window.borrow_mut() = Some((win_start, buf));
+                    }
                     return Ok(None);
                 }
                 let tail = &buf[at..];
                 let extra;
                 let slice = if start + tail.len() < *len && tail.len() < PROBE {
-                    extra = read_range(&mut file.borrow_mut(), start..(*len).min(start + PROBE))?;
+                    extra = read_range(&mut file, start..(*len).min(start + PROBE))?;
                     extra.as_slice()
                 } else {
                     tail
                 };
+                drop(file);
                 let end = line_end(slice, 0);
                 if end == slice.len() && start + end < *len {
                     return self.complete()?.get(name);
@@ -457,6 +622,9 @@ impl PackedRefs {
                     return self.complete()?.get(name);
                 };
                 if found != name {
+                    if buf.len() <= 16 * 1024 {
+                        *last_window.borrow_mut() = Some((win_start, buf));
+                    }
                     return Ok(None);
                 }
                 let mut record_end = (end + 1).min(slice.len());
@@ -479,6 +647,9 @@ impl PackedRefs {
                 visit(&slice[..record_end], self.kind, |_, _, value| {
                     result = Some(value);
                 })?;
+                if buf.len() <= 16 * 1024 {
+                    *last_window.borrow_mut() = Some((win_start, buf));
+                }
                 Ok(result)
             }
         }
@@ -501,7 +672,10 @@ impl PackedRefs {
 
     /// Lines of names from `from` up to, but not including, `to`.
     fn between(&self, from: &[u8], to: Option<&[u8]>) -> Result<Option<Vec<u8>>, Error> {
-        let Store::Sorted { file, first, len } = &self.store else {
+        let Store::Sorted {
+            file, first, len, ..
+        } = &self.store
+        else {
             return Ok(None);
         };
         let file = &mut file.borrow_mut();
@@ -652,6 +826,87 @@ fn seek_with_tail(
     Ok(Some((low + pos, bytes, pos)))
 }
 
+/// Lazily read the last 512 bytes of a sorted `packed-refs` file at most once
+/// per `PackedRefs` instance and return the final ref name (if a complete ref
+/// line fits in that tail window).
+fn cached_tail_last<'a>(
+    cell: &'a OnceCell<Option<Vec<u8>>>,
+    file: &mut File,
+    first: usize,
+    len: usize,
+    digits: usize,
+) -> Result<Option<&'a [u8]>, Error> {
+    if cell.get().is_none() {
+        let tail_start = len.saturating_sub(512).max(first);
+        let tail = read_range(file, tail_start..len)?;
+        let last = last_ref_name_in_slice(&tail, tail_start == first, digits).map(<[u8]>::to_vec);
+        let _ = cell.set(last);
+    }
+    Ok(cell.get().and_then(Option::as_deref))
+}
+
+/// Resolve an exact `get(name)` directly from cached leading bytes (`head`)
+/// when `head` either contains the full record for `name`, crosses strictly
+/// past `name`, or reaches EOF. Returns `Ok(None)` when binary search is still
+/// needed (including if the record or its peel line straddles the `head` end).
+fn head_get(
+    head: &[u8],
+    first: usize,
+    is_eof: bool,
+    kind: HashKind,
+    target: &[u8],
+) -> Result<Option<Option<PackedRef>>, Error> {
+    if first >= head.len() {
+        return Ok(is_eof.then_some(None));
+    }
+    let slice = &head[first..];
+    if slice.starts_with(b"^") {
+        return Ok(None);
+    }
+    let digits = kind.byte_len() * 2;
+    let mut at = 0usize;
+    while at < slice.len() {
+        let end = line_end(slice, at);
+        if end == slice.len() && !is_eof {
+            return Ok(None);
+        }
+        if slice[at] != b'^' && slice[at] != b'#' && end > at {
+            let Some((found, _)) = line_name(slice, at, digits) else {
+                return Ok(None);
+            };
+            match found.cmp(target) {
+                std::cmp::Ordering::Greater => return Ok(Some(None)),
+                std::cmp::Ordering::Equal => {
+                    let mut record_end = (end + 1).min(slice.len());
+                    if record_end == slice.len() && !is_eof {
+                        return Ok(None);
+                    }
+                    if slice.get(record_end) == Some(&b'^') {
+                        let peel_end = line_end(slice, record_end);
+                        if peel_end == slice.len() && !is_eof {
+                            return Ok(None);
+                        }
+                        record_end = (peel_end + 1).min(slice.len());
+                    }
+                    if (record_end == slice.len() && !is_eof)
+                        || slice.get(record_end) == Some(&b'^')
+                    {
+                        return Ok(None);
+                    }
+                    let mut result = None;
+                    visit(&slice[at..record_end], kind, |_, _, value| {
+                        result = Some(value);
+                    })?;
+                    return Ok(Some(result));
+                }
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        at = (end + 1).min(slice.len());
+    }
+    Ok(is_eof.then_some(None))
+}
+
 /// Return the ref name of the last non-peel, non-comment ref line completely
 /// contained inside `slice`, or `None` if no complete ref line is present.
 fn last_ref_name_in_slice(slice: &[u8], starts_at_line: bool, digits: usize) -> Option<&[u8]> {
@@ -706,10 +961,55 @@ fn checked_len(len: u64) -> Result<usize, Error> {
     Ok(len as usize)
 }
 
+/// Decide `has_prefix` directly from the cached leading bytes of a sorted
+/// `packed-refs` file whenever those bytes already contain a match, cross
+/// strictly past `prefix` (e.g., `refs/heads/master` followed immediately by
+/// `refs/tags/v2.6.11` proves `refs/replace/` is absent in 0 extra syscalls),
+/// or reach EOF. Returns `None` if further probing is needed or a line is
+/// unexpected.
+fn head_has_prefix(
+    head: &[u8],
+    first: usize,
+    is_eof: bool,
+    digits: usize,
+    prefix: &[u8],
+) -> Option<bool> {
+    if first >= head.len() {
+        return is_eof.then_some(false);
+    }
+    let slice = &head[first..];
+    if slice.starts_with(b"^") {
+        return None;
+    }
+    let mut at = 0usize;
+    while at < slice.len() {
+        let end = line_end(slice, at);
+        if end == slice.len() && !is_eof {
+            return None;
+        }
+        if slice[at] != b'^' && slice[at] != b'#' && end > at {
+            let (name, _) = line_name(slice, at, digits)?;
+            if name.starts_with(prefix) {
+                return Some(true);
+            }
+            if name > prefix {
+                return Some(false);
+            }
+        }
+        at = end + 1;
+    }
+    is_eof.then_some(false)
+}
+
 /// Where the reference lines start in a file whose header declares name
-/// order.
-fn sorted_lines(file: &mut File, len: usize) -> Result<Option<usize>, Error> {
-    let small = read_range(file, 0..len.min(256))?;
+/// order, along with the leading bytes already read from offset 0.
+fn sorted_lines(
+    file: &mut File,
+    len: usize,
+    head_hint: usize,
+) -> Result<Option<(usize, Vec<u8>)>, Error> {
+    let initial = head_hint.max(256).min(len);
+    let small = read_range(file, 0..initial)?;
     let head = if small.find_byte(b'\n').is_some() || small.len() == len {
         small
     } else {
@@ -723,7 +1023,7 @@ fn sorted_lines(file: &mut File, len: usize) -> Result<Option<usize>, Error> {
                 .split(|byte| byte.is_ascii_whitespace())
                 .any(|word| word == b"sorted")
         });
-    Ok((sorted && end < head.len()).then_some(end + 1))
+    Ok((sorted && end < head.len()).then_some((end + 1, head)))
 }
 
 /// Whether a sorted file holds a name that starts with `prefix`. `None`
@@ -735,10 +1035,25 @@ pub(super) fn sorted_has_prefix(
     prefix: &[u8],
 ) -> Result<Option<bool>, Error> {
     let len = checked_len(len)?;
-    let Some(first) = sorted_lines(file, len)? else {
+    let Some((first, head)) = sorted_lines(file, len, 256)? else {
         return Ok(None);
     };
+    if first >= len {
+        return Ok(Some(false));
+    }
     let digits = kind.byte_len() * 2;
+    if let Some(found) = head_has_prefix(&head, first, head.len() == len, digits, prefix) {
+        return Ok(Some(found));
+    }
+    // Fast tail bound: if the final ref line is already `< prefix`, one
+    // 512-byte tail read proves absence without binary search.
+    let tail_start = len.saturating_sub(512).max(first);
+    let tail = read_range(file, tail_start..len)?;
+    if let Some(last_name) = last_ref_name_in_slice(&tail, tail_start == first, digits)
+        && last_name < prefix
+    {
+        return Ok(Some(false));
+    }
     let Some((start, buf, at)) = seek_with_tail(file, digits, first..len, prefix)? else {
         return Ok(None);
     };

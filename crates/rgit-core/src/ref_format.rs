@@ -927,9 +927,14 @@ struct Context<'r> {
     no_table_replacements: bool,
     headers: IdMap<(ObjectKind, u64)>,
     peels: IdMap<ObjectId>,
-    /// Every listed name in order, for shortening.
+    /// Every listed name in order, for shortening (empty when shortening uses
+    /// point lookups against `refs` on a prefix/count-bounded listing).
     names: Vec<Cow<'r, [u8]>>,
+    include_root: bool,
     strict: bool,
+    /// Cached namespace existence (`refs/tags/`, `refs/heads/`, `refs/remotes/`)
+    /// for bounded `%(refname:short)` disambiguation.
+    ns_present: std::cell::Cell<[Option<bool>; 6]>,
     head: Option<Vec<u8>>,
     symrefs: BTreeMap<Vec<u8>, Vec<u8>>,
     refs: Option<&'r crate::store::refs::RefView<'r>>,
@@ -1197,7 +1202,9 @@ impl Repository {
             objects: Some(InspectionObjects::new(self, &self.common_anchor()?)?),
             no_table_replacements: false,
             names: Vec::new(),
+            include_root: false,
             strict: true,
+            ns_present: std::cell::Cell::new([None; 6]),
             head: None,
             symrefs: BTreeMap::new(),
             refs: None,
@@ -1383,65 +1390,63 @@ impl Repository {
             && query.no_merged.is_empty()
             && query.contains.is_empty()
             && query.no_contains.is_empty());
-        let needs_objects = !query.points_at.is_empty()
+        let needs_eager_objects = !query.points_at.is_empty()
             || filtering
             || uses_atom(|atom| {
-                atom.deref
-                    || !matches!(
-                        atom.field,
-                        Field::RefName(_)
-                            | Field::Symref(_)
-                            | Field::Head
-                            | Field::WorktreePath
-                            | Field::Color
-                            | Field::ObjectName(Abbrev::Full)
-                            | Field::Upstream(
-                                Tracking::Name(_) | Tracking::RemoteName | Tracking::RemoteRef
-                            )
-                            | Field::Push(
-                                Tracking::Name(_) | Tracking::RemoteName | Tracking::RemoteRef
-                            )
-                    )
+                !matches!(
+                    atom.field,
+                    Field::RefName(_)
+                        | Field::Symref(_)
+                        | Field::Head
+                        | Field::WorktreePath
+                        | Field::Color
+                        | Field::ObjectName(Abbrev::Full)
+                        | Field::Upstream(
+                            Tracking::Name(_) | Tracking::RemoteName | Tracking::RemoteRef
+                        )
+                        | Field::Push(
+                            Tracking::Name(_) | Tracking::RemoteName | Tracking::RemoteRef
+                        )
+                )
             });
+        let needs_objects = needs_eager_objects || uses_atom(|atom| atom.deref);
         // Patterns and ref source bound the names worth reading from sorted
-        // packed-refs or reftable storage.
-        let prefixes = if shortens {
-            None
-        } else {
-            match query.source {
-                RefSource::All => (!query.patterns.is_empty() && !query.ignore_case).then(|| {
-                    query
-                        .patterns
-                        .iter()
-                        .map(|pattern| literal_prefix(pattern).to_vec())
-                        .collect()
-                }),
-                RefSource::Tags => Some(if !query.patterns.is_empty() && !query.ignore_case {
-                    query
-                        .patterns
-                        .iter()
-                        .map(|pattern| [b"refs/tags/".as_slice(), literal_prefix(pattern)].concat())
-                        .collect()
-                } else {
-                    vec![b"refs/tags/".to_vec()]
-                }),
-                RefSource::Branches { locals, remotes } => {
-                    let mut list = Vec::new();
-                    let bases: [&[u8]; 2] = [b"refs/heads/", b"refs/remotes/"];
-                    for (enabled, base) in [(locals, bases[0]), (remotes, bases[1])] {
-                        if !enabled {
-                            continue;
-                        }
-                        if !query.patterns.is_empty() && !query.ignore_case {
-                            for pattern in query.patterns {
-                                list.push([base, literal_prefix(pattern)].concat());
-                            }
-                        } else {
-                            list.push(base.to_vec());
-                        }
+        // packed-refs or reftable storage. Even when `%(refname:short)` is
+        // requested, bounded/prefixed listings can stay narrow and resolve the
+        // <=5 DWIM disambiguation probes via point lookups on `RefView`.
+        let prefixes = match query.source {
+            RefSource::All => (!query.patterns.is_empty() && !query.ignore_case).then(|| {
+                query
+                    .patterns
+                    .iter()
+                    .map(|pattern| literal_prefix(pattern).to_vec())
+                    .collect()
+            }),
+            RefSource::Tags => Some(if !query.patterns.is_empty() && !query.ignore_case {
+                query
+                    .patterns
+                    .iter()
+                    .map(|pattern| [b"refs/tags/".as_slice(), literal_prefix(pattern)].concat())
+                    .collect()
+            } else {
+                vec![b"refs/tags/".to_vec()]
+            }),
+            RefSource::Branches { locals, remotes } => {
+                let mut list = Vec::new();
+                let bases: [&[u8]; 2] = [b"refs/heads/", b"refs/remotes/"];
+                for (enabled, base) in [(locals, bases[0]), (remotes, bases[1])] {
+                    if !enabled {
+                        continue;
                     }
-                    Some(list)
+                    if !query.patterns.is_empty() && !query.ignore_case {
+                        for pattern in query.patterns {
+                            list.push([base, literal_prefix(pattern)].concat());
+                        }
+                    } else {
+                        list.push(base.to_vec());
+                    }
                 }
+                Some(list)
             }
         };
         let ordered = matches!(
@@ -1476,7 +1481,6 @@ impl Repository {
                 && exact_prefix_patterns
                 && !query.ignore_case
                 && !query.include_root
-                && !shortens
                 && query.exclude.is_empty()
                 && query.start_after.is_none()
                 && query.points_at.is_empty()
@@ -1485,6 +1489,7 @@ impl Repository {
                 && query.merged.is_empty()
                 && query.no_merged.is_empty()
         });
+        let full_namespace = prefixes.is_none() && limit.is_none();
         let refs = RefView::open_limited(&self.inner, prefixes, limit)?;
         let mut symrefs = BTreeMap::new();
         let references = if matches!(query.source, RefSource::All) {
@@ -1505,19 +1510,22 @@ impl Repository {
         } else {
             refs.list_strict(false, uses_symref.then_some(&mut symrefs))?
         };
-        let names = if shortens {
+        let names = if shortens && full_namespace {
             references.iter().map(|row| row.name.clone()).collect()
         } else {
             Vec::new()
         };
         let mut candidates = self.ref_candidates(query, references)?;
-        let need_open_objects =
+        let need_check_replacements =
             needs_objects && (!candidates.is_empty() || !query.points_at.is_empty() || filtering);
-        let no_table_replacements = if need_open_objects {
+        let no_table_replacements = if need_check_replacements {
             refs.no_table_replacements()?
         } else {
             false
         };
+        let need_open_objects = !query.points_at.is_empty()
+            || filtering
+            || (needs_eager_objects && !candidates.is_empty());
         let mut objects = if need_open_objects {
             let common = self.common_anchor()?;
             let open = || InspectionObjects::new(self, &common);
@@ -1541,10 +1549,15 @@ impl Repository {
                 .iter()
                 .map(|revision| self.resolve(revision))
                 .collect::<Result<HashSet<_>, _>>()?;
+            let no_replacements = !objs.has_replacements();
             let mut kept = Vec::with_capacity(candidates.len());
             for candidate in candidates {
                 let mut id = candidate.id;
-                let mut hit = targets.contains(&id);
+                let mut hit = targets.contains(&id)
+                    || (no_replacements
+                        && candidate
+                            .peeled
+                            .is_some_and(|peeled| targets.contains(&peeled)));
                 for _ in 0..64 {
                     if hit {
                         break;
@@ -1654,6 +1667,7 @@ impl Repository {
         } else {
             None
         };
+        let needs_ref_lookup = tracking || (shortens && names.is_empty());
         let mut context = Context {
             headers,
             peels: IdMap::default(),
@@ -1661,10 +1675,12 @@ impl Repository {
             objects,
             no_table_replacements,
             names,
+            include_root: query.include_root,
             strict,
+            ns_present: std::cell::Cell::new([None; 6]),
             head,
             symrefs,
-            refs: tracking.then_some(&refs),
+            refs: needs_ref_lookup.then_some(&refs),
             abbreviations: None,
             trailer_config,
             ahead_behind: HashMap::new(),
@@ -1947,6 +1963,20 @@ impl Context<'_> {
         if let Some(&id) = self.peels.get(&candidate.id) {
             return Ok(Some(id));
         }
+        // A stored peel in packed-refs (`^<oid>`) or reftable (`RefValue::Peeled`)
+        // only exists for annotated tags. When no replacement refs are active,
+        // return it directly without opening the ODB or reading the tag header.
+        if let Some(id) = candidate.peeled {
+            let no_replacements = self.no_table_replacements
+                || self
+                    .objects
+                    .as_ref()
+                    .is_some_and(|objs| !objs.has_replacements());
+            if no_replacements || !self.objects()?.has_replacements() {
+                self.peels.insert(candidate.id, id);
+                return Ok(Some(id));
+            }
+        }
         if self.metadata(candidate.id)?.0 != ObjectKind::Tag {
             return Ok(None);
         }
@@ -2005,12 +2035,43 @@ impl Context<'_> {
     }
 
     fn short_name(&self, full: &[u8]) -> Vec<u8> {
-        let listed = |name: &[u8]| {
-            self.names
-                .binary_search_by(|listed| listed.as_ref().cmp(name))
-                .is_ok()
-        };
-        shorten_among(full, listed, self.strict)
+        if !self.names.is_empty() {
+            let listed = |name: &[u8]| {
+                self.names
+                    .binary_search_by(|listed| listed.as_ref().cmp(name))
+                    .is_ok()
+            };
+            shorten_among(full, listed, self.strict)
+        } else if let Some(refs) = self.refs {
+            let include_root = self.include_root;
+            let ns_may_exist = |rule_idx: usize, prefix: &[u8]| -> bool {
+                if prefix.is_empty() || prefix == b"refs/" {
+                    return true;
+                }
+                let mut cache = self.ns_present.get();
+                if let Some(present) = cache[rule_idx] {
+                    return present;
+                }
+                let present = refs.may_have_namespace(prefix);
+                cache[rule_idx] = Some(present);
+                self.ns_present.set(cache);
+                present
+            };
+            let listed = |name: &[u8]| {
+                if !include_root && !name.starts_with(b"refs/") {
+                    return false;
+                }
+                for (idx, &(prefix, _)) in SHORTEN_RULES.iter().enumerate().skip(2) {
+                    if name.starts_with(prefix) && !ns_may_exist(idx, prefix) {
+                        return false;
+                    }
+                }
+                refs.has_ref_name(name)
+            };
+            shorten_among(full, listed, self.strict)
+        } else {
+            shorten_among(full, |_| false, self.strict)
+        }
     }
 
     fn name(&self, full: &[u8], style: Name) -> Vec<u8> {
