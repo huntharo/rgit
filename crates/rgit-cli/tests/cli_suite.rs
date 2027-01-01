@@ -277,6 +277,8 @@ mod wave21_reftable_ref_format;
 mod wave22_24_audit;
 #[path = "cli_suite/wave22_history_dag.rs"]
 mod wave22_history_dag;
+#[path = "cli_suite/wave22_worktree_blame.rs"]
+mod wave22_worktree_blame;
 mod wave26_28_dst_scaling_audit;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log_cli;
