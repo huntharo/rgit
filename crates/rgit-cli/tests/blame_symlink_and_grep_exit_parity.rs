@@ -969,3 +969,455 @@ fn grep_exit_codes_match_git_across_usage_match_and_fatal_errors() -> Result {
 
     Ok(())
 }
+
+/// Differential CLI regression coverage for missing paths, worktree edge cases,
+/// and symlink/traversal safety in `rgit blame` vs black-box C Git.
+#[test]
+fn blame_missing_path_classification_and_safety_match_c_git() -> Result {
+    let missing = "third_party/sqlite/amalgamation/sqlite3.c";
+
+    for (hash, ref_format) in [("sha1", "files"), ("sha256", "reftable")] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(
+            root,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                &format!("--object-format={hash}"),
+                &format!("--ref-format={ref_format}"),
+            ],
+        )?;
+
+        // Unborn HEAD must fail cleanly (not "unsafe repository path").
+        let unborn_git = git_command(root).args(["blame", "--", missing]).output()?;
+        let unborn_rgit = rgit(root, &["blame", "--", missing])?;
+        assert_eq!(unborn_rgit.status.code(), unborn_git.status.code());
+        assert_eq!(unborn_rgit.status.code(), Some(128));
+        assert!(unborn_rgit.stdout.is_empty());
+        assert!(
+            !String::from_utf8_lossy(&unborn_rgit.stderr).contains("unsafe repository path"),
+            "unborn HEAD stderr: {}",
+            String::from_utf8_lossy(&unborn_rgit.stderr)
+        );
+
+        fs::create_dir_all(root.join("sub"))?;
+        fs::write(root.join("a.txt"), b"line 1\n")?;
+        fs::write(root.join("sub/b.txt"), b"sub line\n")?;
+        fs::write(root.join("del_wt.txt"), b"deleted in worktree\n")?;
+        fs::write(root.join("dir_wt.txt"), b"replaced by dir\n")?;
+        fs::write(root.join("rm_cached_clean.txt"), b"rm cached clean\n")?;
+        fs::write(root.join("rm_cached_dirty.txt"), b"rm cached dirty\n")?;
+        fs::write(root.join("rm_both.txt"), b"rm both\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "c1"])?;
+
+        fs::write(root.join("a.txt"), b"line 1\nline 2\n")?;
+        git(root, &["commit", "-qam", "c2"])?;
+
+        fs::write(root.join("staged_only.txt"), b"staged only\n")?;
+        git(root, &["add", "staged_only.txt"])?;
+        fs::write(root.join("untracked.txt"), b"untracked\n")?;
+        fs::remove_file(root.join("del_wt.txt"))?;
+        fs::remove_file(root.join("dir_wt.txt"))?;
+        fs::create_dir(root.join("dir_wt.txt"))?;
+        git(root, &["rm", "--cached", "-q", "rm_cached_clean.txt"])?;
+        git(root, &["rm", "--cached", "-q", "rm_cached_dirty.txt"])?;
+        fs::write(root.join("rm_cached_dirty.txt"), b"dirty worktree\n")?;
+        git(root, &["rm", "-q", "rm_both.txt"])?;
+
+        for with_graph in [false, true] {
+            if with_graph {
+                git(
+                    root,
+                    &["commit-graph", "write", "--reachable", "--changed-paths"],
+                )?;
+            }
+            let label = format!("{hash}/{ref_format} graph={with_graph}");
+
+            // Exact stderr parity for missing worktree/HEAD paths.
+            for args in [
+                vec!["blame", "--", missing],
+                vec!["blame", missing],
+                vec!["blame", "--", "untracked.txt"],
+                vec!["blame", "--", "sub"],
+                vec!["blame", "--", "sub/"],
+                vec!["blame", "--", "a.txt/child"],
+                vec!["blame", "HEAD..HEAD", "--", missing],
+            ] {
+                let expected = git_command(root).args(&args).output()?;
+                let actual = rgit(root, &args)?;
+                assert_eq!(actual.status.code(), Some(128), "{label} {args:?}");
+                assert_eq!(
+                    actual.status.code(),
+                    expected.status.code(),
+                    "{label} {args:?}"
+                );
+                assert!(actual.stdout.is_empty(), "{label} {args:?}");
+                assert_eq!(
+                    String::from_utf8_lossy(&actual.stderr),
+                    String::from_utf8_lossy(&expected.stderr),
+                    "{label} {args:?} stderr mismatch"
+                );
+            }
+
+            // Explicit revision & range missing paths report `no such path '<path>' in <rev>`.
+            for (args, want_rev) in [
+                (vec!["blame", "HEAD", "--", missing], "HEAD"),
+                (vec!["blame", "HEAD~1", "--", missing], "HEAD~1"),
+                (vec!["blame", "HEAD~1..HEAD", "--", missing], "HEAD"),
+                (
+                    vec!["blame", "--reverse", "HEAD~1..HEAD", "--", missing],
+                    "HEAD~1",
+                ),
+            ] {
+                let expected = git_command(root).args(&args).output()?;
+                let actual = rgit(root, &args)?;
+                assert_eq!(actual.status.code(), Some(128), "{label} {args:?}");
+                assert_eq!(actual.status.code(), expected.status.code());
+                assert!(actual.stdout.is_empty());
+                assert_eq!(
+                    String::from_utf8_lossy(&actual.stderr),
+                    format!("fatal: no such path '{missing}' in {want_rev}\n"),
+                    "{label} {args:?} stderr mismatch"
+                );
+            }
+
+            // `--contents -` on missing path reports missing path, on staged_only succeeds.
+            for args in [
+                vec!["blame", "--contents", "-", "--", missing],
+                vec!["blame", "--contents", "-", "HEAD", "--", missing],
+            ] {
+                let mut child = Command::new(env!("CARGO_BIN_EXE_rgit"))
+                    .arg("-C")
+                    .arg(root)
+                    .args(&args)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+                    .env_remove("GIT_CONFIG_COUNT")
+                    .env_remove("GIT_CONFIG_PARAMETERS")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                if let Some(mut pipe) = child.stdin.take() {
+                    pipe.write_all(b"override\n")?;
+                }
+                let actual = child.wait_with_output()?;
+                assert_eq!(actual.status.code(), Some(128), "{label} {args:?}");
+                assert!(actual.stdout.is_empty());
+                assert_eq!(
+                    String::from_utf8_lossy(&actual.stderr),
+                    format!("fatal: no such path '{missing}' in HEAD\n"),
+                    "{label} {args:?}"
+                );
+            }
+            agree_uncommitted(
+                root,
+                &[
+                    "blame",
+                    "--porcelain",
+                    "--contents",
+                    "-",
+                    "--",
+                    "staged_only.txt",
+                ],
+                Some(b"override\n"),
+                &format!("{label} --contents staged_only"),
+            )?;
+
+            // Subdirectory relative missing paths match C Git verbatim.
+            let sub = root.join("sub");
+            for args in [
+                vec!["blame", "--", "missing.txt"],
+                vec!["blame", "--", "../missing.txt"],
+            ] {
+                let expected = git_command(&sub).args(&args).output()?;
+                let actual = rgit(&sub, &args)?;
+                assert_eq!(actual.status.code(), Some(128));
+                assert_eq!(actual.status.code(), expected.status.code());
+                assert!(actual.stdout.is_empty());
+                assert_eq!(
+                    String::from_utf8_lossy(&actual.stderr),
+                    String::from_utf8_lossy(&expected.stderr),
+                    "{label} sub {args:?}"
+                );
+            }
+
+            // Deleted-in-worktree, replaced-by-dir, staged-only, and `rm --cached`.
+            for deleted in ["del_wt.txt", "rm_both.txt"] {
+                let expected = git_command(root).args(["blame", "--", deleted]).output()?;
+                let actual = rgit(root, &["blame", "--", deleted])?;
+                assert_eq!(actual.status.code(), Some(128));
+                assert_eq!(actual.status.code(), expected.status.code());
+                assert_eq!(
+                    String::from_utf8_lossy(&actual.stderr),
+                    String::from_utf8_lossy(&expected.stderr),
+                    "{label} {deleted}"
+                );
+                agree(
+                    root,
+                    &["blame", "--porcelain", "HEAD", "--", deleted],
+                    &label,
+                )?;
+            }
+            let dir_expected = git_command(root)
+                .args(["blame", "--", "dir_wt.txt"])
+                .output()?;
+            let dir_actual = rgit(root, &["blame", "--", "dir_wt.txt"])?;
+            assert_eq!(dir_actual.status.code(), Some(128));
+            assert_eq!(dir_actual.status.code(), dir_expected.status.code());
+            assert!(
+                !String::from_utf8_lossy(&dir_actual.stderr).contains("unsafe repository path"),
+                "{label} dir_wt stderr: {}",
+                String::from_utf8_lossy(&dir_actual.stderr)
+            );
+            agree_uncommitted(
+                root,
+                &["blame", "--porcelain", "--", "staged_only.txt"],
+                None,
+                &format!("{label} staged_only"),
+            )?;
+            agree(
+                root,
+                &["blame", "--porcelain", "--", "rm_cached_clean.txt"],
+                &format!("{label} rm_cached_clean"),
+            )?;
+            agree_uncommitted(
+                root,
+                &["blame", "--porcelain", "--", "rm_cached_dirty.txt"],
+                None,
+                &format!("{label} rm_cached_dirty"),
+            )?;
+
+            // Traversal and `.git` paths stay strictly rejected.
+            for traversal in ["../outside", "/etc/passwd"] {
+                let actual = rgit(root, &["blame", "--", traversal])?;
+                assert_eq!(actual.status.code(), Some(128), "{label} {traversal}");
+                assert!(actual.stdout.is_empty());
+            }
+            let sub_escape = rgit(&sub, &["blame", "--", "../../outside"])?;
+            assert_eq!(sub_escape.status.code(), Some(128));
+            assert!(sub_escape.stdout.is_empty());
+            for dotgit in [".git/config", ".GIT/config", ".git/"] {
+                for args in [
+                    vec!["blame", "--", dotgit],
+                    vec!["blame", "HEAD", "--", dotgit],
+                ] {
+                    let actual = rgit(root, &args)?;
+                    assert_eq!(actual.status.code(), Some(128), "{label} {args:?}");
+                    assert!(actual.stdout.is_empty());
+                    assert!(
+                        String::from_utf8_lossy(&actual.stderr).contains("unsafe repository path"),
+                        "{label} {args:?} must remain unsafe repository path, got: {}",
+                        String::from_utf8_lossy(&actual.stderr)
+                    );
+                }
+            }
+        }
+
+        // Bare repo parity.
+        let bare_dir = tempfile::tempdir()?;
+        git(
+            bare_dir.path(),
+            &["clone", "--bare", "-q", &root.to_string_lossy(), "."],
+        )?;
+        for (args, want_rev) in [
+            (vec!["blame", "--", missing], "HEAD"),
+            (vec!["blame", "HEAD", "--", missing], "HEAD"),
+            (vec!["blame", "HEAD~1", "--", missing], "HEAD~1"),
+        ] {
+            let expected = git_command(bare_dir.path()).args(&args).output()?;
+            let actual = rgit(bare_dir.path(), &args)?;
+            assert_eq!(actual.status.code(), Some(128));
+            assert_eq!(actual.status.code(), expected.status.code());
+            assert!(actual.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&actual.stderr),
+                format!("fatal: no such path '{missing}' in {want_rev}\n")
+            );
+        }
+        agree(
+            bare_dir.path(),
+            &["blame", "--porcelain", "--", "a.txt"],
+            "bare a.txt",
+        )?;
+    }
+
+    // Sparse checkout: skipped tracked path reports Cannot lstat, missing path reports no such path.
+    {
+        let dir = init("sha1")?;
+        let root = dir.path();
+        fs::create_dir_all(root.join("a"))?;
+        fs::create_dir_all(root.join("b"))?;
+        fs::write(root.join("a/f.txt"), b"a\n")?;
+        fs::write(root.join("b/g.txt"), b"b\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "c1"])?;
+        git(root, &["sparse-checkout", "set", "a"])?;
+
+        for path in ["b/g.txt", "b/missing.txt"] {
+            let expected = git_command(root).args(["blame", "--", path]).output()?;
+            let actual = rgit(root, &["blame", "--", path])?;
+            assert_eq!(actual.status.code(), Some(128));
+            assert_eq!(actual.status.code(), expected.status.code());
+            assert_eq!(
+                String::from_utf8_lossy(&actual.stderr),
+                String::from_utf8_lossy(&expected.stderr),
+                "sparse {path}"
+            );
+        }
+        agree(
+            root,
+            &["blame", "--porcelain", "HEAD", "--", "b/g.txt"],
+            "sparse HEAD",
+        )?;
+    }
+
+    // Unix symlink traversal safety: untracked/tracked symlink dirs and parent replacement.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir()?;
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, b"TOP_SECRET_BLAME_ESCAPE\n")?;
+        fs::write(outside.path().join("b.txt"), b"TOP_SECRET_DIR_ESCAPE\n")?;
+
+        let dir = init("sha1")?;
+        let root = dir.path();
+        fs::create_dir_all(root.join("sub"))?;
+        fs::write(root.join("sub/b.txt"), b"tracked sub\n")?;
+        symlink("sub", root.join("tracked_linkdir"))?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "c1"])?;
+
+        symlink(&secret, root.join("untracked_sym"))?;
+        symlink(outside.path(), root.join("escape_dir"))?;
+
+        for path in [
+            "untracked_sym",
+            "escape_dir/secret.txt",
+            "tracked_linkdir/b.txt",
+        ] {
+            let expected = git_command(root).args(["blame", "--", path]).output()?;
+            let actual = rgit(root, &["blame", "--", path])?;
+            assert_eq!(actual.status.code(), Some(128), "symlink {path}");
+            assert_eq!(actual.status.code(), expected.status.code());
+            assert!(actual.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&actual.stderr),
+                String::from_utf8_lossy(&expected.stderr),
+                "symlink {path} stderr"
+            );
+            assert!(!String::from_utf8_lossy(&actual.stdout).contains("TOP_SECRET"));
+            assert!(!String::from_utf8_lossy(&actual.stderr).contains("TOP_SECRET"));
+        }
+
+        // Replacing a tracked parent directory with a symlink outside the repo must fail closed.
+        fs::remove_dir_all(root.join("sub"))?;
+        symlink(outside.path(), root.join("sub"))?;
+        let actual = rgit(root, &["blame", "--", "sub/b.txt"])?;
+        assert_eq!(actual.status.code(), Some(128));
+        assert!(actual.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&actual.stdout).contains("TOP_SECRET"));
+        assert!(!String::from_utf8_lossy(&actual.stderr).contains("TOP_SECRET"));
+    }
+
+    Ok(())
+}
+
+/// Seeded MBT comparing `rgit blame` against black-box C Git across randomized
+/// combinations of tracked, staged, `rm --cached`, deleted, untracked, missing,
+/// directory, and revision queries.
+#[test]
+fn blame_missing_and_edge_path_seeded_mbt_matches_c_git() -> Result {
+    let dir = init("sha1")?;
+    let root = dir.path();
+    fs::create_dir_all(root.join("dir/nested"))?;
+    fs::write(root.join("tracked.txt"), b"l1\nl2\n")?;
+    fs::write(root.join("dir/nested/deep.txt"), b"deep1\n")?;
+    fs::write(root.join("deleted_in_head.txt"), b"gone\n")?;
+    fs::write(root.join("deleted_in_wt.txt"), b"wtgone\n")?;
+    fs::write(root.join("rm_cached.txt"), b"cached\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "c1"])?;
+
+    git(root, &["rm", "-q", "deleted_in_head.txt"])?;
+    fs::write(root.join("tracked.txt"), b"l1\nl2\nl3\n")?;
+    git(root, &["commit", "-qam", "c2"])?;
+
+    fs::remove_file(root.join("deleted_in_wt.txt"))?;
+    git(root, &["rm", "--cached", "-q", "rm_cached.txt"])?;
+    fs::write(root.join("staged_new.txt"), b"new\n")?;
+    git(root, &["add", "staged_new.txt"])?;
+    fs::write(root.join("untracked.txt"), b"untracked\n")?;
+    git(
+        root,
+        &["commit-graph", "write", "--reachable", "--changed-paths"],
+    )?;
+
+    let paths = [
+        "tracked.txt",
+        "dir/nested/deep.txt",
+        "deleted_in_head.txt",
+        "deleted_in_wt.txt",
+        "rm_cached.txt",
+        "staged_new.txt",
+        "untracked.txt",
+        "dir",
+        "dir/",
+        "dir/nested/",
+        "third_party/sqlite/amalgamation/sqlite3.c",
+        "tracked.txt/bogus",
+    ];
+    let revs: [Option<&str>; 5] = [
+        None,
+        Some("HEAD"),
+        Some("HEAD~1"),
+        Some("HEAD~1..HEAD"),
+        Some("HEAD..HEAD"),
+    ];
+
+    let mut rng = SplitMix64(0xB1A3_E001_2027_0101);
+    for step in 0..80usize {
+        let path = paths[rng.below(paths.len())];
+        let rev = revs[rng.below(revs.len())];
+        let use_sep = rng.chance(50);
+        let mut args: Vec<&str> = vec!["blame", "--porcelain"];
+        if let Some(r) = rev {
+            args.push(r);
+        }
+        if use_sep {
+            args.push("--");
+        }
+        args.push(path);
+
+        let expected = git_command(root).args(&args).output()?;
+        let actual = rgit(root, &args)?;
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "step={step} {args:?}\ngit stderr: {}\nrgit stderr: {}",
+            String::from_utf8_lossy(&expected.stderr),
+            String::from_utf8_lossy(&actual.stderr),
+        );
+        if expected.status.success() {
+            assert_eq!(
+                String::from_utf8_lossy(&normalize_uncommitted_porcelain(&actual.stdout)),
+                String::from_utf8_lossy(&normalize_uncommitted_porcelain(&expected.stdout)),
+                "step={step} {args:?} stdout mismatch"
+            );
+        } else {
+            assert!(actual.stdout.is_empty(), "step={step} {args:?}");
+            let rgit_err = String::from_utf8_lossy(&actual.stderr);
+            assert!(
+                !rgit_err.contains("unsafe repository path"),
+                "step={step} {args:?} falsely reported unsafe repository path: {rgit_err}"
+            );
+        }
+    }
+    Ok(())
+}

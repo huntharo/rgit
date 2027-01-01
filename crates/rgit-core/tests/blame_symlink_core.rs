@@ -200,3 +200,245 @@ fn core_blame_contents_propagates_corrupt_index_error() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn core_blame_missing_paths_and_unsafe_paths_are_classified_cleanly() -> Result {
+    let missing = b"third_party/sqlite/amalgamation/sqlite3.c";
+    for (hash, ref_format) in [("sha1", "files"), ("sha256", "reftable")] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(
+            root,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                &format!("--object-format={hash}"),
+                &format!("--ref-format={ref_format}"),
+            ],
+        )?;
+        fs::create_dir_all(root.join("sub"))?;
+        fs::write(root.join("a.txt"), b"v1\n")?;
+        fs::write(root.join("sub/b.txt"), b"b1\n")?;
+        fs::write(root.join("del_wt.txt"), b"del\n")?;
+        fs::write(root.join("dir_wt.txt"), b"dir\n")?;
+        fs::write(root.join("rm_cached_clean.txt"), b"cached_clean\n")?;
+        fs::write(root.join("rm_cached_dirty.txt"), b"cached_dirty\n")?;
+        fs::write(root.join("rm_both.txt"), b"rm_both\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "c1"])?;
+
+        fs::write(root.join("a.txt"), b"v2\n")?;
+        git(root, &["commit", "-qam", "c2"])?;
+
+        fs::write(root.join("untracked.txt"), b"untracked\n")?;
+        fs::remove_file(root.join("del_wt.txt"))?;
+        fs::remove_file(root.join("dir_wt.txt"))?;
+        fs::create_dir(root.join("dir_wt.txt"))?;
+        git(root, &["rm", "--cached", "-q", "rm_cached_clean.txt"])?;
+        git(root, &["rm", "--cached", "-q", "rm_cached_dirty.txt"])?;
+        fs::write(root.join("rm_cached_dirty.txt"), b"dirty_now\n")?;
+        git(root, &["rm", "-q", "rm_both.txt"])?;
+
+        let repo = Repository::discover_history(root)?;
+
+        // Missing paths report Error::MissingPath with exact C Git prose, never InvalidPath.
+        type MissingCase<'a> = (Option<&'a [u8]>, &'a [u8], BlameOptions, &'a [u8]);
+        let cases: Vec<MissingCase<'_>> = vec![
+            (None, missing, BlameOptions::default(), b"HEAD"),
+            (Some(b"HEAD"), missing, BlameOptions::default(), b"HEAD"),
+            (Some(b"HEAD~1"), missing, BlameOptions::default(), b"HEAD~1"),
+            (
+                Some(b"HEAD~1..HEAD"),
+                missing,
+                BlameOptions::default(),
+                b"HEAD",
+            ),
+            (
+                Some(b"HEAD~1..HEAD"),
+                missing,
+                BlameOptions {
+                    reverse: true,
+                    ..BlameOptions::default()
+                },
+                b"HEAD~1",
+            ),
+            (
+                None,
+                missing,
+                BlameOptions {
+                    contents: Some(Contents {
+                        data: b"x\n".to_vec(),
+                        label: b"standard input".to_vec(),
+                    }),
+                    ..BlameOptions::default()
+                },
+                b"HEAD",
+            ),
+            (None, b"untracked.txt", BlameOptions::default(), b"HEAD"),
+            (None, b"sub", BlameOptions::default(), b"HEAD"),
+            (None, b"sub/", BlameOptions::default(), b"HEAD"),
+            (Some(b"HEAD"), b"sub/", BlameOptions::default(), b"HEAD"),
+        ];
+        for (rev, path, opts, want_rev) in cases {
+            let err = repo
+                .blame_with_options(rev.map(BStr::new), path, &opts)
+                .err()
+                .ok_or("expected missing-path error")?;
+            assert!(
+                matches!(
+                    &err,
+                    Error::MissingPath {
+                        path: got_path,
+                        revision: got_rev,
+                    } if got_path.as_slice() == path && got_rev.as_slice() == want_rev
+                ),
+                "unexpected error for {hash}/{ref_format} rev={:?} path={}: {err:?}",
+                rev.map(BStr::new),
+                BStr::new(path),
+            );
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "no such path '{}' in {}",
+                    BStr::new(path),
+                    BStr::new(want_rev)
+                )
+            );
+        }
+
+        // Deleted worktree files report MissingWorktreePath, not InvalidPath.
+        for deleted in [b"del_wt.txt".as_slice(), b"rm_both.txt".as_slice()] {
+            let err = repo
+                .blame(None, deleted, None)
+                .err()
+                .ok_or("expected missing worktree error")?;
+            assert!(
+                matches!(&err, Error::MissingWorktreePath(p) if p.as_slice() == deleted),
+                "unexpected error for {}: {err:?}",
+                BStr::new(deleted)
+            );
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "Cannot lstat '{}': No such file or directory",
+                    BStr::new(deleted)
+                )
+            );
+        }
+
+        // Tracked file replaced by directory reports UnsupportedCapability, not InvalidPath.
+        let dir_err = repo
+            .blame(None, b"dir_wt.txt", None)
+            .err()
+            .ok_or("expected unsupported file type error")?;
+        assert!(
+            matches!(dir_err, Error::UnsupportedCapability(_)),
+            "unexpected error for dir_wt.txt: {dir_err:?}"
+        );
+
+        // `git rm --cached` files still on disk blame cleanly against HEAD.
+        let clean = repo.blame(None, b"rm_cached_clean.txt", None)?;
+        assert_eq!(clean.lines.len(), 1);
+        assert!(clean.origins[clean.lines[0].origin].commit.is_some());
+        let dirty = repo.blame(None, b"rm_cached_dirty.txt", None)?;
+        assert_eq!(dirty.lines.len(), 1);
+        assert!(dirty.origins[dirty.lines[0].origin].commit.is_none());
+        assert_eq!(dirty.lines[0].text, b"dirty_now\n");
+
+        // Unsafe / traversal / .git paths ALWAYS fail with Error::InvalidPath.
+        for bad in [
+            b"../outside".as_slice(),
+            b"sub/../../outside".as_slice(),
+            b"a/../b".as_slice(),
+            b".git/config".as_slice(),
+            b".GIT/config".as_slice(),
+            b"sub/.git/config".as_slice(),
+            b".git/".as_slice(),
+            b"a\0b".as_slice(),
+            b"".as_slice(),
+            b".".as_slice(),
+            b"..".as_slice(),
+            b"sub//a".as_slice(),
+        ] {
+            for rev in [None, Some(BStr::new(b"HEAD"))] {
+                let err = repo
+                    .blame(rev, bad, None)
+                    .err()
+                    .ok_or("expected InvalidPath")?;
+                assert!(
+                    matches!(err, Error::InvalidPath(_)),
+                    "unsafe path {:?} (rev={rev:?}) must fail with InvalidPath, got {err:?}",
+                    BStr::new(bad),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn core_blame_missing_path_scales_independently_of_history_depth() -> Result {
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+
+    let missing = b"third_party/sqlite/amalgamation/sqlite3.c";
+    for depth in [16usize, 32, 64] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        let mut stream = String::new();
+        for i in 0..depth {
+            let parent = if i == 0 {
+                String::new()
+            } else {
+                format!("from :{i}\n")
+            };
+            stream.push_str(&format!(
+                "commit refs/heads/main\nmark :{}\n\
+                 author A <a@x.invalid> {} +0000\n\
+                 committer C <c@x.invalid> {} +0000\n\
+                 data 2\nc1\n{parent}\
+                 M 100644 inline third_party/other/f.txt\ndata 2\nx\n\n",
+                i + 1,
+                1_700_000_000 + i * 60,
+                1_700_000_000 + i * 60,
+            ));
+        }
+        fast_import(root, stream.as_bytes())?;
+        git(root, &["checkout", "-f", "-q", "main"])?;
+        git(
+            root,
+            &["commit-graph", "write", "--reachable", "--changed-paths"],
+        )?;
+        // Corrupt the commit-graph file (mode 0444 from C Git): missing-path
+        // lookup must fail fast from index/HEAD tree without opening or
+        // verifying the commit-graph.
+        let graph = root.join(".git/objects/info/commit-graph");
+        fs::remove_file(&graph)?;
+        fs::write(&graph, b"BROKEN")?;
+
+        let repo = Repository::discover_history(root)?;
+        for rev in [None, Some(BStr::new(b"HEAD"))] {
+            reset_hotpath_counters();
+            let err = repo
+                .blame(rev, missing, None)
+                .err()
+                .ok_or("expected missing-path error")?;
+            let work = hotpath_counters();
+            assert!(
+                matches!(
+                    &err,
+                    Error::MissingPath { path, revision }
+                        if path == missing && revision == b"HEAD"
+                ),
+                "depth={depth} rev={rev:?}: {err:?}"
+            );
+            assert!(
+                work.odb_commit_reads <= 1 && work.odb_tree_reads <= 2 && work.odb_blob_reads == 0,
+                "depth={depth} rev={rev:?} should do O(path depth) work, got {work:?}"
+            );
+        }
+    }
+    Ok(())
+}

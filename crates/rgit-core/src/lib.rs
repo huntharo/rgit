@@ -267,6 +267,13 @@ pub enum Error {
     OctopusConflict,
     UnsupportedCapability(&'static str),
     MissingDiffPath(Vec<u8>),
+    /// A requested path was not found in the given revision (or `HEAD`).
+    MissingPath {
+        path: Vec<u8>,
+        revision: Vec<u8>,
+    },
+    /// A tracked path could not be stat'd in the working tree.
+    MissingWorktreePath(Vec<u8>),
     InvalidPath(Vec<u8>),
     MultipleConfigValues(Vec<u8>),
     /// Another writer holds this lock file; nothing was changed.
@@ -318,6 +325,21 @@ impl std::fmt::Display for Error {
             Self::UnsupportedCapability(feature) => write!(f, "unsupported capability: {feature}"),
             Self::MissingDiffPath(path) => {
                 write!(f, "No such path '{}' in the diff", BStr::new(path))
+            }
+            Self::MissingPath { path, revision } => {
+                write!(
+                    f,
+                    "no such path '{}' in {}",
+                    BStr::new(path),
+                    BStr::new(revision)
+                )
+            }
+            Self::MissingWorktreePath(path) => {
+                write!(
+                    f,
+                    "Cannot lstat '{}': No such file or directory",
+                    BStr::new(path)
+                )
             }
             Self::MultipleConfigValues(key) => write!(f, "{} has multiple values", BStr::new(key)),
             Self::InvalidPath(path) => write!(f, "unsafe repository path: {:?}", BStr::new(path)),
