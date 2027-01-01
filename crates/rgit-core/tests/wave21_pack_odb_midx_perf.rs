@@ -89,6 +89,60 @@ fn configured_header_batches_bound_pack_and_index_bytes() -> Result {
     Ok(())
 }
 
+#[test]
+fn sparse_ref_headers_do_not_shrink_payload_windows() -> Result {
+    use rgit_core::ref_format::{Format, RefQuery, RefSource};
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-q"])?;
+    // Uncompressed, independent blobs keep the mean gap above 64 KiB.
+    for i in 1..=16 {
+        fs::write(root.join("blob"), vec![b'a' + i; 128 * 1024])?;
+        let oid = git(root, &["hash-object", "-w", "blob"])?;
+        let oid = std::str::from_utf8(&oid.stdout)?.trim();
+        git(root, &["update-ref", &format!("refs/tags/b{i:02}"), oid])?;
+    }
+    git(
+        root,
+        &["-c", "pack.compression=0", "repack", "-adqf", "--window=0"],
+    )?;
+    let expected = git(root, &["for-each-ref", "--format=%(objectsize) %(raw)"])?;
+    let repo = Repository::discover(root)?;
+    reset_odb_perf_counters();
+    let rows = repo.ref_rows(&RefQuery {
+        source: RefSource::All,
+        patterns: &[],
+        include_root: false,
+        exclude: &[],
+        start_after: None,
+        quote: None,
+        merged: &[],
+        no_merged: &[],
+        contains: &[],
+        no_contains: &[],
+        points_at: &[],
+        ignore_case: false,
+        sort: &[],
+        count: None,
+        format: &Format::parse("%(objectsize) %(raw)")?,
+        config_directory: None,
+        config_overrides: &[],
+    })?;
+    let work = odb_perf_counters();
+    assert_eq!(rows.len(), 16);
+    assert!(
+        rows.join(&b'\n')
+            == expected
+                .stdout
+                .strip_suffix(b"\n")
+                .ok_or("missing newline")?
+    );
+    assert_eq!(work.direct_header_bytes, 16 * 512, "{work:?}");
+    assert!((1..=16 * 5).contains(&work.pack_window_fills), "{work:?}");
+    Ok(())
+}
+
 // One stored deflate block. Keep the large fixture cheap to construct, and
 // let Git independently index every byte (including the Adler checksum).
 fn stored(pack: &mut Vec<u8>, data: &[u8]) {

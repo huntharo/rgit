@@ -2262,7 +2262,9 @@ impl Pack {
             8192..65536 => (8192, 64),
             _ => {
                 self.windows.header_reads = HeaderReads::Direct;
-                (512, 4)
+                // Direct headers use a private prefix buffer. Preserve
+                // the payload cache for later raw or peeled fields.
+                return;
             }
         };
         if self.windows.window_size != size {
