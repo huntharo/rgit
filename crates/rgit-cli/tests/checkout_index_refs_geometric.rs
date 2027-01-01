@@ -1085,12 +1085,16 @@ fn crashed_writers_leave_their_locks_and_fresh_processes_can_recover() -> Result
             .success()
     );
     assert_eq!(fs::read(&lock)?, held);
+    assert!(!root.join(".git/HEAD.lock").exists());
     for name in [
         ".git/HEAD.lock",
         ".git/packed-refs.lock",
         ".git/refs/heads/crashed.lock",
     ] {
-        fs::remove_file(root.join(name))?;
+        let path = root.join(name);
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
     }
     success(stream(native(root), &args, input.as_bytes())?)?;
 
