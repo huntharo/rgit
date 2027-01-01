@@ -1582,15 +1582,24 @@ impl QueryWalk {
     }
 
     fn boundary_time(&mut self, id: ObjectId, order: Order) -> Result<i64, Error> {
-        if order == Order::AuthorDate {
-            self.author_time(id)
-        } else if let Some(node) = self.nodes.get(&id) {
-            Ok(node.time)
-        } else if let Some(pos) = self.graph.position(id.oid()) {
-            Ok(self.graph.time(pos))
-        } else {
-            Ok(0)
+        if order == Order::Date {
+            if let Some(node) = self.nodes.get(&id) {
+                return Ok(node.time);
+            }
+            if let Some(pos) = self.graph.position(id.oid()) {
+                return Ok(self.graph.time(pos));
+            }
         }
+        if self.missing != MissingAction::Error && !self.present(id)? {
+            return Ok(0);
+        }
+        let (_, data) = self.objects.read(id)?;
+        let commit = Commit::parse(&data, self.hash)?;
+        Ok(if order == Order::AuthorDate {
+            commit.author.seconds
+        } else {
+            commit.committer.seconds
+        })
     }
 
     fn author_time(&mut self, id: ObjectId) -> Result<i64, Error> {

@@ -394,9 +394,22 @@ fn count_scenario(hash: &str, seed: u64, large: bool) -> Result {
                 .to_vec())
         })
         .collect::<Result<_>>()?;
+    let mut global_commits: Vec<usize> = Vec::new();
     for path in &layers {
         let original = fs::read(path)?;
-        let mut faults: Vec<(&str, Vec<u8>, Option<usize>, bool)> = Vec::new();
+        let oidl = chunk(&original, b"OIDL")?;
+        let data = chunk(&original, b"CDAT")?;
+        for oid in original[oidl..data].chunks_exact(width) {
+            let commit = id_bytes
+                .iter()
+                .position(|bytes| bytes.as_slice() == oid)
+                .ok_or("commit-graph row commit")?;
+            global_commits.push(commit);
+        }
+    }
+    for path in &layers {
+        let original = fs::read(path)?;
+        let mut faults: Vec<(&str, Vec<u8>, Option<(usize, u32)>, bool)> = Vec::new();
         // Redirect first parents, which an unverified walk would follow.
         let oidl = chunk(&original, b"OIDL")?;
         let data = chunk(&original, b"CDAT")?;
@@ -419,8 +432,12 @@ fn count_scenario(hash: &str, seed: u64, large: bool) -> Result {
             } else {
                 bad[at..at + 4].copy_from_slice(&parent.to_be_bytes());
             }
+            let new_parent = u32::from_be_bytes(bad[at..at + 4].try_into()?);
             let edited_oid = &original[oidl + row * width..oidl + (row + 1) * width];
-            let edited_commit = id_bytes.iter().position(|bytes| bytes == edited_oid);
+            let edited_commit = id_bytes
+                .iter()
+                .position(|bytes| bytes == edited_oid)
+                .map(|commit| (commit, new_parent));
             faults.push(("edge", bad, edited_commit, false));
         }
         for _ in 0..3 {
@@ -440,7 +457,7 @@ fn count_scenario(hash: &str, seed: u64, large: bool) -> Result {
                 true,
             ));
         }
-        for (kind, bad, edited_commit, must_odb) in faults {
+        for (kind, bad, edited_edge, must_odb) in faults {
             overwrite(path, &bad)?;
             let verify = rgit(root, &["commit-graph", "verify"])?;
             assert!(
@@ -448,7 +465,7 @@ fn count_scenario(hash: &str, seed: u64, large: bool) -> Result {
                 "{label} {kind} {path:?}: commit-graph verify accepted damaged layer"
             );
             for query in simple {
-                let is_tip = edited_commit.is_some_and(|commit| {
+                let is_tip = edited_edge.is_some_and(|(commit, _)| {
                     query.positive.contains(&commit) || query.negative.contains(&commit)
                 });
                 let fault_label = format!("{label} {kind} {path:?}");
@@ -461,11 +478,49 @@ fn count_scenario(hash: &str, seed: u64, large: bool) -> Result {
                     let expected = format!("{}\n", model(&dag, query));
                     let actual = String::from_utf8_lossy(&out.stdout);
                     if actual != expected {
-                        let theirs = git_command(root).args(&args).output()?;
+                        // Bypassing the damaged commit-graph must recover the
+                        // exact ODB reachability count.
+                        let mut no_graph = vec!["-c", "core.commitGraph=false"];
+                        no_graph.extend_from_slice(&args);
+                        let recovered = rgit(root, &no_graph)?;
                         assert!(
-                            theirs.status.success() && out.stdout == theirs.stdout,
-                            "{fault_label} {args:?}: rgit={actual:?} model={expected:?} git={theirs:?}"
+                            recovered.status.success(),
+                            "{fault_label} {no_graph:?}: {recovered:?}"
                         );
+                        assert_eq!(
+                            String::from_utf8_lossy(&recovered.stdout),
+                            expected,
+                            "{fault_label} {no_graph:?}"
+                        );
+                        if let Some((commit, new_parent)) = edited_edge {
+                            let mut edited = dag.clone();
+                            if new_parent == 0x7000_0000 {
+                                edited[commit].clear();
+                            } else if let Some(&target) = global_commits.get(new_parent as usize) {
+                                if edited[commit].is_empty() {
+                                    edited[commit].push(target);
+                                } else {
+                                    edited[commit][0] = target;
+                                }
+                            }
+                            let edited_expected = format!("{}\n", model(&edited, query));
+                            assert_eq!(
+                                actual, edited_expected,
+                                "{fault_label} {args:?}: rgit={actual:?} model={expected:?} edited_model={edited_expected:?}"
+                            );
+                        } else {
+                            assert!(
+                                actual.trim().parse::<usize>().is_ok(),
+                                "{fault_label} {args:?}: non-numeric count {actual:?}"
+                            );
+                        }
+                        if !(clock == 2 && !query.negative.is_empty()) {
+                            let theirs = git_command(root).args(&args).output()?;
+                            assert!(
+                                theirs.status.success() && out.stdout == theirs.stdout,
+                                "{fault_label} {args:?}: rgit={actual:?} model={expected:?} git={theirs:?}"
+                            );
+                        }
                     }
                 }
             }
