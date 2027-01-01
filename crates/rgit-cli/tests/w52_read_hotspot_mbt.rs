@@ -542,6 +542,303 @@ fn seeded_orders_with_several_tips_match_git() -> Result {
     report.finish()
 }
 
+/// Regression for SHA-1 seed 10 (`log --simplify-merges --boundary`) and
+/// unified boundary ordering across default, `--topo-order`, `--simplify-merges`,
+/// `--date-order`, and `--author-date-order` (with skewed dates and `-n`).
+#[test]
+fn boundary_order_matches_git_across_simplify_merges_and_sort_modes() -> Result {
+    let mut report = Report::default();
+    order_scenario(&mut report, "sha1", 10)?;
+    report.finish()?;
+
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        let stream = "\
+commit refs/heads/main
+mark :1
+author A <a@x.invalid> 900 +0000
+committer C <c@x.invalid> 100 +0000
+data 2
+b0
+
+commit refs/heads/main
+mark :2
+author A <a@x.invalid> 100 +0000
+committer C <c@x.invalid> 500 +0000
+data 2
+b1
+from :1
+
+commit refs/heads/main
+mark :3
+author A <a@x.invalid> 800 +0000
+committer C <c@x.invalid> 300 +0000
+data 2
+b2
+from :1
+
+commit refs/heads/main
+mark :4
+author A <a@x.invalid> 700 +0000
+committer C <c@x.invalid> 200 +0000
+data 2
+b3
+from :2
+
+commit refs/heads/main
+mark :5
+author A <a@x.invalid> 200 +0000
+committer C <c@x.invalid> 400 +0000
+data 2
+b4
+from :3
+
+commit refs/heads/e0
+mark :6
+author A <a@x.invalid> 600 +0000
+committer C <c@x.invalid> 600 +0000
+data 2
+e0
+from :4
+merge :5
+
+commit refs/heads/main
+mark :7
+author A <a@x.invalid> 700 +0000
+committer C <c@x.invalid> 700 +0000
+data 2
+s1
+from :3
+
+commit refs/heads/main
+mark :8
+author A <a@x.invalid> 710 +0000
+committer C <c@x.invalid> 710 +0000
+data 2
+s2
+from :2
+
+commit refs/heads/main
+mark :9
+author A <a@x.invalid> 720 +0000
+committer C <c@x.invalid> 720 +0000
+data 2
+s3
+from :7
+merge :4
+
+commit refs/heads/main
+mark :10
+author A <a@x.invalid> 730 +0000
+committer C <c@x.invalid> 730 +0000
+data 2
+s4
+from :8
+merge :5
+
+commit refs/heads/main
+mark :11
+author A <a@x.invalid> 800 +0000
+committer C <c@x.invalid> 800 +0000
+data 2
+s5
+from :9
+merge :10
+";
+        import(root, stream.as_bytes())?;
+        for graph in [false, true] {
+            if graph {
+                git(root, &["commit-graph", "write", "--reachable"])?;
+            }
+            for cmd in ["log", "rev-list"] {
+                for extra in [
+                    &[][..],
+                    &["--topo-order"],
+                    &["--date-order"],
+                    &["--author-date-order"],
+                    &["--simplify-merges"],
+                    &["--simplify-merges", "--date-order"],
+                    &["--simplify-merges", "--author-date-order"],
+                    &["-n", "2"],
+                    &["-n", "2", "--topo-order"],
+                    &["-n", "2", "--date-order"],
+                    &["-n", "2", "--author-date-order"],
+                    &["-n", "2", "--simplify-merges"],
+                    &["-n", "3"],
+                    &["-n", "3", "--topo-order"],
+                    &["-n", "3", "--date-order"],
+                    &["-n", "3", "--author-date-order"],
+                    &["-n", "3", "--simplify-merges"],
+                ] {
+                    let mut args = vec![cmd, "--boundary"];
+                    if cmd == "log" {
+                        args.push("--format=%h %p %s");
+                    }
+                    args.extend_from_slice(extra);
+                    args.push("e0..main");
+                    agree(root, &args, &format!("boundary hash={hash} graph={graph}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Regression for `QueryWalk::boundary_time`:
+/// 1. `--date-order --boundary` on unopened boundary commits (`--first-parent`,
+///    `--no-walk`) must give identical ordering with and without a commit-graph.
+/// 2. `--author-date-order --boundary --missing=...` must honor `--missing`
+///    instead of failing on a missing boundary commit object.
+#[test]
+fn boundary_time_matches_across_graph_odb_and_missing_commits() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        // s2 (discovered first from m2) has a newer committer date than s1
+        // (discovered second from m1), while s1 has a newer author date than s2.
+        let stream = "\
+commit refs/heads/main
+mark :1
+author A <a@x.invalid> 100 +0000
+committer C <c@x.invalid> 100 +0000
+data 2
+c0
+
+commit refs/heads/s1
+mark :2
+author A <a@x.invalid> 250 +0000
+committer C <c@x.invalid> 150 +0000
+data 2
+s1
+from :1
+
+commit refs/heads/s2
+mark :3
+author A <a@x.invalid> 150 +0000
+committer C <c@x.invalid> 250 +0000
+data 2
+s2
+from :1
+
+commit refs/heads/main
+mark :4
+author A <a@x.invalid> 300 +0000
+committer C <c@x.invalid> 300 +0000
+data 2
+m1
+from :1
+merge :2
+
+commit refs/heads/main
+mark :5
+author A <a@x.invalid> 400 +0000
+committer C <c@x.invalid> 400 +0000
+data 2
+m2
+from :4
+merge :3
+";
+        let ids = import(root, stream.as_bytes())?;
+        let queries: [&[&str]; 4] = [
+            &[
+                "rev-list",
+                "--boundary",
+                "--date-order",
+                "--first-parent",
+                "main",
+            ],
+            &[
+                "rev-list",
+                "--boundary",
+                "--author-date-order",
+                "--first-parent",
+                "main",
+            ],
+            &[
+                "rev-list",
+                "--boundary",
+                "--date-order",
+                "--no-walk",
+                "main",
+                "main~1",
+            ],
+            &[
+                "rev-list",
+                "--boundary",
+                "--author-date-order",
+                "--no-walk",
+                "main",
+                "main~1",
+            ],
+        ];
+        let mut without_graph = Vec::new();
+        for args in queries {
+            let out = rgit(root, args)?;
+            assert!(out.status.success(), "{hash} odb {args:?}: {out:?}");
+            without_graph.push(out.stdout);
+        }
+        git(root, &["commit-graph", "write", "--reachable"])?;
+        for (args, expected) in queries.into_iter().zip(&without_graph) {
+            let out = rgit(root, args)?;
+            assert!(out.status.success(), "{hash} graph {args:?}: {out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(expected),
+                "{hash} graph vs odb mismatch for {args:?}"
+            );
+        }
+        // Under `--first-parent --date-order --boundary`, s2 (t=250) must precede
+        // s1 (t=150) on both ODB and commit-graph paths.
+        let fp_date = String::from_utf8_lossy(&without_graph[0]);
+        let s1_pos = fp_date.find(&ids[1]).ok_or("missing s1 boundary")?;
+        let s2_pos = fp_date.find(&ids[2]).ok_or("missing s2 boundary")?;
+        assert!(s2_pos < s1_pos, "{hash} expected s2 before s1: {fp_date}");
+
+        // Delete loose object for s2 (unpack first so s2 is loose) and verify
+        // `--author-date-order --boundary --missing=...` succeeds instead of
+        // failing with MissingObject.
+        let dir_missing = init(hash)?;
+        let root_missing = dir_missing.path();
+        let ids_missing = import(root_missing, stream.as_bytes())?;
+        // Unpack so we can remove s2 cleanly.
+        let pack_dir = root_missing.join(".git/objects/pack");
+        for entry in fs::read_dir(&pack_dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "pack") {
+                let pack = fs::read(&path)?;
+                fs::remove_file(&path)?;
+                let idx = path.with_extension("idx");
+                if idx.exists() {
+                    fs::remove_file(idx)?;
+                }
+                let mut child = git_command(root_missing)
+                    .arg("unpack-objects")
+                    .arg("-q")
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()?;
+                child.stdin.take().ok_or("unpack stdin")?.write_all(&pack)?;
+                assert!(child.wait()?.success());
+            }
+        }
+        let s2_id = &ids_missing[2];
+        fs::remove_file(
+            root_missing
+                .join(".git/objects")
+                .join(&s2_id[..2])
+                .join(&s2_id[2..]),
+        )?;
+        for missing_mode in ["--missing=allow-any", "--missing=print"] {
+            for order in ["--author-date-order", "--date-order"] {
+                let args = ["rev-list", "--boundary", order, missing_mode, "main"];
+                let out = rgit(root_missing, &args)?;
+                assert!(out.status.success(), "{hash} {args:?}: {out:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ref_scenario(report: &mut Report, hash: &str, storage: &str, seed: u64) -> Result {
     let mut rng = SplitMix64(seed ^ 0x5052_0988_4ef5_0003);
     let dir = tempfile::tempdir()?;

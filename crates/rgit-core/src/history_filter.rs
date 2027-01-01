@@ -1320,10 +1320,17 @@ struct Node {
 
 type LogTip = (ObjectId, Vec<u8>);
 
-/// Boundary commits in the order Git lists them after a walk it did not
-/// sort: the one found last comes first, and each follows the boundary
-/// commits that are its children, even when dates are skewed.
-fn boundary_order(found: Vec<ObjectId>, nodes: &IdMap<Node>) -> Result<Vec<ObjectId>, Error> {
+/// Boundary commits in the order Git lists them: child before parent within
+/// the boundary, even when dates are skewed. Default and topological walks
+/// emit the most recently discovered ready boundary first (LIFO); date and
+/// author-date walks pick the newest ready boundary by the requested timestamp,
+/// breaking ties in reverse discovery order.
+fn boundary_order(
+    found: Vec<ObjectId>,
+    nodes: &IdMap<Node>,
+    order: crate::rev_list::Order,
+    priority: impl Fn(ObjectId) -> Result<i64, Error>,
+) -> Result<Vec<ObjectId>, Error> {
     let members: HashSet<_> = found.iter().copied().collect();
     let parents = |id: &ObjectId| nodes.get(id).map_or(&[][..], |node| &node.parents);
     let mut children = HashMap::<ObjectId, usize>::new();
@@ -1334,22 +1341,46 @@ fn boundary_order(found: Vec<ObjectId>, nodes: &IdMap<Node>) -> Result<Vec<Objec
     }
     let mut pending = found;
     pending.retain(|id| !children.contains_key(id));
-    let mut order = Vec::new();
-    while let Some(id) = pending.pop() {
-        order.push(id);
-        for parent in parents(&id) {
-            if let Some(waiting) = children.get_mut(parent) {
-                *waiting -= 1;
-                if *waiting == 0 {
-                    pending.push(*parent);
+    let mut listed = Vec::with_capacity(members.len());
+    match order {
+        crate::rev_list::Order::Default | crate::rev_list::Order::Topo => {
+            while let Some(id) = pending.pop() {
+                listed.push(id);
+                for parent in parents(&id) {
+                    if let Some(waiting) = children.get_mut(parent) {
+                        *waiting -= 1;
+                        if *waiting == 0 {
+                            pending.push(*parent);
+                        }
+                    }
+                }
+            }
+        }
+        crate::rev_list::Order::Date | crate::rev_list::Order::AuthorDate => {
+            let mut serial = 0usize;
+            let mut ready = BinaryHeap::new();
+            for id in pending.into_iter().rev() {
+                ready.push((priority(id)?, Reverse(serial), id));
+                serial += 1;
+            }
+            while let Some((_, _, id)) = ready.pop() {
+                listed.push(id);
+                for parent in parents(&id) {
+                    if let Some(waiting) = children.get_mut(parent) {
+                        *waiting -= 1;
+                        if *waiting == 0 {
+                            ready.push((priority(*parent)?, Reverse(serial), *parent));
+                            serial += 1;
+                        }
+                    }
                 }
             }
         }
     }
-    if order.len() != members.len() {
+    if listed.len() != members.len() {
         return Err(Error::GraphCycle);
     }
-    Ok(order)
+    Ok(listed)
 }
 
 /// Whether `--skip` lets the next selected commit through. Git counts skipped
@@ -2164,28 +2195,15 @@ impl Repository {
             let shown: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
             let mut seen = HashSet::new();
             let mut found = Vec::new();
-            let mut uninteresting = Vec::new();
-            let mut interesting = Vec::new();
             for entry in &entries {
                 for parent in &nodes[&entry.id].parents {
                     if shown.contains(parent) || !seen.insert(*parent) {
                         continue;
                     }
                     found.push(*parent);
-                    if excluded.contains(parent) {
-                        uninteresting.push(*parent);
-                    } else {
-                        interesting.push(*parent);
-                    }
                 }
             }
-            let listed = if walk.order == Order::Default && !topo {
-                boundary_order(found, &nodes)?
-            } else {
-                uninteresting.sort_by_key(|id| Reverse(nodes[id].time));
-                interesting.reverse();
-                uninteresting.into_iter().chain(interesting).collect()
-            };
+            let listed = boundary_order(found, &nodes, walk.order, priority)?;
             for id in listed {
                 let node = nodes
                     .get(&id)
