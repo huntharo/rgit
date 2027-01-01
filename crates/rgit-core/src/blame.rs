@@ -1,6 +1,5 @@
 //! Attribute lines by carrying matching spans back through their commit parents.
 
-#[cfg(any(unix, test))]
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::sync::mpsc;
@@ -178,6 +177,9 @@ const MAX_BATCH: usize = 16 * 1024;
 /// Upper bound on prefetched raw blob bytes buffered in the background pipeline.
 #[cfg(any(unix, test))]
 const MAX_PREFETCH_BYTES: usize = 32 * 1024 * 1024;
+/// Upper bound on raw candidate blob bytes retained across `-C` copy detection
+/// rounds and adjacent commits.
+const MAX_COPY_BLOB_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum FileKind {
@@ -246,6 +248,18 @@ struct LineKeys {
     counts: Vec<[u32; 2]>,
     /// Bytes held by the versions that are still in memory.
     live: Arc<AtomicUsize>,
+    /// Reusable buffer for `-w` whitespace stripping without per-line heap allocs.
+    strip_buf: Vec<u8>,
+}
+
+#[inline]
+fn strip_whitespace_into(line: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    for &byte in line {
+        if !crate::diff_options::is_space(byte) {
+            out.push(byte);
+        }
+    }
 }
 
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
@@ -373,17 +387,16 @@ impl LineKeys {
     }
 
     fn key(&mut self, line: &[u8]) -> u32 {
-        let stripped: Vec<u8>;
-        let line = if self.whitespace {
-            stripped = line
-                .iter()
-                .copied()
-                .filter(|&byte| !crate::diff_options::is_space(byte))
-                .collect();
-            &stripped
-        } else {
-            line
-        };
+        if self.whitespace {
+            strip_whitespace_into(line, &mut self.strip_buf);
+            if let Some(&key) = self.ids.get(self.strip_buf.as_slice()) {
+                return key;
+            }
+            let key = self.ids.len() as u32;
+            self.ids.insert(self.strip_buf.clone(), key);
+            self.counts.push([0; 2]);
+            return key;
+        }
         if let Some(&key) = self.ids.get(line) {
             return key;
         }
@@ -493,6 +506,152 @@ struct Walk<'a> {
     marks: Vec<u8>,
     first: usize,
     block_work: usize,
+}
+
+/// Whether `claims` contains at least one contiguous run with alphanumeric
+/// score `>= threshold`. Avoids expensive tree scans (`copy_sources`) and
+/// move/copy setup when no remaining run can possibly qualify.
+fn has_viable_run(file: &File, claims: &mut [Claim], threshold: usize) -> bool {
+    if claims.is_empty() {
+        return false;
+    }
+    if threshold == 0 {
+        return true;
+    }
+    claims.sort_unstable_by_key(|claim| claim.destination);
+    let mut run_score = 0usize;
+    for i in 0..claims.len() {
+        if i > 0 && !claims[i].follows(claims[i - 1]) {
+            run_score = 0;
+        }
+        let line = file.line(claims[i].line as usize);
+        run_score += line.iter().filter(|b| b.is_ascii_alphanumeric()).count();
+        if run_score >= threshold {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bounded FIFO cache of raw candidate blob bytes retained across `-C` copy
+/// rounds and adjacent commits so repeated blobs are not re-inflated.
+#[derive(Default)]
+struct CopyBlobCache {
+    map: IdMap<Arc<[u8]>>,
+    order: VecDeque<ObjectId>,
+    bytes: usize,
+}
+
+impl CopyBlobCache {
+    fn get(&self, id: &ObjectId) -> Option<&Arc<[u8]>> {
+        self.map.get(id)
+    }
+
+    fn insert(&mut self, id: ObjectId, data: Arc<[u8]>) {
+        let len = data.len();
+        if len > MAX_COPY_BLOB_CACHE_BYTES / 4 || self.map.contains_key(&id) {
+            return;
+        }
+        while self.bytes.saturating_add(len) > MAX_COPY_BLOB_CACHE_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.map.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.bytes = self.bytes.saturating_add(len);
+        self.map.insert(id, data);
+        self.order.push_back(id);
+    }
+}
+
+/// A copy candidate blob that passed exact contiguous-run score screening
+/// without interning any of its lines into `LineKeys::ids`.
+struct ScreenedCandidate {
+    data: Arc<[u8]>,
+    starts: Vec<u32>,
+    matched: Vec<(u32, u32)>,
+}
+
+/// Screen a raw candidate blob against `wanted_map` without interning any
+/// lines into `LineKeys::ids`. Returns `Ok(None)` immediately when no active
+/// run can reach `threshold`.
+#[allow(clippy::too_many_arguments)]
+fn screen_copy_blob(
+    data: Arc<[u8]>,
+    whitespace: bool,
+    wanted_map: &FxHashMap<Vec<u8>, u32>,
+    key_to_dense: &FxHashMap<u32, usize>,
+    runs: &[Range<usize>],
+    dense_of_claim: &[usize],
+    score: &[usize],
+    threshold: usize,
+    strip_buf: &mut Vec<u8>,
+    present: &mut [u32],
+) -> Result<Option<ScreenedCandidate>, Error> {
+    if u32::try_from(data.len()).is_err() {
+        return Err(store_corrupt("Blame content limit exceeded"));
+    }
+    let mut matched: Vec<(u32, u32)> = Vec::new();
+    let mut line_count = 0usize;
+    for line in data.split_inclusive(|&b| b == b'\n') {
+        line_count += 1;
+        if line_count > 1_000_000 {
+            return Err(store_corrupt("Blame line count limit exceeded"));
+        }
+        let found = if whitespace {
+            strip_whitespace_into(line, strip_buf);
+            wanted_map.get(strip_buf.as_slice())
+        } else {
+            wanted_map.get(line)
+        };
+        if let Some(&key) = found {
+            matched.push(((line_count - 1) as u32, key));
+            present[key_to_dense[&key]] += 1;
+        }
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    let mut viable = threshold == 0;
+    if !viable {
+        for run in runs {
+            let mut cur = 0usize;
+            for idx in run.clone() {
+                if present[dense_of_claim[idx]] > 0 {
+                    cur += score[idx];
+                    if cur >= threshold {
+                        viable = true;
+                        break;
+                    }
+                } else {
+                    cur = 0;
+                }
+            }
+            if viable {
+                break;
+            }
+        }
+    }
+    for &(_, key) in &matched {
+        present[key_to_dense[&key]] = 0;
+    }
+    if !viable {
+        return Ok(None);
+    }
+    let mut starts = Vec::with_capacity(line_count + 1);
+    let mut at = 0usize;
+    for line in data.split_inclusive(|&b| b == b'\n') {
+        starts.push(at as u32);
+        at += line.len();
+    }
+    starts.push(data.len() as u32);
+    Ok(Some(ScreenedCandidate {
+        data,
+        starts,
+        matched,
+    }))
 }
 
 impl Walk<'_> {
@@ -644,6 +803,9 @@ impl Walk<'_> {
         let Some(threshold) = threshold else {
             return Ok(Vec::new());
         };
+        if !has_viable_run(file, claims, threshold) {
+            return Ok(Vec::new());
+        }
         let load = &mut |_: &mut LineKeys, _| Ok(Arc::clone(previous));
         let mut moved = self.blocks(vec![0], load, file, claims, threshold)?;
         Ok(moved.pop().map_or_else(Vec::new, |(_, _, passed)| passed))
@@ -678,7 +840,15 @@ impl Walk<'_> {
             .iter()
             .map(|line| line.iter().filter(|b| b.is_ascii_alphanumeric()).count())
             .collect();
-        let wanted: HashSet<u32> = keys.iter().copied().collect();
+        let wanted: FxHashMap<u32, usize> = {
+            let mut m = FxHashMap::default();
+            for &k in &keys {
+                let next = m.len();
+                m.entry(k).or_insert(next);
+            }
+            m
+        };
+        let dense_of_claim: Vec<usize> = keys.iter().map(|k| wanted[k]).collect();
         // Each run is a maximal stretch of unexplained lines that follow each
         // other both here and in the blamed file.
         let mut runs = Vec::new();
@@ -692,28 +862,45 @@ impl Walk<'_> {
         runs.retain(|run| score[run.clone()].iter().sum::<usize>() >= threshold);
         let mut assigned: Vec<Option<(usize, usize)>> = vec![None; claims.len()];
         let mut passed: Vec<Moved> = Vec::new();
+        let mut present = vec![0usize; wanted.len()];
         while !runs.is_empty() {
             let mut best: Vec<Option<Block>> = runs.iter().map(|_| None).collect();
             let mut useful = Vec::new();
             for source in sources {
                 let candidate = load(&mut self.lines, source)?;
-                let mut index: HashMap<u32, usize> = HashMap::new();
-                for key in candidate.keys.iter().filter(|key| wanted.contains(key)) {
-                    *index.entry(*key).or_default() += 1;
+                let mut any = false;
+                for &key in &candidate.keys {
+                    if let Some(&d) = wanted.get(&key) {
+                        present[d] += 1;
+                        any = true;
+                    }
                 }
-                if index.is_empty() {
+                if !any {
                     continue;
                 }
                 useful.push(source);
-                let old = candidate.lines(candidate.len());
+                let mut old_lines: Option<Vec<&[u8]>> = None;
                 for (run, best) in runs.iter().zip(&mut best) {
-                    let pairs: usize = keys[run.clone()]
-                        .iter()
-                        .filter_map(|key| index.get(key))
-                        .sum();
-                    if pairs == 0 {
+                    let mut pairs = 0usize;
+                    let mut cur_contig = 0usize;
+                    let mut max_contig = 0usize;
+                    for idx in run.clone() {
+                        let c = present[dense_of_claim[idx]];
+                        if c > 0 {
+                            pairs += c;
+                            cur_contig += score[idx];
+                            if cur_contig > max_contig {
+                                max_contig = cur_contig;
+                            }
+                        } else {
+                            cur_contig = 0;
+                        }
+                    }
+                    let needed = best.as_ref().map_or(threshold, |b| b.score);
+                    if pairs == 0 || max_contig < needed {
                         continue;
                     }
+                    let old = old_lines.get_or_insert_with(|| candidate.lines(candidate.len()));
                     self.block_work = self
                         .block_work
                         .saturating_add(pairs + run.len() + old.len() / 64);
@@ -764,6 +951,7 @@ impl Walk<'_> {
                         }
                     }
                 }
+                present.fill(0);
             }
             sources = useful;
             let mut rest = Vec::new();
@@ -797,6 +985,491 @@ impl Walk<'_> {
             }
             None => true,
         });
+        Ok(passed)
+    }
+
+    /// Zero-interning, parallel copy-source block matcher for `-C`. Screens
+    /// candidate blobs in parallel against only the lines currently in `runs`,
+    /// uses a single temporary sentinel key for non-matching lines during
+    /// alignment, and interns full [`File`]s only for sources that win claims.
+    #[allow(clippy::too_many_arguments)]
+    fn blocks_copy(
+        &mut self,
+        objects: &mut InspectionObjects,
+        cached_files: &mut IdMap<Weak<File>>,
+        copy_blobs: &mut CopyBlobCache,
+        sources: &[(Vec<u8>, FileKind, ObjectId)],
+        file: &File,
+        claims: &mut Vec<Claim>,
+        threshold: usize,
+    ) -> Result<Vec<Moved>, Error> {
+        struct CopyBlock {
+            score: usize,
+            at: usize,
+            position: usize,
+            length: usize,
+            source: usize,
+        }
+        if sources.is_empty() || claims.is_empty() {
+            return Ok(Vec::new());
+        }
+        claims.sort_unstable_by_key(|claim| claim.destination);
+        let keys: Vec<u32> = claims.iter().map(|c| file.keys[c.line as usize]).collect();
+        let text: Vec<&[u8]> = claims.iter().map(|c| file.line(c.line as usize)).collect();
+        let score: Vec<usize> = text
+            .iter()
+            .map(|line| line.iter().filter(|b| b.is_ascii_alphanumeric()).count())
+            .collect();
+        let mut runs = Vec::new();
+        let mut start = 0;
+        for i in 1..=claims.len() {
+            if i == claims.len() || !claims[i].follows(claims[i - 1]) {
+                runs.push(start..i);
+                start = i;
+            }
+        }
+        runs.retain(|run| score[run.clone()].iter().sum::<usize>() >= threshold);
+        if runs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Build tiny L1-resident lookup table of ONLY lines in active runs.
+        let mut wanted_map: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
+        let mut key_to_dense: FxHashMap<u32, usize> = FxHashMap::default();
+        let mut strip_buf = Vec::new();
+        for run in &runs {
+            for idx in run.clone() {
+                let key = keys[idx];
+                if !key_to_dense.contains_key(&key) {
+                    let dense = key_to_dense.len();
+                    key_to_dense.insert(key, dense);
+                    let raw = text[idx];
+                    if self.options.ignore_whitespace {
+                        strip_whitespace_into(raw, &mut strip_buf);
+                        wanted_map.insert(strip_buf.clone(), key);
+                    } else {
+                        wanted_map.insert(raw.to_vec(), key);
+                    }
+                }
+            }
+        }
+        let num_wanted = key_to_dense.len();
+        let dense_of_claim: Vec<usize> = keys
+            .iter()
+            .map(|k| key_to_dense.get(k).copied().unwrap_or(0))
+            .collect();
+
+        // Deduplicate unique candidate blob OIDs across `sources`.
+        let mut unique_oids = Vec::new();
+        let mut seen_oids: IdMap<()> = IdMap::default();
+        for &(_, _, oid) in sources {
+            if seen_oids.insert(oid, ()).is_none() {
+                unique_oids.push(oid);
+            }
+        }
+
+        // Screen already-cached File/blob hits locally; batch ODB misses in parallel.
+        let mut screened: IdMap<ScreenedCandidate> = IdMap::default();
+        let mut odb_missing: Vec<ObjectId> = Vec::new();
+        let mut present = vec![0u32; num_wanted];
+        let whitespace = self.options.ignore_whitespace;
+
+        for oid in unique_oids {
+            if let Some(existing) = cached_files.get(&oid).and_then(Weak::upgrade) {
+                let mut matched = Vec::new();
+                for (line_idx, &k) in existing.keys.iter().enumerate() {
+                    if let Some(&dense) = key_to_dense.get(&k) {
+                        matched.push((line_idx as u32, k));
+                        present[dense] += 1;
+                    }
+                }
+                let mut viable = threshold == 0 && !matched.is_empty();
+                if !viable && !matched.is_empty() {
+                    for run in &runs {
+                        let mut cur = 0usize;
+                        for idx in run.clone() {
+                            if present[dense_of_claim[idx]] > 0 {
+                                cur += score[idx];
+                                if cur >= threshold {
+                                    viable = true;
+                                    break;
+                                }
+                            } else {
+                                cur = 0;
+                            }
+                        }
+                        if viable {
+                            break;
+                        }
+                    }
+                }
+                for &(_, k) in &matched {
+                    present[key_to_dense[&k]] = 0;
+                }
+                if viable {
+                    screened.insert(
+                        oid,
+                        ScreenedCandidate {
+                            data: Arc::from(existing.data.as_slice()),
+                            starts: existing.starts.clone(),
+                            matched,
+                        },
+                    );
+                }
+            } else if let Some(raw) = copy_blobs.get(&oid).cloned() {
+                if let Some(cand) = screen_copy_blob(
+                    raw,
+                    whitespace,
+                    &wanted_map,
+                    &key_to_dense,
+                    &runs,
+                    &dense_of_claim,
+                    &score,
+                    threshold,
+                    &mut strip_buf,
+                    &mut present,
+                )? {
+                    screened.insert(oid, cand);
+                }
+            } else {
+                odb_missing.push(oid);
+            }
+        }
+
+        if !odb_missing.is_empty() {
+            #[cfg(unix)]
+            let ran_parallel = if odb_missing.len() >= 16 {
+                objects.prepare_parallel_reads(odb_missing.len().saturating_mul(2).max(4096));
+                let lanes = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get().min(8))
+                    .min((odb_missing.len() / 8).max(1));
+                if lanes > 1 {
+                    let chunk_size = (odb_missing.len() / (lanes * 4)).clamp(4, 64);
+                    let chunks: Vec<&[ObjectId]> = odb_missing.chunks(chunk_size).collect();
+                    let active_lanes = lanes.min(chunks.len());
+                    let next_chunk = AtomicUsize::new(0);
+                    let worker_count = active_lanes.saturating_sub(1);
+                    let io = crate::fsx::current_io_scope();
+                    let results: Vec<std::sync::Mutex<Vec<(ObjectId, Option<ScreenedCandidate>)>>> =
+                        (0..active_lanes)
+                            .map(|_| std::sync::Mutex::new(Vec::new()))
+                            .collect();
+                    let run_lane =
+                        |lane: usize, reader: &mut InspectionObjects| -> Result<(), Error> {
+                            let mut local_strip = Vec::new();
+                            let mut local_present = vec![0u32; num_wanted];
+                            let mut local_out = Vec::new();
+                            loop {
+                                let idx = next_chunk.fetch_add(1, Relaxed);
+                                let Some(chunk) = chunks.get(idx) else {
+                                    break;
+                                };
+                                for &oid in *chunk {
+                                    let (actual, data) = reader.read(oid)?;
+                                    if actual != ObjectKind::Blob {
+                                        return Err(Error::UnexpectedKind {
+                                            expected: ObjectKind::Blob,
+                                            actual,
+                                        });
+                                    }
+                                    let cand = screen_copy_blob(
+                                        Arc::from(data),
+                                        whitespace,
+                                        &wanted_map,
+                                        &key_to_dense,
+                                        &runs,
+                                        &dense_of_claim,
+                                        &score,
+                                        threshold,
+                                        &mut local_strip,
+                                        &mut local_present,
+                                    )?;
+                                    if cand.is_some() {
+                                        local_out.push((oid, cand));
+                                    }
+                                }
+                            }
+                            *results[lane]
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = local_out;
+                            Ok(())
+                        };
+                    std::thread::scope(|scope| -> Result<(), Error> {
+                        let mut readers = Vec::with_capacity(worker_count);
+                        for _ in 0..worker_count {
+                            let Some(mut reader) = objects.history_reader() else {
+                                break;
+                            };
+                            reader.expect_long_walk();
+                            reader.set_delta_cache_limit(4 * 1024 * 1024);
+                            readers.push(reader);
+                        }
+                        let mut handles = Vec::with_capacity(readers.len());
+                        for (idx, mut reader) in readers.into_iter().enumerate() {
+                            let lane = idx + 1;
+                            let io = io.clone();
+                            let run_lane = &run_lane;
+                            handles.push(std::thread::Builder::new().spawn_scoped(
+                                scope,
+                                move || -> Result<crate::store::HotpathCounters, Error> {
+                                    let _guard = crate::fsx::enter_io_scope(io);
+                                    run_lane(lane, &mut reader)?;
+                                    Ok(crate::store::hotpath_counters())
+                                },
+                            )?);
+                        }
+                        let main_res = run_lane(0, objects);
+                        let mut worker_err = None;
+                        for handle in handles {
+                            match handle
+                                .join()
+                                .map_err(|_| store_corrupt("blame copy worker failed"))?
+                            {
+                                Ok(counts) => {
+                                    crate::store::count_work(|work| {
+                                        work.object_reads += counts.object_reads;
+                                        work.pack_record_reads += counts.pack_record_reads;
+                                        work.pack_catalog_opens += counts.pack_catalog_opens;
+                                    });
+                                }
+                                Err(err) => {
+                                    if worker_err.is_none() {
+                                        worker_err = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        main_res?;
+                        if let Some(err) = worker_err {
+                            return Err(err);
+                        }
+                        Ok(())
+                    })?;
+                    for slot in results {
+                        for (oid, cand) in slot
+                            .into_inner()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        {
+                            if let Some(cand) = cand {
+                                copy_blobs.insert(oid, Arc::clone(&cand.data));
+                                screened.insert(oid, cand);
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            #[cfg(not(unix))]
+            let ran_parallel = false;
+
+            if !ran_parallel {
+                for oid in odb_missing {
+                    let (actual, data) = objects.read(oid)?;
+                    if actual != ObjectKind::Blob {
+                        return Err(Error::UnexpectedKind {
+                            expected: ObjectKind::Blob,
+                            actual,
+                        });
+                    }
+                    if let Some(cand) = screen_copy_blob(
+                        Arc::from(data),
+                        whitespace,
+                        &wanted_map,
+                        &key_to_dense,
+                        &runs,
+                        &dense_of_claim,
+                        &score,
+                        threshold,
+                        &mut strip_buf,
+                        &mut present,
+                    )? {
+                        copy_blobs.insert(oid, Arc::clone(&cand.data));
+                        screened.insert(oid, cand);
+                    }
+                }
+            }
+        }
+
+        if screened.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Reserve one temporary sentinel key for non-matching candidate lines.
+        // Because `sentinel` never appears in `new` (`keys[run]`), Myers,
+        // Minimal, Patience, Histogram, and compaction behave identically to
+        // giving every non-matching line a unique key.
+        let sentinel = self.lines.counts.len() as u32;
+        self.lines.counts.push([0; 2]);
+        let align_result: Result<Vec<(usize, Vec<Claim>)>, Error> = (|| {
+            let mut active_sources: Vec<usize> = (0..sources.len())
+                .filter(|&s| screened.contains_key(&sources[s].2))
+                .collect();
+            let mut assigned: Vec<Option<(usize, usize)>> = vec![None; claims.len()];
+            let mut win_slots: Vec<(usize, Vec<Claim>)> = Vec::new();
+            let mut cand_keys: Vec<u32> = Vec::new();
+            let mut cand_lines: Vec<&[u8]> = Vec::new();
+            while !runs.is_empty() && !active_sources.is_empty() {
+                let mut best: Vec<Option<CopyBlock>> = runs.iter().map(|_| None).collect();
+                let mut useful = Vec::new();
+                for source in active_sources {
+                    let Some(cand) = screened.get(&sources[source].2) else {
+                        continue;
+                    };
+                    for &(_, k) in &cand.matched {
+                        present[key_to_dense[&k]] += 1;
+                    }
+                    useful.push(source);
+                    let mut built_arrays = false;
+                    let cand_len = cand.starts.len() - 1;
+                    for (run, best) in runs.iter().zip(&mut best) {
+                        let mut pairs = 0usize;
+                        let mut cur_contig = 0usize;
+                        let mut max_contig = 0usize;
+                        for idx in run.clone() {
+                            let c = present[dense_of_claim[idx]] as usize;
+                            if c > 0 {
+                                pairs += c;
+                                cur_contig += score[idx];
+                                if cur_contig > max_contig {
+                                    max_contig = cur_contig;
+                                }
+                            } else {
+                                cur_contig = 0;
+                            }
+                        }
+                        let needed = best.as_ref().map_or(threshold, |b| b.score);
+                        if pairs == 0 || max_contig < needed {
+                            continue;
+                        }
+                        self.block_work = self
+                            .block_work
+                            .saturating_add(pairs + run.len() + cand_len / 64);
+                        if self.block_work > BLOCK_WORK_LIMIT {
+                            return Err(Error::UnsupportedHistory("blame copy detection limit"));
+                        }
+                        if !built_arrays {
+                            cand_keys.clear();
+                            cand_keys.resize(cand_len, sentinel);
+                            for &(line_idx, key) in &cand.matched {
+                                cand_keys[line_idx as usize] = key;
+                            }
+                            cand_lines.clear();
+                            cand_lines.reserve(cand_len);
+                            for i in 0..cand_len {
+                                cand_lines.push(
+                                    &cand.data
+                                        [cand.starts[i] as usize..cand.starts[i + 1] as usize],
+                                );
+                            }
+                            built_arrays = true;
+                        }
+                        let first = claims[run.start].line as usize;
+                        let fixed = fixed_tail_bytes(&cand.data, file, first..first + run.len());
+                        let (a, b) = (cand_len - fixed, run.end - fixed);
+                        let mut ops = align_ids(
+                            &cand_keys[..a],
+                            &keys[run.start..b],
+                            &mut self.lines.counts,
+                            self.options.diff_algorithm,
+                            &[],
+                            Some([&cand_lines[..a], &text[run.start..b]]),
+                        );
+                        match ops.last_mut() {
+                            _ if fixed == 0 => {}
+                            Some(DiffOp::Equal { len, .. }) => *len += fixed,
+                            _ => ops.push(DiffOp::Equal {
+                                old_index: a,
+                                new_index: b - run.start,
+                                len: fixed,
+                            }),
+                        }
+                        for op in ops {
+                            let DiffOp::Equal {
+                                old_index,
+                                new_index,
+                                len,
+                            } = op
+                            else {
+                                continue;
+                            };
+                            let at = run.start + new_index;
+                            let blk_score = score[at..at + len].iter().sum();
+                            if blk_score >= threshold
+                                && best.as_ref().is_none_or(|b| blk_score >= b.score)
+                            {
+                                *best = Some(CopyBlock {
+                                    score: blk_score,
+                                    at,
+                                    position: old_index,
+                                    length: len,
+                                    source,
+                                });
+                            }
+                        }
+                    }
+                    for &(_, k) in &cand.matched {
+                        present[key_to_dense[&k]] = 0;
+                    }
+                }
+                active_sources = useful;
+                let mut rest = Vec::new();
+                for (run, block) in std::mem::take(&mut runs).into_iter().zip(best) {
+                    let Some(block) = block else {
+                        continue;
+                    };
+                    let slot = win_slots
+                        .iter()
+                        .position(|(source, _)| *source == block.source)
+                        .unwrap_or_else(|| {
+                            win_slots.push((block.source, Vec::new()));
+                            win_slots.len() - 1
+                        });
+                    for offset in 0..block.length {
+                        assigned[block.at + offset] = Some((slot, block.position + offset));
+                    }
+                    rest.push(run.start..block.at);
+                    rest.push(block.at + block.length..run.end);
+                }
+                rest.retain(|run| {
+                    !run.is_empty() && score[run.clone()].iter().sum::<usize>() >= threshold
+                });
+                runs = rest;
+            }
+            let mut targets = assigned.into_iter();
+            claims.retain(|claim| match targets.next().flatten() {
+                Some((slot, line)) => {
+                    win_slots[slot].1.push(claim.at(line));
+                    false
+                }
+                None => true,
+            });
+            Ok(win_slots)
+        })();
+        self.lines.counts.pop();
+        let win_slots = align_result?;
+
+        // Materialize full interned `File` ONLY for winning copy sources!
+        let mut passed = Vec::with_capacity(win_slots.len());
+        for (source, won_claims) in win_slots {
+            let oid = sources[source].2;
+            let winner_file = if let Some(existing) = cached_files.get(&oid).and_then(Weak::upgrade)
+            {
+                existing
+            } else {
+                let raw = screened[&oid].data.to_vec();
+                let materialized = Arc::new(self.lines.file(oid, raw, None)?);
+                if self.lines.live.load(Relaxed) > 512 * 1024 * 1024 {
+                    return Err(store_corrupt("Blame content limit exceeded"));
+                }
+                cached_files.insert(oid, Arc::downgrade(&materialized));
+                materialized
+            };
+            passed.push((source, winner_file, won_claims));
+        }
         Ok(passed)
     }
 
@@ -1410,18 +2083,21 @@ impl Repository {
         let mut graph_seen = BitSet::with_bits(commit_graph.map_or(0, WalkGraph::len));
         let mut seen_commits = 0usize;
         let mut cached_files = IdMap::default();
+        let mut copy_blobs = CopyBlobCache::default();
         #[cfg(unix)]
         let mut prefetched_blobs = PrefetchedBlobs::default();
         #[cfg(unix)]
         let mut upcoming_blobs: VecDeque<ObjectId> = VecDeque::new();
         #[cfg(unix)]
         let mut blob_prefetcher: Option<BlobPrefetcher> = None;
+        #[cfg(unix)]
+        let mut tree_pool: Option<TreeBatchPool> = None;
         let (mut prepared_revision, mut tree_components, new_link) = match prepared {
             Some(tip) => (Some(tip.revision), tip.components, tip.new_link),
             None => (None, TreeEntryCache::default(), false),
         };
         #[cfg(unix)]
-        let mut batch_ready = 128usize;
+        let mut batch_ready = 32usize;
         #[cfg(unix)]
         let mut batch = 512usize;
         let mut byte_count = 0usize;
@@ -1794,6 +2470,7 @@ impl Repository {
                                 if !cached {
                                     let ran = batch_tree_entries(
                                         &mut objects,
+                                        &mut tree_pool,
                                         &mut tree_components,
                                         &mut upcoming_blobs,
                                         graph,
@@ -1818,7 +2495,10 @@ impl Repository {
                                             file.data.len(),
                                         );
                                     } else {
-                                        batch_ready = seen_commits + batch;
+                                        // A short merge side-branch should not
+                                        // disable batching for `batch` (up to 16k)
+                                        // commits on the main line.
+                                        batch_ready = seen_commits + 64;
                                     }
                                 }
                             }
@@ -2019,10 +2699,10 @@ impl Repository {
                 pending.push(*rank, parent.clone(), kind, Arc::clone(previous), passed);
             }
             if let Some((level, threshold)) = options.copies
-                && !claims.is_empty()
+                && has_viable_run(&file, &mut claims, threshold)
             {
                 for (parent, parent_tree) in &parent_trees {
-                    if claims.is_empty() {
+                    if !has_viable_run(&file, &mut claims, threshold) {
                         break;
                     }
                     let created_in_parent = !candidates.iter().any(|(_, candidate, _)| {
@@ -2033,21 +2713,15 @@ impl Repository {
                     let sources =
                         copy_sources(&mut objects, tree, *parent_tree, exclude, every_file, hash)?;
                     let rank = rank_of(&revisions[parent]);
-                    let load = &mut |lines: &mut LineKeys, at: usize| {
-                        read_file(
-                            &mut objects,
-                            &mut cached_files,
-                            #[cfg(unix)]
-                            &mut prefetched_blobs,
-                            #[cfg(unix)]
-                            blob_prefetcher.as_mut(),
-                            lines,
-                            sources[at].2,
-                            None,
-                        )
-                    };
-                    let all = (0..sources.len()).collect();
-                    let copied = walk.blocks(all, load, &file, &mut claims, threshold)?;
+                    let copied = walk.blocks_copy(
+                        &mut objects,
+                        &mut cached_files,
+                        &mut copy_blobs,
+                        &sources,
+                        &file,
+                        &mut claims,
+                        threshold,
+                    )?;
                     for (at, previous, passed) in copied {
                         let source = Source {
                             commit: *parent,
@@ -2119,6 +2793,118 @@ impl Repository {
 // Own each component once, including when caching absent entries.
 type TreeEntryCache = FxHashMap<Vec<u8>, IdMap<Option<(TreeMode, ObjectId)>>>;
 
+/// Persistent worker pool for parallel blame tree look-ahead batches.
+/// Keeping each worker's warm `InspectionObjects` across batches preserves
+/// packfile delta-base caches and avoids respawning OS threads on every batch.
+#[cfg(unix)]
+struct TreeBatchPool {
+    workers: Vec<TreeBatchWorker>,
+}
+
+#[cfg(unix)]
+struct TreeBatchJob {
+    trees: Vec<ObjectId>,
+    path: Arc<[u8]>,
+    hash: crate::store::HashKind,
+}
+
+#[cfg(unix)]
+struct TreeBatchWorker {
+    req_tx: Option<mpsc::Sender<TreeBatchJob>>,
+    res_rx: mpsc::Receiver<(TreeEntryCache, Vec<ObjectId>)>,
+    handle: Option<std::thread::JoinHandle<crate::store::HotpathCounters>>,
+}
+
+#[cfg(unix)]
+impl TreeBatchPool {
+    fn start(objects: &mut InspectionObjects) -> Option<Self> {
+        let total = std::thread::available_parallelism().map_or(1, |n| n.get().min(BATCH_WORKERS));
+        let worker_count = total.saturating_sub(1);
+        if worker_count == 0 {
+            return None;
+        }
+        objects.prepare_parallel_reads(16_384);
+        let io = crate::fsx::current_io_scope();
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let Some(mut reader) = objects.history_reader() else {
+                break;
+            };
+            reader.expect_long_walk();
+            reader.set_delta_cache_limit(16 * 1024 * 1024);
+            let (req_tx, req_rx) = mpsc::channel::<TreeBatchJob>();
+            let (res_tx, res_rx) = mpsc::channel::<(TreeEntryCache, Vec<ObjectId>)>();
+            let io = io.clone();
+            let Ok(handle) = std::thread::Builder::new()
+                .name("rgit-blame-tree".into())
+                .spawn(move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    while let Ok(job) = req_rx.recv() {
+                        let mut entries = TreeEntryCache::default();
+                        let mut blobs = Vec::with_capacity(job.trees.len());
+                        for &tree in &job.trees {
+                            match find_tree_entry_cached(
+                                &mut reader,
+                                &mut entries,
+                                tree,
+                                &job.path,
+                                job.hash,
+                            ) {
+                                Ok(Some(found)) => {
+                                    if let Some((_, id)) = blameable_entry(found)
+                                        && blobs.last() != Some(&id)
+                                    {
+                                        blobs.push(id);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        if res_tx.send((entries, blobs)).is_err() {
+                            break;
+                        }
+                    }
+                    crate::store::hotpath_counters()
+                })
+            else {
+                break;
+            };
+            workers.push(TreeBatchWorker {
+                req_tx: Some(req_tx),
+                res_rx,
+                handle: Some(handle),
+            });
+        }
+        if workers.is_empty() {
+            return None;
+        }
+        Some(Self { workers })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TreeBatchPool {
+    fn drop(&mut self) {
+        for worker in &mut self.workers {
+            drop(worker.req_tx.take());
+        }
+        for worker in &mut self.workers {
+            if let Some(handle) = worker.handle.take()
+                && let Ok(counts) = handle.join()
+            {
+                crate::store::count_work(|work| {
+                    work.blame_tree_scans += counts.blame_tree_scans;
+                    work.odb_tree_reads += counts.odb_tree_reads;
+                    work.object_reads += counts.object_reads;
+                    work.pack_record_reads += counts.pack_record_reads;
+                    work.pack_catalog_opens += counts.pack_catalog_opens;
+                });
+            }
+        }
+    }
+}
+
 // After a sustained walk, look ahead at most one batch along first parents.
 // A root or a negative Bloom filter ends the run. Workers only populate the
 // ordinary tree component cache. The serial walk still owns attribution,
@@ -2129,6 +2915,7 @@ type TreeEntryCache = FxHashMap<Vec<u8>, IdMap<Option<(TreeMode, ObjectId)>>>;
 #[allow(clippy::too_many_arguments)]
 fn batch_tree_entries(
     objects: &mut InspectionObjects,
+    pool: &mut Option<TreeBatchPool>,
     cache: &mut TreeEntryCache,
     upcoming_blobs: &mut VecDeque<ObjectId>,
     graph: &WalkGraph,
@@ -2152,7 +2939,7 @@ fn batch_tree_entries(
             pos = parent;
             continue;
         }
-        let tree = graph.tree(parent)?.into();
+        let tree: ObjectId = graph.tree(parent)?.into();
         // A root tree whose first component is known was already walked.
         if cache.get(root).is_some_and(|rows| rows.contains_key(&tree)) {
             break;
@@ -2163,86 +2950,71 @@ fn batch_tree_entries(
     if trees.len() < 64 {
         return Ok(false);
     }
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(BATCH_WORKERS));
-    let io = crate::fsx::current_io_scope();
-    let found_blobs: Vec<Vec<ObjectId>> = std::thread::scope(|scope| {
-        let mut jobs = Vec::new();
-        let mut chunks = trees.chunks(trees.len().div_ceil(workers));
-        let first = chunks.next().unwrap_or_default();
-        for chunk in chunks {
-            let Some(mut reader) = objects.history_reader() else {
-                break;
-            };
-            let io = io.clone();
-            let task = std::thread::Builder::new().spawn_scoped(scope, move || {
-                let _guard = crate::fsx::enter_io_scope(io);
-                let mut entries = TreeEntryCache::default();
-                let mut blobs = Vec::with_capacity(chunk.len());
-                for &tree in chunk {
-                    match find_tree_entry_cached(&mut reader, &mut entries, tree, path, hash) {
-                        Ok(Some(found)) => {
-                            if let Some((_, id)) = blameable_entry(found)
-                                && blobs.last() != Some(&id)
-                            {
-                                blobs.push(id);
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(_) => break,
+    if pool.is_none() {
+        *pool = TreeBatchPool::start(objects);
+    }
+    let Some(pool) = pool.as_mut() else {
+        return Ok(false);
+    };
+    let lanes = (pool.workers.len() + 1).min(trees.len());
+    let chunk_len = trees.len().div_ceil(lanes);
+    let mut chunks = trees.chunks(chunk_len);
+    let first = chunks.next().unwrap_or_default();
+    let path_arc: Arc<[u8]> = Arc::from(path);
+    let mut dispatched = 0usize;
+    for (worker, chunk) in pool.workers.iter().zip(chunks) {
+        if let Some(tx) = &worker.req_tx
+            && tx
+                .send(TreeBatchJob {
+                    trees: chunk.to_vec(),
+                    path: Arc::clone(&path_arc),
+                    hash,
+                })
+                .is_ok()
+        {
+            dispatched += 1;
+        }
+    }
+    let mut first_blobs = Vec::with_capacity(first.len());
+    if dispatched > 0 {
+        for &tree in first {
+            match find_tree_entry_cached(objects, cache, tree, path, hash) {
+                Ok(Some(found)) => {
+                    if let Some((_, id)) = blameable_entry(found)
+                        && first_blobs.last() != Some(&id)
+                    {
+                        first_blobs.push(id);
                     }
                 }
-                (entries, blobs, crate::store::hotpath_counters())
-            });
-            if let Ok(job) = task {
-                jobs.push(job);
+                Ok(None) => {}
+                Err(_) => break,
             }
         }
-        let mut all_blobs = Vec::with_capacity(jobs.len() + 1);
-        let mut first_blobs = Vec::with_capacity(first.len());
-        if !jobs.is_empty() {
-            for &tree in first {
-                match find_tree_entry_cached(objects, cache, tree, path, hash) {
-                    Ok(Some(found)) => {
-                        if let Some((_, id)) = blameable_entry(found)
-                            && first_blobs.last() != Some(&id)
-                        {
-                            first_blobs.push(id);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => break,
-                }
+    }
+    for id in first_blobs {
+        if upcoming_blobs.back() != Some(&id) {
+            upcoming_blobs.push_back(id);
+        }
+    }
+    for worker in pool.workers.iter().take(dispatched) {
+        let (entries, blobs) = worker
+            .res_rx
+            .recv()
+            .map_err(|_| store_corrupt("blame tree worker failed"))?;
+        for (name, rows) in entries {
+            let dest = cache.entry(name).or_default();
+            dest.reserve(rows.len());
+            for (tree, found) in rows {
+                dest.entry(tree).or_insert(found);
             }
         }
-        all_blobs.push(first_blobs);
-        for job in jobs {
-            let (entries, blobs, counts) = job
-                .join()
-                .map_err(|_| store_corrupt("blame tree worker failed"))?;
-            crate::store::count_work(|work| {
-                work.blame_tree_scans += counts.blame_tree_scans;
-                work.pack_record_reads += counts.pack_record_reads;
-                work.pack_catalog_opens += counts.pack_catalog_opens;
-            });
-            for (name, rows) in entries {
-                let dest = cache.entry(name).or_default();
-                dest.reserve(rows.len());
-                for (tree, found) in rows {
-                    dest.entry(tree).or_insert(found);
-                }
-            }
-            all_blobs.push(blobs);
-        }
-        Ok::<_, Error>(all_blobs)
-    })?;
-    for blobs in found_blobs {
         for id in blobs {
             if upcoming_blobs.back() != Some(&id) {
                 upcoming_blobs.push_back(id);
             }
         }
     }
-    Ok(true)
+    Ok(dispatched > 0)
 }
 
 /// Bounded FIFO map of prefetched raw blob payloads. Guarantees resident
@@ -2305,6 +3077,8 @@ struct BlobPrefetcher {
 impl BlobPrefetcher {
     fn start(objects: &InspectionObjects, approx_blob_len: usize) -> Option<Self> {
         let mut reader = objects.history_reader()?;
+        reader.expect_long_walk();
+        reader.set_delta_cache_limit(16 * 1024 * 1024);
         let capacity = (MAX_PREFETCH_BYTES / approx_blob_len.max(4096)).clamp(16, 256);
         let (req_tx, req_rx) = mpsc::channel::<ObjectId>();
         let (res_tx, res_rx) = mpsc::sync_channel::<(ObjectId, Option<Vec<u8>>)>(capacity);
@@ -2393,6 +3167,7 @@ impl Drop for BlobPrefetcher {
             && let Ok(counts) = handle.join()
         {
             crate::store::count_work(|work| {
+                work.object_reads += counts.object_reads;
                 work.pack_record_reads += counts.pack_record_reads;
                 work.pack_catalog_opens += counts.pack_catalog_opens;
             });
@@ -2411,7 +3186,7 @@ fn feed_blob_prefetcher(
     approx_blob_len: usize,
 ) {
     if prefetcher.is_none() {
-        if upcoming_blobs.len() < 16 {
+        if upcoming_blobs.len() < 4 {
             return;
         }
         *prefetcher = BlobPrefetcher::start(objects, approx_blob_len);
@@ -2607,6 +3382,7 @@ fn collect_changed_parent_files(
     hash: crate::store::HashKind,
     out: &mut Vec<(Vec<u8>, FileKind, ObjectId)>,
 ) -> Result<(), Error> {
+    use std::cmp::Ordering;
     if child == parent {
         return Ok(());
     }
@@ -2623,29 +3399,55 @@ fn collect_changed_parent_files(
         let parent_data = read_tree_bytes(objects, parent_tree)?;
         let child_entries = decode_tree(&child_data, hash)?;
         let parent_entries = decode_tree(&parent_data, hash)?;
-        let mut child_map: HashMap<&[u8], (TreeMode, ObjectId)> =
-            HashMap::with_capacity(child_entries.len());
-        for entry in child_entries {
-            child_map.insert(entry.name, (entry.mode, entry.oid.into()));
+        // Both trees are in canonical Git tree order. Skip identical entries
+        // with a zero-allocation two-pointer merge; only differing entries
+        // are grouped by raw name to handle file<->directory replacements.
+        let mut diff_rows: std::collections::BTreeMap<&[u8], [Option<(TreeMode, ObjectId)>; 2]> =
+            std::collections::BTreeMap::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < parent_entries.len() || j < child_entries.len() {
+            let order = match (parent_entries.get(i), child_entries.get(j)) {
+                (Some(p), Some(c)) => rgit_kernel::tree::compare(p, c),
+                (Some(_), None) => Ordering::Less,
+                _ => Ordering::Greater,
+            };
+            let p = order.is_le().then(|| &parent_entries[i]);
+            let c = order.is_ge().then(|| &child_entries[j]);
+            i += usize::from(p.is_some());
+            j += usize::from(c.is_some());
+            if let (Some(p), Some(c)) = (p, c)
+                && (p.oid, p.mode) == (c.oid, c.mode)
+            {
+                continue;
+            }
+            if let Some(p) = p {
+                diff_rows.entry(p.name).or_insert([None; 2])[0] = Some((p.mode, p.oid.into()));
+            }
+            if let Some(c) = c {
+                diff_rows.entry(c.name).or_insert([None; 2])[1] = Some((c.mode, c.oid.into()));
+            }
         }
-        for entry in parent_entries {
-            let mut full = dir.clone();
-            full.extend_from_slice(entry.name);
+        for (name, [parent_row, child_row]) in diff_rows {
+            let Some((parent_mode, parent_id)) = parent_row else {
+                continue;
+            };
+            let mut full = Vec::with_capacity(dir.len() + name.len() + 1);
+            full.extend_from_slice(&dir);
+            full.extend_from_slice(name);
             validate_path(&full)?;
-            let parent_id: ObjectId = entry.oid.into();
-            if entry.mode == TreeMode::Tree {
-                let matching_child = match child_map.get(entry.name) {
-                    Some(&(TreeMode::Tree, cid)) if cid == parent_id => continue,
-                    Some(&(TreeMode::Tree, cid)) => Some(cid),
+            if parent_mode == TreeMode::Tree {
+                let matching_child = match child_row {
+                    Some((TreeMode::Tree, cid)) if cid == parent_id => continue,
+                    Some((TreeMode::Tree, cid)) => Some(cid),
                     _ => None,
                 };
                 full.push(b'/');
                 pending.push((full, matching_child, parent_id));
-            } else if let Some(entry_kind) = file_kind(entry.mode)
+            } else if let Some(entry_kind) = file_kind(parent_mode)
                 && exclude != Some(full.as_slice())
             {
                 // A change of mode alone also offers the file.
-                if child_map.get(entry.name) != Some(&(entry.mode, parent_id)) {
+                if child_row != Some((parent_mode, parent_id)) {
                     out.push((full, entry_kind, parent_id));
                     if out.len() > MAX_COPY_SOURCES {
                         return Err(Error::UnsupportedHistory("blame copy source limit"));
@@ -2931,10 +3733,13 @@ fn read_file(
 /// blocks outside hunk compaction. Keep the block's first (possibly
 /// partial) line in the comparison. This matters for repeated separators.
 fn fixed_tail(old: &File, new: &File, lines: Range<usize>) -> usize {
+    fixed_tail_bytes(&old.data, new, lines)
+}
+
+fn fixed_tail_bytes(old_data: &[u8], new: &File, lines: Range<usize>) -> usize {
     let end = new.starts[lines.end] as usize;
     let data = &new.data[new.starts[lines.start] as usize..end];
-    let blocks = old
-        .data
+    let blocks = old_data
         .rchunks_exact(1024)
         .zip(data.rchunks_exact(1024))
         .take_while(|(a, b)| a == b)
