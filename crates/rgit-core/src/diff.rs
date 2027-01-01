@@ -1353,18 +1353,32 @@ impl Repository {
             .filter(|entry| entry.stage == 0 && !entry.intent_to_add)
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
-        let (hashed, needed) = classify_similarity(
-            &mut changes,
-            &before,
-            &after,
-            renames,
-            request.similarity,
-            |path| touched.contains(path),
-            |entry, old| match (!old).then(|| versions.get(&entry.path)).flatten() {
-                Some(version) => Ok(version.data.clone()),
-                None => Ok(diff_blob(&mut objects, entry)?.data),
-            },
-        )?;
+        let (hashed, needed) = if versions.is_empty()
+            && touched.is_empty()
+            && self.can_overlap_tree_diff()
+        {
+            classify_similarity_odb(
+                &mut changes,
+                &before,
+                &after,
+                renames,
+                request.similarity,
+                &mut objects,
+            )?
+        } else {
+            classify_similarity(
+                &mut changes,
+                &before,
+                &after,
+                renames,
+                request.similarity,
+                |path| touched.contains(path),
+                |entry, old| match (!old).then(|| versions.get(&entry.path)).flatten() {
+                    Some(version) => Ok(version.data.clone()),
+                    None => Ok(diff_blob(&mut objects, entry)?.data),
+                },
+            )?
+        };
         report.needed_rename_limit = needed.needed;
         report.copies_from_modified_only = needed.modified_only;
         if let Some(id) = request.pickaxe.object {
@@ -2154,6 +2168,26 @@ pub(crate) fn report_pair(
     Ok(stat)
 }
 
+pub(crate) fn classify_similarity_odb(
+    changes: &mut Vec<DiffChange>,
+    before: &BTreeMap<&[u8], &IndexEntry>,
+    after: &BTreeMap<&[u8], &IndexEntry>,
+    renames: Option<u8>,
+    options: SimilarityOptions,
+    objects: &mut InspectionObjects,
+) -> Result<(BTreeSet<Vec<u8>>, crate::RenameWarning), Error> {
+    classify_similarity_impl(
+        changes,
+        before,
+        after,
+        renames,
+        options,
+        |_| false,
+        Some(objects),
+        |_, _| unreachable!("ODB path reads directly from InspectionObjects"),
+    )
+}
+
 pub(crate) fn classify_similarity(
     changes: &mut Vec<DiffChange>,
     before: &BTreeMap<&[u8], &IndexEntry>,
@@ -2161,6 +2195,22 @@ pub(crate) fn classify_similarity(
     renames: Option<u8>,
     options: SimilarityOptions,
     unhashed: impl Fn(&[u8]) -> bool,
+    read: impl FnMut(&IndexEntry, bool) -> Result<Vec<u8>, Error>,
+) -> Result<(BTreeSet<Vec<u8>>, crate::RenameWarning), Error> {
+    classify_similarity_impl(
+        changes, before, after, renames, options, unhashed, None, read,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_similarity_impl(
+    changes: &mut Vec<DiffChange>,
+    before: &BTreeMap<&[u8], &IndexEntry>,
+    after: &BTreeMap<&[u8], &IndexEntry>,
+    renames: Option<u8>,
+    options: SimilarityOptions,
+    unhashed: impl Fn(&[u8]) -> bool,
+    mut odb: Option<&mut InspectionObjects>,
     mut read: impl FnMut(&IndexEntry, bool) -> Result<Vec<u8>, Error>,
 ) -> Result<(BTreeSet<Vec<u8>>, crate::RenameWarning), Error> {
     let copies = options.copies.or(options.copies_harder.then_some(50));
@@ -2187,8 +2237,16 @@ pub(crate) fn classify_similarity(
             {
                 continue;
             }
+            let (old_bytes, new_bytes) = if let Some(objects) = odb.as_deref_mut() {
+                (
+                    diff_blob(objects, old)?.data,
+                    diff_blob(objects, new)?.data,
+                )
+            } else {
+                (read(old, true)?, read(new, false)?)
+            };
             if let Some((change_score, deletion_score)) =
-                rename::rewrite_scores(&read(old, true)?, &read(new, false)?)
+                rename::rewrite_scores(&old_bytes, &new_bytes)
             {
                 // A file that changed enough can take its new content from
                 // another file. Its old content is a source only when enough
@@ -2257,7 +2315,9 @@ pub(crate) fn classify_similarity(
         rename::Mode::Rewrites(&offered)
     };
     let mut limit = rename::Limit::new(options.rename_limit.unwrap_or(rename::DEFAULT_DIFF_LIMIT));
-    let pairs =
+    let pairs = if let Some(objects) = odb.as_deref_mut() {
+        rename::detect_limited_odb(&sources, &additions, threshold, mode, &mut limit, objects)?
+    } else {
         rename::detect_limited(&sources, &additions, threshold, mode, &mut limit, |entry| {
             read(
                 entry,
@@ -2265,7 +2325,8 @@ pub(crate) fn classify_similarity(
                     .get(entry.path.as_slice())
                     .is_some_and(|prior| prior.id == entry.id),
             )
-        })?;
+        })?
+    };
     let copied = if let Some(threshold) = copies
         && (limit.warning.needed == 0 || limit.warning.modified_only)
     {
@@ -2278,14 +2339,18 @@ pub(crate) fn classify_similarity(
         } else {
             eligible
         };
-        rename::copies(retry, &unpaired, threshold, |entry| {
-            read(
-                entry,
-                before
-                    .get(entry.path.as_slice())
-                    .is_some_and(|prior| prior.id == entry.id),
-            )
-        })?
+        if let Some(objects) = odb.as_deref_mut() {
+            rename::copies_odb(retry, &unpaired, threshold, objects)?
+        } else {
+            rename::copies(retry, &unpaired, threshold, |entry| {
+                read(
+                    entry,
+                    before
+                        .get(entry.path.as_slice())
+                        .is_some_and(|prior| prior.id == entry.id),
+                )
+            })?
+        }
     } else {
         BTreeMap::new()
     };
