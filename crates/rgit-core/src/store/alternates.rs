@@ -259,7 +259,7 @@ pub(super) fn covers(
     let mut pending = positions.to_vec();
     graph.sort_by_id(&mut pending);
     pending.dedup();
-    let mut budget = 2 * 1024 * 1024 * 1024usize;
+    let mut budget = super::pack::MAX_POSITIONAL_INDEX_BYTES;
     for (name, _) in dir.read_dir_types(b"")? {
         if !super::midx::valid_idx(&name, hash) {
             continue;
@@ -333,7 +333,7 @@ impl AlternatePackSet {
         objects: &Anchor,
         hash: super::HashKind,
     ) -> Result<Option<Self>, Error> {
-        let mut budget = 2 * 1024 * 1024 * 1024usize;
+        let mut budget = super::pack::MAX_POSITIONAL_INDEX_BYTES;
         let mut packs = Vec::new();
         for store in load(objects)? {
             if store.lstat(b"pack")?.is_none() {

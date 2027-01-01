@@ -28,6 +28,14 @@ pub(crate) const MAX_STREAM_PACK: u64 = 64 * 1024 * 1024 * 1024;
 /// (accommodates Linux-scale histories while still rejecting zip bombs).
 pub(crate) const MAX_INFLATED_STREAM_PACK: u64 = 512 * 1024 * 1024 * 1024;
 pub(crate) const MAX_PACK_OBJECTS: usize = 16_777_216;
+/// Maximum object count per pack `.idx` or MIDX layer for bounded-memory
+/// positional (`PointIndex` / `PointMidx`) and streaming readers (`2^29` =
+/// 536.8M objects, staying below `LARGE = 1 << 31` and `u32::MAX` while
+/// keeping `MAX_POSITIONAL_PACK_OBJECTS * BLOB_OBJECT_LIMIT` well inside `u64`).
+pub(crate) const MAX_POSITIONAL_PACK_OBJECTS: usize = 1 << 29;
+/// Upper bound on on-disk `.idx` / MIDX file length for bounded-memory
+/// positional and streaming readers (32 GiB).
+pub(crate) const MAX_POSITIONAL_INDEX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[inline]
 pub(crate) fn inflated_pack_limit(pack_len: u64) -> u64 {
@@ -461,11 +469,19 @@ pub(super) fn verify_mtimes_with_index(
 }
 
 pub(super) fn object_count(fanout: &[u8]) -> Result<usize, Error> {
+    object_count_bounded(fanout, MAX_PACK_OBJECTS)
+}
+
+pub(super) fn positional_object_count(fanout: &[u8]) -> Result<usize, Error> {
+    object_count_bounded(fanout, MAX_POSITIONAL_PACK_OBJECTS)
+}
+
+fn object_count_bounded(fanout: &[u8], max_objects: usize) -> Result<usize, Error> {
     if fanout.len() != FANOUT_SIZE {
         return Err(Error::Malformed("object index fanout"));
     }
     let count = word(fanout, FANOUT_SIZE - 4)? as usize;
-    if count > MAX_PACK_OBJECTS {
+    if count > max_objects {
         return Err(Error::Limit("object index count"));
     }
     Ok(count)
@@ -610,12 +626,32 @@ impl Entry {
     }
 }
 
-fn index_size(kind: HashKind, count: usize, large: usize) -> Result<usize, Error> {
-    if count > MAX_PACK_OBJECTS || large > count {
+fn index_size_u64(
+    kind: HashKind,
+    count: usize,
+    large: usize,
+    max_objects: usize,
+) -> Result<u64, Error> {
+    if count > max_objects || large > count {
         return Err(Error::Limit("pack index size"));
     }
+    let count = count as u64;
+    let large = large as u64;
+    let width = kind.byte_len() as u64;
+    (8 + FANOUT_SIZE as u64)
+        .checked_add(
+            (count + 2)
+                .checked_mul(width)
+                .ok_or(Error::Limit("pack index size"))?,
+        )
+        .and_then(|n| n.checked_add(count.checked_add(large)?.checked_mul(8)?))
+        .ok_or(Error::Limit("pack index size"))
+}
+
+fn index_size(kind: HashKind, count: usize, large: usize) -> Result<usize, Error> {
     // MAX_PACK_OBJECTS keeps even the widest layout below 1 GiB.
-    Ok(8 + FANOUT_SIZE + (count + 2) * kind.byte_len() + (count + large) * 8)
+    usize::try_from(index_size_u64(kind, count, large, MAX_PACK_OBJECTS)?)
+        .map_err(|_| Error::Limit("pack index size"))
 }
 
 pub(super) fn index_layout(
@@ -623,19 +659,55 @@ pub(super) fn index_layout(
     kind: HashKind,
     len: u64,
 ) -> Result<(usize, usize), Error> {
+    index_layout_bounded(header, kind, len, MAX_PACK_OBJECTS)
+}
+
+pub(super) fn positional_index_layout(
+    header: &[u8; 8 + FANOUT_SIZE],
+    kind: HashKind,
+    len: u64,
+) -> Result<(usize, usize), Error> {
+    index_layout_bounded(header, kind, len, MAX_POSITIONAL_PACK_OBJECTS)
+}
+
+fn index_layout_bounded(
+    header: &[u8; 8 + FANOUT_SIZE],
+    kind: HashKind,
+    len: u64,
+    max_objects: usize,
+) -> Result<(usize, usize), Error> {
     if &header[..8] != b"\xfftOc\0\0\0\x02" {
         return Err(Error::Unsupported("pack index format other than v2"));
     }
-    let count = object_count(&header[8..])?;
+    let count = object_count_bounded(&header[8..], max_objects)?;
     let fanout = header[8..].as_chunks::<4>().0;
     if !fanout.is_sorted() {
         return Err(Error::Malformed("object index fanout"));
     }
-    let min = index_size(kind, count, 0)? as u64;
-    if len < min || len > min + count as u64 * 8 || !(len - min).is_multiple_of(8) {
+    let min = index_size_u64(kind, count, 0, max_objects)?;
+    let max = min
+        .checked_add(
+            (count as u64)
+                .checked_mul(8)
+                .ok_or(Error::Limit("pack index size"))?,
+        )
+        .ok_or(Error::Limit("pack index size"))?;
+    if len < min || len > max || !(len - min).is_multiple_of(8) {
         return Err(Error::Malformed("pack index length"));
     }
     Ok((count, ((len - min) / 8) as usize))
+}
+
+/// Header-only object count for a pack v2 `.idx` file (reads 1,032 bytes).
+pub(super) fn idx_object_count(dir: &Anchor, name: &[u8], hash: HashKind) -> Result<usize, Error> {
+    let (mut file, meta) = dir.open_read(name)?;
+    if meta.len > MAX_POSITIONAL_INDEX_BYTES {
+        return Err(Error::Limit("repository file size"));
+    }
+    let mut header = [0; 8 + FANOUT_SIZE];
+    file.read_exact(&mut header)?;
+    let (count, _) = positional_index_layout(&header, hash, meta.len)?;
+    Ok(count)
 }
 
 /// Inventory only. Never use these unauthenticated counts or membership
@@ -653,7 +725,7 @@ pub(crate) fn count_index(
     let (fanout, start, stride) = if header.starts_with(b"\xfftOc") {
         match word(&header, 4)? {
             2 => {
-                index_layout(&header, hash, meta.len)?;
+                positional_index_layout(&header, hash, meta.len)?;
             }
             3 => {}
             _ => return Err(Error::Unsupported("pack index version")),
@@ -663,9 +735,16 @@ pub(crate) fn count_index(
         // v1 interleaves each name with its preceding four-byte offset.
         (&header[..FANOUT_SIZE], FANOUT_SIZE + 4, width + 4)
     };
-    let count = object_count(fanout)?;
-    if !fanout.as_chunks::<4>().0.is_sorted() || meta.len < (start + stride * count + width) as u64
-    {
+    let count = positional_object_count(fanout)?;
+    let min_len = (start as u64)
+        .checked_add(
+            (stride as u64)
+                .checked_mul(count as u64)
+                .ok_or(Error::Malformed("pack index layout"))?,
+        )
+        .and_then(|n| n.checked_add(width as u64))
+        .ok_or(Error::Malformed("pack index layout"))?;
+    if !fanout.as_chunks::<4>().0.is_sorted() || meta.len < min_len {
         return Err(Error::Malformed("pack index layout"));
     }
     // Fast O(1) path: when there are no loose objects left to check for
@@ -778,7 +857,11 @@ pub(crate) fn count_index(
                     let w_start = probe.saturating_sub(half).max(lo);
                     let w_len = (hi - w_start).min(win_rows);
                     let slice = &mut buf[..w_len * stride];
-                    file_read_exact_at(&mut file, slice, (start + w_start * stride) as u64)?;
+                    file_read_exact_at(
+                        &mut file,
+                        slice,
+                        start as u64 + w_start as u64 * stride as u64,
+                    )?;
                     win_start = w_start;
                     win_len = w_len;
                     let first_k = &slice[..width];
@@ -840,7 +923,7 @@ pub(crate) fn count_index(
             while pos < b_hi && cur < l_end {
                 let rows = (b_hi - pos).min(chunk_rows);
                 let chunk = &mut buffer[..rows * stride];
-                file_read_exact_at(&mut file, chunk, (start + pos * stride) as u64)?;
+                file_read_exact_at(&mut file, chunk, start as u64 + pos as u64 * stride as u64)?;
                 let last_key = &chunk[(rows - 1) * stride..][..width];
                 let mut row_lo = 0usize;
                 while cur < l_end {

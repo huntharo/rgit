@@ -37,7 +37,7 @@ use super::{
 mod recovery;
 
 const MIDX: &[u8] = b"multi-pack-index";
-const MAX_PACKS: usize = 96;
+const MAX_PACKS: usize = crate::store::odb::PACK_LIMIT;
 const MIN_PACK_SIZE: u64 = 1024 * 1024;
 /// Default minimum eligible pack bytes (`16 MiB`) for `rgit.repackPlanner=auto`
 /// ratio-based bloat promotion (absolute threshold is `4×` = `64 MiB`).

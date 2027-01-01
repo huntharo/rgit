@@ -274,3 +274,138 @@ fn sparse_range_respects_exclusions_and_graph_policy() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn w15_cli_over_96_promisor_packs_parity_with_and_without_midx() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        build_multi_pack_repo(root, hash, 2)?;
+        git(root, &["checkout", "-q", "main"])?;
+
+        // Generate 100 distinct blobs and pack each into its own promisor pack,
+        // giving 102 packs total (> 96) with zero loose objects.
+        let scratch = dir.path().join("blobs");
+        fs::create_dir_all(&scratch)?;
+        let mut path_list = String::new();
+        for i in 0..100usize {
+            let p = scratch.join(format!("b{i:03}.txt"));
+            fs::write(&p, format!("promisor-cli-blob-{hash}-{i:03}\n"))?;
+            path_list.push_str(&p.to_string_lossy());
+            path_list.push('\n');
+        }
+        let mut hash_child = git_command(root)
+            .args(["hash-object", "-w", "--stdin-paths"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = hash_child.stdin.take() {
+            stdin.write_all(path_list.as_bytes())?;
+        }
+        let hash_out = hash_child.wait_with_output()?;
+        assert!(hash_out.status.success(), "{hash_out:?}");
+        let oids: Vec<String> = String::from_utf8(hash_out.stdout)?
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(oids.len(), 100);
+
+        let pack_dir = root.join(".git/objects/pack");
+        let pack_prefix = pack_dir.join("pack");
+        for oid in &oids {
+            let mut p_child = git_command(root)
+                .args(["pack-objects", "-q"])
+                .arg(&pack_prefix)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = p_child.stdin.take() {
+                stdin.write_all(format!("{oid}\n").as_bytes())?;
+            }
+            let p_out = p_child.wait_with_output()?;
+            assert!(p_out.status.success(), "{p_out:?}");
+            let pack_hex = String::from_utf8(p_out.stdout)?;
+            let pack_hex = pack_hex.trim();
+            fs::write(pack_dir.join(format!("pack-{pack_hex}.promisor")), b"")?;
+        }
+        git(root, &["prune-packed", "-q"])?;
+
+        let idx_count = fs::read_dir(&pack_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".idx"))
+            .count();
+        assert_eq!(idx_count, 102, "{hash}");
+
+        let check_parity = |phase: &str| -> Result {
+            for args in [
+                &["status", "--porcelain=v1", "-uno"][..],
+                &["log", "--oneline", "-n", "20"][..],
+                &["blame", "--", "d0/f0.txt"][..],
+                &["rev-parse", "--short", "HEAD"][..],
+                &["rev-list", "--count", "HEAD"][..],
+                &["cat-file", "--batch-all-objects", "--batch-check"][..],
+            ] {
+                let g = git(root, args)?;
+                let r = rgit(root, args)?;
+                assert!(
+                    r.status.success(),
+                    "{hash} ({phase}) rgit {args:?} failed: {}",
+                    String::from_utf8_lossy(&r.stderr)
+                );
+                assert_eq!(
+                    r.stdout, g.stdout,
+                    "{hash} ({phase}) stdout mismatch on {args:?}"
+                );
+            }
+            // Also spot-check reading the 100th promisor blob directly.
+            let g_blob = git(root, &["cat-file", "blob", &oids[99]])?;
+            let r_blob = rgit(root, &["cat-file", "blob", &oids[99]])?;
+            assert!(r_blob.status.success(), "{hash} ({phase}): {r_blob:?}");
+            assert_eq!(r_blob.stdout, g_blob.stdout, "{hash} ({phase})");
+
+            // Check count-objects -v reports exact pack & in-pack counts.
+            let g_cnt = String::from_utf8(git(root, &["count-objects", "-v"])?.stdout)?;
+            let r_cnt = String::from_utf8(rgit(root, &["count-objects", "-v"])?.stdout)?;
+            for key in ["count:", "in-pack:", "packs:"] {
+                let g_line = g_cnt.lines().find(|l| l.starts_with(key));
+                let r_line = r_cnt.lines().find(|l| l.starts_with(key));
+                assert_eq!(r_line, g_line, "{hash} ({phase}) count-objects {key}");
+            }
+            Ok(())
+        };
+
+        // 1. Without MIDX (102 packs > 96).
+        check_parity("no-midx-102-packs")?;
+
+        // 2. With MIDX covering all 102 packs.
+        git(root, &["multi-pack-index", "write"])?;
+        check_parity("with-midx-102-packs")?;
+
+        // 3. Add 1 uncovered pack (103 packs total) on top of the MIDX.
+        let extra = scratch.join("extra.txt");
+        fs::write(&extra, format!("uncovered-extra-{hash}\n"))?;
+        let extra_oid =
+            String::from_utf8(git(root, &["hash-object", "-w", &extra.to_string_lossy()])?.stdout)?;
+        let extra_oid = extra_oid.trim();
+        let mut p_child = git_command(root)
+            .args(["pack-objects", "-q"])
+            .arg(&pack_prefix)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = p_child.stdin.take() {
+            stdin.write_all(format!("{extra_oid}\n").as_bytes())?;
+        }
+        assert!(p_child.wait_with_output()?.status.success());
+        git(root, &["prune-packed", "-q"])?;
+        check_parity("with-midx-plus-uncovered-103-packs")?;
+        let g_extra = git(root, &["cat-file", "blob", extra_oid])?;
+        let r_extra = rgit(root, &["cat-file", "blob", extra_oid])?;
+        assert!(r_extra.status.success());
+        assert_eq!(r_extra.stdout, g_extra.stdout, "{hash}");
+    }
+    Ok(())
+}

@@ -6163,6 +6163,31 @@ parsed metadata or incurring full-object RAM spikes:
   - Wire protocol advertisements and control sections (`wire::MAX_REFS =
     1,000,000`, `wire::MAX_CONTROL_BYTES = 128 MiB`) fail closed at
     `limit + 1` before allocating additional lines.
+- **Large-monorepo pack count and positional pack/MIDX limits (Chromium scale)**:
+  - Repositories with hundreds to thousands of packfiles (such as blobless
+    partial clones accumulating promisor packs before repack) are supported up
+    to **4,096** packs (`PACK_LIMIT = 4_096`) across ODB discovery, MIDX
+    parsing, bitmap/local-clone/repack helpers, and `cat-file` streaming.
+    Concurrently open `.pack` and `PointIndex` file descriptors remain bounded
+    at `OPEN_PACK_LIMIT = 96` (clamped by `RLIMIT_NOFILE / 8`) via per-catalog
+    LRU eviction so large pack counts cannot exhaust process descriptors.
+  - Positional pack indexes (`PointIndex`), positional multi-pack indexes
+    (`PointMidx`, used for multi-pack or incremental MIDX layers `>= 1 MiB`),
+    streaming ID scans, and `count-objects` support up to **2^29**
+    (`536,870,912`, `MAX_POSITIONAL_PACK_OBJECTS`) objects per index and up to
+    **32 GiB** (`MAX_POSITIONAL_INDEX_BYTES`) of cumulative index files using
+    bounded 64 KiB page caches and `O(log n)` interpolation/binary search with
+    full 64-bit large-offset (`LOFF`) support.
+  - Full in-memory table parsers (`Index::parse`, `Midx::parse`, bitmaps, and
+    quarantine/repack full-inventory loaders) keep the **16,777,216**
+    (`MAX_PACK_OBJECTS`) cap so unbounded heap tables are never allocated on
+    malformed or massive inputs.
+  - When a MIDX is present, `Catalog` searches uncovered pack slots only
+    (`probe_order = midx_covered_slots..slots.len()`), avoiding redundant
+    per-pack `.idx` probes on misses; when no MIDX is present and more than 4
+    uncovered packs exist, `open_points` orders `probe_order` by descending
+    `.idx` size so large base packs hit on the first probe ahead of small
+    promisor packs.
 
 ## Wave 22 performance and interoperability notes (PWR-1303..PWR-1308)
 

@@ -1836,7 +1836,7 @@ impl Repository {
             )
         };
         let id = self.resolve(revision).map_err(|_| missing())?;
-        let object = self.inner.object_database()?.read(id.oid())?;
+        let object = self.inner.object_database()?.read_one(id.oid())?;
         if ObjectKind::from(object.kind) != ObjectKind::Commit {
             return Err(Error::Other(
                 format!("cannot find revision {id} to ignore").into(),

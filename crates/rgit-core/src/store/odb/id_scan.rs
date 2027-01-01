@@ -70,7 +70,7 @@ struct StreamIdxSource {
     counts: [u32; 256],
     digest: Option<loose::Checksum>,
     remaining_oids: usize,
-    tail_bytes_before_trailer: usize,
+    tail_bytes_before_trailer: u64,
     prev: Option<[u8; 32]>,
     buf: Vec<u8>,
     pos: usize,
@@ -82,21 +82,22 @@ impl StreamIdxSource {
     fn open(pack_dir: &Anchor, name: &[u8], hash: HashKind) -> Result<Self, Error> {
         let expected_pack_hash = idx_oid(name, hash)?;
         let (mut file, meta) = pack_dir.open_read(name)?;
-        if meta.len > PACK_INDEX_LIMIT as u64 {
+        if meta.len > pack::MAX_POSITIONAL_INDEX_BYTES {
             return Err(Error::Limit("repository file size"));
         }
         let width = hash.byte_len();
         let mut header = [0u8; 8 + pack::FANOUT_SIZE];
         file.read_exact(&mut header)?;
-        let (count, _) = pack::index_layout(&header, hash, meta.len)?;
+        let (count, _) = pack::positional_index_layout(&header, hash, meta.len)?;
         let mut fanout = [0u32; 256];
         for (i, slot) in fanout.iter_mut().enumerate() {
             *slot = pack::word(&header, 8 + i * 4)?;
         }
         let mut digest = loose::Checksum::new(hash);
         digest.update(&header);
-        let tail_bytes_before_trailer = (meta.len as usize)
-            .checked_sub(header.len() + count * width + 2 * width)
+        let tail_bytes_before_trailer = meta
+            .len
+            .checked_sub(header.len() as u64 + count as u64 * width as u64 + 2 * width as u64)
             .ok_or(Error::Malformed("pack index length"))?;
         let mut source = Self {
             file,
@@ -137,10 +138,10 @@ impl StreamIdxSource {
             .ok_or(Error::Malformed("object index checksum state"))?;
         let mut rem = self.tail_bytes_before_trailer;
         while rem != 0 {
-            let n = rem.min(self.buf.len());
+            let n = rem.min(self.buf.len() as u64) as usize;
             self.file.read_exact(&mut self.buf[..n])?;
             digest.update(&self.buf[..n]);
-            rem -= n;
+            rem -= n as u64;
         }
         let w = self.width;
         let mut trailer = [0u8; 64];
@@ -231,7 +232,7 @@ struct StreamMidxSource {
     counts: [u32; 256],
     digest: Option<loose::Checksum>,
     remaining_oids: usize,
-    tail_bytes_before_trailer: usize,
+    tail_bytes_before_trailer: u64,
     prev: Option<[u8; 32]>,
     buf: Vec<u8>,
     pos: usize,
@@ -256,16 +257,16 @@ impl StreamMidxSource {
         expected_checksum: Option<Oid>,
     ) -> Result<Option<OpenedMidxStream>, Error> {
         let (mut file, meta) = pack_dir.open_read(name)?;
-        if meta.len > PACK_INDEX_LIMIT as u64 {
+        if meta.len > pack::MAX_POSITIONAL_INDEX_BYTES {
             return Err(Error::Limit("repository file size"));
         }
         let width = hash.byte_len();
         let body_len = meta
             .len
             .checked_sub(width as u64)
-            .ok_or(Error::Malformed("multi-pack-index trailer"))? as usize;
+            .ok_or(Error::Malformed("multi-pack-index trailer"))?;
         let mut head = [0u8; 12];
-        if body_len < head.len() {
+        if body_len < head.len() as u64 {
             return Err(Error::Malformed("multi-pack-index header"));
         }
         file.read_exact(&mut head)?;
@@ -286,7 +287,7 @@ impl StreamMidxSource {
         }
         let chunk_count = usize::from(chunk_count);
         let table_bytes_len = (chunk_count + 1) * 12;
-        let table_end = 12 + table_bytes_len;
+        let table_end = 12 + table_bytes_len as u64;
         if table_end > body_len {
             return Err(Error::Malformed("multi-pack-index chunk table"));
         }
@@ -306,10 +307,8 @@ impl StreamMidxSource {
         for row in 0..chunk_count {
             let at = row * 12;
             let id = pack::word(&table, at)?;
-            let start = usize::try_from(pack::wide(&table, at + 4)?)
-                .map_err(|_| Error::Malformed("multi-pack-index offset"))?;
-            let end = usize::try_from(pack::wide(&table, at + 16)?)
-                .map_err(|_| Error::Malformed("multi-pack-index offset"))?;
+            let start = pack::wide(&table, at + 4)?;
+            let end = pack::wide(&table, at + 16)?;
             if id == 0
                 || start != expected_off
                 || end < start
@@ -338,10 +337,14 @@ impl StreamMidxSource {
         if pnam.start != table_end || oidf.start != pnam.end || oidl.start != oidf.end {
             return Ok(None);
         }
-        if oidf.len() != pack::FANOUT_SIZE {
+        if oidf.end - oidf.start != pack::FANOUT_SIZE as u64 {
             return Err(Error::Malformed("object index fanout"));
         }
-        let mut pnam_bytes = vec![0u8; pnam.len()];
+        let pnam_len = pnam.end - pnam.start;
+        if pnam_len > (packs as u64).saturating_mul(128).saturating_add(4) {
+            return Err(Error::Malformed("multi-pack-index pack name"));
+        }
+        let mut pnam_bytes = vec![0u8; pnam_len as usize];
         file.read_exact(&mut pnam_bytes)?;
         digest.update(&pnam_bytes);
         let names = Midx::parse_names_checked(&pnam_bytes, packs, version, hash)?;
@@ -349,17 +352,18 @@ impl StreamMidxSource {
         let mut fanout_raw = [0u8; pack::FANOUT_SIZE];
         file.read_exact(&mut fanout_raw)?;
         digest.update(&fanout_raw);
-        let count = pack::object_count(&fanout_raw)?;
-        if Some(oidl.len()) != count.checked_mul(width) {
+        let count = pack::positional_object_count(&fanout_raw)?;
+        if Some(oidl.end - oidl.start) != (count as u64).checked_mul(width as u64) {
             return Err(Error::Malformed("object index OID table"));
         }
-        if Some(ooff.len()) != count.checked_mul(8) {
+        if Some(ooff.end - ooff.start) != (count as u64).checked_mul(8) {
             return Err(Error::Malformed("multi-pack-index OOFF size"));
         }
-        if let Some(loff) = loff
-            && (loff.len() % 8 != 0 || loff.len() / 8 > count)
-        {
-            return Err(Error::Malformed("multi-pack-index LOFF size"));
+        if let Some(loff) = loff {
+            let loff_len = loff.end - loff.start;
+            if loff_len % 8 != 0 || loff_len / 8 > count as u64 {
+                return Err(Error::Malformed("multi-pack-index LOFF size"));
+            }
         }
         let mut fanout = [0u32; 256];
         for (i, slot) in fanout.iter_mut().enumerate() {
@@ -410,10 +414,10 @@ impl StreamMidxSource {
             .ok_or(Error::Malformed("multi-pack-index checksum state"))?;
         let mut rem = self.tail_bytes_before_trailer;
         while rem != 0 {
-            let n = rem.min(self.buf.len());
+            let n = rem.min(self.buf.len() as u64) as usize;
             self.file.read_exact(&mut self.buf[..n])?;
             digest.update(&self.buf[..n]);
-            rem -= n;
+            rem -= n as u64;
         }
         let w = self.width;
         let mut trailer = [0u8; 32];
