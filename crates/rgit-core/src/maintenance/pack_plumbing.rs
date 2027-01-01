@@ -351,30 +351,107 @@ impl Repository {
         }
         let mut counts = ObjectCounts::default();
         let mut loose_ids = HashSet::new();
+        let mut prefix_dirs = Vec::new();
+        let mut has_pack = false;
         for (prefix, kind) in objects.read_dir_types(b"")? {
+            if kind == Kind::Dir && prefix == b"pack" {
+                has_pack = true;
+                continue;
+            }
             if kind != Kind::Dir || prefix.len() != 2 || !prefix.iter().copied().all(lower_hex) {
                 continue;
             }
-            let dir = objects.sub(&prefix)?;
-            for (suffix, kind) in dir.read_dir_types(b"")? {
-                let Some(meta) = dir.lstat(&suffix)? else {
-                    continue;
-                };
-                if matches!(kind, Kind::File { .. })
-                    && suffix.len() == hash.byte_len() * 2 - 2
-                    && suffix.iter().copied().all(lower_hex)
-                {
-                    counts.loose += 1;
-                    counts.loose_bytes += meta.disk_bytes;
-                    if verbose {
-                        loose_ids.insert(ObjectId::from_hex(&[&prefix[..], &suffix].concat())?);
+            prefix_dirs.push(prefix);
+        }
+        let suffix_len = hash.byte_len() * 2 - 2;
+        let scan_chunk = |prefixes: &[Vec<u8>]| -> Result<(ObjectCounts, Vec<ObjectId>), Error> {
+            let mut local = ObjectCounts::default();
+            let mut ids = Vec::new();
+            let mut hex = [0u8; 64];
+            for prefix in prefixes {
+                let dir = objects.sub(prefix)?;
+                for (suffix, kind) in dir.read_dir_types(b"")? {
+                    let Some(meta) = dir.lstat(&suffix)? else {
+                        continue;
+                    };
+                    if matches!(kind, Kind::File { .. })
+                        && suffix.len() == suffix_len
+                        && suffix.iter().copied().all(lower_hex)
+                    {
+                        local.loose += 1;
+                        local.loose_bytes += meta.disk_bytes;
+                        if verbose {
+                            hex[..2].copy_from_slice(prefix);
+                            hex[2..2 + suffix_len].copy_from_slice(&suffix);
+                            if let Some(id) =
+                                crate::plumbing::parse_exact_oid(hash, &hex[..2 + suffix_len])
+                            {
+                                ids.push(id);
+                            } else {
+                                ids.push(ObjectId::from_hex(&hex[..2 + suffix_len])?);
+                            }
+                        }
+                    } else if verbose {
+                        garbage(&mut local, prefix, &suffix, meta.len);
                     }
-                } else if verbose {
-                    garbage(&mut counts, &prefix, &suffix, meta.len);
                 }
             }
+            Ok((local, ids))
+        };
+        #[cfg(unix)]
+        let workers = if prefix_dirs.len() >= 32 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(4))
+                .min(prefix_dirs.len() / 8)
+        } else {
+            1
+        };
+        #[cfg(not(unix))]
+        let workers = 1;
+        if workers >= 2 {
+            prefix_dirs.sort_unstable();
+            let chunk_len = prefix_dirs.len().div_ceil(workers);
+            let io_scope = crate::fsx::current_io_scope();
+            let mut chunks = prefix_dirs.chunks(chunk_len);
+            let first = chunks.next().unwrap_or(&[]);
+            let parts: Vec<Result<(ObjectCounts, Vec<ObjectId>), Error>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+                    for slice in chunks {
+                        let io = io_scope.clone();
+                        let scan = &scan_chunk;
+                        handles.push(scope.spawn(move || {
+                            let _guard = crate::fsx::enter_io_scope(io);
+                            scan(slice)
+                        }));
+                    }
+                    let mut out = Vec::with_capacity(workers);
+                    out.push(scan_chunk(first));
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(res) => out.push(res),
+                            Err(_) => {
+                                out.push(Err(store::Error::Malformed("count worker failed").into()))
+                            }
+                        }
+                    }
+                    out
+                });
+            for part in parts {
+                let (local, ids) = part?;
+                counts.loose += local.loose;
+                counts.loose_bytes += local.loose_bytes;
+                counts.garbage += local.garbage;
+                counts.garbage_bytes += local.garbage_bytes;
+                counts.garbage_paths.extend(local.garbage_paths);
+                loose_ids.extend(ids);
+            }
+        } else {
+            let (local, ids) = scan_chunk(&prefix_dirs)?;
+            counts = local;
+            loose_ids.extend(ids);
         }
-        if verbose && objects.lstat(b"pack")?.is_some() {
+        if verbose && has_pack {
             count_packs(&objects, hash, &mut counts, &mut loose_ids)?;
         }
         Ok(counts)

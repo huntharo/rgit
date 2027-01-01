@@ -682,8 +682,40 @@ pub(crate) fn count_index(
     let mut sorted_loose: Vec<crate::ObjectId> = loose.iter().copied().collect();
     sorted_loose.sort_unstable();
     let mut matches = Vec::new();
-    let oid_pages = (count.saturating_mul(stride)).div_ceil(8192);
-    if original.saturating_mul(2) < oid_pages {
+    let oid_table_bytes = count.saturating_mul(stride);
+    let oid_pages = oid_table_bytes.div_ceil(8192);
+    if oid_table_bytes <= 4 * 1024 * 1024 && original >= 32 {
+        // Small/medium OID table with dozens+ loose objects: one sequential read
+        // avoids up to 256 per-bucket `pread64` syscalls.
+        let mut table = vec![0u8; oid_table_bytes];
+        file_read_exact_at(&mut file, &mut table, start as u64)?;
+        let mut prev_bucket = usize::MAX;
+        let mut prev_row = 0usize;
+        for &id in &sorted_loose {
+            let bytes = id.as_bytes();
+            let bucket = usize::from(bytes[0]);
+            let (mut lo, mut hi) = (fanout_bounds[bucket], fanout_bounds[bucket + 1]);
+            if bucket == prev_bucket {
+                lo = lo.max(prev_row);
+            } else {
+                prev_bucket = bucket;
+            }
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if &table[mid * stride..][..width] < bytes {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < fanout_bounds[bucket + 1] && &table[lo * stride..][..width] == bytes {
+                matches.push(id);
+                prev_row = lo + 1;
+            } else {
+                prev_row = lo;
+            }
+        }
+    } else if original.saturating_mul(2) < oid_pages {
         // Sparse/moderate loose set: sorted 8 KiB interpolation-windowed lookup.
         // Reuses the active page across nearby loose OIDs and touches ~1 page per
         // loose object instead of 12-20 tiny pread64s or scanning the whole .idx.
@@ -2341,8 +2373,11 @@ impl Pack {
 
     #[cfg(unix)]
     pub(super) fn header_only_reader(&self, avg_gap: u64) -> Result<Self, Error> {
-        let mut reader = self.private_window_reader(128 * 1024, 16)?;
+        let mut reader = self.private_window_reader(128 * 1024, 4)?;
         reader.configure_header_batch(avg_gap);
+        if reader.windows.window_size == 128 * 1024 {
+            reader.windows.max_windows = 4;
+        }
         Ok(reader)
     }
 

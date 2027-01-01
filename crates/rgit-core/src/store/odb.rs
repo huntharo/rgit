@@ -902,6 +902,10 @@ impl LooseShards {
         self.0[usize::from(index / 64)] |= 1 << (index % 64);
     }
 
+    fn is_empty(self) -> bool {
+        self.0 == [0; 4]
+    }
+
     fn contains(self, oid: Oid) -> bool {
         let index = oid.as_bytes()[0];
         self.0[usize::from(index / 64)] & (1 << (index % 64)) != 0
@@ -1449,7 +1453,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             index_budget: c.index_budget,
             verified: false,
             decode: None,
-            headers: HashMap::new(),
+            headers: HashMap::with_hasher(OdbKeyBuildHasher),
             header_chain: Vec::new(),
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
@@ -1752,28 +1756,54 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             return Ok(Vec::new());
         }
         let expected_kind = self.db.borrow().kind;
+        let no_replacements = self.db.borrow().replacements.is_empty();
+        let no_loose_shards = self.shards().is_empty();
         let mut results: Vec<Option<(ObjectKind, u64)>> = vec![None; oids.len()];
-        let mut resolved_oids: Vec<Oid> = Vec::with_capacity(oids.len());
-        let mut loose_probed: Vec<bool> = vec![false; oids.len()];
+        let mut resolved_oids: Vec<Oid> = if no_replacements {
+            Vec::new()
+        } else {
+            Vec::with_capacity(oids.len())
+        };
+        let mut loose_probed: Vec<bool> = if no_loose_shards {
+            Vec::new()
+        } else {
+            vec![false; oids.len()]
+        };
         let mut packed_candidates: Vec<(Oid, usize)> = Vec::with_capacity(oids.len());
 
-        for (i, &raw_oid) in oids.iter().enumerate() {
-            let oid = self.replacement_oid(raw_oid)?;
-            if oid.kind() != expected_kind {
-                return Err(Error::Malformed("object ID for this repository"));
-            }
-            super::count_work(|w| w.header_lookups += 1);
-            resolved_oids.push(oid);
-            if self.may_be_loose(oid) {
-                loose_probed[i] = true;
-                if let Some(header) = self.db.borrow().loose_header(oid)? {
-                    results[i] = Some(header);
-                    continue;
+        if no_replacements && no_loose_shards {
+            for (i, &oid) in oids.iter().enumerate() {
+                if oid.kind() != expected_kind {
+                    return Err(Error::Malformed("object ID for this repository"));
                 }
+                packed_candidates.push((oid, i));
             }
-            packed_candidates.push((oid, i));
+            super::count_work(|w| w.header_lookups += oids.len());
+        } else {
+            for (i, &raw_oid) in oids.iter().enumerate() {
+                let oid = if no_replacements {
+                    raw_oid
+                } else {
+                    let r = self.replacement_oid(raw_oid)?;
+                    resolved_oids.push(r);
+                    r
+                };
+                if oid.kind() != expected_kind {
+                    return Err(Error::Malformed("object ID for this repository"));
+                }
+                super::count_work(|w| w.header_lookups += 1);
+                if !no_loose_shards && self.may_be_loose(oid) {
+                    loose_probed[i] = true;
+                    if let Some(header) = self.db.borrow().loose_header(oid)? {
+                        results[i] = Some(header);
+                        continue;
+                    }
+                }
+                packed_candidates.push((oid, i));
+            }
         }
 
+        let mut unresolved = packed_candidates.len();
         if !packed_candidates.is_empty() {
             // Sort and deduplicate candidate OIDs for sorted/parallel .idx lookups.
             packed_candidates.sort_unstable_by_key(|&(oid, _)| oid);
@@ -1796,6 +1826,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let unique_headers = self.resolve_packed_headers_sorted(&unique_oids)?;
             for ((start, end), header) in unique_groups.into_iter().zip(unique_headers) {
                 if let Some(hdr) = header {
+                    unresolved -= end - start;
                     for &(_, orig_idx) in &packed_candidates[start..end] {
                         results[orig_idx] = Some(hdr);
                     }
@@ -1803,10 +1834,15 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
         }
 
+        if unresolved == 0 && self.object_limit.is_none() {
+            return Ok(results);
+        }
+
         // Fallbacks for any unresolved OIDs: concurrent loose writes, alternates, promisor.
-        for (i, &oid) in resolved_oids.iter().enumerate() {
+        let check_oids = if no_replacements { oids } else { &resolved_oids };
+        for (i, &oid) in check_oids.iter().enumerate() {
             if results[i].is_none() {
-                let mut header = if !loose_probed[i] {
+                let mut header = if no_loose_shards || !loose_probed[i] {
                     self.db.borrow().loose_header(oid)?
                 } else {
                     None
@@ -1846,19 +1882,20 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 return Ok(());
             };
             // Phase 1: Batch index lookup in OID order (zero CRC reads).
-            let mut located: Vec<(usize, Entry, usize)> = Vec::with_capacity(sorted_oids.len());
+            // Keep compact `(slot, offset, u_idx)` tuples (16 bytes vs 64 bytes for `Entry`).
+            let mut located: Vec<(u32, u64, u32)> = Vec::with_capacity(sorted_oids.len());
             if !catalog.midx.is_empty() {
                 for (u_idx, &oid) in sorted_oids.iter().enumerate() {
                     if let Some((slot, entry)) = catalog.lookup_entry(oid, false)? {
-                        located.push((slot, entry, u_idx));
+                        located.push((slot as u32, entry.offset, u_idx as u32));
                     }
                 }
             } else {
-                let mut remaining: Vec<(Oid, usize)> = sorted_oids
+                let mut remaining: Vec<(Oid, u32)> = sorted_oids
                     .iter()
                     .copied()
                     .enumerate()
-                    .map(|(u_idx, oid)| (oid, u_idx))
+                    .map(|(u_idx, oid)| (oid, u_idx as u32))
                     .collect();
                 let use_bloom = catalog.slots.len() >= 2;
                 for slot in catalog.probe_order.clone() {
@@ -1891,7 +1928,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         let hits = point.find_sorted(&ids_only, false)?;
                         for ((oid, u_idx), hit) in to_search.into_iter().zip(hits) {
                             if let Some(entry) = hit {
-                                located.push((slot, entry, u_idx));
+                                located.push((slot as u32, entry.offset, u_idx));
                             } else {
                                 next.push((oid, u_idx));
                             }
@@ -1905,7 +1942,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                                 None
                             };
                             if let Some(entry) = found {
-                                located.push((slot, entry, u_idx));
+                                located.push((slot as u32, entry.offset, u_idx));
                             } else {
                                 next.push((oid, u_idx));
                             }
@@ -1931,27 +1968,27 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
             // Phase 2: Sort by ascending (slot, offset) so window fills stream
             // monotonically and OFS_DELTA bases resolve before their deltas.
-            located.sort_unstable_by_key(|&(slot, entry, _)| (slot, entry.offset));
+            located.sort_unstable_by_key(|&(slot, offset, _)| (slot, offset));
 
             let mut start = 0usize;
             while start < located.len() {
-                let slot = located[start].0;
+                let slot = located[start].0 as usize;
                 let mut end = start + 1;
-                while end < located.len() && located[end].0 == slot {
+                while end < located.len() && located[end].0 as usize == slot {
                     end += 1;
                 }
                 let slice = &located[start..end];
                 start = end;
 
-                let first_off = slice[0].1.offset;
-                let last_off = slice[slice.len() - 1].1.offset;
+                let first_off = slice[0].1;
+                let last_off = slice[slice.len() - 1].1;
                 let span = last_off.saturating_sub(first_off);
                 let avg_gap = span / (slice.len().max(1) as u64);
 
                 // Only spawn parallel header workers on genuinely large pack spans
                 // (>= 32 MiB and >= 1,024 lookups, e.g. Linux/VSCode). On smaller
-                // packs, single-threaded ascending-offset streaming avoids thread
-                // spawn and page-fault overhead completely.
+                // spans, single-threaded ascending-offset streaming avoids thread
+                // spawn and glibc arena mprotect overhead completely.
                 #[cfg(unix)]
                 let parallel = slice.len() >= 1024 && span >= 32 * 1024 * 1024;
                 #[cfg(not(unix))]
@@ -1971,50 +2008,66 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                             }
                             let chunk_len = slice.len().div_ceil(workers);
                             let io_scope = crate::fsx::current_io_scope();
+                            let run_chunk =
+                                |mut pack: Pack, chunk: &[(u32, u64, u32)]| -> Result<HeaderWorkerBatch, Error> {
+                                    let mut stream: Option<zlib_rs::Inflate> = None;
+                                    let mut local_headers: HashMap<
+                                        u64,
+                                        ResolvedHeader,
+                                        OdbKeyBuildHasher,
+                                    > = HashMap::with_capacity_and_hasher(
+                                        chunk.len().min(4096),
+                                        OdbKeyBuildHasher,
+                                    );
+                                    let mut chain: Vec<(u64, usize, (u64, u64))> =
+                                        Vec::with_capacity(16);
+                                    let mut resolved = Vec::with_capacity(chunk.len());
+                                    let mut deferred = Vec::new();
+                                    for &(_, offset, u_idx) in chunk {
+                                        let entry = Entry::from_offset(offset, None);
+                                        match resolve_header_local_pack(
+                                            &mut pack,
+                                            entry,
+                                            &mut stream,
+                                            &mut local_headers,
+                                            &mut chain,
+                                        )? {
+                                            Some(hdr) => {
+                                                resolved.push((u_idx as usize, Some(hdr)));
+                                            }
+                                            None => {
+                                                deferred.push((entry, u_idx as usize));
+                                            }
+                                        }
+                                    }
+                                    Ok((
+                                        resolved,
+                                        deferred,
+                                        super::hotpath_counters(),
+                                        odb_perf_counters(),
+                                    ))
+                                };
+                            let mut chunks = slice.chunks(chunk_len);
+                            let first_chunk = chunks.next().unwrap_or(&[]);
+                            let mut reader_iter = readers.into_iter();
+                            let first_reader = reader_iter.next();
                             let worker_results: Vec<Result<HeaderWorkerBatch, Error>> =
                                 std::thread::scope(|scope| {
-                                    let mut tasks = Vec::with_capacity(workers);
-                                    for (reader, chunk) in
-                                        readers.into_iter().zip(slice.chunks(chunk_len))
-                                    {
+                                    let mut tasks = Vec::with_capacity(workers.saturating_sub(1));
+                                    for (reader, chunk) in reader_iter.zip(chunks) {
                                         let io = io_scope.clone();
                                         tasks.push(std::thread::Builder::new().spawn_scoped(
                                             scope,
                                             move || {
                                                 let _guard = crate::fsx::enter_io_scope(io);
-                                                let mut pack = reader;
-                                                let mut stream: Option<zlib_rs::Inflate> = None;
-                                                let mut local_headers: HashMap<
-                                                    u64,
-                                                    ResolvedHeader,
-                                                > = HashMap::with_capacity(chunk.len().min(4096));
-                                                let mut resolved = Vec::with_capacity(chunk.len());
-                                                let mut deferred = Vec::new();
-                                                for &(_, entry, u_idx) in chunk {
-                                                    match resolve_header_local_pack(
-                                                        &mut pack,
-                                                        entry,
-                                                        &mut stream,
-                                                        &mut local_headers,
-                                                    )? {
-                                                        Some(hdr) => {
-                                                            resolved.push((u_idx, Some(hdr)));
-                                                        }
-                                                        None => {
-                                                            deferred.push((entry, u_idx));
-                                                        }
-                                                    }
-                                                }
-                                                Ok((
-                                                    resolved,
-                                                    deferred,
-                                                    super::hotpath_counters(),
-                                                    odb_perf_counters(),
-                                                ))
+                                                run_chunk(reader, chunk)
                                             },
                                         ));
                                     }
-                                    let mut collected = Vec::with_capacity(tasks.len());
+                                    let mut collected = Vec::with_capacity(workers);
+                                    if let Some(reader) = first_reader {
+                                        collected.push(run_chunk(reader, first_chunk));
+                                    }
                                     for task in tasks {
                                         let handle = match task {
                                             Ok(h) => h,
@@ -2033,13 +2086,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                                     collected
                                 });
                             let mut deferred_all = Vec::new();
-                            for res in worker_results {
+                            for (idx, res) in worker_results.into_iter().enumerate() {
                                 let (resolved, deferred, hot, perf) = res?;
-                                super::count_work(|w| {
-                                    w.pack_headers += hot.pack_headers;
-                                    w.delta_header_bytes += hot.delta_header_bytes;
-                                });
-                                add_scan_perf(&perf);
+                                // Chunk 0 ran on the main thread whose counters are already live.
+                                if idx > 0 {
+                                    super::count_work(|w| {
+                                        w.pack_headers += hot.pack_headers;
+                                        w.delta_header_bytes += hot.delta_header_bytes;
+                                    });
+                                    add_scan_perf(&perf);
+                                }
                                 for (u_idx, hdr) in resolved {
                                     out[u_idx] = hdr;
                                 }
@@ -2056,8 +2112,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 if slice.len() >= 16 {
                     catalog.open_pack(slot)?.configure_header_batch(avg_gap);
                 }
-                for &(_, entry, u_idx) in slice {
-                    out[u_idx] = Some(catalog.resolve_header(db, slot, entry)?);
+                for &(_, offset, u_idx) in slice {
+                    let entry = Entry::from_offset(offset, None);
+                    out[u_idx as usize] = Some(catalog.resolve_header(db, slot, entry)?);
                 }
             }
             Ok(())
@@ -3142,7 +3199,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     index_budget: c.index_budget,
                     verified: c.verified,
                     decode: None,
-                    headers: HashMap::new(),
+                    headers: HashMap::with_hasher(OdbKeyBuildHasher),
                     header_chain: Vec::new(),
                     header_stream: None,
                     delta_cache,
@@ -5894,7 +5951,7 @@ struct Catalog {
     open_limit: usize,
     recent: std::collections::VecDeque<usize>,
     // Physical offsets are valid only for this catalog generation.
-    headers: HashMap<(usize, u64), ResolvedHeader>,
+    headers: HashMap<(usize, u64), ResolvedHeader, OdbKeyBuildHasher>,
     header_chain: Vec<HeaderChainLink>,
     header_stream: Option<zlib_rs::Inflate>,
     pack_dir: Anchor,
@@ -5978,7 +6035,7 @@ impl Catalog {
             index_budget: 0,
             verified: false,
             decode: None,
-            headers: HashMap::new(),
+            headers: HashMap::with_hasher(OdbKeyBuildHasher),
             header_chain: Vec::new(),
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
@@ -6164,7 +6221,7 @@ impl Catalog {
             index_budget: INDEX_BUDGET,
             verified: false,
             decode: None,
-            headers: HashMap::new(),
+            headers: HashMap::with_hasher(OdbKeyBuildHasher),
             header_chain: Vec::new(),
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
@@ -6427,12 +6484,19 @@ impl Catalog {
             };
             self.header_stream = stream;
             if let pack::Kind::Object(kind) = record.kind {
-                break Ok(ResolvedHeader {
+                let hdr = ResolvedHeader {
                     kind,
                     size: record.size as u64,
                     depth: 0,
                     instructions: 0,
-                });
+                };
+                if !chain.is_empty() {
+                    if self.headers.len() >= HEADER_CACHE_MAX_ENTRIES {
+                        self.headers.clear();
+                    }
+                    self.headers.insert(key, hdr);
+                }
+                break Ok(hdr);
             }
             let is_cycle = if let Some(set) = visited.as_mut() {
                 !set.insert(key)
@@ -6652,10 +6716,11 @@ fn resolve_header_local_pack(
     pack: &mut Pack,
     mut entry: Entry,
     stream: &mut Option<zlib_rs::Inflate>,
-    cache: &mut HashMap<u64, ResolvedHeader>,
+    cache: &mut HashMap<u64, ResolvedHeader, OdbKeyBuildHasher>,
+    chain: &mut Vec<(u64, usize, (u64, u64))>,
 ) -> Result<Option<(ObjectKind, u64)>, Error> {
     let mut visited: Option<BTreeSet<u64>> = None;
-    let mut chain: Vec<(u64, usize, (u64, u64))> = Vec::new();
+    chain.clear();
     let mut bytes = 0usize;
     let mut base = loop {
         let off = entry.offset;
@@ -6664,12 +6729,19 @@ fn resolve_header_local_pack(
         }
         let record = pack.header(entry, stream)?;
         if let pack::Kind::Object(kind) = record.kind {
-            break ResolvedHeader {
+            let hdr = ResolvedHeader {
                 kind,
                 size: record.size as u64,
                 depth: 0,
                 instructions: 0,
             };
+            if !chain.is_empty() {
+                if cache.len() >= HEADER_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(off, hdr);
+            }
+            break hdr;
         }
         let is_cycle = if let Some(set) = visited.as_mut() {
             !set.insert(off)
@@ -6707,7 +6779,7 @@ fn resolve_header_local_pack(
     if base.instructions + bytes > DELTA_BUDGET {
         return Err(Error::Limit("delta chain instructions"));
     }
-    for (off, instructions, (source, target)) in chain.into_iter().rev() {
+    for &(off, instructions, (source, target)) in chain.iter().rev() {
         if source != base.size {
             return Err(Error::Malformed("delta base size"));
         }
