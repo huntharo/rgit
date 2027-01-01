@@ -1370,7 +1370,7 @@ from C Git. Each marking invocation accepts one revision.
 | --- | --- |
 | `apply -3\|--3way [--index\|--cached] [-R] [--check] [<patch>...]` | Three-way apply. See [apply --3way](#apply---3way-pwr-599). |
 | `apply [--check] [--stat] [--numstat] [--summary] [--apply] [--index\|--cached\|-N] [-R] [-p<n>] [--directory=<dir>] [--include=<pattern>\|--exclude=<pattern>]... [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, binary copies, executable mode, and symlink targets. See [apply options](#apply-options-pwr-658). |
-| `format-patch [-o <dir>\|--stdout] [-<n>] [-n\|-N] [--cover-letter] [-v <n>] [--subject-prefix=<p>] [--rfc] [--in-reply-to=<id>] [--thread[=shallow\|deep]\|--no-thread] [-s] [--base=<commit>] [--zero-commit] [--no-stat] [--[no-]signature[=<s>]] [<base>..<tip>\|<revision>]` | Emit UTF-8 patch mail for linear history (see [patch mail series](#patch-mail-series)). By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
+| `format-patch [-o <dir>\|--stdout] [-<n>] [-n\|-N] [--cover-letter] [-v <n>] [--subject-prefix=<p>] [--rfc] [--in-reply-to=<id>] [--thread[=shallow\|deep]\|--no-thread] [-s] [--base=<commit>] [--zero-commit] [--no-stat] [--[no-]signature[=<s>]] [<base>..<tip>\|<revision>]` | Emit UTF-8 patch mail for linear and non-linear history (`rev-list --no-merges --reverse`), width-padded numbering (`[PATCH 01/47]`), empty commits, binary patches, and `--base` (see [patch mail series](#patch-mail-series)). By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
 | `am [-3] [--whitespace=<action>] [--keep-cr] [--scissors] [-s] [-m] [--empty=(drop\|keep\|stop)] [--continue\|--skip\|--abort\|--allow-empty] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages, on files refs and reftable, SHA-1 and SHA-256, from a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. See [patch mail series](#patch-mail-series). |
 | `grep [--[no-]recurse-submodules] [-p\|--show-function] [-W\|--function-context] [-n] [--column] [-o] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-G\|-E\|-P] [--all-match] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, 128 on a search or repository error, and 129 on CLI option/usage errors. |
 | `notes [--ref <ref>] [list\|show\|add\|append\|copy\|edit\|remove\|prune\|merge]` | Read flat and hexadecimal fanout notes trees and write standard notes commits on both ref backends. Notes accept `-m` and `-F`, default to HEAD, and select the ref from `--ref`, `GIT_NOTES_REF`, `core.notesRef`, then `refs/notes/commits`. |
@@ -1497,7 +1497,7 @@ containing only excluded files are omitted.
 
 | Invocation | Contract |
 | --- | --- |
-| `merge-tree --write-tree [--merge-base=<commit>] [--allow-unrelated-histories] [--name-only] [--[no-]messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
+| `merge-tree --write-tree [--merge-base=<commit>] [--allow-unrelated-histories] [--name-only] [--[no-]messages] [-z] [-X <option>\|--strategy-option=<option>]... <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Accepts `-X` / `--strategy-option` (`ours`, `theirs`, `patience`, `histogram`, `diff-algorithm=*`, whitespace options, `renormalize`/`no-renormalize`, `no-renames`, `find-renames[=<n>]`, `rename-threshold=<n>`). Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
 | `range-diff (<base> <rev1> <rev2>\|<range1> <range2>\|<rev1>...<rev2>)` | Compare non-merge commits as two patch series. Print corresponding, changed, removed and added commits and byte-preserving inner diffs. |
 | `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. A literal dot prefix reports `prefix . not found` and exits 128. Core path checks still apply before any index refresh (PWR-1042). |
 | `read-tree [--recurse-submodules] [--no-sparse-checkout] [-n\|--dry-run] [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and conflict stages with up to six merge bases. `-u` projects a merge, prefix or reset into the worktree. Dry runs validate obstructions without publishing an index or worktree changes. |
@@ -3827,7 +3827,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 
 | Command | Supported surface |
 | --- | --- |
-| `describe [<commit-ish>...]` | Annotated tags by default, `--tags` for lightweight tags, and `--all` for refs in other namespaces. Supports `--match`, `--exclude`, `--first-parent`, `--always`, `--exact-match`, `--long`, `--abbrev=<n>`, and `--dirty[=<mark>]` or `--broken[=<mark>]` for the implicit HEAD. Explicit commits conflict with these marks outside `--contains`. Combining `--long` with `--abbrev=0` exits 128. |
+| `describe [<commit-ish>...]` | Annotated tags by default, `--tags` for lightweight tags, and `--all` for refs in other namespaces. Supports `--contains`, `--debug` (Git-compatible stderr search trace), `--match`, `--exclude`, `--first-parent`, `--always`, `--exact-match`, `--long`, `--abbrev=<n>`, and `--dirty[=<mark>]` or `--broken[=<mark>]` for the implicit HEAD. Explicit commits conflict with these marks outside `--contains`. Combining `--long` with `--abbrev=0` exits 128. |
 | `name-rev [--tags] [--refs=<pattern>] [--exclude=<pattern>] [--name-only] [--always] [--all\|--stdin\|--annotate-stdin\|<commit-ish>...]` | Name reachable commits and named objects. Prefer tag names and then distance. Prefer first-parent expressions for a chosen ref. Equidistant refs and overlapping merge paths can yield a different valid name from C Git. `--all` lists in rgit revision-walk order. Stdin annotation recognizes full hexadecimal object IDs. Unknown names print `undefined`. |
 | `check-mailmap [--stdin] [<contact>...]` | Apply repository-root `.mailmap`, `mailmap.blob`, and `mailmap.file`, in order. Bare repositories default to `HEAD:.mailmap` for the blob. |
 | `interpret-trailers [--trailer <key>[=:]<value>] [--where <position>] [--if-exists <action>] [--if-missing <action>] [--only-trailers] [--only-input] [--unfold] [--parse] [--in-place] [<file>...]` | Read or edit the final trailer block and preserve any patch after the divider. In-place edits use a lock and atomic rename. External trailer commands are refused. |
@@ -5502,9 +5502,10 @@ Names follow first-parent chains (`name~<n>`) and then other parents
 `request-pull [-p] <start> <url> [<end>[:<remote-end>]]` uses the merge base
 of start and end, finds the end commit among the refs advertised by the
 connected `ls-remote` transport, and prints the summary, shortlog, diffstat
-with `--summary` and, with `-p`, the patch. A missing ref prints C Git's
-warnings and exits 1 after the summary. Tag-specific message sections are
-not added.
+with `--summary` and, with `-p`, the patch. When `<end>` resolves to an
+annotated tag, the summary emits the `tags/<name>` prefix and includes the
+annotated tag body block with PGP/SSH signatures stripped. A missing ref
+prints C Git's warnings and exits 1 after the summary.
 
 ## Protocol options, notes display, replacement reads, and fsmonitor
 
@@ -6220,3 +6221,54 @@ parsed metadata or incurring full-object RAM spikes:
   - Fresh clone checkout bounds verified blob buffers to 4 MiB (streaming
     blobs `> 4 MiB`), `SelfContainedValidator` uses compact hash-specialized
     256-entry slabs, and plain `http://` skips initializing `rustls`/`ring`.
+
+## Wave 23 LKML parity and performance notes (PWR-1309..PWR-1317)
+
+- **`describe --debug` and `describe --contains` (`PWR-1313`)**:
+  - `describe --debug` emits a Git-compatible stderr search trace (`searching to
+    describe ...`, candidate rankings, and traversal counts).
+  - `describe --contains` is accelerated via the commit-graph while preserving
+    exact tag distance and tie-breaking rules.
+- **`rev-list --bisect` / `--bisect-all` with pathspecs (`PWR-1309`)**:
+  - Bisect weights are computed over parent-rewritten simplified history edges
+    when pathspecs filter the commit graph, matching C Git's bisect selection
+    and `--bisect-all` ordering.
+- **`merge-base --octopus` (`PWR-1310`)**:
+  - Uses generation- and level-pruned `WalkGraph` traversal with bounded ODB
+    frontier fallback across SHA-1 and SHA-256.
+- **Streaming graph-only `log --format` (`PWR-1317`)**:
+  - Format strings that reference only commit-graph fields (`%H`, `%h`, `%T`,
+    `%t`, `%P`, `%p`, `%ct`, `%cI`, etc.) stream directly from `WalkGraph`
+    without inflating commit objects while preserving ADR-0002 entry and
+    answer verification.
+- **`patch-id` whitespace parity (`PWR-1311`)**:
+  - Strips only Git's four ASCII whitespace bytes (`0x09`, `0x0A`, `0x0D`,
+    `0x20`) in `--stable` and `--unstable` modes, preserving vertical tab
+    (`0x0B`) and form feed (`0x0C`) byte-for-byte with C Git.
+- **Non-linear `format-patch` (`PWR-1312`)**:
+  - Supports non-linear ranges (`rev-list --no-merges --reverse`), width-padded
+    patch numbering (`[PATCH 01/47]`), empty commits, binary patches, and
+    `--base` / prerequisite patch IDs across SHA-1 and SHA-256.
+- **`request-pull` and `merge-tree -X` (`PWR-1314`)**:
+  - `request-pull` emits the `tags/<name>` prefix and annotated tag body block
+    with PGP/SSH signatures stripped.
+  - `merge-tree --write-tree` accepts `-X` / `--strategy-option` (`ours`,
+    `theirs`, `patience`, `histogram`, `diff-algorithm=*`, whitespace options,
+    `renormalize`/`no-renormalize`, `no-renames`, `find-renames[=<n>]`,
+    `rename-threshold=<n>`).
+- **Rename detection, `diff --dirstat`, and `blame` (`PWR-1315`, `PWR-1316`)**:
+  - Rename detection (`diff`/`log`/`show`) uses an exact CSR WAND 4-slot
+    matcher with parallel ODB signature loading, preserving exact 4-slot
+    tie-breaking and `R050` parity above 1,024 sources.
+  - `diff` tree-to-tree walks and `--dirstat` aggregation run in parallel with
+    zero-alloc directory accounting, and `blame` uses zero-interning parallel
+    copy detection with a persistent tree batch pool.
+- **`shortlog`, `cherry`, `for-each-ref`, and ref/pack floor (`PWR-1316`)**:
+  - `shortlog` uses pack-ordered parallel commit reads, fast commit parsing,
+    and cached mailmap resolution.
+  - `cherry` uses a single symmetric-diff walk with commit-graph Bloom
+    pre-filtering and parallel patch-id workers.
+  - `for-each-ref` and ref/pack lookups use head/tail/window `packed-refs`
+    caching, zero-ODB tag peeling, bounded `refname:short` disambiguation,
+    windowed `mark_present`, gap-bounded clustered `.idx` reads, single-open
+    pack directories, and lazy cold loose scans.
