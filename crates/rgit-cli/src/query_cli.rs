@@ -113,6 +113,8 @@ pub struct Describe {
     #[arg(long)]
     contains: bool,
     #[arg(long)]
+    debug: bool,
+    #[arg(long)]
     tags: bool,
     #[arg(long)]
     all: bool,
@@ -611,11 +613,23 @@ pub fn run(
                     }
                 }
             } else if revisions.is_empty() {
-                out.write_all(&repo.describe(None, &opts)?)?;
+                if args.debug {
+                    let (value, debug) = repo.describe_with_debug(None, &opts)?;
+                    std::io::stderr().write_all(&debug)?;
+                    out.write_all(&value)?;
+                } else {
+                    out.write_all(&repo.describe(None, &opts)?)?;
+                }
                 writeln!(out)?;
             } else {
                 for revision in revisions {
-                    out.write_all(&repo.describe(Some(revision), &opts)?)?;
+                    if args.debug {
+                        let (value, debug) = repo.describe_with_debug(Some(revision), &opts)?;
+                        std::io::stderr().write_all(&debug)?;
+                        out.write_all(&value)?;
+                    } else {
+                        out.write_all(&repo.describe(Some(revision), &opts)?)?;
+                    }
                     writeln!(out)?;
                 }
             }

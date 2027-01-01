@@ -2692,25 +2692,21 @@ impl Dirstat {
             return Ok(());
         }
         // Directory (with trailing slash, root empty) -> own damage; children.
-        let mut own = BTreeMap::<Vec<u8>, usize>::new();
-        let mut children = BTreeMap::<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>::new();
+        let mut own = BTreeMap::<&[u8], usize>::new();
+        let mut children = BTreeMap::<&[u8], std::collections::BTreeSet<&[u8]>>::new();
         for (path, damage) in entries {
             let dir = path
                 .iter()
                 .rposition(|&byte| byte == b'/')
-                .map_or(Vec::new(), |at| path[..=at].to_vec());
-            *own.entry(dir.clone()).or_default() += damage;
+                .map_or(&b""[..], |at| &path[..=at]);
+            *own.entry(dir).or_default() += damage;
             let mut current = dir;
             while !current.is_empty() {
                 let parent = current[..current.len() - 1]
                     .iter()
                     .rposition(|&byte| byte == b'/')
-                    .map_or(Vec::new(), |at| current[..=at].to_vec());
-                if !children
-                    .entry(parent.clone())
-                    .or_default()
-                    .insert(current.clone())
-                {
+                    .map_or(&b""[..], |at| &current[..=at]);
+                if !children.entry(parent).or_default().insert(current) {
                     break;
                 }
                 current = parent;
@@ -2725,8 +2721,8 @@ impl Dirstat {
     fn visit(
         &self,
         dir: &[u8],
-        own: &std::collections::BTreeMap<Vec<u8>, usize>,
-        children: &std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>,
+        own: &std::collections::BTreeMap<&[u8], usize>,
+        children: &std::collections::BTreeMap<&[u8], std::collections::BTreeSet<&[u8]>>,
         total: usize,
         out: &mut Vec<u8>,
     ) -> usize {

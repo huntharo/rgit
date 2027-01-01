@@ -54,6 +54,7 @@ enum BaseOrder {
 #[derive(Default)]
 struct Paint {
     slabs: Vec<Option<Box<[u8; 1024]>>>,
+    touched: Vec<u32>,
     pending: BinaryHeap<(u64, i64, Reverse<usize>, u32)>,
     live: [usize; 2],
     rows: usize,
@@ -79,6 +80,16 @@ fn charge(
 }
 
 impl Paint {
+    fn reset(&mut self) {
+        for pos in self.touched.drain(..) {
+            if let Some(slab) = &mut self.slabs[pos as usize / 1024] {
+                slab[pos as usize % 1024] = 0;
+            }
+        }
+        self.pending.clear();
+        self.live = [0, 0];
+    }
+
     fn charge_links(&mut self, more: usize, limits: GraphLimits) -> Result<(), Error> {
         charge(
             &mut self.links,
@@ -107,6 +118,7 @@ impl Paint {
             return Ok(false);
         }
         if *flags == 0 {
+            self.touched.push(pos);
             charge(&mut self.rows, 1, "commits", limits.max_commits)?;
             let (rank, time) = graph.rank_and_time(pos);
             self.pending.push((rank, time, Reverse(self.rows), pos));
@@ -882,8 +894,54 @@ impl Repository {
             return Ok(None);
         }
         let fully_indexed = paint.rows == 0;
-        let Some(bases) = paint.bases(graph, seeds, limits)? else {
-            return Ok(None);
+        let fast_base = if fully_indexed
+            && found.is_empty()
+            && let &[(a, 1), (b, 2)] = seeds
+        {
+            if a == b {
+                Some(vec![a])
+            } else {
+                let (la, lb) = (graph.level(a), graph.level(b));
+                let (lo, lo_level, hi) = if la <= lb { (a, la, b) } else { (b, lb, a) };
+                let mut cur = hi;
+                let mut fp_rows = 0usize;
+                let mut fp_links = 0usize;
+                let mut reached = false;
+                for _ in 0..4096 {
+                    if cur == lo {
+                        reached = true;
+                        break;
+                    }
+                    if graph.level(cur) < lo_level {
+                        break;
+                    }
+                    charge(&mut fp_rows, 1, "commits", limits.max_commits)?;
+                    crate::store::bump_graph_visited_nodes();
+                    let parents = graph.parents(cur);
+                    charge(
+                        &mut fp_links,
+                        parents.len(),
+                        "parent links",
+                        limits.max_parent_links,
+                    )?;
+                    let Some(&first) = parents.first() else {
+                        break;
+                    };
+                    cur = first;
+                }
+                reached.then(|| vec![lo])
+            }
+        } else {
+            None
+        };
+        let bases = match fast_base {
+            Some(b) => b,
+            None => {
+                let Some(bases) = paint.bases(graph, seeds, limits)? else {
+                    return Ok(None);
+                };
+                bases
+            }
         };
         found.extend(bases.into_iter().map(|pos| ObjectId::from(graph.id(pos))));
         // Never report a commit that the object store lacks, nor one whose
@@ -1947,7 +2005,16 @@ impl Repository {
         if revisions.is_empty() {
             return Ok(Vec::new());
         }
+        if revisions.len() == 1 {
+            return Ok(vec![self.commit_id(revisions[0])?]);
+        }
+        if let Some(bases) = self.indexed_octopus_bases(revisions, limits)? {
+            return Ok(bases);
+        }
         let roots = self.commit_ids(revisions)?;
+        if let Some(bases) = self.painted_octopus_bases(&roots, limits)? {
+            return Ok(bases);
+        }
         let graph = self.commit_graph(&roots, limits)?;
         let mut bases = vec![graph.roots[0]];
         for &next in &graph.roots[1..] {
@@ -1969,6 +2036,377 @@ impl Repository {
             &graph,
             bases.into_iter().map(|index| graph.nodes[index]).collect(),
         )
+    }
+
+    /// Direct commit-graph path for `merge-base --octopus` when all arguments
+    /// are `<hex>` or `<hex>^<n>` (full or abbreviated hex >= 4 chars) commit
+    /// selectors covered by the commit-graph. Deduplicates repeated base
+    /// revisions (e.g. `09fd63fe^1..^5` resolves `09fd63fe` once) and runs
+    /// simultaneous `k`-bitmask painting over a single `WalkGraph` while
+    /// verifying entry and answer rows (ADR 0002).
+    fn indexed_octopus_bases(
+        &self,
+        revisions: &[&BStr],
+        limits: GraphLimits,
+    ) -> Result<Option<Vec<ObjectId>>, Error> {
+        let max_hex = self.object_hash().byte_len() * 2;
+        let mut parsed: Vec<(&[u8], Option<usize>)> = Vec::with_capacity(revisions.len());
+        let mut all_full = true;
+        for &rev in revisions {
+            let raw: &[u8] = rev.as_ref();
+            let (base, parent) = match raw.iter().position(|&b| b == b'^') {
+                Some(caret) => {
+                    let suffix = &raw[caret + 1..];
+                    let index = if suffix.is_empty() {
+                        1usize
+                    } else if suffix.iter().all(u8::is_ascii_digit) {
+                        let Ok(text) = std::str::from_utf8(suffix) else {
+                            return Ok(None);
+                        };
+                        let Ok(n) = text.parse::<usize>() else {
+                            return Ok(None);
+                        };
+                        if n == 0 {
+                            return Ok(None);
+                        }
+                        n
+                    } else {
+                        return Ok(None);
+                    };
+                    (&raw[..caret], Some(index))
+                }
+                None => (raw, None),
+            };
+            if !(4..=max_hex).contains(&base.len()) || !base.iter().all(u8::is_ascii_hexdigit) {
+                return Ok(None);
+            }
+            if base.len() != max_hex {
+                all_full = false;
+            }
+            parsed.push((base, parent));
+        }
+        let common = self.common_anchor()?;
+        if self.has_history_overrides(&common, limits)?
+            || self.config_bool("core.commitgraph")? == Some(false)
+        {
+            return Ok(None);
+        }
+        // Resolve each unique base selector ONCE (avoiding 5x ref/pack lookups
+        // for `09fd63fe^1..^5`). Full-hex bases skip ref resolution completely.
+        let mut unique_bases: Vec<(&[u8], ObjectId)> = Vec::new();
+        let mut seen_bases: HashSet<&[u8]> = HashSet::with_capacity(parsed.len());
+        if all_full {
+            for &(base, _) in &parsed {
+                if !seen_bases.insert(base) {
+                    continue;
+                }
+                let Ok(id) = ObjectId::from_hex(base) else {
+                    return Ok(None);
+                };
+                if id.kind() != self.object_hash() {
+                    return Ok(None);
+                }
+                unique_bases.push((base, id));
+            }
+        } else {
+            let db = self.inner.object_database()?;
+            let mut reader = crate::store::odb::ReadSession::for_graph_tip(&db);
+            let refs = self.inner.lookup_view()?;
+            for &(base, _) in &parsed {
+                if !seen_bases.insert(base) {
+                    continue;
+                }
+                let Ok(oid) = self.resolve_commit_with_refs(BStr::new(base), &refs, &mut reader)
+                else {
+                    return Ok(None);
+                };
+                unique_bases.push((base, oid.into()));
+            }
+        }
+        let distrusted = |error: &crate::store::Error| {
+            matches!(
+                error,
+                crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_)
+            )
+        };
+        match WalkGraph::with_query(
+            &common.sub(b"objects")?,
+            self.object_hash(),
+            &[],
+            |graph, _| {
+                let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+                if objects.has_replacements() {
+                    return Ok(None);
+                }
+                let mut base_pos_map: HashMap<&[u8], u32> =
+                    HashMap::with_capacity(unique_bases.len());
+                for &(base, id) in &unique_bases {
+                    let Some(pos) = graph.position(id.oid()) else {
+                        return Ok(None);
+                    };
+                    base_pos_map.insert(base, pos);
+                }
+                let mut base_positions = Vec::with_capacity(parsed.len());
+                let mut to_check = Vec::new();
+                let mut seen_check: HashSet<u32> = HashSet::new();
+                for &(base, parent) in &parsed {
+                    let Some(&pos) = base_pos_map.get(base) else {
+                        return Ok(None);
+                    };
+                    if parent.is_some() && seen_check.insert(pos) {
+                        to_check.push((pos, 1));
+                    }
+                    base_positions.push((pos, parent));
+                }
+                if !to_check.is_empty() && !self.entries_match(graph, &to_check, &mut objects)? {
+                    return Ok(None);
+                }
+                let mut starts = Vec::with_capacity(base_positions.len());
+                for (pos, parent) in base_positions {
+                    let target = match parent {
+                        None => pos,
+                        Some(n) => {
+                            let Some(&p) = graph.parents(pos).get(n - 1) else {
+                                return Ok(None);
+                            };
+                            p
+                        }
+                    };
+                    starts.push(target);
+                }
+                self.fold_octopus_graph(graph, &starts, limits, &mut objects)
+            },
+        ) {
+            Ok(Some(Ok(bases))) => Ok(bases),
+            Ok(Some(Err(Error::Other(cause))))
+                if cause
+                    .downcast_ref::<crate::store::Error>()
+                    .is_some_and(distrusted) =>
+            {
+                Ok(None)
+            }
+            Ok(Some(Err(error))) => Err(error),
+            Ok(None) => Ok(None),
+            Err(error) if distrusted(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Generation-pruned multi-tip octopus fold over `WalkGraph` (when all
+    /// roots are indexed) or iterative `try_paint_with` folds (handling
+    /// unindexed suffixes and commit-graph-free ODB frontier walks).
+    fn painted_octopus_bases(
+        &self,
+        roots: &[ObjectId],
+        limits: GraphLimits,
+    ) -> Result<Option<Vec<ObjectId>>, Error> {
+        let common = self.common_anchor()?;
+        if roots.len() < 2 || self.has_history_overrides(&common, limits)? {
+            return Ok(None);
+        }
+        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        if objects.has_replacements() {
+            return Ok(None);
+        }
+        let distrusted = |error: &crate::store::Error| {
+            matches!(
+                error,
+                crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_)
+            )
+        };
+        if self.config_bool("core.commitgraph")? != Some(false) {
+            match WalkGraph::with_query(
+                &common.sub(b"objects")?,
+                self.object_hash(),
+                &[],
+                |graph, _| {
+                    let Some(starts) = roots
+                        .iter()
+                        .map(|id| graph.position(id.oid()))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        return Ok(None);
+                    };
+                    self.fold_octopus_graph(graph, &starts, limits, &mut objects)
+                },
+            ) {
+                Ok(Some(Ok(Some(bases)))) => return Ok(Some(bases)),
+                Ok(Some(Ok(None))) | Ok(None) => {}
+                Ok(Some(Err(Error::Other(cause))))
+                    if cause
+                        .downcast_ref::<crate::store::Error>()
+                        .is_some_and(distrusted) => {}
+                Ok(Some(Err(error))) => return Err(error),
+                Err(error) if distrusted(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // Fallback for unindexed suffixes or repositories without a commit-graph:
+        // fold via bounded `try_paint_with` (graph + unindexed or ODB frontier).
+        let mut bases = vec![roots[0]];
+        for &next in &roots[1..] {
+            if bases.len() == 1 && bases[0] == next {
+                continue;
+            }
+            let mut step = Vec::with_capacity(1 + bases.len());
+            step.push(next);
+            step.extend_from_slice(&bases);
+            let Some(next_bases) =
+                self.try_paint_with(&step, limits, BaseOrder::ByDate, false, Some(&mut objects))?
+            else {
+                return Ok(None);
+            };
+            bases = next_bases;
+            if bases.is_empty() {
+                break;
+            }
+        }
+        Ok(Some(bases))
+    }
+
+    fn fold_octopus_graph(
+        &self,
+        graph: &WalkGraph,
+        starts: &[u32],
+        limits: GraphLimits,
+        objects: &mut crate::inspection::InspectionObjects,
+    ) -> Result<Option<Vec<ObjectId>>, Error> {
+        if !graph.uses_v2()
+            && starts.iter().any(|&p| {
+                graph.unproven_generation(p).ok() == Some(crate::store::commit_graph::MAX_LEVEL)
+            })
+        {
+            return Ok(None);
+        }
+        let mut unique = Vec::with_capacity(starts.len());
+        let mut seen_starts = HashSet::with_capacity(starts.len());
+        for &p in starts {
+            if seen_starts.insert(p) {
+                unique.push(p);
+            }
+        }
+        let entry_seeds: Vec<(u32, u8)> = unique.iter().map(|&p| (p, 1)).collect();
+        if !self.entries_match(graph, &entry_seeds, objects)? {
+            return Ok(None);
+        }
+        let bases = if unique.len() <= 1 {
+            unique
+        } else {
+            // `merge-base --octopus` is commutative and associative: sorting
+            // tips by ascending topological `level` (distance from root, NOT
+            // committer timestamp) collapses the shortest branches first so
+            // longer branches can prove reachability along their first-parent
+            // chain in O(distance) without priority-queue painting every
+            // intermediate side-branch commit.
+            let mut ranked: Vec<(u64, u32)> =
+                unique.into_iter().map(|p| (graph.level(p), p)).collect();
+            ranked.sort_unstable_by_key(|&(lvl, _)| lvl);
+
+            let mut paint = Paint::default();
+            let mut bases = vec![ranked[0].1];
+            let mut base_level = ranked[0].0;
+            let mut above_base: Option<crate::store::commit_graph::BitSet> = None;
+            let mut chain = Vec::new();
+            let mut seeds = Vec::new();
+            let mut fp_rows = 0usize;
+            let mut fp_links = 0usize;
+
+            for &(next_level, next) in &ranked[1..] {
+                if bases.len() == 1 && bases[0] == next {
+                    continue;
+                }
+                if bases.len() == 1 && next_level >= base_level {
+                    let target = bases[0];
+                    chain.clear();
+                    let mut cur = next;
+                    let mut reached = false;
+                    loop {
+                        if cur == target
+                            || above_base.as_ref().is_some_and(|bits| bits.contains(cur))
+                        {
+                            reached = true;
+                            break;
+                        }
+                        if graph.level(cur) < base_level {
+                            break;
+                        }
+                        charge(&mut fp_rows, 1, "commits", limits.max_commits)?;
+                        crate::store::bump_graph_visited_nodes();
+                        chain.push(cur);
+                        let parents = graph.parents(cur);
+                        charge(
+                            &mut fp_links,
+                            parents.len(),
+                            "parent links",
+                            limits.max_parent_links,
+                        )?;
+                        let Some(&first) = parents.first() else {
+                            break;
+                        };
+                        cur = first;
+                    }
+                    if reached {
+                        if !chain.is_empty() {
+                            let bits = above_base.get_or_insert_with(|| {
+                                crate::store::commit_graph::BitSet::with_bits(graph.len())
+                            });
+                            for &node in &chain {
+                                bits.insert(node);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                paint.reset();
+                seeds.clear();
+                seeds.push((next, 1));
+                for &base in &bases {
+                    seeds.push((base, 2));
+                }
+                let Some(next_bases) = paint.bases(graph, &seeds, limits)? else {
+                    return Ok(None);
+                };
+                bases = next_bases;
+                if bases.is_empty() {
+                    break;
+                }
+                if bases.len() == 1 {
+                    base_level = graph.level(bases[0]);
+                    above_base = None;
+                }
+            }
+            bases
+        };
+        let mut dated = Vec::with_capacity(bases.len());
+        for pos in bases {
+            let id = ObjectId::from(graph.id(pos));
+            if !objects.contains_local(id)? {
+                return Ok(None);
+            }
+            let (kind, data) = objects.read(id)?;
+            if kind != ObjectKind::Commit
+                || !crate::rev_list::row_matches(graph, self.object_hash(), pos, &data)?
+            {
+                return Ok(None);
+            }
+            dated.push((
+                Reverse(
+                    crate::log_show::Commit::parse(&data, self.object_hash())?
+                        .committer
+                        .seconds,
+                ),
+                id,
+            ));
+        }
+        dated.sort_unstable();
+        if dated.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Ok(None);
+        }
+        Ok(Some(dated.into_iter().map(|(_, id)| id).collect()))
     }
 
     /// The given commits that are not reachable from another given commit,

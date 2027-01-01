@@ -2712,6 +2712,7 @@ impl<'a> History<'a> {
     fn virtual_options(&self, strategy: StrategyOptions) -> super::merge_tree::VirtualOptions {
         super::merge_tree::VirtualOptions {
             space: strategy.space,
+            ignore_cr_at_eol: false,
             patience: strategy.patience,
             renormalize: strategy.renormalize,
             rename_threshold: self.rename_threshold,

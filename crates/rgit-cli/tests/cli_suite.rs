@@ -284,6 +284,14 @@ mod wave22_history_dag;
 mod wave22_refs_rss;
 #[path = "cli_suite/wave22_worktree_blame.rs"]
 mod wave22_worktree_blame;
+#[path = "cli_suite/wave23_bisect_octopus_describe_log.rs"]
+mod wave23_bisect_octopus_describe_log;
+#[path = "cli_suite/wave23_blame_dirstat_rename.rs"]
+mod wave23_blame_dirstat_rename;
+#[path = "cli_suite/wave23_patch_requestpull_mergetree.rs"]
+mod wave23_patch_requestpull_mergetree;
+#[path = "cli_suite/wave23_shortlog_refs_pack_floor.rs"]
+mod wave23_shortlog_refs_pack_floor;
 mod wave26_28_dst_scaling_audit;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log_cli;

@@ -1804,14 +1804,15 @@ pub fn run(
                 similarity.copies = None;
                 similarity.copies_harder = false;
             }
-            // Fast path for pure commit-OID listings (`log --format=%H` with
-            // no diff, graph, filters, pathspecs, notes, or per-commit metadata):
-            // check the compiled format directly (`is_pure_full_hash`) and stream
-            // commit IDs via `rev_list` + commit-graph without inflating commit
-            // objects or scanning loose fanouts for unused abbreviations.
+            // Streaming fast path for graph-only `--format` templates
+            // (`%H`, `%h`, `%P`, `%p`, `%T`, `%t`, `%ct`, `%m`, literals,
+            // `%n`, `%%`, `%xNN`, `%C(...)`) with no diff, graph, filters,
+            // pathspecs, notes, decorations, or commit-body metadata: stream
+            // directly from validated commit-graph rows into a 64 KiB buffer
+            // without inflating commit objects or buffering `Vec<HistoryEntry>`.
             if diff == HistoryDiff::None
                 && !args.pretty.is_oneline()
-                && format.is_pure_full_hash()
+                && let Some(plan) = format.graph_only_plan()
                 && !args.order.raw
                 && !args.targets.graph
                 && !display.follow
@@ -1830,21 +1831,32 @@ pub fn run(
                 && search.find_object.is_none()
                 && line_trace.is_none()
                 && decoration_filter.is_empty()
+                && !walk.full_history
+                && !walk.simplify_merges
+                && !walk.simplify_by_decoration
             {
-                let hex_len = repo.object_hash().byte_len() * 2;
-                let rev_args: Vec<&rgit_core::BStr> =
-                    if revisions.is_empty() && !walk.has_ref_selectors() {
-                        vec![rgit_core::BStr::new(b"HEAD")]
-                    } else {
-                        revisions.clone()
-                    };
-                let listed = repo.rev_list(&rev_args, &walk, rgit_core::GraphLimits::default())?;
-                if listed.graph_warning.is_none() {
-                    let mut buf = Vec::with_capacity(listed.commits.len() * (hex_len + 1));
-                    for commit in listed.commits {
-                        writeln!(buf, "{}", commit.id)?;
+                let mut buf = Vec::with_capacity(64 * 1024);
+                let mut abbrev = None;
+                let mut first = true;
+                let streamed = repo.try_stream_graph_log(
+                    &revisions,
+                    &walk,
+                    plan.needs_tree,
+                    plan.needs_parents,
+                    |row| -> Result<()> {
+                        format.render_graph_row(&mut buf, &row, &mut abbrev, first)?;
+                        first = false;
+                        if buf.len() >= 64 * 1024 {
+                            out.write_all(&buf)?;
+                            buf.clear();
+                        }
+                        Ok(())
+                    },
+                )?;
+                if streamed {
+                    if !buf.is_empty() {
+                        out.write_all(&buf)?;
                     }
-                    out.write_all(&buf)?;
                     return Ok(Some(0));
                 }
             }

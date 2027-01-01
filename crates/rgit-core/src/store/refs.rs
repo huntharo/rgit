@@ -1,7 +1,7 @@
 //! Local references and revision lookup.
 use std::{
     borrow::Cow,
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     collections::{BTreeMap, BTreeSet},
 };
 
@@ -315,7 +315,7 @@ impl Repository {
         {
             return Ok(false);
         }
-        let view = RefView::open(self)?;
+        let view = self.lookup_view()?;
         let mut found = false;
         for candidate in dwim(name) {
             if validate_name(&candidate).is_ok() && view.value(&candidate)?.is_some() {
@@ -339,7 +339,7 @@ impl Repository {
     }
 
     pub(crate) fn reference_full_name(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        let view = RefView::open(self)?;
+        let view = self.lookup_view()?;
         let expanded = self.revision_alias(name, &view)?;
         let name = expanded.as_deref().unwrap_or(name);
         let candidates = dwim(name);
@@ -357,7 +357,7 @@ impl Repository {
     }
 
     fn shorten_reference_with_mode(&self, full: &[u8], strict: bool) -> Result<Vec<u8>, Error> {
-        let view = RefView::open(self)?;
+        let view = self.lookup_view()?;
         for prefix in [
             b"refs/remotes/".as_slice(),
             b"refs/heads/",
@@ -591,6 +591,7 @@ impl Repository {
             listed: OnceCell::new(),
             packed_meta: None,
             replaced_packed: OnceCell::new(),
+            saw_refs_replace: Cell::new(None),
             kind: self.format().hash,
             table: None,
         }
@@ -607,8 +608,8 @@ impl Repository {
         if self.format().reftable {
             return self.head_view();
         }
-        let packed_meta = self.shared().lstat(b"packed-refs")?;
-        let packed = PackedRefs::open_in(self.shared(), self.format().hash)?;
+        let (packed, packed_meta) =
+            PackedRefs::open_in_with_meta(self.shared(), self.format().hash, 256)?;
         crate::write::failpoint("inspect.refs-snapshot")?;
         Ok(RefView {
             packed,
@@ -663,17 +664,17 @@ impl Repository {
 
     /// Resolve object IDs and refs, with bounded ancestry and peeling suffixes.
     pub fn resolve(&self, revision: &[u8]) -> Result<Oid, Error> {
-        if self.format().reftable {
-            let refs = self.lookup_view()?;
-            let db = if refs.no_table_replacements()? {
-                self.raw_object_database()?
-            } else {
-                self.object_database()?
-            };
-            return self.resolve_with_refs(revision, &refs, &mut ReadSession::new(&db));
-        }
-        let db = self.object_database()?;
-        self.resolve_with(revision, &mut ReadSession::new(&db))
+        let refs = if revision.split(|&b| matches!(b, b'^' | b'~')).next() == Some(b"HEAD") {
+            self.head_view()?
+        } else {
+            self.lookup_view()?
+        };
+        let db = if refs.no_table_replacements()? {
+            self.raw_object_database()?
+        } else {
+            self.object_database()?
+        };
+        self.resolve_with_refs(revision, &refs, &mut ReadSession::new(&db))
     }
 
     pub(crate) fn resolve_with<D: std::borrow::Borrow<super::odb::ObjectDatabase>>(
@@ -723,14 +724,14 @@ impl Repository {
             oid_from_hex(self.format().hash, &name.to_ascii_lowercase())?
         } else {
             let name = if name == b"@" { b"HEAD" } else { name };
-            match refs.resolve_name(name) {
-                Ok((oid, full)) => {
+            match refs.resolve_name_peeled(name) {
+                Ok((reference, full)) => {
                     if suffixes.is_empty()
                         && (full.starts_with(b"refs/") || full.as_ref() == b"HEAD")
                     {
                         matched = Some(full.into_owned());
                     }
-                    oid
+                    reference.oid
                 }
                 Err(Error::MissingRef(_))
                     if (4..self.format().hash.byte_len() * 2).contains(&name.len())
@@ -895,6 +896,8 @@ pub(crate) struct RefView<'a> {
     listed: OnceCell<PackedRefs>,
     packed_meta: Option<Meta>,
     replaced_packed: OnceCell<PackedRefs>,
+    /// Memoized presence of `refs/replace` observed while scanning `refs/`.
+    saw_refs_replace: Cell<Option<bool>>,
     kind: HashKind,
     table: Option<TableRefs>,
 }
@@ -947,6 +950,7 @@ impl<'a> RefView<'a> {
                 listed: OnceCell::new(),
                 packed_meta: None,
                 replaced_packed: OnceCell::new(),
+                saw_refs_replace: Cell::new(None),
                 kind,
                 table: Some(TableRefs {
                     tables: stack.ref_tables().map_err(table_error)?,
@@ -959,14 +963,22 @@ impl<'a> RefView<'a> {
             }
             return Ok(view);
         }
-        let packed_meta = repo.shared().lstat(b"packed-refs")?;
-        let packed = if prefixes.is_some() || limit.is_some() {
-            PackedRefs::open_in(repo.shared(), kind)?
+        let (packed, packed_meta) = if prefixes.is_some() || limit.is_some() {
+            let head_hint = match (prefixes.is_none(), limit) {
+                (true, Some(n)) => n
+                    .saturating_mul(kind.byte_len() * 2 + 28)
+                    .saturating_add(64)
+                    .clamp(4096, 65536),
+                _ => 256,
+            };
+            PackedRefs::open_in_with_meta(repo.shared(), kind, head_hint)?
         } else {
-            match read_optional(repo.shared(), b"packed-refs", PACKED_REFS_LIMIT)? {
+            let packed_meta = repo.shared().lstat(b"packed-refs")?;
+            let packed = match read_optional(repo.shared(), b"packed-refs", PACKED_REFS_LIMIT)? {
                 Some(bytes) => PackedRefs::parse(bytes, kind)?,
                 None => PackedRefs::empty(kind),
-            }
+            };
+            (packed, packed_meta)
         };
         let view = Self {
             repo,
@@ -975,6 +987,7 @@ impl<'a> RefView<'a> {
             listed: OnceCell::new(),
             packed_meta,
             replaced_packed: OnceCell::new(),
+            saw_refs_replace: Cell::new(None),
             kind,
             table: None,
             prefixes,
@@ -1015,6 +1028,9 @@ impl<'a> RefView<'a> {
         let Some(directory) = base.strip_suffix(b"/") else {
             return Ok(false);
         };
+        if directory == b"refs/replace" && self.saw_refs_replace.get() == Some(false) {
+            return Ok(self.packed.has_prefix(&base)? == Some(false));
+        }
         if self.repo.shared().lstat(directory)?.is_some() {
             return Ok(false);
         }
@@ -1132,7 +1148,9 @@ impl<'a> RefView<'a> {
             if loose_limit.is_some_and(|lim| direct_loose >= lim) {
                 break;
             }
-            if let Some(directory) = loose_directory(self.repo.shared(), prefix)? {
+            if let Some(directory) =
+                loose_directory(self.repo.shared(), prefix, Some(&self.saw_refs_replace))?
+            {
                 collect_checked_values(
                     self.repo.shared(),
                     &directory,
@@ -1143,6 +1161,7 @@ impl<'a> RefView<'a> {
                     invalid.as_deref_mut(),
                     loose_limit,
                     &mut direct_loose,
+                    Some(&self.saw_refs_replace),
                     |name| self.lists(name),
                 )?;
             }
@@ -1164,6 +1183,7 @@ impl<'a> RefView<'a> {
                     invalid.as_deref_mut(),
                     None,
                     &mut ignored_direct,
+                    None,
                     |name| self.lists(name),
                 )?;
             }
@@ -1471,7 +1491,8 @@ impl<'a> RefView<'a> {
         let local = is_per_worktree(name);
         // Descending through a leaf or looking up a directory does not name a ref.
         let packed = || -> Result<Option<Value>, Error> {
-            let captured = if self.lists(name)
+            let captured = if self.limit.is_none()
+                && self.lists(name)
                 && let Some(listed) = self.listed.get()
             {
                 listed.get(name)?
@@ -1534,6 +1555,54 @@ impl<'a> RefView<'a> {
         Ok(self.follow(name)?.map(|reference| reference.oid))
     }
 
+    /// Whether `name` resolves to a valid live reference in this view.
+    /// Used by bounded/prefixed `ref_format` `%(refname:short)` disambiguation
+    /// without enumerating the entire reference namespace or reading unrelated
+    /// `packed-refs` windows.
+    pub(crate) fn has_ref_name(&self, name: &[u8]) -> bool {
+        if validate_name(name).is_err() {
+            return false;
+        }
+        if self.table.is_none() {
+            for prefix in [b"refs/tags/".as_slice(), b"refs/heads/", b"refs/remotes/"] {
+                if name.starts_with(prefix)
+                    && matches!(self.packed.has_prefix(prefix), Ok(Some(false)))
+                {
+                    let anchor = if is_per_worktree(name) {
+                        &self.repo.git
+                    } else {
+                        self.repo.shared()
+                    };
+                    if !matches!(anchor.lstat(name), Ok(Some(_))) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+        matches!(self.follow(name), Ok(Some(_)))
+    }
+
+    /// Conservative check for whether any ref might exist under a namespace
+    /// prefix such as `refs/tags/`, `refs/heads/`, or `refs/remotes/`.
+    /// Returns `false` only when both loose directory and `packed-refs` prove
+    /// the namespace is empty.
+    pub(crate) fn may_have_namespace(&self, prefix: &[u8]) -> bool {
+        if self.table.is_some() {
+            return true;
+        }
+        let Some(dir) = prefix.strip_suffix(b"/") else {
+            return true;
+        };
+        if self.repo.shared().lstat(dir).ok().flatten().is_some() {
+            return true;
+        }
+        if self.repo.common.is_some() && self.repo.git.lstat(dir).ok().flatten().is_some() {
+            return true;
+        }
+        !matches!(self.packed.has_prefix(prefix), Ok(Some(false)))
+    }
+
     fn follow(&self, name: &[u8]) -> Result<Option<PackedRef>, Error> {
         self.follow_recording(name, &mut None)
     }
@@ -1564,11 +1633,6 @@ impl<'a> RefView<'a> {
             }
         }
         Err(Error::Limit("symbolic reference depth"))
-    }
-
-    fn resolve_name<'n>(&self, name: &'n [u8]) -> Result<(Oid, Cow<'n, [u8]>), Error> {
-        let (reference, resolved) = self.resolve_name_peeled(name)?;
-        Ok((reference.oid, resolved))
     }
 
     fn resolve_name_peeled<'n>(&self, name: &'n [u8]) -> Result<(PackedRef, Cow<'n, [u8]>), Error> {
@@ -1724,7 +1788,11 @@ pub(crate) fn collect_private(git: &Anchor, names: &mut BTreeSet<Vec<u8>>) -> Re
 /// The loose directory holding every name that starts with `prefix`, when
 /// it exists. Each step compares listed names, because a lookup would accept
 /// another spelling on a file system that ignores case.
-fn loose_directory(anchor: &Anchor, prefix: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+fn loose_directory(
+    anchor: &Anchor,
+    prefix: &[u8],
+    saw_refs_replace: Option<&Cell<Option<bool>>>,
+) -> Result<Option<Vec<u8>>, Error> {
     if b"refs/".starts_with(prefix) {
         return Ok(Some(b"refs".to_vec()));
     }
@@ -1737,7 +1805,14 @@ fn loose_directory(anchor: &Anchor, prefix: &[u8]) -> Result<Option<Vec<u8>>, Er
     }
     let mut directory = b"refs".to_vec();
     for part in parts {
-        let found = read_present(anchor, &directory)?
+        let entries = read_present(anchor, &directory)?;
+        if directory == b"refs"
+            && let Some(cell) = saw_refs_replace
+            && cell.get().is_none()
+        {
+            cell.set(Some(entries.iter().any(|(name, _)| name == b"replace")));
+        }
+        let found = entries
             .into_iter()
             .any(|(name, kind)| name == part && kind == Kind::Dir);
         if !found {
@@ -1860,6 +1935,7 @@ fn collect_checked_values(
     mut invalid: Option<&mut Vec<Vec<u8>>>,
     limit: Option<usize>,
     direct_found: &mut usize,
+    saw_refs_replace: Option<&Cell<Option<bool>>>,
     want: impl Fn(&[u8]) -> bool,
 ) -> Result<(), Error> {
     if optional && anchor.lstat(prefix)?.is_none() {
@@ -1875,35 +1951,41 @@ fn collect_checked_values(
             entries: Vec<(Vec<u8>, Kind)>,
             index: usize,
         }
-        let open_frame = |parent: Vec<u8>| -> Result<Option<Frame>, Error> {
-            let dir_anchor = match anchor.sub(&parent) {
-                Ok(dir) => dir,
-                Err(crate::Error::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound && parent != b"refs" =>
+        let open_frame =
+            |base_anchor: &Anchor, rel: &[u8], parent: Vec<u8>| -> Result<Option<Frame>, Error> {
+                let dir_anchor = match base_anchor.sub(rel) {
+                    Ok(dir) => dir,
+                    Err(crate::Error::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound && parent != b"refs" =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let mut entries = match dir_anchor.read_dir_types(b"") {
+                    Ok(entries) => entries,
+                    Err(crate::Error::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound && parent != b"refs" =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if parent == b"refs"
+                    && let Some(cell) = saw_refs_replace
                 {
-                    return Ok(None);
+                    cell.set(Some(entries.iter().any(|(name, _)| name == b"replace")));
                 }
-                Err(error) => return Err(error.into()),
+                entries.sort_unstable_by(compare_ref_dir_entries);
+                Ok(Some(Frame {
+                    parent,
+                    dir_anchor,
+                    entries,
+                    index: 0,
+                }))
             };
-            let mut entries = match dir_anchor.read_dir_types(b"") {
-                Ok(entries) => entries,
-                Err(crate::Error::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound && parent != b"refs" =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error.into()),
-            };
-            entries.sort_unstable_by(compare_ref_dir_entries);
-            Ok(Some(Frame {
-                parent,
-                dir_anchor,
-                entries,
-                index: 0,
-            }))
-        };
         let mut stack = Vec::new();
-        if let Some(frame) = open_frame(prefix.to_vec())? {
+        if let Some(frame) = open_frame(anchor, prefix, prefix.to_vec())? {
             stack.push(frame);
         }
         while let Some(frame) = stack.last_mut() {
@@ -1949,7 +2031,7 @@ fn collect_checked_values(
                 (Err(error), None) => return Err(error),
             }
             if kind == Kind::Dir {
-                if let Some(child) = open_frame(name)? {
+                if let Some(child) = open_frame(&frame.dir_anchor, &leaf, name)? {
                     stack.push(child);
                 }
             } else {
@@ -1989,16 +2071,24 @@ fn collect_checked_values(
         }
         return Ok(());
     }
-    let mut pending = vec![prefix.to_vec()];
-    while let Some(parent) = pending.pop() {
-        let dir_anchor = match anchor.sub(&parent) {
-            Ok(dir) => dir,
-            Err(crate::Error::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound && parent != b"refs" =>
-            {
-                continue;
+    const MAX_OPEN_DIR_ANCHORS: usize = 32;
+    let mut open_anchors = 0usize;
+    let mut pending: Vec<(Vec<u8>, Option<Anchor>)> = vec![(prefix.to_vec(), None)];
+    while let Some((parent, existing_anchor)) = pending.pop() {
+        let dir_anchor = match existing_anchor {
+            Some(dir) => {
+                open_anchors = open_anchors.saturating_sub(1);
+                dir
             }
-            Err(error) => return Err(error.into()),
+            None => match anchor.sub(&parent) {
+                Ok(dir) => dir,
+                Err(crate::Error::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound && parent != b"refs" =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            },
         };
         let entries = match dir_anchor.read_dir_types(b"") {
             Ok(entries) => entries,
@@ -2009,6 +2099,11 @@ fn collect_checked_values(
             }
             Err(error) => return Err(error.into()),
         };
+        if parent == b"refs"
+            && let Some(cell) = saw_refs_replace
+        {
+            cell.set(Some(entries.iter().any(|(name, _)| name == b"replace")));
+        }
         for (leaf, kind) in entries {
             count += 1;
             if out.len() >= REF_COUNT_LIMIT || count > REF_COUNT_LIMIT {
@@ -2042,7 +2137,23 @@ fn collect_checked_values(
                 (Err(error), None) => return Err(error),
             }
             if kind == Kind::Dir {
-                pending.push(name);
+                let child = if open_anchors < MAX_OPEN_DIR_ANCHORS {
+                    match dir_anchor.sub(&leaf) {
+                        Ok(dir) => {
+                            open_anchors += 1;
+                            Some(dir)
+                        }
+                        Err(crate::Error::Io(error))
+                            if error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    None
+                };
+                pending.push((name, child));
             } else {
                 let known = if matches!(kind, Kind::File { .. }) && want(&name) {
                     if let Ok((mut file, meta)) = dir_anchor.open_read(&leaf)

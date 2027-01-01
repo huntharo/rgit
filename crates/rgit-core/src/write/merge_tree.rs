@@ -32,15 +32,123 @@ type Pending = BTreeMap<ObjectId, Vec<u8>>;
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct VirtualOptions {
     pub(super) space: merge::LineSpace,
+    pub(super) ignore_cr_at_eol: bool,
     pub(super) patience: bool,
     pub(super) renormalize: bool,
     pub(super) rename_threshold: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MergeTreeOptions {
+    virtual_options: VirtualOptions,
+    favor: merge::Favor,
+    diff_algorithm: Option<crate::diff_options::DiffAlgorithm>,
+}
+
+impl MergeTreeOptions {
+    fn parse(values: &[&[u8]]) -> Result<Self, Error> {
+        use crate::diff_options::DiffAlgorithm;
+        let mut opts = Self::default();
+        for &value in values {
+            match value {
+                b"ours" => opts.favor = merge::Favor::Ours,
+                b"theirs" => opts.favor = merge::Favor::Theirs,
+                b"patience" | b"diff-algorithm=patience" => {
+                    opts.virtual_options.patience = true;
+                    opts.diff_algorithm = Some(DiffAlgorithm::Patience);
+                }
+                b"histogram" | b"diff-algorithm=histogram" => {
+                    opts.virtual_options.patience = false;
+                    opts.diff_algorithm = Some(DiffAlgorithm::Histogram);
+                }
+                b"diff-algorithm=myers" | b"diff-algorithm=default" => {
+                    opts.virtual_options.patience = false;
+                    opts.diff_algorithm = Some(DiffAlgorithm::Myers);
+                }
+                b"diff-algorithm=minimal" => {
+                    opts.virtual_options.patience = false;
+                    opts.diff_algorithm = Some(DiffAlgorithm::Minimal);
+                }
+                b"ignore-space-change" => {
+                    opts.virtual_options.space = merge::LineSpace::Change;
+                    opts.virtual_options.ignore_cr_at_eol = false;
+                }
+                b"ignore-all-space" => {
+                    opts.virtual_options.space = merge::LineSpace::All;
+                    opts.virtual_options.ignore_cr_at_eol = false;
+                }
+                b"ignore-space-at-eol" => {
+                    opts.virtual_options.space = merge::LineSpace::AtEol;
+                    opts.virtual_options.ignore_cr_at_eol = false;
+                }
+                b"ignore-cr-at-eol" => {
+                    opts.virtual_options.space = merge::LineSpace::Exact;
+                    opts.virtual_options.ignore_cr_at_eol = true;
+                }
+                b"renormalize" => opts.virtual_options.renormalize = true,
+                b"no-renormalize" => opts.virtual_options.renormalize = false,
+                b"no-renames" => opts.virtual_options.rename_threshold = Some(0),
+                b"find-renames" => opts.virtual_options.rename_threshold = Some(50),
+                _ => {
+                    if let Some(raw) = value
+                        .strip_prefix(b"rename-threshold=")
+                        .or_else(|| value.strip_prefix(b"find-renames="))
+                    {
+                        let threshold = parse_merge_tree_rename_threshold(raw)?;
+                        opts.virtual_options.rename_threshold = Some(threshold);
+                    } else {
+                        return Err(Error::UnsupportedCapability(
+                            "merge-tree strategy option (supported: ours, theirs, patience, \
+                             histogram, diff-algorithm=myers|minimal|patience|histogram|default, \
+                             ignore-space-change, ignore-all-space, ignore-space-at-eol, \
+                             ignore-cr-at-eol, renormalize, no-renormalize, no-renames, \
+                             find-renames[=<n>], rename-threshold=<n>)",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(opts)
+    }
+}
+
+fn parse_merge_tree_rename_threshold(raw: &[u8]) -> Result<u8, Error> {
+    if raw.is_empty() || raw == b"%" {
+        return Ok(50);
+    }
+    let spec = std::str::from_utf8(raw)
+        .map_err(|_| Error::UnsupportedCapability("invalid rename-threshold"))?;
+    let parsed = if let Some(percent) = spec.strip_suffix('%') {
+        let value = percent
+            .parse::<f64>()
+            .map_err(|_| Error::UnsupportedCapability("invalid rename-threshold"))?;
+        if !(0.0..=100.0).contains(&value) {
+            return Err(Error::UnsupportedCapability("invalid rename-threshold"));
+        }
+        value.ceil() as u8
+    } else if spec.bytes().all(|byte| byte.is_ascii_digit()) {
+        // Git treats bare digits as a fractional similarity score: `5` -> 50%,
+        // `05` -> 5%, `50` -> 50%, `555` -> 56%.
+        let mut digits = spec.bytes().chain(std::iter::repeat(b'0'));
+        let tens = digits.next().unwrap_or(b'0') - b'0';
+        let units = digits.next().unwrap_or(b'0') - b'0';
+        tens * 10 + units + u8::from(spec.as_bytes().iter().skip(2).any(|&byte| byte != b'0'))
+    } else {
+        return Err(Error::UnsupportedCapability("invalid rename-threshold"));
+    };
+    if parsed == 0 {
+        Ok(50)
+    } else {
+        Ok(parsed.min(100))
+    }
 }
 
 struct MergeContext {
     style: merge::ConflictStyle,
     info_attrs: Option<Vec<u8>>,
     options: VirtualOptions,
+    favor: merge::Favor,
+    diff_algorithm: Option<crate::diff_options::DiffAlgorithm>,
     conversion: Option<crate::conversion::Config>,
 }
 
@@ -50,6 +158,23 @@ impl MergeContext {
         common: &crate::fsx::Anchor,
         options: VirtualOptions,
     ) -> Result<Self, Error> {
+        Self::open_with_merge_options(
+            repo,
+            common,
+            MergeTreeOptions {
+                virtual_options: options,
+                favor: merge::Favor::None,
+                diff_algorithm: None,
+            },
+        )
+    }
+
+    fn open_with_merge_options(
+        repo: &Repository,
+        common: &crate::fsx::Anchor,
+        merge_options: MergeTreeOptions,
+    ) -> Result<Self, Error> {
+        let options = merge_options.virtual_options;
         let style = repo.conflict_style()?;
         let (_, info_attrs) = super::read_info_metadata(common)?;
         let conversion = if options.renormalize {
@@ -68,6 +193,8 @@ impl MergeContext {
             style,
             info_attrs,
             options,
+            favor: merge_options.favor,
+            diff_algorithm: merge_options.diff_algorithm,
             conversion,
         })
     }
@@ -90,6 +217,7 @@ struct MergePlan {
     blobs: Pending,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum MergeDriver {
     Text,
     Binary,
@@ -414,10 +542,23 @@ impl Repository {
         base: Option<&BStr>,
         allow_unrelated: bool,
     ) -> Result<MergeTree, Error> {
+        self.merge_tree_with_options(ours, theirs, base, allow_unrelated, &[])
+    }
+
+    pub fn merge_tree_with_options(
+        &self,
+        ours: &BStr,
+        theirs: &BStr,
+        base: Option<&BStr>,
+        allow_unrelated: bool,
+        strategy_options: &[&[u8]],
+    ) -> Result<MergeTree, Error> {
+        let merge_options = MergeTreeOptions::parse(strategy_options)?;
         let _fsync = self.enter_fsync_policy()?;
         let common = self.common_anchor()?;
         check_object_store(&common)?;
         let mut objects = InspectionObjects::new(self, &common)?;
+        objects.expect_long_walk();
         let resolve_fast =
             |revs: &[&BStr], objects: &mut InspectionObjects| -> Result<Vec<ObjectId>, Error> {
                 if let Some(ids) = self.resolve_hex_commits_with(revs, objects)? {
@@ -474,7 +615,7 @@ impl Repository {
                 messages: Vec::new(),
             });
         }
-        let ctx = MergeContext::open(self, &common, VirtualOptions::default())?;
+        let ctx = MergeContext::open_with_merge_options(self, &common, merge_options)?;
         let ([base, left, right], unchanged, known_trees, untouched, label, virtual_blobs) =
             if let Some(root) = single {
                 let (trees, unchanged, known, untouched) =
@@ -607,13 +748,41 @@ impl Repository {
         } = inputs;
         let style = ctx.style;
         let info = ctx.info_attrs.as_deref();
+        const BLOB_CACHE_LIMIT: usize = 32 * 1024 * 1024;
+        let mut blob_cache: std::collections::HashMap<ObjectId, Vec<u8>> =
+            std::collections::HashMap::new();
+        let mut blob_cache_bytes = 0usize;
+        let read_cached = |objects: &mut InspectionObjects,
+                           blobs: &Pending,
+                           cache: &mut std::collections::HashMap<ObjectId, Vec<u8>>,
+                           cache_bytes: &mut usize,
+                           id: ObjectId|
+         -> Result<Vec<u8>, Error> {
+            if let Some(data) = cache.get(&id) {
+                return Ok(data.clone());
+            }
+            let data = pending_blob(objects, blobs, id)?;
+            if cache_bytes.saturating_add(data.len()) <= BLOB_CACHE_LIMIT {
+                *cache_bytes = cache_bytes.saturating_add(data.len());
+                cache.insert(id, data.clone());
+            }
+            Ok(data)
+        };
         let mut renames = directory::renames(
             self,
             &base,
             &left,
             &right,
             ctx.options.rename_threshold,
-            |entry| pending_blob(objects, &blobs, entry.id),
+            |entry| {
+                read_cached(
+                    objects,
+                    &blobs,
+                    &mut blob_cache,
+                    &mut blob_cache_bytes,
+                    entry.id,
+                )
+            },
         )?;
         // A relocation can introduce a path inside a directory that was
         // identical in all three inputs. Expose its occupants before deciding
@@ -645,7 +814,15 @@ impl Repository {
                 &left,
                 &right,
                 ctx.options.rename_threshold,
-                |entry| pending_blob(objects, &blobs, entry.id),
+                |entry| {
+                    read_cached(
+                        objects,
+                        &blobs,
+                        &mut blob_cache,
+                        &mut blob_cache_bytes,
+                        entry.id,
+                    )
+                },
             )?;
         }
         // Load `.gitattributes` blobs lazily only if a 3-way blob merge runs.
@@ -694,8 +871,15 @@ impl Repository {
                 EntryPlan::MergeBlob { mode, .. } => {
                     let [old, ours_bytes, theirs_bytes] = [stages.base, stages.ours, stages.theirs]
                         .map(|leaf| {
-                            leaf.map(|leaf| pending_blob(objects, &blobs, leaf.oid.into()))
-                                .transpose()
+                            leaf.map(|leaf| {
+                                let id: ObjectId = leaf.oid.into();
+                                if let Some(data) = blob_cache.get(&id) {
+                                    Ok(data.clone())
+                                } else {
+                                    pending_blob(objects, &blobs, id)
+                                }
+                            })
+                            .transpose()
                         });
                     let mut old = old?.unwrap_or_default();
                     let mut ours_bytes = ours_bytes?.unwrap_or_default();
@@ -714,7 +898,11 @@ impl Repository {
                     }
                     let driver = self.merge_driver(&attrs)?;
                     let options = merge::BlobOptions {
-                        favor: merge::Favor::None,
+                        favor: if depth == 0 {
+                            ctx.favor
+                        } else {
+                            merge::Favor::None
+                        },
                         space: ctx.options.space,
                         marker_width: 7 + 2 * depth + 1,
                     };
@@ -725,9 +913,14 @@ impl Repository {
                         base: &ancestor,
                         theirs: &theirs_label,
                     };
+                    let algorithm = ctx.diff_algorithm.or_else(|| {
+                        ctx.options
+                            .patience
+                            .then_some(crate::diff_options::DiffAlgorithm::Patience)
+                    });
                     let outcome = driver
                         .apply(options, &ours_bytes, &theirs_bytes, |options| {
-                            if ctx.options.patience {
+                            if algorithm == Some(crate::diff_options::DiffAlgorithm::Patience) {
                                 super::merge::patience_merge(
                                     [&old, &ours_bytes, &theirs_bytes],
                                     merge_labels,
@@ -735,13 +928,14 @@ impl Repository {
                                     options,
                                 )
                             } else {
-                                super::merge::lines::blob(
+                                super::merge::lines::blob_with_algorithm(
                                     &old,
                                     &ours_bytes,
                                     &theirs_bytes,
                                     merge_labels,
                                     style,
                                     options,
+                                    algorithm,
                                 )
                             }
                         })
@@ -796,6 +990,229 @@ impl Repository {
             .chain(right.keys())
             .map(Vec::as_slice)
             .collect();
+        struct BlobMergeJob<'b> {
+            path: &'b [u8],
+            stages: Stages,
+            base_leaf: Option<Leaf>,
+            mode: u32,
+            old: Vec<u8>,
+            left: Vec<u8>,
+            right: Vec<u8>,
+            driver: MergeDriver,
+            options: merge::BlobOptions,
+            ours_label: Cow<'b, [u8]>,
+            ancestor_label: Cow<'b, [u8]>,
+            theirs_label: Cow<'b, [u8]>,
+        }
+
+        enum PathAction<'b> {
+            Resolved(&'b [u8], Stages, Option<Leaf>),
+            Unmerged(&'b [u8], Stages, Option<Leaf>),
+            MergeBlob(usize),
+        }
+
+        let algorithm = ctx.diff_algorithm.or_else(|| {
+            ctx.options
+                .patience
+                .then_some(crate::diff_options::DiffAlgorithm::Patience)
+        });
+        let ignore_cr_at_eol = ctx.options.ignore_cr_at_eol;
+        let hash_kind = self.object_hash();
+        let run_merge_job =
+            |job: &BlobMergeJob<'_>| -> Result<(BlobPlan, Option<ObjectId>), Error> {
+                let merge_labels = merge::MergeLabels {
+                    ours: &job.ours_label,
+                    base: &job.ancestor_label,
+                    theirs: &job.theirs_label,
+                };
+                let outcome = job
+                    .driver
+                    .apply(job.options, &job.left, &job.right, |options| {
+                        super::merge::lines::blob_with_algorithm_and_cr(
+                            [&job.old, &job.left, &job.right],
+                            merge_labels,
+                            style,
+                            options,
+                            algorithm,
+                            ignore_cr_at_eol,
+                        )
+                    })
+                    .map_err(|_| WorkflowError::Limit("three-way line merge work"))?;
+                let id = match &outcome {
+                    BlobPlan::Clean(data) | BlobPlan::Conflict(data) => {
+                        Some(hash_object(hash_kind, ObjectKind::Blob, data)?)
+                    }
+                    BlobPlan::BinaryConflict => None,
+                };
+                Ok((outcome, id))
+            };
+
+        type BlobMergeChunk = Vec<(usize, BlobPlan, Option<ObjectId>)>;
+        const MERGE_BATCH_BYTES: usize = 32 * 1024 * 1024;
+        let mut actions: Vec<PathAction<'_>> = Vec::new();
+        let mut merge_jobs: Vec<BlobMergeJob<'_>> = Vec::new();
+        let mut pending_merge_bytes = 0usize;
+
+        let flush_batch = |actions: &mut Vec<PathAction<'_>>,
+                           merge_jobs: &mut Vec<BlobMergeJob<'_>>,
+                           pending_merge_bytes: &mut usize,
+                           plan: &mut MergePlan,
+                           virtual_bytes: &mut usize|
+         -> Result<(), Error> {
+            let mut merge_outcomes: Vec<Option<(BlobPlan, Option<ObjectId>)>> =
+                (0..merge_jobs.len()).map(|_| None).collect();
+            if merge_jobs.len() >= 8 {
+                let max_workers = std::env::var("RAYON_NUM_THREADS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map(usize::from)
+                            .unwrap_or(1)
+                    })
+                    .clamp(1, 8);
+                let workers = (merge_jobs.len() / 4).clamp(1, max_workers);
+                let chunk_size = merge_jobs.len().div_ceil(workers);
+                let jobs_ref = merge_jobs.as_slice();
+                let mut results: Vec<Result<BlobMergeChunk, Error>> = Vec::with_capacity(workers);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for (chunk_idx, chunk) in jobs_ref.chunks(chunk_size).enumerate() {
+                        let base_idx = chunk_idx * chunk_size;
+                        handles.push(scope.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for (off, job) in chunk.iter().enumerate() {
+                                let (outcome, id) = run_merge_job(job)?;
+                                out.push((base_idx + off, outcome, id));
+                            }
+                            Ok::<_, Error>(out)
+                        }));
+                    }
+                    for handle in handles {
+                        results.push(handle.join().unwrap_or_else(|_| {
+                            Err(Error::Injected("merge-tree worker panicked"))
+                        }));
+                    }
+                });
+                for chunk in results {
+                    for (idx, outcome, id) in chunk? {
+                        merge_outcomes[idx] = Some((outcome, id));
+                    }
+                }
+            } else {
+                for (idx, job) in merge_jobs.iter().enumerate() {
+                    merge_outcomes[idx] = Some(run_merge_job(job)?);
+                }
+            }
+
+            for action in actions.drain(..) {
+                match action {
+                    PathAction::Resolved(path, stages, leaf) => {
+                        if aligned.nested_conflicts.contains(path) {
+                            plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
+                        }
+                        if let Some(leaf) = leaf {
+                            plan.tree.insert(path.to_vec(), leaf);
+                        }
+                    }
+                    PathAction::Unmerged(path, stages, leaf) => {
+                        plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
+                        if let Some(leaf) = leaf {
+                            plan.tree.insert(path.to_vec(), leaf);
+                        }
+                    }
+                    PathAction::MergeBlob(job_idx) => {
+                        let job = &merge_jobs[job_idx];
+                        let path = job.path;
+                        let stages = job.stages;
+                        let base_leaf = job.base_leaf;
+                        let mode = job.mode;
+                        let (outcome, hashed_id) = merge_outcomes[job_idx]
+                            .take()
+                            .ok_or(Error::Injected("missing merge-tree blob outcome"))?;
+                        if outcome == BlobPlan::BinaryConflict {
+                            plan.messages.push(message(
+                                path,
+                                "CONFLICT (binary)",
+                                &[
+                                    b"warning: Cannot merge binary files: ",
+                                    path,
+                                    b" (",
+                                    ours.as_ref(),
+                                    b" vs. ",
+                                    theirs.as_ref(),
+                                    b")",
+                                ],
+                            ));
+                        }
+                        plan.messages.push(message(
+                            path,
+                            "Auto-merging",
+                            &[b"Auto-merging ", path],
+                        ));
+                        let mode_conflict = base_leaf.is_none()
+                            && matches!((stages.ours, stages.theirs), (Some(a), Some(b)) if a.mode != b.mode);
+                        let conflicted = matches!(outcome, BlobPlan::Conflict(_))
+                            || mode_conflict
+                            || aligned.force_conflict.contains(path)
+                            || aligned.nested_conflicts.contains(path);
+                        let result = match outcome {
+                            BlobPlan::Clean(data) | BlobPlan::Conflict(data) => {
+                                if conflicted {
+                                    plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
+                                }
+                                let id =
+                                    hashed_id.ok_or(Error::Injected("missing merged blob id"))?;
+                                if depth > 0 && !plan.blobs.contains_key(&id) {
+                                    *virtual_bytes = virtual_bytes.saturating_add(data.len());
+                                    if *virtual_bytes > MAX_VIRTUAL_BYTES {
+                                        return Err(
+                                            WorkflowError::Limit("virtual merge bytes").into()
+                                        );
+                                    }
+                                }
+                                plan.blobs.insert(id, data);
+                                Some(Leaf {
+                                    oid: id.oid(),
+                                    mode,
+                                })
+                            }
+                            BlobPlan::BinaryConflict => {
+                                plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
+                                if depth > 0 {
+                                    if let Some(base) = base_leaf {
+                                        Some(Leaf {
+                                            oid: base.oid,
+                                            mode,
+                                        })
+                                    } else {
+                                        // Binary add/add in a virtual merge base
+                                        // uses the empty blob at the merged mode.
+                                        let id = hash_object(hash_kind, ObjectKind::Blob, &[])?;
+                                        plan.blobs.entry(id).or_default();
+                                        Some(Leaf {
+                                            oid: id.oid(),
+                                            mode,
+                                        })
+                                    }
+                                } else {
+                                    // A binary conflict keeps our bytes, but the mode merges independently.
+                                    stages.ours.map(|leaf| Leaf { mode, ..leaf })
+                                }
+                            }
+                        };
+                        if let Some(leaf) = result {
+                            plan.tree.insert(path.to_vec(), leaf);
+                        }
+                    }
+                }
+            }
+            merge_jobs.clear();
+            *pending_merge_bytes = 0;
+            Ok(())
+        };
+
         for path in &paths {
             let stages = Stages {
                 base: base.get(*path).copied(),
@@ -805,16 +1222,12 @@ impl Repository {
             if plan.conflicts.contains_key(*path) {
                 continue;
             }
-            let result = match resolve_path(self, path, stages)? {
+            match resolve_path(self, path, stages)? {
                 EntryPlan::Resolved(leaf) => {
-                    if aligned.nested_conflicts.contains(*path) {
-                        plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
-                    }
-                    leaf
+                    actions.push(PathAction::Resolved(path, stages, leaf));
                 }
                 EntryPlan::Unmerged(_) => {
-                    plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
-                    if depth > 0 {
+                    let leaf = if depth > 0 {
                         // Identical regular-file content with differing
                         // executable bits (whether add/add or replacing a
                         // non-regular base) keeps the first virtual branch's
@@ -831,138 +1244,109 @@ impl Repository {
                         }
                     } else {
                         stages.ours.or(stages.theirs)
-                    }
+                    };
+                    actions.push(PathAction::Unmerged(path, stages, leaf));
                 }
                 EntryPlan::MergeBlob { mode, .. } => {
                     let base_leaf = regular_base(stages);
-                    let [old, left, right] = [base_leaf, stages.ours, stages.theirs].map(|leaf| {
-                        leaf.map(|leaf| pending_blob(objects, &plan.blobs, leaf.oid.into()))
+                    let [old, left_data, right_data] =
+                        [base_leaf, stages.ours, stages.theirs].map(|leaf| {
+                            leaf.map(|leaf| {
+                                let id: ObjectId = leaf.oid.into();
+                                if let Some(data) = blob_cache.get(&id) {
+                                    Ok(data.clone())
+                                } else {
+                                    pending_blob(objects, &plan.blobs, id)
+                                }
+                            })
                             .transpose()
-                    });
+                        });
                     let mut old = old?.unwrap_or_default();
-                    let mut left = left?.unwrap_or_default();
-                    let mut right = right?.unwrap_or_default();
+                    let mut left_data = left_data?.unwrap_or_default();
+                    let mut right_data = right_data?.unwrap_or_default();
                     let attr_map =
                         load_attrs(&mut attribute_files, &attr_entries, objects, &plan.blobs)?;
                     let attrs = attributes::from_snapshot(path, false, info, |name| {
                         attr_map.get(name).map(Vec::as_slice)
                     })?;
                     if let Some(config) = ctx.conversion {
-                        renormalize_blobs(config, &attrs, [&mut old, &mut left, &mut right])?;
+                        renormalize_blobs(
+                            config,
+                            &attrs,
+                            [&mut old, &mut left_data, &mut right_data],
+                        )?;
                     }
                     let mut driver = self.merge_driver(&attrs)?;
                     if base_leaf.is_none()
-                        && [&left, &right]
+                        && [&left_data, &right_data]
                             .iter()
                             .any(|data| data.iter().take(8000).copied().any(merge::binary_byte))
                     {
                         driver = MergeDriver::Binary;
                     }
                     let options = merge::BlobOptions {
-                        favor: merge::Favor::None,
+                        favor: if depth == 0 {
+                            ctx.favor
+                        } else {
+                            merge::Favor::None
+                        },
                         space: ctx.options.space,
                         marker_width: 7 + 2 * depth,
                     };
-                    let [ours_label, ancestor, theirs_label] =
+                    let [ours_label, ancestor_label, theirs_label] =
                         aligned.marker_paths.labels(path, labels, base_label);
-                    let merge_labels = merge::MergeLabels {
-                        ours: &ours_label,
-                        base: &ancestor,
-                        theirs: &theirs_label,
-                    };
-                    let outcome = driver
-                        .apply(options, &left, &right, |options| {
-                            if ctx.options.patience {
-                                super::merge::patience_merge(
-                                    [&old, &left, &right],
-                                    merge_labels,
-                                    style,
-                                    options,
-                                )
-                            } else {
-                                super::merge::lines::blob(
-                                    &old,
-                                    &left,
-                                    &right,
-                                    merge_labels,
-                                    style,
-                                    options,
-                                )
-                            }
-                        })
-                        .map_err(|_| WorkflowError::Limit("three-way line merge work"))?;
-                    if outcome == BlobPlan::BinaryConflict {
-                        plan.messages.push(message(
-                            path,
-                            "CONFLICT (binary)",
-                            &[
-                                b"warning: Cannot merge binary files: ",
-                                path,
-                                b" (",
-                                ours.as_ref(),
-                                b" vs. ",
-                                theirs.as_ref(),
-                                b")",
-                            ],
-                        ));
+                    let job_bytes = old
+                        .len()
+                        .saturating_add(left_data.len())
+                        .saturating_add(right_data.len());
+                    if !merge_jobs.is_empty()
+                        && pending_merge_bytes.saturating_add(job_bytes) > MERGE_BATCH_BYTES
+                    {
+                        flush_batch(
+                            &mut actions,
+                            &mut merge_jobs,
+                            &mut pending_merge_bytes,
+                            &mut plan,
+                            &mut virtual_bytes,
+                        )?;
                     }
-                    plan.messages
-                        .push(message(path, "Auto-merging", &[b"Auto-merging ", path]));
-                    let mode_conflict = base_leaf.is_none()
-                        && matches!((stages.ours, stages.theirs), (Some(a), Some(b)) if a.mode != b.mode);
-                    let conflicted = matches!(outcome, BlobPlan::Conflict(_))
-                        || mode_conflict
-                        || aligned.force_conflict.contains(*path)
-                        || aligned.nested_conflicts.contains(*path);
-                    match outcome {
-                        BlobPlan::Clean(data) | BlobPlan::Conflict(data) => {
-                            if conflicted {
-                                plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
-                            }
-                            let id = hash_object(self.object_hash(), ObjectKind::Blob, &data)?;
-                            if depth > 0 && !plan.blobs.contains_key(&id) {
-                                virtual_bytes = virtual_bytes.saturating_add(data.len());
-                                if virtual_bytes > MAX_VIRTUAL_BYTES {
-                                    return Err(WorkflowError::Limit("virtual merge bytes").into());
-                                }
-                            }
-                            plan.blobs.insert(id, data);
-                            Some(Leaf {
-                                oid: id.oid(),
-                                mode,
-                            })
-                        }
-                        BlobPlan::BinaryConflict => {
-                            plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
-                            if depth > 0 {
-                                if let Some(base) = base_leaf {
-                                    Some(Leaf {
-                                        oid: base.oid,
-                                        mode,
-                                    })
-                                } else {
-                                    // Binary add/add in a virtual merge base
-                                    // uses the empty blob at the merged mode.
-                                    let id =
-                                        hash_object(self.object_hash(), ObjectKind::Blob, &[])?;
-                                    plan.blobs.entry(id).or_default();
-                                    Some(Leaf {
-                                        oid: id.oid(),
-                                        mode,
-                                    })
-                                }
-                            } else {
-                                // A binary conflict keeps our bytes, but the mode merges independently.
-                                stages.ours.map(|leaf| Leaf { mode, ..leaf })
-                            }
-                        }
+                    let job_idx = merge_jobs.len();
+                    pending_merge_bytes = pending_merge_bytes.saturating_add(job_bytes);
+                    merge_jobs.push(BlobMergeJob {
+                        path,
+                        stages,
+                        base_leaf,
+                        mode,
+                        old,
+                        left: left_data,
+                        right: right_data,
+                        driver,
+                        options,
+                        ours_label,
+                        ancestor_label,
+                        theirs_label,
+                    });
+                    actions.push(PathAction::MergeBlob(job_idx));
+                    if pending_merge_bytes >= MERGE_BATCH_BYTES {
+                        flush_batch(
+                            &mut actions,
+                            &mut merge_jobs,
+                            &mut pending_merge_bytes,
+                            &mut plan,
+                            &mut virtual_bytes,
+                        )?;
                     }
                 }
-            };
-            if let Some(leaf) = result {
-                plan.tree.insert(path.to_vec(), leaf);
             }
         }
+        drop(blob_cache);
+        flush_batch(
+            &mut actions,
+            &mut merge_jobs,
+            &mut pending_merge_bytes,
+            &mut plan,
+            &mut virtual_bytes,
+        )?;
 
         // A path one side added under a directory the other side renamed
         // follows `merge.directoryRenames`, as in `merge`. Directory rename

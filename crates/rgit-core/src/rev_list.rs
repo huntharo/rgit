@@ -734,6 +734,28 @@ pub(crate) fn row_matches(
             .eq(commit.parents.iter().map(|id| id.oid())))
 }
 
+/// Scan raw commit headers for the `author ` Unix timestamp without allocating
+/// or parsing tree/parent hex OIDs, committer, encoding, or message bodies.
+fn commit_author_time(data: &[u8]) -> Option<i64> {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        let line = &rest[..end];
+        if line.is_empty() {
+            break;
+        }
+        if let Some(author) = line.strip_prefix(b"author ") {
+            let gt = author.iter().rposition(|&b| b == b'>')?;
+            let after = author.get(gt + 1..)?.strip_prefix(b" ")?;
+            let ts_end = after.iter().position(|&b| b == b' ').unwrap_or(after.len());
+            let ts = std::str::from_utf8(&after[..ts_end]).ok()?;
+            return ts.parse::<i64>().ok();
+        }
+        rest = rest.get(end + 1..).unwrap_or_default();
+    }
+    None
+}
+
 /// Dense edges into the selected commits only, shared by ordering and
 /// bisection. Parents outside the range contribute no weight.
 struct OrderedRows {
@@ -1398,9 +1420,17 @@ impl QueryWalk {
             return Ok(result);
         }
         let mut skip = options.skip;
+        let needs_parent_count = options.merges
+            || options.no_merges
+            || options.min_parents.is_some()
+            || options.max_parents.is_some();
         for entry in list {
-            let (time, parent_count) = self.summary(entry.id)?;
-            let mut selected = options.selects_parent_count(parent_count)
+            let (time, parent_count) = if needs_parent_count {
+                self.summary(entry.id)?
+            } else {
+                (entry.time, 0)
+            };
+            let mut selected = (!needs_parent_count || options.selects_parent_count(parent_count))
                 && (!options.left_only || entry.side == Side::Left)
                 && (!options.right_only || entry.side == Side::Right);
             if selected && let Some((f, needs_commit)) = &mut filter {
@@ -1509,12 +1539,130 @@ impl QueryWalk {
         parents: &HashMap<ObjectId, Vec<ObjectId>>,
         order: Order,
     ) -> Result<Vec<ObjectId>, Error> {
+        // Fast path when all shown commits are in `WalkGraph` with no
+        // parent rewrites: compute boundary membership and intra-boundary
+        // edges entirely in `u32` graph-position space without OID hashing
+        // or repeated OIDL binary searches.
+        if self.graph.len() > 0 && parents.is_empty() {
+            let mut shown_pos = Vec::with_capacity(shown.len());
+            let mut all_indexed = true;
+            for id in shown {
+                if let Some(pos) = self.graph.position(id.oid()) {
+                    shown_pos.push(pos);
+                } else {
+                    all_indexed = false;
+                    break;
+                }
+            }
+            if all_indexed {
+                let mut seen = BitSet::with_bits(self.graph.len());
+                for &pos in &shown_pos {
+                    seen.insert(pos);
+                }
+                let mut pending = Vec::new();
+                for &pos in &shown_pos {
+                    for &parent in self.graph.parents(pos).iter() {
+                        if seen.insert(parent) {
+                            pending.push(parent);
+                        }
+                    }
+                }
+                if pending.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let total = pending.len();
+                let mut index_of = HashMap::<u32, usize>::with_capacity(total);
+                for (i, &pos) in pending.iter().enumerate() {
+                    index_of.insert(pos, i);
+                }
+                let mut children = vec![0usize; total];
+                let mut offsets = Vec::with_capacity(total + 1);
+                offsets.push(0);
+                let mut edges = Vec::new();
+                for &pos in &pending {
+                    for &parent in self.graph.parents(pos).iter() {
+                        if let Some(&pidx) = index_of.get(&parent) {
+                            children[pidx] += 1;
+                            edges.push(pidx);
+                        }
+                    }
+                    offsets.push(edges.len());
+                }
+                let ids: Vec<ObjectId> = pending
+                    .iter()
+                    .map(|&pos| ObjectId::from(self.graph.id(pos)))
+                    .collect();
+                let times: Option<Vec<i64>> = match order {
+                    Order::Default | Order::Topo => None,
+                    Order::Date => Some(pending.iter().map(|&pos| self.graph.time(pos)).collect()),
+                    Order::AuthorDate => {
+                        if self.missing == MissingAction::Error {
+                            Some(self.batch_author_times_vec(&ids)?)
+                        } else {
+                            let mut ts = Vec::with_capacity(total);
+                            for &id in &ids {
+                                ts.push(self.boundary_time(id, order)?);
+                            }
+                            Some(ts)
+                        }
+                    }
+                };
+                let mut result = Vec::with_capacity(total);
+                match times {
+                    None => {
+                        let mut stack: Vec<usize> =
+                            (0..total).filter(|&i| children[i] == 0).collect();
+                        while let Some(i) = stack.pop() {
+                            result.push(ids[i]);
+                            for &pidx in &edges[offsets[i]..offsets[i + 1]] {
+                                children[pidx] -= 1;
+                                if children[pidx] == 0 {
+                                    stack.push(pidx);
+                                }
+                            }
+                        }
+                    }
+                    Some(ts) => {
+                        let mut serial = 0usize;
+                        let mut ready = BinaryHeap::new();
+                        for i in (0..total).rev() {
+                            if children[i] == 0 {
+                                ready.push((ts[i], Reverse(serial), i));
+                                serial += 1;
+                            }
+                        }
+                        while let Some((_, _, i)) = ready.pop() {
+                            result.push(ids[i]);
+                            for &pidx in &edges[offsets[i]..offsets[i + 1]] {
+                                children[pidx] -= 1;
+                                if children[pidx] == 0 {
+                                    ready.push((ts[pidx], Reverse(serial), pidx));
+                                    serial += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if result.len() != total {
+                    return Err(Error::GraphCycle);
+                }
+                return Ok(result);
+            }
+        }
         let mut seen: HashSet<_> = shown.iter().copied().collect();
         let mut pending = Vec::new();
         for id in shown {
-            for &parent in &parents[id] {
-                if seen.insert(parent) {
-                    pending.push(parent);
+            if let Some(ps) = parents.get(id) {
+                for &parent in ps {
+                    if seen.insert(parent) {
+                        pending.push(parent);
+                    }
+                }
+            } else {
+                for parent in self.parents_of(*id, false)? {
+                    if seen.insert(parent) {
+                        pending.push(parent);
+                    }
                 }
             }
         }
@@ -1536,6 +1684,17 @@ impl QueryWalk {
             }
             edges.insert(id, links);
         }
+        let author_times = if order == Order::AuthorDate && self.missing == MissingAction::Error {
+            let vals = self.batch_author_times_vec(&pending)?;
+            let mut map = crate::inspection::IdMap::default();
+            map.reserve(pending.len());
+            for (&id, ts) in pending.iter().zip(vals) {
+                map.insert(id, ts);
+            }
+            Some(map)
+        } else {
+            None
+        };
         pending.retain(|id| !children.contains_key(id));
         let mut result = Vec::with_capacity(members.len());
         match order {
@@ -1556,7 +1715,10 @@ impl QueryWalk {
                 let mut serial = 0usize;
                 let mut ready = BinaryHeap::new();
                 for id in pending.into_iter().rev() {
-                    let time = self.boundary_time(id, order)?;
+                    let time = match &author_times {
+                        Some(map) => map[&id],
+                        None => self.boundary_time(id, order)?,
+                    };
                     ready.push((time, Reverse(serial), id));
                     serial += 1;
                 }
@@ -1566,7 +1728,10 @@ impl QueryWalk {
                         if let Some(n) = children.get_mut(&parent) {
                             *n -= 1;
                             if *n == 0 {
-                                let time = self.boundary_time(parent, order)?;
+                                let time = match &author_times {
+                                    Some(map) => map[&parent],
+                                    None => self.boundary_time(parent, order)?,
+                                };
                                 ready.push((time, Reverse(serial), parent));
                                 serial += 1;
                             }
@@ -1594,6 +1759,11 @@ impl QueryWalk {
             return Ok(0);
         }
         let (_, data) = self.objects.read(id)?;
+        if order == Order::AuthorDate
+            && let Some(ts) = commit_author_time(&data)
+        {
+            return Ok(ts);
+        }
         let commit = Commit::parse(&data, self.hash)?;
         Ok(if order == Order::AuthorDate {
             commit.author.seconds
@@ -1604,7 +1774,447 @@ impl QueryWalk {
 
     fn author_time(&mut self, id: ObjectId) -> Result<i64, Error> {
         let (_, data) = self.objects.read(id)?;
+        if let Some(ts) = commit_author_time(&data) {
+            return Ok(ts);
+        }
         Ok(Commit::parse(&data, self.hash)?.author.seconds)
+    }
+
+    /// Read author timestamps for `ids` in input order using lightweight
+    /// zero-allocation header scanning (`commit_author_time`) and parallel
+    /// independent pack readers on Unix for medium/large slices.
+    fn batch_author_times_vec(&mut self, ids: &[ObjectId]) -> Result<Vec<i64>, Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hash = self.hash;
+        #[cfg(unix)]
+        if ids.len() >= 256 {
+            // Read the first commit up front so the pack catalog is opened
+            // before promoting the index and forking parallel readers.
+            let first_ts = self.author_time(ids[0])?;
+            let rest = &ids[1..];
+            self.objects.prepare_parallel_reads(rest.len());
+            let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            if lanes >= 2 {
+                let mut readers = Vec::with_capacity(lanes - 1);
+                for _ in 1..lanes {
+                    match self.objects.history_reader() {
+                        Some(mut r) => {
+                            r.set_delta_cache_limit(512 * 1024);
+                            readers.push(r);
+                        }
+                        None => break,
+                    }
+                }
+                if !readers.is_empty() {
+                    let io = crate::fsx::current_io_scope();
+                    let worker_count = readers.len() + 1;
+                    let chunk_len = rest.len().div_ceil(worker_count);
+                    let mut chunks = rest.chunks(chunk_len);
+                    let first_chunk = chunks.next().unwrap_or(&[]);
+                    let rest_chunks: Vec<&[ObjectId]> = chunks.collect();
+                    let read_slice = |reader: &mut InspectionObjects,
+                                      slice: &[ObjectId]|
+                     -> Result<Vec<i64>, Error> {
+                        let mut out = Vec::with_capacity(slice.len());
+                        for &id in slice {
+                            let (_, data) = reader.read(id)?;
+                            let ts = match commit_author_time(&data) {
+                                Some(ts) => ts,
+                                None => Commit::parse(&data, hash)?.author.seconds,
+                            };
+                            out.push(ts);
+                        }
+                        Ok(out)
+                    };
+                    return std::thread::scope(|scope| {
+                        let mut jobs = Vec::with_capacity(rest_chunks.len());
+                        for (mut reader, slice) in readers.into_iter().zip(rest_chunks) {
+                            let io = io.clone();
+                            let job = std::thread::Builder::new().spawn_scoped(scope, move || {
+                                let _guard = crate::fsx::enter_io_scope(io);
+                                let vals = read_slice(&mut reader, slice)?;
+                                Ok::<_, Error>((vals, crate::store::hotpath_counters()))
+                            });
+                            if let Ok(job) = job {
+                                jobs.push(job);
+                            } else {
+                                return Err(store_corrupt("author-date worker spawn failed"));
+                            }
+                        }
+                        let mut all = Vec::with_capacity(ids.len());
+                        all.push(first_ts);
+                        all.extend(read_slice(&mut self.objects, first_chunk)?);
+                        for job in jobs {
+                            let (vals, work) = job
+                                .join()
+                                .map_err(|_| store_corrupt("author-date worker failed"))??;
+                            crate::store::add_scan_work(&work);
+                            all.extend(vals);
+                        }
+                        Ok(all)
+                    });
+                }
+            }
+            let mut out = Vec::with_capacity(ids.len());
+            out.push(first_ts);
+            for &id in rest {
+                out.push(self.author_time(id)?);
+            }
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            out.push(self.author_time(id)?);
+        }
+        Ok(out)
+    }
+
+    /// Single-pass `u32` `WalkGraph` implementation for ordered `rev-list`
+    /// (`--topo-order`, `--date-order`, `--author-date-order`) with optional
+    /// `--boundary`. Combines `RangePaint` exclusion, `u32` discovery/Kahn
+    /// sorting, and a single parallel `batch_author_times_vec` pass over both
+    /// shown and boundary commits when unbounded.
+    fn fast_ordered_graph_rev_list(
+        &mut self,
+        db: &crate::store::odb::ObjectDatabase,
+        tip_pos: &[u32],
+        exc_pos: &[u32],
+        options: &RevListOptions,
+    ) -> Result<Option<RevList>, Error> {
+        let graph = self.graph.clone();
+        let mut excluded_bits = BitSet::with_bits(if exc_pos.is_empty() { 0 } else { graph.len() });
+        if !exc_pos.is_empty() {
+            let mut paint = RangePaint::default();
+            for &pos in exc_pos {
+                if !paint.paint(&graph, pos, RangePaint::EXCLUDED)? {
+                    return Ok(None);
+                }
+            }
+            for &pos in tip_pos {
+                if !paint.paint(&graph, pos, RangePaint::WANTED)? {
+                    return Ok(None);
+                }
+            }
+            let mut visits = 0usize;
+            let settled = paint.settle(&graph, |_, _| {
+                visits += 1;
+                if visits > self.limits.max_commits {
+                    return Err(Error::GraphLimit {
+                        resource: "commits",
+                        limit: self.limits.max_commits,
+                    });
+                }
+                crate::store::bump_graph_visited_nodes();
+                Ok(())
+            })?;
+            if !settled {
+                return Ok(None);
+            }
+            for pos in paint.excluded() {
+                excluded_bits.insert(pos);
+            }
+        }
+        let is_excluded = |pos: u32| !exc_pos.is_empty() && excluded_bits.contains(pos);
+
+        // Discover commits in exact committer-date newest-first order (matching `select`).
+        let mut seen = BitSet::with_bits(graph.len());
+        let mut queue = BinaryHeap::<(i64, Reverse<usize>, u32)>::new();
+        let mut serial = 0usize;
+        for &tip in tip_pos {
+            if !is_excluded(tip) && seen.insert(tip) {
+                queue.push((graph.time(tip), Reverse(serial), tip));
+                serial += 1;
+            }
+        }
+        let mut list_pos: Vec<u32> = Vec::new();
+        let mut list_time: Vec<i64> = Vec::new();
+        let mut edges_charged = 0usize;
+        while let Some((time, _, pos)) = queue.pop() {
+            if list_pos.len() >= self.limits.max_commits {
+                return Err(Error::GraphLimit {
+                    resource: "commits",
+                    limit: self.limits.max_commits,
+                });
+            }
+            crate::store::bump_graph_visited_nodes();
+            list_pos.push(pos);
+            list_time.push(time);
+            let raw = graph.parents(pos);
+            let follow = if options.first_parent {
+                raw.len().min(1)
+            } else {
+                raw.len()
+            };
+            edges_charged = edges_charged.saturating_add(follow);
+            if edges_charged > self.limits.max_parent_links {
+                return Err(Error::GraphLimit {
+                    resource: "parent links",
+                    limit: self.limits.max_parent_links,
+                });
+            }
+            for &parent in &raw[..follow] {
+                if !is_excluded(parent) && seen.insert(parent) {
+                    queue.push((graph.time(parent), Reverse(serial), parent));
+                    serial += 1;
+                }
+            }
+        }
+        let total = list_pos.len();
+        if total == 0 {
+            return Ok(Some(RevList::default()));
+        }
+
+        // Build intra-list CSR parent edges and indegrees strictly in `u32` space.
+        let order_first_parent = options.orders_first_parents(true);
+        let mut pos_to_idx = HashMap::<u32, usize>::with_capacity(total);
+        for (i, &pos) in list_pos.iter().enumerate() {
+            pos_to_idx.insert(pos, i);
+        }
+        let mut indegree = vec![0usize; total];
+        let mut offsets = Vec::with_capacity(total + 1);
+        offsets.push(0);
+        let mut parents = Vec::with_capacity(total);
+        for &pos in &list_pos {
+            let raw = graph.parents(pos);
+            let take = if order_first_parent {
+                raw.len().min(1)
+            } else {
+                raw.len()
+            };
+            for &p in &raw[..take] {
+                if let Some(&idx) = pos_to_idx.get(&p) {
+                    indegree[idx] += 1;
+                    parents.push(idx);
+                }
+            }
+            offsets.push(parents.len());
+        }
+
+        // For unbounded `--boundary` + `--author-date-order`, pre-collect all
+        // boundary positions now so we read ALL author timestamps (shown +
+        // boundary) in ONE parallel pass instead of spawning workers twice.
+        let unbounded_boundary =
+            options.boundary && options.skip == 0 && options.max_count.is_none();
+        let shown_ids: Vec<ObjectId> = list_pos
+            .iter()
+            .map(|&pos| ObjectId::from(graph.id(pos)))
+            .collect();
+
+        let (mut author_all, pre_boundary_pos): (Option<Vec<i64>>, Option<Vec<u32>>) =
+            if options.order == Order::AuthorDate {
+                if unbounded_boundary {
+                    // Temporarily collect boundary set (exact ordering uses
+                    // post-sort shown order below, so we map by position).
+                    let mut b_seen = seen.clone();
+                    let mut b_pos = Vec::new();
+                    for &pos in &list_pos {
+                        for &p in graph.parents(pos).iter() {
+                            if b_seen.insert(p) {
+                                b_pos.push(p);
+                            }
+                        }
+                    }
+                    let mut combined = Vec::with_capacity(total + b_pos.len());
+                    combined.extend_from_slice(&shown_ids);
+                    combined.extend(b_pos.iter().map(|&p| ObjectId::from(graph.id(p))));
+                    let vals = self.batch_author_times_vec(&combined)?;
+                    (Some(vals), Some(b_pos))
+                } else {
+                    (Some(self.batch_author_times_vec(&shown_ids)?), None)
+                }
+            } else {
+                (None, None)
+            };
+
+        // Kahn sort on `0..total`.
+        let mut order_idx = Vec::with_capacity(total);
+        match options.order {
+            Order::Default | Order::Topo => {
+                let mut stack: Vec<usize> = (0..total).filter(|&i| indegree[i] == 0).collect();
+                stack.reverse();
+                while let Some(i) = stack.pop() {
+                    order_idx.push(i);
+                    for &p in &parents[offsets[i]..offsets[i + 1]] {
+                        indegree[p] -= 1;
+                        if indegree[p] == 0 {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+            Order::Date | Order::AuthorDate => {
+                let times: &[i64] = match &author_all {
+                    Some(vals) => &vals[..total],
+                    None => &list_time,
+                };
+                let mut serial = 0usize;
+                let mut ready = BinaryHeap::new();
+                for i in (0..total).filter(|&i| indegree[i] == 0) {
+                    ready.push((times[i], Reverse(serial), i));
+                    serial += 1;
+                }
+                while let Some((_, _, i)) = ready.pop() {
+                    order_idx.push(i);
+                    for &p in &parents[offsets[i]..offsets[i + 1]] {
+                        indegree[p] -= 1;
+                        if indegree[p] == 0 {
+                            ready.push((times[p], Reverse(serial), p));
+                            serial += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if order_idx.len() != total {
+            return Err(Error::GraphCycle);
+        }
+
+        // Apply skip / max_count in forward order.
+        let skip = options.skip.min(order_idx.len());
+        let limit = options.max_count.unwrap_or(usize::MAX);
+        let kept_idx = &order_idx[skip..order_idx.len().min(skip.saturating_add(limit))];
+
+        // Compute ordered boundary commits directly in `u32` space.
+        let mut boundary_ids = Vec::new();
+        let mut boundary_pos_out = Vec::new();
+        if options.boundary && !kept_idx.is_empty() {
+            let mut b_seen = BitSet::with_bits(graph.len());
+            for &i in kept_idx {
+                b_seen.insert(list_pos[i]);
+            }
+            let mut pending = Vec::new();
+            for &i in kept_idx {
+                for &p in graph.parents(list_pos[i]).iter() {
+                    if b_seen.insert(p) {
+                        pending.push(p);
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let b_total = pending.len();
+                let mut b_index = HashMap::<u32, usize>::with_capacity(b_total);
+                for (bi, &pos) in pending.iter().enumerate() {
+                    b_index.insert(pos, bi);
+                }
+                let mut b_children = vec![0usize; b_total];
+                let mut b_offsets = Vec::with_capacity(b_total + 1);
+                b_offsets.push(0);
+                let mut b_edges = Vec::new();
+                for &pos in &pending {
+                    for &p in graph.parents(pos).iter() {
+                        if let Some(&pidx) = b_index.get(&p) {
+                            b_children[pidx] += 1;
+                            b_edges.push(pidx);
+                        }
+                    }
+                    b_offsets.push(b_edges.len());
+                }
+                let b_times: Option<Vec<i64>> = match options.order {
+                    Order::Default | Order::Topo => None,
+                    Order::Date => Some(pending.iter().map(|&p| graph.time(p)).collect()),
+                    Order::AuthorDate => {
+                        if let (Some(all_vals), Some(pre_pos)) =
+                            (author_all.take(), pre_boundary_pos)
+                        {
+                            let mut by_pos = HashMap::<u32, i64>::with_capacity(pre_pos.len());
+                            for (&p, &ts) in pre_pos.iter().zip(&all_vals[total..]) {
+                                by_pos.insert(p, ts);
+                            }
+                            let mut ts = Vec::with_capacity(b_total);
+                            for &p in &pending {
+                                if let Some(&v) = by_pos.get(&p) {
+                                    ts.push(v);
+                                } else {
+                                    ts.push(self.author_time(ObjectId::from(graph.id(p)))?);
+                                }
+                            }
+                            Some(ts)
+                        } else {
+                            let ids: Vec<ObjectId> = pending
+                                .iter()
+                                .map(|&p| ObjectId::from(graph.id(p)))
+                                .collect();
+                            Some(self.batch_author_times_vec(&ids)?)
+                        }
+                    }
+                };
+                boundary_pos_out.reserve(b_total);
+                boundary_ids.reserve(b_total);
+                match b_times {
+                    None => {
+                        let mut stack: Vec<usize> =
+                            (0..b_total).filter(|&i| b_children[i] == 0).collect();
+                        while let Some(bi) = stack.pop() {
+                            let pos = pending[bi];
+                            boundary_pos_out.push(pos);
+                            boundary_ids.push(ObjectId::from(graph.id(pos)));
+                            for &pidx in &b_edges[b_offsets[bi]..b_offsets[bi + 1]] {
+                                b_children[pidx] -= 1;
+                                if b_children[pidx] == 0 {
+                                    stack.push(pidx);
+                                }
+                            }
+                        }
+                    }
+                    Some(ts) => {
+                        let mut serial = 0usize;
+                        let mut ready = BinaryHeap::new();
+                        for bi in (0..b_total).rev() {
+                            if b_children[bi] == 0 {
+                                ready.push((ts[bi], Reverse(serial), bi));
+                                serial += 1;
+                            }
+                        }
+                        while let Some((_, _, bi)) = ready.pop() {
+                            let pos = pending[bi];
+                            boundary_pos_out.push(pos);
+                            boundary_ids.push(ObjectId::from(graph.id(pos)));
+                            for &pidx in &b_edges[b_offsets[bi]..b_offsets[bi + 1]] {
+                                b_children[pidx] -= 1;
+                                if b_children[pidx] == 0 {
+                                    ready.push((ts[pidx], Reverse(serial), pidx));
+                                    serial += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if boundary_ids.len() != b_total {
+                    return Err(Error::GraphCycle);
+                }
+            }
+        }
+
+        // ADR-0002: for non-AuthorDate paths, verify local ODB coverage of
+        // emitted rows (AuthorDate already authenticated every commit via ODB).
+        if options.order != Order::AuthorDate {
+            let mut covered_pos = Vec::with_capacity(kept_idx.len() + boundary_pos_out.len());
+            covered_pos.extend(kept_idx.iter().map(|&i| list_pos[i]));
+            covered_pos.extend_from_slice(&boundary_pos_out);
+            if !graph.covered(db, &covered_pos)? {
+                return Ok(None);
+            }
+        }
+
+        let mut commits: Vec<ListedCommit> = kept_idx
+            .iter()
+            .map(|&i| ListedCommit {
+                time: list_time[i],
+                id: shown_ids[i],
+                side: Side::Right,
+                equivalent: false,
+            })
+            .collect();
+        if options.reverse {
+            commits.reverse();
+        }
+        Ok(Some(RevList {
+            commits,
+            boundary: boundary_ids,
+            ..Default::default()
+        }))
     }
 
     /// Reorder a candidate list so no parent precedes a child. Edges count
@@ -1630,6 +2240,16 @@ impl QueryWalk {
         order: Order,
         first_parent: bool,
     ) -> Result<OrderedRows, Error> {
+        self.ordered_rows_with_decisions(list, order, first_parent, None)
+    }
+
+    fn ordered_rows_with_decisions(
+        &mut self,
+        list: &[ListedCommit],
+        order: Order,
+        first_parent: bool,
+        decisions: Option<&crate::inspection::IdMap<history_simplify::Decision>>,
+    ) -> Result<OrderedRows, Error> {
         let position: HashMap<ObjectId, usize> = list
             .iter()
             .enumerate()
@@ -1638,14 +2258,230 @@ impl QueryWalk {
         let mut offsets = vec![0];
         let mut parents = Vec::with_capacity(list.len());
         let mut indegree = vec![0usize; list.len()];
-        for entry in list {
-            for parent in self.parents_of(entry.id, first_parent)? {
-                if let Some(&index) = position.get(&parent) {
-                    indegree[index] += 1;
-                    parents.push(index);
+        if let Some(decisions) = decisions {
+            enum Resolved {
+                None,
+                One(usize),
+                Many(Vec<usize>),
+            }
+            let mut resolved = crate::inspection::IdMap::<Resolved>::default();
+            let resolve_hidden = |start: ObjectId,
+                                  resolved: &mut crate::inspection::IdMap<Resolved>|
+             -> Result<(), Error> {
+                if resolved.contains_key(&start)
+                    || position.contains_key(&start)
+                    || !decisions.contains_key(&start)
+                {
+                    return Ok(());
+                }
+                // Fast iterative path-compression for single-parent hidden chains
+                // (always applies under default history simplification).
+                let mut cur = start;
+                let mut chain = Vec::new();
+                let mut found_single = None;
+                let mut split_at = None;
+                while let Some(step) = decisions.get(&cur) {
+                    if let Some(&idx) = position.get(&cur) {
+                        found_single = Some(Resolved::One(idx));
+                        break;
+                    }
+                    if let Some(existing) = resolved.get(&cur) {
+                        found_single = Some(match existing {
+                            Resolved::None => Resolved::None,
+                            Resolved::One(idx) => Resolved::One(*idx),
+                            Resolved::Many(list) => Resolved::Many(list.clone()),
+                        });
+                        break;
+                    }
+                    if step.parents.is_empty() {
+                        chain.push(cur);
+                        found_single = Some(Resolved::None);
+                        break;
+                    }
+                    if step.parents.len() == 1 {
+                        chain.push(cur);
+                        cur = step.parents[0];
+                        continue;
+                    }
+                    split_at = Some(cur);
+                    break;
+                }
+                if let Some(split) = split_at {
+                    let mut stack = vec![(split, false)];
+                    let mut active = HashSet::new();
+                    while let Some((id, done)) = stack.pop() {
+                        if resolved.contains_key(&id) || position.contains_key(&id) {
+                            continue;
+                        }
+                        let Some(step) = decisions.get(&id) else {
+                            continue;
+                        };
+                        if !done {
+                            if !active.insert(id) {
+                                return Err(Error::GraphCycle);
+                            }
+                            stack.push((id, true));
+                            for &p in &step.parents {
+                                if !position.contains_key(&p)
+                                    && decisions.contains_key(&p)
+                                    && !resolved.contains_key(&p)
+                                {
+                                    stack.push((p, false));
+                                }
+                            }
+                            continue;
+                        }
+                        active.remove(&id);
+                        let mut targets = Vec::new();
+                        for &p in &step.parents {
+                            if let Some(&idx) = position.get(&p) {
+                                if !targets.contains(&idx) {
+                                    targets.push(idx);
+                                }
+                            } else if let Some(res) = resolved.get(&p) {
+                                match res {
+                                    Resolved::None => {}
+                                    Resolved::One(idx) => {
+                                        if !targets.contains(idx) {
+                                            targets.push(*idx);
+                                        }
+                                    }
+                                    Resolved::Many(list) => {
+                                        for &idx in list {
+                                            if !targets.contains(&idx) {
+                                                targets.push(idx);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let value = match targets.as_slice() {
+                            [] => Resolved::None,
+                            [only] => Resolved::One(*only),
+                            _ => Resolved::Many(targets),
+                        };
+                        resolved.insert(id, value);
+                    }
+                    let tail = match resolved.get(&split) {
+                        Some(Resolved::One(idx)) => Resolved::One(*idx),
+                        Some(Resolved::Many(list)) => Resolved::Many(list.clone()),
+                        _ => Resolved::None,
+                    };
+                    for id in chain {
+                        let copy = match &tail {
+                            Resolved::None => Resolved::None,
+                            Resolved::One(idx) => Resolved::One(*idx),
+                            Resolved::Many(list) => Resolved::Many(list.clone()),
+                        };
+                        resolved.insert(id, copy);
+                    }
+                } else {
+                    let tail = found_single.unwrap_or(Resolved::None);
+                    for id in chain {
+                        let copy = match &tail {
+                            Resolved::None => Resolved::None,
+                            Resolved::One(idx) => Resolved::One(*idx),
+                            Resolved::Many(list) => Resolved::Many(list.clone()),
+                        };
+                        resolved.insert(id, copy);
+                    }
+                }
+                Ok(())
+            };
+            let mut row_parents = Vec::new();
+            for entry in list {
+                row_parents.clear();
+                if let Some(step) = decisions.get(&entry.id) {
+                    let step_parents = if first_parent {
+                        &step.parents[..step.parents.len().min(1)]
+                    } else {
+                        step.parents.as_slice()
+                    };
+                    for &p in step_parents {
+                        if let Some(&idx) = position.get(&p) {
+                            if !row_parents.contains(&idx) {
+                                row_parents.push(idx);
+                            }
+                        } else if decisions.contains_key(&p) {
+                            resolve_hidden(p, &mut resolved)?;
+                            match resolved.get(&p) {
+                                Some(Resolved::One(idx)) => {
+                                    if !row_parents.contains(idx) {
+                                        row_parents.push(*idx);
+                                    }
+                                }
+                                Some(Resolved::Many(many)) => {
+                                    for &idx in many {
+                                        if !row_parents.contains(&idx) {
+                                            row_parents.push(idx);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                for &idx in &row_parents {
+                    indegree[idx] += 1;
+                    parents.push(idx);
+                }
+                offsets.push(parents.len());
+            }
+        } else if self.graph.len() > 0 {
+            // Fast path when commits are indexed in `WalkGraph`: map each
+            // entry once to its `u32` graph position and look up parent edges
+            // in `u32` space without `graph.id(p)` OIDL reads or OID hashing.
+            let mut pos_of: Vec<Option<u32>> = Vec::with_capacity(list.len());
+            let mut pos_to_idx: HashMap<u32, usize> = HashMap::with_capacity(list.len());
+            let mut all_indexed = true;
+            for (index, entry) in list.iter().enumerate() {
+                if let Some(pos) = self.graph.position(entry.id.oid()) {
+                    pos_of.push(Some(pos));
+                    pos_to_idx.insert(pos, index);
+                } else {
+                    pos_of.push(None);
+                    all_indexed = false;
                 }
             }
-            offsets.push(parents.len());
+            if all_indexed {
+                for pos in pos_of.into_iter().flatten() {
+                    let raw = self.graph.parents(pos);
+                    let take = if first_parent {
+                        raw.len().min(1)
+                    } else {
+                        raw.len()
+                    };
+                    for &p in &raw[..take] {
+                        if let Some(&index) = pos_to_idx.get(&p) {
+                            indegree[index] += 1;
+                            parents.push(index);
+                        }
+                    }
+                    offsets.push(parents.len());
+                }
+            } else {
+                for entry in list {
+                    for parent in self.parents_of(entry.id, first_parent)? {
+                        if let Some(&index) = position.get(&parent) {
+                            indegree[index] += 1;
+                            parents.push(index);
+                        }
+                    }
+                    offsets.push(parents.len());
+                }
+            }
+        } else {
+            for entry in list {
+                for parent in self.parents_of(entry.id, first_parent)? {
+                    if let Some(&index) = position.get(&parent) {
+                        indegree[index] += 1;
+                        parents.push(index);
+                    }
+                }
+                offsets.push(parents.len());
+            }
         }
         let mut output = Vec::with_capacity(list.len());
         match order {
@@ -1663,14 +2499,18 @@ impl QueryWalk {
                 }
             }
             Order::Date | Order::AuthorDate => {
-                let mut times = Vec::with_capacity(list.len());
-                for entry in list {
-                    times.push(if order == Order::Date {
-                        entry.time
-                    } else {
-                        self.author_time(entry.id)?
-                    });
-                }
+                let times: Vec<i64> = if order == Order::Date {
+                    list.iter().map(|entry| entry.time).collect()
+                } else if self.missing == MissingAction::Error {
+                    let ids: Vec<ObjectId> = list.iter().map(|e| e.id).collect();
+                    self.batch_author_times_vec(&ids)?
+                } else {
+                    let mut out = Vec::with_capacity(list.len());
+                    for entry in list {
+                        out.push(self.author_time(entry.id)?);
+                    }
+                    out
+                };
                 let mut serial = 0usize;
                 let mut queue = BinaryHeap::new();
                 for index in (0..list.len()).filter(|&i| indegree[i] == 0) {
@@ -1704,20 +2544,258 @@ impl QueryWalk {
         commits: &mut Vec<ListedCommit>,
         mode: BisectMode,
         first_parent: bool,
+        decisions: Option<&crate::inspection::IdMap<history_simplify::Decision>>,
     ) -> Result<Option<BisectResult>, Error> {
         let total = commits.len();
         if total == 0 {
             return Ok(None);
         }
-        let rows = self.ordered_rows(commits, Order::Date, first_parent)?;
+        let rows =
+            self.ordered_rows_with_decisions(commits, Order::Date, first_parent, decisions)?;
+        Self::finish_bisect(commits, rows, mode, None)
+    }
+
+    fn bisect_with_pos_edges(
+        &mut self,
+        commits: &mut Vec<ListedCommit>,
+        shown_pos: &[u32],
+        pos_edges: &HashMap<u32, Vec<u32>>,
+        mode: BisectMode,
+        first_parent: bool,
+        defer_midpoint_ids: bool,
+    ) -> Result<Option<BisectResult>, Error> {
+        let total = commits.len();
+        if total == 0 {
+            return Ok(None);
+        }
+        let mut position = HashMap::<u32, usize>::with_capacity(total);
+        for (idx, &pos) in shown_pos.iter().enumerate() {
+            position.insert(pos, idx);
+        }
+        enum Resolved {
+            None,
+            One(usize),
+            Many(Vec<usize>),
+        }
+        let mut resolved = HashMap::<u32, Resolved>::new();
+        let resolve_hidden =
+            |start: u32, resolved: &mut HashMap<u32, Resolved>| -> Result<(), Error> {
+                if resolved.contains_key(&start)
+                    || position.contains_key(&start)
+                    || !pos_edges.contains_key(&start)
+                {
+                    return Ok(());
+                }
+                let mut cur = start;
+                let mut chain = Vec::new();
+                let mut found_single = None;
+                let mut split_at = None;
+                while let Some(step_parents) = pos_edges.get(&cur) {
+                    if let Some(&idx) = position.get(&cur) {
+                        found_single = Some(Resolved::One(idx));
+                        break;
+                    }
+                    if let Some(existing) = resolved.get(&cur) {
+                        found_single = Some(match existing {
+                            Resolved::None => Resolved::None,
+                            Resolved::One(idx) => Resolved::One(*idx),
+                            Resolved::Many(list) => Resolved::Many(list.clone()),
+                        });
+                        break;
+                    }
+                    if step_parents.is_empty() {
+                        chain.push(cur);
+                        found_single = Some(Resolved::None);
+                        break;
+                    }
+                    if step_parents.len() == 1 {
+                        chain.push(cur);
+                        cur = step_parents[0];
+                        continue;
+                    }
+                    split_at = Some(cur);
+                    break;
+                }
+                if let Some(split) = split_at {
+                    let mut stack = vec![(split, false)];
+                    let mut active = HashSet::new();
+                    while let Some((pos, done)) = stack.pop() {
+                        if resolved.contains_key(&pos) || position.contains_key(&pos) {
+                            continue;
+                        }
+                        let Some(step_parents) = pos_edges.get(&pos) else {
+                            continue;
+                        };
+                        if !done {
+                            if !active.insert(pos) {
+                                return Err(Error::GraphCycle);
+                            }
+                            stack.push((pos, true));
+                            for &p in step_parents {
+                                if !position.contains_key(&p)
+                                    && pos_edges.contains_key(&p)
+                                    && !resolved.contains_key(&p)
+                                {
+                                    stack.push((p, false));
+                                }
+                            }
+                            continue;
+                        }
+                        active.remove(&pos);
+                        let mut targets = Vec::new();
+                        for &p in step_parents {
+                            if let Some(&idx) = position.get(&p) {
+                                if !targets.contains(&idx) {
+                                    targets.push(idx);
+                                }
+                            } else if let Some(res) = resolved.get(&p) {
+                                match res {
+                                    Resolved::None => {}
+                                    Resolved::One(idx) => {
+                                        if !targets.contains(idx) {
+                                            targets.push(*idx);
+                                        }
+                                    }
+                                    Resolved::Many(list) => {
+                                        for &idx in list {
+                                            if !targets.contains(&idx) {
+                                                targets.push(idx);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let val = match targets.as_slice() {
+                            [] => Resolved::None,
+                            [only] => Resolved::One(*only),
+                            _ => Resolved::Many(targets),
+                        };
+                        resolved.insert(pos, val);
+                    }
+                    let tail = match resolved.get(&split) {
+                        Some(Resolved::One(idx)) => Resolved::One(*idx),
+                        Some(Resolved::Many(list)) => Resolved::Many(list.clone()),
+                        _ => Resolved::None,
+                    };
+                    for pos in chain {
+                        let copy = match &tail {
+                            Resolved::None => Resolved::None,
+                            Resolved::One(idx) => Resolved::One(*idx),
+                            Resolved::Many(list) => Resolved::Many(list.clone()),
+                        };
+                        resolved.insert(pos, copy);
+                    }
+                } else {
+                    let tail = found_single.unwrap_or(Resolved::None);
+                    for pos in chain {
+                        let copy = match &tail {
+                            Resolved::None => Resolved::None,
+                            Resolved::One(idx) => Resolved::One(*idx),
+                            Resolved::Many(list) => Resolved::Many(list.clone()),
+                        };
+                        resolved.insert(pos, copy);
+                    }
+                }
+                Ok(())
+            };
+        let mut offsets = vec![0];
+        let mut parents = Vec::with_capacity(total);
+        let mut indegree = vec![0usize; total];
+        let mut row_parents = Vec::new();
+        for &pos in shown_pos {
+            row_parents.clear();
+            if let Some(step_parents) = pos_edges.get(&pos) {
+                let slice = if first_parent {
+                    &step_parents[..step_parents.len().min(1)]
+                } else {
+                    step_parents.as_slice()
+                };
+                for &p in slice {
+                    if let Some(&idx) = position.get(&p) {
+                        if !row_parents.contains(&idx) {
+                            row_parents.push(idx);
+                        }
+                    } else if pos_edges.contains_key(&p) {
+                        resolve_hidden(p, &mut resolved)?;
+                        match resolved.get(&p) {
+                            Some(Resolved::One(idx)) => {
+                                if !row_parents.contains(idx) {
+                                    row_parents.push(*idx);
+                                }
+                            }
+                            Some(Resolved::Many(many)) => {
+                                for &idx in many {
+                                    if !row_parents.contains(&idx) {
+                                        row_parents.push(idx);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for &idx in &row_parents {
+                indegree[idx] += 1;
+                parents.push(idx);
+            }
+            offsets.push(parents.len());
+        }
+        let mut output = Vec::with_capacity(total);
+        let mut serial = 0usize;
+        let mut queue = BinaryHeap::new();
+        for index in (0..total).filter(|&i| indegree[i] == 0) {
+            queue.push((commits[index].time, Reverse(serial), index));
+            serial += 1;
+        }
+        while let Some((_, _, index)) = queue.pop() {
+            output.push(index);
+            for &parent in &parents[offsets[index]..offsets[index + 1]] {
+                indegree[parent] -= 1;
+                if indegree[parent] == 0 {
+                    queue.push((commits[parent].time, Reverse(serial), parent));
+                    serial += 1;
+                }
+            }
+        }
+        if output.len() != total {
+            return Err(Error::GraphCycle);
+        }
+        Self::finish_bisect(
+            commits,
+            OrderedRows {
+                order: output,
+                offsets,
+                parents,
+            },
+            mode,
+            defer_midpoint_ids.then_some((&self.graph, shown_pos)),
+        )
+    }
+
+    fn finish_bisect(
+        commits: &mut Vec<ListedCommit>,
+        rows: OrderedRows,
+        mode: BisectMode,
+        deferred_ids: Option<(&WalkGraph, &[u32])>,
+    ) -> Result<Option<BisectResult>, Error> {
+        let total = commits.len();
         let mut children = vec![0usize; total];
         for &parent in &rows.parents {
             children[parent] += 1;
         }
-        let mut distances = HashMap::with_capacity(total);
+        let mut distances = HashMap::with_capacity(if deferred_ids.is_some() { 1 } else { total });
         let mut live = HashMap::<usize, BisectReach>::new();
         let mut budget = 64_000_000usize;
-        let mut best: Option<((usize, usize), ObjectId, usize)> = None;
+        struct BestBisect {
+            key: (usize, usize),
+            row: usize,
+            id: ObjectId,
+            weight: usize,
+            distance: usize,
+        }
+        let mut best: Option<BestBisect> = None;
         for (number, &row) in rows.order.iter().rev().enumerate() {
             let id = commits[row].id;
             let parents = &rows.parents[rows.offsets[row]..rows.offsets[row + 1]];
@@ -1747,7 +2825,9 @@ impl QueryWalk {
                 live.insert(row, reach);
             }
             let distance = weight.min(total - weight);
-            distances.insert(id, distance);
+            if deferred_ids.is_none() {
+                distances.insert(id, distance);
+            }
             // Prefer a halving merge, then a halving non-root. Equal
             // candidates retain the reverse traversal order.
             let priority = if (2 * weight).abs_diff(total) <= 1 {
@@ -1756,21 +2836,44 @@ impl QueryWalk {
                 0
             };
             let key = (priority, distance);
-            let better = best.is_none_or(|(old, old_id, _)| match mode {
-                BisectMode::Midpoint => key > old,
-                BisectMode::All => (distance, Reverse(id)) > (old.1, Reverse(old_id)),
+            let better = best.as_ref().is_none_or(|old| match mode {
+                BisectMode::Midpoint => key > old.key,
+                BisectMode::All => (distance, Reverse(id)) > (old.key.1, Reverse(old.id)),
             });
             if better {
-                best = Some((key, id, weight));
+                best = Some(BestBisect {
+                    key,
+                    row,
+                    id,
+                    weight,
+                    distance,
+                });
             }
         }
-        let (_, id, reachable) = best.ok_or(Error::GraphCycle)?;
-        match mode {
-            BisectMode::Midpoint => {
-                commits.retain(|entry| entry.id == id);
-            }
-            BisectMode::All => {
-                commits.sort_unstable_by_key(|entry| (Reverse(distances[&entry.id]), entry.id))
+        let BestBisect {
+            row: winner_row,
+            mut id,
+            weight: reachable,
+            distance: winner_distance,
+            ..
+        } = best.ok_or(Error::GraphCycle)?;
+        if let Some((graph, shown_pos)) = deferred_ids {
+            id = ObjectId::from(graph.id(shown_pos[winner_row]));
+            distances.insert(id, winner_distance);
+            let winner = ListedCommit {
+                id,
+                ..commits[winner_row]
+            };
+            commits.clear();
+            commits.push(winner);
+        } else {
+            match mode {
+                BisectMode::Midpoint => {
+                    commits.retain(|entry| entry.id == id);
+                }
+                BisectMode::All => {
+                    commits.sort_unstable_by_key(|entry| (Reverse(distances[&entry.id]), entry.id))
+                }
             }
         }
         let revision = commits[0].id;
@@ -2948,8 +4051,7 @@ impl Repository {
         };
         let mut filter = filter;
         let mut walk = QueryWalk::open(self, limits, options.read_grafts)?;
-        if (options.order != Order::AuthorDate || options.bounded_order() && filter.is_none())
-            && options.missing == MissingAction::Error
+        if options.missing == MissingAction::Error
             && filter
                 .as_ref()
                 .is_none_or(|(_, needs_commit)| !needs_commit)
@@ -3521,9 +4623,92 @@ impl Repository {
         } else {
             None
         };
-        let excluded = if prefix.is_some() {
-            // The frontier already propagated the exclusions down to the
-            // oldest needed parent. Do not walk them again to the roots.
+        let simplify = options.simplify_by_decoration || !options.paths.is_empty();
+        let direct_simplify = simplify
+            && options.order == Order::Default
+            && !options.no_walk
+            && !options.ancestry_path
+            && !options.maximal_only
+            && !options.objects
+            && !options.rewrite_merges()
+            && !options.full_history
+            && !options.left_right
+            && !options.left_only
+            && !options.right_only
+            && options.cherry == PatchEquivalence::Ignore;
+        // Single-pass `u32` commit-graph top-down path simplification with a
+        // lazy generation-bounded negative frontier: avoids walking excluded
+        // non-matching subsystem branches and eliminates OIDL binary searches
+        // during simplification (PWR-1309).
+        let pos_simplify_starts = if prefix.is_none()
+            && direct_simplify
+            && !options.simplify_by_decoration
+            && !options.include_parents
+            && !options.boundary
+            && !options.exclude_first_parent_only
+            && walk.graph.len() > 0
+            && (walk.graph.uses_v2() || explicit_exclusions.is_empty())
+        {
+            let tip_pos = tips
+                .iter()
+                .map(|t| walk.graph.position(t.id.oid()))
+                .collect::<Option<Vec<_>>>();
+            let exc_pos = explicit_exclusions
+                .iter()
+                .map(|id| walk.graph.position(id.oid()))
+                .collect::<Option<Vec<_>>>();
+            tip_pos.zip(exc_pos)
+        } else {
+            None
+        };
+        // Fast path for `rev-list` over an indexed `WalkGraph` with ordering
+        // (`--topo-order`, `--date-order`, `--author-date-order`) and optional
+        // `--boundary` (PWR-1317): performs ONE `RangePaint` + ONE `u32` DAG
+        // discovery pass + ONE combined parallel `batch_author_times_vec` over
+        // shown + boundary commits, avoiding redundant OIDL binary searches.
+        if prefix.is_none()
+            && !simplify
+            && !options.ancestry_path
+            && !options.maximal_only
+            && !options.objects
+            && !options.rewrite_merges()
+            && !options.left_right
+            && !options.left_only
+            && !options.right_only
+            && options.cherry == PatchEquivalence::Ignore
+            && !options.exclude_first_parent_only
+            && !options.no_walk
+            && !options.unpacked
+            && !options.no_kept_objects
+            && options.bisect.is_none()
+            && filter.is_none()
+            && !options.merges
+            && !options.no_merges
+            && options.min_parents.is_none()
+            && options.max_parents.is_none()
+            && !options.include_parents
+            && !options.disk_usage
+            && options.object_type.is_none()
+            && options.missing == MissingAction::Error
+            && options.order != Order::Default
+            && walk.graph.len() > 0
+            && (walk.graph.uses_v2() || explicit_exclusions.is_empty())
+            && let Some(tip_pos) = tips
+                .iter()
+                .map(|t| walk.graph.position(t.id.oid()))
+                .collect::<Option<Vec<_>>>()
+            && let Some(exc_pos) = explicit_exclusions
+                .iter()
+                .map(|id| walk.graph.position(id.oid()))
+                .collect::<Option<Vec<_>>>()
+            && let Some(listed) =
+                walk.fast_ordered_graph_rev_list(&db, &tip_pos, &exc_pos, options)?
+        {
+            return Ok(listed);
+        }
+        let excluded = if prefix.is_some() || pos_simplify_starts.is_some() {
+            // The frontier propagates exclusions lazily by generation.
+            // Do not walk them eagerly across pruned side branches.
             CommitSet::empty()
         } else if options.objects
             && options.paths.is_empty()
@@ -3566,13 +4751,12 @@ impl Repository {
             first_parent: options.first_parent,
             ..RevListOptions::default()
         };
-        let simplify = options.simplify_by_decoration || !options.paths.is_empty();
         let reordered = options.maximal_only
             || simplify
             || options.rewrite_merges()
             || options.order != Order::Default
             || options.ancestry_path;
-        let candidates = if prefix.is_some() {
+        let candidates = if prefix.is_some() || direct_simplify {
             Vec::new()
         } else if reordered || options.objects && ranged {
             // Only a negative frontier needs the edge pass. In particular,
@@ -3632,8 +4816,318 @@ impl Repository {
             options
         };
         let mut parents = HashMap::new();
+        let mut simplified_decisions = None;
+        let mut pos_bisect_state = None;
         let mut commits = if let Some(prefix) = prefix {
             prefix
+        } else if let Some((tip_pos, exc_pos)) = pos_simplify_starts {
+            let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, &options.paths)?;
+            let mut changes = crate::history_filter::TreeChanges::new(self)?;
+            let graph = walk.graph.clone();
+            let mut neg_seen = BitSet::with_bits(if exc_pos.is_empty() { 0 } else { graph.len() });
+            let mut neg_heap = BinaryHeap::<(u64, u32)>::new();
+            for &e in &exc_pos {
+                if neg_seen.insert(e) {
+                    neg_heap.push((graph.generation(e), e));
+                }
+            }
+            let is_bottom = |p: u32| exc_pos.contains(&p);
+            let mut is_excluded = |p: u32| -> bool {
+                if exc_pos.is_empty() {
+                    return false;
+                }
+                if neg_seen.contains(p) {
+                    return true;
+                }
+                if neg_heap.is_empty() {
+                    return false;
+                }
+                let g = graph.generation(p);
+                while let Some(&(top_g, _)) = neg_heap.peek() {
+                    if top_g < g {
+                        break;
+                    }
+                    if let Some((_, u)) = neg_heap.pop() {
+                        for &parent in graph.parents(u).iter() {
+                            if neg_seen.insert(parent) {
+                                neg_heap.push((graph.generation(parent), parent));
+                            }
+                        }
+                        if neg_seen.contains(p) {
+                            return true;
+                        }
+                    }
+                }
+                neg_seen.contains(p)
+            };
+            let track_edges = options.bisect.is_some();
+            let literal_path: Option<Vec<u8>> = if specs.items().len() == 1 {
+                let item = &specs.items()[0];
+                if item.is_plain()
+                    && !item.has_wildcards()
+                    && !item.pattern.is_empty()
+                    && !item.pattern.contains(&b'\\')
+                {
+                    let trimmed = item.pattern.strip_suffix(b"/").unwrap_or(&item.pattern);
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with(b"/")
+                        && !trimmed.ends_with(b"/")
+                        && !trimmed.windows(2).any(|w| w == b"//")
+                    {
+                        Some(trimmed.to_vec())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut tree_cache = HashMap::<u32, ObjectId>::new();
+            let mut pos_edges = HashMap::<u32, Vec<u32>>::new();
+            let mut shown_pos = Vec::new();
+            let mut ordered = Vec::new();
+            let mut seen = BitSet::with_bits(graph.len());
+            let mut scan_seen = BitSet::with_bits(if literal_path.is_some() {
+                graph.len()
+            } else {
+                0
+            });
+            let mut queue = BinaryHeap::<(i64, Reverse<usize>, u32)>::new();
+            let mut serial = 0usize;
+            for &t in &tip_pos {
+                if !is_excluded(t) && seen.insert(t) {
+                    queue.push((graph.time(t), Reverse(serial), t));
+                    serial += 1;
+                }
+            }
+            let bloom_active = walk.bloom_active;
+            let defer_midpoint_ids = options.bisect == Some(BisectMode::Midpoint)
+                && filter.is_none()
+                && equivalent.is_empty()
+                && !options.left_only
+                && !options.right_only
+                && !options.merges
+                && !options.no_merges
+                && options.min_parents.is_none()
+                && options.max_parents.is_none();
+            let null_id = ObjectId::null(self.object_hash());
+            while let Some((time, _, pos)) = queue.pop() {
+                if is_excluded(pos) {
+                    continue;
+                }
+                walk.visit_row(pos)?;
+                let raw_parents = graph.parents(pos);
+                let parent_slice: &[u32] = if options.first_parent {
+                    &raw_parents[..raw_parents.len().min(1)]
+                } else {
+                    &raw_parents[..]
+                };
+                let (show, follow): (bool, Vec<u32>) = if parent_slice.is_empty() {
+                    let tree = match tree_cache.get(&pos).copied() {
+                        Some(t) => t,
+                        None => {
+                            let t: ObjectId = graph.tree(pos)?.into();
+                            tree_cache.insert(pos, t);
+                            t
+                        }
+                    };
+                    let show = !changes.between_with(None, tree, &specs)?.is_empty()
+                        || options.sparse_history;
+                    (show, Vec::new())
+                } else if bloom_active
+                    && graph.unchanged(pos)
+                    && (is_bottom(parent_slice[0]) || !is_excluded(parent_slice[0]))
+                {
+                    (options.sparse_history, vec![parent_slice[0]])
+                } else {
+                    let mut tree_opt: Option<ObjectId> = None;
+                    let mut relevant_count = 0usize;
+                    let mut differs_relevant = false;
+                    let mut differs_excluded = false;
+                    let mut pruned = None;
+                    for (idx, &p) in parent_slice.iter().enumerate() {
+                        let same = (idx == 0 && bloom_active && graph.unchanged(pos)) || {
+                            let tree = match tree_opt {
+                                Some(t) => t,
+                                None => {
+                                    let t = match tree_cache.get(&pos).copied() {
+                                        Some(t) => t,
+                                        None => {
+                                            let t: ObjectId = graph.tree(pos)?.into();
+                                            tree_cache.insert(pos, t);
+                                            t
+                                        }
+                                    };
+                                    if bloom_active
+                                        && let Some(path) = literal_path.as_deref()
+                                        && !changes.has_cached_literal(t, path)
+                                    {
+                                        // Persistent `scan_seen` BitSet guarantees each
+                                        // commit is scanned at most once across the walk.
+                                        const MAX_BATCH: usize = 512;
+                                        const MAX_SCAN: usize = 2048;
+                                        let mut batch = Vec::with_capacity(MAX_BATCH);
+                                        let mut seen_trees =
+                                            crate::inspection::IdMap::<()>::default();
+                                        let mut add_tree = |q: u32,
+                                                            tree_cache: &mut HashMap<u32, ObjectId>,
+                                                            batch: &mut Vec<ObjectId>| {
+                                            if batch.len() >= MAX_BATCH {
+                                                return;
+                                            }
+                                            let qt = match tree_cache.get(&q).copied() {
+                                                Some(t) => t,
+                                                None => match graph.tree(q) {
+                                                    Ok(oid) => {
+                                                        let t: ObjectId = oid.into();
+                                                        tree_cache.insert(q, t);
+                                                        t
+                                                    }
+                                                    Err(_) => return,
+                                                },
+                                            };
+                                            if !changes.has_cached_literal(qt, path)
+                                                && seen_trees.insert(qt, ()).is_none()
+                                            {
+                                                batch.push(qt);
+                                            }
+                                        };
+                                        add_tree(pos, &mut tree_cache, &mut batch);
+                                        for &pp in parent_slice {
+                                            add_tree(pp, &mut tree_cache, &mut batch);
+                                        }
+                                        let mut scan_queue: Vec<u32> =
+                                            Vec::with_capacity(MAX_SCAN.min(queue.len() + 2));
+                                        for &pp in parent_slice {
+                                            if scan_queue.len() >= MAX_SCAN {
+                                                break;
+                                            }
+                                            if !scan_seen.contains(pp) {
+                                                scan_queue.push(pp);
+                                            }
+                                        }
+                                        for &(_, _, qpos) in &queue {
+                                            if scan_queue.len() >= MAX_SCAN {
+                                                break;
+                                            }
+                                            if !scan_seen.contains(qpos) {
+                                                scan_queue.push(qpos);
+                                            }
+                                        }
+                                        let mut steps = 0usize;
+                                        while let Some(cur) = scan_queue.pop() {
+                                            if batch.len() >= MAX_BATCH || steps >= MAX_SCAN {
+                                                break;
+                                            }
+                                            if !scan_seen.insert(cur) || is_excluded(cur) {
+                                                continue;
+                                            }
+                                            steps += 1;
+                                            let ps = graph.parents(cur);
+                                            if ps.is_empty() {
+                                                continue;
+                                            }
+                                            if graph.unchanged(cur) {
+                                                if !scan_seen.contains(ps[0]) {
+                                                    scan_queue.push(ps[0]);
+                                                }
+                                                continue;
+                                            }
+                                            add_tree(cur, &mut tree_cache, &mut batch);
+                                            let take =
+                                                if options.first_parent { 1 } else { ps.len() };
+                                            for &pp in &ps[..take] {
+                                                add_tree(pp, &mut tree_cache, &mut batch);
+                                            }
+                                            if (ps.len() == 1 || options.first_parent)
+                                                && !scan_seen.contains(ps[0])
+                                            {
+                                                scan_queue.push(ps[0]);
+                                            }
+                                        }
+                                        if batch.len() >= 16 {
+                                            changes.prefetch_literal_trees_batch(&batch, path);
+                                        }
+                                    }
+                                    tree_opt = Some(t);
+                                    t
+                                }
+                            };
+                            let ptree = match tree_cache.get(&p).copied() {
+                                Some(t) => t,
+                                None => {
+                                    let t: ObjectId = graph.tree(p)?.into();
+                                    tree_cache.insert(p, t);
+                                    t
+                                }
+                            };
+                            changes.treesame(ptree, tree, &specs)?
+                        };
+                        let relevant = is_bottom(p) || !is_excluded(p);
+                        if relevant {
+                            relevant_count += 1;
+                            differs_relevant |= !same;
+                        } else {
+                            differs_excluded |= !same;
+                        }
+                        if same && relevant {
+                            pruned = Some(p);
+                            break;
+                        }
+                    }
+                    if let Some(p) = pruned {
+                        (options.sparse_history, vec![p])
+                    } else {
+                        let differs = if relevant_count == 0 {
+                            differs_excluded
+                        } else {
+                            differs_relevant
+                        };
+                        (differs || options.sparse_history, parent_slice.to_vec())
+                    }
+                };
+                if show {
+                    if track_edges {
+                        shown_pos.push(pos);
+                    }
+                    ordered.push(ListedCommit {
+                        time,
+                        id: if defer_midpoint_ids {
+                            null_id
+                        } else {
+                            graph.id(pos).into()
+                        },
+                        side: Side::Right,
+                        equivalent: false,
+                    });
+                }
+                for &p in &follow {
+                    if !is_excluded(p) && seen.insert(p) {
+                        queue.push((graph.time(p), Reverse(serial), p));
+                        serial += 1;
+                    }
+                }
+                if track_edges {
+                    pos_edges.insert(pos, follow);
+                }
+            }
+            let finished = if defer_midpoint_ids {
+                ordered
+            } else {
+                walk.finish(ordered, selection, filter, &equivalent)?
+            };
+            if track_edges {
+                // Keep `shown_pos` aligned with `finished` after `walk.finish`
+                // (e.g. if `--no-merges` or `--grep` filtered any rows).
+                if !defer_midpoint_ids && finished.len() != shown_pos.len() {
+                    let kept: HashSet<ObjectId> = finished.iter().map(|c| c.id).collect();
+                    shown_pos.retain(|&p| kept.contains(&ObjectId::from(graph.id(p))));
+                }
+                pos_bisect_state = Some((shown_pos, pos_edges, defer_midpoint_ids));
+            }
+            finished
         } else if reordered {
             let mut ordered = if options.order == Order::Default && !options.rewrite_merges() {
                 candidates
@@ -3643,14 +5137,14 @@ impl Repository {
             };
             if simplify {
                 let roots = tips.iter().map(|tip| tip.id);
-                let excluded_set = excluded.to_hash_set(&walk.graph);
                 let named = explicit_exclusions.iter().copied().collect();
                 let on_path: Option<HashSet<_>> = options
                     .ancestry_path
                     .then(|| ordered.iter().map(|entry| entry.id).collect());
+                let graph_for_range = walk.graph.clone();
                 let range = history_simplify::Range {
                     excluded: &|id| {
-                        excluded_set.contains(&id)
+                        excluded.contains_id(&graph_for_range, id)
                             || on_path.as_ref().is_some_and(|kept| !kept.contains(&id))
                     },
                     bottoms: &named,
@@ -3667,7 +5161,7 @@ impl Repository {
                             let tree = walk.graph.tree(pos)?.into();
                             let raw_parents = walk.graph.parents(pos);
                             let bloom_unchanged = walk.bloom_active
-                                && raw_parents.len() == 1
+                                && !raw_parents.is_empty()
                                 && walk.graph.unchanged(pos);
                             let parent_ids = raw_parents
                                 .iter()
@@ -3681,39 +5175,80 @@ impl Repository {
                     },
                     options.include_parents,
                 )?;
-                let shown = history_simplify::selected(roots.clone(), &decisions);
-                if options.order == Order::Default
-                    && !options.rewrite_merges()
-                    && !options.include_parents
-                    && !options.boundary
-                    && !options.ancestry_path
-                    && !ranged
-                {
-                    // Nothing limits this walk, so Git reaches each commit
-                    // through the parents that simplification kept.
-                    let mut waiting: HashMap<_, _> = std::mem::take(&mut ordered)
-                        .into_iter()
-                        .map(|entry| (entry.id, entry))
-                        .collect();
-                    let mut queue = BTreeMap::new();
-                    let mut next: Vec<_> = roots.collect();
-                    loop {
-                        // Newest first, then in the order they were reached.
-                        for id in next.drain(..) {
-                            if let Some(entry) = waiting.remove(&id) {
-                                queue.insert((Reverse(entry.time), Reverse(waiting.len())), entry);
+                if direct_simplify {
+                    // Traverse only the simplified DAG in newest-first order,
+                    // avoiding a full pre-simplification walk of pruned branches.
+                    let mut seen = HashSet::new();
+                    let mut queue = BinaryHeap::new();
+                    let mut serial = 0usize;
+                    let mut push = |walk: &mut QueryWalk,
+                                    queue: &mut BinaryHeap<_>,
+                                    id: ObjectId|
+                     -> Result<(), Error> {
+                        if !decisions.contains_key(&id) || !seen.insert(id) {
+                            return Ok(());
+                        }
+                        let (time, _) = walk.summary(id)?;
+                        queue.push((time, Reverse(serial), id));
+                        serial += 1;
+                        Ok(())
+                    };
+                    for id in roots.clone() {
+                        push(&mut walk, &mut queue, id)?;
+                    }
+                    while let Some((time, _, id)) = queue.pop() {
+                        if let Some(step) = decisions.get(&id) {
+                            if step.show {
+                                ordered.push(ListedCommit {
+                                    time,
+                                    id,
+                                    side: Side::Right,
+                                    equivalent: false,
+                                });
+                            }
+                            for &parent in &step.parents {
+                                push(&mut walk, &mut queue, parent)?;
                             }
                         }
-                        let Some((_, entry)) = queue.pop_first() else {
-                            break;
-                        };
-                        if let Some(step) = decisions.get(&entry.id) {
-                            next.extend(&step.parents);
-                        }
-                        ordered.push(entry);
                     }
+                } else {
+                    let shown = history_simplify::selected(roots.clone(), &decisions);
+                    if options.order == Order::Default
+                        && !options.rewrite_merges()
+                        && !options.include_parents
+                        && !options.boundary
+                        && !options.ancestry_path
+                        && !ranged
+                    {
+                        // Nothing limits this walk, so Git reaches each commit
+                        // through the parents that simplification kept.
+                        let mut waiting: HashMap<_, _> = std::mem::take(&mut ordered)
+                            .into_iter()
+                            .map(|entry| (entry.id, entry))
+                            .collect();
+                        let mut queue = BTreeMap::new();
+                        let mut next: Vec<_> = roots.collect();
+                        loop {
+                            // Newest first, then in the order they were reached.
+                            for id in next.drain(..) {
+                                if let Some(entry) = waiting.remove(&id) {
+                                    queue.insert(
+                                        (Reverse(entry.time), Reverse(waiting.len())),
+                                        entry,
+                                    );
+                                }
+                            }
+                            let Some((_, entry)) = queue.pop_first() else {
+                                break;
+                            };
+                            if let Some(step) = decisions.get(&entry.id) {
+                                next.extend(&step.parents);
+                            }
+                            ordered.push(entry);
+                        }
+                    }
+                    ordered.retain(|entry| shown.contains(&entry.id));
                 }
-                ordered.retain(|entry| shown.contains(&entry.id));
                 if options.include_parents || options.boundary {
                     for (&id, step) in decisions.iter().filter(|(_, step)| step.show) {
                         let mut kept = step.parents.clone();
@@ -3735,6 +5270,9 @@ impl Repository {
                         parents.insert(id, kept);
                     }
                 }
+                if options.bisect.is_some() {
+                    simplified_decisions = Some(decisions);
+                }
             }
             walk.finish(ordered, selection, filter, &equivalent)?
         } else {
@@ -3742,22 +5280,42 @@ impl Repository {
         };
         let mut bisect = None;
         if let Some(mode) = options.bisect {
-            bisect = walk.bisect(&mut commits, mode, options.first_parent)?;
+            bisect = if let Some((shown_pos, pos_edges, defer_midpoint_ids)) = &pos_bisect_state {
+                walk.bisect_with_pos_edges(
+                    &mut commits,
+                    shown_pos,
+                    pos_edges,
+                    mode,
+                    options.first_parent,
+                    *defer_midpoint_ids,
+                )?
+            } else {
+                walk.bisect(
+                    &mut commits,
+                    mode,
+                    options.first_parent,
+                    simplified_decisions.as_ref(),
+                )?
+            };
             if mode == BisectMode::All
                 && let Some(result) = &mut bisect
             {
-                result.decorations = self.log_decorations(crate::log_show::Decorate::Short)?;
+                let only: HashSet<ObjectId> = commits.iter().map(|c| c.id).collect();
+                result.decorations =
+                    self.log_decorations_for(crate::log_show::Decorate::Short, &only)?;
                 for reference in self
                     .inner
                     .query_refs(|name| name.starts_with(b"refs/bisect/"), true)?
                     .into_iter()
                     .rev()
                 {
-                    result
-                        .decorations
-                        .entry(reference.oid.into())
-                        .or_default()
-                        .push(reference.name);
+                    if only.contains(&reference.oid.into()) {
+                        result
+                            .decorations
+                            .entry(reference.oid.into())
+                            .or_default()
+                            .push(reference.name);
+                    }
                 }
             }
             commits.drain(..options.skip.min(commits.len()));
@@ -3768,7 +5326,7 @@ impl Repository {
                 commits.reverse();
             }
         }
-        if options.include_parents || options.boundary {
+        if options.include_parents {
             for entry in &commits {
                 if let std::collections::hash_map::Entry::Vacant(slot) = parents.entry(entry.id) {
                     slot.insert(walk.parents_of(entry.id, false)?.collect());

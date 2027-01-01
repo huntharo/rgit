@@ -499,7 +499,6 @@ fn config_boolean(value: &[u8]) -> Option<bool> {
 fn auto_base(
     repo: &Repository,
     patches: &[MailPatch],
-    first_parent: Option<rgit_core::ObjectId>,
 ) -> Result<(rgit_core::ObjectId, Vec<rgit_core::ObjectId>)> {
     const NO_UPSTREAM: &str = "failed to get upstream, if you want to record base commit automatically,\nplease use git branch --set-upstream-to to track a remote branch.\nOr you could specify base commit by --base=<base-commit-id> manually";
     if repo.current_branch()?.is_none() {
@@ -534,7 +533,7 @@ fn auto_base(
         return Err("base commit shouldn't be in revision list".into());
     }
     let hex = base.to_string();
-    Ok(repo.series_base(BStr::new(hex.as_bytes()), first_parent)?)
+    Ok(repo.series_base_for_patches(BStr::new(hex.as_bytes()), patches)?)
 }
 
 fn format_patch(
@@ -701,12 +700,12 @@ fn format_patch(
         None => configured,
     };
     let base = match (explicit, auto) {
-        (_, Some(strict)) => match auto_base(&repo, &patches, first_parent) {
+        (_, Some(strict)) => match auto_base(&repo, &patches) {
             Ok(found) => Some(found),
             Err(_) if !strict => None,
             Err(error) => return Err(error),
         },
-        (Some(base), None) => Some(repo.series_base(BStr::new(base), first_parent)?),
+        (Some(base), None) => Some(repo.series_base_for_patches(BStr::new(base), &patches)?),
         (None, None) => None,
     };
     let base = base.map(|(base, prerequisites)| {
@@ -759,59 +758,127 @@ fn format_patch(
     };
     let mut abbreviations = repo.abbreviations(abbrev_len)?;
     let mut ids = Vec::new();
-    let mut messages = Vec::new();
-    if let Some(committer) = committer.as_ref().filter(|_| cover) {
-        let tip = patches[total - 1].id;
-        let id = format!(
-            "<cover.{}.git.{}>",
-            series.stamp,
-            String::from_utf8_lossy(&series.email)
-        );
-        let headers = series.thread_headers(&ids, &id);
-        let body = cover_letter(
-            &repo,
-            &series,
-            &patches,
-            (first_parent, tip),
-            &settings,
-            committer,
-            headers,
-        )?;
-        ids.push(id);
-        messages.push((series.file_name(first - 1, "cover-letter"), body));
-    }
-    for (index, patch) in patches.into_iter().enumerate() {
-        let number = first + index;
-        let id = format!(
-            "<{}.{}.git.{}>",
-            patch.id,
-            series.stamp,
-            String::from_utf8_lossy(&series.email)
-        );
-        let headers = series.thread_headers(&ids, &id);
-        let attach_base = index == 0 && !cover;
-        let (name, bytes) = render(
-            patch,
-            number,
-            last,
-            &series,
-            headers,
-            attach_base,
-            &mut abbreviations,
-        )?;
-        ids.push(id);
-        messages.push((name, bytes));
-    }
+    let needs_ids = series.thread != Thread::None;
     if args.output.stdout {
-        // Git separates consecutive patch mails, but not the cover letter
-        // from the first patch, with an empty line.
-        for (index, (_, message)) in messages.into_iter().enumerate() {
-            if index > usize::from(cover) {
-                out.write_all(b"\n")?;
+        // Stream directly into a buffered writer so `--stdout` avoids
+        // buffering every rendered patch message in memory.
+        let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, out);
+        if let Some(committer) = committer.as_ref().filter(|_| cover) {
+            let tip = patches[total - 1].id;
+            let id = if needs_ids {
+                format!(
+                    "<cover.{}.git.{}>",
+                    series.stamp,
+                    String::from_utf8_lossy(&series.email)
+                )
+            } else {
+                String::new()
+            };
+            let headers = series.thread_headers(&ids, &id);
+            let body = cover_letter(
+                &repo,
+                &series,
+                &patches,
+                (first_parent, tip),
+                &settings,
+                committer,
+                headers,
+            )?;
+            if needs_ids {
+                ids.push(id);
             }
-            out.write_all(&message)?;
+            buffered.write_all(&body)?;
         }
+        for (index, patch) in patches.into_iter().enumerate() {
+            let number = first + index;
+            let id = if needs_ids {
+                format!(
+                    "<{}.{}.git.{}>",
+                    patch.id,
+                    series.stamp,
+                    String::from_utf8_lossy(&series.email)
+                )
+            } else {
+                String::new()
+            };
+            let headers = series.thread_headers(&ids, &id);
+            let attach_base = index == 0 && !cover;
+            let (_, bytes) = render(
+                patch,
+                number,
+                last,
+                &series,
+                headers,
+                attach_base,
+                &mut abbreviations,
+            )?;
+            if needs_ids {
+                ids.push(id);
+            }
+            // Git separates consecutive patch mails, but not the cover letter
+            // from the first patch, with an empty line.
+            if index > 0 {
+                buffered.write_all(b"\n")?;
+            }
+            buffered.write_all(&bytes)?;
+        }
+        buffered.flush()?;
     } else {
+        let mut messages = Vec::with_capacity(patches.len() + usize::from(cover));
+        if let Some(committer) = committer.as_ref().filter(|_| cover) {
+            let tip = patches[total - 1].id;
+            let id = if needs_ids {
+                format!(
+                    "<cover.{}.git.{}>",
+                    series.stamp,
+                    String::from_utf8_lossy(&series.email)
+                )
+            } else {
+                String::new()
+            };
+            let headers = series.thread_headers(&ids, &id);
+            let body = cover_letter(
+                &repo,
+                &series,
+                &patches,
+                (first_parent, tip),
+                &settings,
+                committer,
+                headers,
+            )?;
+            if needs_ids {
+                ids.push(id);
+            }
+            messages.push((series.file_name(first - 1, "cover-letter"), body));
+        }
+        for (index, patch) in patches.into_iter().enumerate() {
+            let number = first + index;
+            let id = if needs_ids {
+                format!(
+                    "<{}.{}.git.{}>",
+                    patch.id,
+                    series.stamp,
+                    String::from_utf8_lossy(&series.email)
+                )
+            } else {
+                String::new()
+            };
+            let headers = series.thread_headers(&ids, &id);
+            let attach_base = index == 0 && !cover;
+            let (name, bytes) = render(
+                patch,
+                number,
+                last,
+                &series,
+                headers,
+                attach_base,
+                &mut abbreviations,
+            )?;
+            if needs_ids {
+                ids.push(id);
+            }
+            messages.push((name, bytes));
+        }
         let target = args
             .output
             .output
@@ -852,37 +919,57 @@ fn sanitized_subject(subject: &[u8]) -> String {
     slug.trim_matches(|c| c == '-' || c == '.').to_owned()
 }
 
-/// Git's default patch `index` lines use unique abbreviations.
+/// Git's default patch `index` lines use unique abbreviations, except for
+/// `GIT binary patch` sections where Git retains full object IDs.
 pub(crate) fn abbreviate_index(
     patch: &[u8],
     abbreviations: &mut rgit_core::log_show::Abbreviations,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(patch.len());
-    for line in patch.split_inclusive(|&byte| byte == b'\n') {
-        let Some(rest) = line.strip_prefix(b"index ") else {
-            out.extend_from_slice(line);
-            continue;
+    let mut cursor = 0usize;
+    while cursor < patch.len() {
+        let index_start = if cursor == 0 && patch.starts_with(b"index ") {
+            Some(0)
+        } else {
+            patch[cursor..]
+                .windows(7)
+                .position(|window| window == b"\nindex ")
+                .map(|off| cursor + off + 1)
         };
+        let Some(pos) = index_start else {
+            out.extend_from_slice(&patch[cursor..]);
+            break;
+        };
+        out.extend_from_slice(&patch[cursor..pos]);
+        let line_end = patch[pos..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(patch.len(), |off| pos + off + 1);
+        let line = &patch[pos..line_end];
+        let next_is_binary = patch[line_end..].starts_with(b"GIT binary patch");
+        let rest = &line[b"index ".len()..];
         let end = rest
             .iter()
             .position(|&byte| byte == b' ' || byte == b'\n')
             .unwrap_or(rest.len());
-        let Some((old, new)) = std::str::from_utf8(&rest[..end])
-            .ok()
-            .and_then(|pair| pair.split_once(".."))
-        else {
+        if !next_is_binary
+            && let Some((old, new)) = std::str::from_utf8(&rest[..end])
+                .ok()
+                .and_then(|pair| pair.split_once(".."))
+            && let (Ok(old_id), Ok(new_id)) = (
+                rgit_core::ObjectId::from_hex(old.as_bytes()),
+                rgit_core::ObjectId::from_hex(new.as_bytes()),
+            )
+        {
+            out.extend_from_slice(b"index ");
+            out.extend_from_slice(abbreviations.diff_id(old_id)?.as_bytes());
+            out.extend_from_slice(b"..");
+            out.extend_from_slice(abbreviations.diff_id(new_id)?.as_bytes());
+            out.extend_from_slice(&rest[end..]);
+        } else {
             out.extend_from_slice(line);
-            continue;
-        };
-        let mut short = |hex: &str| -> Result<String> {
-            let id = rgit_core::ObjectId::from_hex(hex.as_bytes())?;
-            Ok(abbreviations.diff_id(id)?)
-        };
-        out.extend_from_slice(b"index ");
-        out.extend_from_slice(short(old)?.as_bytes());
-        out.extend_from_slice(b"..");
-        out.extend_from_slice(short(new)?.as_bytes());
-        out.extend_from_slice(&rest[end..]);
+        }
+        cursor = line_end;
     }
     Ok(out)
 }
@@ -905,7 +992,8 @@ impl Series {
             if !inner.is_empty() {
                 inner.push(' ');
             }
-            inner.push_str(&format!("{number}/{total}"));
+            let width = total.to_string().len();
+            inner.push_str(&format!("{number:0width$}/{total}"));
         }
         if inner.is_empty() {
             String::new()
@@ -1219,11 +1307,21 @@ fn cover_letter(
             wrap_shortlog(&mut bytes, subject);
         }
     }
-    bytes.push(b'\n');
-    let (stats, patch) =
-        repo.series_diff_with_renames(first_parent, tip, Some(settings), series.renames)?;
-    bytes.extend_from_slice(&diffstat(stats, &patch)?);
-    bytes.push(b'\n');
+    let linear = patches.windows(2).all(|pair| {
+        Commit::parse(&pair[1].commit, pair[1].id.kind())
+            .ok()
+            .and_then(|c| c.parents.first().copied())
+            == Some(pair[0].id)
+    });
+    if linear {
+        bytes.push(b'\n');
+        let (stats, patch) =
+            repo.series_diff_with_renames(first_parent, tip, Some(settings), series.renames)?;
+        bytes.extend_from_slice(&diffstat(stats, &patch)?);
+        bytes.push(b'\n');
+    } else {
+        bytes.push(b'\n');
+    }
     if let Some(base) = &series.base {
         bytes.push(b'\n');
         bytes.extend_from_slice(base);
@@ -1337,15 +1435,18 @@ fn render(
         body.push(b'\n');
     }
     bytes.extend_from_slice(&body);
-    if series.stat {
-        bytes.write_all(b"---\n")?;
-        bytes.extend_from_slice(&diffstat(patch.stats, &patch.patch)?);
-    }
-    bytes.push(b'\n');
-    if series.full_index {
-        bytes.extend_from_slice(&patch.patch);
-    } else {
-        bytes.extend_from_slice(&abbreviate_index(&patch.patch, abbreviations)?);
+    let empty_diff = patch.stats.is_empty() && patch.patch.is_empty();
+    if !empty_diff {
+        if series.stat {
+            bytes.write_all(b"---\n")?;
+            bytes.extend_from_slice(&diffstat(patch.stats, &patch.patch)?);
+        }
+        bytes.push(b'\n');
+        if series.full_index {
+            bytes.extend_from_slice(&patch.patch);
+        } else {
+            bytes.extend_from_slice(&abbreviate_index(&patch.patch, abbreviations)?);
+        }
     }
     if attach_base && let Some(base) = &series.base {
         bytes.push(b'\n');

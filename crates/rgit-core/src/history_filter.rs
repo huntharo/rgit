@@ -1420,7 +1420,689 @@ fn past_skip(skip: &mut usize) -> bool {
     past
 }
 
+/// Fast deterministic hasher for `u32` commit-graph positions.
+#[derive(Default)]
+struct GraphPosHasher(u64);
+
+impl std::hash::Hasher for GraphPosHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// One commit row yielded by [`Repository::try_stream_graph_log`] directly
+/// from verified commit-graph rows without inflating commit objects or
+/// buffering `HistoryEntry` structs.
+pub struct GraphLogRow<'a> {
+    pub id: ObjectId,
+    pub tree: Option<ObjectId>,
+    pub parents: &'a [ObjectId],
+    pub committer_time: i64,
+    pub mark: Option<u8>,
+}
+
 impl Repository {
+    /// Stream commits for graph-only `--format` templates (`%H`, `%h`, `%P`,
+    /// `%p`, `%T`, `%t`, `%ct`, `%m`) directly from a validated commit-graph
+    /// without inflating commit objects or buffering `Vec<HistoryEntry>`.
+    ///
+    /// Returns `Ok(true)` if the entire listing was verified (ADR 0002 entry
+    /// row checks + physical ODB coverage) and streamed via `emit`. Returns
+    /// `Ok(false)` (before invoking `emit`) if the repository state or options
+    /// require the full `history_diff_report` walk.
+    pub fn try_stream_graph_log<E>(
+        &self,
+        revisions: &[&BStr],
+        walk: &RevListOptions,
+        needs_tree: bool,
+        needs_parents: bool,
+        mut emit: impl FnMut(GraphLogRow<'_>) -> Result<(), E>,
+    ) -> Result<bool, E>
+    where
+        E: From<Error>,
+    {
+        use crate::rev_list::{Order, PatchEquivalence, RangePaint, Side};
+        use crate::store::commit_graph::BitSet;
+
+        if walk.max_count == Some(0) {
+            return Ok(true);
+        }
+        let common = self.common_anchor().map_err(E::from)?;
+        let limits = GraphLimits::default();
+        if self
+            .has_history_overrides(&common, limits)
+            .map_err(E::from)?
+            || self.config_bool("core.commitgraph").map_err(E::from)? == Some(false)
+        {
+            return Ok(false);
+        }
+        let mut objects = InspectionObjects::new(self, &common).map_err(E::from)?;
+        if objects.has_replacements() {
+            return Ok(false);
+        }
+        let hash = self.object_hash();
+        let distrusted = |error: &crate::store::Error| {
+            matches!(
+                error,
+                crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_)
+            )
+        };
+
+        // Secondary path: delegate complex graph selectors (--left-right,
+        // --cherry-*, --author-date-order, --ancestry-path, --maximal-only)
+        // to `rev_list` and stream rows from one open `WalkGraph` without
+        // inflating commits or buffering `HistoryEntry`.
+        let use_rev_list = walk.left_right
+            || walk.left_only
+            || walk.right_only
+            || walk.cherry != PatchEquivalence::Ignore
+            || walk.order == Order::AuthorDate
+            || walk.ancestry_path
+            || walk.maximal_only
+            || (walk.first_parent && walk.order != Order::Default);
+        if use_rev_list {
+            let rev_args: Vec<&BStr> = if revisions.is_empty() && !walk.has_ref_selectors() {
+                vec![BStr::new(b"HEAD")]
+            } else {
+                revisions.to_vec()
+            };
+            let listed = self.rev_list(&rev_args, walk, limits).map_err(E::from)?;
+            if listed.graph_warning.is_some() {
+                return Ok(false);
+            }
+            let need_graph = needs_tree || needs_parents || !listed.boundary.is_empty();
+            let graph = if need_graph {
+                match WalkGraph::open_query(&common.sub(b"objects").map_err(E::from)?, hash, &[]) {
+                    Ok(Some(g)) => Some(g),
+                    Ok(None) => return Ok(false),
+                    Err(err) if distrusted(&err) => return Ok(false),
+                    Err(err) => return Err(E::from(Error::from(err))),
+                }
+            } else {
+                None
+            };
+            let mut commit_positions = Vec::new();
+            let mut boundary_positions = Vec::new();
+            if let Some(g) = graph.as_ref() {
+                // ADR-0002 entry verification: `rev_list` may have fallen back
+                // to objects on a stale tip row without setting `graph_warning`,
+                // so verify entry rows before trusting tree/parent/time fields.
+                let (tips, exclude) = self
+                    .log_starts(revisions, walk, &mut objects)
+                    .map_err(E::from)?;
+                let mut entry_positions = Vec::with_capacity(tips.len() + exclude.len());
+                for (id, _) in &tips {
+                    let Some(pos) = g.position(id.oid()) else {
+                        return Ok(false);
+                    };
+                    entry_positions.push(pos);
+                }
+                for id in &exclude {
+                    let Some(pos) = g.position(id.oid()) else {
+                        return Ok(false);
+                    };
+                    entry_positions.push(pos);
+                }
+                g.sort_by_id(&mut entry_positions);
+                entry_positions.dedup();
+                let entry_oids: Vec<_> = entry_positions.iter().map(|&p| g.id(p)).collect();
+                let entries_ok = objects
+                    .visit_commits(&entry_oids, |id, data| {
+                        let Ok(at) =
+                            entry_oids.binary_search_by(|e| e.as_bytes().cmp(id.as_bytes()))
+                        else {
+                            return Ok(false);
+                        };
+                        crate::rev_list::row_matches(g, hash, entry_positions[at], data)
+                    })
+                    .map_err(E::from)?;
+                if !entries_ok {
+                    return Ok(false);
+                }
+
+                if needs_tree || needs_parents {
+                    commit_positions.reserve(listed.commits.len());
+                    for c in &listed.commits {
+                        let Some(pos) = g.position(c.id.oid()) else {
+                            return Ok(false);
+                        };
+                        commit_positions.push(pos);
+                    }
+                }
+                boundary_positions.reserve(listed.boundary.len());
+                for &id in &listed.boundary {
+                    let Some(pos) = g.position(id.oid()) else {
+                        return Ok(false);
+                    };
+                    boundary_positions.push(pos);
+                }
+
+                let mut covered_positions =
+                    Vec::with_capacity(commit_positions.len() + boundary_positions.len());
+                covered_positions.extend_from_slice(&commit_positions);
+                covered_positions.extend_from_slice(&boundary_positions);
+                if needs_parents {
+                    for &pos in commit_positions.iter().chain(&boundary_positions) {
+                        covered_positions.extend_from_slice(g.parents(pos).as_ref());
+                    }
+                }
+                if let Err(err) = g.check_query() {
+                    if distrusted(&err) {
+                        return Ok(false);
+                    }
+                    return Err(E::from(Error::from(err)));
+                }
+                covered_positions.sort_unstable();
+                covered_positions.dedup();
+                if !covered_positions.is_empty() {
+                    let db = self
+                        .inner
+                        .object_database()
+                        .map_err(|e| E::from(Error::from(e)))?;
+                    if !g
+                        .covered(&db, &covered_positions)
+                        .map_err(|e| E::from(Error::from(e)))?
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            let mut parent_buf = Vec::new();
+            let emit_boundary = |emit: &mut dyn FnMut(GraphLogRow<'_>) -> Result<(), E>,
+                                 parent_buf: &mut Vec<ObjectId>,
+                                 reverse: bool|
+             -> Result<(), E> {
+                let Some(g) = graph.as_ref() else {
+                    return Ok(());
+                };
+                let mut emit_one = |idx: usize, id: ObjectId| -> Result<(), E> {
+                    let pos = boundary_positions[idx];
+                    let tree = needs_tree
+                        .then(|| g.tree(pos).map(ObjectId::from))
+                        .transpose()
+                        .map_err(|e| E::from(Error::from(e)))?;
+                    if needs_parents {
+                        parent_buf.clear();
+                        for &p in g.parents(pos).iter() {
+                            parent_buf.push(g.id(p).into());
+                        }
+                    }
+                    emit(GraphLogRow {
+                        id,
+                        tree,
+                        parents: parent_buf,
+                        committer_time: g.time(pos),
+                        mark: Some(b'-'),
+                    })
+                };
+                if reverse {
+                    for (idx, &id) in listed.boundary.iter().enumerate().rev() {
+                        emit_one(idx, id)?;
+                    }
+                } else {
+                    for (idx, &id) in listed.boundary.iter().enumerate() {
+                        emit_one(idx, id)?;
+                    }
+                }
+                Ok(())
+            };
+            let emit_commits = |emit: &mut dyn FnMut(GraphLogRow<'_>) -> Result<(), E>,
+                                parent_buf: &mut Vec<ObjectId>|
+             -> Result<(), E> {
+                for (idx, c) in listed.commits.iter().enumerate() {
+                    let tree = if needs_tree && let Some(g) = graph.as_ref() {
+                        let pos = commit_positions[idx];
+                        Some(
+                            g.tree(pos)
+                                .map(ObjectId::from)
+                                .map_err(|e| E::from(Error::from(e)))?,
+                        )
+                    } else {
+                        None
+                    };
+                    if needs_parents && let Some(g) = graph.as_ref() {
+                        let pos = commit_positions[idx];
+                        parent_buf.clear();
+                        for &p in g.parents(pos).iter() {
+                            parent_buf.push(g.id(p).into());
+                        }
+                    }
+                    let mark = if c.equivalent {
+                        Some(b'=')
+                    } else if walk.left_right {
+                        Some(if c.side == Side::Left { b'<' } else { b'>' })
+                    } else if walk.cherry == PatchEquivalence::Mark {
+                        Some(b'+')
+                    } else {
+                        None
+                    };
+                    emit(GraphLogRow {
+                        id: c.id,
+                        tree,
+                        parents: parent_buf,
+                        committer_time: c.time,
+                        mark,
+                    })?;
+                }
+                Ok(())
+            };
+            if walk.reverse {
+                emit_boundary(&mut emit, &mut parent_buf, true)?;
+                emit_commits(&mut emit, &mut parent_buf)?;
+            } else {
+                emit_commits(&mut emit, &mut parent_buf)?;
+                emit_boundary(&mut emit, &mut parent_buf, false)?;
+            }
+            return Ok(true);
+        }
+
+        // Primary path: direct `u32` commit-graph position walk with zero
+        // commit object inflation and zero `HistoryEntry` / `Node` maps.
+        let graph =
+            match WalkGraph::open_query(&common.sub(b"objects").map_err(E::from)?, hash, &[]) {
+                Ok(Some(g)) => g,
+                Ok(None) => return Ok(false),
+                Err(err) if distrusted(&err) => return Ok(false),
+                Err(err) => return Err(E::from(Error::from(err))),
+            };
+        let (tips, exclude) = self
+            .log_starts(revisions, walk, &mut objects)
+            .map_err(E::from)?;
+        let Some(tip_positions) = tips
+            .iter()
+            .map(|(id, _)| graph.position(id.oid()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(false);
+        };
+        let Some(exclude_positions) = exclude
+            .iter()
+            .map(|id| graph.position(id.oid()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(false);
+        };
+        // ADR-0002 entry verification: verify every tip and exclusion commit
+        // object against its commit-graph row.
+        let mut entry_positions: Vec<u32> = tip_positions
+            .iter()
+            .chain(&exclude_positions)
+            .copied()
+            .collect();
+        graph.sort_by_id(&mut entry_positions);
+        entry_positions.dedup();
+        let entry_oids: Vec<_> = entry_positions.iter().map(|&p| graph.id(p)).collect();
+        let entries_ok = objects
+            .visit_commits(&entry_oids, |id, data| {
+                let Ok(at) = entry_oids.binary_search_by(|e| e.as_bytes().cmp(id.as_bytes()))
+                else {
+                    return Ok(false);
+                };
+                crate::rev_list::row_matches(&graph, hash, entry_positions[at], data)
+            })
+            .map_err(E::from)?;
+        if !entries_ok {
+            return Ok(false);
+        }
+
+        let topo = walk.order == Order::Topo;
+        let require_children = walk.order != Order::Default;
+        let limit = walk.max_count.unwrap_or(usize::MAX);
+        let first_parent = walk.first_parent;
+
+        // Paint excluded commits when a range is specified.
+        let mut excluded_bits = BitSet::with_bits(if exclude_positions.is_empty() {
+            0
+        } else {
+            graph.len()
+        });
+        if !exclude_positions.is_empty() {
+            let mut paint = RangePaint::default();
+            for &pos in &exclude_positions {
+                match paint.paint(&graph, pos, RangePaint::EXCLUDED) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(err) => return Err(E::from(err)),
+                }
+            }
+            for &pos in &tip_positions {
+                match paint.paint(&graph, pos, RangePaint::WANTED) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(err) => return Err(E::from(err)),
+                }
+            }
+            let mut visits = 0usize;
+            let settled = paint
+                .settle(&graph, |_, _| {
+                    visits += 1;
+                    if visits > limits.max_commits {
+                        return Err(store_corrupt("History query limit exceeded"));
+                    }
+                    crate::store::bump_graph_visited_nodes();
+                    Ok(())
+                })
+                .map_err(E::from)?;
+            if !settled {
+                return Ok(false);
+            }
+            for pos in paint.excluded() {
+                excluded_bits.insert(pos);
+            }
+        }
+        let is_excluded = |pos: u32| !exclude_positions.is_empty() && excluded_bits.contains(pos);
+
+        let mut emitted: Vec<u32> = Vec::new();
+        let mut skip = walk.skip;
+        if !require_children {
+            // Order::Default: priority queue by (committer_time, Reverse(serial))
+            // directly on `u32` positions; stops at `skip + limit`.
+            let mut seen = BitSet::with_bits(graph.len());
+            let mut ready = BinaryHeap::new();
+            let mut serial = 0usize;
+            for &tip in &tip_positions {
+                if !is_excluded(tip) && seen.insert(tip) {
+                    ready.push((graph.time(tip), Reverse(serial), tip));
+                    serial += 1;
+                }
+            }
+            let mut edges = 0usize;
+            let mut count = 0usize;
+            while let Some((_, _, pos)) = ready.pop() {
+                count += 1;
+                if count > limits.max_commits {
+                    return Err(E::from(store_corrupt("History query limit exceeded")));
+                }
+                crate::store::bump_graph_visited_nodes();
+                let parents = graph.parents(pos);
+                let parent_count = parents.len();
+                edges = edges.saturating_add(parent_count);
+                if edges > limits.max_parent_links {
+                    return Err(E::from(store_corrupt("History query limit exceeded")));
+                }
+                if walk.selects_parent_count(parent_count) {
+                    if skip > 0 {
+                        skip -= 1;
+                    } else {
+                        emitted.push(pos);
+                        if emitted.len() == limit {
+                            break;
+                        }
+                    }
+                }
+                let follow = if first_parent {
+                    parent_count.min(1)
+                } else {
+                    parent_count
+                };
+                for &parent in &parents[..follow] {
+                    if !is_excluded(parent) && seen.insert(parent) {
+                        ready.push((graph.time(parent), Reverse(serial), parent));
+                        serial += 1;
+                    }
+                }
+            }
+        } else {
+            // Order::Topo or Order::Date: compute indegrees strictly on `u32` positions.
+            let mut visible = BitSet::with_bits(graph.len());
+            let mut children = std::collections::HashMap::<
+                u32,
+                u32,
+                std::hash::BuildHasherDefault<GraphPosHasher>,
+            >::default();
+            let mut stack: Vec<u32> = tip_positions.iter().copied().rev().collect();
+            let mut visible_count = 0usize;
+            let mut edges = 0usize;
+            while let Some(pos) = stack.pop() {
+                if is_excluded(pos) || !visible.insert(pos) {
+                    continue;
+                }
+                visible_count += 1;
+                if visible_count > limits.max_commits {
+                    return Err(E::from(store_corrupt("History query limit exceeded")));
+                }
+                crate::store::bump_graph_visited_nodes();
+                let parents = graph.parents(pos);
+                let follow = if first_parent {
+                    parents.len().min(1)
+                } else {
+                    parents.len()
+                };
+                edges = edges.saturating_add(follow);
+                if edges > limits.max_parent_links {
+                    return Err(E::from(store_corrupt("History query limit exceeded")));
+                }
+                for &parent in &parents[..follow] {
+                    if !is_excluded(parent) {
+                        *children.entry(parent).or_default() += 1;
+                    }
+                }
+                for &parent in parents[..follow].iter().rev() {
+                    if !is_excluded(parent) && !visible.contains(parent) {
+                        stack.push(parent);
+                    }
+                }
+            }
+            let mut queued = BitSet::with_bits(graph.len());
+            let mut topological = Vec::new();
+            let mut ready = BinaryHeap::new();
+            let mut serial = 0usize;
+            for &tip in &tip_positions {
+                if visible.contains(tip) && !children.contains_key(&tip) && queued.insert(tip) {
+                    if topo {
+                        topological.push(tip);
+                    } else {
+                        ready.push((graph.time(tip), Reverse(serial), tip));
+                        serial += 1;
+                    }
+                }
+            }
+            topological.reverse();
+            topological.sort_by_key(|&p| graph.time(p));
+            let mut traversed = 0usize;
+            while let Some(pos) = if topo {
+                topological.pop()
+            } else {
+                ready.pop().map(|(_, _, p)| p)
+            } {
+                traversed += 1;
+                let parents = graph.parents(pos);
+                if walk.selects_parent_count(parents.len()) {
+                    if skip > 0 {
+                        skip -= 1;
+                    } else {
+                        emitted.push(pos);
+                        if emitted.len() == limit {
+                            break;
+                        }
+                    }
+                }
+                let follow = if first_parent {
+                    parents.len().min(1)
+                } else {
+                    parents.len()
+                };
+                for &parent in &parents[..follow] {
+                    if is_excluded(parent) {
+                        continue;
+                    }
+                    let Some(c) = children.get_mut(&parent) else {
+                        return Err(E::from(store_corrupt("Missing commit parent edge")));
+                    };
+                    *c -= 1;
+                    if *c == 0 && queued.insert(parent) {
+                        if topo {
+                            topological.push(parent);
+                        } else {
+                            ready.push((graph.time(parent), Reverse(serial), parent));
+                            serial += 1;
+                        }
+                    }
+                }
+            }
+            if emitted.len() < limit && traversed != visible_count {
+                return Err(E::from(store_corrupt("Cyclic commit history")));
+            }
+        }
+
+        // Boundary commits in `u32` position space, matching `boundary_order`.
+        let mut boundary = Vec::new();
+        if walk.boundary {
+            let mut shown = BitSet::with_bits(graph.len());
+            for &pos in &emitted {
+                shown.insert(pos);
+            }
+            let mut seen_b = BitSet::with_bits(graph.len());
+            let mut found = Vec::new();
+            for &pos in &emitted {
+                for &parent in graph.parents(pos).iter() {
+                    if !shown.contains(parent) && seen_b.insert(parent) {
+                        found.push(parent);
+                    }
+                }
+            }
+            if !found.is_empty() {
+                let mut members = BitSet::with_bits(graph.len());
+                for &pos in &found {
+                    members.insert(pos);
+                }
+                let mut b_children = std::collections::HashMap::<
+                    u32,
+                    u32,
+                    std::hash::BuildHasherDefault<GraphPosHasher>,
+                >::default();
+                for &pos in &found {
+                    for &parent in graph.parents(pos).iter() {
+                        if members.contains(parent) {
+                            *b_children.entry(parent).or_default() += 1;
+                        }
+                    }
+                }
+                let mut pending = found;
+                pending.retain(|p| !b_children.contains_key(p));
+                boundary.reserve(pending.len());
+                match walk.order {
+                    Order::Default | Order::Topo => {
+                        while let Some(pos) = pending.pop() {
+                            boundary.push(pos);
+                            for &parent in graph.parents(pos).iter() {
+                                if let Some(waiting) = b_children.get_mut(&parent) {
+                                    *waiting -= 1;
+                                    if *waiting == 0 {
+                                        pending.push(parent);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Order::Date | Order::AuthorDate => {
+                        let mut serial = 0usize;
+                        let mut ready = BinaryHeap::new();
+                        for pos in pending.into_iter().rev() {
+                            ready.push((graph.time(pos), Reverse(serial), pos));
+                            serial += 1;
+                        }
+                        while let Some((_, _, pos)) = ready.pop() {
+                            boundary.push(pos);
+                            for &parent in graph.parents(pos).iter() {
+                                if let Some(waiting) = b_children.get_mut(&parent) {
+                                    *waiting -= 1;
+                                    if *waiting == 0 {
+                                        ready.push((graph.time(parent), Reverse(serial), parent));
+                                        serial += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify graph health AND physical ODB coverage of every emitted row
+        // (including parent OIDs printed by `%P`/`%p`) BEFORE streaming any
+        // output bytes (ADR 0002).
+        let mut all_positions = Vec::with_capacity(emitted.len() + boundary.len());
+        all_positions.extend_from_slice(&emitted);
+        all_positions.extend_from_slice(&boundary);
+        if needs_parents {
+            for &pos in emitted.iter().chain(&boundary) {
+                all_positions.extend_from_slice(graph.parents(pos).as_ref());
+            }
+        }
+        if let Err(err) = graph.check_query() {
+            if distrusted(&err) {
+                return Ok(false);
+            }
+            return Err(E::from(Error::from(err)));
+        }
+        all_positions.sort_unstable();
+        all_positions.dedup();
+        let db = self
+            .inner
+            .object_database()
+            .map_err(|e| E::from(Error::from(e)))?;
+        if !graph
+            .covered(&db, &all_positions)
+            .map_err(|e| E::from(Error::from(e)))?
+        {
+            return Ok(false);
+        }
+
+        let mut parent_buf = Vec::new();
+        let mut stream_pos = |pos: u32, mark: Option<u8>| -> Result<(), E> {
+            let id = ObjectId::from(graph.id(pos));
+            let tree = needs_tree
+                .then(|| graph.tree(pos).map(ObjectId::from))
+                .transpose()
+                .map_err(|e| E::from(Error::from(e)))?;
+            if needs_parents {
+                parent_buf.clear();
+                for &p in graph.parents(pos).iter() {
+                    parent_buf.push(graph.id(p).into());
+                }
+            }
+            emit(GraphLogRow {
+                id,
+                tree,
+                parents: &parent_buf,
+                committer_time: graph.time(pos),
+                mark,
+            })
+        };
+        if walk.reverse {
+            for &pos in boundary.iter().rev() {
+                stream_pos(pos, Some(b'-'))?;
+            }
+            for &pos in emitted.iter().rev() {
+                stream_pos(pos, None)?;
+            }
+        } else {
+            for &pos in &emitted {
+                stream_pos(pos, None)?;
+            }
+            for &pos in &boundary {
+                stream_pos(pos, Some(b'-'))?;
+            }
+        }
+        Ok(true)
+    }
+
     pub fn history_filtered(
         &self,
         revisions: &[&BStr],
@@ -3324,7 +4006,15 @@ impl Repository {
         &self,
         style: Decorate,
     ) -> Result<HashMap<ObjectId, Vec<Vec<u8>>>, Error> {
-        self.collect_decorations(style, |label, _| label)
+        self.collect_decorations(style, None, |label, _| label)
+    }
+
+    pub(crate) fn log_decorations_for(
+        &self,
+        style: Decorate,
+        only: &HashSet<ObjectId>,
+    ) -> Result<HashMap<ObjectId, Vec<Vec<u8>>>, Error> {
+        self.collect_decorations(style, Some(only), |label, _| label)
     }
 
     /// Collect labels once for a command displaying multiple revisions.
@@ -3332,16 +4022,20 @@ impl Repository {
         &self,
         style: Decorate,
     ) -> Result<HashMap<ObjectId, Vec<Decoration>>, Error> {
-        self.collect_decorations(style, |label, kind| Decoration { label, kind })
+        self.collect_decorations(style, None, |label, kind| Decoration { label, kind })
     }
 
     fn collect_decorations<T>(
         &self,
         style: Decorate,
+        only: Option<&HashSet<ObjectId>>,
         make: impl Fn(Vec<u8>, DecorationKind) -> T,
     ) -> Result<HashMap<ObjectId, Vec<T>>, Error> {
         let mut result = HashMap::<_, Vec<T>>::new();
         if style == Decorate::No {
+            return Ok(result);
+        }
+        if only.is_some_and(HashSet::is_empty) {
             return Ok(result);
         }
         let (branch, head) = self.inner.head_reference()?;
@@ -3355,7 +4049,9 @@ impl Repository {
             }
             name.to_vec()
         };
-        if let Some(head) = head {
+        if let Some(head) = head
+            && only.is_none_or(|set| set.contains(&head.into()))
+        {
             let label = branch.as_ref().map_or_else(
                 || b"HEAD".to_vec(),
                 |name| [b"HEAD -> ", shorten(name).as_slice()].concat(),
@@ -3381,8 +4077,22 @@ impl Repository {
             if branch.as_deref() == Some(reference.name.as_slice()) {
                 continue;
             }
+            if let Some(targets) = only {
+                if let Some(peeled) = reference.peeled {
+                    if !targets.contains(&peeled.into()) {
+                        continue;
+                    }
+                } else if !reference.name.starts_with(b"refs/tags/")
+                    && !targets.contains(&reference.oid.into())
+                {
+                    continue;
+                }
+            }
             let (id, object) = reader.peel(reference.oid, None)?;
             if object.kind == ObjectKind::Commit.kernel() {
+                if only.is_some_and(|targets| !targets.contains(&id.into())) {
+                    continue;
+                }
                 let name = shorten(&reference.name);
                 let (label, kind) = if reference.name.starts_with(b"refs/tags/") {
                     ([b"tag: ", name.as_slice()].concat(), DecorationKind::Tag)

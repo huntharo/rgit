@@ -28,6 +28,16 @@ pub(super) fn merge(
     style: ConflictStyle,
     options: BlobOptions,
 ) -> Result<BlobPlan, MergeError> {
+    merge_with_cr(inputs, labels, style, options, false)
+}
+
+pub(super) fn merge_with_cr(
+    inputs: [&[u8]; 3],
+    labels: MergeLabels<'_>,
+    style: ConflictStyle,
+    options: BlobOptions,
+    ignore_cr_at_eol: bool,
+) -> Result<BlobPlan, MergeError> {
     let [base, ours, theirs] = inputs;
     if inputs
         .iter()
@@ -36,12 +46,12 @@ pub(super) fn merge(
         return super::lines::blob(base, ours, theirs, labels, style, options);
     }
     let lines = inputs.map(|data| data.split_inclusive(|&c| c == b'\n').collect::<Vec<_>>());
-    let (left, right) = if options.space == merge::LineSpace::Exact {
+    let (left, right) = if options.space == merge::LineSpace::Exact && !ignore_cr_at_eol {
         (matches(&lines[0], &lines[1]), matches(&lines[0], &lines[2]))
     } else {
         let normalized = lines.each_ref().map(|side| {
             side.iter()
-                .map(|line| merge::line_key(line, options.space))
+                .map(|line| super::lines::line_key_with_cr(line, options.space, ignore_cr_at_eol))
                 .collect::<Vec<_>>()
         });
         let keys = normalized
@@ -60,7 +70,19 @@ pub(super) fn merge(
     for end in anchors.chain([lines.each_ref().map(Vec::len)]) {
         if start != end {
             let [old, a, b] = [0, 1, 2].map(|i| lines[i][start[i]..end[i]].concat());
-            match super::lines::blob(&old, &a, &b, labels, style, options)? {
+            let plan = if ignore_cr_at_eol {
+                super::lines::blob_with_algorithm_and_cr(
+                    [&old, &a, &b],
+                    labels,
+                    style,
+                    options,
+                    Some(DiffAlgorithm::Histogram),
+                    true,
+                )?
+            } else {
+                super::lines::blob(&old, &a, &b, labels, style, options)?
+            };
+            match plan {
                 BlobPlan::Clean(data) => out.extend(data),
                 BlobPlan::Conflict(data) => {
                     conflict = true;

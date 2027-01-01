@@ -122,29 +122,114 @@ pub(crate) fn simplify_history(
     } else {
         HashMap::new()
     };
-    let mut pending: Vec<_> = tips.map(|id| (id, false)).collect();
+    enum PreDecision {
+        /// Default simplification found a TREESAME relevant parent top-down,
+        /// pruning every other parent branch before descending into it.
+        Pruned { parent: ObjectId, pulls: bool },
+        /// All parents were explored; record cached per-parent TREESAME flags
+        /// when already evaluated top-down so `treesame` never runs twice.
+        Full { same_flags: Option<Vec<bool>> },
+    }
+    let mut cached_nodes = IdMap::<(ObjectId, Vec<ObjectId>, bool)>::default();
+    let mut pending: Vec<(ObjectId, Option<PreDecision>)> = tips.map(|id| (id, None)).collect();
     let mut visiting = IdSet::default();
     let mut decisions = IdMap::<Decision>::default();
     let mut lines = Lines::default();
-    while let Some((id, done)) = pending.pop() {
+    while let Some((id, state)) = pending.pop() {
         if (range.excluded)(id) || decisions.contains_key(&id) {
             continue;
         }
-        let (tree, raw_parents, bloom_unchanged) = node(id)?;
+        if let std::collections::hash_map::Entry::Vacant(slot) = cached_nodes.entry(id) {
+            slot.insert(node(id)?);
+        }
+        let (tree, raw_parents, bloom_unchanged) = {
+            let (tree, parents, bloom) = &cached_nodes[&id];
+            (*tree, parents.clone(), *bloom)
+        };
         let parents = if walk.first_parent {
             &raw_parents[..raw_parents.len().min(1)]
         } else {
             raw_parents.as_slice()
         };
-        if !done {
+        let Some(pre) = state else {
             if !visiting.insert(id) {
                 return Err(Error::GraphCycle);
             }
-            pending.push((id, true));
-            pending.extend(parents.iter().map(|&p| (p, false)));
+            let important =
+                decorated.contains_key(&id) || (paths.is_empty() && !walk.simplify_by_decoration);
+            if !rewrite && !full_history && !parents.is_empty() && !important {
+                let mut first_differs = false;
+                let mut pulls = false;
+                let mut pruned = None;
+                let mut same_flags = Vec::with_capacity(parents.len());
+                for (index, &parent) in parents.iter().enumerate() {
+                    let same = if paths.is_empty() || (index == 0 && bloom_unchanged) {
+                        true
+                    } else {
+                        let parent_tree = match cached_nodes.get(&parent) {
+                            Some((t, _, _)) => *t,
+                            None => {
+                                let entry = node(parent)?;
+                                let t = entry.0;
+                                cached_nodes.insert(parent, entry);
+                                t
+                            }
+                        };
+                        changes.treesame(parent_tree, tree, &specs)?
+                    };
+                    if index == 0 {
+                        first_differs = !same;
+                    } else if first_differs && same {
+                        pulls = true;
+                    }
+                    if same && range.relevant(parent) {
+                        pruned = Some(parent);
+                        break;
+                    }
+                    same_flags.push(same);
+                }
+                if let Some(parent) = pruned {
+                    pending.push((id, Some(PreDecision::Pruned { parent, pulls })));
+                    pending.push((parent, None));
+                    continue;
+                }
+                pending.push((
+                    id,
+                    Some(PreDecision::Full {
+                        same_flags: Some(same_flags),
+                    }),
+                ));
+                pending.extend(parents.iter().map(|&p| (p, None)));
+                continue;
+            }
+            pending.push((id, Some(PreDecision::Full { same_flags: None })));
+            pending.extend(parents.iter().map(|&p| (p, None)));
+            continue;
+        };
+        visiting.remove(&id);
+        if let PreDecision::Pruned { parent, pulls } = pre {
+            let step = decisions.get(&parent).filter(|step| !step.show);
+            let edges = match step {
+                Some(step) if mode.graph => step.parents.clone(),
+                _ => vec![parent],
+            };
+            let forward = range.sole_parent(&edges);
+            let show = walk.sparse_history || mode.show_pulls && pulls;
+            lines.insert(id, edges.clone());
+            decisions.insert(
+                id,
+                Decision {
+                    parents: edges,
+                    show,
+                    pulls,
+                    forward,
+                },
+            );
             continue;
         }
-        visiting.remove(&id);
+        let PreDecision::Full { same_flags } = pre else {
+            unreachable!()
+        };
         let important =
             decorated.contains_key(&id) || (paths.is_empty() && !walk.simplify_by_decoration);
         let mut changed = Changed::default();
@@ -154,12 +239,24 @@ pub(crate) fn simplify_history(
         let mut equal = IdSet::default();
         let mut seen = IdSet::default();
         for (index, &parent) in parents.iter().enumerate() {
-            let same = !important
-                && (paths.is_empty()
-                    || (index == 0 && parents.len() == 1 && bloom_unchanged)
-                    || changes
-                        .between_with(Some(node(parent)?.0), tree, &specs)?
-                        .is_empty());
+            let same = match &same_flags {
+                Some(flags) => flags[index],
+                None => {
+                    !important
+                        && (paths.is_empty() || (index == 0 && bloom_unchanged) || {
+                            let parent_tree = match cached_nodes.get(&parent) {
+                                Some((t, _, _)) => *t,
+                                None => {
+                                    let entry = node(parent)?;
+                                    let t = entry.0;
+                                    cached_nodes.insert(parent, entry);
+                                    t
+                                }
+                            };
+                            changes.treesame(parent_tree, tree, &specs)?
+                        })
+                }
+            };
             if index == 0 {
                 first_differs = !same;
             } else if first_differs && same {
@@ -198,7 +295,14 @@ pub(crate) fn simplify_history(
         if rewrite {
             for &edge in &edges {
                 if (range.excluded)(edge) {
-                    lines.measure(edge, &mut node)?;
+                    lines.measure(edge, &mut |cid| match cached_nodes.get(&cid) {
+                        Some(entry) => Ok(entry.clone()),
+                        None => {
+                            let entry = node(cid)?;
+                            cached_nodes.insert(cid, entry.clone());
+                            Ok(entry)
+                        }
+                    })?;
                 }
             }
         }

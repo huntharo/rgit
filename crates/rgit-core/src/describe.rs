@@ -461,6 +461,14 @@ impl DescribeOptions<'_> {
     }
 }
 
+#[derive(Default)]
+struct DebugTrace {
+    finished_at: Option<ObjectId>,
+    gave_up_at: Option<ObjectId>,
+    traversed: usize,
+    candidates: Vec<(ObjectId, usize)>,
+}
+
 impl Repository {
     pub fn describe(
         &self,
@@ -469,6 +477,20 @@ impl Repository {
     ) -> Result<Vec<u8>, Error> {
         if let Some(value) = self.try_describe(revision, options)? {
             return Ok(value);
+        }
+        self.describe_failure(options, "No tag can describe this commit")
+    }
+
+    /// Describe a commit while also collecting Git-compatible `--debug`
+    /// diagnostic lines (written by the CLI to stderr).
+    pub fn describe_with_debug(
+        &self,
+        revision: Option<&BStr>,
+        options: &DescribeOptions<'_>,
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let mut debug = Vec::new();
+        if let Some(value) = self.try_describe_inner(revision, options, Some(&mut debug))? {
+            return Ok((value, debug));
         }
         self.describe_failure(options, "No tag can describe this commit")
     }
@@ -507,6 +529,15 @@ impl Repository {
         revision: Option<&BStr>,
         options: &DescribeOptions<'_>,
     ) -> Result<Option<Vec<u8>>, Error> {
+        self.try_describe_inner(revision, options, None)
+    }
+
+    fn try_describe_inner(
+        &self,
+        revision: Option<&BStr>,
+        options: &DescribeOptions<'_>,
+        mut debug_out: Option<&mut Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, Error> {
         options.validate_length()?;
         if revision.is_some() {
             if options.dirty.is_some() {
@@ -526,6 +557,11 @@ impl Repository {
         // candidates and the winning tag. A new reader for each phase
         // would parse the same pack index several times.
         let revision = revision.unwrap_or(BStr::new(b"HEAD"));
+        if let Some(buf) = debug_out.as_deref_mut() {
+            buf.extend_from_slice(b"describe ");
+            buf.extend_from_slice(revision.as_ref());
+            buf.push(b'\n');
+        }
         let refs = if revision.split(|&b| matches!(b, b'^' | b'~')).next() == Some(b"HEAD") {
             self.inner.head_view()?
         } else {
@@ -556,35 +592,95 @@ impl Repository {
         )?;
         let limit = options.candidates.unwrap_or(10).min(26);
         let exact = options.exact_match || limit == 0;
+        let mut trace = debug_out.as_ref().map(|_| DebugTrace::default());
         let candidate = if tags.contains_key(&id) {
             Some((id, 0))
-        } else if exact || tags.is_empty() {
-            None
-        } else if options.first_parent {
-            let mut walk = QueryWalk::new(self, GraphLimits::default())?;
-            let mut next = Some(id);
-            let mut found = None;
-            for distance in 0..=GraphLimits::default().max_commits {
-                let Some(current) = next else {
-                    break;
-                };
-                if tags.contains_key(&current) {
-                    found = Some((current, distance));
-                    break;
-                }
-                next = walk.node(current)?.parents.first().copied();
-            }
-            found
         } else {
-            self.describe_distance(
-                &mut reader,
-                &common,
-                opened_graph.as_ref(),
-                id,
-                &tags,
-                limit,
-            )?
+            if let Some(buf) = debug_out.as_deref_mut() {
+                buf.extend_from_slice(b"No exact match on refs or tags, searching to describe\n");
+            }
+            if exact || tags.is_empty() {
+                None
+            } else if options.first_parent {
+                let mut walk = QueryWalk::new(self, GraphLimits::default())?;
+                let mut next = Some(id);
+                let mut found = None;
+                let mut last_seen = id;
+                let mut traversed = 0usize;
+                for distance in 0..=GraphLimits::default().max_commits {
+                    let Some(current) = next else {
+                        break;
+                    };
+                    last_seen = current;
+                    traversed += 1;
+                    if tags.contains_key(&current) {
+                        found = Some((current, distance));
+                        break;
+                    }
+                    next = walk.node(current)?.parents.first().copied();
+                }
+                if let Some(t) = trace.as_mut() {
+                    t.traversed = traversed;
+                    t.finished_at = Some(last_seen);
+                    if let Some(pair) = found {
+                        t.candidates.push(pair);
+                    }
+                }
+                found
+            } else {
+                self.describe_distance(
+                    &mut reader,
+                    &common,
+                    opened_graph.as_ref(),
+                    id,
+                    &tags,
+                    limit,
+                    trace.as_mut(),
+                )?
+            }
         };
+        if let (Some(buf), Some(trace)) = (debug_out, trace)
+            && !trace.candidates.is_empty()
+        {
+            if trace.gave_up_at.is_none()
+                && let Some(end) = trace.finished_at
+            {
+                buf.extend_from_slice(format!("finished search at {end}\n").as_bytes());
+            }
+            let mut sorted = trace.candidates;
+            sorted.sort_by_key(|&(_, dist)| dist);
+            for (target, dist) in sorted {
+                let tag = &tags[&target];
+                let loaded;
+                let tag = if let Some(reference) = &tag.packed {
+                    loaded = read_tags(
+                        &mut reader,
+                        options.all,
+                        options.tags,
+                        vec![reference.clone()],
+                    )?;
+                    loaded
+                        .get(&target)
+                        .ok_or(crate::store::Error::Malformed("packed reference peeled ID"))?
+                } else {
+                    tag
+                };
+                let kind = match tag.priority {
+                    2 => "annotated",
+                    1 => "lightweight",
+                    _ => "head",
+                };
+                buf.extend_from_slice(format!(" {kind} {dist:>10} ").as_bytes());
+                buf.extend_from_slice(&tag.name);
+                buf.push(b'\n');
+            }
+            buf.extend_from_slice(format!("traversed {} commits\n", trace.traversed).as_bytes());
+            if let Some(gave_up) = trace.gave_up_at {
+                buf.extend_from_slice(
+                    format!("found {limit} tags; gave up search at {gave_up}\n").as_bytes(),
+                );
+            }
+        }
 
         let mut result = match candidate {
             Some((target, distance)) => {
@@ -632,6 +728,7 @@ impl Repository {
     }
     /// Use positions immediately for a covered tip. A short object search
     /// can still avoid admitting a long suffix above a stale graph.
+    #[allow(clippy::too_many_arguments)]
     fn describe_distance(
         &self,
         reader: &mut ReadSession<ObjectDatabase>,
@@ -640,6 +737,7 @@ impl Repository {
         id: ObjectId,
         tags: &HashMap<ObjectId, Tag>,
         limit: usize,
+        mut trace: Option<&mut DebugTrace>,
     ) -> Result<Option<(ObjectId, usize)>, Error> {
         let mut walk: Option<QueryWalk> = None;
         if let Some(rows) = opened_graph
@@ -651,7 +749,9 @@ impl Repository {
                         Some(w) => w,
                         None => walk.insert(QueryWalk::new(self, GraphLimits::default())?),
                     };
-                    if let Some(found) = nearest_objects(w, id, tags, limit, 256)? {
+                    if let Some(found) =
+                        nearest_objects(w, id, tags, limit, 256, trace.as_deref_mut())?
+                    {
                         return Ok(Some(Some(found)));
                     }
                 }
@@ -714,12 +814,19 @@ impl Repository {
                         && let Some(target) = positions.set_positions().first().copied()
                     {
                         return Ok(Some(
-                            single_tag_distance(rows, tip, target, floor)
+                            single_tag_distance(rows, tip, target, floor, trace.as_deref_mut())
                                 .map(|distance| (graph.id(target), distance)),
                         ));
                     }
-                    let found =
-                        nearest_in_graph(&graph, tip, tags, Some((positions, floor)), 0, limit)?;
+                    let found = nearest_in_graph(
+                        &graph,
+                        tip,
+                        tags,
+                        Some((positions, floor)),
+                        0,
+                        limit,
+                        trace.as_deref_mut(),
+                    )?;
                     return Ok(Some(found.map(|(pos, distance)| (graph.id(pos), distance))));
                 }
                 let adaptive_at = if tags.len() <= ADAPTIVE_TAG_LIMIT {
@@ -727,7 +834,15 @@ impl Repository {
                 } else {
                     0
                 };
-                let found = nearest_in_graph(&graph, tip, tags, None, adaptive_at, limit)?;
+                let found = nearest_in_graph(
+                    &graph,
+                    tip,
+                    tags,
+                    None,
+                    adaptive_at,
+                    limit,
+                    trace.as_deref_mut(),
+                )?;
                 Ok(Some(found.map(|(pos, distance)| (graph.id(pos), distance))))
             })??
         {
@@ -737,7 +852,7 @@ impl Repository {
             Some(w) => w,
             None => walk.insert(QueryWalk::new(self, GraphLimits::default())?),
         };
-        nearest_tag(w, id, tags, limit)
+        nearest_tag_trace(w, id, tags, limit, trace)
     }
 
     fn describe_dirty(&self, id: ObjectId) -> Result<bool, Error> {
@@ -771,7 +886,16 @@ impl Repository {
 /// With a single name, there is no candidate ordering or mask to
 /// maintain. A queued position is either still counted or reached from
 /// the tag. Do not repaint a popped row retroactively under clock skew.
-fn single_tag_distance(rows: &WalkGraph, tip: u32, target: u32, floor: u64) -> Option<usize> {
+fn single_tag_distance(
+    rows: &WalkGraph,
+    tip: u32,
+    target: u32,
+    floor: u64,
+    trace: Option<&mut DebugTrace>,
+) -> Option<usize> {
+    if rows.level(tip).saturating_sub(rows.level(target)) >= 400 {
+        rows.promote_wide_non_path();
+    }
     let mut seen = BitSet::with_bits(rows.len());
     let mut done = BitSet::with_bits(rows.len());
     let mut covered = BitSet::with_bits(rows.len());
@@ -782,8 +906,10 @@ fn single_tag_distance(rows: &WalkGraph, tip: u32, target: u32, floor: u64) -> O
     let mut outstanding = 1;
     let mut found = false;
     let mut distance = 0;
+    let mut traversed = 0usize;
     while let Some((_, _, pos, eligible)) = pending.pop() {
         crate::store::bump_graph_visited_nodes();
+        traversed += 1;
         done.insert(pos);
         let is_tag = pos == target;
         let painted = covered.contains(pos);
@@ -793,15 +919,21 @@ fn single_tag_distance(rows: &WalkGraph, tip: u32, target: u32, floor: u64) -> O
         }
         found |= is_tag;
         if is_tag && outstanding == 0 {
+            if let Some(t) = trace {
+                t.traversed = traversed;
+                t.finished_at = Some(rows.id(pos).into());
+                t.candidates.push((rows.id(target).into(), distance));
+            }
             return Some(distance);
         }
         possible -= usize::from(eligible);
         for &parent in rows.parents(pos).iter() {
             if seen.insert(parent) {
-                let eligible = !found && rows.generation(parent) >= floor;
+                let (rank, time) = rows.rank_and_time(parent);
+                let eligible = !found && rank >= floor;
                 possible += usize::from(eligible);
                 sequence += 1;
-                pending.push((rows.time(parent), Reverse(sequence), parent, eligible));
+                pending.push((time, Reverse(sequence), parent, eligible));
                 outstanding += 1;
             }
             if (is_tag || painted) && !done.contains(parent) && covered.insert(parent) {
@@ -809,6 +941,11 @@ fn single_tag_distance(rows: &WalkGraph, tip: u32, target: u32, floor: u64) -> O
             }
         }
         if found && outstanding == 0 {
+            if let Some(t) = trace {
+                t.traversed = traversed;
+                t.finished_at = Some(rows.id(pos).into());
+                t.candidates.push((rows.id(target).into(), distance));
+            }
             return Some(distance);
         }
         if !found && possible == 0 {
@@ -836,6 +973,7 @@ fn nearest_in_graph(
     mut translated: Option<(BitSet, u64)>,
     adaptive_at: usize,
     limit: usize,
+    mut trace: Option<&mut DebugTrace>,
 ) -> Result<Option<(u32, usize)>, Error> {
     let tip_eligible = match &translated {
         Some((_, floor)) => graph.rank(tip)? >= *floor,
@@ -852,6 +990,8 @@ fn nearest_in_graph(
     ancestors.insert(tip, 0);
     let mut candidates = Vec::<(u32, usize)>::new();
     let mut winner = None;
+    let mut last_pos = tip;
+    let mut gave_up_pos = None;
     let tag_count = tags.len();
 
     while let Some((time, _, id, eligible)) = pending.pop() {
@@ -871,6 +1011,7 @@ fn nearest_in_graph(
         }
         possible -= usize::from(eligible);
         processed += 1;
+        last_pos = id;
         #[cfg(test)]
         tests::record_work(1);
 
@@ -912,6 +1053,7 @@ fn nearest_in_graph(
         };
         if is_named {
             if candidates.len() == limit {
+                gave_up_pos = Some(id);
                 winner = candidates
                     .iter()
                     .enumerate()
@@ -959,9 +1101,27 @@ fn nearest_in_graph(
                 .map(|(index, _)| index)
         }) && frontier[best] == pending.len()
         {
+            if let Some(t) = trace.as_deref_mut() {
+                t.traversed = processed;
+                t.finished_at = Some(graph.id(last_pos));
+                t.gave_up_at = gave_up_pos.map(|p| graph.id(p));
+                t.candidates = candidates
+                    .iter()
+                    .map(|&(pos, covered)| (graph.id(pos), processed - covered))
+                    .collect();
+            }
             let (tag, covered) = candidates[best];
             return Ok(Some((tag, processed - covered)));
         }
+    }
+    if let Some(t) = trace {
+        t.traversed = processed;
+        t.finished_at = Some(graph.id(last_pos));
+        t.gave_up_at = gave_up_pos.map(|p| graph.id(p));
+        t.candidates = candidates
+            .iter()
+            .map(|&(pos, covered)| (graph.id(pos), processed - covered))
+            .collect();
     }
     if let Some(winner) = winner {
         let (tag, covered) = candidates[winner];
@@ -979,7 +1139,17 @@ fn nearest_tag(
     tags: &HashMap<ObjectId, Tag>,
     limit: usize,
 ) -> Result<Option<(ObjectId, usize)>, Error> {
-    nearest_objects(walk, id, tags, limit, usize::MAX)
+    nearest_objects(walk, id, tags, limit, usize::MAX, None)
+}
+
+fn nearest_tag_trace(
+    walk: &mut QueryWalk,
+    id: ObjectId,
+    tags: &HashMap<ObjectId, Tag>,
+    limit: usize,
+    trace: Option<&mut DebugTrace>,
+) -> Result<Option<(ObjectId, usize)>, Error> {
+    nearest_objects(walk, id, tags, limit, usize::MAX, trace)
 }
 
 fn nearest_objects(
@@ -988,6 +1158,7 @@ fn nearest_objects(
     tags: &HashMap<ObjectId, Tag>,
     limit: usize,
     budget: usize,
+    trace: Option<&mut DebugTrace>,
 ) -> Result<Option<(ObjectId, usize)>, Error> {
     nearest_in(
         id,
@@ -1002,17 +1173,19 @@ fn nearest_objects(
             Ok((node.time, true))
         },
         budget,
+        trace,
     )
 }
 
-fn nearest_in<K: Copy + Ord + std::hash::Hash>(
-    id: K,
-    named: impl Fn(K) -> bool,
+fn nearest_in(
+    id: ObjectId,
+    named: impl Fn(ObjectId) -> bool,
     tag_count: usize,
     limit: usize,
-    mut read: impl FnMut(K, Option<&mut Vec<K>>) -> Result<(i64, bool), Error>,
+    mut read: impl FnMut(ObjectId, Option<&mut Vec<ObjectId>>) -> Result<(i64, bool), Error>,
     budget: usize,
-) -> Result<Option<(K, usize)>, Error> {
+    mut trace: Option<&mut DebugTrace>,
+) -> Result<Option<(ObjectId, usize)>, Error> {
     let (time, eligible) = read(id, None)?;
     let mut pending = BinaryHeap::from([(time, Reverse(0usize), id, eligible)]);
     let mut possible = usize::from(eligible);
@@ -1023,9 +1196,11 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
     // leader covers the entire frontier, all remaining ancestors contribute
     // zero to its distance and no competitor can overtake it.
     let mut frontier = [0usize; 32];
-    let mut ancestors = HashMap::<K, u32>::new();
-    let mut candidates = Vec::<(K, usize)>::new();
+    let mut ancestors = HashMap::<ObjectId, u32>::new();
+    let mut candidates = Vec::<(ObjectId, usize)>::new();
     let mut winner = None;
+    let mut last_id = id;
+    let mut gave_up_id = None;
     let mut parents = Vec::new();
     // Carry the candidate bits to parents as commits are visited in date
     // order. With clock skew, a shared parent may have been visited before
@@ -1057,6 +1232,7 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
             return Ok(None);
         }
         processed += 1;
+        last_id = id;
         #[cfg(test)]
         tests::record_work(1);
         let mut mask = ancestors.remove(&id).unwrap_or_default();
@@ -1065,6 +1241,7 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
         }
         if winner.is_none() && eligible && named(id) {
             if candidates.len() == limit {
+                gave_up_id = Some(id);
                 // Rank candidates at the cutoff. Further visits finish the
                 // winner's distance without giving it a different rank.
                 winner = candidates
@@ -1109,9 +1286,27 @@ fn nearest_in<K: Copy + Ord + std::hash::Hash>(
                 .map(|(index, _)| index)
         }) && frontier[best] == pending.len()
         {
+            if let Some(t) = trace.as_deref_mut() {
+                t.traversed = processed;
+                t.finished_at = Some(last_id);
+                t.gave_up_at = gave_up_id;
+                t.candidates = candidates
+                    .iter()
+                    .map(|&(cid, covered)| (cid, processed - covered))
+                    .collect();
+            }
             let (tag, covered) = candidates[best];
             return Ok(Some((tag, processed - covered)));
         }
+    }
+    if let Some(t) = trace {
+        t.traversed = processed;
+        t.finished_at = Some(last_id);
+        t.gave_up_at = gave_up_id;
+        t.candidates = candidates
+            .iter()
+            .map(|&(cid, covered)| (cid, processed - covered))
+            .collect();
     }
     if let Some(winner) = winner {
         let (tag, covered) = candidates[winner];
