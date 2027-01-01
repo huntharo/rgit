@@ -9,40 +9,40 @@ See [compatibility](docs/compatibility.md) for supported commands and limits.
 ## Common commands on real repositories
 
 Across six repositories, `rgit` matched all **150 daily commands** and was faster
-on **63**. The geometric mean of rgit/Git wall times was **0.982×** for daily
-commands and **0.439×** for maintenance. Daily peak RSS averaged **1.165×**.
-Across all 177 OSS cases, wall time averaged **0.868×** (0.871× for the 174
-verified cases). Three fast exports differed on stdout.
+on **57**. The geometric mean of rgit/Git wall times was **0.948×** for daily
+commands and **0.325×** for maintenance. Daily peak RSS averaged **1.010×**.
+Across all 177 OSS cases, wall time averaged **0.805×** (0.812× for the 174
+verified cases) and peak RSS averaged **0.826×**. Three fast exports differed on stdout.
 
 All five localhost Smart HTTP clones with checkout were faster with `rgit`
-(**0.552×** wall, **1.256×** peak RSS). The [25-case shootout](docs/benchmarks.md#clone-shootout)
-recorded 25 wall wins at 0.340× overall. Git ignored filtering in five
-local `tree:0` cases. Clone state checks compare only HEAD.
+(**0.528×** wall, **1.136×** peak RSS). The [25-case shootout](docs/benchmarks.md#clone-shootout)
+recorded 22 wall wins at 0.358× overall (three `--reference` clones were within 0.5 ms).
+Git ignored filtering in five local `tree:0` cases. Clone state checks compare only HEAD.
 
 ### Selected timings
 
-`rgit bf237385` and Git 2.56.1 ran on matching 8-vCPU Linux VMs.
+`rgit a9eab4e4` and Git 2.56.1 ran on matching 8-vCPU Linux VMs.
 Each row passed its parity check. Lower rgit/Git is faster.
 
 | Repository | Workload | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| linux | `log -n 50 --oneline -- init/main.c` | 31.173 | 115.707 | 3.712× | 283.76 | 121.66 |
-| linux | `status -uno` | 80.075 | 179.402 | 2.240× | 113.76 | 127.32 |
-| vscode | `blame package.json` | 441.523 | 684.968 | 1.551× | 473.83 | 193.20 |
-| linux | `cat-file --batch-check` | 106.646 | 142.624 | 1.337× | 293.52 | 18.99 |
-| vscode | `for-each-ref` | 41.891 | 40.772 | 0.973× | 130.97 | 24.75 |
-| linux | `status --porcelain=v1`, clean | 189.194 | 102.105 | 0.540× | 30.57 | 32.48 |
-| linux | `commit -qm ledger` | 122.143 | 62.421 | 0.511× | 50.75 | 43.05 |
-| rust | `grep -F TODO` | 745.546 | 219.620 | 0.295× | 31.75 | 50.66 |
-| linux | `log --follow` on `init/main.c` | 747.383 | 209.723 | 0.281× | 577.30 | 123.39 |
-| linux | Local fetch, one commit | 692.070 | 68.835 | 0.099× | 647.90 | 19.43 |
-| linux | Changed-path commit graph | 185,531.576 | 158,086.114 | 0.852× | 6,523.00 | 1,711.22 |
-| linux | `fsck --strict --no-dangling` | 1,066,656.178 | 113,555.359 | 0.106× | 8,700.58 | 1,692.79 |
-| go | Full HTTP clone + checkout | 26,995.220 | 13,923.099 | 0.516× | 211.40 | 263.49 |
-| vscode | Full HTTP clone + checkout | 63,582.656 | 33,697.479 | 0.530× | 472.13 | 476.21 |
-| rust | Full HTTP clone + checkout | 121,222.906 | 77,919.623 | 0.643× | 667.11 | 715.83 |
+| linux | `log -n 50 --oneline -- init/main.c` | 27.411 | 59.572 | 2.173× | 284.64 | 62.40 |
+| linux | `status -uno` | 60.745 | 60.119 | 0.990× | 114.03 | 62.60 |
+| vscode | `blame package.json` | 308.937 | 309.160 | 1.001× | 471.77 | 204.08 |
+| linux | `cat-file --batch-check` | 87.172 | 31.475 | 0.361× | 293.54 | 16.90 |
+| vscode | `for-each-ref` | 18.337 | 11.506 | 0.627× | 130.08 | 21.06 |
+| linux | `status --porcelain=v1`, clean | 186.538 | 77.232 | 0.414× | 30.72 | 31.17 |
+| linux | `commit -qm ledger` | 99.907 | 51.593 | 0.516× | 51.24 | 41.52 |
+| rust | `grep -F TODO` | 580.880 | 76.152 | 0.131× | 31.46 | 48.79 |
+| linux | `log --follow` on `init/main.c` | 667.011 | 179.867 | 0.270× | 578.16 | 103.27 |
+| linux | Local fetch, one commit | 449.685 | 19.428 | 0.043× | 645.78 | 17.24 |
+| linux | Changed-path commit graph | 102,418.088 | 46,591.131 | 0.455× | 6,504.33 | 1,722.69 |
+| linux | `fsck --strict --no-dangling` | 761,199.784 | 126,813.584 | 0.167× | 9,372.81 | 1,816.82 |
+| go | Full HTTP clone + checkout | 18,047.322 | 9,370.815 | 0.519× | 212.37 | 235.91 |
+| vscode | Full HTTP clone + checkout | 48,598.486 | 24,525.364 | 0.505× | 465.70 | 420.23 |
+| rust | Full HTTP clone + checkout | 76,192.089 | 40,228.205 | 0.528× | 663.82 | 669.64 |
 
-The [upstream matrix](docs/upstream-perf-matrix.md) verified 261 of 274 cases.
-Ten differed and three hit ref lock errors, including one `rgit` failure.
+The [upstream matrix](docs/upstream-perf-matrix.md) verified 263 of 274 cases (0.871× wall).
+Ten differed and one hit a Git reftable lock error, with zero `rgit` failures.
 
-[All timings and caveats](docs/benchmarks.md) · [JSON ledger](docs/benchmarks/bf237385-linux-x86_64.json) · [Clone data](docs/benchmarks/bf237385-clone-shootout.json)
+[All timings and caveats](docs/benchmarks.md) · [JSON ledger](docs/benchmarks/a9eab4e4-linux-x86_64.json) · [Clone data](docs/benchmarks/a9eab4e4-clone-shootout.json)

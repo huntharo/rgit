@@ -1,24 +1,20 @@
 # Local repository and transport benchmarks
 
-## Post-Wave-21 results at `bf237385`
+## Post-Wave-22 results at `a9eab4e4`
 
-[OSS and matrix data](benchmarks/bf237385-linux-x86_64.json) · [Clone shootout](benchmarks/bf237385-clone-shootout.json) · [Schema and reproduction](benchmarks/README.md) · [Upstream coverage](upstream-perf-matrix.md) · [Compatibility](compatibility.md)
+[OSS and matrix data](benchmarks/a9eab4e4-linux-x86_64.json) · [Clone shootout](benchmarks/a9eab4e4-clone-shootout.json) · [Schema and reproduction](benchmarks/README.md) · [Upstream coverage](upstream-perf-matrix.md) · [Compatibility](compatibility.md)
 
 ### Losses and limits
 
-- **Three of 274 matrix attempts failed under concurrent ref updates.** On the wave18 files backend, two of 240 rgit updates failed on `HEAD.lock`. Git completed all 240. On reftable, Git failed one update in medium and two in wave18, while rgit completed all 240 in each. The scorecards retain those attempts without a ratio.
-- **Thirteen completed comparisons differed.** Six fast exports, Linux moved-color diff, two Linux pack streams and two synthetic multi-pack reuse streams differed on stdout. Both synthetic Scalar reconfigurations differed in state. These are the same 13 cases as Wave 20.
-- **Maintenance and Linux lost ground.** Wall ratios rose from 0.360× to 0.439× for maintenance and 0.853× to 0.947× for Linux. The Linux changed-path graph write took 158.09 s, up from 56.83 s, against Git’s 185.53 s. Each run measured just one pair. Daily Linux path history took 115.707 ms against Git’s 31.173 ms. On the wave18 fixture, fast import took 4.44 s against 2.29 s.
-- **Memory depends on the workload.** Git used less peak RSS in every completed synthetic case and all ten Smart HTTP clones.
+- **One of 274 matrix attempts failed under concurrent ref updates.** On the wave18 reftable backend, Git failed one of 240 updates (`error: cannot lock references`), while rgit completed all 240. rgit completed every contention trial on both `files` and `reftable` at both scales (zero rgit failures across all 476 attempts, resolving Wave 21’s `HEAD.lock` failure on wave18 `files`). The scorecards retain the skipped attempt without a ratio.
+- **Thirteen completed comparisons differed.** Six fast exports, Linux moved-color diff, two Linux pack streams and two synthetic multi-pack reuse streams differed on stdout. Both synthetic Scalar reconfigurations differed in state. These are the same 13 cases as Waves 20 and 21.
+- **Distant Linux checkout regressed; small-range merge-base and path history still trail Git.** On Linux, `mega_p0006_checkout_distant` rose from 8.84 s (1.057×) to 21.60 s (2.322×) against Git’s 9.30 s across all three trials. Linux `merge-base --all` (2.821×), `merge-base` (2.455×–2.515×), `merge-tree` (2.392×–2.413×) and daily path history (59.572 ms vs. Git’s 27.411 ms, 2.173×) remain the largest losses, even though path history halved from 115.707 ms in Wave 21.
+- **Memory depends on the workload.** Git used less peak RSS in 200 of 201 completed synthetic cases (only wave18 `syn_p1450_repo_structure` favored rgit at 18.76 vs. 20.38 MiB) and 8 of 10 Smart HTTP clones (vscode HTTP clones used less peak RSS with rgit at 0.896× and 0.902×, while rust was within 1%).
 - **Git ignored `tree:0` in seven cases.** This affects both synthetic profiles and the five local clones in the [shootout](#clone-shootout).
 
 ### Executive summary
 
-Daily commands matched in all 150 cases. The number of daily wall wins rose from 52 to 63.
-Across OSS, the geometric mean of peak RSS ratios fell from 1.035× to 0.927×
-despite higher peak memory on most daily commands. On Linux, distant checkout fell from
-18.23 s to 8.84 s, just behind Git’s 8.36 s. Unordered all-object listing fell from
-28.24 s to 17.71 s against Git’s 20.86 s.
+Wave 22 improved every benchmark suite on wall time and cut peak RSS across OSS, the matrix and the shootout. Daily commands matched in all 150 cases at 0.948× wall and 1.010× peak RSS (down from 0.982× / 1.165×). Maintenance fell from 0.439× to 0.325× (24/27 wins): Linux changed-path graph write dropped from 158.09 s to 46.59 s against Git’s 102.42 s (0.455×), and 10k `cat-file --batch-check` fell from 142.62 ms to 31.48 ms (0.361×). On Linux, `status -uno` dropped from 179.40 ms to 60.12 ms (0.990×), unordered all-object listing dropped from 17.71 s to 8.79 s against Git’s 21.13 s (0.416×), and the 72-case Linux matrix fell from 0.947× to 0.732× (43/72 wins). Synthetic medium crossed below parity at 0.993× (101/101 completed), led by wave18 fast import falling 24× from 4.44 s to 184.4 ms against Git’s 1.10 s (0.168×).
 
 Each ratio is the equal-weight geometric mean of per-case rgit/Git median ratios.
 Lower is better. Wins count strictly lower wall medians. All includes every completed case.
@@ -26,132 +22,135 @@ Verified includes only `exact` and `state` rows. The OSS, matrix and shootout gr
 
 | Suite | Attempts | All wins/total | All wall | All RSS | Verified wins/total | Verified wall | Verified RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Daily | 150 | 63/150 | 0.982× | 1.165× | 63/150 | 0.982× | 1.165× |
-| Maintenance and transfer | 27 | 23/27 | 0.439× | 0.260× | 20/24 | 0.411× | 0.284× |
-| All OSS | 177 | 86/177 | 0.868× | 0.927× | 83/174 | 0.871× | 0.959× |
-| Linux matrix | 72 | 30/72 | 0.947× | 0.327× | 28/68 | 0.987× | 0.328× |
-| Synthetic medium | 101 | 32/100 | 1.030× | 3.065× | 31/97 | 1.021× | 3.054× |
-| Synthetic wave18 | 101 | 41/99 | 0.901× | 2.477× | 40/96 | 0.891× | 2.475× |
-| Both synthetic profiles | 202 | 73/199 | 0.964× | 2.757× | 71/193 | 0.954× | 2.751× |
-| Full matrix | 274 | 103/271 | 0.959× | 1.565× | 99/261 | 0.962× | 1.581× |
-| Clone shootout | 25 | 25/25 | 0.340× | 0.655× | 25/25 | 0.340× | 0.655× |
+| Daily | 150 | 57/150 | 0.948× | 1.010× | 57/150 | 0.948× | 1.010× |
+| Maintenance and transfer | 27 | 24/27 | 0.325× | 0.271× | 21/24 | 0.309× | 0.244× |
+| All OSS | 177 | 81/177 | 0.805× | 0.826× | 78/174 | 0.812× | 0.830× |
+| Linux matrix | 72 | 43/72 | 0.732× | 0.293× | 40/68 | 0.772× | 0.287× |
+| Synthetic medium | 101 | 35/101 | 0.993× | 2.718× | 34/98 | 0.992× | 2.699× |
+| Synthetic wave18 | 101 | 46/100 | 0.833× | 2.235× | 44/97 | 0.832× | 2.212× |
+| Both synthetic profiles | 202 | 81/201 | 0.910× | 2.466× | 78/195 | 0.909× | 2.445× |
+| Full matrix | 274 | 124/273 | 0.859× | 1.407× | 118/263 | 0.871× | 1.404× |
+| Clone shootout | 25 | 22/25 | 0.358× | 0.627× | 22/25 | 0.358× | 0.627× |
 
-### Wave 18 through Wave 21
+### Wave 18 through Wave 22
 
 Each cell gives **wall / peak RSS** for all completions in that snapshot. Wave 18
 attempted 98 cases per synthetic profile, then each grew to 101. The full matrix
-completed 267/268, 273/274, 273/274 and 271/274 cases respectively. Wave 18 has
+completed 267/268, 273/274, 273/274, 271/274 and 273/274 cases respectively. Wave 18 has
 no published shootout. The newer snapshots use the same six OSS HEADs.
 
-| Suite | [18 · b3b12cb0](benchmarks/b3b12cb0-linux-x86_64.json) | [19 · 414014e7](benchmarks/414014e7-linux-x86_64.json) | [20 · 4c718fb1](benchmarks/4c718fb1-linux-x86_64.json) | [21 · bf237385](benchmarks/bf237385-linux-x86_64.json) |
-| --- | ---: | ---: | ---: | ---: |
-| Daily | 1.173× / 1.287× | 1.063× / 1.458× | 0.985× / 1.348× | 0.982× / 1.165× |
-| Maintenance and transfer | 0.390× / 0.230× | 0.529× / 0.239× | 0.360× / 0.239× | 0.439× / 0.260× |
-| All OSS | 0.992× / 0.990× | 0.956× / 1.107× | 0.845× / 1.035× | 0.868× / 0.927× |
-| Linux matrix | 0.843× / 0.336× | 0.954× / 0.322× | 0.853× / 0.349× | 0.947× / 0.327× |
-| Synthetic medium | 1.183× / 3.273× | 1.166× / 3.561× | 1.085× / 3.161× | 1.030× / 3.065× |
-| Synthetic wave18 | 1.185× / 2.776× | 1.168× / 2.938× | 0.950× / 2.450× | 0.901× / 2.477× |
-| Both synthetic profiles | 1.184× / 3.014× | 1.167× / 3.233× | 1.015× / 2.781× | 0.964× / 2.757× |
-| Full matrix | 1.082× / 1.682× | 1.106× / 1.760× | 0.970× / 1.609× | 0.959× / 1.565× |
-| Clone shootout | — | 1.263× / 1.235× | 0.335× / 0.642× | 0.340× / 0.655× |
+| Suite | [18 · b3b12cb0](benchmarks/b3b12cb0-linux-x86_64.json) | [19 · 414014e7](benchmarks/414014e7-linux-x86_64.json) | [20 · 4c718fb1](benchmarks/4c718fb1-linux-x86_64.json) | [21 · bf237385](benchmarks/bf237385-linux-x86_64.json) | [22 · a9eab4e4](benchmarks/a9eab4e4-linux-x86_64.json) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Daily | 1.173× / 1.287× | 1.063× / 1.458× | 0.985× / 1.348× | 0.982× / 1.165× | 0.948× / 1.010× |
+| Maintenance and transfer | 0.390× / 0.230× | 0.529× / 0.239× | 0.360× / 0.239× | 0.439× / 0.260× | 0.325× / 0.271× |
+| All OSS | 0.992× / 0.990× | 0.956× / 1.107× | 0.845× / 1.035× | 0.868× / 0.927× | 0.805× / 0.826× |
+| Linux matrix | 0.843× / 0.336× | 0.954× / 0.322× | 0.853× / 0.349× | 0.947× / 0.327× | 0.732× / 0.293× |
+| Synthetic medium | 1.183× / 3.273× | 1.166× / 3.561× | 1.085× / 3.161× | 1.030× / 3.065× | 0.993× / 2.718× |
+| Synthetic wave18 | 1.185× / 2.776× | 1.168× / 2.938× | 0.950× / 2.450× | 0.901× / 2.477× | 0.833× / 2.235× |
+| Both synthetic profiles | 1.184× / 3.014× | 1.167× / 3.233× | 1.015× / 2.781× | 0.964× / 2.757× | 0.910× / 2.466× |
+| Full matrix | 1.082× / 1.682× | 1.106× / 1.760× | 0.970× / 1.609× | 0.959× / 1.565× | 0.859× / 1.407× |
+| Clone shootout | — | 1.263× / 1.235× | 0.335× / 0.642× | 0.340× / 0.655× | 0.358× / 0.627× |
 
-Restricting each series to case keys verified in all four runs gives these wall ratios in wave order.
+Restricting each series to case keys verified in all five runs gives these wall ratios in wave order.
 
-- 170 OSS cases averaged 1.020× → 0.975× → 0.859× → 0.877×.
-- 254 matrix cases averaged 1.091× → 1.108× → 0.976× → 0.967×.
+- 170 OSS cases averaged 1.020× → 0.975× → 0.859× → 0.877× → 0.821×.
+- 254 matrix cases averaged 1.091× → 1.108× → 0.976× → 0.967× → 0.870×.
 
 ### Clone shootout
 
 Git reported that it ignored `tree:0` in all five `file://` shootout cases and in
-`syn_p5600_clone_filter_tree0` at both synthetic scales (medium 0.757×,
-wave18 0.412×). The synthetic server repository `single.git` leaves
+`syn_p5600_clone_filter_tree0` at both synthetic scales (medium 0.640×,
+wave18 0.297×). The synthetic server repository `single.git` leaves
 `uploadpack.allowFilter` unset. The Linux matrix fixture enables it.
 The clone state check compares only HEAD, so matching tips cannot establish
 equivalent filtering, object sets or transferred bytes.
 
-The 25-case shootout averaged 0.340× wall and 0.655× RSS. Excluding its five
-`tree:0` cases gives 0.583× wall and 0.995× RSS across the other 20 cases.
+The 25-case shootout averaged 0.358× wall and 0.627× RSS (22/25 wall wins, 12/25 RSS wins). Excluding its five
+`tree:0` cases gives 0.612× wall and 0.932× RSS across the other 20 cases.
 
-The ten localhost Smart HTTP v2 clones averaged 0.526× wall and 1.241× RSS.
-With initial checkout, the five clones averaged 0.552× wall and 1.256× RSS.
-All 25 cases passed the state checks and had lower rgit wall medians, though
-Git’s own repository was nearly tied for `--reference`. Indexing checks the
-object listing. Each cell shows **rgit/Git** followed by **rgit / Git** times.
-The reference clones use local paths. Linux runs separately in the matrix.
+The ten localhost Smart HTTP v2 clones averaged 0.549× wall and 1.137× RSS
+(10/10 wall wins; peak RSS fell from 1.241× in Wave 21, with vscode below Git in both modes).
+With initial checkout, the five clones averaged 0.528× wall and 1.136× RSS.
+All 25 cases passed the state checks; the three `--reference` losses were near-ties within 0.5 ms
+(gitoxide 1.008×, git 1.006×, vscode 1.001×). The five `--reference` cases were measured on a
+matching same-mount 8-vCPU VM with identical executable digests after an initial cross-mount
+`/home` → `/tmp` run triggered C Git’s pack-copy fallback. Indexing checks the object listing.
+Each cell shows **rgit/Git** followed by **rgit / Git** times. Linux runs separately in the matrix.
 
 | Repository | `index-pack` | HTTP no checkout | HTTP + checkout | `--reference` | `--filter=tree:0` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| gitoxide | 0.499× (6.087 / 12.199 s) | 0.471× (7.440 / 15.801 s) | 0.537× (7.711 / 14.348 s) | 0.791× (29.958 / 37.857 ms) | 0.045× (0.548 / 12.036 s) |
-| git | 0.526× (6.362 / 12.090 s) | 0.538× (10.067 / 18.707 s) | 0.545× (11.649 / 21.378 s) | 0.995× (32.725 / 32.904 ms) | 0.042× (0.765 / 18.415 s) |
-| go | 0.524× (9.782 / 18.660 s) | 0.566× (16.603 / 29.352 s) | 0.516× (13.923 / 26.995 s) | 0.625× (21.430 / 34.285 ms) | 0.035× (0.828 / 23.653 s) |
-| vscode | 0.537× (28.139 / 52.439 s) | 0.408× (38.450 / 94.331 s) | 0.530× (33.697 / 63.583 s) | 0.989× (24.804 / 25.077 ms) | 0.035× (2.510 / 71.893 s) |
-| rust | 0.502× (25.462 / 50.689 s) | 0.536× (72.170 / 134.634 s) | 0.643× (77.920 / 121.223 s) | 0.699× (12.439 / 17.808 ms) | 0.042× (3.947 / 94.610 s) |
+| gitoxide | 0.504× (3.910 / 7.763 s) | 0.539× (4.740 / 8.797 s) | 0.600× (5.567 / 9.283 s) | 1.008× (58.920 / 58.461 ms) | 0.045× (0.422 / 9.325 s) |
+| git | 0.494× (4.096 / 8.300 s) | 0.492× (5.674 / 11.536 s) | 0.495× (5.846 / 11.811 s) | 1.006× (47.363 / 47.080 ms) | 0.047× (0.445 / 9.461 s) |
+| go | 0.493× (5.187 / 10.516 s) | 0.498× (8.470 / 17.019 s) | 0.519× (9.371 / 18.047 s) | 0.615× (22.581 / 36.709 ms) | 0.036× (0.606 / 16.902 s) |
+| vscode | 0.624× (26.095 / 41.793 s) | 0.558× (29.229 / 52.343 s) | 0.505× (24.525 / 48.598 s) | 1.001× (42.674 / 42.618 ms) | 0.038× (1.861 / 49.407 s) |
+| rust | 0.544× (17.817 / 32.752 s) | 0.818× (52.498 / 64.166 s) | 0.528× (40.228 / 76.192 s) | 0.855× (23.555 / 27.550 ms) | 0.043× (2.713 / 62.929 s) |
 
 ### Daily commands across six repositories
 
 Clean and dirty states count separately. `M` is the most recent two-parent merge
-returned by Git. For `for-each-ref`, the vscode ratio fell from 3.841× to 0.973×
-and Go’s from 2.681× to 1.242×. On Go, Git’s median rose from 4.734 to 10.524 ms
-while rgit’s rose from 12.691 to 13.073 ms. A lower ratio can reflect a slower baseline.
+returned by Git. Daily geometric mean wall ratio improved from 0.982× to 0.948× and peak RSS from 1.165× to 1.010×. Linux `status -uno` improved from 2.240× to 0.990× and `blame` averaged 0.871× across all six repos (down from 1.118×), while fast single-digit-millisecond commands (`branch -a`, `rev-list --first-parent`, `merge-base`) remain sensitive to process startup overhead.
 
 | Operation | Wins/completed | Verified | Wall rgit/Git | RSS rgit/Git |
 | --- | ---: | ---: | ---: | ---: |
-| `status --porcelain=v1` (clean) | 5/6 | 6/6 | 0.743× | 1.800× |
-| `status -uno` | 0/6 | 6/6 | 1.470× | 1.624× |
-| `diff --stat` (clean) | 1/6 | 6/6 | 1.163× | 1.718× |
-| `ls-files` | 0/6 | 6/6 | 1.273× | 1.657× |
-| `log -n 50 --oneline` | 1/6 | 6/6 | 1.319× | 0.782× |
-| `log -n 50 --oneline -- <path>` | 0/6 | 6/6 | 1.989× | 0.759× |
-| `log --follow -n 20 --oneline -- <path>` | 3/6 | 6/6 | 0.770× | 0.563× |
-| `show --stat HEAD` | 1/6 | 6/6 | 0.849× | 0.652× |
-| `show --cc M` | 4/6 | 6/6 | 0.605× | 0.477× |
-| `blame <path>` | 2/6 | 6/6 | 1.118× | 0.467× |
-| `grep -F TODO` | 6/6 | 6/6 | 0.442× | 1.256× |
-| `grep -E 'TODO\|FIXME'` | 6/6 | 6/6 | 0.332× | 1.235× |
-| `branch -a` | 5/6 | 6/6 | 0.903× | 2.753× |
-| `tag --sort=-v:refname` | 0/6 | 6/6 | 1.278× | 3.162× |
-| `for-each-ref` | 3/6 | 6/6 | 1.075× | 0.384× |
-| `rev-list --count HEAD` | 5/6 | 6/6 | 0.724× | 1.041× |
-| `rev-list --first-parent HEAD~50..HEAD` | 2/6 | 6/6 | 1.108× | 1.232× |
-| `merge-base M^1 M^2` | 1/6 | 6/6 | 1.618× | 1.462× |
-| `merge-tree --write-tree M^1 M^2` | 1/6 | 6/6 | 1.532× | 1.167× |
-| `status --porcelain=v1` (dirty) | 4/6 | 6/6 | 0.803× | 1.889× |
-| `diff --stat` (dirty) | 1/6 | 6/6 | 1.127× | 1.744× |
-| `diff --cached --stat` (staged) | 2/6 | 6/6 | 1.284× | 1.491× |
-| `add -A` | 2/6 | 6/6 | 1.138× | 2.495× |
-| `commit -qm ledger` | 6/6 | 6/6 | 0.673× | 1.195× |
-| `checkout -q --detach HEAD~1` | 2/6 | 6/6 | 1.039× | 0.682× |
+| `status --porcelain=v1` (clean) | 5/6 | 6/6 | 0.655× | 1.567× |
+| `status -uno` | 1/6 | 6/6 | 1.429× | 1.189× |
+| `diff --stat` (clean) | 2/6 | 6/6 | 1.193× | 1.470× |
+| `ls-files` | 1/6 | 6/6 | 1.183× | 1.331× |
+| `log -n 50 --oneline` | 0/6 | 6/6 | 1.072× | 0.665× |
+| `log -n 50 --oneline -- <path>` | 0/6 | 6/6 | 1.792× | 0.564× |
+| `log --follow -n 20 --oneline -- <path>` | 5/6 | 6/6 | 0.708× | 0.452× |
+| `show --stat HEAD` | 1/6 | 6/6 | 0.836× | 0.596× |
+| `show --cc M` | 2/6 | 6/6 | 0.695× | 0.422× |
+| `blame <path>` | 4/6 | 6/6 | 0.828× | 0.578× |
+| `grep -F TODO` | 6/6 | 6/6 | 0.226× | 1.138× |
+| `grep -E 'TODO\|FIXME'` | 6/6 | 6/6 | 0.264× | 1.153× |
+| `branch -a` | 1/6 | 6/6 | 1.183× | 2.321× |
+| `tag --sort=-v:refname` | 0/6 | 6/6 | 1.241× | 2.642× |
+| `for-each-ref` | 2/6 | 6/6 | 1.017× | 0.322× |
+| `rev-list --count HEAD` | 5/6 | 6/6 | 0.654× | 0.763× |
+| `rev-list --first-parent HEAD~50..HEAD` | 0/6 | 6/6 | 1.458× | 1.052× |
+| `merge-base M^1 M^2` | 0/6 | 6/6 | 1.755× | 1.305× |
+| `merge-tree --write-tree M^1 M^2` | 0/6 | 6/6 | 1.744× | 1.125× |
+| `status --porcelain=v1` (dirty) | 5/6 | 6/6 | 0.678× | 1.653× |
+| `diff --stat` (dirty) | 2/6 | 6/6 | 1.188× | 1.538× |
+| `diff --cached --stat` (staged) | 3/6 | 6/6 | 1.120× | 1.284× |
+| `add -A` | 1/6 | 6/6 | 1.151× | 2.198× |
+| `commit -qm ledger` | 5/6 | 6/6 | 0.819× | 1.057× |
+| `checkout -q --detach HEAD~1` | 0/6 | 6/6 | 1.376× | 0.617× |
 
 ### Host and fixtures
 
 Four 8-vCPU AMD EPYC x86-64 Boat VMs ran Ubuntu 24.04.4 LTS with kernel
-`7.0.0-44-generic`, 16 GiB nominal RAM, Python 3.12.3 and Git 2.56.1 from
-`ppa:git-core/ppa`. Each VM built `bf237385a89ac0f2de03dfa1fbf8d12a0c3c68c7`
-with Rust 1.100.1 in locked release mode. Both executable SHA-256 digests
-matched across all four VMs before and after timing. The ledger records A’s
-host details and the first shard start. C reported 4 KiB less RAM than A, B and D.
+`7.0.0-44-generic`, 16 GiB nominal RAM (16,371,296 KiB on all four A–D VMs),
+Python 3.12.3 and Git 2.56.1 from `ppa:git-core/ppa` (`1:2.56.1-0ppa1~ubuntu24.04.1`).
+A golden base VM built `a9eab4e441179f5fa644082f818fd5ea74a8f914` with Rust 1.100.1 in locked release mode
+and was forked into the four benchmark shards (`--no-snapshots`). Both executable
+SHA-256 digests (`rgit` `3603e803a841`, `git` `08ca4d2ee4d8`)
+matched across all four VMs before and after timing, as well as on the matching
+same-mount 8-vCPU VM (`16,371,352` KiB RAM) used for the five `--reference` shootout cases.
+The ledger records A’s host details and the earliest A–C shard start (`2027-01-01T18:11:38Z`).
 
 | Shard | Sequential workloads | Attempts |
 | --- | --- | ---: |
 | A | Linux daily, maintenance and matrix | 106 |
 | B | Five other daily repositories, then vscode and Rust maintenance | 143 |
 | C | Synthetic medium, then wave18 | 202 |
-| D | Five cases on each of five independent full clones | 25 |
+| D | Five cases on each of five independent full clones (`--reference` rerun same-mount) | 25 |
 
-Each clone used the pinned HEAD and a reachable changed-path commit graph.
-Compared with Wave 20, A and B had different ref digests for Linux, Rust,
-vscode and gitoxide. Pack sizes changed for all except Git. D matched B’s
-ref digests. Its gitoxide pack was larger than B’s. Ref sets,
-pack layouts and VM load limit attribution of changes to code alone.
+Each clone used the exact pinned HEAD from Wave 21 and a reachable changed-path commit graph.
+Compared with Wave 21, A and B had different ref digests for rust, vscode, gitoxide and slightly
+different pack sizes across all six clones. D matched B’s ref digests on all five repos; its
+pack sizes differed on gitoxide, go, vscode. Ref sets, pack layouts and VM load limit
+attribution of small changes to code alone.
 
 | Repository | HEAD | Hot path | Commits | Files | A/B pack MiB | D pack MiB |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| torvalds/linux | `f69035c81d74` | `init/main.c` | 1,533,532 | 98,464 | 6,489.78 | — |
-| rust-lang/rust | `1ed841bfe850` | `Cargo.lock` | 353,147 | 65,773 | 1,067.57 | 1,067.57 |
-| golang/go | `7e6bb52768a8` | `src/runtime/proc.go` | 69,666 | 16,828 | 473.95 | 473.95 |
-| microsoft/vscode | `19d8695c7850` | `package.json` | 174,360 | 21,775 | 1,594.41 | 1,594.41 |
-| git/git | `b8df996a24bc` | `Makefile` | 83,404 | 4,882 | 316.77 | 316.77 |
-| GitoxideLabs/gitoxide | `9487bd04c07e` | `Cargo.toml` | 18,383 | 3,903 | 369.05 | 396.77 |
+| torvalds/linux | `f69035c81d74` | `init/main.c` | 1,533,532 | 98,464 | 6,489.63 | — |
+| rust-lang/rust | `1ed841bfe850` | `Cargo.lock` | 353,147 | 65,773 | 1,067.37 | 1,067.37 |
+| golang/go | `7e6bb52768a8` | `src/runtime/proc.go` | 69,666 | 16,828 | 474.01 | 473.95 |
+| microsoft/vscode | `19d8695c7850` | `package.json` | 174,360 | 21,775 | 1,592.97 | 1,762.09 |
+| git/git | `b8df996a24bc` | `Makefile` | 83,404 | 4,882 | 316.54 | 316.54 |
+| GitoxideLabs/gitoxide | `9487bd04c07e` | `Cargo.toml` | 18,383 | 3,903 | 369.73 | 396.33 |
 
 ### Sampling and parity
 
@@ -192,7 +191,6 @@ pack layouts and VM load limit attribution of changes to code alone.
   identical storage layout, all semantic checks or full command compatibility.
   Noncanonical pack streams and unordered listings can differ bytewise.
 
-
 ### OSS scorecards
 
 Times and memory are medians in Git then rgit order. The pairs column counts recorded trials, including an unsuccessful attempt if present.
@@ -203,40 +201,40 @@ Merge `M` is `f69035c81d74357401522b7e4275fa6d7f482a85`.
 
 | Command | Parity | Pairs | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `status --porcelain=v1` | exact | 5 | 189.194 | 102.105 | 0.540× | 30.570 | 32.480 |
-| `status -uno` | exact | 5 | 80.075 | 179.402 | 2.240× | 113.760 | 127.320 |
-| `diff --stat` | exact | 5 | 61.198 | 62.929 | 1.028× | 30.750 | 25.770 |
-| `ls-files` | exact | 5 | 43.541 | 49.943 | 1.147× | 30.650 | 25.050 |
-| `log -n 50 --oneline` | exact | 5 | 9.303 | 11.879 | 1.277× | 52.040 | 17.930 |
-| `log -n 50 --oneline -- init/main.c` | exact | 5 | 31.173 | 115.707 | 3.712× | 283.760 | 121.660 |
-| `log --follow -n 20 --oneline -- init/main.c` | exact | 5 | 747.383 | 209.723 | 0.281× | 577.300 | 123.390 |
-| `show --stat HEAD` | exact | 5 | 120.748 | 11.497 | 0.095× | 448.830 | 18.440 |
-| `show --cc f69035c81d74357401522b7e4275fa6d7f482a85` | exact | 5 | 119.626 | 9.971 | 0.083× | 448.640 | 18.200 |
-| `blame init/main.c` | exact | 5 | 567.054 | 539.475 | 0.951× | 835.410 | 248.490 |
-| `grep -F TODO` | exact | 3 | 1,138.233 | 396.645 | 0.348× | 119.740 | 86.750 |
-| `grep -E 'TODO\|FIXME'` | exact | 3 | 1,859.284 | 442.689 | 0.238× | 140.000 | 88.780 |
-| `branch -a` | exact | 5 | 4.580 | 4.498 | 0.982× | 4.620 | 13.610 |
-| `tag --sort=-v:refname` | exact | 5 | 5.529 | 6.941 | 1.255× | 4.670 | 13.910 |
-| `for-each-ref` | exact | 5 | 13.872 | 12.320 | 0.888× | 215.900 | 15.980 |
-| `rev-list --count HEAD` | exact | 3 | 1,270.115 | 772.369 | 0.608× | 265.270 | 125.520 |
-| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 7.586 | 11.426 | 1.506× | 29.270 | 16.750 |
-| `merge-base f69035c81d74357401522b7e4275fa6d7f482a85^1 f69035c81d74357401522b7e4275fa6d7f482a85^2` | exact | 5 | 6.724 | 16.467 | 2.449× | 88.580 | 25.320 |
-| `merge-tree --write-tree f69035c81d74357401522b7e4275fa6d7f482a85^1 f69035c81d74357401522b7e4275fa6d7f482a85^2` | exact | 5 | 10.482 | 20.908 | 1.995× | 99.740 | 25.930 |
-| `status --porcelain=v1` | exact | 5 | 213.480 | 110.864 | 0.519× | 30.710 | 34.080 |
-| `diff --stat` | exact | 5 | 61.359 | 68.441 | 1.115× | 30.680 | 28.470 |
-| `diff --cached --stat` | exact | 5 | 21.872 | 28.700 | 1.312× | 32.850 | 28.300 |
-| `add -A` | state | 5 | 227.243 | 206.253 | 0.908× | 30.300 | 47.840 |
-| `commit -qm ledger` | state | 5 | 122.143 | 62.421 | 0.511× | 50.750 | 43.050 |
-| `checkout -q --detach HEAD~1` | state | 5 | 307.697 | 353.420 | 1.149× | 304.060 | 62.310 |
-| `fetch -q ../sender refs/heads/ledger:refs/heads/ledger` | state | 5 | 692.070 | 68.835 | 0.099× | 647.900 | 19.430 |
-| `push -q ../remote.git refs/heads/ledger:refs/heads/ledger` | state | 3 | 1,233.892 | 426.814 | 0.346× | 648.070 | 20.340 |
-| `count-objects -v` | exact | 5 | 18.271 | 15.615 | 0.855× | 4.300 | 12.640 |
-| `cat-file --batch-check` | exact | 5 | 106.646 | 142.624 | 1.337× | 293.520 | 18.990 |
-| `fast-export HEAD~100..HEAD` | output differs | 1 | 122,456.036 | 78,439.913 | 0.641× | 1,632.090 | 123.820 |
-| `bundle create range.bundle HEAD~100..HEAD` | state | 3 | 11,167.076 | 10,180.753 | 0.912× | 1,386.500 | 698.560 |
-| `cherry v6.1 v6.2` | exact | 3 | 2,615.723 | 706.500 | 0.270× | 817.310 | 119.430 |
-| `commit-graph write --reachable --changed-paths` | state | 1 | 185,531.576 | 158,086.114 | 0.852× | 6,523.000 | 1,711.220 |
-| `fsck --strict --no-dangling` | exact | 1 | 1,066,656.178 | 113,555.359 | 0.106× | 8,700.580 | 1,692.790 |
+| `status --porcelain=v1` | exact | 5 | 186.538 | 77.232 | 0.414× | 30.720 | 31.170 |
+| `status -uno` | exact | 5 | 60.745 | 60.119 | 0.990× | 114.030 | 62.600 |
+| `diff --stat` | exact | 5 | 37.069 | 37.055 | 1.000× | 30.730 | 24.460 |
+| `ls-files` | exact | 5 | 27.235 | 27.946 | 1.026× | 30.300 | 22.900 |
+| `log -n 50 --oneline` | exact | 5 | 9.888 | 10.001 | 1.011× | 52.260 | 16.210 |
+| `log -n 50 --oneline -- init/main.c` | exact | 5 | 27.411 | 59.572 | 2.173× | 284.640 | 62.400 |
+| `log --follow -n 20 --oneline -- init/main.c` | exact | 5 | 667.011 | 179.867 | 0.270× | 578.160 | 103.270 |
+| `show --stat HEAD` | exact | 5 | 93.948 | 8.655 | 0.092× | 441.560 | 17.710 |
+| `show --cc f69035c81d74357401522b7e4275fa6d7f482a85` | exact | 5 | 92.763 | 8.769 | 0.095× | 441.330 | 16.810 |
+| `blame init/main.c` | exact | 5 | 550.564 | 443.110 | 0.805× | 836.970 | 284.490 |
+| `grep -F TODO` | exact | 5 | 853.077 | 286.696 | 0.336× | 134.590 | 87.930 |
+| `grep -E 'TODO\|FIXME'` | exact | 5 | 829.230 | 329.112 | 0.397× | 139.960 | 90.520 |
+| `branch -a` | exact | 5 | 3.281 | 4.247 | 1.294× | 4.570 | 12.090 |
+| `tag --sort=-v:refname` | exact | 5 | 3.887 | 4.572 | 1.176× | 4.760 | 12.300 |
+| `for-each-ref` | exact | 5 | 12.031 | 8.706 | 0.724× | 218.940 | 14.510 |
+| `rev-list --count HEAD` | exact | 3 | 1,141.876 | 572.847 | 0.502× | 265.410 | 61.130 |
+| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 5.722 | 8.809 | 1.539× | 29.300 | 15.210 |
+| `merge-base f69035c81d74357401522b7e4275fa6d7f482a85^1 f69035c81d74357401522b7e4275fa6d7f482a85^2` | exact | 5 | 8.045 | 20.231 | 2.515× | 88.520 | 45.330 |
+| `merge-tree --write-tree f69035c81d74357401522b7e4275fa6d7f482a85^1 f69035c81d74357401522b7e4275fa6d7f482a85^2` | exact | 5 | 7.474 | 17.879 | 2.392× | 99.640 | 46.150 |
+| `status --porcelain=v1` | exact | 5 | 170.575 | 85.502 | 0.501× | 30.820 | 32.350 |
+| `diff --stat` | exact | 5 | 38.144 | 37.340 | 0.979× | 30.750 | 26.960 |
+| `diff --cached --stat` | exact | 5 | 16.257 | 15.463 | 0.951× | 32.850 | 26.960 |
+| `add -A` | state | 5 | 176.308 | 178.734 | 1.014× | 30.140 | 46.180 |
+| `commit -qm ledger` | state | 5 | 99.907 | 51.593 | 0.516× | 51.240 | 41.520 |
+| `checkout -q --detach HEAD~1` | state | 5 | 149.702 | 171.847 | 1.148× | 304.610 | 60.680 |
+| `fetch -q ../sender refs/heads/ledger:refs/heads/ledger` | state | 5 | 449.685 | 19.428 | 0.043× | 645.780 | 17.240 |
+| `push -q ../remote.git refs/heads/ledger:refs/heads/ledger` | state | 5 | 477.211 | 47.396 | 0.099× | 645.730 | 18.070 |
+| `count-objects -v` | exact | 5 | 3.122 | 4.061 | 1.301× | 4.320 | 10.900 |
+| `cat-file --batch-check` | exact | 5 | 87.172 | 31.475 | 0.361× | 293.540 | 16.900 |
+| `fast-export HEAD~100..HEAD` | output differs | 1 | 92,152.283 | 48,363.783 | 0.525× | 1,532.880 | 700.310 |
+| `bundle create range.bundle HEAD~100..HEAD` | state | 3 | 8,114.497 | 4,900.230 | 0.604× | 1,402.320 | 631.160 |
+| `cherry v6.1 v6.2` | exact | 3 | 1,190.658 | 140.778 | 0.118× | 824.230 | 51.750 |
+| `commit-graph write --reachable --changed-paths` | state | 1 | 102,418.088 | 46,591.131 | 0.455× | 6,504.330 | 1,722.690 |
+| `fsck --strict --no-dangling` | exact | 1 | 761,199.784 | 126,813.584 | 0.167× | 9,372.810 | 1,816.820 |
 
 #### rust-lang/rust
 
@@ -244,40 +242,40 @@ Merge `M` is `1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc`.
 
 | Command | Parity | Pairs | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `status --porcelain=v1` | exact | 5 | 159.369 | 91.146 | 0.572× | 23.750 | 30.770 |
-| `status -uno` | exact | 5 | 47.100 | 82.531 | 1.752× | 39.330 | 50.520 |
-| `diff --stat` | exact | 5 | 47.296 | 52.621 | 1.113× | 23.850 | 25.640 |
-| `ls-files` | exact | 5 | 45.215 | 55.217 | 1.221× | 23.510 | 23.830 |
-| `log -n 50 --oneline` | exact | 5 | 6.841 | 10.842 | 1.585× | 32.480 | 18.600 |
-| `log -n 50 --oneline -- Cargo.lock` | exact | 5 | 15.942 | 41.674 | 2.614× | 94.270 | 46.970 |
-| `log --follow -n 20 --oneline -- Cargo.lock` | exact | 5 | 40.631 | 44.991 | 1.107× | 122.340 | 52.230 |
-| `show --stat HEAD` | exact | 5 | 20.317 | 25.487 | 1.254× | 37.630 | 25.040 |
-| `show --cc 1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc` | exact | 5 | 13.088 | 14.492 | 1.107× | 26.310 | 22.180 |
-| `blame Cargo.lock` | exact | 3 | 1,656.119 | 1,838.569 | 1.110× | 594.360 | 264.210 |
-| `grep -F TODO` | exact | 5 | 745.546 | 219.620 | 0.295× | 31.750 | 50.660 |
-| `grep -E 'TODO\|FIXME'` | exact | 5 | 782.468 | 179.289 | 0.229× | 33.450 | 50.060 |
-| `branch -a` | exact | 5 | 4.022 | 5.177 | 1.287× | 4.550 | 14.680 |
-| `tag --sort=-v:refname` | exact | 5 | 4.006 | 4.709 | 1.175× | 4.370 | 14.860 |
-| `for-each-ref` | exact | 5 | 5.995 | 8.176 | 1.364× | 42.020 | 17.090 |
-| `rev-list --count HEAD` | exact | 5 | 306.435 | 173.817 | 0.567× | 65.950 | 45.180 |
-| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 5.933 | 6.099 | 1.028× | 20.150 | 17.930 |
-| `merge-base 1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc^1 1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc^2` | exact | 5 | 8.065 | 11.992 | 1.487× | 9.500 | 17.790 |
-| `merge-tree --write-tree 1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc^1 1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc^2` | exact | 5 | 7.578 | 7.480 | 0.987× | 12.110 | 18.080 |
-| `status --porcelain=v1` | exact | 5 | 167.224 | 86.923 | 0.520× | 23.710 | 32.020 |
-| `diff --stat` | exact | 5 | 51.408 | 45.900 | 0.893× | 23.820 | 26.970 |
-| `diff --cached --stat` | exact | 5 | 21.624 | 23.683 | 1.095× | 25.870 | 27.490 |
-| `add -A` | state | 5 | 164.310 | 163.272 | 0.994× | 23.430 | 41.280 |
-| `commit -qm ledger` | state | 5 | 86.941 | 55.628 | 0.640× | 31.410 | 39.070 |
-| `checkout -q --detach HEAD~1` | state | 5 | 143.773 | 138.944 | 0.966× | 120.000 | 58.410 |
-| `fetch -q ../sender refs/heads/ledger:refs/heads/ledger` | state | 5 | 133.828 | 12.775 | 0.095× | 179.530 | 21.320 |
-| `push -q ../remote.git refs/heads/ledger:refs/heads/ledger` | state | 5 | 151.351 | 21.859 | 0.144× | 179.550 | 21.390 |
-| `count-objects -v` | exact | 5 | 3.486 | 2.981 | 0.855× | 4.330 | 13.830 |
-| `cat-file --batch-check` | exact | 5 | 34.311 | 42.790 | 1.247× | 95.120 | 20.830 |
-| `fast-export HEAD~100..HEAD` | output differs | 3 | 28,859.855 | 23,263.144 | 0.806× | 416.080 | 81.770 |
-| `bundle create range.bundle HEAD~100..HEAD` | state | 3 | 2,350.664 | 1,224.962 | 0.521× | 466.320 | 370.290 |
-| `cherry HEAD~100 HEAD` | exact | 5 | 196.555 | 73.625 | 0.375× | 215.690 | 44.620 |
-| `commit-graph write --reachable --changed-paths` | state | 1 | 48,533.661 | 16,203.548 | 0.334× | 1,384.800 | 841.600 |
-| `fsck --strict --no-dangling` | exact | 1 | 251,328.242 | 37,323.769 | 0.149× | 1,757.200 | 824.280 |
+| `status --porcelain=v1` | exact | 5 | 64.092 | 32.050 | 0.500× | 23.730 | 27.550 |
+| `status -uno` | exact | 5 | 20.206 | 28.749 | 1.423× | 39.540 | 32.070 |
+| `diff --stat` | exact | 5 | 16.594 | 16.694 | 1.006× | 23.750 | 23.210 |
+| `ls-files` | exact | 5 | 13.147 | 12.509 | 0.951× | 23.470 | 19.780 |
+| `log -n 50 --oneline` | exact | 5 | 3.720 | 3.767 | 1.013× | 32.650 | 15.590 |
+| `log -n 50 --oneline -- Cargo.lock` | exact | 5 | 6.307 | 10.737 | 1.702× | 94.590 | 29.710 |
+| `log --follow -n 20 --oneline -- Cargo.lock` | exact | 5 | 17.844 | 15.880 | 0.890× | 122.730 | 36.280 |
+| `show --stat HEAD` | exact | 5 | 6.226 | 9.022 | 1.449× | 38.100 | 22.720 |
+| `show --cc 1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc` | exact | 5 | 3.397 | 5.904 | 1.738× | 26.590 | 19.210 |
+| `blame Cargo.lock` | exact | 5 | 995.194 | 865.839 | 0.870× | 593.930 | 359.050 |
+| `grep -F TODO` | exact | 5 | 580.880 | 76.152 | 0.131× | 31.460 | 48.790 |
+| `grep -E 'TODO\|FIXME'` | exact | 5 | 585.406 | 83.041 | 0.142× | 33.240 | 49.220 |
+| `branch -a` | exact | 5 | 2.389 | 3.044 | 1.274× | 4.490 | 12.210 |
+| `tag --sort=-v:refname` | exact | 5 | 1.629 | 2.659 | 1.632× | 4.230 | 12.280 |
+| `for-each-ref` | exact | 5 | 3.786 | 4.620 | 1.220× | 41.930 | 14.150 |
+| `rev-list --count HEAD` | exact | 5 | 219.440 | 114.294 | 0.521× | 66.070 | 29.140 |
+| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 2.522 | 3.783 | 1.500× | 20.190 | 15.030 |
+| `merge-base 1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc^1 1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc^2` | exact | 5 | 1.848 | 3.252 | 1.760× | 9.550 | 14.280 |
+| `merge-tree --write-tree 1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc^1 1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc^2` | exact | 5 | 2.914 | 4.294 | 1.474× | 12.230 | 14.780 |
+| `status --porcelain=v1` | exact | 5 | 91.609 | 42.759 | 0.467× | 23.630 | 29.080 |
+| `diff --stat` | exact | 5 | 22.693 | 20.918 | 0.922× | 23.790 | 24.150 |
+| `diff --cached --stat` | exact | 5 | 9.521 | 9.044 | 0.950× | 25.910 | 23.960 |
+| `add -A` | state | 5 | 108.679 | 98.757 | 0.909× | 23.410 | 38.270 |
+| `commit -qm ledger` | state | 5 | 54.024 | 48.314 | 0.894× | 31.680 | 35.530 |
+| `checkout -q --detach HEAD~1` | state | 5 | 66.553 | 87.719 | 1.318× | 120.230 | 55.340 |
+| `fetch -q ../sender refs/heads/ledger:refs/heads/ledger` | state | 5 | 114.577 | 40.959 | 0.357× | 179.380 | 17.200 |
+| `push -q ../remote.git refs/heads/ledger:refs/heads/ledger` | state | 5 | 117.083 | 16.767 | 0.143× | 179.340 | 18.010 |
+| `count-objects -v` | exact | 5 | 2.539 | 2.822 | 1.111× | 4.200 | 10.900 |
+| `cat-file --batch-check` | exact | 5 | 49.325 | 18.000 | 0.365× | 95.320 | 16.620 |
+| `fast-export HEAD~100..HEAD` | output differs | 3 | 23,595.184 | 7,695.152 | 0.326× | 416.950 | 335.250 |
+| `bundle create range.bundle HEAD~100..HEAD` | state | 3 | 1,440.404 | 665.710 | 0.462× | 462.830 | 349.160 |
+| `cherry HEAD~100 HEAD` | exact | 5 | 132.202 | 22.107 | 0.167× | 215.910 | 27.820 |
+| `commit-graph write --reachable --changed-paths` | state | 1 | 32,214.064 | 11,644.364 | 0.361× | 1,382.500 | 834.470 |
+| `fsck --strict --no-dangling` | exact | 1 | 185,189.529 | 28,704.526 | 0.155× | 1,756.750 | 873.360 |
 
 #### golang/go
 
@@ -285,31 +283,31 @@ Merge `M` is `42d178985de65fbaa31be70dec5b53cda834933e`.
 
 | Command | Parity | Pairs | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `status --porcelain=v1` | exact | 5 | 88.838 | 66.531 | 0.749× | 10.360 | 22.060 |
-| `status -uno` | exact | 5 | 31.880 | 43.409 | 1.362× | 12.450 | 21.800 |
-| `diff --stat` | exact | 5 | 36.203 | 32.182 | 0.889× | 9.050 | 17.970 |
-| `ls-files` | exact | 5 | 15.039 | 22.868 | 1.521× | 8.790 | 17.410 |
-| `log -n 50 --oneline` | exact | 5 | 10.886 | 11.373 | 1.045× | 17.750 | 17.960 |
-| `log -n 50 --oneline -- src/runtime/proc.go` | exact | 5 | 37.698 | 51.806 | 1.374× | 42.350 | 39.770 |
-| `log --follow -n 20 --oneline -- src/runtime/proc.go` | exact | 5 | 44.144 | 31.326 | 0.710× | 37.130 | 30.460 |
-| `show --stat HEAD` | exact | 5 | 49.451 | 67.659 | 1.368× | 42.060 | 53.320 |
-| `show --cc 42d178985de65fbaa31be70dec5b53cda834933e` | exact | 5 | 26.802 | 11.125 | 0.415× | 43.930 | 19.170 |
-| `blame src/runtime/proc.go` | exact | 5 | 713.879 | 646.538 | 0.906× | 264.570 | 146.240 |
-| `grep -F TODO` | exact | 5 | 280.316 | 99.727 | 0.356× | 21.410 | 33.430 |
-| `grep -E 'TODO\|FIXME'` | exact | 5 | 435.593 | 144.095 | 0.331× | 20.830 | 33.440 |
-| `branch -a` | exact | 5 | 6.520 | 5.452 | 0.836× | 4.560 | 14.750 |
-| `tag --sort=-v:refname` | exact | 5 | 5.821 | 6.805 | 1.169× | 4.500 | 15.040 |
-| `for-each-ref` | exact | 5 | 10.524 | 13.073 | 1.242× | 36.220 | 17.960 |
-| `rev-list --count HEAD` | exact | 5 | 57.974 | 48.759 | 0.841× | 18.900 | 25.370 |
-| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 8.706 | 10.376 | 1.192× | 10.640 | 17.780 |
-| `merge-base 42d178985de65fbaa31be70dec5b53cda834933e^1 42d178985de65fbaa31be70dec5b53cda834933e^2` | exact | 5 | 9.185 | 15.997 | 1.742× | 10.240 | 20.290 |
-| `merge-tree --write-tree 42d178985de65fbaa31be70dec5b53cda834933e^1 42d178985de65fbaa31be70dec5b53cda834933e^2` | exact | 5 | 9.563 | 16.647 | 1.741× | 15.140 | 21.180 |
-| `status --porcelain=v1` | exact | 5 | 69.541 | 71.789 | 1.032× | 10.340 | 23.200 |
-| `diff --stat` | exact | 5 | 35.293 | 45.512 | 1.290× | 9.670 | 20.230 |
-| `diff --cached --stat` | exact | 5 | 17.286 | 26.792 | 1.550× | 12.090 | 20.840 |
-| `add -A` | state | 5 | 92.236 | 109.823 | 1.191× | 8.860 | 25.980 |
-| `commit -qm ledger` | state | 5 | 67.957 | 44.378 | 0.653× | 26.890 | 26.340 |
-| `checkout -q --detach HEAD~1` | state | 5 | 90.039 | 106.332 | 1.181× | 35.320 | 35.350 |
+| `status --porcelain=v1` | exact | 5 | 19.199 | 14.268 | 0.743× | 10.500 | 18.780 |
+| `status -uno` | exact | 5 | 7.106 | 15.192 | 2.138× | 12.550 | 18.270 |
+| `diff --stat` | exact | 5 | 5.944 | 7.466 | 1.256× | 9.040 | 15.030 |
+| `ls-files` | exact | 5 | 4.877 | 5.661 | 1.161× | 8.650 | 13.340 |
+| `log -n 50 --oneline` | exact | 5 | 2.983 | 3.180 | 1.066× | 17.740 | 15.280 |
+| `log -n 50 --oneline -- src/runtime/proc.go` | exact | 5 | 13.704 | 23.772 | 1.735× | 43.100 | 35.920 |
+| `log --follow -n 20 --oneline -- src/runtime/proc.go` | exact | 5 | 17.500 | 12.555 | 0.717× | 37.500 | 26.030 |
+| `show --stat HEAD` | exact | 5 | 26.232 | 30.121 | 1.148× | 42.200 | 49.340 |
+| `show --cc 42d178985de65fbaa31be70dec5b53cda834933e` | exact | 5 | 10.186 | 3.678 | 0.361× | 42.510 | 16.650 |
+| `blame src/runtime/proc.go` | exact | 5 | 419.568 | 198.148 | 0.472× | 263.960 | 164.500 |
+| `grep -F TODO` | exact | 5 | 142.404 | 29.930 | 0.210× | 21.740 | 30.410 |
+| `grep -E 'TODO\|FIXME'` | exact | 5 | 121.539 | 30.502 | 0.251× | 22.040 | 30.910 |
+| `branch -a` | exact | 5 | 1.694 | 2.552 | 1.506× | 4.510 | 12.090 |
+| `tag --sort=-v:refname` | exact | 5 | 2.041 | 2.236 | 1.096× | 4.570 | 12.530 |
+| `for-each-ref` | exact | 5 | 3.236 | 4.117 | 1.272× | 36.080 | 14.780 |
+| `rev-list --count HEAD` | exact | 5 | 19.972 | 12.698 | 0.636× | 18.880 | 22.030 |
+| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 1.973 | 2.596 | 1.316× | 10.820 | 14.900 |
+| `merge-base 42d178985de65fbaa31be70dec5b53cda834933e^1 42d178985de65fbaa31be70dec5b53cda834933e^2` | exact | 5 | 1.825 | 3.136 | 1.718× | 10.140 | 14.590 |
+| `merge-tree --write-tree 42d178985de65fbaa31be70dec5b53cda834933e^1 42d178985de65fbaa31be70dec5b53cda834933e^2` | exact | 5 | 2.984 | 5.244 | 1.757× | 15.270 | 18.100 |
+| `status --porcelain=v1` | exact | 5 | 16.026 | 12.735 | 0.795× | 10.390 | 20.030 |
+| `diff --stat` | exact | 5 | 6.239 | 6.424 | 1.030× | 9.740 | 17.590 |
+| `diff --cached --stat` | exact | 5 | 4.795 | 6.236 | 1.301× | 12.180 | 17.870 |
+| `add -A` | state | 5 | 22.791 | 32.884 | 1.443× | 9.070 | 22.590 |
+| `commit -qm ledger` | state | 5 | 12.933 | 11.184 | 0.865× | 26.860 | 23.350 |
+| `checkout -q --detach HEAD~1` | state | 5 | 26.936 | 45.770 | 1.699× | 35.460 | 32.000 |
 
 #### microsoft/vscode
 
@@ -317,40 +315,40 @@ Merge `M` is `1cb6dce3936f875891252699a6be69debe3ae0f4`.
 
 | Command | Parity | Pairs | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `status --porcelain=v1` | exact | 5 | 88.511 | 60.081 | 0.679× | 12.700 | 24.410 |
-| `status -uno` | exact | 5 | 50.327 | 69.736 | 1.386× | 18.110 | 22.910 |
-| `diff --stat` | exact | 5 | 29.978 | 32.502 | 1.084× | 12.140 | 19.530 |
-| `ls-files` | exact | 5 | 26.878 | 26.978 | 1.004× | 11.790 | 19.050 |
-| `log -n 50 --oneline` | exact | 5 | 12.075 | 8.316 | 0.689× | 27.920 | 18.710 |
-| `log -n 50 --oneline -- package.json` | exact | 5 | 13.174 | 28.362 | 2.153× | 69.450 | 41.630 |
-| `log --follow -n 20 --oneline -- package.json` | exact | 5 | 18.725 | 24.543 | 1.311× | 85.140 | 35.690 |
-| `show --stat HEAD` | exact | 5 | 23.144 | 29.414 | 1.271× | 28.260 | 28.240 |
-| `show --cc 1cb6dce3936f875891252699a6be69debe3ae0f4` | exact | 5 | 12.359 | 11.596 | 0.938× | 37.090 | 19.110 |
-| `blame package.json` | exact | 5 | 441.523 | 684.968 | 1.551× | 473.830 | 193.200 |
-| `grep -F TODO` | exact | 5 | 446.469 | 176.297 | 0.395× | 39.470 | 42.000 |
-| `grep -E 'TODO\|FIXME'` | exact | 5 | 549.424 | 148.747 | 0.271× | 41.510 | 45.410 |
-| `branch -a` | exact | 5 | 37.276 | 29.286 | 0.786× | 12.180 | 17.890 |
-| `tag --sort=-v:refname` | exact | 5 | 5.542 | 7.656 | 1.381× | 4.710 | 15.130 |
-| `for-each-ref` | exact | 5 | 41.891 | 40.772 | 0.973× | 130.970 | 24.750 |
-| `rev-list --count HEAD` | exact | 5 | 141.319 | 101.997 | 0.722× | 37.470 | 33.880 |
-| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 12.548 | 8.721 | 0.695× | 15.820 | 17.800 |
-| `merge-base 1cb6dce3936f875891252699a6be69debe3ae0f4^1 1cb6dce3936f875891252699a6be69debe3ae0f4^2` | exact | 5 | 14.100 | 12.103 | 0.858× | 8.800 | 17.410 |
-| `merge-tree --write-tree 1cb6dce3936f875891252699a6be69debe3ae0f4^1 1cb6dce3936f875891252699a6be69debe3ae0f4^2` | exact | 5 | 5.919 | 14.756 | 2.493× | 12.440 | 19.870 |
-| `status --porcelain=v1` | exact | 5 | 82.845 | 53.799 | 0.649× | 12.230 | 26.090 |
-| `diff --stat` | exact | 5 | 38.675 | 39.552 | 1.023× | 12.120 | 21.540 |
-| `diff --cached --stat` | exact | 5 | 20.309 | 19.491 | 0.960× | 14.160 | 21.760 |
-| `add -A` | state | 5 | 120.437 | 145.780 | 1.210× | 11.710 | 30.100 |
-| `commit -qm ledger` | state | 5 | 71.174 | 42.921 | 0.603× | 23.970 | 29.410 |
-| `checkout -q --detach HEAD~1` | state | 5 | 96.754 | 99.288 | 1.026× | 77.760 | 39.410 |
-| `fetch -q ../sender refs/heads/ledger:refs/heads/ledger` | state | 5 | 132.371 | 62.618 | 0.473× | 142.470 | 21.320 |
-| `push -q ../remote.git refs/heads/ledger:refs/heads/ledger` | state | 5 | 168.945 | 76.988 | 0.456× | 142.470 | 21.500 |
-| `count-objects -v` | exact | 5 | 8.018 | 10.982 | 1.370× | 4.320 | 14.540 |
-| `cat-file --batch-check` | exact | 5 | 56.925 | 58.106 | 1.021× | 84.110 | 20.710 |
-| `fast-export HEAD~100..HEAD` | output differs | 3 | 2,851.033 | 2,223.197 | 0.780× | 330.480 | 43.660 |
-| `bundle create range.bundle HEAD~100..HEAD` | state | 5 | 483.582 | 344.045 | 0.711× | 260.790 | 210.040 |
-| `cherry HEAD~100 HEAD` | exact | 5 | 32.438 | 10.325 | 0.318× | 106.090 | 19.370 |
-| `commit-graph write --reachable --changed-paths` | state | 3 | 22,122.992 | 8,759.504 | 0.396× | 1,542.800 | 445.830 |
-| `fsck --strict --no-dangling` | exact | 1 | 159,831.600 | 25,323.991 | 0.158× | 2,167.340 | 676.510 |
+| `status --porcelain=v1` | exact | 5 | 47.752 | 23.686 | 0.496× | 12.620 | 21.460 |
+| `status -uno` | exact | 5 | 10.575 | 17.673 | 1.671× | 18.860 | 19.520 |
+| `diff --stat` | exact | 5 | 10.139 | 19.144 | 1.888× | 12.130 | 16.030 |
+| `ls-files` | exact | 5 | 6.914 | 8.264 | 1.195× | 11.790 | 14.400 |
+| `log -n 50 --oneline` | exact | 5 | 4.001 | 4.549 | 1.137× | 27.960 | 15.460 |
+| `log -n 50 --oneline -- package.json` | exact | 5 | 8.670 | 17.313 | 1.997× | 68.250 | 30.620 |
+| `log --follow -n 20 --oneline -- package.json` | exact | 5 | 9.061 | 10.426 | 1.151× | 84.890 | 24.400 |
+| `show --stat HEAD` | exact | 5 | 11.677 | 15.112 | 1.294× | 29.240 | 27.190 |
+| `show --cc 1cb6dce3936f875891252699a6be69debe3ae0f4` | exact | 5 | 3.444 | 4.081 | 1.185× | 37.530 | 16.530 |
+| `blame package.json` | exact | 5 | 308.937 | 309.160 | 1.001× | 471.770 | 204.080 |
+| `grep -F TODO` | exact | 5 | 270.139 | 51.753 | 0.192× | 40.820 | 40.750 |
+| `grep -E 'TODO\|FIXME'` | exact | 5 | 238.023 | 46.183 | 0.194× | 41.490 | 42.970 |
+| `branch -a` | exact | 5 | 15.320 | 10.754 | 0.702× | 12.020 | 15.340 |
+| `tag --sort=-v:refname` | exact | 5 | 2.038 | 2.498 | 1.226× | 4.630 | 12.530 |
+| `for-each-ref` | exact | 5 | 18.337 | 11.506 | 0.627× | 130.080 | 21.060 |
+| `rev-list --count HEAD` | exact | 5 | 77.607 | 41.791 | 0.538× | 37.390 | 24.900 |
+| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 1.956 | 2.511 | 1.284× | 15.980 | 15.210 |
+| `merge-base 1cb6dce3936f875891252699a6be69debe3ae0f4^1 1cb6dce3936f875891252699a6be69debe3ae0f4^2` | exact | 5 | 1.971 | 3.101 | 1.573× | 8.860 | 14.530 |
+| `merge-tree --write-tree 1cb6dce3936f875891252699a6be69debe3ae0f4^1 1cb6dce3936f875891252699a6be69debe3ae0f4^2` | exact | 5 | 3.340 | 5.216 | 1.562× | 12.740 | 17.090 |
+| `status --porcelain=v1` | exact | 5 | 36.162 | 18.258 | 0.505× | 12.350 | 22.840 |
+| `diff --stat` | exact | 5 | 8.558 | 13.755 | 1.607× | 12.150 | 18.960 |
+| `diff --cached --stat` | exact | 5 | 3.984 | 5.087 | 1.277× | 14.300 | 18.400 |
+| `add -A` | state | 5 | 43.812 | 50.149 | 1.145× | 11.780 | 26.730 |
+| `commit -qm ledger` | state | 5 | 18.237 | 14.468 | 0.793× | 24.400 | 26.220 |
+| `checkout -q --detach HEAD~1` | state | 5 | 30.045 | 53.531 | 1.782× | 78.120 | 36.260 |
+| `fetch -q ../sender refs/heads/ledger:refs/heads/ledger` | state | 5 | 51.863 | 12.122 | 0.234× | 135.970 | 17.240 |
+| `push -q ../remote.git refs/heads/ledger:refs/heads/ledger` | state | 5 | 62.134 | 24.702 | 0.398× | 136.070 | 18.180 |
+| `count-objects -v` | exact | 5 | 1.910 | 2.467 | 1.292× | 4.380 | 10.840 |
+| `cat-file --batch-check` | exact | 5 | 38.555 | 15.112 | 0.392× | 83.970 | 17.030 |
+| `fast-export HEAD~100..HEAD` | output differs | 3 | 1,841.958 | 1,231.231 | 0.668× | 308.350 | 205.920 |
+| `bundle create range.bundle HEAD~100..HEAD` | state | 5 | 294.313 | 176.950 | 0.601× | 250.870 | 197.150 |
+| `cherry HEAD~100 HEAD` | exact | 5 | 12.590 | 4.904 | 0.390× | 105.930 | 16.080 |
+| `commit-graph write --reachable --changed-paths` | state | 3 | 11,370.022 | 4,139.395 | 0.364× | 1,540.430 | 453.150 |
+| `fsck --strict --no-dangling` | exact | 1 | 141,336.908 | 20,361.719 | 0.144× | 2,166.700 | 706.450 |
 
 #### git/git
 
@@ -358,31 +356,31 @@ Merge `M` is `79d7d7515703b66dab75600cf8e65bcd26b32a8b`.
 
 | Command | Parity | Pairs | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `status --porcelain=v1` | exact | 5 | 28.577 | 35.239 | 1.233× | 8.160 | 20.350 |
-| `status -uno` | exact | 5 | 20.550 | 22.927 | 1.116× | 8.030 | 20.070 |
-| `diff --stat` | exact | 5 | 11.887 | 20.947 | 1.762× | 5.680 | 17.560 |
-| `ls-files` | exact | 5 | 9.803 | 12.515 | 1.277× | 5.250 | 14.760 |
-| `log -n 50 --oneline` | exact | 5 | 5.966 | 12.406 | 2.079× | 17.380 | 18.660 |
-| `log -n 50 --oneline -- Makefile` | exact | 5 | 32.103 | 50.684 | 1.579× | 33.000 | 37.590 |
-| `log --follow -n 20 --oneline -- Makefile` | exact | 5 | 62.025 | 44.419 | 0.716× | 51.990 | 41.950 |
-| `show --stat HEAD` | exact | 5 | 5.752 | 10.221 | 1.777× | 11.060 | 19.920 |
-| `show --cc 79d7d7515703b66dab75600cf8e65bcd26b32a8b` | exact | 5 | 13.047 | 12.292 | 0.942× | 16.250 | 20.120 |
-| `blame Makefile` | exact | 5 | 832.828 | 962.092 | 1.155× | 261.580 | 133.020 |
-| `grep -F TODO` | exact | 5 | 86.667 | 47.419 | 0.547× | 11.520 | 20.370 |
-| `grep -E 'TODO\|FIXME'` | exact | 5 | 130.614 | 62.085 | 0.475× | 12.120 | 20.090 |
-| `branch -a` | exact | 5 | 13.389 | 9.341 | 0.698× | 4.620 | 14.750 |
-| `tag --sort=-v:refname` | exact | 5 | 8.954 | 12.244 | 1.367× | 4.740 | 15.280 |
-| `for-each-ref` | exact | 5 | 13.760 | 15.192 | 1.104× | 15.540 | 18.910 |
-| `rev-list --count HEAD` | exact | 5 | 82.233 | 51.219 | 0.623× | 19.780 | 26.020 |
-| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 5.298 | 9.927 | 1.874× | 11.340 | 17.770 |
-| `merge-base 79d7d7515703b66dab75600cf8e65bcd26b32a8b^1 79d7d7515703b66dab75600cf8e65bcd26b32a8b^2` | exact | 5 | 6.943 | 12.747 | 1.836× | 10.790 | 19.980 |
-| `merge-tree --write-tree 79d7d7515703b66dab75600cf8e65bcd26b32a8b^1 79d7d7515703b66dab75600cf8e65bcd26b32a8b^2` | exact | 5 | 13.825 | 20.709 | 1.498× | 16.040 | 22.300 |
-| `status --porcelain=v1` | exact | 5 | 30.437 | 49.587 | 1.629× | 8.160 | 21.080 |
-| `diff --stat` | exact | 5 | 20.121 | 23.870 | 1.186× | 7.520 | 19.320 |
-| `diff --cached --stat` | exact | 5 | 13.988 | 13.329 | 0.953× | 9.430 | 19.520 |
-| `add -A` | state | 5 | 33.901 | 44.480 | 1.312× | 6.700 | 22.110 |
-| `commit -qm ledger` | state | 5 | 48.522 | 46.034 | 0.949× | 17.700 | 22.980 |
-| `checkout -q --detach HEAD~1` | state | 5 | 62.211 | 58.075 | 0.934× | 19.090 | 23.200 |
+| `status --porcelain=v1` | exact | 5 | 8.647 | 10.028 | 1.160× | 8.170 | 17.150 |
+| `status -uno` | exact | 5 | 4.421 | 5.395 | 1.220× | 8.060 | 16.930 |
+| `diff --stat` | exact | 5 | 4.361 | 3.998 | 0.917× | 5.760 | 14.800 |
+| `ls-files` | exact | 5 | 2.702 | 4.084 | 1.511× | 5.340 | 11.460 |
+| `log -n 50 --oneline` | exact | 5 | 4.295 | 4.850 | 1.129× | 17.480 | 15.780 |
+| `log -n 50 --oneline -- Makefile` | exact | 5 | 10.466 | 19.227 | 1.837× | 32.610 | 31.650 |
+| `log --follow -n 20 --oneline -- Makefile` | exact | 5 | 27.772 | 21.250 | 0.765× | 50.980 | 36.400 |
+| `show --stat HEAD` | exact | 5 | 2.439 | 3.603 | 1.477× | 11.220 | 17.580 |
+| `show --cc 79d7d7515703b66dab75600cf8e65bcd26b32a8b` | exact | 5 | 3.331 | 4.284 | 1.286× | 15.650 | 17.090 |
+| `blame Makefile` | exact | 5 | 500.774 | 455.153 | 0.909× | 262.530 | 193.060 |
+| `grep -F TODO` | exact | 5 | 59.070 | 11.382 | 0.193× | 12.600 | 17.600 |
+| `grep -E 'TODO\|FIXME'` | exact | 5 | 49.960 | 13.450 | 0.269× | 12.890 | 17.870 |
+| `branch -a` | exact | 5 | 2.163 | 2.819 | 1.303× | 4.720 | 12.090 |
+| `tag --sort=-v:refname` | exact | 5 | 2.026 | 2.603 | 1.285× | 4.660 | 12.480 |
+| `for-each-ref` | exact | 5 | 3.261 | 4.758 | 1.459× | 15.840 | 15.460 |
+| `rev-list --count HEAD` | exact | 5 | 23.329 | 19.825 | 0.850× | 19.890 | 21.770 |
+| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 2.069 | 3.264 | 1.578× | 11.430 | 14.960 |
+| `merge-base 79d7d7515703b66dab75600cf8e65bcd26b32a8b^1 79d7d7515703b66dab75600cf8e65bcd26b32a8b^2` | exact | 5 | 2.326 | 3.955 | 1.700× | 10.960 | 14.520 |
+| `merge-tree --write-tree 79d7d7515703b66dab75600cf8e65bcd26b32a8b^1 79d7d7515703b66dab75600cf8e65bcd26b32a8b^2` | exact | 5 | 4.110 | 7.532 | 1.833× | 16.140 | 19.530 |
+| `status --porcelain=v1` | exact | 5 | 6.902 | 9.066 | 1.314× | 8.360 | 18.030 |
+| `diff --stat` | exact | 5 | 5.878 | 7.989 | 1.359× | 7.570 | 16.940 |
+| `diff --cached --stat` | exact | 5 | 5.431 | 4.940 | 0.910× | 9.770 | 17.150 |
+| `add -A` | state | 5 | 9.515 | 10.734 | 1.128× | 6.750 | 18.750 |
+| `commit -qm ledger` | state | 5 | 9.156 | 9.406 | 1.027× | 17.930 | 19.710 |
+| `checkout -q --detach HEAD~1` | state | 5 | 7.365 | 8.250 | 1.120× | 19.380 | 20.220 |
 
 #### GitoxideLabs/gitoxide
 
@@ -390,324 +388,324 @@ Merge `M` is `9487bd04c07e04100a7b0ba9641dc00c1be9a990`.
 
 | Command | Parity | Pairs | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `status --porcelain=v1` | exact | 5 | 28.639 | 24.971 | 0.872× | 8.250 | 19.980 |
-| `status -uno` | exact | 5 | 20.868 | 25.457 | 1.220× | 8.880 | 20.430 |
-| `diff --stat` | exact | 5 | 20.681 | 26.320 | 1.273× | 5.700 | 16.490 |
-| `ls-files` | exact | 5 | 8.067 | 12.592 | 1.561× | 5.360 | 14.880 |
-| `log -n 50 --oneline` | exact | 5 | 8.241 | 14.355 | 1.742× | 11.840 | 18.920 |
-| `log -n 50 --oneline -- Cargo.toml` | exact | 5 | 19.007 | 25.978 | 1.367× | 19.820 | 27.640 |
-| `log --follow -n 20 --oneline -- Cargo.toml` | exact | 5 | 19.700 | 19.891 | 1.010× | 18.310 | 23.000 |
-| `show --stat HEAD` | exact | 5 | 15.300 | 15.556 | 1.017× | 15.500 | 19.070 |
-| `show --cc 9487bd04c07e04100a7b0ba9641dc00c1be9a990` | exact | 5 | 11.470 | 16.628 | 1.450× | 15.440 | 19.160 |
-| `blame Cargo.toml` | exact | 5 | 113.060 | 128.730 | 1.139× | 79.260 | 54.440 |
-| `grep -F TODO` | exact | 5 | 180.521 | 169.551 | 0.939× | 42.260 | 48.800 |
-| `grep -E 'TODO\|FIXME'` | exact | 5 | 190.645 | 110.583 | 0.580× | 40.640 | 52.200 |
-| `branch -a` | exact | 5 | 7.151 | 6.700 | 0.937× | 4.940 | 14.930 |
-| `tag --sort=-v:refname` | exact | 5 | 11.865 | 15.865 | 1.337× | 5.390 | 15.360 |
-| `for-each-ref` | exact | 5 | 16.468 | 15.696 | 0.953× | 19.480 | 18.290 |
-| `rev-list --count HEAD` | exact | 5 | 19.729 | 21.867 | 1.108× | 8.700 | 21.440 |
-| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 12.823 | 9.875 | 0.770× | 7.690 | 17.950 |
-| `merge-base 9487bd04c07e04100a7b0ba9641dc00c1be9a990^1 9487bd04c07e04100a7b0ba9641dc00c1be9a990^2` | exact | 5 | 7.699 | 13.833 | 1.797× | 7.080 | 17.800 |
-| `merge-tree --write-tree 9487bd04c07e04100a7b0ba9641dc00c1be9a990^1 9487bd04c07e04100a7b0ba9641dc00c1be9a990^2` | exact | 5 | 12.933 | 13.086 | 1.012× | 9.400 | 19.700 |
-| `status --porcelain=v1` | exact | 5 | 33.050 | 30.015 | 0.908× | 8.370 | 20.530 |
-| `diff --stat` | exact | 5 | 17.785 | 23.380 | 1.315× | 6.700 | 18.760 |
-| `diff --cached --stat` | exact | 5 | 14.296 | 31.498 | 2.203× | 8.740 | 19.100 |
-| `add -A` | state | 5 | 35.897 | 45.636 | 1.271× | 6.330 | 22.050 |
-| `commit -qm ledger` | state | 5 | 35.585 | 27.047 | 0.760× | 13.120 | 23.210 |
-| `checkout -q --detach HEAD~1` | state | 5 | 33.016 | 33.165 | 1.005× | 14.120 | 23.160 |
+| `status --porcelain=v1` | exact | 5 | 8.517 | 7.590 | 0.891× | 8.420 | 16.590 |
+| `status -uno` | exact | 5 | 4.581 | 6.365 | 1.389× | 9.190 | 18.400 |
+| `diff --stat` | exact | 5 | 3.135 | 4.125 | 1.316× | 5.730 | 13.170 |
+| `ls-files` | exact | 5 | 2.277 | 3.041 | 1.336× | 5.180 | 11.210 |
+| `log -n 50 --oneline` | exact | 5 | 4.206 | 4.547 | 1.081× | 11.820 | 16.030 |
+| `log -n 50 --oneline -- Cargo.toml` | exact | 5 | 7.690 | 10.814 | 1.406× | 19.550 | 25.150 |
+| `log --follow -n 20 --oneline -- Cargo.toml` | exact | 5 | 7.581 | 6.276 | 0.828× | 18.410 | 20.960 |
+| `show --stat HEAD` | exact | 5 | 3.581 | 4.172 | 1.165× | 15.170 | 16.710 |
+| `show --cc 9487bd04c07e04100a7b0ba9641dc00c1be9a990` | exact | 5 | 2.627 | 3.272 | 1.246× | 14.990 | 16.230 |
+| `blame Cargo.toml` | exact | 5 | 57.117 | 61.114 | 1.070× | 79.030 | 72.040 |
+| `grep -F TODO` | exact | 5 | 63.313 | 24.413 | 0.386× | 41.580 | 45.740 |
+| `grep -E 'TODO\|FIXME'` | exact | 5 | 61.912 | 28.225 | 0.456× | 40.910 | 49.860 |
+| `branch -a` | exact | 5 | 2.163 | 2.611 | 1.207× | 4.870 | 12.090 |
+| `tag --sort=-v:refname` | exact | 5 | 3.283 | 3.629 | 1.105× | 5.520 | 12.600 |
+| `for-each-ref` | exact | 5 | 4.719 | 5.076 | 1.076× | 19.770 | 15.120 |
+| `rev-list --count HEAD` | exact | 5 | 6.916 | 7.131 | 1.031× | 8.720 | 19.960 |
+| `rev-list --first-parent HEAD~50..HEAD` | exact | 5 | 2.310 | 3.602 | 1.559× | 7.860 | 16.030 |
+| `merge-base 9487bd04c07e04100a7b0ba9641dc00c1be9a990^1 9487bd04c07e04100a7b0ba9641dc00c1be9a990^2` | exact | 5 | 2.283 | 3.274 | 1.434× | 7.050 | 14.530 |
+| `merge-tree --write-tree 9487bd04c07e04100a7b0ba9641dc00c1be9a990^1 9487bd04c07e04100a7b0ba9641dc00c1be9a990^2` | exact | 5 | 2.602 | 4.125 | 1.585× | 9.190 | 17.300 |
+| `status --porcelain=v1` | exact | 5 | 8.540 | 6.699 | 0.784× | 8.550 | 17.590 |
+| `diff --stat` | exact | 5 | 2.889 | 4.001 | 1.385× | 6.860 | 16.200 |
+| `diff --cached --stat` | exact | 5 | 2.521 | 3.646 | 1.446× | 9.000 | 16.040 |
+| `add -A` | state | 5 | 8.685 | 11.793 | 1.358× | 6.480 | 18.590 |
+| `commit -qm ledger` | state | 5 | 8.018 | 7.429 | 0.927× | 13.380 | 19.950 |
+| `checkout -q --detach HEAD~1` | state | 5 | 8.416 | 11.114 | 1.321× | 14.470 | 19.830 |
 
 ### Upstream scorecard
 
-The omitted ratios mark failed or skipped comparisons. Each ID resolves to the command, input generator and fixture in the runner. The [snapshot](benchmarks/bf237385-linux-x86_64.json) retains per-pair measurements. Both generated profiles include DAG, sparse, and Smart HTTP clone ladders.
+The omitted ratios mark failed or skipped comparisons. Each ID resolves to the command, input generator and fixture in the runner. The [snapshot](benchmarks/a9eab4e4-linux-x86_64.json) retains per-pair measurements. Both generated profiles include DAG, sparse, and Smart HTTP clone ladders.
 
 #### Linux matrix (72 cases)
 
 | Case | Parity | Pairs | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `mega_p9300_fast_export_100` | output differs | 1 | 128,423.323 | 58,661.826 | 0.457× | 1,631.960 | 123.070 |
-| `mega_p0001_rev_list_objects_500` | exact | 5 | 465.809 | 656.503 | 1.409× | 735.690 | 80.740 |
-| `mega_p5600_bundle_create_100` | state | 3 | 6,906.104 | 4,978.195 | 0.721× | 1,376.040 | 696.420 |
-| `mega_p0003_cat_file_batch_check_10k` | exact | 5 | 80.934 | 91.375 | 1.129× | 298.270 | 13.930 |
-| `mega_p4200_cherry` | exact | 3 | 1,357.286 | 383.506 | 0.283× | 815.810 | 116.620 |
-| `mega_p0001_alternates_walk` | exact | 5 | 164.066 | 234.385 | 1.429× | 98.480 | 116.820 |
-| `mega_p4200_pickaxe_literal` | exact | 3 | 9,144.698 | 5,551.341 | 0.607× | 1,186.140 | 717.130 |
-| `mega_p5601_clone_tree` | state | 1 | 51,088.967 | 19,471.617 | 0.381× | 3,539.570 | 920.680 |
-| `mega_p5601_clone_blob_depth` | state | 5 | 310.322 | 277.174 | 0.893× | 451.270 | 25.420 |
-| `mega_p0006_checkout_distant` | state | 3 | 8,364.323 | 8,842.062 | 1.057× | 1,553.950 | 577.230 |
-| `mega_p1400_for_each_ref_merged` | exact | 5 | 208.079 | 243.372 | 1.170× | 324.840 | 126.220 |
-| `mega_p1400_for_each_ref_no_merged` | exact | 5 | 174.336 | 206.061 | 1.182× | 323.150 | 126.280 |
-| `mega_p6030_cold_bisect` | exact | 5 | 206.476 | 169.193 | 0.819× | 102.140 | 123.880 |
-| `mega_p4205_combined_range` | exact | 5 | 290.569 | 734.184 | 2.527× | 593.700 | 149.650 |
-| `mega_p7820_mac_ere_aws` | exact | 3 | 2,883.582 | 1,965.886 | 0.682× | 1,026.710 | 461.560 |
-| `mega_p3400_mega_renames` | state | 5 | 589.829 | 463.613 | 0.786× | 480.070 | 93.380 |
-| `mega_p0001_rev_list_count_head` | exact | 3 | 1,196.158 | 653.335 | 0.546× | 265.250 | 124.510 |
-| `mega_p0001_rev_list_first_parent_50` | exact | 5 | 3.218 | 5.324 | 1.654× | 26.450 | 14.620 |
-| `mega_p0001_rev_list_count_range` | exact | 5 | 40.337 | 64.079 | 1.589× | 102.660 | 77.140 |
-| `mega_p1500_log_date_order_20` | exact | 5 | 21.480 | 6.588 | 0.307× | 105.510 | 15.700 |
-| `mega_p1500_rev_list_topo_100` | exact | 5 | 31.328 | 75.090 | 2.397× | 96.590 | 78.990 |
-| `mega_p1501_rev_parse_verify` | exact | 5 | 2.573 | 4.013 | 1.560× | 4.130 | 13.130 |
-| `mega_p6100_describe_tags` | exact | 5 | 64.980 | 126.525 | 1.947× | 354.210 | 113.020 |
-| `mega_p6030_rev_list_bisect` | exact | 5 | 224.602 | 221.608 | 0.987× | 102.070 | 124.050 |
-| `mega_p0001_rev_list_objects_100` | exact | 5 | 316.103 | 457.981 | 1.449× | 616.600 | 53.150 |
-| `mega_p0002_ls_tree_gpu` | exact | 5 | 42.864 | 61.036 | 1.424× | 332.010 | 25.680 |
-| `mega_p1500_topo_tools` | exact | 5 | 158.646 | 121.057 | 0.763× | 551.370 | 104.670 |
-| `mega_p6100_linux_describe` | exact | 5 | 95.954 | 158.049 | 1.647× | 189.430 | 82.100 |
-| `mega_p6010_merge_base` | exact | 5 | 5.551 | 10.800 | 1.946× | 84.820 | 22.980 |
-| `mega_p6010_merge_base_all` | exact | 5 | 4.533 | 10.062 | 2.220× | 84.860 | 23.160 |
-| `mega_p6010_merge_tree_write_tree` | exact | 5 | 7.088 | 14.066 | 1.984× | 94.120 | 23.710 |
-| `mega_p6011_rev_list_left_right_count` | exact | 5 | 33.424 | 64.530 | 1.931× | 102.100 | 78.360 |
-| `mega_p6011_merge_base_independent` | exact | 5 | 5.975 | 13.203 | 2.210× | 93.550 | 26.850 |
-| `mega_p6011_all_tags` | exact | 5 | 99.824 | 173.082 | 1.734× | 315.000 | 113.380 |
-| `mega_p4205_log_pretty_1000` | exact | 5 | 33.225 | 49.493 | 1.490× | 291.280 | 33.710 |
-| `mega_p4209_pickaxe_path` | exact | 5 | 19.782 | 44.409 | 2.245× | 188.070 | 63.350 |
-| `mega_p4211_line_log` | exact | 3 | 1,155.022 | 302.199 | 0.262× | 802.500 | 172.680 |
-| `mega_p4220_log_grep_ere` | exact | 5 | 19.138 | 28.118 | 1.469× | 164.280 | 23.070 |
-| `mega_p4221_log_grep_fixed` | exact | 5 | 11.769 | 16.798 | 1.427× | 120.250 | 19.830 |
-| `mega_p8020_log_path_50` | exact | 5 | 26.075 | 78.803 | 3.022× | 275.050 | 119.550 |
-| `mega_p8020_blame_hot_path` | exact | 5 | 520.437 | 456.185 | 0.877× | 835.200 | 231.990 |
-| `mega_p7821_grep_fixed_head` | exact | 5 | 5.132 | 6.283 | 1.224× | 15.860 | 15.730 |
-| `mega_p7820_grep_ere_head` | exact | 5 | 5.915 | 6.625 | 1.120× | 15.470 | 15.710 |
-| `mega_p7822_grep_perl_head` | exact | 5 | 4.749 | 6.634 | 1.397× | 15.910 | 15.800 |
-| `mega_p4216_follow_linux` | exact | 3 | 11,974.921 | 2,563.715 | 0.214× | 2,756.670 | 178.150 |
-| `mega_p4205_linux_numstat` | exact | 5 | 131.731 | 174.234 | 1.323× | 348.650 | 73.700 |
-| `mega_p4205_ignore_missing` | exact | 5 | 6.140 | 13.429 | 2.187× | 36.010 | 17.670 |
-| `mega_p4205_combined` | exact | 5 | 68.799 | 168.136 | 2.444× | 433.370 | 118.470 |
-| `mega_p8020_zig_last` | exact | 5 | 104.774 | 141.219 | 1.348× | 591.010 | 154.630 |
-| `mega_p7820_mac_ere` | exact | 5 | 7.608 | 7.450 | 0.979× | 15.630 | 15.910 |
-| `mega_p4211_line_full` | exact | 5 | 269.619 | 177.602 | 0.659× | 301.680 | 153.500 |
-| `mega_p0009_diff_pathspec` | exact | 5 | 19.654 | 6.866 | 0.349× | 30.290 | 15.300 |
-| `mega_p4000_diff_histogram` | exact | 3 | 5,127.398 | 1,796.348 | 0.350× | 756.490 | 352.290 |
-| `mega_p4002_diff_color_moved` | output differs | 1 | 212,886.628 | 19,109.097 | 0.090× | 1,003.920 | 492.940 |
-| `mega_p0003_cat_file_batch_check_5k` | exact | 5 | 34.159 | 20.990 | 0.614× | 285.010 | 18.050 |
-| `mega_p1006_cat_file_batch_all_unordered` | exact | 3 | 20,859.463 | 17,709.306 | 0.849× | 7,351.690 | 709.720 |
-| `mega_p1006_cat_sorted` | exact | 3 | 4,242.221 | 2,623.182 | 0.618× | 923.050 | 11.550 |
-| `mega_p1450_repo_structure` | exact | 1 | 231,633.058 | 27,783.796 | 0.120× | 14,341.060 | 1,651.560 |
-| `mega_p5313_pack_objects_range_50` | output differs | 3 | 4,937.480 | 5,196.810 | 1.053× | 972.130 | 501.120 |
-| `mega_p5315_pack_objects_blob_none` | output differs | 3 | 934.787 | 1,031.768 | 1.104× | 691.900 | 338.420 |
-| `mega_p1450_verify_pack_stat` | exact | 1 | 450,392.118 | 63,340.107 | 0.141× | 8,198.170 | 1,200.480 |
-| `mega_p6300_for_each_ref_all` | exact | 5 | 10.369 | 8.444 | 0.814× | 207.190 | 13.170 |
-| `mega_p6300_for_each_ref_tags_top20` | exact | 5 | 19.848 | 21.575 | 1.087× | 207.660 | 15.000 |
-| `mega_p0002_ls_files_stage` | exact | 5 | 58.293 | 81.172 | 1.392× | 29.980 | 22.290 |
-| `mega_p0005_status_porcelain` | exact | 3 | 161.047 | 89.904 | 0.558× | 30.520 | 29.920 |
-| `mega_p0005_status_uno` | exact | 5 | 55.820 | 58.949 | 1.056× | 30.520 | 26.570 |
-| `mega_p3010_ls_files_others` | exact | 5 | 128.051 | 55.459 | 0.433× | 30.150 | 25.650 |
-| `mega_p4000_diff_files_raw` | exact | 5 | 52.360 | 60.975 | 1.165× | 30.540 | 25.790 |
-| `mega_p4000_diff_index_cached` | exact | 5 | 18.459 | 23.466 | 1.271× | 31.690 | 26.730 |
-| `mega_p0007_apply_cached_index` | state | 5 | 79.413 | 64.291 | 0.810× | 30.250 | 40.080 |
-| `mega_p0090_write_tree_after_apply` | state | 5 | 71.954 | 85.260 | 1.185× | 44.270 | 39.410 |
-| `mega_p5300_count_objects_verbose` | exact | 5 | 3.661 | 5.194 | 1.419× | 4.070 | 10.310 |
+| `mega_p9300_fast_export_100` | output differs | 1 | 130,468.389 | 28,427.397 | 0.218× | 1,532.950 | 700.160 |
+| `mega_p0001_rev_list_objects_500` | exact | 5 | 488.487 | 526.295 | 1.077× | 780.130 | 91.460 |
+| `mega_p5600_bundle_create_100` | state | 3 | 5,435.132 | 3,629.210 | 0.668× | 1,399.210 | 635.550 |
+| `mega_p0003_cat_file_batch_check_10k` | exact | 5 | 75.138 | 26.964 | 0.359× | 303.610 | 14.500 |
+| `mega_p4200_cherry` | exact | 3 | 937.898 | 114.853 | 0.122× | 824.360 | 51.760 |
+| `mega_p0001_alternates_walk` | exact | 5 | 140.571 | 78.063 | 0.555× | 98.780 | 52.360 |
+| `mega_p4200_pickaxe_literal` | exact | 3 | 7,058.804 | 3,520.974 | 0.499× | 1,252.570 | 679.910 |
+| `mega_p5601_clone_tree` | state | 1 | 37,481.198 | 14,538.630 | 0.388× | 3,549.700 | 1,065.710 |
+| `mega_p5601_clone_blob_depth` | state | 5 | 339.131 | 269.583 | 0.795× | 461.620 | 25.430 |
+| `mega_p0006_checkout_distant` | state | 3 | 9,303.075 | 21,600.649 | 2.322× | 1,554.260 | 530.860 |
+| `mega_p1400_for_each_ref_merged` | exact | 5 | 256.993 | 198.119 | 0.771× | 330.120 | 68.720 |
+| `mega_p1400_for_each_ref_no_merged` | exact | 5 | 231.305 | 200.319 | 0.866× | 328.660 | 68.780 |
+| `mega_p6030_cold_bisect` | exact | 5 | 214.897 | 225.150 | 1.048× | 102.550 | 68.170 |
+| `mega_p4205_combined_range` | exact | 5 | 345.452 | 690.176 | 1.998× | 589.250 | 295.560 |
+| `mega_p7820_mac_ere_aws` | exact | 3 | 3,270.019 | 2,000.386 | 0.612× | 1,137.610 | 439.500 |
+| `mega_p3400_mega_renames` | state | 5 | 572.481 | 433.357 | 0.757× | 478.120 | 94.580 |
+| `mega_p0001_rev_list_count_head` | exact | 3 | 1,331.129 | 638.501 | 0.480× | 265.510 | 61.020 |
+| `mega_p0001_rev_list_first_parent_50` | exact | 5 | 4.823 | 5.671 | 1.176× | 29.460 | 15.130 |
+| `mega_p0001_rev_list_count_range` | exact | 5 | 42.929 | 31.386 | 0.731× | 103.010 | 45.720 |
+| `mega_p1500_log_date_order_20` | exact | 5 | 20.116 | 6.528 | 0.325× | 106.580 | 15.960 |
+| `mega_p1500_rev_list_topo_100` | exact | 5 | 25.544 | 30.225 | 1.183× | 96.840 | 46.780 |
+| `mega_p1501_rev_parse_verify` | exact | 5 | 2.747 | 4.034 | 1.469× | 4.190 | 13.770 |
+| `mega_p6100_describe_tags` | exact | 5 | 54.769 | 43.503 | 0.794× | 359.520 | 49.210 |
+| `mega_p6030_rev_list_bisect` | exact | 5 | 192.774 | 158.116 | 0.820× | 102.660 | 68.230 |
+| `mega_p0001_rev_list_objects_100` | exact | 5 | 445.692 | 411.105 | 0.922× | 657.330 | 52.230 |
+| `mega_p0002_ls_tree_gpu` | exact | 5 | 47.863 | 52.812 | 1.103× | 346.010 | 25.020 |
+| `mega_p1500_topo_tools` | exact | 5 | 150.375 | 94.254 | 0.627× | 550.680 | 46.840 |
+| `mega_p6100_linux_describe` | exact | 5 | 125.311 | 75.674 | 0.604× | 193.410 | 47.530 |
+| `mega_p6010_merge_base` | exact | 5 | 6.674 | 16.383 | 2.455× | 88.980 | 45.640 |
+| `mega_p6010_merge_base_all` | exact | 5 | 5.680 | 16.022 | 2.821× | 88.930 | 45.640 |
+| `mega_p6010_merge_tree_write_tree` | exact | 5 | 7.682 | 18.537 | 2.413× | 98.770 | 46.020 |
+| `mega_p6011_rev_list_left_right_count` | exact | 5 | 39.498 | 42.579 | 1.078× | 102.290 | 46.400 |
+| `mega_p6011_merge_base_independent` | exact | 5 | 9.181 | 16.138 | 1.758× | 97.310 | 44.870 |
+| `mega_p6011_all_tags` | exact | 5 | 108.184 | 86.685 | 0.801× | 320.780 | 47.450 |
+| `mega_p4205_log_pretty_1000` | exact | 5 | 46.370 | 51.480 | 1.110× | 299.340 | 54.140 |
+| `mega_p4209_pickaxe_path` | exact | 5 | 21.534 | 34.443 | 1.599× | 193.810 | 48.450 |
+| `mega_p4211_line_log` | exact | 3 | 1,487.029 | 309.941 | 0.208× | 801.800 | 120.720 |
+| `mega_p4220_log_grep_ere` | exact | 5 | 19.560 | 22.344 | 1.142× | 174.330 | 18.460 |
+| `mega_p4221_log_grep_fixed` | exact | 5 | 15.846 | 13.622 | 0.860× | 128.960 | 17.620 |
+| `mega_p8020_log_path_50` | exact | 5 | 30.393 | 57.970 | 1.907× | 280.320 | 62.470 |
+| `mega_p8020_blame_hot_path` | exact | 5 | 567.811 | 406.889 | 0.717× | 820.660 | 250.940 |
+| `mega_p7821_grep_fixed_head` | exact | 5 | 6.346 | 7.034 | 1.108× | 15.990 | 15.610 |
+| `mega_p7820_grep_ere_head` | exact | 5 | 6.328 | 6.699 | 1.059× | 15.590 | 16.190 |
+| `mega_p7822_grep_perl_head` | exact | 5 | 6.923 | 8.094 | 1.169× | 15.980 | 16.050 |
+| `mega_p4216_follow_linux` | exact | 3 | 14,465.542 | 2,581.871 | 0.178× | 2,710.910 | 162.970 |
+| `mega_p4205_linux_numstat` | exact | 5 | 121.765 | 143.861 | 1.181× | 366.110 | 75.580 |
+| `mega_p4205_ignore_missing` | exact | 5 | 6.667 | 8.107 | 1.216× | 39.840 | 15.530 |
+| `mega_p4205_combined` | exact | 5 | 68.442 | 142.458 | 2.081× | 440.770 | 124.530 |
+| `mega_p8020_zig_last` | exact | 5 | 114.885 | 108.302 | 0.943× | 596.170 | 103.090 |
+| `mega_p7820_mac_ere` | exact | 5 | 9.492 | 8.407 | 0.886× | 15.860 | 15.940 |
+| `mega_p4211_line_full` | exact | 5 | 281.860 | 134.893 | 0.479× | 306.460 | 101.890 |
+| `mega_p0009_diff_pathspec` | exact | 5 | 13.784 | 6.304 | 0.457× | 30.410 | 15.450 |
+| `mega_p4000_diff_histogram` | exact | 3 | 4,700.981 | 1,474.224 | 0.314× | 868.160 | 352.140 |
+| `mega_p4002_diff_color_moved` | output differs | 1 | 283,772.135 | 15,180.447 | 0.053× | 1,120.790 | 510.800 |
+| `mega_p0003_cat_file_batch_check_5k` | exact | 5 | 44.417 | 12.369 | 0.278× | 287.370 | 17.790 |
+| `mega_p1006_cat_file_batch_all_unordered` | exact | 1 | 21,133.269 | 8,785.013 | 0.416× | 7,393.880 | 850.030 |
+| `mega_p1006_cat_sorted` | exact | 3 | 1,691.676 | 778.368 | 0.460× | 923.160 | 12.210 |
+| `mega_p1450_repo_structure` | exact | 1 | 215,602.124 | 23,417.969 | 0.109× | 15,057.500 | 1,654.470 |
+| `mega_p5313_pack_objects_range_50` | output differs | 3 | 3,100.423 | 3,121.890 | 1.007× | 1,008.030 | 448.070 |
+| `mega_p5315_pack_objects_blob_none` | output differs | 5 | 631.461 | 432.288 | 0.685× | 697.770 | 279.070 |
+| `mega_p1450_verify_pack_stat` | exact | 1 | 431,202.015 | 78,943.656 | 0.183× | 8,498.450 | 1,266.530 |
+| `mega_p6300_for_each_ref_all` | exact | 5 | 13.292 | 10.693 | 0.804× | 212.850 | 13.480 |
+| `mega_p6300_for_each_ref_tags_top20` | exact | 5 | 17.876 | 18.471 | 1.033× | 213.600 | 14.540 |
+| `mega_p0002_ls_files_stage` | exact | 5 | 55.283 | 30.872 | 0.558× | 30.130 | 22.200 |
+| `mega_p0005_status_porcelain` | exact | 3 | 184.365 | 91.995 | 0.499× | 30.490 | 30.230 |
+| `mega_p0005_status_uno` | exact | 5 | 56.841 | 57.160 | 1.006× | 30.400 | 25.770 |
+| `mega_p3010_ls_files_others` | exact | 5 | 193.467 | 60.913 | 0.315× | 30.190 | 25.780 |
+| `mega_p4000_diff_files_raw` | exact | 5 | 54.927 | 54.006 | 0.983× | 30.450 | 25.840 |
+| `mega_p4000_diff_index_cached` | exact | 5 | 18.756 | 22.561 | 1.203× | 31.820 | 26.920 |
+| `mega_p0007_apply_cached_index` | state | 5 | 69.630 | 67.750 | 0.973× | 30.520 | 40.120 |
+| `mega_p0090_write_tree_after_apply` | state | 5 | 55.665 | 66.811 | 1.200× | 44.510 | 40.200 |
+| `mega_p5300_count_objects_verbose` | exact | 5 | 3.251 | 5.343 | 1.643× | 4.230 | 10.530 |
 
 #### Synthetic medium (101 cases)
 
 | Case | Parity | Pairs | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `syn_p0001_first_parent_n1000` | exact | 5 | 5.379 | 6.419 | 1.193× | 5.660 | 16.440 |
-| `syn_p1500_date_order_20_n1000` | exact | 5 | 4.835 | 8.156 | 1.687× | 5.880 | 16.980 |
-| `syn_p6100_describe_n1000` | exact | 5 | 5.834 | 11.135 | 1.909× | 5.440 | 17.460 |
-| `syn_p8020_log_path_10_n1000` | exact | 5 | 5.913 | 8.539 | 1.444× | 6.130 | 17.400 |
-| `syn_p8020_last_modified_n1000` | exact | 5 | 4.573 | 5.715 | 1.250× | 6.010 | 17.880 |
-| `syn_p8020_go_two_n1000` | exact | 5 | 4.979 | 5.255 | 1.055× | 5.710 | 17.200 |
-| `syn_p8020_zig_last_n1000` | exact | 5 | 6.559 | 10.193 | 1.554× | 6.450 | 18.370 |
-| `syn_p6010_merge_base_n1000` | exact | 5 | 3.584 | 5.963 | 1.664× | 5.330 | 16.120 |
-| `syn_p0001_first_parent_n2000` | exact | 5 | 3.602 | 4.606 | 1.279× | 5.860 | 16.430 |
-| `syn_p1500_date_order_20_n2000` | exact | 5 | 5.609 | 5.918 | 1.055× | 6.120 | 17.150 |
-| `syn_p6100_describe_n2000` | exact | 5 | 4.437 | 5.972 | 1.346× | 5.680 | 17.690 |
-| `syn_p8020_log_path_10_n2000` | exact | 5 | 5.336 | 7.590 | 1.422× | 6.370 | 17.790 |
-| `syn_p8020_last_modified_n2000` | exact | 5 | 5.040 | 7.105 | 1.410× | 6.280 | 17.530 |
-| `syn_p8020_go_two_n2000` | exact | 5 | 4.832 | 7.362 | 1.524× | 6.100 | 17.050 |
-| `syn_p8020_zig_last_n2000` | exact | 5 | 9.543 | 13.357 | 1.400× | 7.340 | 19.480 |
-| `syn_p6010_merge_base_n2000` | exact | 5 | 4.476 | 4.720 | 1.055× | 5.590 | 15.980 |
-| `syn_p0001_first_parent_n4000` | exact | 5 | 4.252 | 6.550 | 1.540× | 6.080 | 16.260 |
-| `syn_p1500_date_order_20_n4000` | exact | 5 | 4.205 | 5.330 | 1.268× | 6.310 | 16.890 |
-| `syn_p6100_describe_n4000` | exact | 5 | 3.335 | 4.740 | 1.421× | 5.950 | 17.530 |
-| `syn_p8020_log_path_10_n4000` | exact | 5 | 3.798 | 7.046 | 1.855× | 6.640 | 17.710 |
-| `syn_p8020_last_modified_n4000` | exact | 5 | 3.762 | 7.944 | 2.112× | 6.490 | 17.720 |
-| `syn_p8020_go_two_n4000` | exact | 5 | 6.787 | 9.003 | 1.327× | 6.530 | 17.320 |
-| `syn_p8020_zig_last_n4000` | exact | 5 | 16.948 | 20.262 | 1.196× | 9.030 | 20.890 |
-| `syn_p6010_merge_base_n4000` | exact | 5 | 3.094 | 3.631 | 1.174× | 5.820 | 16.020 |
-| `syn_p0002_ls_files_stage` | exact | 5 | 12.545 | 12.220 | 0.974× | 5.190 | 13.740 |
-| `syn_p0005_status` | exact | 5 | 43.664 | 20.777 | 0.476× | 6.990 | 18.730 |
-| `syn_p0005_status_uno` | exact | 5 | 38.221 | 21.682 | 0.567× | 6.800 | 18.520 |
-| `syn_p0004_status_ignorecase` | exact | 5 | 47.039 | 20.795 | 0.442× | 7.100 | 19.130 |
-| `syn_p0100_check_ignore_glob` | exact | 5 | 392.298 | 80.734 | 0.206× | 5.360 | 16.480 |
-| `syn_p3010_ls_files_others` | exact | 5 | 9.832 | 10.161 | 1.033× | 5.420 | 15.420 |
-| `syn_p7300_clean_dry_run` | exact | 5 | 13.328 | 19.256 | 1.445× | 5.390 | 15.840 |
-| `syn_p7810_grep_worktree` | exact | 5 | 49.318 | 17.333 | 0.351× | 5.950 | 16.080 |
-| `syn_p7821_grep_fixed` | exact | 5 | 57.127 | 19.008 | 0.333× | 5.980 | 16.200 |
-| `syn_p7820_grep_ere` | exact | 5 | 70.152 | 24.483 | 0.349× | 5.660 | 16.710 |
-| `syn_p7822_grep_perl` | exact | 5 | 60.268 | 24.938 | 0.414× | 6.020 | 16.500 |
-| `syn_p7820_mac_ere` | exact | 5 | 89.007 | 34.791 | 0.391× | 5.740 | 16.060 |
-| `syn_p4001_diff_no_index` | exact | 5 | 22.342 | 17.598 | 0.788× | 4.930 | 16.210 |
-| `syn_p0007_add_narrow` | state | 5 | 29.047 | 23.908 | 0.823× | 6.010 | 18.340 |
-| `syn_p0007_apply_index` | state | 5 | 15.021 | 20.416 | 1.359× | 5.990 | 19.750 |
-| `syn_p0090_write_tree` | state | 5 | 12.890 | 18.857 | 1.463× | 5.550 | 19.380 |
-| `syn_p0006_checkout_switch` | state | 5 | 308.835 | 250.320 | 0.811× | 7.430 | 33.300 |
-| `syn_p7102_reset_hard` | state | 5 | 283.261 | 163.906 | 0.579× | 7.340 | 31.470 |
-| `syn_p3400_rebase_linear` | state | 5 | 433.267 | 125.022 | 0.289× | 8.600 | 27.790 |
-| `syn_p0008_odb_fsync_add` | state | 5 | 56.907 | 47.354 | 0.832× | 5.950 | 18.960 |
-| `syn_p1400_reflog_raw` | exact | 5 | 4.691 | 5.330 | 1.136× | 5.370 | 15.640 |
-| `syn_p7300_clean_ignored_target` | exact | 5 | 14.254 | 17.538 | 1.230× | 5.450 | 15.690 |
-| `syn_p0002_ls_files` | exact | 5 | 7.682 | 8.234 | 1.072× | 5.240 | 13.840 |
-| `syn_p0090_write_tree_cold` | state | 5 | 11.828 | 24.981 | 2.112× | 5.490 | 19.850 |
-| `syn_p0005_status_ignored_dirs` | exact | 5 | 63.224 | 41.368 | 0.654× | 7.430 | 18.810 |
-| `syn_p0006_vscode_attributes_checkout` | state | 5 | 215.317 | 179.664 | 0.834× | 6.700 | 29.820 |
-| `syn_p7810_grep_bre_alternation` | exact | 5 | 51.449 | 22.016 | 0.428× | 5.770 | 16.720 |
-| `syn_p4200_log_bre_alternation` | exact | 5 | 4.508 | 5.170 | 1.147× | 5.720 | 17.840 |
-| `syn_p5413_push_one_file` | state | 5 | 52.998 | 37.112 | 0.700× | 6.200 | 19.710 |
-| `syn_p0002_status_flat_10k` | exact | 5 | 54.004 | 40.471 | 0.749× | 6.830 | 18.390 |
-| `syn_p3400_mega_renames` | state | 5 | 76.158 | 76.167 | 1.000× | 6.780 | 24.340 |
-| `syn_p2000_set_sparse_index` | state | 5 | 148.529 | 278.801 | 1.877× | 7.950 | 28.480 |
-| `syn_p2000_set_non_cone` | state | 5 | 145.425 | 269.885 | 1.856× | 5.610 | 29.590 |
-| `syn_p2000_sparse_status_n2000` | exact | 5 | 8.410 | 7.211 | 0.857× | 5.230 | 16.670 |
-| `syn_p2000_sparse_diff_n2000` | exact | 5 | 5.441 | 7.436 | 1.367× | 4.940 | 14.910 |
-| `syn_p2000_sparse_status_n4000` | exact | 5 | 7.359 | 8.630 | 1.173× | 5.390 | 16.470 |
-| `syn_p2000_sparse_diff_n4000` | exact | 5 | 5.079 | 6.560 | 1.292× | 4.890 | 15.070 |
-| `syn_p2000_sparse_status_n8000` | exact | 5 | 8.836 | 7.102 | 0.804× | 5.510 | 16.470 |
-| `syn_p2000_sparse_diff_n8000` | exact | 5 | 6.217 | 11.740 | 1.888× | 4.870 | 14.930 |
-| `syn_p9210_scalar_reconfigure` | state differs | 5 | 14.701 | 8.678 | 0.590× | 2.770 | 14.250 |
-| `syn_p6300_count_files` | exact | 5 | 5.550 | 8.585 | 1.547× | 4.830 | 16.070 |
-| `syn_p1400_contention_files` | state | 5 | 264.618 | 295.918 | 1.118× | 12.460 | 18.610 |
-| `syn_p6300_count_reftable` | exact | 5 | 3.106 | 3.227 | 1.039× | 4.660 | 17.070 |
-| `syn_p1400_contention_reftable` | skipped | 1 | 399.424 | 338.021 | — | 12.320 | 22.840 |
-| `syn_p0001_reftable_rev_list_all_count` | exact | 5 | 4.699 | 7.089 | 1.509× | 5.780 | 17.960 |
-| `syn_p1400_reftable_batch` | state | 5 | 9.582 | 13.226 | 1.380× | 6.210 | 21.550 |
-| `syn_p1400_reftable_delete` | state | 5 | 3.270 | 5.047 | 1.543× | 4.670 | 17.540 |
-| `syn_p6300_for_each_ref_all` | exact | 5 | 7.551 | 8.720 | 1.155× | 4.840 | 17.460 |
-| `syn_p6300_for_each_ref_prefix` | exact | 5 | 3.982 | 4.772 | 1.198× | 4.840 | 16.630 |
-| `syn_p1501_rev_parse_ref` | exact | 5 | 2.562 | 3.701 | 1.445× | 4.500 | 16.110 |
-| `syn_p1400_update_ref_stdin_files` | state | 5 | 19.791 | 20.098 | 1.016× | 5.590 | 17.900 |
-| `syn_p5413_connectivity_push` | state | 5 | 46.074 | 23.648 | 0.513× | 7.330 | 21.680 |
-| `syn_p5552_push_hidden_refs` | state | 5 | 38.976 | 27.283 | 0.700× | 6.880 | 21.590 |
-| `syn_p5516_push_delete_refspecs` | state | 5 | 297.144 | 29.292 | 0.099× | 6.820 | 21.560 |
-| `syn_p5550_fetch_tags` | state | 5 | 44.532 | 14.636 | 0.329× | 8.390 | 20.280 |
-| `syn_p1401_reftable_tombstone_scan` | exact | 5 | 3.285 | 5.068 | 1.543× | 4.760 | 17.140 |
-| `syn_p1400_update_ref_stdin_reftable` | state | 5 | 4.611 | 7.522 | 1.631× | 5.530 | 19.900 |
-| `syn_p1400_packed_delete` | state | 5 | 7.375 | 6.682 | 0.906× | 4.730 | 15.430 |
-| `syn_p5310_bitmap_count_objects` | exact | 5 | 4.619 | 6.798 | 1.472× | 5.860 | 17.550 |
-| `syn_p5313_pack_objects_bitmap` | exact | 5 | 11.701 | 15.356 | 1.312× | 6.180 | 19.650 |
-| `syn_p5315_pack_objects_filter_blob_none` | exact | 5 | 9.321 | 13.999 | 1.502× | 6.180 | 19.570 |
-| `syn_p5314_repack_adf` | state | 5 | 93.340 | 102.924 | 1.103× | 8.760 | 35.550 |
-| `syn_p5302_index_pack_stdin` | state | 5 | 32.039 | 39.737 | 1.240× | 4.890 | 17.670 |
-| `syn_p5601_clone_reference` | state | 5 | 17.217 | 11.380 | 0.661× | 5.720 | 19.820 |
-| `syn_p5600_clone_filter_tree0` | state | 5 | 58.800 | 44.483 | 0.757× | 6.180 | 20.660 |
-| `syn_p9300_fast_export` | output differs | 5 | 22.164 | 49.543 | 2.235× | 6.880 | 17.540 |
-| `syn_p9300_fast_import` | state | 5 | 201.975 | 404.731 | 2.004× | 6.340 | 17.700 |
-| `syn_p1006_cat_sorted` | exact | 5 | 4.210 | 4.477 | 1.063× | 4.720 | 14.180 |
-| `syn_p1450_repo_structure` | exact | 5 | 13.746 | 20.961 | 1.525× | 7.100 | 17.340 |
-| `syn_p5600_clone_http_no_checkout` | state | 5 | 111.534 | 169.549 | 1.520× | 9.020 | 25.010 |
-| `syn_p5600_clone_http_checkout` | state | 5 | 125.990 | 201.736 | 1.601× | 9.020 | 24.610 |
-| `syn_p5300_count_objects_verbose` | exact | 5 | 3.482 | 5.201 | 1.494× | 4.590 | 13.280 |
-| `syn_p5303_many_packs_cat_file` | exact | 5 | 6.415 | 8.892 | 1.386× | 5.150 | 16.890 |
-| `syn_p5326_midx_bitmap_count` | exact | 5 | 7.064 | 5.162 | 0.731× | 5.460 | 15.820 |
-| `syn_p5326_midx_write_bitmap` | state | 5 | 5.719 | 7.889 | 1.379× | 4.610 | 17.410 |
-| `syn_p5332_multi_pack_reuse` | output differs | 5 | 10.401 | 20.928 | 2.012× | 6.020 | 18.910 |
-| `syn_p1006_alternate_batch` | exact | 5 | 6.394 | 10.410 | 1.628× | 4.720 | 15.900 |
+| `syn_p0001_first_parent_n1000` | exact | 5 | 2.960 | 4.075 | 1.377× | 5.700 | 14.900 |
+| `syn_p1500_date_order_20_n1000` | exact | 5 | 3.350 | 4.130 | 1.233× | 5.910 | 15.650 |
+| `syn_p6100_describe_n1000` | exact | 5 | 3.106 | 4.516 | 1.454× | 5.520 | 16.100 |
+| `syn_p8020_log_path_10_n1000` | exact | 5 | 3.337 | 5.021 | 1.505× | 6.070 | 16.130 |
+| `syn_p8020_last_modified_n1000` | exact | 5 | 2.607 | 3.772 | 1.447× | 6.020 | 16.190 |
+| `syn_p8020_go_two_n1000` | exact | 5 | 2.573 | 3.786 | 1.471× | 5.930 | 15.840 |
+| `syn_p8020_zig_last_n1000` | exact | 5 | 4.375 | 5.968 | 1.364× | 6.480 | 16.860 |
+| `syn_p6010_merge_base_n1000` | exact | 5 | 2.398 | 3.532 | 1.473× | 5.380 | 14.280 |
+| `syn_p0001_first_parent_n2000` | exact | 5 | 2.764 | 3.587 | 1.298× | 6.050 | 15.030 |
+| `syn_p1500_date_order_20_n2000` | exact | 5 | 2.947 | 4.021 | 1.364× | 6.260 | 15.650 |
+| `syn_p6100_describe_n2000` | exact | 5 | 2.499 | 4.237 | 1.695× | 5.760 | 16.100 |
+| `syn_p8020_log_path_10_n2000` | exact | 5 | 2.788 | 4.142 | 1.486× | 6.340 | 16.090 |
+| `syn_p8020_last_modified_n2000` | exact | 5 | 2.741 | 3.972 | 1.449× | 6.360 | 16.200 |
+| `syn_p8020_go_two_n2000` | exact | 5 | 2.519 | 3.920 | 1.556× | 6.120 | 15.960 |
+| `syn_p8020_zig_last_n2000` | exact | 5 | 6.168 | 8.005 | 1.298× | 7.530 | 17.440 |
+| `syn_p6010_merge_base_n2000` | exact | 5 | 2.636 | 3.475 | 1.318× | 5.510 | 14.280 |
+| `syn_p0001_first_parent_n4000` | exact | 5 | 2.480 | 4.072 | 1.642× | 6.120 | 15.050 |
+| `syn_p1500_date_order_20_n4000` | exact | 5 | 2.837 | 4.182 | 1.474× | 6.390 | 15.680 |
+| `syn_p6100_describe_n4000` | exact | 5 | 2.575 | 4.035 | 1.567× | 6.000 | 16.410 |
+| `syn_p8020_log_path_10_n4000` | exact | 5 | 3.244 | 4.601 | 1.418× | 6.770 | 16.270 |
+| `syn_p8020_last_modified_n4000` | exact | 5 | 2.815 | 4.284 | 1.522× | 6.540 | 16.210 |
+| `syn_p8020_go_two_n4000` | exact | 5 | 3.235 | 4.318 | 1.335× | 6.700 | 15.980 |
+| `syn_p8020_zig_last_n4000` | exact | 5 | 9.470 | 11.448 | 1.209× | 9.130 | 19.040 |
+| `syn_p6010_merge_base_n4000` | exact | 5 | 2.292 | 3.293 | 1.437× | 5.860 | 14.270 |
+| `syn_p0002_ls_files_stage` | exact | 5 | 3.370 | 3.883 | 1.152× | 5.310 | 11.640 |
+| `syn_p0005_status` | exact | 5 | 25.120 | 13.092 | 0.521× | 7.100 | 17.030 |
+| `syn_p0005_status_uno` | exact | 5 | 22.430 | 13.140 | 0.586× | 6.960 | 16.650 |
+| `syn_p0004_status_ignorecase` | exact | 5 | 28.186 | 14.606 | 0.518× | 7.160 | 16.840 |
+| `syn_p0100_check_ignore_glob` | exact | 5 | 196.175 | 34.790 | 0.177× | 5.460 | 14.480 |
+| `syn_p3010_ls_files_others` | exact | 5 | 6.270 | 5.161 | 0.823× | 5.460 | 13.020 |
+| `syn_p7300_clean_dry_run` | exact | 5 | 5.979 | 8.851 | 1.480× | 5.290 | 14.090 |
+| `syn_p7810_grep_worktree` | exact | 5 | 24.189 | 10.811 | 0.447× | 6.000 | 14.880 |
+| `syn_p7821_grep_fixed` | exact | 5 | 26.982 | 8.934 | 0.331× | 6.120 | 14.710 |
+| `syn_p7820_grep_ere` | exact | 5 | 34.965 | 11.250 | 0.322× | 5.660 | 15.210 |
+| `syn_p7822_grep_perl` | exact | 5 | 37.469 | 11.948 | 0.319× | 6.110 | 15.350 |
+| `syn_p7820_mac_ere` | exact | 5 | 17.809 | 10.068 | 0.565× | 5.730 | 14.300 |
+| `syn_p4001_diff_no_index` | exact | 5 | 13.116 | 8.403 | 0.641× | 4.820 | 13.830 |
+| `syn_p0007_add_narrow` | state | 5 | 11.488 | 13.325 | 1.160× | 6.220 | 16.530 |
+| `syn_p0007_apply_index` | state | 5 | 5.382 | 7.497 | 1.393× | 6.200 | 18.090 |
+| `syn_p0090_write_tree` | state | 5 | 5.285 | 7.010 | 1.326× | 5.640 | 17.340 |
+| `syn_p0006_checkout_switch` | state | 5 | 94.256 | 123.693 | 1.312× | 7.720 | 31.690 |
+| `syn_p7102_reset_hard` | state | 5 | 93.566 | 79.174 | 0.846× | 7.410 | 30.180 |
+| `syn_p3400_rebase_linear` | state | 5 | 228.947 | 64.931 | 0.284× | 8.180 | 26.760 |
+| `syn_p0008_odb_fsync_add` | state | 5 | 28.637 | 20.664 | 0.722× | 6.130 | 17.210 |
+| `syn_p1400_reflog_raw` | exact | 5 | 2.348 | 3.427 | 1.460× | 5.360 | 14.040 |
+| `syn_p7300_clean_ignored_target` | exact | 5 | 6.859 | 10.311 | 1.503× | 5.350 | 13.870 |
+| `syn_p0002_ls_files` | exact | 5 | 3.259 | 4.364 | 1.339× | 5.180 | 11.330 |
+| `syn_p0090_write_tree_cold` | state | 5 | 6.090 | 10.961 | 1.800× | 5.650 | 18.190 |
+| `syn_p0005_status_ignored_dirs` | exact | 5 | 27.789 | 14.386 | 0.518× | 7.480 | 16.710 |
+| `syn_p0006_vscode_attributes_checkout` | state | 5 | 98.449 | 74.847 | 0.760× | 6.840 | 27.860 |
+| `syn_p7810_grep_bre_alternation` | exact | 5 | 28.490 | 9.951 | 0.349× | 5.730 | 15.180 |
+| `syn_p4200_log_bre_alternation` | exact | 5 | 2.474 | 3.996 | 1.615× | 5.740 | 16.320 |
+| `syn_p5413_push_one_file` | state | 5 | 23.311 | 16.679 | 0.715× | 6.260 | 17.940 |
+| `syn_p0002_status_flat_10k` | exact | 5 | 34.865 | 23.134 | 0.664× | 6.920 | 16.880 |
+| `syn_p3400_mega_renames` | state | 5 | 33.186 | 30.812 | 0.928× | 7.340 | 23.610 |
+| `syn_p2000_set_sparse_index` | state | 5 | 67.382 | 56.308 | 0.836× | 8.110 | 20.710 |
+| `syn_p2000_set_non_cone` | state | 5 | 65.214 | 48.548 | 0.744× | 5.640 | 20.490 |
+| `syn_p2000_sparse_status_n2000` | exact | 5 | 3.661 | 3.748 | 1.024× | 5.380 | 15.710 |
+| `syn_p2000_sparse_diff_n2000` | exact | 5 | 2.385 | 3.287 | 1.378× | 5.020 | 13.050 |
+| `syn_p2000_sparse_status_n4000` | exact | 5 | 4.153 | 3.744 | 0.902× | 5.600 | 15.150 |
+| `syn_p2000_sparse_diff_n4000` | exact | 5 | 2.341 | 2.985 | 1.275× | 4.950 | 12.960 |
+| `syn_p2000_sparse_status_n8000` | exact | 5 | 5.984 | 4.362 | 0.729× | 5.660 | 15.150 |
+| `syn_p2000_sparse_diff_n8000` | exact | 5 | 2.419 | 3.108 | 1.285× | 4.940 | 13.090 |
+| `syn_p9210_scalar_reconfigure` | state differs | 5 | 5.004 | 3.332 | 0.666× | 2.740 | 12.200 |
+| `syn_p6300_count_files` | exact | 5 | 2.431 | 2.954 | 1.215× | 4.950 | 13.900 |
+| `syn_p1400_contention_files` | state | 5 | 84.345 | 109.408 | 1.297× | 12.530 | 16.190 |
+| `syn_p6300_count_reftable` | exact | 5 | 1.812 | 2.404 | 1.327× | 4.620 | 14.340 |
+| `syn_p1400_contention_reftable` | state | 5 | 195.545 | 167.321 | 0.856× | 12.470 | 20.270 |
+| `syn_p0001_reftable_rev_list_all_count` | exact | 5 | 2.620 | 2.800 | 1.069× | 6.030 | 15.840 |
+| `syn_p1400_reftable_batch` | state | 5 | 4.903 | 6.720 | 1.371× | 6.340 | 19.080 |
+| `syn_p1400_reftable_delete` | state | 5 | 2.015 | 2.894 | 1.436× | 4.760 | 15.610 |
+| `syn_p6300_for_each_ref_all` | exact | 5 | 4.149 | 3.408 | 0.821× | 4.850 | 15.540 |
+| `syn_p6300_for_each_ref_prefix` | exact | 5 | 1.940 | 2.444 | 1.260× | 4.670 | 14.460 |
+| `syn_p1501_rev_parse_ref` | exact | 5 | 1.249 | 2.209 | 1.769× | 4.420 | 13.900 |
+| `syn_p1400_update_ref_stdin_files` | state | 5 | 6.419 | 8.035 | 1.252× | 5.630 | 16.420 |
+| `syn_p5413_connectivity_push` | state | 5 | 25.707 | 10.914 | 0.425× | 7.480 | 19.780 |
+| `syn_p5552_push_hidden_refs` | state | 5 | 21.464 | 11.951 | 0.557× | 6.980 | 19.930 |
+| `syn_p5516_push_delete_refspecs` | state | 5 | 150.210 | 14.936 | 0.099× | 6.720 | 19.500 |
+| `syn_p5550_fetch_tags` | state | 5 | 19.871 | 7.970 | 0.401× | 8.650 | 17.770 |
+| `syn_p1401_reftable_tombstone_scan` | exact | 5 | 1.837 | 2.221 | 1.209× | 4.650 | 15.030 |
+| `syn_p1400_update_ref_stdin_reftable` | state | 5 | 2.972 | 4.231 | 1.424× | 5.550 | 17.360 |
+| `syn_p1400_packed_delete` | state | 5 | 3.818 | 3.830 | 1.003× | 4.760 | 13.740 |
+| `syn_p5310_bitmap_count_objects` | exact | 5 | 1.987 | 2.704 | 1.361× | 5.790 | 15.460 |
+| `syn_p5313_pack_objects_bitmap` | exact | 5 | 2.883 | 5.576 | 1.934× | 6.150 | 17.820 |
+| `syn_p5315_pack_objects_filter_blob_none` | exact | 5 | 3.353 | 4.928 | 1.470× | 6.310 | 18.120 |
+| `syn_p5314_repack_adf` | state | 5 | 41.448 | 37.264 | 0.899× | 8.770 | 34.680 |
+| `syn_p5302_index_pack_stdin` | state | 5 | 14.847 | 15.765 | 1.062× | 4.900 | 15.700 |
+| `syn_p5601_clone_reference` | state | 5 | 6.516 | 6.463 | 0.992× | 5.770 | 17.710 |
+| `syn_p5600_clone_filter_tree0` | state | 5 | 26.130 | 16.725 | 0.640× | 6.280 | 18.500 |
+| `syn_p9300_fast_export` | output differs | 5 | 11.154 | 13.146 | 1.179× | 6.980 | 21.230 |
+| `syn_p9300_fast_import` | state | 5 | 97.539 | 24.507 | 0.251× | 6.450 | 17.690 |
+| `syn_p1006_cat_sorted` | exact | 5 | 2.367 | 2.587 | 1.093× | 4.590 | 11.930 |
+| `syn_p1450_repo_structure` | exact | 5 | 8.043 | 12.701 | 1.579× | 7.320 | 15.900 |
+| `syn_p5600_clone_http_no_checkout` | state | 5 | 73.111 | 146.763 | 2.007× | 9.250 | 21.700 |
+| `syn_p5600_clone_http_checkout` | state | 5 | 84.746 | 158.569 | 1.871× | 9.240 | 23.230 |
+| `syn_p5300_count_objects_verbose` | exact | 5 | 2.121 | 2.617 | 1.234× | 4.420 | 11.280 |
+| `syn_p5303_many_packs_cat_file` | exact | 5 | 3.925 | 4.179 | 1.065× | 5.190 | 14.400 |
+| `syn_p5326_midx_bitmap_count` | exact | 5 | 3.294 | 4.193 | 1.273× | 5.480 | 14.280 |
+| `syn_p5326_midx_write_bitmap` | state | 5 | 3.252 | 5.166 | 1.589× | 4.590 | 15.490 |
+| `syn_p5332_multi_pack_reuse` | output differs | 5 | 5.421 | 7.765 | 1.432× | 6.000 | 18.220 |
+| `syn_p1006_alternate_batch` | exact | 5 | 3.525 | 4.171 | 1.183× | 4.810 | 13.710 |
 
 #### Synthetic wave18 (101 cases)
 
 | Case | Parity | Pairs | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `syn_p0001_first_parent_n4000` | exact | 5 | 4.729 | 6.375 | 1.348× | 6.090 | 16.470 |
-| `syn_p1500_date_order_20_n4000` | exact | 5 | 4.218 | 7.217 | 1.711× | 6.410 | 16.980 |
-| `syn_p6100_describe_n4000` | exact | 5 | 4.568 | 6.464 | 1.415× | 5.990 | 17.890 |
-| `syn_p8020_log_path_10_n4000` | exact | 5 | 5.119 | 6.520 | 1.274× | 6.710 | 17.500 |
-| `syn_p8020_last_modified_n4000` | exact | 5 | 5.480 | 6.982 | 1.274× | 6.550 | 17.490 |
-| `syn_p8020_go_two_n4000` | exact | 5 | 4.548 | 5.984 | 1.316× | 6.430 | 17.130 |
-| `syn_p8020_zig_last_n4000` | exact | 5 | 14.120 | 18.611 | 1.318× | 9.070 | 21.300 |
-| `syn_p6010_merge_base_n4000` | exact | 5 | 4.909 | 5.437 | 1.108× | 5.840 | 16.270 |
-| `syn_p0001_first_parent_n8000` | exact | 5 | 3.226 | 5.094 | 1.579× | 6.350 | 16.400 |
-| `syn_p1500_date_order_20_n8000` | exact | 5 | 5.476 | 7.790 | 1.423× | 7.060 | 17.200 |
-| `syn_p6100_describe_n8000` | exact | 5 | 5.121 | 8.874 | 1.733× | 6.810 | 17.730 |
-| `syn_p8020_log_path_10_n8000` | exact | 5 | 6.061 | 7.586 | 1.252× | 7.410 | 17.660 |
-| `syn_p8020_last_modified_n8000` | exact | 5 | 7.026 | 6.819 | 0.971× | 7.180 | 17.570 |
-| `syn_p8020_go_two_n8000` | exact | 5 | 5.679 | 11.717 | 2.063× | 7.170 | 17.820 |
-| `syn_p8020_zig_last_n8000` | exact | 5 | 24.492 | 35.576 | 1.453× | 12.550 | 25.280 |
-| `syn_p6010_merge_base_n8000` | exact | 5 | 3.504 | 4.569 | 1.304× | 6.190 | 15.950 |
-| `syn_p0001_first_parent_n16000` | exact | 5 | 6.512 | 7.051 | 1.083× | 6.940 | 16.550 |
-| `syn_p1500_date_order_20_n16000` | exact | 5 | 7.070 | 10.402 | 1.471× | 8.270 | 17.150 |
-| `syn_p6100_describe_n16000` | exact | 5 | 6.232 | 11.618 | 1.864× | 7.940 | 18.370 |
-| `syn_p8020_log_path_10_n16000` | exact | 5 | 5.843 | 8.571 | 1.467× | 8.740 | 18.490 |
-| `syn_p8020_last_modified_n16000` | exact | 5 | 3.643 | 6.871 | 1.886× | 8.590 | 18.230 |
-| `syn_p8020_go_two_n16000` | exact | 5 | 5.178 | 6.294 | 1.216× | 8.340 | 18.050 |
-| `syn_p8020_zig_last_n16000` | exact | 5 | 45.512 | 63.871 | 1.403× | 19.730 | 32.480 |
-| `syn_p6010_merge_base_n16000` | exact | 5 | 5.339 | 5.549 | 1.039× | 6.690 | 16.300 |
-| `syn_p0002_ls_files_stage` | exact | 5 | 30.434 | 29.180 | 0.959× | 13.410 | 17.540 |
-| `syn_p0005_status` | exact | 5 | 119.806 | 86.243 | 0.720× | 13.700 | 24.690 |
-| `syn_p0005_status_uno` | exact | 5 | 49.248 | 51.883 | 1.054× | 13.620 | 22.450 |
-| `syn_p0004_status_ignorecase` | exact | 5 | 120.083 | 61.313 | 0.511× | 13.670 | 24.690 |
-| `syn_p0100_check_ignore_glob` | exact | 3 | 22,956.458 | 549.690 | 0.024× | 13.510 | 22.110 |
-| `syn_p3010_ls_files_others` | exact | 5 | 57.333 | 32.297 | 0.563× | 13.360 | 19.390 |
-| `syn_p7300_clean_dry_run` | exact | 5 | 64.327 | 85.869 | 1.335× | 13.400 | 21.370 |
-| `syn_p7810_grep_worktree` | exact | 5 | 324.355 | 70.908 | 0.219× | 14.080 | 21.840 |
-| `syn_p7821_grep_fixed` | exact | 5 | 389.993 | 64.574 | 0.166× | 14.140 | 21.740 |
-| `syn_p7820_grep_ere` | exact | 5 | 394.066 | 73.546 | 0.187× | 13.690 | 22.960 |
-| `syn_p7822_grep_perl` | exact | 5 | 407.966 | 94.984 | 0.233× | 14.080 | 22.690 |
-| `syn_p7820_mac_ere` | exact | 5 | 393.041 | 94.980 | 0.242× | 13.710 | 21.410 |
-| `syn_p4001_diff_no_index` | exact | 5 | 25.338 | 15.925 | 0.629× | 4.940 | 16.080 |
-| `syn_p0007_add_narrow` | state | 5 | 31.682 | 27.038 | 0.853× | 13.200 | 21.700 |
-| `syn_p0007_apply_index` | state | 5 | 31.721 | 35.942 | 1.133× | 13.370 | 26.690 |
-| `syn_p0090_write_tree` | state | 5 | 21.987 | 26.144 | 1.189× | 13.330 | 26.520 |
-| `syn_p0006_checkout_switch` | state | 3 | 1,982.346 | 1,494.217 | 0.754× | 19.960 | 113.330 |
-| `syn_p7102_reset_hard` | state | 3 | 1,927.946 | 1,088.401 | 0.565× | 19.770 | 101.890 |
-| `syn_p3400_rebase_linear` | state | 3 | 1,948.712 | 594.267 | 0.305× | 24.060 | 61.870 |
-| `syn_p0008_odb_fsync_add` | state | 5 | 92.457 | 80.080 | 0.866× | 13.310 | 25.540 |
-| `syn_p1400_reflog_raw` | exact | 5 | 6.615 | 9.679 | 1.463× | 5.440 | 15.730 |
-| `syn_p7300_clean_ignored_target` | exact | 5 | 63.495 | 97.721 | 1.539× | 13.470 | 21.680 |
-| `syn_p0002_ls_files` | exact | 5 | 12.727 | 15.514 | 1.219× | 13.410 | 17.480 |
-| `syn_p0090_write_tree_cold` | state | 5 | 48.939 | 97.454 | 1.991× | 12.310 | 37.970 |
-| `syn_p0005_status_ignored_dirs` | exact | 5 | 348.350 | 125.316 | 0.360× | 17.200 | 24.610 |
-| `syn_p0006_vscode_attributes_checkout` | state | 3 | 1,664.777 | 1,178.397 | 0.708× | 16.870 | 86.620 |
-| `syn_p7810_grep_bre_alternation` | exact | 5 | 298.900 | 70.693 | 0.237× | 13.730 | 22.380 |
-| `syn_p4200_log_bre_alternation` | exact | 5 | 3.863 | 5.232 | 1.354× | 6.570 | 17.940 |
-| `syn_p5413_push_one_file` | state | 5 | 68.341 | 34.335 | 0.502× | 10.770 | 19.620 |
-| `syn_p0002_status_flat_10k` | exact | 5 | 14.841 | 14.801 | 0.997× | 6.740 | 17.460 |
-| `syn_p3400_mega_renames` | state | 5 | 225.039 | 137.444 | 0.611× | 9.380 | 29.870 |
-| `syn_p2000_set_sparse_index` | state | 5 | 531.369 | 625.790 | 1.178× | 18.910 | 66.100 |
-| `syn_p2000_set_non_cone` | state | 5 | 676.878 | 1,280.251 | 1.891× | 10.770 | 70.030 |
-| `syn_p2000_sparse_status_n10000` | exact | 5 | 17.653 | 12.940 | 0.733× | 5.810 | 16.440 |
-| `syn_p2000_sparse_diff_n10000` | exact | 5 | 7.378 | 8.351 | 1.132× | 4.890 | 15.090 |
-| `syn_p2000_sparse_status_n20000` | exact | 5 | 16.696 | 10.033 | 0.601× | 6.340 | 16.490 |
-| `syn_p2000_sparse_diff_n20000` | exact | 5 | 7.624 | 9.720 | 1.275× | 4.890 | 14.980 |
-| `syn_p2000_sparse_status_n40000` | exact | 5 | 29.819 | 12.206 | 0.409× | 7.410 | 16.470 |
-| `syn_p2000_sparse_diff_n40000` | exact | 5 | 5.343 | 6.877 | 1.287× | 5.020 | 14.890 |
-| `syn_p9210_scalar_reconfigure` | state differs | 5 | 23.786 | 10.515 | 0.442× | 2.840 | 14.200 |
-| `syn_p6300_count_files` | exact | 5 | 4.394 | 9.662 | 2.199× | 5.000 | 16.030 |
-| `syn_p1400_contention_files` | failed | 1 | 602.797 | 1,706.128 | — | 12.460 | 19.830 |
-| `syn_p6300_count_reftable` | exact | 5 | 8.902 | 12.144 | 1.364× | 4.770 | 17.050 |
-| `syn_p1400_contention_reftable` | skipped | 3 | 719.171 | 1,243.438 | — | 12.450 | 32.110 |
-| `syn_p0001_reftable_rev_list_all_count` | exact | 5 | 16.649 | 29.215 | 1.755× | 7.870 | 20.310 |
-| `syn_p1400_reftable_batch` | state | 5 | 17.642 | 24.877 | 1.410× | 6.590 | 21.490 |
-| `syn_p1400_reftable_delete` | state | 5 | 7.195 | 10.880 | 1.512× | 4.750 | 17.730 |
-| `syn_p6300_for_each_ref_all` | exact | 5 | 35.473 | 31.521 | 0.889× | 5.640 | 22.270 |
-| `syn_p6300_for_each_ref_prefix` | exact | 5 | 15.506 | 13.275 | 0.856× | 5.010 | 17.380 |
-| `syn_p1501_rev_parse_ref` | exact | 5 | 5.423 | 6.006 | 1.108× | 4.740 | 16.040 |
-| `syn_p1400_update_ref_stdin_files` | state | 5 | 32.566 | 39.794 | 1.222× | 5.940 | 19.010 |
-| `syn_p5413_connectivity_push` | state | 5 | 200.604 | 87.240 | 0.435× | 13.520 | 30.140 |
-| `syn_p5552_push_hidden_refs` | state | 5 | 171.948 | 72.913 | 0.424× | 12.440 | 29.940 |
-| `syn_p5516_push_delete_refspecs` | state | 3 | 1,429.095 | 105.369 | 0.074× | 12.870 | 32.240 |
-| `syn_p5550_fetch_tags` | state | 5 | 207.861 | 73.476 | 0.353× | 17.500 | 28.350 |
-| `syn_p1401_reftable_tombstone_scan` | exact | 5 | 10.532 | 9.960 | 0.946× | 4.970 | 17.610 |
-| `syn_p1400_update_ref_stdin_reftable` | state | 5 | 14.850 | 15.368 | 1.035× | 5.680 | 19.520 |
-| `syn_p1400_packed_delete` | state | 5 | 49.196 | 20.135 | 0.409× | 9.840 | 15.480 |
-| `syn_p5310_bitmap_count_objects` | exact | 5 | 8.119 | 10.519 | 1.296× | 7.260 | 19.350 |
-| `syn_p5313_pack_objects_bitmap` | exact | 5 | 32.222 | 56.189 | 1.744× | 10.420 | 30.890 |
-| `syn_p5315_pack_objects_filter_blob_none` | exact | 5 | 33.723 | 52.639 | 1.561× | 10.490 | 31.060 |
-| `syn_p5314_repack_adf` | state | 5 | 556.195 | 984.262 | 1.770× | 24.710 | 138.710 |
-| `syn_p5302_index_pack_stdin` | state | 5 | 197.416 | 160.129 | 0.811× | 7.250 | 22.990 |
-| `syn_p5601_clone_reference` | state | 5 | 35.720 | 37.466 | 1.049× | 7.370 | 20.420 |
-| `syn_p5600_clone_filter_tree0` | state | 5 | 326.417 | 134.609 | 0.412× | 11.100 | 25.050 |
-| `syn_p9300_fast_export` | output differs | 5 | 186.503 | 493.538 | 2.646× | 17.170 | 18.790 |
-| `syn_p9300_fast_import` | state | 3 | 2,291.771 | 4,439.421 | 1.937× | 15.020 | 24.190 |
-| `syn_p1006_cat_sorted` | exact | 5 | 28.171 | 24.655 | 0.875× | 6.670 | 13.990 |
-| `syn_p1450_repo_structure` | exact | 5 | 135.223 | 165.130 | 1.221× | 20.290 | 20.670 |
-| `syn_p5600_clone_http_no_checkout` | state | 5 | 383.266 | 358.936 | 0.937× | 9.880 | 42.030 |
-| `syn_p5600_clone_http_checkout` | state | 5 | 314.345 | 299.129 | 0.952× | 10.050 | 41.870 |
-| `syn_p5300_count_objects_verbose` | exact | 5 | 4.941 | 7.993 | 1.618× | 5.520 | 13.370 |
-| `syn_p5303_many_packs_cat_file` | exact | 5 | 31.091 | 39.392 | 1.267× | 8.570 | 23.110 |
-| `syn_p5326_midx_bitmap_count` | exact | 5 | 10.781 | 10.652 | 0.988× | 7.620 | 15.890 |
-| `syn_p5326_midx_write_bitmap` | state | 5 | 15.204 | 20.180 | 1.327× | 5.410 | 19.650 |
-| `syn_p5332_multi_pack_reuse` | output differs | 5 | 43.785 | 87.998 | 2.010× | 9.950 | 30.030 |
-| `syn_p1006_alternate_batch` | exact | 5 | 11.989 | 12.721 | 1.061× | 5.520 | 16.750 |
+| `syn_p0001_first_parent_n4000` | exact | 5 | 2.075 | 2.957 | 1.425× | 6.110 | 14.800 |
+| `syn_p1500_date_order_20_n4000` | exact | 5 | 2.490 | 3.598 | 1.445× | 6.450 | 15.750 |
+| `syn_p6100_describe_n4000` | exact | 5 | 2.230 | 3.132 | 1.404× | 6.000 | 16.200 |
+| `syn_p8020_log_path_10_n4000` | exact | 5 | 2.810 | 3.885 | 1.383× | 6.770 | 16.200 |
+| `syn_p8020_last_modified_n4000` | exact | 5 | 2.354 | 3.919 | 1.665× | 6.480 | 16.200 |
+| `syn_p8020_go_two_n4000` | exact | 5 | 2.462 | 3.837 | 1.558× | 6.560 | 16.070 |
+| `syn_p8020_zig_last_n4000` | exact | 5 | 9.390 | 10.502 | 1.118× | 9.130 | 19.070 |
+| `syn_p6010_merge_base_n4000` | exact | 5 | 2.365 | 3.151 | 1.332× | 5.800 | 14.520 |
+| `syn_p0001_first_parent_n8000` | exact | 5 | 2.490 | 3.757 | 1.509× | 6.470 | 15.070 |
+| `syn_p1500_date_order_20_n8000` | exact | 5 | 2.665 | 3.601 | 1.351× | 7.100 | 15.840 |
+| `syn_p6100_describe_n8000` | exact | 5 | 2.151 | 3.835 | 1.783× | 6.770 | 16.420 |
+| `syn_p8020_log_path_10_n8000` | exact | 5 | 2.253 | 3.664 | 1.626× | 7.490 | 16.400 |
+| `syn_p8020_last_modified_n8000` | exact | 5 | 2.076 | 3.261 | 1.571× | 7.180 | 16.450 |
+| `syn_p8020_go_two_n8000` | exact | 5 | 2.439 | 3.729 | 1.529× | 7.190 | 16.090 |
+| `syn_p8020_zig_last_n8000` | exact | 5 | 15.874 | 15.057 | 0.949× | 12.640 | 22.250 |
+| `syn_p6010_merge_base_n8000` | exact | 5 | 1.487 | 2.212 | 1.488× | 6.270 | 14.290 |
+| `syn_p0001_first_parent_n16000` | exact | 5 | 2.478 | 3.294 | 1.329× | 7.070 | 15.110 |
+| `syn_p1500_date_order_20_n16000` | exact | 5 | 2.375 | 3.574 | 1.505× | 8.340 | 15.710 |
+| `syn_p6100_describe_n16000` | exact | 5 | 3.538 | 4.142 | 1.171× | 7.930 | 16.710 |
+| `syn_p8020_log_path_10_n16000` | exact | 5 | 2.437 | 3.930 | 1.613× | 8.850 | 16.930 |
+| `syn_p8020_last_modified_n16000` | exact | 5 | 2.457 | 4.420 | 1.799× | 8.520 | 17.040 |
+| `syn_p8020_go_two_n16000` | exact | 5 | 2.800 | 4.072 | 1.454× | 8.540 | 16.590 |
+| `syn_p8020_zig_last_n16000` | exact | 5 | 30.944 | 32.494 | 1.050× | 19.780 | 28.740 |
+| `syn_p6010_merge_base_n16000` | exact | 5 | 2.215 | 3.119 | 1.408× | 6.840 | 14.510 |
+| `syn_p0002_ls_files_stage` | exact | 5 | 12.079 | 9.626 | 0.797× | 13.290 | 15.240 |
+| `syn_p0005_status` | exact | 5 | 145.387 | 68.687 | 0.472× | 13.610 | 22.660 |
+| `syn_p0005_status_uno` | exact | 5 | 120.192 | 65.847 | 0.548× | 13.720 | 20.860 |
+| `syn_p0004_status_ignorecase` | exact | 5 | 139.949 | 62.441 | 0.446× | 13.690 | 22.600 |
+| `syn_p0100_check_ignore_glob` | exact | 3 | 13,938.081 | 346.428 | 0.025× | 13.350 | 19.980 |
+| `syn_p3010_ls_files_others` | exact | 5 | 44.807 | 21.586 | 0.482× | 13.320 | 17.170 |
+| `syn_p7300_clean_dry_run` | exact | 5 | 42.356 | 61.496 | 1.452× | 13.230 | 19.340 |
+| `syn_p7810_grep_worktree` | exact | 5 | 246.956 | 52.954 | 0.214× | 14.030 | 20.500 |
+| `syn_p7821_grep_fixed` | exact | 5 | 292.161 | 73.778 | 0.253× | 14.130 | 20.430 |
+| `syn_p7820_grep_ere` | exact | 5 | 295.279 | 53.386 | 0.181× | 13.700 | 21.650 |
+| `syn_p7822_grep_perl` | exact | 5 | 178.845 | 45.454 | 0.254× | 14.070 | 21.720 |
+| `syn_p7820_mac_ere` | exact | 5 | 114.747 | 38.192 | 0.333× | 13.710 | 19.990 |
+| `syn_p4001_diff_no_index` | exact | 5 | 13.424 | 8.318 | 0.620× | 4.880 | 14.090 |
+| `syn_p0007_add_narrow` | state | 5 | 52.232 | 58.491 | 1.120× | 13.380 | 22.580 |
+| `syn_p0007_apply_index` | state | 5 | 15.117 | 14.189 | 0.939× | 13.570 | 24.790 |
+| `syn_p0090_write_tree` | state | 5 | 18.024 | 18.747 | 1.040× | 13.340 | 24.890 |
+| `syn_p0006_checkout_switch` | state | 5 | 644.925 | 729.649 | 1.131× | 20.080 | 111.200 |
+| `syn_p7102_reset_hard` | state | 5 | 690.785 | 529.514 | 0.767× | 19.960 | 100.510 |
+| `syn_p3400_rebase_linear` | state | 3 | 923.792 | 292.968 | 0.317× | 23.990 | 60.170 |
+| `syn_p0008_odb_fsync_add` | state | 5 | 60.430 | 70.840 | 1.172× | 13.380 | 23.980 |
+| `syn_p1400_reflog_raw` | exact | 5 | 2.558 | 3.629 | 1.419× | 5.370 | 13.820 |
+| `syn_p7300_clean_ignored_target` | exact | 5 | 41.295 | 58.480 | 1.416× | 13.290 | 19.340 |
+| `syn_p0002_ls_files` | exact | 5 | 7.281 | 7.877 | 1.082× | 13.290 | 14.900 |
+| `syn_p0090_write_tree_cold` | state | 5 | 32.262 | 31.370 | 0.972× | 12.390 | 38.980 |
+| `syn_p0005_status_ignored_dirs` | exact | 5 | 187.846 | 71.896 | 0.383× | 17.380 | 22.640 |
+| `syn_p0006_vscode_attributes_checkout` | state | 5 | 768.769 | 559.960 | 0.728× | 17.150 | 85.740 |
+| `syn_p7810_grep_bre_alternation` | exact | 5 | 196.041 | 42.363 | 0.216× | 13.670 | 20.960 |
+| `syn_p4200_log_bre_alternation` | exact | 5 | 2.493 | 3.619 | 1.452× | 6.710 | 16.340 |
+| `syn_p5413_push_one_file` | state | 5 | 52.964 | 31.014 | 0.586× | 10.860 | 17.950 |
+| `syn_p0002_status_flat_10k` | exact | 5 | 40.656 | 26.322 | 0.647× | 7.000 | 16.900 |
+| `syn_p3400_mega_renames` | state | 5 | 107.146 | 78.639 | 0.734× | 9.670 | 30.000 |
+| `syn_p2000_set_sparse_index` | state | 5 | 296.551 | 253.420 | 0.855× | 19.120 | 37.780 |
+| `syn_p2000_set_non_cone` | state | 5 | 322.555 | 177.869 | 0.551× | 10.710 | 38.160 |
+| `syn_p2000_sparse_status_n10000` | exact | 5 | 5.423 | 4.778 | 0.881× | 5.820 | 15.280 |
+| `syn_p2000_sparse_diff_n10000` | exact | 5 | 3.173 | 3.788 | 1.194× | 4.960 | 13.280 |
+| `syn_p2000_sparse_status_n20000` | exact | 5 | 9.695 | 5.675 | 0.585× | 6.500 | 15.150 |
+| `syn_p2000_sparse_diff_n20000` | exact | 5 | 3.252 | 4.002 | 1.231× | 4.950 | 12.960 |
+| `syn_p2000_sparse_status_n40000` | exact | 5 | 14.193 | 4.927 | 0.347× | 7.480 | 15.210 |
+| `syn_p2000_sparse_diff_n40000` | exact | 5 | 3.303 | 4.253 | 1.288× | 5.090 | 13.210 |
+| `syn_p9210_scalar_reconfigure` | state differs | 5 | 5.706 | 3.994 | 0.700× | 2.810 | 11.970 |
+| `syn_p6300_count_files` | exact | 5 | 2.293 | 3.168 | 1.382× | 4.910 | 14.150 |
+| `syn_p1400_contention_files` | state | 5 | 183.023 | 208.677 | 1.140× | 12.400 | 16.160 |
+| `syn_p6300_count_reftable` | exact | 5 | 3.257 | 4.258 | 1.307× | 4.740 | 14.400 |
+| `syn_p1400_contention_reftable` | skipped | 1 | 324.888 | 391.929 | — | 12.520 | 29.680 |
+| `syn_p0001_reftable_rev_list_all_count` | exact | 5 | 8.972 | 7.362 | 0.821× | 7.850 | 16.320 |
+| `syn_p1400_reftable_batch` | state | 5 | 8.115 | 11.147 | 1.374× | 6.790 | 19.450 |
+| `syn_p1400_reftable_delete` | state | 5 | 3.592 | 5.198 | 1.447× | 4.610 | 15.600 |
+| `syn_p6300_for_each_ref_all` | exact | 5 | 19.531 | 15.378 | 0.787× | 5.720 | 20.330 |
+| `syn_p6300_for_each_ref_prefix` | exact | 5 | 7.196 | 8.123 | 1.129× | 5.040 | 15.480 |
+| `syn_p1501_rev_parse_ref` | exact | 5 | 3.976 | 4.417 | 1.111× | 4.640 | 13.900 |
+| `syn_p1400_update_ref_stdin_files` | state | 5 | 10.701 | 15.667 | 1.464× | 6.190 | 17.460 |
+| `syn_p5413_connectivity_push` | state | 5 | 86.801 | 37.969 | 0.437× | 13.700 | 28.030 |
+| `syn_p5552_push_hidden_refs` | state | 5 | 75.975 | 37.249 | 0.490× | 12.580 | 27.760 |
+| `syn_p5516_push_delete_refspecs` | state | 5 | 780.341 | 45.930 | 0.059× | 12.810 | 29.870 |
+| `syn_p5550_fetch_tags` | state | 5 | 75.422 | 27.954 | 0.371× | 17.560 | 25.710 |
+| `syn_p1401_reftable_tombstone_scan` | exact | 5 | 4.215 | 3.815 | 0.905× | 4.910 | 14.780 |
+| `syn_p1400_update_ref_stdin_reftable` | state | 5 | 3.900 | 5.543 | 1.421× | 5.800 | 17.420 |
+| `syn_p1400_packed_delete` | state | 5 | 20.792 | 7.235 | 0.348× | 9.880 | 14.320 |
+| `syn_p5310_bitmap_count_objects` | exact | 5 | 5.838 | 8.162 | 1.398× | 7.340 | 18.220 |
+| `syn_p5313_pack_objects_bitmap` | exact | 5 | 17.717 | 23.124 | 1.305× | 10.510 | 25.250 |
+| `syn_p5315_pack_objects_filter_blob_none` | exact | 5 | 19.046 | 19.956 | 1.048× | 10.580 | 24.750 |
+| `syn_p5314_repack_adf` | state | 5 | 235.414 | 211.652 | 0.899× | 24.640 | 88.030 |
+| `syn_p5302_index_pack_stdin` | state | 5 | 93.078 | 87.852 | 0.944× | 7.200 | 21.080 |
+| `syn_p5601_clone_reference` | state | 5 | 12.488 | 16.343 | 1.309× | 7.370 | 18.960 |
+| `syn_p5600_clone_filter_tree0` | state | 5 | 135.324 | 40.191 | 0.297× | 11.040 | 23.540 |
+| `syn_p9300_fast_export` | output differs | 5 | 91.828 | 79.467 | 0.865× | 17.260 | 44.480 |
+| `syn_p9300_fast_import` | state | 3 | 1,100.884 | 184.416 | 0.168× | 15.190 | 32.590 |
+| `syn_p1006_cat_sorted` | exact | 5 | 8.479 | 6.406 | 0.756× | 6.730 | 11.880 |
+| `syn_p1450_repo_structure` | exact | 5 | 66.604 | 79.025 | 1.186× | 20.380 | 18.760 |
+| `syn_p5600_clone_http_no_checkout` | state | 5 | 176.121 | 173.784 | 0.987× | 10.020 | 41.090 |
+| `syn_p5600_clone_http_checkout` | state | 5 | 178.685 | 244.173 | 1.366× | 10.060 | 40.350 |
+| `syn_p5300_count_objects_verbose` | exact | 5 | 2.837 | 3.051 | 1.075× | 5.470 | 11.280 |
+| `syn_p5303_many_packs_cat_file` | exact | 5 | 11.942 | 11.614 | 0.973× | 8.630 | 19.780 |
+| `syn_p5326_midx_bitmap_count` | exact | 5 | 4.473 | 5.293 | 1.183× | 7.620 | 15.030 |
+| `syn_p5326_midx_write_bitmap` | state | 5 | 7.443 | 6.447 | 0.866× | 5.520 | 17.880 |
+| `syn_p5332_multi_pack_reuse` | output differs | 5 | 18.816 | 20.206 | 1.074× | 10.050 | 27.500 |
+| `syn_p1006_alternate_batch` | exact | 5 | 2.655 | 3.224 | 1.214× | 5.500 | 14.460 |
 
 ### Reproduction
 

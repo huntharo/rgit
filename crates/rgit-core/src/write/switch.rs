@@ -403,6 +403,15 @@ impl LocalRepository {
         if old_root == new_root {
             return Ok(diff);
         }
+        let policy = crate::bomb_guard::BombGuardPolicy::from_store(&self.store)?;
+        let mut guard = crate::bomb_guard::DagTracker::new(policy, "checkout");
+        let effective_limit = match policy.entry_cap() {
+            Some(cap) => usize::try_from(cap).unwrap_or(usize::MAX),
+            None => usize::MAX,
+        };
+        let old_root_id = crate::ObjectId::from(old_root);
+        let new_root_id = crate::ObjectId::from(new_root);
+        let hash = self.hash();
         let mut sync = BTreeSet::new();
         type DiffFrame = (Vec<u8>, Option<Oid>, Option<Oid>, usize);
         let mut queue: VecDeque<DiffFrame> =
@@ -486,10 +495,45 @@ impl LocalRepository {
                                 continue;
                             }
                             count += 1;
+                            guard.charge_entries(1)?;
                             let path = join(&prefix, old_e.name);
                             path_bytes = path_bytes.saturating_add(path.len());
-                            if count > TREE_ENTRY_LIMIT || path_bytes > INDEX_LIMIT {
+                            if count > effective_limit || path_bytes > INDEX_LIMIT {
                                 return Err(WorkflowError::Limit("checkout tree").into());
+                            }
+                            if old_e.mode == TreeMode::Tree {
+                                guard.on_tree_edge(
+                                    old_root_id,
+                                    old_e.oid.into(),
+                                    hash,
+                                    false,
+                                    &mut |oid| {
+                                        let obj = reader.read(oid.oid()).map_err(boxed)?;
+                                        if obj.kind != ObjectKind::Tree {
+                                            return Err(
+                                                WorkflowError::Malformed("tree type").into()
+                                            );
+                                        }
+                                        Ok(obj.data)
+                                    },
+                                )?;
+                            }
+                            if new_e.mode == TreeMode::Tree {
+                                guard.on_tree_edge(
+                                    new_root_id,
+                                    new_e.oid.into(),
+                                    hash,
+                                    false,
+                                    &mut |oid| {
+                                        let obj = reader.read(oid.oid()).map_err(boxed)?;
+                                        if obj.kind != ObjectKind::Tree {
+                                            return Err(
+                                                WorkflowError::Malformed("tree type").into()
+                                            );
+                                        }
+                                        Ok(obj.data)
+                                    },
+                                )?;
                             }
                             match (old_e.mode, new_e.mode) {
                                 (TreeMode::Tree, TreeMode::Tree) => {
@@ -557,12 +601,28 @@ impl LocalRepository {
                             let old_e = &old_entries[i];
                             i += 1;
                             count += 1;
+                            guard.charge_entries(1)?;
                             let path = join(&prefix, old_e.name);
                             path_bytes = path_bytes.saturating_add(path.len());
-                            if count > TREE_ENTRY_LIMIT || path_bytes > INDEX_LIMIT {
+                            if count > effective_limit || path_bytes > INDEX_LIMIT {
                                 return Err(WorkflowError::Limit("checkout tree").into());
                             }
                             if old_e.mode == TreeMode::Tree {
+                                guard.on_tree_edge(
+                                    old_root_id,
+                                    old_e.oid.into(),
+                                    hash,
+                                    false,
+                                    &mut |oid| {
+                                        let obj = reader.read(oid.oid()).map_err(boxed)?;
+                                        if obj.kind != ObjectKind::Tree {
+                                            return Err(
+                                                WorkflowError::Malformed("tree type").into()
+                                            );
+                                        }
+                                        Ok(obj.data)
+                                    },
+                                )?;
                                 queue.push_back((path, Some(old_e.oid), None, depth + 1));
                             } else {
                                 diff.changed.insert(
@@ -581,12 +641,28 @@ impl LocalRepository {
                             let new_e = &new_entries[j];
                             j += 1;
                             count += 1;
+                            guard.charge_entries(1)?;
                             let path = join(&prefix, new_e.name);
                             path_bytes = path_bytes.saturating_add(path.len());
-                            if count > TREE_ENTRY_LIMIT || path_bytes > INDEX_LIMIT {
+                            if count > effective_limit || path_bytes > INDEX_LIMIT {
                                 return Err(WorkflowError::Limit("checkout tree").into());
                             }
                             if new_e.mode == TreeMode::Tree {
+                                guard.on_tree_edge(
+                                    new_root_id,
+                                    new_e.oid.into(),
+                                    hash,
+                                    false,
+                                    &mut |oid| {
+                                        let obj = reader.read(oid.oid()).map_err(boxed)?;
+                                        if obj.kind != ObjectKind::Tree {
+                                            return Err(
+                                                WorkflowError::Malformed("tree type").into()
+                                            );
+                                        }
+                                        Ok(obj.data)
+                                    },
+                                )?;
                                 queue.push_back((path, None, Some(new_e.oid), depth + 1));
                             } else {
                                 diff.changed.insert(
@@ -667,6 +743,17 @@ impl LocalRepository {
         if fresh {
             return self.walk_clone_tree_with_limits(reader, root, entry_limit, path_byte_limit);
         }
+        let policy = crate::bomb_guard::BombGuardPolicy::from_store(&self.store)?;
+        let mut guard = crate::bomb_guard::DagTracker::new(policy, "checkout");
+        let entry_limit = match policy.entry_cap() {
+            Some(cap) if entry_limit == TREE_ENTRY_LIMIT => {
+                usize::try_from(cap).unwrap_or(usize::MAX)
+            }
+            None if entry_limit == TREE_ENTRY_LIMIT => usize::MAX,
+            _ => entry_limit,
+        };
+        let root_id = crate::ObjectId::from(root);
+        let hash = self.hash();
         let mut directories = Vec::new();
         let mut leaves = Vec::new();
         // Names that did not come from `previous`.
@@ -704,6 +791,7 @@ impl LocalRepository {
                     {
                         if !name.is_empty() {
                             count += 1;
+                            guard.charge_entries(1)?;
                             path_bytes = path_bytes.saturating_add(name.len());
                             if count > entry_limit || path_bytes > path_byte_limit {
                                 return Err(WorkflowError::Limit("checkout tree").into());
@@ -717,6 +805,7 @@ impl LocalRepository {
                         .take_while(|(name, _)| name.starts_with(&start))
                     {
                         count += 1;
+                        guard.charge_entries(1)?;
                         path_bytes = path_bytes.saturating_add(name.len());
                         if count > entry_limit || path_bytes > path_byte_limit {
                             return Err(WorkflowError::Limit("checkout tree").into());
@@ -753,8 +842,9 @@ impl LocalRepository {
                     if object.kind != ObjectKind::Tree {
                         return Err(WorkflowError::Malformed("tree type").into());
                     }
-                    for entry in crate::inspection::decode_tree(&object.data, self.hash())? {
+                    for entry in crate::inspection::decode_tree(&object.data, hash)? {
                         count += 1;
+                        guard.charge_entries(1)?;
                         let path = join(&prefix, entry.name);
                         path_bytes = path_bytes.saturating_add(path.len());
                         if count > entry_limit || path_bytes > path_byte_limit {
@@ -762,6 +852,22 @@ impl LocalRepository {
                         }
                         let mode = match entry.mode {
                             TreeMode::Tree => {
+                                guard.on_tree_edge(
+                                    root_id,
+                                    entry.oid.into(),
+                                    hash,
+                                    true,
+                                    &mut |id| {
+                                        let obj = reader.read(id.oid()).map_err(boxed)?;
+                                        if obj.kind != ObjectKind::Tree {
+                                            return Err(
+                                                WorkflowError::Malformed("tree type").into()
+                                            );
+                                        }
+                                        Ok(obj.data)
+                                    },
+                                )?;
+                                crate::bomb_guard::try_reserve_entries(&mut next, 1, "checkout")?;
                                 next.push((path, entry.oid));
                                 continue;
                             }
@@ -775,8 +881,10 @@ impl LocalRepository {
                             oid: entry.oid,
                         };
                         if previous.is_none_or(|old| !old.leaves.contains_key(&path)) {
+                            crate::bomb_guard::try_reserve_entries(&mut added, 1, "checkout")?;
                             added.push(path.clone());
                         }
+                        crate::bomb_guard::try_reserve_entries(&mut leaves, 1, "checkout")?;
                         leaves.push((path, leaf));
                     }
                     directories.push((prefix, oid));
@@ -806,6 +914,17 @@ impl LocalRepository {
         entry_limit: usize,
         path_byte_limit: usize,
     ) -> Result<TreeSnapshot, Error> {
+        let policy = crate::bomb_guard::BombGuardPolicy::from_store(&self.store)?;
+        let mut guard = crate::bomb_guard::DagTracker::new(policy, "clone");
+        let entry_limit = match policy.entry_cap() {
+            Some(cap) if entry_limit == TREE_ENTRY_LIMIT => {
+                usize::try_from(cap).unwrap_or(usize::MAX)
+            }
+            None if entry_limit == TREE_ENTRY_LIMIT => usize::MAX,
+            _ => entry_limit,
+        };
+        let root_id = crate::ObjectId::from(root);
+        let hash = self.hash();
         let mut leaves = BTreeMap::new();
         let mut sync = BTreeSet::new();
         let mut pending = vec![(Vec::new(), root, 0)];
@@ -822,8 +941,9 @@ impl LocalRepository {
             if object.kind != ObjectKind::Tree {
                 return Err(WorkflowError::Malformed("tree type").into());
             }
-            for entry in crate::inspection::decode_tree(&object.data, self.hash())? {
+            for entry in crate::inspection::decode_tree(&object.data, hash)? {
                 count += 1;
+                guard.charge_entries(1)?;
                 let path = join(&prefix, entry.name);
                 path_bytes = path_bytes.saturating_add(path.len());
                 if count > entry_limit || path_bytes > path_byte_limit {
@@ -831,6 +951,14 @@ impl LocalRepository {
                 }
                 let mode = match entry.mode {
                     TreeMode::Tree => {
+                        guard.on_tree_edge(root_id, entry.oid.into(), hash, true, &mut |id| {
+                            let obj = reader.read(id.oid()).map_err(boxed)?;
+                            if obj.kind != ObjectKind::Tree {
+                                return Err(WorkflowError::Malformed("tree type").into());
+                            }
+                            Ok(obj.data)
+                        })?;
+                        crate::bomb_guard::try_reserve_entries(&mut pending, 1, "clone")?;
                         pending.push((path, entry.oid, depth + 1));
                         continue;
                     }
@@ -895,6 +1023,28 @@ impl LocalRepository {
         let breaks =
             validate_checkout_names(self, target.keys().map(Vec::as_slice), Some(&target))?;
         let wt = self.workdir()?;
+        let guard_policy = crate::bomb_guard::BombGuardPolicy::from_store(&self.store)?;
+        let available_space = if guard_policy.enforces_free_space() {
+            wt.available_space()?
+        } else {
+            None
+        };
+        crate::bomb_guard::preflight_odb_write_bytes(
+            guard_policy,
+            "clone",
+            target
+                .values()
+                .filter(|leaf| leaf.mode != 0o160000)
+                .map(|leaf| leaf.oid),
+            &HashMap::new(),
+            &mut reader,
+            available_space,
+        )?;
+        let shared_budget = Arc::new(crate::bomb_guard::LiveWriteBudget::new(
+            guard_policy,
+            "clone",
+            available_space,
+        ));
         let head = self.head()?;
         let snapshot = IndexSnapshot::read(&self.git)?;
         if snapshot.bytes().is_some() {
@@ -956,7 +1106,7 @@ impl LocalRepository {
                     }
                 }
             }
-            let plan = Checkout::plan(
+            let plan = Checkout::plan_with_budget(
                 self,
                 Some(wt),
                 &empty,
@@ -968,6 +1118,7 @@ impl LocalRepository {
                 images,
                 true,
                 CheckoutMode::FreshClone,
+                Some(Arc::clone(&shared_budget)),
             )?;
             lock.confirm_ownership()?;
             plan.create_batch(wt, donors.as_ref())?;
@@ -1890,6 +2041,10 @@ pub(super) struct Checkout {
     stamps: bool,
     trust_mode: bool,
     filter_attributes: bool,
+    guard_policy: crate::bomb_guard::BombGuardPolicy,
+    projected_bytes: u64,
+    available_space_checked: bool,
+    live_budget: Arc<crate::bomb_guard::LiveWriteBudget>,
 }
 
 pub(super) trait BlobSource {
@@ -2553,6 +2708,37 @@ impl Checkout {
         convert: bool,
         mode: CheckoutMode,
     ) -> Result<Self, Error> {
+        Self::plan_with_budget(
+            repo,
+            wt,
+            source,
+            target,
+            paths,
+            require_clean,
+            objects,
+            before_recovery,
+            images,
+            convert,
+            mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_with_budget(
+        repo: &LocalRepository,
+        wt: Option<&Anchor>,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        require_clean: bool,
+        objects: CheckoutObjects<'_>,
+        before_recovery: Option<&Tree>,
+        images: Images,
+        convert: bool,
+        mode: CheckoutMode,
+        shared_budget: Option<Arc<crate::bomb_guard::LiveWriteBudget>>,
+    ) -> Result<Self, Error> {
         // A gitlink identifies a foreign commit. Its directory belongs to
         // the child checkout and must never enter the blob or removal plans.
         let mut gitlinks = BTreeMap::new();
@@ -2619,6 +2805,20 @@ impl Checkout {
         if convert && !paths.is_empty() {
             check_attribute_config(repo)?;
         }
+        let guard_policy = crate::bomb_guard::BombGuardPolicy::from_store(&repo.store)?;
+        let available_space =
+            if mode != CheckoutMode::FreshClone && guard_policy.enforces_free_space() {
+                wt.map(Anchor::available_space).transpose()?.flatten()
+            } else {
+                None
+            };
+        let live_budget = shared_budget.unwrap_or_else(|| {
+            Arc::new(crate::bomb_guard::LiveWriteBudget::new(
+                guard_policy,
+                "checkout",
+                available_space,
+            ))
+        });
         let mut plan = Self {
             invocation: None,
             db: db.checkout_reader(),
@@ -2641,6 +2841,10 @@ impl Checkout {
                 .boolean(b"core", b"filemode")
                 .map_err(boxed)?
                 .unwrap_or(!cfg!(windows)),
+            guard_policy,
+            projected_bytes: 0,
+            available_space_checked: mode == CheckoutMode::FreshClone || available_space.is_some(),
+            live_budget,
         };
         if cfg!(windows)
             && repo.store.settings().symlinks
@@ -2763,6 +2967,22 @@ impl Checkout {
             BTreeSet::new()
         };
         let mut reader = ReadSession::new(db);
+        if mode != CheckoutMode::FreshClone && !plan.write.is_empty() {
+            let mut known_sizes = HashMap::new();
+            for change in plan.write.values() {
+                if let Some(cached) = plan.images.cached(change.leaf.oid) {
+                    known_sizes.insert(crate::ObjectId::from(change.leaf.oid), cached.len() as u64);
+                }
+            }
+            plan.projected_bytes = crate::bomb_guard::preflight_odb_write_bytes(
+                plan.guard_policy,
+                "checkout",
+                plan.write.values().map(|change| change.leaf.oid),
+                &known_sizes,
+                &mut reader,
+                available_space,
+            )?;
+        }
         let mut sync = BTreeSet::new();
         // Keep the in-memory blob cache tightly bounded so large distant
         // checkouts stream directly from the packfile instead of retaining
@@ -3010,6 +3230,29 @@ impl Checkout {
                     return Err(WorkflowError::ChangedPath(path).into());
                 }
             }
+        }
+        // Re-validate final post-conversion/post-smudge output sizes before
+        // returning the plan so no worktree removal or creation begins if CRLF,
+        // encoding, ident, or filter expansion pushed the checkout over budget.
+        if mode != CheckoutMode::FreshClone && !plan.write.is_empty() {
+            let mut final_bytes: u64 = 0;
+            let mut final_saturated = false;
+            for change in plan.write.values() {
+                let (next, ov) = final_bytes.overflowing_add(change.len());
+                if ov {
+                    final_bytes = u64::MAX;
+                    final_saturated = true;
+                } else {
+                    final_bytes = next;
+                }
+            }
+            plan.projected_bytes = final_bytes;
+            plan.guard_policy.check_write_budget(
+                "checkout",
+                final_bytes,
+                final_saturated,
+                available_space,
+            )?;
         }
         drop(reader);
         repo.sync_checkout_objects(sync)?;
@@ -3857,6 +4100,17 @@ impl Checkout {
     /// Publish the planned worktree changes. `donors` lets regular files be
     /// materialized as verified copy-on-write clones (decision 0011).
     pub(super) fn apply(&self, wt: &Anchor, donors: Option<&Donors>) -> Result<(), Error> {
+        if !self.available_space_checked
+            && self.projected_bytes > 0
+            && self.guard_policy.enforces_free_space()
+        {
+            self.guard_policy.check_write_budget(
+                "checkout",
+                self.projected_bytes,
+                false,
+                wt.available_space()?,
+            )?;
+        }
         self.confirm(wt)?;
         self.apply_confirmed(wt, donors)
     }
@@ -4111,25 +4365,70 @@ impl Checkout {
         scratch: &mut Vec<u8>,
     ) -> Result<(), Error> {
         if !change.deferred {
+            self.live_budget.charge(change.data.len() as u64)?;
             file.write_all(&change.data)?;
         } else if let Some(id) = change.image_id(&self.images) {
             if let Some(data) = self.images.cached(id) {
+                self.live_budget.charge(data.len() as u64)?;
                 file.write_all(data)?;
             } else {
-                file.write_all(&self.images.read(id)?)?;
+                let data = self.images.read(id)?;
+                self.live_budget.charge(data.len() as u64)?;
+                file.write_all(&data)?;
             }
         } else if change.len() <= 256 * 1024 {
             scratch.clear();
             reader
                 .checkout_blob(change.leaf.oid, scratch)
                 .map_err(boxed)?;
+            self.live_budget.charge(scratch.len() as u64)?;
             file.write_all(scratch)?;
         } else {
-            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-            reader
-                .checkout_blob(change.leaf.oid, &mut writer)
-                .map_err(boxed)?;
-            writer.flush()?;
+            struct BudgetedFile<'a> {
+                file: &'a mut File,
+                budget: &'a crate::bomb_guard::LiveWriteBudget,
+                refused: Option<Error>,
+            }
+            impl Write for BudgetedFile<'_> {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    let req = buf.len() as u64;
+                    if let Err(err) = self.budget.charge(req) {
+                        self.refused = Some(err);
+                        return Err(std::io::Error::other("bomb guard write limit exceeded"));
+                    }
+                    match self.file.write(buf) {
+                        Ok(written) => {
+                            self.budget.refund(req.saturating_sub(written as u64));
+                            Ok(written)
+                        }
+                        Err(err) => {
+                            self.budget.refund(req);
+                            Err(err)
+                        }
+                    }
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    self.file.flush()
+                }
+            }
+            let mut budgeted = BudgetedFile {
+                file,
+                budget: &self.live_budget,
+                refused: None,
+            };
+            let result = {
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut budgeted);
+                let res = reader.checkout_blob(change.leaf.oid, &mut writer);
+                if res.is_ok() {
+                    writer.flush().map_err(crate::store::Error::from)
+                } else {
+                    res.map(|_| ())
+                }
+            };
+            if let Some(err) = budgeted.refused {
+                return Err(err);
+            }
+            result.map_err(boxed)?;
         }
         Ok(())
     }
@@ -4351,7 +4650,16 @@ impl Checkout {
                 }
                 if change.is_symlink() {
                     self.confirm_leaf(path, parent, leaf)?;
-                    let (_, meta) = publish_file(parent, leaf, change, expected, None, None, None)?;
+                    let (_, meta) = publish_file(
+                        parent,
+                        leaf,
+                        change,
+                        expected,
+                        None,
+                        None,
+                        None,
+                        Some(&self.live_budget),
+                    )?;
                     if self.stamps
                         && let Some(meta) = meta
                     {
@@ -4439,8 +4747,16 @@ impl Checkout {
                 }
                 if change.is_symlink() {
                     self.confirm_leaf(path, &parent, leaf)?;
-                    let (_, meta) =
-                        publish_file(&parent, leaf, change, expected, None, None, None)?;
+                    let (_, meta) = publish_file(
+                        &parent,
+                        leaf,
+                        change,
+                        expected,
+                        None,
+                        None,
+                        None,
+                        Some(&self.live_budget),
+                    )?;
                     self.record_installed(path, meta);
                     continue;
                 }
@@ -4600,6 +4916,7 @@ impl Checkout {
                 stream,
                 donors.map(|d| (d, path.as_slice())),
                 None,
+                Some(&self.live_budget),
             )?;
             self.record_installed(path, meta);
             if let Some(donor) = donor
@@ -5246,6 +5563,7 @@ pub(super) fn replace_regular(
         None,
         None,
         Some(previous),
+        None,
     )
     .map(drop)
 }
@@ -5444,6 +5762,7 @@ fn checkout_validates_a_tree_batch_before_reading_more_siblings() -> Result<(), 
 
 /// Publish one leaf through a private temporary entry; return the verified
 /// donor only after successful publication.
+#[allow(clippy::too_many_arguments)]
 fn publish_file(
     parent: &Anchor,
     leaf: &[u8],
@@ -5452,14 +5771,25 @@ fn publish_file(
     stream: Option<&mut ReadSession<&ObjectDatabase>>,
     clone: Option<(&Donors, &[u8])>,
     previous: Option<&[u8]>,
+    live_budget: Option<&crate::bomb_guard::LiveWriteBudget>,
 ) -> Result<(Option<DonorFile>, Option<Meta>), Error> {
     let temp = format!(".rgit-checkout-{}", unique_suffix());
     let temp = temp.as_bytes();
     let cloned = if change.is_symlink() {
+        if let Some(budget) = live_budget {
+            budget.charge(change.data.len() as u64)?;
+        }
         parent.symlink(&change.data, temp)?;
         None
     } else {
-        write_file(parent, temp, change, clone, Publication::Temporary(stream))?
+        write_file(
+            parent,
+            temp,
+            change,
+            clone,
+            Publication::Temporary(stream),
+            live_budget,
+        )?
     };
     let result = (|| {
         require_identity(parent, leaf, expected)?;
@@ -5502,11 +5832,15 @@ fn write_file(
     change: &Change,
     clone: Option<(&Donors, &[u8])>,
     publication: Publication<'_, '_>,
+    live_budget: Option<&crate::bomb_guard::LiveWriteBudget>,
 ) -> Result<Option<DonorFile>, Error> {
     if let Some((donors, path)) = clone
         && let Some(donor) =
             donors.materialize(parent, name, path, change.leaf, &change.data, true)?
     {
+        if let Some(budget) = live_budget {
+            budget.charge(change.data.len() as u64)?;
+        }
         return Ok(Some(donor));
     }
     let mode = if change.leaf.mode == 0o100755 {
@@ -5517,10 +5851,53 @@ fn write_file(
     let mut file = parent.create_new(name, mode)?;
     let result = (|| {
         if let Publication::Temporary(Some(reader)) = publication {
-            reader
-                .checkout_blob(change.leaf.oid, &mut file)
-                .map_err(boxed)?;
+            if let Some(budget) = live_budget {
+                struct BudgetedStream<'a> {
+                    file: &'a mut File,
+                    budget: &'a crate::bomb_guard::LiveWriteBudget,
+                    refused: Option<Error>,
+                }
+                impl Write for BudgetedStream<'_> {
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        let req = buf.len() as u64;
+                        if let Err(err) = self.budget.charge(req) {
+                            self.refused = Some(err);
+                            return Err(std::io::Error::other("bomb guard write limit exceeded"));
+                        }
+                        match self.file.write(buf) {
+                            Ok(written) => {
+                                self.budget.refund(req.saturating_sub(written as u64));
+                                Ok(written)
+                            }
+                            Err(err) => {
+                                self.budget.refund(req);
+                                Err(err)
+                            }
+                        }
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        self.file.flush()
+                    }
+                }
+                let mut budgeted = BudgetedStream {
+                    file: &mut file,
+                    budget,
+                    refused: None,
+                };
+                let res = reader.checkout_blob(change.leaf.oid, &mut budgeted);
+                if let Some(err) = budgeted.refused {
+                    return Err(err);
+                }
+                res.map_err(boxed)?;
+            } else {
+                reader
+                    .checkout_blob(change.leaf.oid, &mut file)
+                    .map_err(boxed)?;
+            }
         } else {
+            if let Some(budget) = live_budget {
+                budget.charge(change.data.len() as u64)?;
+            }
             file.write_all(&change.data)?;
         }
         crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Worktree)
@@ -5834,6 +6211,14 @@ fn checkout_observations_share_ancestors_within_each_barrier() -> Result<(), Err
             installed: std::sync::Mutex::default(),
             #[cfg(unix)]
             stamps: true,
+            guard_policy: crate::bomb_guard::BombGuardPolicy::default(),
+            projected_bytes: 0,
+            available_space_checked: true,
+            live_budget: Arc::new(crate::bomb_guard::LiveWriteBudget::new(
+                crate::bomb_guard::BombGuardPolicy::default(),
+                "checkout",
+                None,
+            )),
         };
         let (result, io) = crate::fsx::measure_io(|| {
             plan.observe(&root, &Tree::new(), true, None, false)?;
@@ -5889,6 +6274,14 @@ mod directory_replacement_tests {
             installed: std::sync::Mutex::default(),
             #[cfg(unix)]
             stamps: true,
+            guard_policy: crate::bomb_guard::BombGuardPolicy::default(),
+            projected_bytes: 0,
+            available_space_checked: true,
+            live_budget: Arc::new(crate::bomb_guard::LiveWriteBudget::new(
+                crate::bomb_guard::BombGuardPolicy::default(),
+                "checkout",
+                None,
+            )),
         })
     }
 

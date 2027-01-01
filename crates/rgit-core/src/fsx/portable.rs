@@ -366,6 +366,10 @@ impl Dir {
     pub(crate) fn id(&self) -> Result<FileId, Error> {
         Ok(lstat_path(&self.path)?.id)
     }
+
+    pub(crate) fn available_space(&self) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
 }
 
 pub(crate) fn file_id(file: &File) -> Result<FileId, Error> {

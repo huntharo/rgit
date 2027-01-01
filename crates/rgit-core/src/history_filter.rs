@@ -249,6 +249,7 @@ pub(crate) struct TreeChanges {
     memo: PathMemo,
     origins: OriginMemo,
     recent: RecentTrees,
+    bomb_guard: crate::bomb_guard::BombGuardPolicy,
 }
 
 /// Trees read lately, up to a fixed number of bytes. The tree that one commit
@@ -340,7 +341,9 @@ impl TreeChanges {
     pub(crate) fn new(repo: &Repository) -> Result<Self, Error> {
         let mut objects = InspectionObjects::new(repo, &repo.common_anchor()?)?;
         objects.expect_long_walk();
-        Ok(Self::with_reader(objects))
+        let mut changes = Self::with_reader(objects);
+        changes.bomb_guard = crate::bomb_guard::BombGuardPolicy::for_repo(repo)?;
+        Ok(changes)
     }
 
     pub(crate) fn with_reader(objects: InspectionObjects) -> Self {
@@ -350,6 +353,8 @@ impl TreeChanges {
             memo: PathMemo::default(),
             origins: OriginMemo::default(),
             recent: RecentTrees::default(),
+            bomb_guard: crate::bomb_guard::BombGuardPolicy::resolve_without_repo(&[])
+                .unwrap_or_default(),
         }
     }
 
@@ -457,14 +462,16 @@ impl TreeChanges {
         select: impl Fn(&[u8]) -> Result<(bool, bool), Error>,
     ) -> Result<Changes, Error> {
         let hash = after.kind();
+        let mut guard_before = crate::bomb_guard::DagTracker::new(self.bomb_guard, "diff");
+        let mut guard_after = crate::bomb_guard::DagTracker::new(self.bomb_guard, "diff");
         let mut changes = Changes::new();
         let mut pending = vec![(Vec::new(), before, Some(after))];
         let first_row = self.tree_rows;
-        while let Some((prefix, before, after)) = pending.pop() {
-            if before == after {
+        while let Some((prefix, before_id, after_id)) = pending.pop() {
+            if before_id == after_id {
                 continue;
             }
-            let data = [before, after].map(|id| id.map(|id| self.read_tree(id)).transpose());
+            let data = [before_id, after_id].map(|id| id.map(|id| self.read_tree(id)).transpose());
             let [old, new] = data;
             let data = [old?, new?];
             let mut sides = [Vec::new(), Vec::new()];
@@ -474,6 +481,8 @@ impl TreeChanges {
                 }
                 self.tree_rows = self.tree_rows.saturating_add(side.len());
             }
+            let decoded_total = sides[0].len().max(sides[1].len()) as u64;
+            guard_after.charge_entries(decoded_total)?;
             if self.tree_rows - first_row > 16_000_000 {
                 return Err(Error::GraphLimit {
                     resource: "history tree entries",
@@ -547,8 +556,19 @@ impl TreeChanges {
                         .map(|(id, _)| id)
                 });
                 if descend && old != new {
+                    if let (Some(root_b), Some(child_b)) = (before, old) {
+                        guard_before.on_tree_edge(root_b, child_b, hash, false, &mut |oid| {
+                            self.read_tree(oid).map(|rc| (*rc).clone())
+                        })?;
+                    }
+                    if let Some(child_a) = new {
+                        guard_after.on_tree_edge(after, child_a, hash, false, &mut |oid| {
+                            self.read_tree(oid).map(|rc| (*rc).clone())
+                        })?;
+                    }
                     let mut path = path;
                     path.push(b'/');
+                    crate::bomb_guard::try_reserve_entries(&mut pending, 1, "diff")?;
                     pending.push((path, old, new));
                 }
             }
@@ -628,12 +648,14 @@ impl TreeChanges {
     /// also held are not read again.
     fn files(&mut self, root: ObjectId, named: bool) -> Result<Vec<IndexEntry>, Error> {
         const LIMIT: usize = 16_000_000;
+        let mut guard = crate::bomb_guard::DagTracker::new(self.bomb_guard, "history diff");
         let mut last = std::mem::take(&mut self.origins.trees);
         let mut files = Vec::new();
         let mut pending = vec![(Vec::new(), 0o040000, root)];
         let mut seen = 0;
         while let Some((path, mode, id)) = pending.pop() {
             if mode != 0o040000 {
+                crate::bomb_guard::try_reserve_entries(&mut files, 1, "history diff")?;
                 files.push(IndexEntry {
                     path,
                     id,
@@ -668,6 +690,7 @@ impl TreeChanges {
                 }
             };
             seen += rows.len();
+            guard.charge_entries(rows.len() as u64)?;
             if seen > LIMIT {
                 return Err(Error::GraphLimit {
                     resource: "history tree entries",
@@ -675,12 +698,18 @@ impl TreeChanges {
                 });
             }
             for row in rows.iter().rev() {
+                if row.mode == 0o040000 {
+                    guard.on_tree_edge(root, row.id, root.kind(), true, &mut |oid| {
+                        self.read_tree(oid).map(|rc| (*rc).clone())
+                    })?;
+                }
                 let name = if named {
                     let slash: &[u8] = if path.is_empty() { b"" } else { b"/" };
                     [&path, slash, &row.name].concat()
                 } else {
                     Vec::new()
                 };
+                crate::bomb_guard::try_reserve_entries(&mut pending, 1, "history diff")?;
                 pending.push((name, row.mode, row.id));
             }
             self.origins.trees.insert(id, rows);

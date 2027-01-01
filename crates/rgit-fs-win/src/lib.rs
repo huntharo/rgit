@@ -782,3 +782,45 @@ pub fn process_missing(pid: u32) -> bool {
     drop(unsafe { OwnedHandle::from_raw_handle(handle) });
     false
 }
+
+/// Free bytes available to the caller on the volume backing this held directory.
+#[cfg(windows)]
+impl Directory {
+    pub fn available_space(&self) -> io::Result<u64> {
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: `self.file` is an open directory handle and `buf` is writable for `buf.len()` UTF-16 units.
+            let needed = unsafe {
+                GetFinalPathNameByHandleW(
+                    self.file.as_raw_handle(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
+            };
+            if needed == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (needed as usize) < buf.len() {
+                buf.truncate(needed as usize + 1);
+                buf[needed as usize] = 0;
+                break;
+            }
+            buf.resize(needed as usize + 1, 0);
+        }
+        let mut free_bytes_available = 0u64;
+        // SAFETY: `buf` is a NUL-terminated UTF-16 path resolved from the held directory handle and `free_bytes_available` is a writable u64.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                buf.as_ptr(),
+                &mut free_bytes_available,
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(free_bytes_available)
+    }
+}

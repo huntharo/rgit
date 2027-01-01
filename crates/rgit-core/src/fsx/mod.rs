@@ -581,6 +581,11 @@ impl Anchor {
     pub(crate) fn id(&self) -> Result<FileId, Error> {
         self.inner.id()
     }
+
+    /// Available free space (in bytes) on the filesystem backing this anchor.
+    pub(crate) fn available_space(&self) -> Result<Option<u64>, Error> {
+        self.inner.available_space()
+    }
 }
 
 /// Volumes holding data staged by [`FsyncMethod::Batch`] that still owe a

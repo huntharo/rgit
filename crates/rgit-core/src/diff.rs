@@ -828,8 +828,15 @@ impl Repository {
                 old = Vec::new();
                 new = Vec::new();
             } else if paths.is_empty() && self.can_overlap_tree_diff() {
-                let (before, after, staged) =
-                    parallel_tree_diff(&mut walk.objects, left, right, request.relative, hash)?;
+                let bomb_guard = crate::bomb_guard::BombGuardPolicy::for_repo(self)?;
+                let (before, after, staged) = parallel_tree_diff(
+                    &mut walk.objects,
+                    left,
+                    right,
+                    request.relative,
+                    hash,
+                    bomb_guard,
+                )?;
                 let added = staged.iter().any(|(_, code)| *code == b'A');
                 tree_objects = Some(walk.objects);
                 legacy = Some(staged);
@@ -1160,7 +1167,14 @@ impl Repository {
                             objects.expect_long_walk();
                         }
                         let cache = CacheTree::for_index(&view, hash)?;
-                        let result = head_view(&mut objects, root, hash, &view, Some(&cache))?;
+                        let result = head_view(
+                            &mut objects,
+                            root,
+                            hash,
+                            &view,
+                            Some(&cache),
+                            crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                        )?;
                         tree_objects = Some(objects);
                         result
                     }
@@ -2197,11 +2211,12 @@ fn parallel_tree_diff(
     right: ObjectId,
     relative: &[u8],
     hash: crate::store::HashKind,
+    bomb_guard: crate::bomb_guard::BombGuardPolicy,
 ) -> Result<(Vec<IndexEntry>, Vec<IndexEntry>, Vec<(Vec<u8>, u8)>), Error> {
     use rgit_kernel::tree::TreeMode;
     use std::cmp::Ordering;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     const TREE_ROW_LIMIT: usize = 16_000_000;
     const TREE_CACHE_MAX_ENTRIES: usize = 256;
@@ -2255,8 +2270,11 @@ fn parallel_tree_diff(
 
     let diff_dir = |reader: &mut InspectionObjects,
                     tree_cache: &mut TreeBufCache,
+                    guard_before: &mut crate::bomb_guard::DagTracker,
+                    guard_after: &mut crate::bomb_guard::DagTracker,
                     (prefix, before, after): DirPair,
                     tree_rows: &AtomicUsize,
+                    decoded_entries: &AtomicU64,
                     out_before: &mut Vec<IndexEntry>,
                     out_after: &mut Vec<IndexEntry>,
                     out_staged: &mut Vec<(Vec<u8>, u8)>,
@@ -2275,6 +2293,23 @@ fn parallel_tree_diff(
             Some(data) => crate::inspection::decode_tree(data, hash)?,
             None => Vec::new(),
         };
+        let decoded_max = old.len().max(new.len()) as u64;
+        let total_entries = decoded_entries
+            .fetch_add(decoded_max, Relaxed)
+            .saturating_add(decoded_max);
+        if let Some(cap) = bomb_guard.entry_cap()
+            && total_entries > cap
+        {
+            return Err(Error::BombGuard(Box::new(
+                crate::bomb_guard::BombGuardError::new(
+                    "diff",
+                    crate::bomb_guard::BombGuardLimit::LogicalEntries,
+                    cap,
+                    total_entries,
+                    true,
+                ),
+            )));
+        }
         let added_rows = old.len().saturating_add(new.len());
         if tree_rows
             .fetch_add(added_rows, Relaxed)
@@ -2362,6 +2397,16 @@ fn parallel_tree_diff(
                 .filter(|(_, mode)| *mode == TreeMode::Tree)
                 .map(|(id, _)| id);
             if descend && old_dir != new_dir {
+                if let Some(child_b) = old_dir {
+                    guard_before.on_tree_edge(left, child_b, hash, false, &mut |oid| {
+                        tree_cache.read(reader, oid).map(|rc| (*rc).to_vec())
+                    })?;
+                }
+                if let Some(child_a) = new_dir {
+                    guard_after.on_tree_edge(right, child_a, hash, false, &mut |oid| {
+                        tree_cache.read(reader, oid).map(|rc| (*rc).to_vec())
+                    })?;
+                }
                 path.push(b'/');
                 push_dir((path, old_dir, new_dir));
             }
@@ -2370,7 +2415,10 @@ fn parallel_tree_diff(
     };
 
     let tree_rows = AtomicUsize::new(0);
+    let decoded_entries = AtomicU64::new(0);
     let mut main_tree_cache = TreeBufCache::default();
+    let mut main_guard_before = crate::bomb_guard::DagTracker::new(bomb_guard, "diff");
+    let mut main_guard_after = crate::bomb_guard::DagTracker::new(bomb_guard, "diff");
     let mut out_before = Vec::new();
     let mut out_after = Vec::new();
     let mut out_staged = Vec::new();
@@ -2388,8 +2436,11 @@ fn parallel_tree_diff(
         diff_dir(
             objects,
             &mut main_tree_cache,
+            &mut main_guard_before,
+            &mut main_guard_after,
             dir,
             &tree_rows,
+            &decoded_entries,
             &mut out_before,
             &mut out_after,
             &mut out_staged,
@@ -2399,6 +2450,7 @@ fn parallel_tree_diff(
 
     #[cfg(unix)]
     if queue.len() >= 4 {
+        use std::sync::atomic::AtomicBool;
         objects.expect_long_walk();
         objects.prepare_parallel_reads(queue.len().saturating_mul(64).max(4096));
         let lanes = std::thread::available_parallelism()
@@ -2407,33 +2459,48 @@ fn parallel_tree_diff(
         if lanes > 1 {
             let work_items: Vec<DirPair> = queue.into_iter().collect();
             let next_item = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
             let results: Vec<std::sync::Mutex<Option<DiffChunk>>> =
                 (0..lanes).map(|_| std::sync::Mutex::new(None)).collect();
             let worker_count = lanes - 1;
             let io = crate::fsx::current_io_scope();
             let run_lane = |lane: usize, reader: &mut InspectionObjects| -> Result<(), Error> {
                 let mut lane_tree_cache = TreeBufCache::default();
+                let mut lane_guard_before = crate::bomb_guard::DagTracker::new(bomb_guard, "diff");
+                let mut lane_guard_after = crate::bomb_guard::DagTracker::new(bomb_guard, "diff");
                 let mut local_before = Vec::new();
                 let mut local_after = Vec::new();
                 let mut local_staged = Vec::new();
                 let mut stack = Vec::new();
                 loop {
+                    if abort.load(Relaxed) {
+                        break;
+                    }
                     let idx = next_item.fetch_add(1, Relaxed);
                     let Some(item) = work_items.get(idx) else {
                         break;
                     };
                     stack.push(item.clone());
                     while let Some(dir) = stack.pop() {
-                        diff_dir(
+                        if abort.load(Relaxed) {
+                            break;
+                        }
+                        if let Err(err) = diff_dir(
                             reader,
                             &mut lane_tree_cache,
+                            &mut lane_guard_before,
+                            &mut lane_guard_after,
                             dir,
                             &tree_rows,
+                            &decoded_entries,
                             &mut local_before,
                             &mut local_after,
                             &mut local_staged,
                             &mut |child| stack.push(child),
-                        )?;
+                        ) {
+                            abort.store(true, Relaxed);
+                            return Err(err);
+                        }
                     }
                 }
                 *results[lane]
@@ -2513,8 +2580,11 @@ fn parallel_tree_diff(
         diff_dir(
             objects,
             &mut main_tree_cache,
+            &mut main_guard_before,
+            &mut main_guard_after,
             dir,
             &tree_rows,
+            &decoded_entries,
             &mut out_before,
             &mut out_after,
             &mut out_staged,
