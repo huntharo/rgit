@@ -106,6 +106,8 @@ mod wave23_bisect_octopus_describe_log;
 mod wave23_blame_dirstat_rename;
 #[path = "core_suite/wave23_patch_requestpull_mergetree.rs"]
 mod wave23_patch_requestpull_mergetree;
+#[path = "core_suite/wave23_shortlog_refs_pack_floor.rs"]
+mod wave23_shortlog_refs_pack_floor;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;
