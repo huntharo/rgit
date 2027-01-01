@@ -396,14 +396,69 @@ impl PointIndex {
         // rows. Avoid streaming a multi-hundred-MiB name table to check
         // them. Allow four pages per lookup for interpolation misses, and
         // cap random reads even for very large or skewed fanout buckets.
-        let sparse = (count / (4 * (PAGE_BYTES / width))).clamp(64, 2048);
-        if pending.len() <= sparse {
+        let small_sparse = (count / (4 * (PAGE_BYTES / width))).clamp(64, 2048);
+        if pending.len() <= small_sparse {
             for pos in pending {
                 if self.contains(id_at(*pos))? {
                     *pos = u32::MAX;
                 }
             }
             return Ok(());
+        }
+        // When `pending` is still sparse relative to the full OID table (e.g.
+        // 2,500–25,000 commits against a 245 MiB Linux `.idx`), centered
+        // interpolation window probes read O(pending * 4 KiB) instead of
+        // streaming hundreds of MiB of unrelated OIDs.
+        let oid_window_bytes = if count < 1_500_000 { 2048 } else { 4096 };
+        if pending.len().saturating_mul(oid_window_bytes) < count.saturating_mul(width) / 2 {
+            let fanout = self.fanout;
+            #[cfg(unix)]
+            if pending.len() >= 1024 && count >= 524_288 {
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get().min(8))
+                    .min(pending.len() / 256);
+                if workers >= 2 {
+                    let chunk = pending.len().div_ceil(workers);
+                    return std::thread::scope(|scope| {
+                        let mut tasks = Vec::with_capacity(workers);
+                        let id_at = &id_at;
+                        for slice in pending.chunks_mut(chunk) {
+                            let mut file = self.file.try_clone()?;
+                            tasks.push(std::thread::Builder::new().spawn_scoped(
+                                scope,
+                                move || {
+                                    Self::mark_present_windowed_slice(
+                                        &mut file,
+                                        &fanout,
+                                        count,
+                                        width,
+                                        oid_window_bytes,
+                                        slice,
+                                        id_at,
+                                    )?;
+                                    Ok::<_, Error>(super::super::odb::odb_perf_counters())
+                                },
+                            )?);
+                        }
+                        for task in tasks {
+                            let counters = task
+                                .join()
+                                .map_err(|_| Error::Malformed("pack coverage worker failed"))??;
+                            super::super::odb::add_scan_perf(&counters);
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            return Self::mark_present_windowed_slice(
+                &mut self.file,
+                &fanout,
+                count,
+                width,
+                oid_window_bytes,
+                pending,
+                &id_at,
+            );
         }
         // Disjoint fanout ranges share the held index via positional reads.
         // Each requested ID belongs to one range. No worker scans a second
@@ -438,6 +493,173 @@ impl PointIndex {
             });
         }
         Self::mark_rows(&mut self.file, 0..count, width, pending, &id_at)
+    }
+
+    fn mark_present_windowed_slice(
+        file: &mut File,
+        fanout: &[usize; 257],
+        _count: usize,
+        width: usize,
+        oid_window_bytes: usize,
+        pending: &mut [u32],
+        id_at: &impl Fn(u32) -> Oid,
+    ) -> Result<(), Error> {
+        let oid_rows_cap = (oid_window_bytes / width).max(1);
+        let mut oid_buf = vec![0u8; oid_rows_cap * width];
+        let mut oid_start = 0usize;
+        let mut oid_len = 0usize;
+        let mut prev_row = 0usize;
+        let mut prev_bucket = usize::MAX;
+        let mut hint = None;
+
+        for pos in pending.iter_mut() {
+            let id = id_at(*pos);
+            let bytes = id.as_bytes();
+            let bucket = bytes[0] as usize;
+            let (mut lo, mut hi) = (fanout[bucket], fanout[bucket + 1]);
+            let (rank, estimate) = Self::estimate(bytes, lo, hi, hint);
+            if bucket == prev_bucket {
+                lo = lo.max(prev_row);
+            } else {
+                prev_bucket = bucket;
+            }
+            if lo >= hi {
+                continue;
+            }
+            let found_row = if oid_len > 0 {
+                let w_end = oid_start + oid_len;
+                let s = lo.max(oid_start);
+                let e = hi.min(w_end);
+                if s < e {
+                    let first_k = &oid_buf[(s - oid_start) * width..][..width];
+                    let last_k = &oid_buf[(e - 1 - oid_start) * width..][..width];
+                    if first_k <= bytes && bytes <= last_k {
+                        let (mut l, mut r) = (s, e);
+                        while l < r {
+                            let mid = l + (r - l) / 2;
+                            if &oid_buf[(mid - oid_start) * width..][..width] < bytes {
+                                l = mid + 1;
+                            } else {
+                                r = mid;
+                            }
+                        }
+                        if l < e && &oid_buf[(l - oid_start) * width..][..width] == bytes {
+                            Some(Some(l))
+                        } else {
+                            Some(None)
+                        }
+                    } else if bytes < first_k {
+                        hi = s;
+                        None
+                    } else {
+                        lo = e;
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if lo >= hi {
+                continue;
+            }
+            let matched = match found_row {
+                Some(m) => m,
+                None => {
+                    let est = estimate.clamp(lo, hi - 1);
+                    let load_window = |file: &mut File,
+                                       oid_buf: &mut [u8],
+                                       oid_start: &mut usize,
+                                       oid_len: &mut usize,
+                                       center_lo: usize,
+                                       cur_lo: usize,
+                                       cur_hi: usize|
+                     -> Result<(usize, usize), Error> {
+                        let win_rows = oid_rows_cap.min(cur_hi - cur_lo);
+                        let start = center_lo.clamp(cur_lo, cur_hi - win_rows);
+                        let byte_len = win_rows * width;
+                        file_read_exact_at(
+                            file,
+                            &mut oid_buf[..byte_len],
+                            (START + start * width) as u64,
+                        )?;
+                        *oid_start = start;
+                        *oid_len = win_rows;
+                        Ok((start, start + win_rows))
+                    };
+                    let mut res = None;
+                    let (mut w_start, mut w_end) = load_window(
+                        file,
+                        &mut oid_buf,
+                        &mut oid_start,
+                        &mut oid_len,
+                        est.saturating_sub(oid_rows_cap / 2),
+                        lo,
+                        hi,
+                    )?;
+                    let mut step = oid_rows_cap;
+                    loop {
+                        let first_k = &oid_buf[..width];
+                        let last_k = &oid_buf[(w_end - w_start - 1) * width..][..width];
+                        if bytes < first_k {
+                            hi = w_start;
+                            if lo >= hi {
+                                break;
+                            }
+                            let target = hi.saturating_sub(step);
+                            (w_start, w_end) = load_window(
+                                file,
+                                &mut oid_buf,
+                                &mut oid_start,
+                                &mut oid_len,
+                                target,
+                                lo,
+                                hi,
+                            )?;
+                            step = step.saturating_mul(2);
+                        } else if bytes > last_k {
+                            lo = w_end;
+                            if lo >= hi {
+                                break;
+                            }
+                            let target = (lo + step).saturating_sub(oid_rows_cap);
+                            (w_start, w_end) = load_window(
+                                file,
+                                &mut oid_buf,
+                                &mut oid_start,
+                                &mut oid_len,
+                                target,
+                                lo,
+                                hi,
+                            )?;
+                            step = step.saturating_mul(2);
+                        } else {
+                            let (mut l, mut r) = (w_start, w_end);
+                            while l < r {
+                                let mid = l + (r - l) / 2;
+                                if &oid_buf[(mid - w_start) * width..][..width] < bytes {
+                                    l = mid + 1;
+                                } else {
+                                    r = mid;
+                                }
+                            }
+                            if l < w_end && &oid_buf[(l - w_start) * width..][..width] == bytes {
+                                res = Some(l);
+                            }
+                            break;
+                        }
+                    }
+                    res
+                }
+            };
+            if let Some(row) = matched {
+                prev_row = row;
+                hint = Some((rank, row));
+                *pos = u32::MAX;
+            }
+        }
+        Ok(())
     }
 
     fn mark_rows(
@@ -877,42 +1099,66 @@ impl PointIndex {
             return Ok(out);
         }
 
-        // Adaptive CRC and offset table reads: when hits are sparse across a
-        // multi-million-object index (average gap > 256 rows), exact 4/8-byte
-        // preads avoid copying 16-32 KiB per single row; when dense, monotonic
-        // 16 KiB sliding windows amortize consecutive hits into one pread.
-        let dense_u32 = hits.len().saturating_mul(256) >= count;
+        // Adaptive clustered CRC/offset/large-offset reads: coalesce nearby
+        // sorted rows within one 16 KiB span into a single exact-span pread,
+        // while keeping isolated rows as exact 4/8-byte preads (zero read
+        // amplification on sparse lookups and huge coalescing on clustered
+        // pack-offset regions such as commit windows in 6+ GiB packs).
         const U32_ROWS: usize = TABLE_WINDOW_BYTES / 4;
-        let mut table_buf = if dense_u32 || hits.len().saturating_mul(512) >= large_rows.max(1) {
-            vec![0u8; TABLE_WINDOW_BYTES]
-        } else {
-            Vec::new()
-        };
+        const U64_ROWS: usize = TABLE_WINDOW_BYTES / 8;
+        // Only merge adjacent hits when the gap between consecutive rows is at
+        // most 256 bytes so sparse lookups never suffer read amplification.
+        const U32_MAX_GAP: usize = 64;
+        const U64_MAX_GAP: usize = 32;
+        let mut table_buf: Vec<u8> = Vec::new();
+        fn read_u32_clustered<F: FnMut(usize, u32) -> Result<(), Error>>(
+            file: &mut File,
+            base: usize,
+            hits: &[(usize, usize)],
+            table_buf: &mut Vec<u8>,
+            mut emit: F,
+        ) -> Result<(), Error> {
+            let mut i = 0;
+            let mut b4 = [0u8; 4];
+            while i < hits.len() {
+                let first_row = hits[i].1;
+                let mut end = i + 1;
+                while end < hits.len()
+                    && hits[end].1.saturating_sub(hits[end - 1].1) <= U32_MAX_GAP
+                    && hits[end].1.saturating_sub(first_row) < U32_ROWS
+                {
+                    end += 1;
+                }
+                if end - i == 1 {
+                    file_read_exact_at(file, &mut b4, (base + first_row * 4) as u64)?;
+                    emit(i, u32::from_be_bytes(b4))?;
+                } else {
+                    let last_row = hits[end - 1].1;
+                    let span_bytes = (last_row - first_row + 1) * 4;
+                    if table_buf.len() < span_bytes {
+                        table_buf.resize(span_bytes, 0);
+                    }
+                    file_read_exact_at(
+                        file,
+                        &mut table_buf[..span_bytes],
+                        (base + first_row * 4) as u64,
+                    )?;
+                    for (hit_i, &(_, row)) in hits[i..end].iter().enumerate() {
+                        emit(i + hit_i, word(table_buf, (row - first_row) * 4)?)?;
+                    }
+                }
+                i = end;
+            }
+            Ok(())
+        }
+
         let crc_base = START + count * width;
         let mut crcs = if need_crc {
             let mut v = Vec::with_capacity(hits.len());
-            if dense_u32 {
-                let mut w_start = 0usize;
-                let mut w_len = 0usize;
-                for &(_, row) in &hits {
-                    if w_len == 0 || row < w_start || row >= w_start + w_len {
-                        w_start = row - row % U32_ROWS;
-                        w_len = (count - w_start).min(U32_ROWS);
-                        file_read_exact_at(
-                            file,
-                            &mut table_buf[..w_len * 4],
-                            (crc_base + w_start * 4) as u64,
-                        )?;
-                    }
-                    v.push(Some(word(&table_buf, (row - w_start) * 4)?));
-                }
-            } else {
-                let mut b4 = [0u8; 4];
-                for &(_, row) in &hits {
-                    file_read_exact_at(file, &mut b4, (crc_base + row * 4) as u64)?;
-                    v.push(Some(u32::from_be_bytes(b4)));
-                }
-            }
+            read_u32_clustered(file, crc_base, &hits, &mut table_buf, |_, val| {
+                v.push(Some(val));
+                Ok(())
+            })?;
             v
         } else {
             vec![None; hits.len()]
@@ -921,78 +1167,54 @@ impl PointIndex {
         let off_base = crc_base + count * 4;
         let mut raw_offsets = Vec::with_capacity(hits.len());
         let mut large_needed: Vec<(usize, usize)> = Vec::new();
-        if dense_u32 {
-            let mut w_start = 0usize;
-            let mut w_len = 0usize;
-            for (hit_i, &(_, row)) in hits.iter().enumerate() {
-                if w_len == 0 || row < w_start || row >= w_start + w_len {
-                    w_start = row - row % U32_ROWS;
-                    w_len = (count - w_start).min(U32_ROWS);
-                    file_read_exact_at(
-                        file,
-                        &mut table_buf[..w_len * 4],
-                        (off_base + w_start * 4) as u64,
-                    )?;
+        read_u32_clustered(file, off_base, &hits, &mut table_buf, |hit_i, val| {
+            if val & LARGE == 0 {
+                raw_offsets.push(u64::from(val));
+            } else {
+                let pos = (val & !LARGE) as usize;
+                if pos >= large_rows {
+                    return Err(Error::Malformed("pack index large offset index"));
                 }
-                let val = word(&table_buf, (row - w_start) * 4)?;
-                if val & LARGE == 0 {
-                    raw_offsets.push(u64::from(val));
-                } else {
-                    let pos = (val & !LARGE) as usize;
-                    if pos >= large_rows {
-                        return Err(Error::Malformed("pack index large offset index"));
-                    }
-                    raw_offsets.push(0);
-                    large_needed.push((pos, hit_i));
-                }
+                raw_offsets.push(0);
+                large_needed.push((pos, hit_i));
             }
-        } else {
-            let mut b4 = [0u8; 4];
-            for (hit_i, &(_, row)) in hits.iter().enumerate() {
-                file_read_exact_at(file, &mut b4, (off_base + row * 4) as u64)?;
-                let val = u32::from_be_bytes(b4);
-                if val & LARGE == 0 {
-                    raw_offsets.push(u64::from(val));
-                } else {
-                    let pos = (val & !LARGE) as usize;
-                    if pos >= large_rows {
-                        return Err(Error::Malformed("pack index large offset index"));
-                    }
-                    raw_offsets.push(0);
-                    large_needed.push((pos, hit_i));
-                }
-            }
-        }
+            Ok(())
+        })?;
 
         if !large_needed.is_empty() {
-            const U64_ROWS: usize = TABLE_WINDOW_BYTES / 8;
             large_needed.sort_unstable_by_key(|&(pos, _)| pos);
             let large_base = off_base + count * 4;
-            let dense_u64 = large_needed.len().saturating_mul(512) >= large_rows.max(1);
-            if dense_u64 {
-                if table_buf.len() < TABLE_WINDOW_BYTES {
-                    table_buf.resize(TABLE_WINDOW_BYTES, 0);
+            let mut i = 0;
+            let mut b8 = [0u8; 8];
+            while i < large_needed.len() {
+                let first_pos = large_needed[i].0;
+                let mut end = i + 1;
+                while end < large_needed.len()
+                    && large_needed[end].0.saturating_sub(large_needed[end - 1].0) <= U64_MAX_GAP
+                    && large_needed[end].0.saturating_sub(first_pos) < U64_ROWS
+                {
+                    end += 1;
                 }
-                let mut w_start = 0usize;
-                let mut w_len = 0usize;
-                for (pos, hit_i) in large_needed {
-                    if w_len == 0 || pos < w_start || pos >= w_start + w_len {
-                        w_start = pos - pos % U64_ROWS;
-                        w_len = (large_rows - w_start).min(U64_ROWS);
-                        file_read_exact_at(
-                            file,
-                            &mut table_buf[..w_len * 8],
-                            (large_base + w_start * 8) as u64,
-                        )?;
-                    }
-                    raw_offsets[hit_i] = wide(&table_buf, (pos - w_start) * 8)?;
-                }
-            } else {
-                let mut b8 = [0u8; 8];
-                for (pos, hit_i) in large_needed {
+                if end - i == 1 {
+                    let (pos, hit_i) = large_needed[i];
                     file_read_exact_at(file, &mut b8, (large_base + pos * 8) as u64)?;
                     raw_offsets[hit_i] = u64::from_be_bytes(b8);
+                } else {
+                    let last_pos = large_needed[end - 1].0;
+                    let span_bytes = (last_pos - first_pos + 1) * 8;
+                    if table_buf.len() < span_bytes {
+                        table_buf.resize(span_bytes, 0);
+                    }
+                    file_read_exact_at(
+                        file,
+                        &mut table_buf[..span_bytes],
+                        (large_base + first_pos * 8) as u64,
+                    )?;
+                    for &(pos, hit_i) in &large_needed[i..end] {
+                        raw_offsets[hit_i] = wide(&table_buf, (pos - first_pos) * 8)?;
+                    }
                 }
+                i = end;
             }
         }
 

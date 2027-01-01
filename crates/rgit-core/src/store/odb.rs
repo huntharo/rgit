@@ -943,6 +943,7 @@ pub(crate) struct ReadSession<D> {
     cached_tip: Option<(Oid, Object)>,
     recent_commits: Vec<(Oid, Object)>,
     loose_shards: Option<LooseShards>,
+    header_loose_probes: u8,
     loose_blooms: Option<LooseShardBloomCache>,
     disable_loose_bloom: bool,
     db: D,
@@ -1389,6 +1390,19 @@ impl ReadSession<&ObjectDatabase> {
         Some(reader)
     }
 
+    /// Clone a lightweight parallel reader sharing the same already-opened
+    /// catalog slots (`PointIndex` / `Arc<Index>`) so multi-threaded bulk
+    /// readers (`shortlog`, `cherry`) avoid re-opening the pack catalog per lane.
+    #[cfg(unix)]
+    pub(crate) fn parallel_pack_reader(&self) -> Option<Self> {
+        let mut catalog = self.fork_catalog_any(8)?;
+        catalog.long_walk = true;
+        let mut reader = Self::with_limit(self.db, self.object_limit);
+        reader.long_walk = true;
+        reader.catalog = Some(Some(catalog));
+        Some(reader)
+    }
+
     /// The ordering pass has already populated the point indexes. Workers
     /// can share immutable tables but must keep their own file cursors.
     pub(crate) fn connectivity_reader(&mut self) -> Self {
@@ -1414,6 +1428,14 @@ impl ReadSession<&ObjectDatabase> {
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     fn fork_catalog(&self, max_slots: usize) -> Option<Catalog> {
         let c = self.catalog.as_ref()?.as_ref()?;
+        if !c.slots.iter().any(|slot| slot.point.is_some()) {
+            return None;
+        }
+        self.fork_catalog_any(max_slots)
+    }
+
+    fn fork_catalog_any(&self, max_slots: usize) -> Option<Catalog> {
+        let c = self.catalog.as_ref()?.as_ref()?;
         if !self.long_walk
             || self.verify_packs
             || !c.midx.is_empty()
@@ -1421,7 +1443,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             || !self.db.borrow().alternates.is_empty()
             || !self.db.borrow().replacements.is_empty()
             || c.slots.len() > max_slots
-            || !c.slots.iter().any(|slot| slot.point.is_some())
+            || c.slots.is_empty()
         {
             return None;
         }
@@ -1531,6 +1553,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             cached_tip: None,
             recent_commits: Vec::new(),
             loose_shards: None,
+            header_loose_probes: 0,
             loose_blooms: None,
             disable_loose_bloom: false,
             alternates,
@@ -1726,7 +1749,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     fn local_header(&mut self, oid: Oid) -> Result<Option<(ObjectKind, u64)>, Error> {
-        let probe = self.may_be_loose(oid);
+        // On the first 1-2 header lookups of a cold session (e.g. `rev-parse`,
+        // `for-each-ref --count=100` where all refs share a few commits), avoid
+        // paying 4 syscalls (`openat(".")` + 2x `getdents64` + `close`) to scan
+        // `objects/` when a single direct `loose_header` probe is 1 syscall.
+        let probe = if self.loose_shards.is_none() && self.header_loose_probes < 2 {
+            self.header_loose_probes += 1;
+            true
+        } else {
+            self.may_be_loose(oid)
+        };
         if probe && let Some(header) = self.db.borrow().loose_header(oid)? {
             return Ok(Some(header));
         }
@@ -5975,6 +6007,8 @@ struct Catalog {
     reuse_positions: Option<(usize, pack::PackPositions)>,
 }
 
+type PackDirListing = (Anchor, Vec<(Vec<u8>, Kind)>);
+
 impl Catalog {
     fn stream_large_blob(
         &mut self,
@@ -6053,21 +6087,40 @@ impl Catalog {
         Self::open_with_midx(objects, hash, true)
     }
 
+    fn open_pack_dir(objects: &Anchor) -> Result<Option<PackDirListing>, Error> {
+        let pack_dir = match objects.sub(b"pack") {
+            Ok(dir) => dir,
+            Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let entries = pack_dir.read_dir_types(b"")?;
+        Ok(Some((pack_dir, entries)))
+    }
+
     // For a large standalone MIDX with a complete set of physical
     // indexes, point queries can search the latter directly. MIDX-only
     // packs, incremental chains and full verification retain the normal
     // catalog. A missing index never silently drops a pack.
     fn open_points(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
         const THRESHOLD: u64 = 1024 * 1024;
-        let large_midx = objects
-            .lstat(b"pack/multi-pack-index")?
-            .is_some_and(|m| m.len >= THRESHOLD);
-        let mut catalog = if large_midx
-            && objects
-                .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")?
-                .is_none()
-        {
-            let Some(c) = Self::open_with_midx(objects, hash, false)? else {
+        let Some((pack_dir, entries)) = Self::open_pack_dir(objects)? else {
+            return Ok(None);
+        };
+        let has_midx = entries.iter().any(|(name, _)| name == b"multi-pack-index");
+        let has_midx_dir = entries
+            .iter()
+            .any(|(name, _)| name == b"multi-pack-index.d");
+        let large_midx = has_midx
+            && !has_midx_dir
+            && pack_dir
+                .lstat(b"multi-pack-index")?
+                .is_some_and(|m| m.len >= THRESHOLD);
+        let mut catalog = if large_midx {
+            let Some(c) =
+                Self::open_with_midx_entries(pack_dir.clone(), entries.clone(), hash, false)?
+            else {
                 return Ok(None);
             };
             if !Midx::covered_by_indexes(
@@ -6075,11 +6128,11 @@ impl Catalog {
                 hash,
                 &c.slots.iter().map(|s| s.idx_name.as_slice()).collect(),
             )? {
-                return Self::open(objects, hash);
+                return Self::open_with_midx_entries(pack_dir, entries, hash, true);
             }
             c
         } else {
-            let Some(c) = Self::open(objects, hash)? else {
+            let Some(c) = Self::open_with_midx_entries(pack_dir, entries, hash, true)? else {
                 return Ok(None);
             };
             if !c.midx.is_empty() {
@@ -6114,13 +6167,28 @@ impl Catalog {
         hash: HashKind,
         use_midx: bool,
     ) -> Result<Option<Self>, Error> {
-        if objects.lstat(b"pack")?.is_none() {
+        let Some((pack_dir, entries)) = Self::open_pack_dir(objects)? else {
             return Ok(None);
-        }
+        };
+        Self::open_with_midx_entries(pack_dir, entries, hash, use_midx)
+    }
+
+    fn open_with_midx_entries(
+        pack_dir: Anchor,
+        dir_entries: Vec<(Vec<u8>, Kind)>,
+        hash: HashKind,
+        use_midx: bool,
+    ) -> Result<Option<Self>, Error> {
         super::bump_pack_catalog_opens();
-        let pack_dir = objects.sub(b"pack")?;
+        let has_midx = dir_entries
+            .iter()
+            .any(|(name, _)| name == b"multi-pack-index");
+        let has_midx_dir = dir_entries
+            .iter()
+            .any(|(name, _)| name == b"multi-pack-index.d");
         let mut midx = Vec::new();
         if use_midx
+            && has_midx_dir
             && let Some(chain) = read_optional(
                 &pack_dir,
                 b"multi-pack-index.d/multi-pack-index-chain",
@@ -6153,6 +6221,7 @@ impl Catalog {
                 midx.push(layer);
             }
         } else if use_midx
+            && has_midx
             && let Some(bytes) =
                 super::midx::read(&pack_dir, b"multi-pack-index", hash, PACK_INDEX_LIMIT)?
         {
@@ -6168,7 +6237,7 @@ impl Catalog {
             return Err(Error::Malformed("duplicate multi-pack-index pack"));
         }
         let mut on_disk = BTreeMap::new();
-        for (name, kind) in pack_dir.read_dir_types(b"")? {
+        for (name, kind) in dir_entries {
             // A temporary index is a physical index only when MIDX publishes
             // its exact name. Ignore unrelated orphan repack temporary files.
             if valid_idx(&name, hash) || referenced.contains(&name) {
