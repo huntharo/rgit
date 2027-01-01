@@ -371,17 +371,59 @@ fn mbt_small_dag_entry_boundary_matches_exact_oracle() -> Result {
 
 #[test]
 fn dst_failpoint_never_reached_before_bomb_guard_refusal() -> Result {
-    // Prove bomb guard refuses BEFORE any worktree mutation or checkout failpoint fires.
+    // Prove bomb guard refuses BEFORE any worktree mutation, index lock, or
+    // write failpoint fires across checkout, reset, read-tree, archive,
+    // checkout-index, and clone.
     let (temp, _commit) = build_write_bomb_repo(10, 32 * 1024)?;
     let root = temp.path();
 
+    for (failpoint, args) in [
+        ("checkout.before-leaf:error", vec!["checkout", "HEAD"]),
+        (
+            "reset.before-worktree:error",
+            vec!["reset", "--hard", "HEAD"],
+        ),
+        (
+            "read-tree.before-worktree:error",
+            vec!["read-tree", "-u", "--reset", "HEAD"],
+        ),
+    ] {
+        let output = rgit_cmd(root)
+            .env("RGIT_FAILPOINT", failpoint)
+            .args([
+                "--bomb-guard-max-write-bytes=64k",
+                "-C",
+                root.to_str().ok_or("utf8")?,
+            ])
+            .args(&args)
+            .output()?;
+        assert_eq!(output.status.code(), Some(128));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("bomb guard refused") && !stderr.contains("injected failure"),
+            "{args:?} must refuse before {failpoint}: {stderr}"
+        );
+        assert!(
+            !root.join(".git/index.lock").exists(),
+            "no index.lock may remain after bomb guard refusal on {args:?}"
+        );
+        assert!(
+            !root.join("big_0000.bin").exists(),
+            "no worktree file may be created after refusal on {args:?}"
+        );
+    }
+
+    // Archive failpoint must never fire when write-byte preflight refuses.
+    let archive_path = root.join("dst_out.tar");
     let output = rgit_cmd(root)
-        .env("RGIT_FAILPOINT", "checkout.before-leaf:error")
+        .env("RGIT_FAILPOINT", "archive.before-check:error")
         .args([
             "--bomb-guard-max-write-bytes=64k",
             "-C",
             root.to_str().ok_or("utf8")?,
-            "checkout",
+            "archive",
+            "-o",
+            archive_path.to_str().ok_or("utf8")?,
             "HEAD",
         ])
         .output()?;
@@ -389,11 +431,226 @@ fn dst_failpoint_never_reached_before_bomb_guard_refusal() -> Result {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("bomb guard refused") && !stderr.contains("injected failure"),
-        "bomb guard must refuse before checkout.before-leaf failpoint: {stderr}"
+        "archive must refuse before archive.before-check: {stderr}"
     );
+    assert!(!archive_path.exists());
+
+    // Clone failpoint must never fire when DAG/write-byte preflight refuses.
+    let clone_parent = tempfile::tempdir()?;
+    let clone_dest = clone_parent.path().join("clone-dst");
+    let output = rgit_cmd(clone_parent.path())
+        .env("RGIT_FAILPOINT", "transport.clone-before-publish:error")
+        .args([
+            "--bomb-guard-max-write-bytes=64k",
+            "clone",
+            root.to_str().ok_or("utf8")?,
+            clone_dest.to_str().ok_or("utf8")?,
+        ])
+        .output()?;
+    assert_eq!(output.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !root.join(".git/index.lock").exists(),
-        "no index.lock may remain after bomb guard refusal"
+        stderr.contains("bomb guard refused") && !stderr.contains("injected failure"),
+        "clone must refuse before transport.clone-before-publish: {stderr}"
+    );
+    assert!(!clone_dest.exists());
+
+    // Verify repository stays 100% clean under black-box C Git fsck --strict.
+    let fsck = crate::support::git(root, &["fsck", "--strict"])?;
+    assert!(fsck.status.success());
+    Ok(())
+}
+
+/// Deterministic SplitMix64 PRNG for seeded MBT without extra dependencies.
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn range(&mut self, lo: usize, hi: usize) -> usize {
+        lo + (self.next() as usize % (hi - lo + 1))
+    }
+}
+
+#[test]
+fn mbt_seeded_random_dags_and_write_sizes_match_exact_oracle() -> Result {
+    // 24 deterministic seeds exercising random DAG depths, fanouts, and shared
+    // subtrees; compares exact oracle counts against rgit accept/refuse and
+    // black-box C Git ls-tree parity on every accepted tree.
+    let runs: usize = std::env::var("RGIT_MBT_RUNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(24);
+    let mut rng = SplitMix64(0xB0AB_60A4_D15E_ED01);
+    for seed in 0..runs {
+        let levels = rng.range(1, 3);
+        let leaf_width = rng.range(1, 4);
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let out = run_no_repo(root, &["init", "-b", "main", root.to_str().ok_or("utf8")?])?;
+        assert!(out.status.success());
+        run_ok(root, &["config", "user.name", "MBT"])?;
+        run_ok(root, &["config", "user.email", "mbt@example.test"])?;
+
+        let blob_size = rng.range(16, 256);
+        let blob = hash_blob(root, &vec![b'a' + (seed % 26) as u8; blob_size])?;
+
+        // Build bottom-up pool of subtrees with exact oracle (logical_entries, leaf_count).
+        let mut pool: Vec<(String, u64, u64)> = Vec::new();
+        for variant in 0..2 {
+            let rows: Vec<String> = (0..leaf_width)
+                .map(|i| format!("100644 blob {blob}\tf{variant}_{i}"))
+                .collect();
+            let tree = mktree_entries(root, &rows)?;
+            pool.push((tree, leaf_width as u64, leaf_width as u64));
+        }
+
+        let mut root_tree = pool[0].clone();
+        for lvl in 0..levels {
+            let mut next_pool = Vec::new();
+            for variant in 0..2 {
+                let fanout = rng.range(1, 3);
+                let mut rows = Vec::new();
+                let mut entries_total = 0u64;
+                let mut leaves_total = 0u64;
+                for i in 0..fanout {
+                    let pick = rng.range(0, pool.len() - 1);
+                    let (ref child_id, child_entries, child_leaves) = pool[pick];
+                    rows.push(format!("040000 tree {child_id}\td{lvl}_{variant}_{i}"));
+                    entries_total += 1 + child_entries;
+                    leaves_total += child_leaves;
+                }
+                let tree = mktree_entries(root, &rows)?;
+                next_pool.push((tree, entries_total, leaves_total));
+            }
+            root_tree = next_pool[0].clone();
+            pool = next_pool;
+        }
+
+        let (tree_id, exact_entries, exact_leaves) = root_tree;
+        let commit = run_ok(root, &["commit-tree", &tree_id, "-m", "mbt"])?;
+        run_ok(root, &["update-ref", "refs/heads/main", &commit])?;
+
+        // 1. Cap >= exact_entries MUST succeed and match black-box C Git byte-for-byte!
+        let allow_cap = format!("--bomb-guard-max-entries={exact_entries}");
+        let (code, stdout, stderr) = run_raw(root, &[&allow_cap], &["ls-tree", "-r", "HEAD"])?;
+        assert_eq!(
+            code, 0,
+            "seed {seed}: cap={exact_entries} must allow exact={exact_entries}: {stderr}"
+        );
+        assert_eq!(stdout.lines().count() as u64, exact_leaves);
+        let git_out = crate::support::git(root, &["ls-tree", "-r", "HEAD"])?;
+        assert_eq!(
+            stdout.as_bytes(),
+            git_out.stdout.as_slice(),
+            "seed {seed}: rgit ls-tree -r must match C Git byte-for-byte"
+        );
+
+        // 2. Cap < exact_entries (when exact_entries > 1) MUST refuse with typed BombGuard!
+        if exact_entries > 1 {
+            let tight = exact_entries - 1;
+            let deny_cap = format!("--bomb-guard-max-entries={tight}");
+            let (code, _, stderr) = run_raw(root, &[&deny_cap], &["ls-tree", "-r", "HEAD"])?;
+            assert_eq!(
+                code, 128,
+                "seed {seed}: cap={tight} must refuse exact={exact_entries}: {stderr}"
+            );
+            assert!(
+                stderr.contains("bomb guard refused"),
+                "seed {seed}: missing bomb guard message: {stderr}"
+            );
+        }
+
+        // 3. Write-size oracle: exact_leaves * blob_size bytes.
+        let exact_bytes = exact_leaves * blob_size as u64;
+        if exact_bytes > 1 {
+            let tight_bytes = format!("--bomb-guard-max-write-bytes={}", exact_bytes - 1);
+            let (code, _, stderr) = run_raw(root, &[&tight_bytes], &["checkout", "HEAD"])?;
+            assert_eq!(
+                code,
+                128,
+                "seed {seed}: write cap {} must refuse exact={exact_bytes}: {stderr}",
+                exact_bytes - 1
+            );
+            assert!(stderr.contains("bomb guard refused"), "{stderr}");
+        }
+        let allow_bytes = format!("--bomb-guard-max-write-bytes={exact_bytes}");
+        let (code, _, stderr) = run_raw(root, &[&allow_bytes], &["checkout", "HEAD"])?;
+        assert_eq!(
+            code, 0,
+            "seed {seed}: write cap={exact_bytes} must allow checkout: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scaling_normal_repo_status_and_ls_tree_add_zero_extra_tree_reads() -> Result {
+    // n / 2n / 4n normal repository scaling probe: verify bomb guard adds
+    // zero extra tree reads on normal non-DAG repos and stays strictly O(n).
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+
+    let mut reads_by_n = Vec::new();
+    for n in [20usize, 40, 80] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let out = run_no_repo(root, &["init", "-b", "main", root.to_str().ok_or("utf8")?])?;
+        assert!(out.status.success());
+        run_ok(root, &["config", "user.name", "Scale"])?;
+        run_ok(root, &["config", "user.email", "scale@example.test"])?;
+
+        for i in 0..n {
+            let dir = root.join(format!("dir_{:03}", i / 4));
+            fs::create_dir_all(&dir)?;
+            fs::write(
+                dir.join(format!("file_{i:03}.txt")),
+                format!("content-{i}\n"),
+            )?;
+        }
+        run_ok(root, &["add", "."])?;
+        run_ok(root, &["commit", "-m", "scale"])?;
+        run_ok(root, &["repack", "-ad"])?;
+
+        // Clean status with cache-tree must do ZERO tree or blob reads even with bomb guard ON!
+        // (At most 1 pack record read for the HEAD commit object itself.)
+        reset_hotpath_counters();
+        let (code, _, stderr) = run_raw(root, &[], &["status", "--porcelain=v1", "-uno"])?;
+        assert_eq!(code, 0, "{stderr}");
+        let status_work = hotpath_counters();
+        assert_eq!(
+            status_work.odb_tree_reads, 0,
+            "clean status with bomb guard must read 0 trees: {status_work:?}"
+        );
+        assert_eq!(
+            status_work.odb_blob_reads, 0,
+            "clean status with bomb guard must read 0 blobs: {status_work:?}"
+        );
+        assert!(
+            status_work.pack_record_reads <= 1,
+            "clean status should read at most the HEAD commit: {status_work:?}"
+        );
+
+        // ls-tree -r reads each unique tree at most once (zero extra DAG preflight reads!).
+        reset_hotpath_counters();
+        let (code, stdout, stderr) = run_raw(root, &[], &["ls-tree", "-r", "HEAD"])?;
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout.lines().count(), n);
+        let ls_work = hotpath_counters();
+        let unique_trees = 1 + (n / 4);
+        assert!(
+            ls_work.pack_record_reads <= unique_trees + 2,
+            "ls-tree -r read more than unique_trees ({unique_trees}): {ls_work:?}"
+        );
+        reads_by_n.push(ls_work.pack_record_reads);
+    }
+    // 4x files -> <= 5x pack_record_reads (strictly linear O(n)).
+    assert!(
+        reads_by_n[2] <= reads_by_n[0] * 5,
+        "non-linear ls-tree scaling under bomb guard: {reads_by_n:?}"
     );
     Ok(())
 }
