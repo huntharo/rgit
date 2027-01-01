@@ -13,6 +13,7 @@ use crate::{
     log_show::{Commit, commit_subject},
     patch_id::{self, Mode},
     rev_list::{ListedCommit, QueryWalk, RevListOptions, Side},
+    store::commit_graph::WalkGraph,
 };
 
 pub struct CherryCommit {
@@ -84,44 +85,74 @@ impl Repository {
         // Use the listing walk's generation frontier and stale-graph retry.
         // The limit cuts only the head side. A merge contributes parents to
         // the walk but never a candidate patch.
-        let side = |tip: ObjectId, other: ObjectId, bottom: Option<ObjectId>| {
-            let mut specs = vec![tip.to_string(), format!("^{other}")];
-            if let Some(id) = bottom {
-                specs.push(format!("^{id}"));
-            }
+        let (mut picks, upstream_only) = if limit.is_none() {
+            // Single symmetric-difference walk gathers both sides in one pass.
+            let spec = format!("{upstream}...{head}");
             let listing = self.rev_list(
-                &specs
-                    .iter()
-                    .map(|s| BStr::new(s.as_bytes()))
-                    .collect::<Vec<_>>(),
+                &[BStr::new(spec.as_bytes())],
                 &RevListOptions {
+                    left_right: true,
                     no_merges: true,
                     read_grafts: true,
                     ..Default::default()
                 },
                 GraphLimits::default(),
             )?;
-            Ok::<_, Error>(
-                listing
-                    .commits
-                    .into_iter()
-                    .map(|row| row.id)
-                    .collect::<Vec<_>>(),
-            )
+            let mut right = Vec::new();
+            let mut left = Vec::new();
+            for row in listing.commits {
+                if row.side == Side::Right {
+                    right.push(row.id);
+                } else {
+                    left.push(row.id);
+                }
+            }
+            if right.is_empty() {
+                return Ok(Vec::new());
+            }
+            right.reverse();
+            (right, left)
+        } else {
+            let side = |tip: ObjectId, other: ObjectId, bottom: Option<ObjectId>| {
+                let mut specs = vec![tip.to_string(), format!("^{other}")];
+                if let Some(id) = bottom {
+                    specs.push(format!("^{id}"));
+                }
+                let listing = self.rev_list(
+                    &specs
+                        .iter()
+                        .map(|s| BStr::new(s.as_bytes()))
+                        .collect::<Vec<_>>(),
+                    &RevListOptions {
+                        no_merges: true,
+                        read_grafts: true,
+                        ..Default::default()
+                    },
+                    GraphLimits::default(),
+                )?;
+                Ok::<_, Error>(
+                    listing
+                        .commits
+                        .into_iter()
+                        .map(|row| row.id)
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let mut picks = side(head, upstream, limit)?;
+            if picks.is_empty() {
+                return Ok(Vec::new());
+            }
+            picks.reverse();
+            let upstream_only = side(upstream, head, None)?;
+            (picks, upstream_only)
         };
-        let mut picks = side(head, upstream, limit)?;
-        if picks.is_empty() {
-            return Ok(Vec::new());
-        }
-        picks.reverse();
-        let upstream_only = side(upstream, head, None)?;
 
         let mut signatures = Signatures::new(self)?;
         signatures.match_empty = match_empty;
         let equivalent = signatures.shared(&mut walk, [&upstream_only, &picks])?;
 
-        let mut result = Vec::new();
-        for id in picks {
+        let mut result = Vec::with_capacity(picks.len());
+        for id in picks.drain(..) {
             let equivalent = equivalent.contains(&id);
             let subject = if verbose {
                 let (_, data) = signatures.trees.objects.read(id)?;
@@ -156,29 +187,65 @@ pub(crate) fn equivalent(
 const FILE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Commits that make another worker worth its start.
-const COMMITS_PER_WORKER: usize = if cfg!(test) { 8 } else { 256 };
+const COMMITS_PER_WORKER: usize = if cfg!(test) { 4 } else { 16 };
+
+/// Minimum commits on the larger side before consulting commit-graph
+/// changed-path Bloom filters to prune commits that cannot match any
+/// changed-path outline from the smaller side.
+const BLOOM_MIN_COMMITS: usize = if cfg!(test) { 4 } else { 16 };
+
+/// Maximum distinct representative paths probed via commit-graph Bloom filters.
+const MAX_BLOOM_PATHS: usize = 64;
 
 /// The parent's tree, if any, and the commit's tree.
 type TreePair = (Option<ObjectId>, ObjectId);
 type Compared = (ObjectId, TreePair);
 
+/// Outline hash of an empty diff (identical parent and child trees).
+#[inline]
+fn empty_outline_hash() -> u64 {
+    DefaultHasher::new().finish()
+}
+
+type OutlineWithRep = (u64, Option<Vec<u8>>);
+type CommitOutline = (ObjectId, u64, Option<Vec<u8>>);
+type ComputedSig = (TreePair, ObjectId, usize);
+
 /// Hash the files that a commit changes, and whether each one is added,
 /// deleted or modified. Equal hashes only cause patches to be compared.
-fn outline(
+/// Also optionally returns the longest changed path so the caller can build
+/// an exact commit-graph changed-path Bloom pre-filter for the opposite side.
+fn outline_with_rep(
     trees: &mut TreeChanges,
     (old, tree): TreePair,
     match_empty: bool,
-) -> Result<Option<u64>, Error> {
+    want_rep: bool,
+) -> Result<Option<OutlineWithRep>, Error> {
+    if old == Some(tree) {
+        return Ok(match_empty.then(|| (empty_outline_hash(), None)));
+    }
     let changes = trees.between(old, tree, &[])?;
-    if changes.is_empty() && !match_empty {
-        return Ok(None);
+    if changes.is_empty() {
+        return Ok(match_empty.then(|| (empty_outline_hash(), None)));
     }
     let mut outline = DefaultHasher::new();
+    let mut rep: Option<&[u8]> = None;
     for (path, row) in &changes {
         let kind = (row.before.is_some(), row.after.is_some());
         (path, kind).hash(&mut outline);
+        if want_rep && rep.is_none_or(|best| path.len() > best.len()) {
+            rep = Some(path.as_slice());
+        }
     }
-    Ok(Some(outline.finish()))
+    Ok(Some((outline.finish(), rep.map(<[u8]>::to_vec))))
+}
+
+/// Validate a tree path for `WalkGraph::open_listing` Bloom keys.
+fn valid_bloom_path(path: &[u8]) -> bool {
+    !path.is_empty()
+        && !path.starts_with(b"/")
+        && !path.ends_with(b"/")
+        && !path.windows(2).any(|w| w == b"//")
 }
 
 struct Signatures<'a> {
@@ -207,42 +274,195 @@ impl<'a> Signatures<'a> {
     ///
     /// Equal patches change the same files in the same way. The trees alone
     /// tell that, so blobs are read only for commits that agree on it with
-    /// a commit across the range.
+    /// a commit across the range. When the smaller side has at most 64
+    /// distinct representative changed paths and a commit-graph with
+    /// changed-path Bloom filters is available, non-empty commits on the
+    /// larger side whose Bloom filter misses every representative path are
+    /// pruned with zero tree reads.
     fn shared(
         &mut self,
         walk: &mut QueryWalk,
         sides: [&[ObjectId]; 2],
     ) -> Result<HashSet<ObjectId>, Error> {
         let small = usize::from(sides[1].len() < sides[0].len());
+        let large = 1 - small;
+        if sides[small].is_empty() || sides[large].is_empty() {
+            return Ok(HashSet::new());
+        }
+        let total = sides[0].len() + sides[1].len();
+        if total >= 16 {
+            self.trees.objects.expect_long_walk();
+        }
         let mut outlines: HashMap<u64, [Vec<ObjectId>; 2]> = HashMap::new();
-        for side in [small, 1 - small] {
-            // Without a patch on the smaller side nothing can match.
-            if side != small && outlines.is_empty() {
-                break;
+
+        // Phase 1: Compute outlines and one representative changed path per
+        // non-empty commit on the smaller side.
+        let mut small_commits = Vec::with_capacity(sides[small].len());
+        let mut small_pairs: HashMap<ObjectId, TreePair> =
+            HashMap::with_capacity(sides[small].len());
+        for &id in sides[small] {
+            if let Some(trees) = Self::trees(walk, id)? {
+                small_pairs.insert(id, trees);
+                small_commits.push((id, trees));
             }
-            let mut commits = Vec::with_capacity(sides[side].len());
-            for &id in sides[side] {
-                if let Some(trees) = Self::trees(walk, id)? {
-                    commits.push((id, trees));
+        }
+        if small_commits.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut rep_paths: Vec<Vec<u8>> = Vec::new();
+        let mut can_bloom = true;
+        let mut has_empty_small = false;
+        let empty_hash = empty_outline_hash();
+        for (id, outline, rep) in self.outlines(&small_commits, true)? {
+            outlines.entry(outline).or_default()[small].push(id);
+            if let Some(path) = rep {
+                if valid_bloom_path(&path) {
+                    rep_paths.push(path);
+                } else {
+                    can_bloom = false;
+                }
+            } else if outline == empty_hash {
+                has_empty_small = true;
+            } else {
+                can_bloom = false;
+            }
+        }
+        if outlines.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        // Phase 2: Collect candidate commits on the larger side, pruning via
+        // commit-graph changed-path Bloom filters whenever exact.
+        let mut large_commits = Vec::with_capacity(sides[large].len());
+        let mut large_pairs: HashMap<ObjectId, TreePair> =
+            HashMap::with_capacity(sides[large].len());
+        for &id in sides[large] {
+            if let Some(trees) = Self::trees(walk, id)? {
+                large_pairs.insert(id, trees);
+                large_commits.push((id, trees));
+            }
+        }
+
+        rep_paths.sort_unstable();
+        rep_paths.dedup();
+        let mut large_to_diff = Vec::with_capacity(large_commits.len());
+        let mut bloom_skipped: Vec<Compared> = Vec::new();
+
+        let bloom_graph = if can_bloom
+            && !rep_paths.is_empty()
+            && rep_paths.len() <= MAX_BLOOM_PATHS
+            && large_commits.len() >= BLOOM_MIN_COMMITS
+            && self.repo.config_bool("commitgraph.readchangedpaths")? != Some(false)
+        {
+            let objects = self.repo.common_anchor()?.sub(b"objects")?;
+            let key_slices: Vec<&[u8]> = rep_paths.iter().map(Vec::as_slice).collect();
+            match WalkGraph::open_listing(&objects, self.repo.object_hash(), &key_slices, false) {
+                Ok(graph) => graph,
+                Err(
+                    crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_),
+                ) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+
+        if let Some(graph) = bloom_graph {
+            for (id, (old, tree)) in large_commits {
+                if old == Some(tree) {
+                    if self.match_empty && has_empty_small {
+                        outlines.entry(empty_hash).or_default()[large].push(id);
+                    }
+                    continue;
+                }
+                // Commit-graph changed-path Bloom filters encode diffs against
+                // the first parent. Every non-root, single-parent commit whose
+                // filter misses every representative path from `sides[small]`
+                // cannot match any non-empty commit on `sides[small]`.
+                if old.is_some()
+                    && !has_empty_small
+                    && let Some(pos) = graph.position(id.oid())
+                    && graph.unchanged(pos)
+                {
+                    bloom_skipped.push((id, (old, tree)));
+                } else {
+                    large_to_diff.push((id, (old, tree)));
                 }
             }
-            for (id, outline) in self.outlines(&commits)? {
-                if side == small {
-                    outlines.entry(outline).or_default()[side].push(id);
-                } else if let Some(group) = outlines.get_mut(&outline) {
-                    group[side].push(id);
+            match graph.check_query() {
+                Ok(()) => {}
+                Err(
+                    crate::store::Error::Malformed(_) | crate::store::Error::GenerationMismatch(_),
+                ) => {
+                    // Fail closed on corrupt/stale commit-graph: diff skipped commits normally.
+                    large_to_diff.append(&mut bloom_skipped);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            for (id, (old, tree)) in large_commits {
+                if old == Some(tree) {
+                    if self.match_empty && has_empty_small {
+                        outlines.entry(empty_hash).or_default()[large].push(id);
+                    }
+                    continue;
+                }
+                large_to_diff.push((id, (old, tree)));
+            }
+        }
+
+        for (id, outline, _) in self.outlines(&large_to_diff, false)? {
+            if let Some(group) = outlines.get_mut(&outline) {
+                group[large].push(id);
+            }
+        }
+
+        // Phase 3: Compute exact patch-ids only for outline-matched groups.
+        let mut matched_groups: Vec<[Vec<ObjectId>; 2]> = outlines
+            .into_values()
+            .filter(|group| group.iter().all(|ids| !ids.is_empty()))
+            .collect();
+        if matched_groups.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        // Collect distinct uncached TreePairs needed across all matched groups.
+        let mut needed_pairs: Vec<TreePair> = Vec::new();
+        let mut seen_pairs: HashSet<TreePair> = HashSet::new();
+        for group in &matched_groups {
+            for (side, ids) in group.iter().enumerate() {
+                let pair_map = if side == small {
+                    &small_pairs
+                } else {
+                    &large_pairs
+                };
+                for &id in ids {
+                    if let Some(&pair) = pair_map.get(&id)
+                        && !self.ids.contains_key(&pair)
+                        && seen_pairs.insert(pair)
+                    {
+                        needed_pairs.push(pair);
+                    }
                 }
             }
         }
+        self.populate_signatures(&needed_pairs)?;
+
         let mut result = HashSet::new();
-        for group in outlines.into_values() {
-            if group.iter().any(Vec::is_empty) {
-                continue;
-            }
+        for group in matched_groups.drain(..) {
             let mut patches: HashMap<ObjectId, [Vec<ObjectId>; 2]> = HashMap::new();
             for (side, ids) in group.into_iter().enumerate() {
+                let pair_map = if side == small {
+                    &small_pairs
+                } else {
+                    &large_pairs
+                };
                 for id in ids {
-                    if let Some(signature) = self.signature(walk, id)? {
+                    if let Some(&pair) = pair_map.get(&id)
+                        && let Some(&signature) = self.ids.get(&pair)
+                    {
                         patches.entry(signature).or_default()[side].push(id);
                     }
                 }
@@ -270,34 +490,58 @@ impl<'a> Signatures<'a> {
     }
 
     /// The outline of each commit that has one. Outlines do not depend on each
-    /// other, so workers share a long list. Each reads its own trees.
-    fn outlines(&mut self, commits: &[Compared]) -> Result<Vec<(ObjectId, u64)>, Error> {
+    /// other, so workers share a long list via forked pack readers.
+    fn outlines(
+        &mut self,
+        commits: &[Compared],
+        want_rep: bool,
+    ) -> Result<Vec<CommitOutline>, Error> {
         let match_empty = self.match_empty;
         let list = |trees: &mut TreeChanges, commits: &[Compared]| {
             let outline = |&(id, pair): &Compared| {
-                let outline = outline(trees, pair, match_empty).transpose()?;
-                Some(outline.map(|outline| (id, outline)))
+                let found = outline_with_rep(trees, pair, match_empty, want_rep).transpose()?;
+                Some(found.map(|(hash, rep)| (id, hash, rep)))
             };
             commits.iter().filter_map(outline).collect::<Result<_, _>>()
         };
         let workers = std::thread::available_parallelism()
-            .map_or(1, |count| count.get().min(4))
+            .map_or(1, |count| count.get().min(8))
             .min(commits.len() / COMMITS_PER_WORKER);
         if workers < 2 {
             return list(&mut self.trees, commits);
         }
+        #[cfg(unix)]
+        {
+            self.trees.objects.expect_long_walk();
+            self.trees
+                .objects
+                .prepare_parallel_reads(commits.len().saturating_mul(4));
+        }
         let mut all: Vec<Result<Vec<_>, Error>> = Vec::new();
         let io = crate::fsx::current_io_scope();
         let (repo, list) = (self.repo, &list);
+        let mut worker_readers: Vec<Option<crate::inspection::InspectionObjects>> =
+            Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            #[cfg(unix)]
+            let forked = self.trees.objects.history_reader();
+            #[cfg(not(unix))]
+            let forked = None;
+            worker_readers.push(forked);
+        }
         std::thread::scope(|scope| -> Result<(), Error> {
             let mut chunks = commits.chunks(commits.len().div_ceil(workers));
             let first = chunks.next().unwrap_or_default();
             let mut tasks = Vec::new();
-            for chunk in chunks {
+            for (chunk, forked) in chunks.zip(worker_readers) {
                 let io = io.clone();
                 let work = move || {
                     let _guard = crate::fsx::enter_io_scope(io);
-                    list(&mut TreeChanges::new(repo)?, chunk)
+                    let mut trees = match forked {
+                        Some(reader) => TreeChanges::with_reader(reader),
+                        None => TreeChanges::new(repo)?,
+                    };
+                    list(&mut trees, chunk)
                 };
                 tasks.push(std::thread::Builder::new().spawn_scoped(scope, work)?);
             }
@@ -317,25 +561,105 @@ impl<'a> Signatures<'a> {
         Ok(result)
     }
 
-    fn signature(&mut self, walk: &mut QueryWalk, id: ObjectId) -> Result<Option<ObjectId>, Error> {
-        let Some((old, tree)) = Self::trees(walk, id)? else {
-            return Ok(None);
-        };
-        if let Some(&signature) = self.ids.get(&(old, tree)) {
-            return Ok(Some(signature));
+    fn populate_signatures(&mut self, pairs: &[TreePair]) -> Result<(), Error> {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |count| count.get().min(8))
+            .min(pairs.len() / 8);
+        if workers < 2 {
+            for &pair in pairs {
+                let (sig, _bytes) = Self::compute_signature(&mut self.trees, pair)?;
+                #[cfg(test)]
+                {
+                    self.bytes += _bytes;
+                }
+                self.ids.insert(pair, sig);
+            }
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            self.trees.objects.expect_long_walk();
+            self.trees
+                .objects
+                .prepare_parallel_reads(pairs.len().saturating_mul(4));
+        }
+        let io = crate::fsx::current_io_scope();
+        let repo = self.repo;
+        let mut worker_readers: Vec<Option<crate::inspection::InspectionObjects>> =
+            Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            #[cfg(unix)]
+            let forked = self.trees.objects.history_reader();
+            #[cfg(not(unix))]
+            let forked = None;
+            worker_readers.push(forked);
+        }
+        let mut all: Vec<Result<Vec<ComputedSig>, Error>> = Vec::new();
+        std::thread::scope(|scope| -> Result<(), Error> {
+            let mut chunks = pairs.chunks(pairs.len().div_ceil(workers));
+            let first = chunks.next().unwrap_or_default();
+            let mut tasks = Vec::new();
+            for (chunk, forked) in chunks.zip(worker_readers) {
+                let io = io.clone();
+                let work = move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    let mut trees = match forked {
+                        Some(reader) => TreeChanges::with_reader(reader),
+                        None => TreeChanges::new(repo)?,
+                    };
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &pair in chunk {
+                        let (sig, bytes) = Self::compute_signature(&mut trees, pair)?;
+                        out.push((pair, sig, bytes));
+                    }
+                    Ok::<_, Error>(out)
+                };
+                tasks.push(std::thread::Builder::new().spawn_scoped(scope, work)?);
+            }
+            let mut first_out = Vec::with_capacity(first.len());
+            for &pair in first {
+                let (sig, bytes) = Self::compute_signature(&mut self.trees, pair)?;
+                first_out.push((pair, sig, bytes));
+            }
+            all.push(Ok(first_out));
+            for task in tasks {
+                all.push(
+                    task.join()
+                        .map_err(|_| store_corrupt("cherry worker failed"))?,
+                );
+            }
+            Ok(())
+        })?;
+        for part in all {
+            for (pair, sig, _bytes) in part? {
+                #[cfg(test)]
+                {
+                    self.bytes += _bytes;
+                }
+                self.ids.insert(pair, sig);
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_signature(
+        trees: &mut TreeChanges,
+        (old, tree): TreePair,
+    ) -> Result<(ObjectId, usize), Error> {
+        let mut total_bytes = 0usize;
+        if old == Some(tree) {
+            let signature = hash_chunks(tree.kind(), &[])?;
+            return Ok((signature, 0));
         }
         let mut file_ids = Vec::new();
-        for (path, row) in self.trees.between(old, tree, &[])? {
+        for (path, row) in trees.between(old, tree, &[])? {
             let mut patch = Vec::new();
-            let mut version = |entry| diff_blob(&mut self.trees.objects, entry);
+            let mut version = |entry| diff_blob(&mut trees.objects, entry);
             let before = row.before.as_ref().map(&mut version).transpose()?;
             let after = row.after.as_ref().map(&mut version).transpose()?;
             let bytes = before.as_ref().map_or(0, |v| v.data.len())
                 + after.as_ref().map_or(0, |v| v.data.len());
-            #[cfg(test)]
-            {
-                self.bytes += bytes;
-            }
+            total_bytes += bytes;
             if bytes > FILE_BYTES {
                 return Err(Error::GraphLimit {
                     resource: "cherry blob bytes",
@@ -352,7 +676,7 @@ impl<'a> Signatures<'a> {
             } else {
                 render_patch(&mut patch, &path, before.as_ref(), after.as_ref())?;
             }
-            patch_id::read(patch.as_slice(), id.kind(), Mode::Stable, |entry| {
+            patch_id::read(patch.as_slice(), tree.kind(), Mode::Stable, |entry| {
                 file_ids.push(entry.patch);
                 Ok(())
             })?;
@@ -360,8 +684,21 @@ impl<'a> Signatures<'a> {
         file_ids.sort_unstable();
         // Commits that change nothing share one patch, as in C Git.
         let chunks = file_ids.iter().map(ObjectId::as_slice).collect::<Vec<_>>();
-        let signature = hash_chunks(id.kind(), &chunks)?;
-        self.ids.insert((old, tree), signature);
+        let signature = hash_chunks(tree.kind(), &chunks)?;
+        Ok((signature, total_bytes))
+    }
+
+    #[cfg(test)]
+    fn signature(&mut self, walk: &mut QueryWalk, id: ObjectId) -> Result<Option<ObjectId>, Error> {
+        let Some(pair) = Self::trees(walk, id)? else {
+            return Ok(None);
+        };
+        if let Some(&signature) = self.ids.get(&pair) {
+            return Ok(Some(signature));
+        }
+        let (signature, bytes) = Self::compute_signature(&mut self.trees, pair)?;
+        self.bytes += bytes;
+        self.ids.insert(pair, signature);
         Ok(Some(signature))
     }
 }
