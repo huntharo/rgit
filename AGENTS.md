@@ -21,6 +21,40 @@ Before local `cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo 
 - Reuse existing warm worktrees (via `move_thread_workspace`) instead of creating fresh worktrees that recompile all 149 packages from scratch. Squash-merge warm-worktree PRs **without `--delete-branch`**.
 - After pushing or merging a PR, skip extra local build/test loops and delete the worktree’s `target/` and `.local/` caches once idle.
 
+## Branch workflow
+
+Follow this order for every PR, including drafts, unless the operator overrides it: commit, audit, fix, review with auto-fix, settle findings, open the PR. Mark progress on the work thread with `manage_thread_reactions`. Use only `add` and `remove`, because `set` and `clear` drop unrelated reactions.
+
+1. **Commit and audit.** Commit the branch, fetch, and read its full diff from the merge base (`git diff origin/main...HEAD`). Add 👀 when starting all three audits on that commit:
+
+   | Audit | What it must exercise in rgit |
+   | --- | --- |
+   | [`model-based-bug-hunt`](.agents/skills/model-based-bug-hunt/SKILL.md) | Rules and state the branch touches, compared with an independent model or black-box C Git through real `rgit-core`, `rgit-kernel` or CLI entry points. |
+   | [`rgit-scaling-audit`](.agents/skills/rgit-scaling-audit/SKILL.md) | Deterministic operation and byte counts at `n`, `2n` and `4n` for each dimension the branch affects. |
+   | `ge-deterministic-simulation-testing` | Replayable schedules, crashes or faults against real write, lock, recovery and transport entry points. [`dst-state-machine-audit`](.agents/skills/dst-state-machine-audit/SKILL.md) lists rgit's seams and failpoints. |
+
+   - `ge-deterministic-simulation-testing` is installed with the agent, not stored in this repository.
+   - Record for each audit who ran it, the tested SHA, seeds or commands, measured sizes, results and limits, including audits that found nothing.
+   - Report an audit, or any part of one, that is unavailable or does not apply, with the reason. Never count it as run. Reading a skill, passing the ordinary suites, or timings alone do not complete an audit.
+   - The clean-room, CPU checkout and targeted-test rules in this file still apply, including where a skill suggests `cargo test --workspace`.
+2. **Fix.** Fix confirmed issues, pin each one with a named regression test, rerun the affected checks, and commit.
+3. **Review.** Before opening the PR, run a managed review of the committed branch against `main`: call `start_review` with `afterReview: "auto-fix"`, `reviewBackend: "codex"`, `model: "gpt-6.3-astra"` and `reasoningEffort: "high"`. Never use Fable for this workflow. The review starts after the turn ends, so pass the remaining steps as `continuation` and end the turn.
+   - If the managed launcher or model is unavailable, report the blocker and wait for an explicit operator override. Do not silently substitute a static review or another model.
+   - Commit the fixes, rerun the affected checks, and settle every finding as described in [Deferred work and reviews](#deferred-work-and-reviews).
+   - Add 🚀 only once the review with auto-fix has run.
+4. **Open the PR.** Include the audit records and review outcome in the PR description.
+
+After substantial new development, remove only the affected markers, rerun those steps, and restore each marker on its rerun. CI-only repairs and conflict-only rebases do not require a full restart.
+
+After merge, remove 👀 and 🚀 and leave other reactions alone. After a direct push to `main`, remove those markers and add ✅ once a fresh fetch shows that `origin/main` contains the intended commits.
+
+## Deferred work and reviews
+
+- Settle every tracked finding (`list_reviews`) with `update_review_item`: `addressed` with the fix evidence, after committing the fix; `declined` with the reason; or `deferred` with the `todoId` of a linked `add_todo` card.
+- Raise an `add_todo` card for other work worth doing outside the change. A note in a PR description, commit message or code comment does not replace the card.
+- Give the card a `send_message` action when an existing thread owns the work, otherwise `start_thread`. Its prompt must stand alone, because the destination cannot see the card.
+- A finding not worth doing needs no card. Explain that decision in your reply.
+
 ## Dependency changes
 
 - Preserve Rust 1.100.1 support (the pinned toolchain and MSRV) and use the locked workspace graph in checks.
