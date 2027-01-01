@@ -686,14 +686,18 @@ impl Repository {
                             let io = io_scope.clone();
                             handles.push(std::thread::Builder::new().spawn_scoped(
                                 scope,
-                                move || {
+                                move || -> Result<(WorkerScratch, crate::store::HotpathCounters), Error> {
                                     let _guard = crate::fsx::enter_io_scope(io);
-                                    run_slice(&mut session, slice)
+                                    let scratch = run_slice(&mut session, slice)?;
+                                    Ok((scratch, crate::store::hotpath_counters()))
                                 },
                             ));
                         }
                         let mut collected = Vec::with_capacity(workers);
-                        collected.push(run_slice(&mut reader, first_chunk));
+                        collected.push(
+                            run_slice(&mut reader, first_chunk)
+                                .map(|scratch| (scratch, Default::default())),
+                        );
                         for handle in handles {
                             match handle {
                                 Ok(h) => match h.join() {
@@ -708,7 +712,12 @@ impl Repository {
                         collected
                     });
                     for res in results {
-                        worker_states.push(res?);
+                        let (scratch, work) = res?;
+                        crate::store::add_scan_work(&work);
+                        crate::store::count_work(|total| {
+                            total.pack_catalog_opens += work.pack_catalog_opens;
+                        });
+                        worker_states.push(scratch);
                     }
                     true
                 } else {

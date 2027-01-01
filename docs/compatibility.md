@@ -6238,9 +6238,11 @@ parsed metadata or incurring full-object RAM spikes:
     frontier fallback across SHA-1 and SHA-256.
 - **Streaming graph-only `log --format` (`PWR-1317`)**:
   - Format strings that reference only commit-graph fields (`%H`, `%h`, `%T`,
-    `%t`, `%P`, `%p`, `%ct`, `%cI`, etc.) stream directly from `WalkGraph`
-    without inflating commit objects while preserving ADR-0002 entry and
-    answer verification.
+    `%t`, `%P`, `%p`, `%ct`, `%m`) stream directly from `WalkGraph` without
+    inflating interior commit objects (matching C Git), while verifying entry
+    tips/exclusions against commit objects, checking generation recurrence and
+    parent bounds, and requiring physical ODB presence (`covered`) for every
+    emitted commit, boundary, and printed parent OID (see [ADR 0002](decisions/0002-compute-ancestry-from-decoded-parent-edges.md)).
 - **`patch-id` whitespace parity (`PWR-1311`)**:
   - Strips only Git's four ASCII whitespace bytes (`0x09`, `0x0A`, `0x0D`,
     `0x20`) in `--stable` and `--unstable` modes, preserving vertical tab

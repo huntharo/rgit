@@ -348,13 +348,19 @@ impl<'a> Signatures<'a> {
         let mut large_to_diff = Vec::with_capacity(large_commits.len());
         let mut bloom_skipped: Vec<Compared> = Vec::new();
 
+        let common = self.repo.common_anchor()?;
         let bloom_graph = if can_bloom
             && !rep_paths.is_empty()
             && rep_paths.len() <= MAX_BLOOM_PATHS
             && large_commits.len() >= BLOOM_MIN_COMMITS
+            && self.repo.config_bool("core.commitgraph")? != Some(false)
             && self.repo.config_bool("commitgraph.readchangedpaths")? != Some(false)
+            && !self
+                .repo
+                .has_history_overrides(&common, crate::GraphLimits::default())?
+            && !self.trees.objects.has_replacements()
         {
-            let objects = self.repo.common_anchor()?.sub(b"objects")?;
+            let objects = common.sub(b"objects")?;
             let key_slices: Vec<&[u8]> = rep_paths.iter().map(Vec::as_slice).collect();
             match WalkGraph::open_listing(&objects, self.repo.object_hash(), &key_slices, false) {
                 Ok(graph) => graph,
@@ -517,7 +523,7 @@ impl<'a> Signatures<'a> {
                 .objects
                 .prepare_parallel_reads(commits.len().saturating_mul(4));
         }
-        let mut all: Vec<Result<Vec<_>, Error>> = Vec::new();
+        let mut all: Vec<Result<(Vec<_>, crate::store::HotpathCounters), Error>> = Vec::new();
         let io = crate::fsx::current_io_scope();
         let (repo, list) = (self.repo, &list);
         let mut worker_readers: Vec<Option<crate::inspection::InspectionObjects>> =
@@ -541,11 +547,12 @@ impl<'a> Signatures<'a> {
                         Some(reader) => TreeChanges::with_reader(reader),
                         None => TreeChanges::new(repo)?,
                     };
-                    list(&mut trees, chunk)
+                    let rows = list(&mut trees, chunk)?;
+                    Ok::<_, Error>((rows, crate::store::hotpath_counters()))
                 };
                 tasks.push(std::thread::Builder::new().spawn_scoped(scope, work)?);
             }
-            all.push(list(&mut self.trees, first));
+            all.push(list(&mut self.trees, first).map(|rows| (rows, Default::default())));
             for task in tasks {
                 all.push(
                     task.join()
@@ -556,7 +563,12 @@ impl<'a> Signatures<'a> {
         })?;
         let mut result = Vec::with_capacity(commits.len());
         for part in all {
-            result.append(&mut part?);
+            let (mut rows, work) = part?;
+            crate::store::add_scan_work(&work);
+            crate::store::count_work(|total| {
+                total.pack_catalog_opens += work.pack_catalog_opens;
+            });
+            result.append(&mut rows);
         }
         Ok(result)
     }
@@ -594,7 +606,8 @@ impl<'a> Signatures<'a> {
             let forked = None;
             worker_readers.push(forked);
         }
-        let mut all: Vec<Result<Vec<ComputedSig>, Error>> = Vec::new();
+        let mut all: Vec<Result<(Vec<ComputedSig>, crate::store::HotpathCounters), Error>> =
+            Vec::new();
         std::thread::scope(|scope| -> Result<(), Error> {
             let mut chunks = pairs.chunks(pairs.len().div_ceil(workers));
             let first = chunks.next().unwrap_or_default();
@@ -612,7 +625,7 @@ impl<'a> Signatures<'a> {
                         let (sig, bytes) = Self::compute_signature(&mut trees, pair)?;
                         out.push((pair, sig, bytes));
                     }
-                    Ok::<_, Error>(out)
+                    Ok::<_, Error>((out, crate::store::hotpath_counters()))
                 };
                 tasks.push(std::thread::Builder::new().spawn_scoped(scope, work)?);
             }
@@ -621,7 +634,7 @@ impl<'a> Signatures<'a> {
                 let (sig, bytes) = Self::compute_signature(&mut self.trees, pair)?;
                 first_out.push((pair, sig, bytes));
             }
-            all.push(Ok(first_out));
+            all.push(Ok((first_out, Default::default())));
             for task in tasks {
                 all.push(
                     task.join()
@@ -631,7 +644,12 @@ impl<'a> Signatures<'a> {
             Ok(())
         })?;
         for part in all {
-            for (pair, sig, _bytes) in part? {
+            let (rows, work) = part?;
+            crate::store::add_scan_work(&work);
+            crate::store::count_work(|total| {
+                total.pack_catalog_opens += work.pack_catalog_opens;
+            });
+            for (pair, sig, _bytes) in rows {
                 #[cfg(test)]
                 {
                     self.bytes += _bytes;

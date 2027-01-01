@@ -19,38 +19,62 @@ pub(in crate::write) fn blob_with_algorithm(
     options: BlobOptions,
     algorithm: Option<DiffAlgorithm>,
 ) -> Result<BlobPlan, MergeError> {
-    match algorithm {
-        None | Some(DiffAlgorithm::Histogram) => blob(base, ours, theirs, labels, style, options),
-        Some(DiffAlgorithm::Patience) => {
-            super::patience::merge([base, ours, theirs], labels, style, options)
-        }
-        Some(alg) => {
-            if [base, ours, theirs]
-                .iter()
-                .any(|data| data.iter().take(8000).copied().any(merge::binary_byte))
-            {
-                return merge::merge_blob_styled_with_options(
-                    base, ours, theirs, labels, style, options,
-                );
+    blob_with_algorithm_and_cr(
+        [base, ours, theirs],
+        labels,
+        style,
+        options,
+        algorithm,
+        false,
+    )
+}
+
+pub(in crate::write) fn blob_with_algorithm_and_cr(
+    inputs: [&[u8]; 3],
+    labels: MergeLabels<'_>,
+    style: ConflictStyle,
+    options: BlobOptions,
+    algorithm: Option<DiffAlgorithm>,
+    ignore_cr_at_eol: bool,
+) -> Result<BlobPlan, MergeError> {
+    let [base, ours, theirs] = inputs;
+    if !ignore_cr_at_eol {
+        match algorithm {
+            None | Some(DiffAlgorithm::Histogram) => {
+                return blob(base, ours, theirs, labels, style, options);
             }
-            let merged = combine(
-                [base, ours, theirs],
-                &FileOptions {
-                    labels: [labels.ours, labels.base, labels.theirs],
-                    style,
-                    favor: options.favor,
-                    marker_width: options.marker_width,
-                },
-                options.space,
-                alg,
-            )?;
-            Ok(if merged.conflicts == 0 {
-                BlobPlan::Clean(merged.output)
-            } else {
-                BlobPlan::Conflict(merged.output)
-            })
+            Some(DiffAlgorithm::Patience) => {
+                return super::patience::merge([base, ours, theirs], labels, style, options);
+            }
+            Some(_) => {}
         }
+    } else if algorithm == Some(DiffAlgorithm::Patience) {
+        return super::patience::merge_with_cr([base, ours, theirs], labels, style, options, true);
     }
+    if [base, ours, theirs]
+        .iter()
+        .any(|data| data.iter().take(8000).copied().any(merge::binary_byte))
+    {
+        return merge::merge_blob_styled_with_options(base, ours, theirs, labels, style, options);
+    }
+    let alg = algorithm.unwrap_or(DiffAlgorithm::Histogram);
+    let merged = combine_with_cr(
+        [base, ours, theirs],
+        &FileOptions {
+            labels: [labels.ours, labels.base, labels.theirs],
+            style,
+            favor: options.favor,
+            marker_width: options.marker_width,
+        },
+        options.space,
+        alg,
+        ignore_cr_at_eol,
+    )?;
+    Ok(if merged.conflicts == 0 {
+        BlobPlan::Clean(merged.output)
+    } else {
+        BlobPlan::Conflict(merged.output)
+    })
 }
 
 pub(in crate::write) fn blob(
@@ -177,11 +201,37 @@ struct Conflict {
     right: Range<usize>,
 }
 
+pub(super) fn line_key_with_cr(line: &[u8], space: LineSpace, ignore_cr_at_eol: bool) -> Vec<u8> {
+    if ignore_cr_at_eol && space == LineSpace::Exact {
+        if let Some(stem) = line.strip_suffix(b"\r\n") {
+            let mut out = Vec::with_capacity(stem.len() + 1);
+            out.extend_from_slice(stem);
+            out.push(b'\n');
+            return out;
+        }
+        if let Some(stem) = line.strip_suffix(b"\r") {
+            return stem.to_vec();
+        }
+        return line.to_vec();
+    }
+    merge::line_key(line, space)
+}
+
 fn combine(
     input: [&[u8]; 3],
     options: &FileOptions<'_>,
     space: LineSpace,
     algorithm: DiffAlgorithm,
+) -> Result<FileMerge, MergeError> {
+    combine_with_cr(input, options, space, algorithm, false)
+}
+
+fn combine_with_cr(
+    input: [&[u8]; 3],
+    options: &FileOptions<'_>,
+    space: LineSpace,
+    algorithm: DiffAlgorithm,
+    ignore_cr_at_eol: bool,
 ) -> Result<FileMerge, MergeError> {
     // The kernel uses LineWorkLimit both for input admission and for
     // alignment work. Only the latter may retry with a different algorithm.
@@ -198,12 +248,12 @@ fn combine(
     let normalized;
     let keys;
     let raw = lines.each_ref().map(Vec::as_slice);
-    let [base, left, right] = if space == LineSpace::Exact {
+    let [base, left, right] = if space == LineSpace::Exact && !ignore_cr_at_eol {
         raw
     } else {
         normalized = raw.map(|side| {
             side.iter()
-                .map(|line| merge::line_key(line, space))
+                .map(|line| line_key_with_cr(line, space, ignore_cr_at_eol))
                 .collect::<Vec<_>>()
         });
         keys = normalized

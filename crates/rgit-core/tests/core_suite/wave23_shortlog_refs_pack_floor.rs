@@ -543,20 +543,28 @@ fn cherry_bloom_disjoint_scaling_empty_commits_and_corrupt_graph_fail_closed_dua
 
             let repo = Repository::discover_history(root)?;
             reset_hotpath_counters();
-            let rows = repo.cherry(
-                Some(BStr::new("main")),
-                Some(BStr::new("topic")),
-                None,
-                false,
-            )?;
+            let (rows, perf) = rgit_core::measure_status_perf(|| {
+                repo.cherry(
+                    Some(BStr::new("main")),
+                    Some(BStr::new("topic")),
+                    None,
+                    false,
+                )
+            });
+            let rows = rows?;
             let hp = hotpath_counters();
+            let healthy_pack_reads = hp.pack_record_reads;
             let got: String = rows
                 .iter()
                 .map(|r| format!("{} {}\n", if r.equivalent { '-' } else { '+' }, r.id))
                 .collect();
             let exp = String::from_utf8(git(root, &["cherry", "main", "topic"])?.stdout)?;
             assert_eq!(got, exp, "{hash} n={n}: cherry parity");
-            tree_reads_by_n.push(hp.odb_tree_reads);
+            assert!(
+                perf.tree_reads > 0 && healthy_pack_reads > 0,
+                "{hash} n={n}: expected nonzero reads: perf={perf:?} hp={hp:?}"
+            );
+            tree_reads_by_n.push(perf.tree_reads);
 
             // Also verify `rev-list --cherry-mark` parity.
             let rl = repo.rev_list(
@@ -583,15 +591,34 @@ fn cherry_bloom_disjoint_scaling_empty_commits_and_corrupt_graph_fail_closed_dua
                 "{hash} n={n}: rev-list --cherry-mark parity"
             );
 
-            // At n=40, also verify empty commits + corrupt commit-graph fail-closed fallback.
+            // At n=40, also verify corrupt BIDX Bloom lookup fallback, replacement/
+            // core.commitGraph=false disabling, and empty commits.
             if n == 40 {
-                // Corrupt commit-graph file -> must fall back cleanly and match Git!
+                // Corrupt every BIDX offset entry to 0xFFFF_FFFF so a referenced
+                // Bloom lookup is guaranteed to fail closed and re-diff skipped trees.
                 let graph_path = root.join(".git/objects/info/commit-graph");
-                let mut bytes = fs::read(&graph_path)?;
-                let mid = bytes.len() / 2;
-                bytes[mid] ^= 0xff;
+                let good_cg = fs::read(&graph_path)?;
+                let mut bad_cg = good_cg.clone();
+                let chunks = bad_cg[6] as usize;
+                let mut bidx_span = None;
+                for c in 0..chunks {
+                    let off = 8 + c * 12;
+                    let next_off = off + 12;
+                    if &bad_cg[off..off + 4] == b"BIDX" {
+                        let start =
+                            u64::from_be_bytes(bad_cg[off + 4..off + 12].try_into()?) as usize;
+                        let end =
+                            u64::from_be_bytes(bad_cg[next_off + 4..next_off + 12].try_into()?)
+                                as usize;
+                        bidx_span = Some((start, end));
+                        break;
+                    }
+                }
+                let (bidx_start, bidx_end) = bidx_span.ok_or("missing BIDX chunk")?;
+                bad_cg[bidx_start..bidx_end].fill(0xff);
                 fs::remove_file(&graph_path)?;
-                fs::write(&graph_path, &bytes)?;
+                fs::write(&graph_path, &bad_cg)?;
+                reset_hotpath_counters();
                 let repo_corrupt = Repository::discover_history(root)?;
                 let rows_corrupt = repo_corrupt.cherry(
                     Some(BStr::new("main")),
@@ -599,14 +626,47 @@ fn cherry_bloom_disjoint_scaling_empty_commits_and_corrupt_graph_fail_closed_dua
                     None,
                     false,
                 )?;
+                let corrupt_reads = hotpath_counters().pack_record_reads;
                 let got_corrupt: String = rows_corrupt
                     .iter()
                     .map(|r| format!("{} {}\n", if r.equivalent { '-' } else { '+' }, r.id))
                     .collect();
                 assert_eq!(
                     got_corrupt, exp,
-                    "{hash}: corrupt commit-graph must fail closed to full parity"
+                    "{hash}: corrupt BIDX Bloom offset must fail closed to full parity"
                 );
+                assert!(
+                    corrupt_reads > healthy_pack_reads + 20,
+                    "{hash}: corrupt BIDX must trigger full tree fallback (corrupt={corrupt_reads}, healthy={healthy_pack_reads})"
+                );
+
+                // Restore valid graph and verify `core.commitGraph=false` disables
+                // Bloom pruning cleanly (reading trees directly with exact parity).
+                fs::remove_file(&graph_path)?;
+                fs::write(&graph_path, &good_cg)?;
+                git(root, &["config", "core.commitGraph", "false"])?;
+                reset_hotpath_counters();
+                let repo_nocg = Repository::discover_history(root)?;
+                let rows_nocg = repo_nocg.cherry(
+                    Some(BStr::new("main")),
+                    Some(BStr::new("topic")),
+                    None,
+                    false,
+                )?;
+                let nocg_reads = hotpath_counters().pack_record_reads;
+                let got_nocg: String = rows_nocg
+                    .iter()
+                    .map(|r| format!("{} {}\n", if r.equivalent { '-' } else { '+' }, r.id))
+                    .collect();
+                assert_eq!(
+                    got_nocg, exp,
+                    "{hash}: core.commitGraph=false cherry parity"
+                );
+                assert!(
+                    nocg_reads > healthy_pack_reads + 20,
+                    "{hash}: core.commitGraph=false must bypass Bloom pruning (nocg={nocg_reads}, healthy={healthy_pack_reads})"
+                );
+                git(root, &["config", "--unset", "core.commitGraph"])?;
                 let _ = fs::remove_file(&graph_path);
 
                 // Empty commits on both sides must match Git (Bloom disables cleanly).
@@ -650,14 +710,28 @@ fn point_index_windowed_mark_present_and_clustered_read_parity_dual_hash() -> Re
         let root = dir.path();
         git(root, &["init", "-q", "-b", "main", "--object-format", hash])?;
 
-        // Create 600 packed commits + blobs in a single packfile so batch_locate &
-        // rev-list commit-graph coverage exercise windowed mark_present & clustered reads.
-        let mut stream = String::new();
-        for i in 0..600usize {
+        // Build a sparse pack with ~20,000 unique blobs in a base commit plus
+        // 80 packed commits so `pending.len() == 80 > 64` AND
+        // `80 * 2048 < count * width / 2`, genuinely executing the
+        // `mark_present_windowed_slice` branch for both SHA-1 and SHA-256.
+        let mut stream = String::with_capacity(1024 * 1024);
+        stream.push_str(
+            "commit refs/heads/main\nmark :1\ncommitter Wave23 <w23@example.invalid> 1700000000 +0000\ndata 4\nseed\n",
+        );
+        for b in 0..20_000usize {
+            let payload = format!("b{b:05}");
+            stream.push_str(&format!(
+                "M 100644 inline d{:02}/f{b:05}\ndata {}\n{payload}\n",
+                b % 50,
+                payload.len(),
+            ));
+        }
+        for i in 1..=80usize {
             let body = format!("payload-{i:04}\n");
             let msg = format!("commit {i:04}\n");
+            let from_line = if i == 1 { "from :1\n" } else { "" };
             stream.push_str(&format!(
-                "commit refs/heads/main\ncommitter Wave23 <w23@example.invalid> {} +0000\ndata {}\n{msg}M 100644 inline f.txt\ndata {}\n{body}\n",
+                "commit refs/heads/main\ncommitter Wave23 <w23@example.invalid> {} +0000\ndata {}\n{msg}{from_line}M 100644 inline hot.txt\ndata {}\n{body}\n",
                 1_700_000_000 + i,
                 msg.len(),
                 body.len(),
@@ -665,6 +739,27 @@ fn point_index_windowed_mark_present_and_clustered_read_parity_dual_hash() -> Re
         }
         fast_import(root, &stream)?;
         git(root, &["repack", "-adq"])?;
+
+        // Add 2 loose commits on top (still indexed by commit-graph) so the
+        // windowed pack coverage pass exercises BOTH pack hits (81) and pack
+        // misses (2, resolved via loose objects).
+        let mut loose_stream = String::new();
+        for i in 81..=82usize {
+            let body = format!("loose-{i:04}\n");
+            let msg = format!("loose {i:04}\n");
+            let from_line = if i == 81 {
+                "from refs/heads/main^0\n"
+            } else {
+                ""
+            };
+            loose_stream.push_str(&format!(
+                "commit refs/heads/main\ncommitter Wave23 <w23@example.invalid> {} +0000\ndata {}\n{msg}{from_line}M 100644 inline hot.txt\ndata {}\n{body}\n",
+                1_700_000_000 + i,
+                msg.len(),
+                body.len(),
+            ));
+        }
+        fast_import(root, &loose_stream)?;
         git(root, &["commit-graph", "write", "--reachable"])?;
 
         let repo = Repository::discover_history(root)?;
@@ -678,12 +773,16 @@ fn point_index_windowed_mark_present_and_clustered_read_parity_dual_hash() -> Re
             .map(|l| ObjectId::from_hex(l.as_bytes()).map_err(Into::into))
             .collect::<Result<_>>()?;
         let got: Vec<ObjectId> = listed.commits.iter().map(|c| c.id).collect();
-        assert_eq!(got, exp, "{hash}: 600-commit packed rev-list parity");
+        assert_eq!(
+            got, exp,
+            "{hash}: sparse windowed mark_present rev-list parity"
+        );
+        assert_eq!(got.len(), 83);
 
-        // Shortlog exercises `batch_locate_packed_for_read` + clustered offset reads + parallel read.
+        // Shortlog exercises `batch_locate_packed_for_read` + clustered offset reads.
         let summary = repo.shortlog(BStr::new("HEAD"), false, true, true)?;
         assert_eq!(summary.len(), 1);
-        assert_eq!(summary[0].count, 600, "{hash}: 600 commits summarized");
+        assert_eq!(summary[0].count, 83, "{hash}: 83 commits summarized");
     }
     Ok(())
 }

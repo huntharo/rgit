@@ -408,6 +408,26 @@ fn wave23_cli_request_pull_tag_prefix_and_body_dual_hash_parity() -> Result {
             &["update-ref", "refs/tags/v6.13-signed", signed_oid.trim()],
         )?;
 
+        // Tag containing both a non-signature `-----BEGIN EXAMPLE-----` line
+        // and an inline `-----BEGIN ` before a real PGP signature block (#6).
+        let raw_tricky = format!(
+            "object {head}\ntype commit\ntag v6.13-tricky\ntagger Linus <linus@example.org> 1700000000 +0000\n\n\
+             Notes:\n-----BEGIN EXAMPLE-----\ninline -----BEGIN marker\nkeep this\n\
+             -----BEGIN PGP SIGNATURE-----\n\niQEzBAABCAAdFiEEfake\n-----END PGP SIGNATURE-----\n"
+        );
+        let tricky_oid = String::from_utf8(
+            git_cmd_with_stdin(
+                &work,
+                &["hash-object", "-t", "tag", "-w", "--stdin"],
+                Some(raw_tricky.as_bytes()),
+            )?
+            .stdout,
+        )?;
+        git(
+            &work,
+            &["update-ref", "refs/tags/v6.13-tricky", tricky_oid.trim()],
+        )?;
+
         let bare_str = bare.to_string_lossy().into_owned();
         git(
             &work,
@@ -421,6 +441,7 @@ fn wave23_cli_request_pull_tag_prefix_and_body_dual_hash_parity() -> Result {
                 "refs/tags/v6.13-empty",
                 "refs/tags/v6.13-lw",
                 "refs/tags/v6.13-signed",
+                "refs/tags/v6.13-tricky",
             ],
         )?;
 
@@ -431,6 +452,7 @@ fn wave23_cli_request_pull_tag_prefix_and_body_dual_hash_parity() -> Result {
             "v6.13-empty",
             "v6.13-lw",
             "v6.13-signed",
+            "v6.13-tricky",
             "main",
             "refs/heads/main",
         ] {

@@ -110,9 +110,17 @@ parents next to them, never the excluded history. A left-right count of a
 symmetric range comes from positions without listing a commit. The general
 log walk takes parents, tree and date from rows, keeps at most 64 MiB of
 commit text read outside the file, and reads a commit when it shows or
-matches it. Line history and merge rewriting load the whole history as
-before, because they look past excluded commits. The commit and link
-budgets apply to rows as they do to objects.
+matches it. For graph-only `log --format` templates (`%H`, `%h`, `%T`, `%t`,
+`%P`, `%p`, `%ct`, `%m`, `PWR-1317`) with no pathspecs, decorations, notes, or
+body filters, the streaming fast path matches C Git by verifying every covered
+tip and exclusion against its commit object, checking generation recurrence and
+parent bounds, and verifying physical ODB coverage of every emitted commit,
+boundary, and printed parent OID before streaming `CDAT` metadata without
+inflating interior commit objects (`commit-graph verify`, `fsck`, full-body
+`log`, and `core.commitGraph=false` retain per-commit object validation). Line
+history and merge rewriting load the whole history as before, because they look
+past excluded commits. The commit and link budgets apply to rows as they do to
+objects.
 
 ### Regression coverage
 

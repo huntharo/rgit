@@ -74,11 +74,13 @@ pub fn read(
     let mut buf = vec![0u8; READ_BUF_SIZE];
     let mut start = 0usize;
     let mut end = 0usize;
+    let mut scan_from = 0usize;
     let mut overflow = Vec::new();
 
     loop {
         if start == end {
             start = 0;
+            scan_from = 0;
             end = input.read(&mut buf)?;
             if end == 0 {
                 break;
@@ -88,8 +90,14 @@ pub fn read(
         while start < end {
             // Single-pass fused unified-hunk scanner: scans and strips
             // whitespace directly into `norm_buf` without an intermediate
-            // newline pre-scan or per-word copies.
-            if overflow.is_empty() && !state.stopped && state.mode != Mode::Verbatim {
+            // newline pre-scan or per-word copies. Only invoke when starting
+            // at a fresh line (`scan_from == 0`) so short chunk refills never
+            // re-scan an incomplete long hunk line from byte 0.
+            if overflow.is_empty()
+                && scan_from == 0
+                && !state.stopped
+                && state.mode != Mode::Verbatim
+            {
                 let consumed = state.consume_unified_hunk(&buf[start..end])?;
                 if consumed > 0 {
                     start += consumed;
@@ -100,15 +108,16 @@ pub fn read(
                 }
             }
 
-            let slice = &buf[start..end];
-            if let Some(nl) = slice.find_byte(b'\n') {
-                let line_end = start + nl + 1;
+            let unscanned = &buf[start + scan_from..end];
+            if let Some(rel_nl) = unscanned.find_byte(b'\n') {
+                let line_end = start + scan_from + rel_nl + 1;
+                scan_from = 0;
                 if overflow.is_empty() {
                     let line = &buf[start..line_end];
                     start = line_end;
                     process_line(&mut state, &mut commit, line, hash, &mut visit)?;
                 } else {
-                    if overflow.len().saturating_add(nl + 1) > LIMIT {
+                    if overflow.len().saturating_add(line_end - start) > LIMIT {
                         return Err(limit());
                     }
                     overflow.extend_from_slice(&buf[start..line_end]);
@@ -120,14 +129,18 @@ pub fn read(
                 // Incomplete line at the tail of `buf`.
                 let tail_len = end - start;
                 if overflow.is_empty() && tail_len < READ_BUF_SIZE / 2 {
-                    buf.copy_within(start..end, 0);
-                    start = 0;
-                    end = tail_len;
+                    if start > 0 {
+                        buf.copy_within(start..end, 0);
+                        start = 0;
+                        end = tail_len;
+                    }
+                    scan_from = tail_len;
                     let n = input.read(&mut buf[end..])?;
                     if n == 0 {
                         // EOF without trailing newline.
                         let line = &buf[..end];
                         start = end;
+                        scan_from = 0;
                         process_line(&mut state, &mut commit, line, hash, &mut visit)?;
                         break;
                     }
@@ -136,8 +149,9 @@ pub fn read(
                     if overflow.len().saturating_add(tail_len) > LIMIT {
                         return Err(limit());
                     }
-                    overflow.extend_from_slice(slice);
+                    overflow.extend_from_slice(&buf[start..end]);
                     start = end;
+                    scan_from = 0;
                 }
             }
         }

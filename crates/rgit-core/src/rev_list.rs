@@ -4626,6 +4626,7 @@ impl Repository {
         let simplify = options.simplify_by_decoration || !options.paths.is_empty();
         let direct_simplify = simplify
             && options.order == Order::Default
+            && !options.no_walk
             && !options.ancestry_path
             && !options.maximal_only
             && !options.objects
@@ -4686,6 +4687,8 @@ impl Repository {
             && options.min_parents.is_none()
             && options.max_parents.is_none()
             && !options.include_parents
+            && !options.disk_usage
+            && options.object_type.is_none()
             && options.missing == MissingAction::Error
             && options.order != Order::Default
             && walk.graph.len() > 0
@@ -4996,13 +4999,19 @@ impl Repository {
                                             add_tree(pp, &mut tree_cache, &mut batch);
                                         }
                                         let mut scan_queue: Vec<u32> =
-                                            Vec::with_capacity(queue.len() + 2);
+                                            Vec::with_capacity(MAX_SCAN.min(queue.len() + 2));
                                         for &pp in parent_slice {
+                                            if scan_queue.len() >= MAX_SCAN {
+                                                break;
+                                            }
                                             if !scan_seen.contains(pp) {
                                                 scan_queue.push(pp);
                                             }
                                         }
                                         for &(_, _, qpos) in &queue {
+                                            if scan_queue.len() >= MAX_SCAN {
+                                                break;
+                                            }
                                             if !scan_seen.contains(qpos) {
                                                 scan_queue.push(qpos);
                                             }

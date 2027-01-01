@@ -499,7 +499,6 @@ fn config_boolean(value: &[u8]) -> Option<bool> {
 fn auto_base(
     repo: &Repository,
     patches: &[MailPatch],
-    first_parent: Option<rgit_core::ObjectId>,
 ) -> Result<(rgit_core::ObjectId, Vec<rgit_core::ObjectId>)> {
     const NO_UPSTREAM: &str = "failed to get upstream, if you want to record base commit automatically,\nplease use git branch --set-upstream-to to track a remote branch.\nOr you could specify base commit by --base=<base-commit-id> manually";
     if repo.current_branch()?.is_none() {
@@ -534,7 +533,7 @@ fn auto_base(
         return Err("base commit shouldn't be in revision list".into());
     }
     let hex = base.to_string();
-    Ok(repo.series_base(BStr::new(hex.as_bytes()), first_parent)?)
+    Ok(repo.series_base_for_patches(BStr::new(hex.as_bytes()), patches)?)
 }
 
 fn format_patch(
@@ -701,12 +700,12 @@ fn format_patch(
         None => configured,
     };
     let base = match (explicit, auto) {
-        (_, Some(strict)) => match auto_base(&repo, &patches, first_parent) {
+        (_, Some(strict)) => match auto_base(&repo, &patches) {
             Ok(found) => Some(found),
             Err(_) if !strict => None,
             Err(error) => return Err(error),
         },
-        (Some(base), None) => Some(repo.series_base(BStr::new(base), first_parent)?),
+        (Some(base), None) => Some(repo.series_base_for_patches(BStr::new(base), &patches)?),
         (None, None) => None,
     };
     let base = base.map(|(base, prerequisites)| {

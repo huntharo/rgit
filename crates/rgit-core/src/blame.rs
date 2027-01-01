@@ -1136,165 +1136,201 @@ impl Walk<'_> {
             }
         }
 
+        const MAX_RETAINED_SCREENED_BYTES: usize = 32 * 1024 * 1024;
+        const SCREEN_BATCH_SIZE: usize = 256;
+        let candidate_bytes = |cand: &ScreenedCandidate| -> usize {
+            cand.data
+                .len()
+                .saturating_add(cand.starts.len().saturating_mul(4))
+                .saturating_add(cand.matched.len().saturating_mul(8))
+        };
+        let mut screened_bytes = 0usize;
+        let mut viable_oids: HashSet<ObjectId> = HashSet::new();
+        for (&oid, cand) in &screened {
+            viable_oids.insert(oid);
+            screened_bytes = screened_bytes.saturating_add(candidate_bytes(cand));
+        }
+
         if !odb_missing.is_empty() {
-            #[cfg(unix)]
-            let ran_parallel = if odb_missing.len() >= 16 {
-                objects.prepare_parallel_reads(odb_missing.len().saturating_mul(2).max(4096));
-                let lanes = std::thread::available_parallelism()
-                    .map_or(1, |n| n.get().min(8))
-                    .min((odb_missing.len() / 8).max(1));
-                if lanes > 1 {
-                    let chunk_size = (odb_missing.len() / (lanes * 4)).clamp(4, 64);
-                    let chunks: Vec<&[ObjectId]> = odb_missing.chunks(chunk_size).collect();
-                    let active_lanes = lanes.min(chunks.len());
-                    let next_chunk = AtomicUsize::new(0);
-                    let worker_count = active_lanes.saturating_sub(1);
-                    let io = crate::fsx::current_io_scope();
-                    type ScreenedBatch = Vec<(ObjectId, Option<ScreenedCandidate>)>;
-                    let results: Vec<std::sync::Mutex<ScreenedBatch>> = (0..active_lanes)
-                        .map(|_| std::sync::Mutex::new(Vec::new()))
-                        .collect();
-                    let run_lane =
-                        |lane: usize, reader: &mut InspectionObjects| -> Result<(), Error> {
-                            let mut local_strip = Vec::new();
-                            let mut local_present = vec![0u32; num_wanted];
-                            let mut local_out = Vec::new();
-                            loop {
-                                let idx = next_chunk.fetch_add(1, Relaxed);
-                                let Some(chunk) = chunks.get(idx) else {
+            for batch in odb_missing.chunks(SCREEN_BATCH_SIZE) {
+                #[cfg(unix)]
+                let ran_parallel = if batch.len() >= 16 {
+                    objects.prepare_parallel_reads(batch.len().saturating_mul(2).max(4096));
+                    let lanes = std::thread::available_parallelism()
+                        .map_or(1, |n| n.get().min(8))
+                        .min((batch.len() / 8).max(1));
+                    if lanes > 1 {
+                        let chunk_size = (batch.len() / (lanes * 4)).clamp(4, 64);
+                        let chunks: Vec<&[ObjectId]> = batch.chunks(chunk_size).collect();
+                        let active_lanes = lanes.min(chunks.len());
+                        let next_chunk = AtomicUsize::new(0);
+                        let worker_count = active_lanes.saturating_sub(1);
+                        let io = crate::fsx::current_io_scope();
+                        type ScreenedBatch = Vec<(ObjectId, Option<ScreenedCandidate>)>;
+                        let results: Vec<std::sync::Mutex<ScreenedBatch>> = (0..active_lanes)
+                            .map(|_| std::sync::Mutex::new(Vec::new()))
+                            .collect();
+                        let run_lane =
+                            |lane: usize, reader: &mut InspectionObjects| -> Result<(), Error> {
+                                let mut local_strip = Vec::new();
+                                let mut local_present = vec![0u32; num_wanted];
+                                let mut local_out = Vec::new();
+                                let mut local_bytes = 0usize;
+                                let per_lane_cap =
+                                    (MAX_RETAINED_SCREENED_BYTES / active_lanes).max(1024 * 1024);
+                                loop {
+                                    let idx = next_chunk.fetch_add(1, Relaxed);
+                                    let Some(chunk) = chunks.get(idx) else {
+                                        break;
+                                    };
+                                    for &oid in *chunk {
+                                        let (actual, data) = reader.read(oid)?;
+                                        if actual != ObjectKind::Blob {
+                                            return Err(Error::UnexpectedKind {
+                                                expected: ObjectKind::Blob,
+                                                actual,
+                                            });
+                                        }
+                                        if let Some(cand) = screen_copy_blob(
+                                            Arc::from(data),
+                                            whitespace,
+                                            &wanted_map,
+                                            &key_to_dense,
+                                            &runs,
+                                            &dense_of_claim,
+                                            &score,
+                                            threshold,
+                                            &mut local_strip,
+                                            &mut local_present,
+                                        )? {
+                                            let sz = candidate_bytes(&cand);
+                                            if local_bytes.saturating_add(sz) <= per_lane_cap {
+                                                local_bytes = local_bytes.saturating_add(sz);
+                                                local_out.push((oid, Some(cand)));
+                                            } else {
+                                                local_out.push((oid, None));
+                                            }
+                                        }
+                                    }
+                                }
+                                *results[lane]
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = local_out;
+                                Ok(())
+                            };
+                        std::thread::scope(|scope| -> Result<(), Error> {
+                            let mut readers = Vec::with_capacity(worker_count);
+                            for _ in 0..worker_count {
+                                let Some(mut reader) = objects.history_reader() else {
                                     break;
                                 };
-                                for &oid in *chunk {
-                                    let (actual, data) = reader.read(oid)?;
-                                    if actual != ObjectKind::Blob {
-                                        return Err(Error::UnexpectedKind {
-                                            expected: ObjectKind::Blob,
-                                            actual,
+                                reader.expect_long_walk();
+                                reader.set_delta_cache_limit(4 * 1024 * 1024);
+                                readers.push(reader);
+                            }
+                            let mut handles = Vec::with_capacity(readers.len());
+                            for (idx, mut reader) in readers.into_iter().enumerate() {
+                                let lane = idx + 1;
+                                let io = io.clone();
+                                let run_lane = &run_lane;
+                                handles.push(std::thread::Builder::new().spawn_scoped(
+                                    scope,
+                                    move || -> Result<crate::store::HotpathCounters, Error> {
+                                        let _guard = crate::fsx::enter_io_scope(io);
+                                        run_lane(lane, &mut reader)?;
+                                        Ok(crate::store::hotpath_counters())
+                                    },
+                                )?);
+                            }
+                            let main_res = run_lane(0, objects);
+                            let mut worker_err = None;
+                            for handle in handles {
+                                match handle
+                                    .join()
+                                    .map_err(|_| store_corrupt("blame copy worker failed"))?
+                                {
+                                    Ok(counts) => {
+                                        crate::store::add_scan_work(&counts);
+                                        crate::store::count_work(|work| {
+                                            work.pack_catalog_opens += counts.pack_catalog_opens;
                                         });
                                     }
-                                    let cand = screen_copy_blob(
-                                        Arc::from(data),
-                                        whitespace,
-                                        &wanted_map,
-                                        &key_to_dense,
-                                        &runs,
-                                        &dense_of_claim,
-                                        &score,
-                                        threshold,
-                                        &mut local_strip,
-                                        &mut local_present,
-                                    )?;
-                                    if cand.is_some() {
-                                        local_out.push((oid, cand));
+                                    Err(err) => {
+                                        if worker_err.is_none() {
+                                            worker_err = Some(err);
+                                        }
                                     }
                                 }
                             }
-                            *results[lane]
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = local_out;
+                            main_res?;
+                            if let Some(err) = worker_err {
+                                return Err(err);
+                            }
                             Ok(())
-                        };
-                    std::thread::scope(|scope| -> Result<(), Error> {
-                        let mut readers = Vec::with_capacity(worker_count);
-                        for _ in 0..worker_count {
-                            let Some(mut reader) = objects.history_reader() else {
-                                break;
-                            };
-                            reader.expect_long_walk();
-                            reader.set_delta_cache_limit(4 * 1024 * 1024);
-                            readers.push(reader);
-                        }
-                        let mut handles = Vec::with_capacity(readers.len());
-                        for (idx, mut reader) in readers.into_iter().enumerate() {
-                            let lane = idx + 1;
-                            let io = io.clone();
-                            let run_lane = &run_lane;
-                            handles.push(std::thread::Builder::new().spawn_scoped(
-                                scope,
-                                move || -> Result<crate::store::HotpathCounters, Error> {
-                                    let _guard = crate::fsx::enter_io_scope(io);
-                                    run_lane(lane, &mut reader)?;
-                                    Ok(crate::store::hotpath_counters())
-                                },
-                            )?);
-                        }
-                        let main_res = run_lane(0, objects);
-                        let mut worker_err = None;
-                        for handle in handles {
-                            match handle
-                                .join()
-                                .map_err(|_| store_corrupt("blame copy worker failed"))?
+                        })?;
+                        for slot in results {
+                            for (oid, cand) in slot
+                                .into_inner()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                             {
-                                Ok(counts) => {
-                                    crate::store::count_work(|work| {
-                                        work.object_reads += counts.object_reads;
-                                        work.pack_record_reads += counts.pack_record_reads;
-                                        work.pack_catalog_opens += counts.pack_catalog_opens;
-                                    });
-                                }
-                                Err(err) => {
-                                    if worker_err.is_none() {
-                                        worker_err = Some(err);
+                                viable_oids.insert(oid);
+                                if let Some(cand) = cand {
+                                    copy_blobs.insert(oid, Arc::clone(&cand.data));
+                                    let sz = candidate_bytes(&cand);
+                                    if screened_bytes.saturating_add(sz)
+                                        <= MAX_RETAINED_SCREENED_BYTES
+                                    {
+                                        screened_bytes = screened_bytes.saturating_add(sz);
+                                        screened.insert(oid, cand);
                                     }
                                 }
                             }
                         }
-                        main_res?;
-                        if let Some(err) = worker_err {
-                            return Err(err);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(unix))]
+                let ran_parallel = false;
+
+                if !ran_parallel {
+                    for &oid in batch {
+                        let (actual, data) = objects.read(oid)?;
+                        if actual != ObjectKind::Blob {
+                            return Err(Error::UnexpectedKind {
+                                expected: ObjectKind::Blob,
+                                actual,
+                            });
                         }
-                        Ok(())
-                    })?;
-                    for slot in results {
-                        for (oid, cand) in slot
-                            .into_inner()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        {
-                            if let Some(cand) = cand {
-                                copy_blobs.insert(oid, Arc::clone(&cand.data));
+                        if let Some(cand) = screen_copy_blob(
+                            Arc::from(data),
+                            whitespace,
+                            &wanted_map,
+                            &key_to_dense,
+                            &runs,
+                            &dense_of_claim,
+                            &score,
+                            threshold,
+                            &mut strip_buf,
+                            &mut present,
+                        )? {
+                            viable_oids.insert(oid);
+                            copy_blobs.insert(oid, Arc::clone(&cand.data));
+                            let sz = candidate_bytes(&cand);
+                            if screened_bytes.saturating_add(sz) <= MAX_RETAINED_SCREENED_BYTES {
+                                screened_bytes = screened_bytes.saturating_add(sz);
                                 screened.insert(oid, cand);
                             }
                         }
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            #[cfg(not(unix))]
-            let ran_parallel = false;
-
-            if !ran_parallel {
-                for oid in odb_missing {
-                    let (actual, data) = objects.read(oid)?;
-                    if actual != ObjectKind::Blob {
-                        return Err(Error::UnexpectedKind {
-                            expected: ObjectKind::Blob,
-                            actual,
-                        });
-                    }
-                    if let Some(cand) = screen_copy_blob(
-                        Arc::from(data),
-                        whitespace,
-                        &wanted_map,
-                        &key_to_dense,
-                        &runs,
-                        &dense_of_claim,
-                        &score,
-                        threshold,
-                        &mut strip_buf,
-                        &mut present,
-                    )? {
-                        copy_blobs.insert(oid, Arc::clone(&cand.data));
-                        screened.insert(oid, cand);
                     }
                 }
             }
         }
 
-        if screened.is_empty() {
+        if viable_oids.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -1306,19 +1342,51 @@ impl Walk<'_> {
         self.lines.counts.push([0; 2]);
         let align_result: Result<Vec<(usize, Vec<Claim>)>, Error> = (|| {
             let mut active_sources: Vec<usize> = (0..sources.len())
-                .filter(|&s| screened.contains_key(&sources[s].2))
+                .filter(|&s| viable_oids.contains(&sources[s].2))
                 .collect();
             let mut assigned: Vec<Option<(usize, usize)>> = vec![None; claims.len()];
             let mut win_slots: Vec<(usize, Vec<Claim>)> = Vec::new();
             let mut cand_keys: Vec<u32> = Vec::new();
-            let mut cand_lines: Vec<&[u8]> = Vec::new();
             while !runs.is_empty() && !active_sources.is_empty() {
                 let mut best: Vec<Option<CopyBlock>> = runs.iter().map(|_| None).collect();
                 let mut useful = Vec::new();
                 for source in active_sources {
-                    let Some(cand) = screened.get(&sources[source].2) else {
-                        continue;
+                    let oid = sources[source].2;
+                    let reloaded;
+                    let cand = if let Some(cached) = screened.get(&oid) {
+                        cached
+                    } else {
+                        let raw = if let Some(raw) = copy_blobs.get(&oid).cloned() {
+                            raw
+                        } else {
+                            let (actual, data) = objects.read(oid)?;
+                            if actual != ObjectKind::Blob {
+                                return Err(Error::UnexpectedKind {
+                                    expected: ObjectKind::Blob,
+                                    actual,
+                                });
+                            }
+                            Arc::from(data)
+                        };
+                        let Some(cand) = screen_copy_blob(
+                            raw,
+                            whitespace,
+                            &wanted_map,
+                            &key_to_dense,
+                            &runs,
+                            &dense_of_claim,
+                            &score,
+                            threshold,
+                            &mut strip_buf,
+                            &mut present,
+                        )?
+                        else {
+                            continue;
+                        };
+                        reloaded = cand;
+                        &reloaded
                     };
+                    let mut cand_lines: Vec<&[u8]> = Vec::new();
                     for &(_, k) in &cand.matched {
                         present[key_to_dense[&k]] += 1;
                     }
@@ -1460,7 +1528,20 @@ impl Walk<'_> {
             {
                 existing
             } else {
-                let raw = screened[&oid].data.to_vec();
+                let raw = if let Some(cand) = screened.get(&oid) {
+                    cand.data.to_vec()
+                } else if let Some(cached) = copy_blobs.get(&oid) {
+                    cached.to_vec()
+                } else {
+                    let (actual, data) = objects.read(oid)?;
+                    if actual != ObjectKind::Blob {
+                        return Err(Error::UnexpectedKind {
+                            expected: ObjectKind::Blob,
+                            actual,
+                        });
+                    }
+                    data
+                };
                 let materialized = Arc::new(self.lines.file(oid, raw, None)?);
                 if self.lines.live.load(Relaxed) > 512 * 1024 * 1024 {
                     return Err(store_corrupt("Blame content limit exceeded"));

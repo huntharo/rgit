@@ -856,9 +856,8 @@ impl<F: FnMut(&IndexEntry) -> Result<Vec<u8>, Error>> BlobLoader<'_, F> {
                             .map_err(|_| crate::inspection::store_corrupt("rename worker failed"))?
                         {
                             Ok(counts) => {
+                                crate::store::add_scan_work(&counts);
                                 crate::store::count_work(|work| {
-                                    work.object_reads += counts.object_reads;
-                                    work.pack_record_reads += counts.pack_record_reads;
                                     work.pack_catalog_opens += counts.pack_catalog_opens;
                                 });
                             }
@@ -1145,7 +1144,6 @@ fn score_slotted_destination(
             for &(_, _, _, bucket, d_bytes) in &scratch.slices[split_idx..] {
                 dense[bucket as usize] = d_bytes;
             }
-            let heavy_len = scratch.slices.len() - split_idx;
             for &u_u32 in &scratch.survivors {
                 let u = u_u32 as usize;
                 let sig = &ctx.unique_sigs[u];
@@ -1156,7 +1154,7 @@ fn score_slotted_destination(
                         extra += d_bytes.min(s_bytes) as usize;
                     }
                 }
-                work += sig.chunks.len().min(heavy_len);
+                work += sig.chunks.len();
                 let common = scratch.acc[u] as usize + extra;
                 let score = scaled(|| common, [sig.size, sz_d], minimum);
                 if score >= minimum {
@@ -1202,16 +1200,111 @@ fn score_slotted_destination(
     scratch.expanded.sort_unstable();
 
     let top_len = scratch.expanded.len().min(SLOTS);
+    // `candidate_slots` always retains the exact `top_len` offers in
+    // `scratch.expanded[..top_len]` (largest `(score, same_name)`, breaking ties
+    // by smallest `offer`). Slot order `[0..SLOTS]` can only affect tie-breaking
+    // when two of those surviving winners share the exact same `(score, same_name)`.
     let needs_replay = ctx.offered.len() > SLOTS
-        && (scratch.expanded[..top_len]
+        && scratch.expanded[..top_len]
             .windows(2)
-            .any(|pair| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1))
-            || (scratch.expanded.len() > SLOTS
-                && (scratch.expanded[SLOTS - 1].0, scratch.expanded[SLOTS - 1].1)
-                    == (scratch.expanded[SLOTS].0, scratch.expanded[SLOTS].1)));
+            .any(|pair| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1));
 
     if needs_replay {
-        replay_slots(scratch, &mut work);
+        // Replay `candidate_slots` ONLY up to the largest winning offer index,
+        // reusing the already-computed `top_ge_min` scores and scoring `< minimum`
+        // predecessors only when they appear before `max_winner_offer`.
+        let max_winner_offer = scratch.expanded[..top_len]
+            .iter()
+            .map(|&(_, _, offer)| offer)
+            .max()
+            .unwrap_or(0);
+        if scratch.unique_scores.len() < ctx.unique_sigs.len() {
+            scratch.unique_scores.resize(ctx.unique_sigs.len(), 0);
+        }
+        for &(u, score) in &scratch.top_ge_min {
+            scratch.unique_scores[u] = score;
+        }
+        let mut dense_ready = false;
+        let mut cached_low: Vec<usize> = Vec::new();
+        let mut slots: [Option<Slot>; SLOTS] = [None; SLOTS];
+        let slot_key = |slot: &Option<Slot>| slot.map(|(score, same_name, _)| (score, same_name));
+        for (offer, (_, source)) in ctx.offered.iter().enumerate().take(max_winner_offer + 1) {
+            let score = match ctx.offer_to_unique[offer] {
+                None => 0,
+                Some(u) => {
+                    let cached = scratch.unique_scores[u];
+                    if cached != 0 {
+                        cached
+                    } else {
+                        let sig = &ctx.unique_sigs[u];
+                        if (min_size..=max_size).contains(&sig.size) {
+                            if !dense_ready {
+                                if scratch.dense.len() != BUCKETS {
+                                    scratch.dense.resize(BUCKETS, 0);
+                                }
+                                for &(bucket, bytes) in &dest_sig.chunks {
+                                    scratch.dense[bucket as usize] = bytes;
+                                }
+                                dense_ready = true;
+                            }
+                            let mut common = 0usize;
+                            for &(bucket, s_bytes) in &sig.chunks {
+                                let d_bytes = scratch.dense[bucket as usize];
+                                if d_bytes != 0 {
+                                    common += d_bytes.min(s_bytes) as usize;
+                                }
+                            }
+                            work += sig.chunks.len() + 1;
+                            let s = scaled(|| common, [sig.size, sz_d], minimum);
+                            if s != 0 {
+                                scratch.unique_scores[u] = s;
+                                cached_low.push(u);
+                            }
+                            s
+                        } else {
+                            0
+                        }
+                    }
+                }
+            };
+            let same_name = basename(&source.path) == dest_bn;
+            let mut worst = 0;
+            for index in 1..SLOTS {
+                if slot_key(&slots[index]) < slot_key(&slots[worst]) {
+                    worst = index;
+                }
+            }
+            if slot_key(&slots[worst]) < Some((score, same_name)) {
+                slots[worst] = Some((score, same_name, offer));
+            }
+        }
+        if dense_ready {
+            for &(bucket, _) in &dest_sig.chunks {
+                scratch.dense[bucket as usize] = 0;
+            }
+        }
+        for &(u, _) in &scratch.top_ge_min {
+            scratch.unique_scores[u] = 0;
+        }
+        for u in cached_low {
+            scratch.unique_scores[u] = 0;
+        }
+        let mut rank = 0usize;
+        for slot in slots.into_iter().flatten() {
+            let (score, same_name, offer) = slot;
+            if score >= minimum
+                && let Some(pairable_src) = ctx.offered[offer].0
+            {
+                let percent = (score / (MAX_SCORE / 100)) as u8;
+                out.push((
+                    std::cmp::Reverse(score),
+                    !same_name,
+                    [destination, rank],
+                    (pairable_src, destination, percent),
+                ));
+                rank += 1;
+            }
+        }
         return work;
     }
 

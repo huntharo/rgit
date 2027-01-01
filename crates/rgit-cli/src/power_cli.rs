@@ -1153,6 +1153,17 @@ fn format_pull_ref(refname: &[u8]) -> Vec<u8> {
     }
 }
 
+fn is_signature_header(line: &[u8]) -> bool {
+    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+    matches!(
+        trimmed,
+        b"-----BEGIN PGP SIGNATURE-----"
+            | b"-----BEGIN PGP MESSAGE-----"
+            | b"-----BEGIN SSH SIGNATURE-----"
+            | b"-----BEGIN SIGNED MESSAGE-----"
+    )
+}
+
 fn annotated_tag_body(repo: &Repository, id: ObjectId) -> Result<Option<Vec<u8>>> {
     let hex = id.to_string();
     if repo.object_info(BStr::new(hex.as_bytes()))?.kind != ObjectKind::Tag {
@@ -1163,11 +1174,17 @@ fn annotated_tag_body(repo: &Repository, id: ObjectId) -> Result<Option<Vec<u8>>
         .windows(2)
         .position(|pair| pair == b"\n\n")
         .map_or(&[][..], |at| &data[at + 2..]);
-    let body = body
-        .windows(b"-----BEGIN ".len())
-        .position(|window| window == b"-----BEGIN ")
-        .filter(|&at| at == 0 || body[at - 1] == b'\n')
-        .map_or(body, |at| &body[..at]);
+    let mut sig_at = None;
+    let mut offset = 0usize;
+    for raw_line in body.split_inclusive(|&byte| byte == b'\n') {
+        let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+        if is_signature_header(line) {
+            sig_at = Some(offset);
+            break;
+        }
+        offset += raw_line.len();
+    }
+    let body = sig_at.map_or(body, |at| &body[..at]);
     let trimmed = body.trim_ascii_end();
     let mut out = trimmed.to_vec();
     if !out.is_empty() {

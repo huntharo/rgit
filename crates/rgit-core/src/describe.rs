@@ -670,7 +670,7 @@ impl Repository {
                     1 => "lightweight",
                     _ => "head",
                 };
-                buf.extend_from_slice(format!(" {kind:<11} {dist:>10} ").as_bytes());
+                buf.extend_from_slice(format!(" {kind} {dist:>10} ").as_bytes());
                 buf.extend_from_slice(&tag.name);
                 buf.push(b'\n');
             }

@@ -1595,12 +1595,13 @@ impl Repository {
             }
             let mut parent_buf = Vec::new();
             let emit_boundary = |emit: &mut dyn FnMut(GraphLogRow<'_>) -> Result<(), E>,
-                                 parent_buf: &mut Vec<ObjectId>|
+                                 parent_buf: &mut Vec<ObjectId>,
+                                 reverse: bool|
              -> Result<(), E> {
                 let Some(g) = graph.as_ref() else {
                     return Ok(());
                 };
-                for (idx, &id) in listed.boundary.iter().enumerate() {
+                let mut emit_one = |idx: usize, id: ObjectId| -> Result<(), E> {
                     let pos = boundary_positions[idx];
                     let tree = needs_tree
                         .then(|| g.tree(pos).map(ObjectId::from))
@@ -1618,7 +1619,16 @@ impl Repository {
                         parents: parent_buf,
                         committer_time: g.time(pos),
                         mark: Some(b'-'),
-                    })?;
+                    })
+                };
+                if reverse {
+                    for (idx, &id) in listed.boundary.iter().enumerate().rev() {
+                        emit_one(idx, id)?;
+                    }
+                } else {
+                    for (idx, &id) in listed.boundary.iter().enumerate() {
+                        emit_one(idx, id)?;
+                    }
                 }
                 Ok(())
             };
@@ -1663,11 +1673,11 @@ impl Repository {
                 Ok(())
             };
             if walk.reverse {
-                emit_boundary(&mut emit, &mut parent_buf)?;
+                emit_boundary(&mut emit, &mut parent_buf, true)?;
                 emit_commits(&mut emit, &mut parent_buf)?;
             } else {
                 emit_commits(&mut emit, &mut parent_buf)?;
-                emit_boundary(&mut emit, &mut parent_buf)?;
+                emit_boundary(&mut emit, &mut parent_buf, false)?;
             }
             return Ok(true);
         }

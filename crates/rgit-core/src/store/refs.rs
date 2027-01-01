@@ -718,7 +718,6 @@ impl Repository {
         let expanded = self.revision_alias(name, refs)?;
         let name = expanded.as_deref().unwrap_or(name);
         let mut matched = None;
-        let mut peeled = None;
         let mut oid = if name.len() == self.format().hash.byte_len() * 2
             && name.iter().all(u8::is_ascii_hexdigit)
         {
@@ -732,7 +731,6 @@ impl Repository {
                     {
                         matched = Some(full.into_owned());
                     }
-                    peeled = reference.peeled;
                     reference.oid
                 }
                 Err(Error::MissingRef(_))
@@ -783,21 +781,6 @@ impl Repository {
                 ancestry_budget = ancestry_budget
                     .checked_sub(steps)
                     .ok_or(Error::Limit("revision ancestry"))?;
-                if let Some(target) = peeled.take()
-                    && !reader.database().has_replacements()
-                {
-                    if steps == 0 {
-                        if let Ok((ObjectKind::Commit, _)) = reader.read_header(target) {
-                            oid = target;
-                            if suffixes.is_empty() {
-                                return Ok((oid, matched));
-                            }
-                            continue;
-                        }
-                    } else if let Ok((ObjectKind::Commit, _)) = reader.read_header(target) {
-                        oid = target;
-                    }
-                }
                 let (commit, mut object) = reader.peel(oid, Some(ObjectKind::Commit))?;
                 oid = commit;
                 if steps != 0 && shallow.is_none() {
@@ -842,7 +825,6 @@ impl Repository {
             let expected = match &suffixes[..=end] {
                 b"^{}" => None,
                 b"^{object}" => {
-                    peeled = None;
                     reader.read(oid)?;
                     suffixes = &suffixes[end + 1..];
                     if suffixes.is_empty() {
@@ -856,28 +838,7 @@ impl Repository {
                 b"^{tag}" => Some(ObjectKind::Tag),
                 _ => return Err(Error::Unsupported("revision syntax")),
             };
-            // When `packed-refs` or reftable already recorded the peeled tag
-            // target and no replacement refs exist, validate the target header
-            // directly instead of inflating and hashing the tag and target bodies.
-            let mut fast_peeled = false;
-            if expected != Some(ObjectKind::Tag)
-                && let Some(target) = peeled.take()
-                && !reader.database().has_replacements()
-                && let Ok((kind, _)) = reader.read_header(target)
-                && kind != ObjectKind::Tag
-            {
-                if expected.is_none() || expected == Some(kind) {
-                    oid = target;
-                    fast_peeled = true;
-                } else if expected == Some(ObjectKind::Tree) && kind == ObjectKind::Commit {
-                    (oid, _) = reader.peel(target, expected)?;
-                    fast_peeled = true;
-                }
-            }
-            if !fast_peeled {
-                peeled = None;
-                (oid, _) = reader.peel(oid, expected)?;
-            }
+            (oid, _) = reader.peel(oid, expected)?;
             suffixes = &suffixes[end + 1..];
             if suffixes.is_empty() {
                 return Ok((oid, matched));
@@ -1596,9 +1557,30 @@ impl<'a> RefView<'a> {
 
     /// Whether `name` resolves to a valid live reference in this view.
     /// Used by bounded/prefixed `ref_format` `%(refname:short)` disambiguation
-    /// without enumerating the entire reference namespace.
+    /// without enumerating the entire reference namespace or reading unrelated
+    /// `packed-refs` windows.
     pub(crate) fn has_ref_name(&self, name: &[u8]) -> bool {
-        validate_name(name).is_ok() && matches!(self.follow(name), Ok(Some(_)))
+        if validate_name(name).is_err() {
+            return false;
+        }
+        if self.table.is_none() {
+            for prefix in [b"refs/tags/".as_slice(), b"refs/heads/", b"refs/remotes/"] {
+                if name.starts_with(prefix)
+                    && matches!(self.packed.has_prefix(prefix), Ok(Some(false)))
+                {
+                    let anchor = if is_per_worktree(name) {
+                        &self.repo.git
+                    } else {
+                        self.repo.shared()
+                    };
+                    if !matches!(anchor.lstat(name), Ok(Some(_))) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+        matches!(self.follow(name), Ok(Some(_)))
     }
 
     /// Conservative check for whether any ref might exist under a namespace
@@ -1612,15 +1594,10 @@ impl<'a> RefView<'a> {
         let Some(dir) = prefix.strip_suffix(b"/") else {
             return true;
         };
-        if let Ok(entries) = read_present(self.repo.shared(), dir)
-            && !entries.is_empty()
-        {
+        if self.repo.shared().lstat(dir).ok().flatten().is_some() {
             return true;
         }
-        if self.repo.common.is_some()
-            && let Ok(entries) = read_present(&self.repo.git, dir)
-            && !entries.is_empty()
-        {
+        if self.repo.common.is_some() && self.repo.git.lstat(dir).ok().flatten().is_some() {
             return true;
         }
         !matches!(self.packed.has_prefix(prefix), Ok(Some(false)))
@@ -2094,10 +2071,15 @@ fn collect_checked_values(
         }
         return Ok(());
     }
+    const MAX_OPEN_DIR_ANCHORS: usize = 32;
+    let mut open_anchors = 0usize;
     let mut pending: Vec<(Vec<u8>, Option<Anchor>)> = vec![(prefix.to_vec(), None)];
     while let Some((parent, existing_anchor)) = pending.pop() {
         let dir_anchor = match existing_anchor {
-            Some(dir) => dir,
+            Some(dir) => {
+                open_anchors = open_anchors.saturating_sub(1);
+                dir
+            }
             None => match anchor.sub(&parent) {
                 Ok(dir) => dir,
                 Err(crate::Error::Io(error))
@@ -2155,14 +2137,21 @@ fn collect_checked_values(
                 (Err(error), None) => return Err(error),
             }
             if kind == Kind::Dir {
-                let child = match dir_anchor.sub(&leaf) {
-                    Ok(dir) => Some(dir),
-                    Err(crate::Error::Io(error))
-                        if error.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        continue;
+                let child = if open_anchors < MAX_OPEN_DIR_ANCHORS {
+                    match dir_anchor.sub(&leaf) {
+                        Ok(dir) => {
+                            open_anchors += 1;
+                            Some(dir)
+                        }
+                        Err(crate::Error::Io(error))
+                            if error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) => return Err(error.into()),
+                } else {
+                    None
                 };
                 pending.push((name, child));
             } else {

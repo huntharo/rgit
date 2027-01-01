@@ -2094,9 +2094,10 @@ impl Repository {
         // Resolve each unique base selector ONCE (avoiding 5x ref/pack lookups
         // for `09fd63fe^1..^5`). Full-hex bases skip ref resolution completely.
         let mut unique_bases: Vec<(&[u8], ObjectId)> = Vec::new();
+        let mut seen_bases: HashSet<&[u8]> = HashSet::with_capacity(parsed.len());
         if all_full {
             for &(base, _) in &parsed {
-                if unique_bases.iter().any(|&(b, _)| b == base) {
+                if !seen_bases.insert(base) {
                     continue;
                 }
                 let Ok(id) = ObjectId::from_hex(base) else {
@@ -2112,7 +2113,7 @@ impl Repository {
             let mut reader = crate::store::odb::ReadSession::for_graph_tip(&db);
             let refs = self.inner.lookup_view()?;
             for &(base, _) in &parsed {
-                if unique_bases.iter().any(|&(b, _)| b == base) {
+                if !seen_bases.insert(base) {
                     continue;
                 }
                 let Ok(oid) = self.resolve_commit_with_refs(BStr::new(base), &refs, &mut reader)
@@ -2139,20 +2140,22 @@ impl Repository {
                 if objects.has_replacements() {
                     return Ok(None);
                 }
-                let mut base_pos_map: Vec<(&[u8], u32)> = Vec::with_capacity(unique_bases.len());
+                let mut base_pos_map: HashMap<&[u8], u32> =
+                    HashMap::with_capacity(unique_bases.len());
                 for &(base, id) in &unique_bases {
                     let Some(pos) = graph.position(id.oid()) else {
                         return Ok(None);
                     };
-                    base_pos_map.push((base, pos));
+                    base_pos_map.insert(base, pos);
                 }
                 let mut base_positions = Vec::with_capacity(parsed.len());
                 let mut to_check = Vec::new();
+                let mut seen_check: HashSet<u32> = HashSet::new();
                 for &(base, parent) in &parsed {
-                    let Some(&(_, pos)) = base_pos_map.iter().find(|&&(b, _)| b == base) else {
+                    let Some(&pos) = base_pos_map.get(base) else {
                         return Ok(None);
                     };
-                    if parent.is_some() && !to_check.iter().any(|&(p, _)| p == pos) {
+                    if parent.is_some() && seen_check.insert(pos) {
                         to_check.push((pos, 1));
                     }
                     base_positions.push((pos, parent));
@@ -2280,8 +2283,9 @@ impl Repository {
             return Ok(None);
         }
         let mut unique = Vec::with_capacity(starts.len());
+        let mut seen_starts = HashSet::with_capacity(starts.len());
         for &p in starts {
-            if !unique.contains(&p) {
+            if seen_starts.insert(p) {
                 unique.push(p);
             }
         }

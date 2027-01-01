@@ -424,88 +424,128 @@ fn parallel_tree_diff_handles_type_changes_and_dir_collisions_dual_hash() -> Res
 
 #[test]
 fn rename_crowded_4slots_r050_and_over_1024_ties_match_git_dual_hash() -> Result {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let run_fi = |root: &Path, stream: &[u8]| -> Result {
+        let mut child = crate::common::git_command(root)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().ok_or("stdin")?.write_all(stream)?;
+        let status = child.wait()?;
+        assert!(status.success(), "fast-import failed: {status}");
+        Ok(())
+    };
+
     for hash in ["sha1", "sha256"] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         init_repo(root, hash)?;
 
-        // Common MIT-style boilerplate (24 lines) shared by >20 deleted files so
-        // any heuristic posting cap (like old POSTINGS=8) would drop later files.
-        let header: String = (0..24)
-            .map(|i| format!(" * Common license boilerplate line {i:02} for rename crowding.\n"))
+        // >1,024 deleted sources sharing a common boilerplate prefix plus a
+        // controlled R050 boundary pair against `old_1035.h` (past 1,024) and
+        // 6 AMD-style almost-identical headers crowding the 4 candidate slots.
+        let header: String = (0..10)
+            .map(|i| format!("/* shared header line {i:02} */\n"))
             .collect();
-
-        // 20 deleted files sharing the header + unique tails.
-        for i in 0..20 {
-            let body: String = (0..20)
-                .map(|j| format!("int old_src_{i:02}_line_{j:02}(void) {{ return {i} + {j}; }}\n"))
-                .collect();
-            fs::write(
-                root.join(format!("old_{i:02}.h")),
-                format!("{header}{body}"),
-            )?;
-        }
-        // Plus 6 AMD-style almost-identical headers that crowd 4 candidate slots.
         let amd_shared: String = (0..32)
             .map(|i| format!("/* amd header shared line {i:02} */\n"))
             .collect();
-        for name in [
-            "dce100.h", "dce110.h", "dce112.h", "dce120.h", "dce80.h", "diag.h",
-        ] {
-            fs::write(
-                root.join(format!("i2c_{name}")),
-                format!(
-                    "{amd_shared}// unique {name}\nint fn_{}(void);\n",
-                    name.replace('.', "_")
-                ),
+
+        let mut stream = Vec::new();
+        writeln!(
+            stream,
+            "commit refs/heads/main\nmark :1\ncommitter A <a@b.test> 1700000000 +0000\ndata 4\nbase"
+        )?;
+        for i in 0..1040usize {
+            let body: String = if i == 1035 {
+                // Exact 50% similarity with `new_r50.h`: 10 shared header lines
+                // (300 bytes) + 10 unique lines of identical length (300 bytes).
+                (0..10)
+                    .map(|j| format!("/* unique old_1035_l{j:02}__ */\n"))
+                    .collect()
+            } else {
+                // Shorter shared ratio (<40%) so only old_1035 hits R050.
+                (0..16)
+                    .map(|j| format!("/* src_{i:04}_tail_line_{j:02}_xxxx */\n"))
+                    .collect()
+            };
+            let content = format!("{header}{body}");
+            writeln!(
+                stream,
+                "M 100644 inline old_{i:04}.h\ndata {}\n{content}",
+                content.len()
             )?;
         }
-        git_in(root, &["add", "."])?;
-        git_in(root, &["commit", "-qm", "base"])?;
+        for name in [
+            "dce100.h", "dce110.h", "dce112.h", "dce120.h", "dce80.h", "diag.h",
+        ] {
+            let content = format!(
+                "{amd_shared}// unique {name}\nint fn_{}(void);\n",
+                name.replace('.', "_")
+            );
+            writeln!(
+                stream,
+                "M 100644 inline i2c_{name}\ndata {}\n{content}",
+                content.len()
+            )?;
+        }
 
-        // Delete all old files and add destinations that trigger:
-        // - R050 boundary match against old_19.h (past old POSTINGS=8)
-        // - 4-slot crowding and exact ties across i2c_* headers
-        for i in 0..20 {
-            fs::remove_file(root.join(format!("old_{i:02}.h")))?;
+        // Second commit deletes all 1,046 sources and adds `new_r50.h` (exact
+        // 50% match to `old_1035.h`) + 7 competing `clk_*.h` destinations.
+        writeln!(
+            stream,
+            "commit refs/heads/main\nmark :2\ncommitter A <a@b.test> 1700000100 +0000\ndata 7\nrenames\nfrom :1"
+        )?;
+        for i in 0..1040usize {
+            writeln!(stream, "D old_{i:04}.h")?;
         }
         for name in [
             "dce100.h", "dce110.h", "dce112.h", "dce120.h", "dce80.h", "diag.h",
         ] {
-            fs::remove_file(root.join(format!("i2c_{name}")))?;
+            writeln!(stream, "D i2c_{name}")?;
         }
-        // Destination matching old_19.h at ~50% via the shared header + 2 lines of old_19.
-        let r50_tail: String = (0..20)
-            .map(|j| {
-                if j < 2 {
-                    format!("int old_src_19_line_{j:02}(void) {{ return 19 + {j}; }}\n")
-                } else {
-                    format!("int new_r50_unique_line_{j:02}(void) {{ return {j} * 7; }}\n")
-                }
-            })
+        let r50_tail: String = (0..10)
+            .map(|j| format!("/* unique new_r050_l{j:02}__ */\n"))
             .collect();
-        fs::write(root.join("new_r50.h"), format!("{header}{r50_tail}"))?;
-
-        // Destinations competing for the 6 almost-identical i2c_* headers.
-        for k in 0..7 {
-            fs::write(
-                root.join(format!("clk_{k}.h")),
-                format!("{amd_shared}// new clk {k}\nint clk_fn_{k}(void);\n"),
+        let r50_content = format!("{header}{r50_tail}");
+        writeln!(
+            stream,
+            "M 100644 inline new_r50.h\ndata {}\n{r50_content}",
+            r50_content.len()
+        )?;
+        for k in 0..7usize {
+            let content = format!("{amd_shared}// new clk {k}\nint clk_fn_{k}(void);\n");
+            writeln!(
+                stream,
+                "M 100644 inline clk_{k}.h\ndata {}\n{content}",
+                content.len()
             )?;
         }
-        git_in(root, &["add", "-A"])?;
-        git_in(root, &["commit", "-qm", "renames"])?;
+        run_fi(root, &stream)?;
 
-        let git_raw = git_in(root, &["diff", "--raw", "-l0", "HEAD~1", "HEAD"])?;
+        let git_raw = git_in(root, &["diff", "--raw", "-M", "-l0", "HEAD~1", "HEAD"])?;
         let expected: Vec<String> = String::from_utf8_lossy(&git_raw)
             .lines()
             .map(|l| {
-                // Compare status + paths (ignore abbrev hash length differences).
                 let cols: Vec<&str> = l.split('\t').collect();
                 let status = cols[0].split_whitespace().last().unwrap_or("");
                 format!("{status}\t{}", cols[1..].join("\t"))
             })
             .collect();
+        // Verify the oracle itself actually exercised the R050 boundary on a
+        // source past 1,024!
+        assert!(
+            expected
+                .iter()
+                .any(|row| row == "R050\told_1035.h\tnew_r50.h"),
+            "{hash}: oracle fixture must emit R050 for old_1035.h -> new_r50.h; got {:?}",
+            expected
+                .iter()
+                .filter(|r| r.contains("new_r50.h"))
+                .collect::<Vec<_>>()
+        );
 
         let repo = Repository::discover(root)?;
         let filter = DiffFilter::default();
@@ -542,7 +582,7 @@ fn rename_crowded_4slots_r050_and_over_1024_ties_match_git_dual_hash() -> Result
             .collect();
         assert_eq!(
             actual, expected,
-            "{hash}: crowded 4-slot + R050 renames must match C Git 100%"
+            "{hash}: crowded 4-slot + >1,024 R050 renames must match C Git 100%"
         );
     }
     Ok(())

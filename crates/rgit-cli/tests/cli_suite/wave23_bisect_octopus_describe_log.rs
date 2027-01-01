@@ -222,9 +222,11 @@ fn wave23_cli_bisect_octopus_describe_and_graph_log_dual_hash_parity() -> Result
             &format!("{hash} describe contains --all"),
         )?;
 
-        // W23-G: describe --debug (stdout 100% parity + stderr diagnostic verification)
+        // W23-G: describe --debug (stdout + stderr trace parity against Git,
+        // including multiple candidates and `--candidates=1`)
         for debug_args in [
             vec!["describe", "--debug", "main~2"],
+            vec!["describe", "--debug", "--candidates=1", "main~2"],
             vec!["describe", "--tags", "--debug", "main~2"],
             vec!["describe", "--debug", "--match", "v1.*", "main~2"],
             vec!["describe", "--debug", "v2.0"],
@@ -233,19 +235,46 @@ fn wave23_cli_bisect_octopus_describe_and_graph_log_dual_hash_parity() -> Result
             vec!["describe", "--debug", "--always", "--match", "nope", "main"],
         ] {
             assert_git_parity(root, &debug_args, &format!("{hash} {debug_args:?}"))?;
+            let git_out = git_command(root).args(&debug_args).output()?;
             let rgit_out = Command::new(env!("CARGO_BIN_EXE_rgit"))
                 .arg("-C")
                 .arg(root)
                 .args(&debug_args)
                 .output()?;
-            assert!(rgit_out.status.success());
-            if !debug_args.contains(&"--contains") {
-                let stderr = String::from_utf8_lossy(&rgit_out.stderr);
-                assert!(
-                    stderr.starts_with("describe "),
-                    "{hash} {debug_args:?}: expected 'describe ' on stderr, got: {stderr}"
-                );
-            }
+            assert!(git_out.status.success() && rgit_out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&rgit_out.stderr),
+                String::from_utf8_lossy(&git_out.stderr),
+                "{hash} {debug_args:?}: describe --debug stderr trace must match Git"
+            );
+        }
+
+        // Regression checks for review findings #5 (--disk-usage on ordered
+        // graph walks), #11 (--reverse --boundary --author-date-order), and
+        // #12 (--no-walk with pathspec simplification).
+        for extra_args in [
+            vec!["rev-list", "--date-order", "--disk-usage", "main"],
+            vec!["rev-list", "--topo-order", "--disk-usage", "main"],
+            vec!["rev-list", "--no-walk", "main", "--", "mm/a.c"],
+            vec!["rev-list", "--no-walk", "main", "base", "--", "mm/a.c"],
+            vec![
+                "log",
+                "--reverse",
+                "--boundary",
+                "--author-date-order",
+                "--format=%m%H",
+                "base..main",
+            ],
+            vec![
+                "log",
+                "--reverse",
+                "--boundary",
+                "--left-right",
+                "--format=%m%H",
+                "base...main",
+            ],
+        ] {
+            assert_git_parity(root, &extra_args, &format!("{hash} {extra_args:?}"))?;
         }
 
         // W23-L: graph-only log --format variants + --boundary / --left-right / --reverse / orders

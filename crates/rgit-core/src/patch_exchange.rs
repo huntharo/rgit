@@ -1191,6 +1191,99 @@ impl Repository {
         let mut fast_jobs: Vec<(usize, Vec<FastFile>)> = Vec::new();
         let mut fast_blob_bytes = 0usize;
         let mut fallback_indices: Vec<usize> = Vec::new();
+
+        let render_job = |files: &[FastFile]| -> Result<MailDiff, Error> {
+            let mut report = crate::DiffReport::default();
+            for file in files {
+                let change = crate::DiffChange {
+                    path: file.path.clone(),
+                    code: file.code,
+                    rename: None,
+                    dissimilarity: None,
+                };
+                crate::diff::render_classified(
+                    &mut report,
+                    &change,
+                    file.old.as_ref(),
+                    file.new.as_ref(),
+                    HistoryDiff::StatPatch,
+                    content,
+                )?;
+            }
+            Ok((report.diff.stats, report.diff.patch))
+        };
+
+        const FAST_BATCH_BYTES: usize = 32 * 1024 * 1024;
+        let mut rendered_bytes = commit_bytes;
+        let flush_fast_jobs = |fast_jobs: &mut Vec<(usize, Vec<FastFile>)>,
+                               fast_blob_bytes: &mut usize,
+                               diffs: &mut [Option<MailDiff>],
+                               rendered_bytes: &mut usize|
+         -> Result<(), Error> {
+            if fast_jobs.is_empty() {
+                return Ok(());
+            }
+            if fast_jobs.len() >= 8 && *fast_blob_bytes >= 32 * 1024 {
+                let max_workers = std::env::var("RAYON_NUM_THREADS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map(usize::from)
+                            .unwrap_or(1)
+                    })
+                    .clamp(1, 8);
+                let workers = (fast_jobs.len() / 4).clamp(1, max_workers);
+                let chunk_size = fast_jobs.len().div_ceil(workers);
+                let jobs_ref = fast_jobs.as_slice();
+                let mut results: Vec<Result<Vec<(usize, MailDiff)>, Error>> =
+                    Vec::with_capacity(workers);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for chunk in jobs_ref.chunks(chunk_size) {
+                        handles.push(scope.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for (idx, files) in chunk {
+                                out.push((*idx, render_job(files)?));
+                            }
+                            Ok::<_, Error>(out)
+                        }));
+                    }
+                    for handle in handles {
+                        results.push(handle.join().unwrap_or_else(|_| {
+                            Err(Error::Injected("format-patch worker panicked"))
+                        }));
+                    }
+                });
+                for chunk in results {
+                    for (idx, diff) in chunk? {
+                        *rendered_bytes = rendered_bytes.saturating_add(diff.1.len());
+                        if *rendered_bytes > PATCH_LIMIT {
+                            return Err(Error::UnsupportedCapability(
+                                "format-patch series byte limit",
+                            ));
+                        }
+                        diffs[idx] = Some(diff);
+                    }
+                }
+            } else {
+                for (idx, files) in fast_jobs.iter() {
+                    let diff = render_job(files)?;
+                    *rendered_bytes = rendered_bytes.saturating_add(diff.1.len());
+                    if *rendered_bytes > PATCH_LIMIT {
+                        return Err(Error::UnsupportedCapability(
+                            "format-patch series byte limit",
+                        ));
+                    }
+                    diffs[*idx] = Some(diff);
+                }
+            }
+            fast_jobs.clear();
+            *fast_blob_bytes = 0;
+            Ok(())
+        };
+
         for (idx, &(_, _, parent_tree, commit_tree)) in pairs.iter().enumerate() {
             if parent_tree == commit_tree {
                 diffs[idx] = Some((Vec::new(), Vec::new()));
@@ -1257,6 +1350,7 @@ impl Repository {
             }
 
             let mut files = Vec::with_capacity(rows.len());
+            let mut job_blob_bytes = 0usize;
             let mut read_version =
                 |entry: Option<&crate::IndexEntry>| -> Result<Option<crate::diff::Version>, Error> {
                     let Some(entry) = entry else {
@@ -1269,7 +1363,7 @@ impl Repository {
                             actual: kind,
                         });
                     }
-                    fast_blob_bytes = fast_blob_bytes.saturating_add(data.len());
+                    job_blob_bytes = job_blob_bytes.saturating_add(data.len());
                     Ok(Some(crate::diff::Version {
                         mode: entry.mode,
                         id: entry.id,
@@ -1292,76 +1386,34 @@ impl Repository {
                     new,
                 });
             }
-            fast_jobs.push((idx, files));
-        }
-        drop(walk);
-
-        let render_job = |files: &[FastFile]| -> Result<MailDiff, Error> {
-            let mut report = crate::DiffReport::default();
-            for file in files {
-                let change = crate::DiffChange {
-                    path: file.path.clone(),
-                    code: file.code,
-                    rename: None,
-                    dissimilarity: None,
-                };
-                crate::diff::render_classified(
-                    &mut report,
-                    &change,
-                    file.old.as_ref(),
-                    file.new.as_ref(),
-                    HistoryDiff::StatPatch,
-                    content,
+            if !fast_jobs.is_empty()
+                && fast_blob_bytes.saturating_add(job_blob_bytes) > FAST_BATCH_BYTES
+            {
+                flush_fast_jobs(
+                    &mut fast_jobs,
+                    &mut fast_blob_bytes,
+                    &mut diffs,
+                    &mut rendered_bytes,
                 )?;
             }
-            Ok((report.diff.stats, report.diff.patch))
-        };
-
-        if fast_jobs.len() >= 8 && fast_blob_bytes >= 32 * 1024 {
-            let max_workers = std::env::var("RAYON_NUM_THREADS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&n| n > 0)
-                .unwrap_or_else(|| {
-                    std::thread::available_parallelism()
-                        .map(usize::from)
-                        .unwrap_or(1)
-                })
-                .clamp(1, 8);
-            let workers = (fast_jobs.len() / 4).clamp(1, max_workers);
-            let chunk_size = fast_jobs.len().div_ceil(workers);
-            let jobs_ref = fast_jobs.as_slice();
-            let mut results: Vec<Result<Vec<(usize, MailDiff)>, Error>> =
-                Vec::with_capacity(workers);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for chunk in jobs_ref.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        for (idx, files) in chunk {
-                            out.push((*idx, render_job(files)?));
-                        }
-                        Ok::<_, Error>(out)
-                    }));
-                }
-                for handle in handles {
-                    results.push(
-                        handle.join().unwrap_or_else(|_| {
-                            Err(Error::Injected("format-patch worker panicked"))
-                        }),
-                    );
-                }
-            });
-            for chunk in results {
-                for (idx, diff) in chunk? {
-                    diffs[idx] = Some(diff);
-                }
-            }
-        } else {
-            for (idx, files) in &fast_jobs {
-                diffs[*idx] = Some(render_job(files)?);
+            fast_blob_bytes = fast_blob_bytes.saturating_add(job_blob_bytes);
+            fast_jobs.push((idx, files));
+            if fast_blob_bytes >= FAST_BATCH_BYTES {
+                flush_fast_jobs(
+                    &mut fast_jobs,
+                    &mut fast_blob_bytes,
+                    &mut diffs,
+                    &mut rendered_bytes,
+                )?;
             }
         }
+        drop(walk);
+        flush_fast_jobs(
+            &mut fast_jobs,
+            &mut fast_blob_bytes,
+            &mut diffs,
+            &mut rendered_bytes,
+        )?;
         drop(fast_jobs);
 
         if !fallback_indices.is_empty() {
@@ -1376,61 +1428,69 @@ impl Repository {
                             .unwrap_or(1)
                     })
                     .clamp(1, 8);
-                let workers = (fallback_indices.len() / 4).clamp(1, max_workers);
-                let chunk_size = fallback_indices.len().div_ceil(workers);
-                let mut results: Vec<Result<Vec<(usize, MailDiff)>, Error>> =
-                    Vec::with_capacity(workers);
+                let batch_size = max_workers * 8;
                 let pairs_ref = pairs.as_slice();
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(workers);
-                    for chunk in fallback_indices.chunks(chunk_size) {
-                        handles.push(scope.spawn(move || {
-                            let mut out = Vec::with_capacity(chunk.len());
-                            for &idx in chunk {
-                                let (_, _, parent_tree, commit_tree) = pairs_ref[idx];
-                                out.push((
-                                    idx,
-                                    self.mail_diff(
-                                        Some(parent_tree),
-                                        commit_tree,
-                                        settings,
-                                        renames,
-                                    )?,
+                for batch in fallback_indices.chunks(batch_size) {
+                    let workers = (batch.len() / 4).clamp(1, max_workers);
+                    let chunk_size = batch.len().div_ceil(workers);
+                    let mut results: Vec<Result<Vec<(usize, MailDiff)>, Error>> =
+                        Vec::with_capacity(workers);
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for chunk in batch.chunks(chunk_size) {
+                            handles.push(scope.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for &idx in chunk {
+                                    let (_, _, parent_tree, commit_tree) = pairs_ref[idx];
+                                    out.push((
+                                        idx,
+                                        self.mail_diff(
+                                            Some(parent_tree),
+                                            commit_tree,
+                                            settings,
+                                            renames,
+                                        )?,
+                                    ));
+                                }
+                                Ok::<_, Error>(out)
+                            }));
+                        }
+                        for handle in handles {
+                            results.push(handle.join().unwrap_or_else(|_| {
+                                Err(Error::Injected("format-patch worker panicked"))
+                            }));
+                        }
+                    });
+                    for chunk in results {
+                        for (idx, diff) in chunk? {
+                            rendered_bytes = rendered_bytes.saturating_add(diff.1.len());
+                            if rendered_bytes > PATCH_LIMIT {
+                                return Err(Error::UnsupportedCapability(
+                                    "format-patch series byte limit",
                                 ));
                             }
-                            Ok::<_, Error>(out)
-                        }));
-                    }
-                    for handle in handles {
-                        results.push(handle.join().unwrap_or_else(|_| {
-                            Err(Error::Injected("format-patch worker panicked"))
-                        }));
-                    }
-                });
-                for chunk in results {
-                    for (idx, diff) in chunk? {
-                        diffs[idx] = Some(diff);
+                            diffs[idx] = Some(diff);
+                        }
                     }
                 }
             } else {
                 for idx in fallback_indices {
                     let (_, _, parent_tree, commit_tree) = pairs[idx];
-                    diffs[idx] =
-                        Some(self.mail_diff(Some(parent_tree), commit_tree, settings, renames)?);
+                    let diff = self.mail_diff(Some(parent_tree), commit_tree, settings, renames)?;
+                    rendered_bytes = rendered_bytes.saturating_add(diff.1.len());
+                    if rendered_bytes > PATCH_LIMIT {
+                        return Err(Error::UnsupportedCapability(
+                            "format-patch series byte limit",
+                        ));
+                    }
+                    diffs[idx] = Some(diff);
                 }
             }
         }
 
         let mut patches = Vec::with_capacity(pairs.len());
-        let mut bytes = commit_bytes;
         for ((id, commit, _, _), diff) in pairs.into_iter().zip(diffs) {
             let (stats, patch) = diff.ok_or(Error::Injected("missing format-patch diff"))?;
-            bytes = bytes.saturating_add(patch.len());
-            if bytes > PATCH_LIMIT {
-                return Err(Error::UnsupportedCapability(
-                    "format-patch series byte limit",
-                ));
-            }
             patches.push(MailPatch {
                 id,
                 commit,
@@ -1522,6 +1582,110 @@ impl Repository {
             },
         )?;
         Ok((diff.stats, diff.patch))
+    }
+
+    /// Resolve `--base` for a full patch selection (linear or non-linear).
+    /// Validates that `base` is not in the series and is an ancestor of every
+    /// selected commit, then returns `base` and the stable patch IDs of all
+    /// non-merge prerequisite commits reachable from the series parents above
+    /// `base` (excluding the series itself), newest first.
+    pub fn series_base_for_patches(
+        &self,
+        base: &BStr,
+        patches: &[MailPatch],
+    ) -> Result<(ObjectId, Vec<ObjectId>), Error> {
+        const MAX_BASE_DISTANCE: usize = 10_000;
+        let base = self.resolve(base)?;
+        let base: ObjectId = self
+            .inner
+            .object_database()?
+            .peel(base.oid(), crate::store::ObjectKind::Commit)?
+            .0
+            .into();
+        let patch_set: std::collections::HashSet<ObjectId> = patches.iter().map(|p| p.id).collect();
+        if patch_set.contains(&base) {
+            return Err(Error::UnsupportedCapability(
+                "base commit shouldn't be in revision list",
+            ));
+        }
+        let hash = self.object_hash();
+        let parsed_parents: Vec<Vec<ObjectId>> = patches
+            .iter()
+            .map(|patch| Ok::<_, Error>(Commit::parse(&patch.commit, hash)?.parents))
+            .collect::<Result<_, _>>()?;
+        let base_hex = base.to_string();
+        for (patch, parents) in patches.iter().zip(&parsed_parents) {
+            if !parents.iter().any(|p| patch_set.contains(p)) {
+                let commit_hex = patch.id.to_string();
+                if !self.is_ancestor(
+                    base_hex.as_bytes().as_bstr(),
+                    commit_hex.as_bytes().as_bstr(),
+                    crate::GraphLimits::default(),
+                )? {
+                    return Err(Error::UnsupportedCapability(
+                        "base commit should be the ancestor of revision list",
+                    ));
+                }
+            }
+        }
+        let mut ext_parents = Vec::new();
+        let mut seen_ext = std::collections::HashSet::new();
+        for parents in parsed_parents.iter().rev() {
+            for &p in parents {
+                if !patch_set.contains(&p) && p != base && seen_ext.insert(p) {
+                    ext_parents.push(p);
+                }
+            }
+        }
+        if ext_parents.is_empty() {
+            return Ok((base, Vec::new()));
+        }
+        let excluded = format!("^{base_hex}");
+        let mut rev_strings: Vec<String> = ext_parents.iter().map(ToString::to_string).collect();
+        rev_strings.push(excluded);
+        let rev_refs: Vec<&BStr> = rev_strings.iter().map(|s| s.as_bytes().as_bstr()).collect();
+        let listed = self.rev_list(
+            &rev_refs,
+            &crate::rev_list::RevListOptions {
+                no_merges: true,
+                reverse: true,
+                order: crate::rev_list::Order::Topo,
+                max_count: Some(MAX_BASE_DISTANCE + 1),
+                ..crate::rev_list::RevListOptions::default()
+            },
+            crate::GraphLimits::default(),
+        )?;
+        if listed.commits.len() > MAX_BASE_DISTANCE {
+            return Err(Error::UnsupportedCapability("format-patch base distance"));
+        }
+        let common = self.common_anchor()?;
+        let mut reader = ObjectReader::new(self)?;
+        let mut ids = Vec::with_capacity(listed.commits.len());
+        for row in &listed.commits {
+            if patch_set.contains(&row.id) {
+                continue;
+            }
+            let object = reader.by_id(row.id)?;
+            let commit = Commit::parse(&object.data, self.object_hash())?;
+            let next = commit.parents.first().copied();
+            let patch = self
+                .compare_trees(&common, next, row.id, &[], HistoryDiff::Patch)?
+                .patch;
+            let mut found = None;
+            crate::patch_id::read(
+                patch.as_slice(),
+                self.object_hash(),
+                crate::patch_id::Mode::Stable,
+                |patch_id| {
+                    found = Some(patch_id.patch);
+                    Ok(())
+                },
+            )?;
+            if let Some(found) = found {
+                ids.push(found);
+            }
+        }
+        Ok((base, ids))
     }
 
     /// Resolve `--base` for a series whose first patch has parent `parent`.

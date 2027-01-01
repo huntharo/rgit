@@ -295,6 +295,7 @@ impl Repository {
                 date: i64,
                 reference: usize,
                 pos: u32,
+                raw_oid: rgit_kernel::oid::Oid,
                 peeled: bool,
                 label: Rc<[u8]>,
             }
@@ -363,6 +364,7 @@ impl Repository {
                             date,
                             reference,
                             pos,
+                            raw_oid: row.oid,
                             peeled: peeled_oid != row.oid,
                             label: path,
                         });
@@ -378,6 +380,7 @@ impl Repository {
                         date: graph.time(pos),
                         reference,
                         pos,
+                        raw_oid: row.oid,
                         peeled: false,
                         label: path,
                     });
@@ -420,6 +423,7 @@ impl Repository {
                     date,
                     reference,
                     pos,
+                    raw_oid: row.oid,
                     peeled: id != row.oid,
                     label: path,
                 });
@@ -439,6 +443,7 @@ impl Repository {
                 packed_dist: u64,
                 name: Name,
                 tip_pos: u32,
+                tip_raw_oid: rgit_kernel::oid::Oid,
                 /// Path components `(generation, parent)` from tip to target.
                 components: Vec<(usize, usize)>,
                 label: Rc<[u8]>,
@@ -448,13 +453,41 @@ impl Repository {
             // arrival at `pos` expands `pos`'s parents). Bit 63 marks nodes
             // previously expanded without `MERGE_COST` so any rare cross-tip
             // merge interception falls back cleanly to global Dijkstra.
+            // Stored in lazily allocated 1024-entry slabs so near-tip / exact
+            // queries stay O(visited) instead of zeroing 12 MiB on 1.5M commits.
             const KEY_MASK: u64 = (1u64 << 63) - 1;
             const EXPANDED_NON_MERGED: u64 = 1u64 << 63;
+            const SLAB_SHIFT: usize = 10;
+            const SLAB_LEN: usize = 1 << SLAB_SHIFT;
+            struct SparseBest {
+                slabs: Vec<Option<Box<[u64; SLAB_LEN]>>>,
+            }
+            impl SparseBest {
+                fn new(len: usize) -> Self {
+                    Self {
+                        slabs: (0..len.div_ceil(SLAB_LEN)).map(|_| None).collect(),
+                    }
+                }
+                #[inline]
+                fn get(&self, pos: u32) -> u64 {
+                    let idx = pos as usize;
+                    self.slabs[idx >> SLAB_SHIFT]
+                        .as_deref()
+                        .map_or(KEY_MASK, |slab| slab[idx & (SLAB_LEN - 1)])
+                }
+                #[inline]
+                fn set(&mut self, pos: u32, value: u64) {
+                    let idx = pos as usize;
+                    let slab = self.slabs[idx >> SLAB_SHIFT]
+                        .get_or_insert_with(|| Box::new([KEY_MASK; SLAB_LEN]));
+                    slab[idx & (SLAB_LEN - 1)] = value;
+                }
+            }
             let single_target = (verified_targets.len() == 1).then_some(target_positions[0]);
             let mut best_targets: Vec<Option<BestTarget>> =
                 (0..targets.len()).map(|_| None).collect();
             let mut worst_target_key = KEY_MASK;
-            let mut best_in = vec![KEY_MASK; graph.len()];
+            let mut best_in = SparseBest::new(graph.len());
             let mut heap: BinaryHeap<Reverse<(u64, u32, u32, u32)>> = BinaryHeap::new();
             let mut tip_merges: Vec<TipMerge> = Vec::new();
 
@@ -482,7 +515,7 @@ impl Repository {
                     crate::store::bump_graph_pruned_edges(1);
                     break;
                 }
-                if class_bits >= (best_in[tip.pos as usize] & KEY_MASK) {
+                if class_bits >= (best_in.get(tip.pos) & KEY_MASK) {
                     crate::store::bump_graph_pruned_edges(1);
                     continue;
                 }
@@ -501,7 +534,7 @@ impl Repository {
                             break;
                         }
                     }
-                    let prev_raw = best_in[pos as usize];
+                    let prev_raw = best_in.get(pos);
                     if packed_dist >= (prev_raw & KEY_MASK) {
                         continue;
                     }
@@ -512,8 +545,10 @@ impl Repository {
                         // exact multi-tip merge-interception parity.
                         return Ok(None);
                     }
-                    best_in[pos as usize] =
-                        packed_dist | if just_merged { 0 } else { EXPANDED_NON_MERGED };
+                    best_in.set(
+                        pos,
+                        packed_dist | if just_merged { 0 } else { EXPANDED_NON_MERGED },
+                    );
                     if let Some(&target_idx) = verified_targets.get(&pos) {
                         let candidate = Name {
                             class: tip.class,
@@ -534,6 +569,7 @@ impl Repository {
                                 packed_dist,
                                 name: candidate,
                                 tip_pos: tip.pos,
+                                tip_raw_oid: tip.raw_oid,
                                 components,
                                 label: tip.label.clone(),
                             });
@@ -574,7 +610,7 @@ impl Repository {
                             crate::store::bump_graph_pruned_edges(1);
                             continue;
                         }
-                        if packed_next >= (best_in[parent as usize] & KEY_MASK) {
+                        if packed_next >= (best_in.get(parent) & KEY_MASK) {
                             continue;
                         }
                         if !is_target_pos(parent)
@@ -598,9 +634,10 @@ impl Repository {
                 }
             }
 
-            // ADR-0002 verification: verify every winning tip commit row against ODB
-            // before returning any graph-derived answer.
-            let mut verified_tips = HashMap::<u32, bool>::new();
+            // ADR-0002 verification: verify every winning tip commit row AND
+            // (for packed peeled tags) confirm the tag object actually peels to
+            // the selected commit before returning any graph-derived answer.
+            let mut verified_tips = HashMap::<(u32, ObjectId), bool>::new();
             let mut known = HashMap::new();
             let mut paths = Vec::new();
             for (&target_pos, &target_idx) in &verified_targets {
@@ -608,10 +645,18 @@ impl Repository {
                     continue;
                 };
                 if let std::collections::hash_map::Entry::Vacant(slot) =
-                    verified_tips.entry(best.tip_pos)
+                    verified_tips.entry((best.tip_pos, ObjectId::from(best.tip_raw_oid)))
                 {
                     let tip_oid = graph.id(best.tip_pos);
-                    let raw = reader.read(tip_oid)?;
+                    let raw = if best.tip_raw_oid != tip_oid {
+                        let (peeled_oid, peeled_obj) = reader.peel(best.tip_raw_oid, None)?;
+                        if peeled_oid != tip_oid {
+                            return Ok(None);
+                        }
+                        peeled_obj
+                    } else {
+                        reader.read(tip_oid)?
+                    };
                     if raw.kind != ObjectKind::Commit.kernel()
                         || !crate::rev_list::row_matches(graph, hash, best.tip_pos, &raw.data)?
                     {

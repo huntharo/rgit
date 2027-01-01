@@ -1469,30 +1469,36 @@ impl TreeChanges {
                 };
                 let mut rest = data.as_slice();
                 let mut found = None;
+                let mut malformed = false;
                 while !rest.is_empty() {
                     let Ok(space) = rest
                         .iter()
                         .position(|&b| b == b' ')
                         .ok_or(rgit_kernel::KernelError::InvalidTreeMode)
                     else {
+                        malformed = true;
                         break;
                     };
                     let Ok(mode) = crate::inspection::read_tree_mode(&rest[..space]) else {
+                        malformed = true;
                         break;
                     };
                     let after_space = &rest[space + 1..];
                     let Some(nul) = after_space.iter().position(|&b| b == 0) else {
+                        malformed = true;
                         break;
                     };
                     let entry_name = &after_space[..nul];
                     let oid_start = nul + 1;
                     let oid_end = oid_start + width;
                     let Some(oid_bytes) = after_space.get(oid_start..oid_end) else {
+                        malformed = true;
                         break;
                     };
                     if entry_name == target {
-                        if let Ok(oid) = rgit_kernel::oid::Oid::from_bytes(hash, oid_bytes) {
-                            found = Some((mode, oid.into()));
+                        match rgit_kernel::oid::Oid::from_bytes(hash, oid_bytes) {
+                            Ok(oid) => found = Some((mode, oid.into())),
+                            Err(_) => malformed = true,
                         }
                         break;
                     }
@@ -1511,7 +1517,9 @@ impl TreeChanges {
                     }
                     rest = &after_space[oid_end..];
                 }
-                results.push((tree, found));
+                if !malformed {
+                    results.push((tree, found));
+                }
                 Ok(())
             });
         for (tree, slot) in results {

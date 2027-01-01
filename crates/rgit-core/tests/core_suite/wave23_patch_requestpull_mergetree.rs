@@ -34,8 +34,17 @@ fn git_stdout_with_stdin(root: &Path, args: &[&str], stdin_bytes: &[u8]) -> Resu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child.stdin.take().ok_or("stdin")?.write_all(stdin_bytes)?;
-    let out = child.wait_with_output()?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    let out = std::thread::scope(|scope| -> Result<std::process::Output> {
+        let writer = scope.spawn(move || -> io::Result<()> {
+            stdin.write_all(stdin_bytes)?;
+            drop(stdin);
+            Ok(())
+        });
+        let out = child.wait_with_output()?;
+        writer.join().map_err(|_| "stdin writer panicked")??;
+        Ok(out)
+    })?;
     assert!(
         out.status.success(),
         "git {args:?} failed: {}",
@@ -58,6 +67,7 @@ struct CountingReader<'a> {
     data: &'a [u8],
     pos: usize,
     reads: usize,
+    max_chunk: usize,
 }
 
 impl<'a> CountingReader<'a> {
@@ -66,6 +76,16 @@ impl<'a> CountingReader<'a> {
             data,
             pos: 0,
             reads: 0,
+            max_chunk: usize::MAX,
+        }
+    }
+
+    fn with_chunk_limit(data: &'a [u8], max_chunk: usize) -> Self {
+        Self {
+            data,
+            pos: 0,
+            reads: 0,
+            max_chunk,
         }
     }
 }
@@ -74,7 +94,7 @@ impl Read for CountingReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.reads += 1;
         let rem = &self.data[self.pos..];
-        let n = rem.len().min(buf.len());
+        let n = rem.len().min(buf.len()).min(self.max_chunk);
         buf[..n].copy_from_slice(&rem[..n]);
         self.pos += n;
         Ok(n)
@@ -83,7 +103,10 @@ impl Read for CountingReader<'_> {
 
 impl BufRead for CountingReader<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        Ok(&self.data[self.pos..])
+        self.reads += 1;
+        let rem = &self.data[self.pos..];
+        let n = rem.len().min(self.max_chunk);
+        Ok(&rem[..n])
     }
 
     fn consume(&mut self, amt: usize) {
@@ -183,11 +206,11 @@ fn wave23_patch_id_streaming_read_calls_scale_linearly_by_chunk() -> Result {
         })?;
         assert_eq!(actual, expected, "commits={commits} parity mismatch");
         // 128 KiB streaming reads: should perform ~ceil(bytes / 128 KiB) + 1 reads,
-        // never per-line reads!
+        // never per-line reads, and must actually record nonzero reads.
         let max_reads = stream.len().div_ceil(128 * 1024) * 2 + 4;
         assert!(
-            reader.reads <= max_reads,
-            "commits={commits}: expected <= {max_reads} chunked reads for {} bytes, got {}",
+            reader.reads >= 1 && reader.reads <= max_reads,
+            "commits={commits}: expected 1..={max_reads} chunked reads for {} bytes, got {}",
             stream.len(),
             reader.reads
         );
@@ -198,6 +221,36 @@ fn wave23_patch_id_streaming_read_calls_scale_linearly_by_chunk() -> Result {
         counts[2].1 <= counts[0].1 * 5 + 4,
         "non-linear read scaling: {counts:?}"
     );
+
+    // Fragmented 1-byte / 7-byte chunk reads on a 32 KiB hunk line must stay
+    // linear (no O(n^2) rescanning from byte 0) and match Git byte-for-byte.
+    let mut long_patch = Vec::new();
+    let oid = format!("{:040x}", 0xabu32);
+    writeln!(
+        long_patch,
+        "commit {oid}\ndiff --git a/big.txt b/big.txt\nindex 1111111..2222222 100644\n--- a/big.txt\n+++ b/big.txt\n@@ -1,1 +1,1 @@"
+    )?;
+    long_patch.push(b'-');
+    long_patch.extend(std::iter::repeat_n(b'a', 32 * 1024));
+    long_patch.push(b'\n');
+    long_patch.push(b'+');
+    long_patch.extend(std::iter::repeat_n(b'b', 32 * 1024));
+    long_patch.push(b'\n');
+    let expected_long = String::from_utf8(git_stdout_with_stdin(
+        root,
+        &["patch-id", "--stable"],
+        &long_patch,
+    )?)?;
+    for chunk in [1usize, 7] {
+        let mut reader = CountingReader::with_chunk_limit(&long_patch, chunk);
+        let mut actual = String::new();
+        patch_id::read(&mut reader, HashKind::Sha1, Mode::Stable, |entry| {
+            actual.push_str(&format!("{} {}\n", entry.patch, entry.commit));
+            Ok(())
+        })?;
+        assert_eq!(actual, expected_long, "chunk={chunk} long-line parity");
+        assert!(reader.reads >= long_patch.len().div_ceil(chunk));
+    }
     Ok(())
 }
 
@@ -554,6 +607,176 @@ fn wave23_merge_tree_strategy_options_dual_hash_and_scaling() -> Result {
         assert_eq!(
             work.tree_reads, expected,
             "merge-tree -X tree_reads must stay O(1) in untouched width (width={width})"
+        );
+    }
+
+    // Regression #7 & #8:
+    // - `-Xignore-cr-at-eol` must NOT ignore trailing spaces/tabs (distinct from
+    //   `-Xignore-space-at-eol`).
+    // - `-Xfind-renames=5` means 50% (bare decimal), while `-Xfind-renames=5%` means 5%.
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main"])?;
+        let base_a = "alpha\n";
+        let ours_a = "alpha   \n";
+        let theirs_a = "beta\n";
+        let base_r: String = (0..10)
+            .map(|i| format!("line_{i:02}_unchanged\n"))
+            .collect();
+        let ours_r: String = (0..10)
+            .map(|i| {
+                if i < 3 {
+                    format!("line_{i:02}_unchanged\n")
+                } else {
+                    format!("rewritten_{i:02}_xyz\n")
+                }
+            })
+            .collect();
+        let theirs_r = format!("{base_r}appended\n");
+        let mut stream = Vec::new();
+        writeln!(
+            stream,
+            "commit refs/heads/main\nmark :1\ncommitter A <a@b.test> 1700000000 +0000\ndata 4\nbase\n\
+             M 100644 inline sp.txt\ndata {}\n{base_a}\
+             M 100644 inline old.txt\ndata {}\n{base_r}",
+            base_a.len(),
+            base_r.len()
+        )?;
+        writeln!(
+            stream,
+            "commit refs/heads/ours\nmark :2\ncommitter A <a@b.test> 1700000010 +0000\ndata 4\nours\nfrom :1\n\
+             M 100644 inline sp.txt\ndata {}\n{ours_a}\
+             D old.txt\n\
+             M 100644 inline new.txt\ndata {}\n{ours_r}",
+            ours_a.len(),
+            ours_r.len()
+        )?;
+        writeln!(
+            stream,
+            "commit refs/heads/theirs\nmark :3\ncommitter A <a@b.test> 1700000020 +0000\ndata 6\ntheirs\nfrom :1\n\
+             M 100644 inline sp.txt\ndata {}\n{theirs_a}\
+             M 100644 inline old.txt\ndata {}\n{theirs_r}",
+            theirs_a.len(),
+            theirs_r.len()
+        )?;
+        run_fast_import(root, &stream)?;
+        let repo = Repository::discover_scripting(root)?;
+
+        // Trailing spaces: ignore-space-at-eol resolves cleanly, ignore-cr-at-eol conflicts!
+        for opt in [b"ignore-cr-at-eol".as_slice(), b"ignore-space-at-eol"] {
+            let flag = format!("-X{}", String::from_utf8_lossy(opt));
+            let git_out = git_command(root)
+                .args(["merge-tree", "--write-tree", &flag, "ours", "theirs"])
+                .output()?;
+            let git_tree = String::from_utf8_lossy(&git_out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            let merged = repo.merge_tree_with_options(
+                BStr::new(b"ours"),
+                BStr::new(b"theirs"),
+                None,
+                false,
+                &[opt],
+            )?;
+            assert_eq!(
+                merged.conflicts.is_empty(),
+                git_out.status.success(),
+                "{flag}"
+            );
+            assert_eq!(merged.id.to_string(), git_tree, "{flag} tree OID");
+            if opt == b"ignore-cr-at-eol" {
+                assert!(
+                    !merged.conflicts.is_empty(),
+                    "ignore-cr-at-eol must still conflict on trailing spaces"
+                );
+            }
+        }
+
+        // Bare `5` = 50% (modify/delete conflict on ~30% file) vs `5%` (rename detected).
+        for opt in [b"find-renames=5".as_slice(), b"find-renames=5%"] {
+            let flag = format!("-X{}", String::from_utf8_lossy(opt));
+            let git_out = git_command(root)
+                .args([
+                    "merge-tree",
+                    "--write-tree",
+                    "-Xours",
+                    &flag,
+                    "ours",
+                    "theirs",
+                ])
+                .output()?;
+            let git_tree = String::from_utf8_lossy(&git_out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            let merged = repo.merge_tree_with_options(
+                BStr::new(b"ours"),
+                BStr::new(b"theirs"),
+                None,
+                false,
+                &[b"ours", opt],
+            )?;
+            assert_eq!(
+                merged.conflicts.is_empty(),
+                git_out.status.success(),
+                "{flag}"
+            );
+            assert_eq!(merged.id.to_string(), git_tree, "{flag} tree OID");
+        }
+    }
+
+    // Regression #9: non-linear diamond `format-patch -2 --base=<root>` must
+    // emit prerequisite-patch-ids for BOTH sides matching Git and reject a
+    // side-unique base commit.
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main"])?;
+        let mut stream = Vec::new();
+        writeln!(
+            stream,
+            "commit refs/heads/root\nmark :1\ncommitter A <a@b.test> 1700000000 +0000\ndata 4\nroot\nM 100644 inline r.txt\ndata 2\nr\n\
+             commit refs/heads/a\nmark :2\ncommitter A <a@b.test> 1700000100 +0000\ndata 2\nA0\nfrom :1\nM 100644 inline a.txt\ndata 3\na0\n\
+             commit refs/heads/b\nmark :3\ncommitter A <a@b.test> 1700000200 +0000\ndata 2\nB0\nfrom :1\nM 100644 inline b.txt\ndata 3\nb0\n\
+             commit refs/heads/a\nmark :4\ncommitter A <a@b.test> 1700000300 +0000\ndata 2\nA1\nfrom :2\nM 100644 inline a.txt\ndata 6\na0\na1\n\
+             commit refs/heads/b\nmark :5\ncommitter A <a@b.test> 1700000400 +0000\ndata 2\nB1\nfrom :3\nM 100644 inline b.txt\ndata 6\nb0\nb1\n\
+             commit refs/heads/main\nmark :6\ncommitter A <a@b.test> 1700000500 +0000\ndata 5\nmerge\nfrom :5\nmerge :4\nM 100644 inline a.txt\ndata 6\na0\na1\n"
+        )?;
+        run_fast_import(root, &stream)?;
+        let root_oid = git_stdout(root, &["rev-parse", "root"])?.trim().to_owned();
+        let a0_oid = git_stdout(root, &["rev-parse", "a~1"])?.trim().to_owned();
+        let git_fp = git_stdout(
+            root,
+            &[
+                "format-patch",
+                "--stdout",
+                "-2",
+                &format!("--base={root_oid}"),
+            ],
+        )?;
+        let expected_prereqs: Vec<String> = git_fp
+            .lines()
+            .filter_map(|l| l.strip_prefix("prerequisite-patch-id: "))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(expected_prereqs.len(), 2, "git must emit 2 prerequisites");
+
+        let repo = Repository::discover_scripting(root)?;
+        let patches = repo.format_patches(Some(BStr::new(b"HEAD")), Some(2))?;
+        let (base_id, prereqs) =
+            repo.series_base_for_patches(BStr::new(root_oid.as_bytes()), &patches)?;
+        assert_eq!(base_id.to_string(), root_oid);
+        let actual_prereqs: Vec<String> = prereqs.iter().map(ToString::to_string).collect();
+        assert_eq!(actual_prereqs, expected_prereqs);
+
+        // A base unique to side `a` is not an ancestor of `B1` and must fail.
+        assert!(
+            repo.series_base_for_patches(BStr::new(a0_oid.as_bytes()), &patches)
+                .is_err()
         );
     }
     Ok(())
