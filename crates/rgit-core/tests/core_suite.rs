@@ -96,6 +96,8 @@ mod wave21_reftable_ref_format_perf;
 mod wave22_fastio_pack;
 #[path = "core_suite/wave22_history_dag.rs"]
 mod wave22_history_dag;
+#[path = "core_suite/wave22_refs_rss.rs"]
+mod wave22_refs_rss;
 #[path = "core_suite/wave22_worktree_blame.rs"]
 mod wave22_worktree_blame;
 mod wave26_28_mbt;
