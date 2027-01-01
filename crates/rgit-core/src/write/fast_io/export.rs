@@ -26,10 +26,19 @@ use super::{
 };
 
 const MAX_PENDING_OBJECT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const STREAM_WRITE_CHUNK: usize = 64 * 1024;
 const PARALLEL_BATCH_MIN: usize = 64;
 const PARALLEL_BATCH_MAX: usize = 2048;
 const PARALLEL_WORKER_BLOB_CAP: usize = 4 * 1024 * 1024;
 const PARALLEL_SINGLE_BLOB_CAP: usize = 1024 * 1024;
+
+#[inline]
+fn write_chunked(output: &mut impl Write, data: &[u8]) -> Result<(), Error> {
+    for chunk in data.chunks(STREAM_WRITE_CHUNK) {
+        output.write_all(chunk)?;
+    }
+    Ok(())
+}
 
 const HEX_DECODE: [u8; 256] = {
     let mut t = [0xffu8; 256];
@@ -132,7 +141,7 @@ impl Repository {
         output: impl Write,
         mut warnings: impl Write,
     ) -> Result<(), Error> {
-        let mut output = std::io::BufWriter::with_capacity(256 * 1024, output);
+        let mut output = std::io::BufWriter::with_capacity(STREAM_WRITE_CHUNK, output);
         let common = self.common_anchor()?;
         if !self
             .history_boundaries(&common, GraphLimits::default())?
@@ -441,7 +450,7 @@ impl Exporter<'_> {
                 output.write_all(b"\ndata ")?;
                 write_u64_ascii(output, object.data.len() as u64)?;
                 output.write_all(b"\n")?;
-                output.write_all(&object.data)?;
+                write_chunked(output, &object.data)?;
                 output.write_all(b"\n")?;
                 Ok(())
             }
@@ -484,7 +493,7 @@ impl Exporter<'_> {
             output.write_all(b"\ndata ")?;
             write_u64_ascii(output, object.data.len() as u64)?;
             output.write_all(b"\n")?;
-            output.write_all(&object.data)?;
+            write_chunked(output, &object.data)?;
             output.write_all(b"\n")?;
             return Ok(());
         }
@@ -941,8 +950,8 @@ impl Exporter<'_> {
         let mut leaves = 0;
         let mut paths = 0;
         while let Some(task) = stack.pop() {
-            if buffer.len() >= 256 * 1024 {
-                out.write_all(&buffer)?;
+            if buffer.len() >= STREAM_WRITE_CHUNK {
+                write_chunked(out, &buffer)?;
                 written += buffer.len();
                 buffer.clear();
             }
@@ -1031,7 +1040,7 @@ impl Exporter<'_> {
                 return Err(invalid("fast-export tree path budget"));
             }
         }
-        out.write_all(&buffer)?;
+        write_chunked(out, &buffer)?;
         Ok(())
     }
 

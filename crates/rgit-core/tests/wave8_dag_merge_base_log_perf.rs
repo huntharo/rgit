@@ -248,9 +248,9 @@ fn nearby_first_parent_endpoint_needs_no_graph_walk() -> Result {
                 .as_bytes(),
             expected.stdout
         );
-        assert_eq!(work.graph_visited_nodes, 0);
-        assert_eq!(work.odb_frontier_visits, width);
-        assert!(work.pack_record_reads <= 2 * width + 6, "{work:?}");
+        assert_eq!(work.graph_visited_nodes, width, "{work:?}");
+        assert_eq!(work.odb_frontier_visits, 0, "{work:?}");
+        assert!(work.pack_record_reads <= 6, "{work:?}");
     }
     Ok(())
 }

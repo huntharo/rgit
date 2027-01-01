@@ -319,7 +319,9 @@ fn write_path(out: &mut impl Write, path: &[u8], force_quote: bool) -> Result<()
 
 fn write_data(out: &mut impl Write, bytes: &[u8]) -> Result<(), Error> {
     writeln!(out, "data {}", bytes.len())?;
-    out.write_all(bytes)?;
+    for chunk in bytes.chunks(64 * 1024) {
+        out.write_all(chunk)?;
+    }
     Ok(())
 }
 
