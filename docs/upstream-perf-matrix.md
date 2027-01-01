@@ -42,9 +42,10 @@ synthetic case used more peak RSS with rgit.
 | Distant checkout of `v5.4` | 8,364.323 | 8,842.062 | state |
 | `clone --no-checkout --filter=tree:0` | 51,088.967 | 19,471.617 | state |
 
-The [five-repository shootout](benchmarks.md#clone-shootout) measures
-localhost Smart HTTP clones with and without checkout separately from
-the matrix. Its local tree-filter cases produced a warning from Git.
+Git ignored `tree:0` in `syn_p5600_clone_filter_tree0` at both synthetic
+scales and in the five local tree-filter cases in the [separate shootout](benchmarks.md#clone-shootout).
+The clone state check compares only HEAD. The Linux probe above uses a
+server with filtering enabled.
 
 ## Coverage after Wave 21
 

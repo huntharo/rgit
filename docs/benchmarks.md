@@ -9,7 +9,8 @@
 - **Three of 274 matrix attempts failed under concurrent ref updates.** On the wave18 files backend, two of 240 rgit updates failed on `HEAD.lock`. Git completed all 240. On reftable, Git failed one update in medium and two in wave18, while rgit completed all 240 in each. The scorecards retain those attempts without a ratio.
 - **Thirteen completed comparisons differed.** Six fast exports, Linux moved-color diff, two Linux pack streams and two synthetic multi-pack reuse streams differed on stdout. Both synthetic Scalar reconfigurations differed in state. These are the same 13 cases as Wave 20.
 - **Maintenance and Linux lost ground.** Wall ratios rose from 0.360× to 0.439× for maintenance and 0.853× to 0.947× for Linux. The Linux changed-path graph write took 158.09 s, up from 56.83 s, against Git’s 185.53 s. Each run measured just one pair. Daily Linux path history took 115.707 ms against Git’s 31.173 ms. On the wave18 fixture, fast import took 4.44 s against 2.29 s.
-- **Memory depends on the workload.** Git used less peak RSS in every completed synthetic case and all ten Smart HTTP clones. The five `tree:0` shootout cases have a [filtering caveat](#clone-shootout).
+- **Memory depends on the workload.** Git used less peak RSS in every completed synthetic case and all ten Smart HTTP clones.
+- **Git ignored `tree:0` in seven cases.** This affects both synthetic profiles and the five local clones in the [shootout](#clone-shootout).
 
 ### Executive summary
 
@@ -61,9 +62,15 @@ Restricting each series to case keys verified in all four runs gives these wall 
 
 ### Clone shootout
 
-**Git reported that it ignored the filter in all five `file://` tree-filter cases.** The clone check compares HEAD only. Matching tips do not establish equal
-object sets or transferred bytes. Including these cases yields 0.340× wall and
-0.655× RSS. The other 20 cases averaged 0.583× wall and 0.995× RSS.
+Git reported that it ignored `tree:0` in all five `file://` shootout cases and in
+`syn_p5600_clone_filter_tree0` at both synthetic scales (medium 0.757×,
+wave18 0.412×). The synthetic server repository `single.git` leaves
+`uploadpack.allowFilter` unset. The Linux matrix fixture enables it.
+The clone state check compares only HEAD, so matching tips cannot establish
+equivalent filtering, object sets or transferred bytes.
+
+The 25-case shootout averaged 0.340× wall and 0.655× RSS. Excluding its five
+`tree:0` cases gives 0.583× wall and 0.995× RSS across the other 20 cases.
 
 The ten localhost Smart HTTP v2 clones averaged 0.526× wall and 1.241× RSS.
 With initial checkout, the five clones averaged 0.552× wall and 1.256× RSS.
