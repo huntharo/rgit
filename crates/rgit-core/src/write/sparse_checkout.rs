@@ -849,6 +849,8 @@ impl Repository {
             Ok(())
         };
 
+        let policy = crate::bomb_guard::BombGuardPolicy::for_repo(self)?;
+        let mut dag_guard = crate::bomb_guard::DagTracker::new(policy, "sparse-checkout");
         let mut tree_budget = TreeBudget::default();
         for mut entry in raw_entries {
             if entry.stage != 0 {
@@ -881,8 +883,6 @@ impl Repository {
                 } else {
                     None
                 };
-                let policy = crate::bomb_guard::BombGuardPolicy::for_repo(self)?;
-                let mut dag_guard = crate::bomb_guard::DagTracker::new(policy, "sparse-checkout");
                 expand_sparse_dir_selectively(
                     &mut reader,
                     wt,
@@ -1457,7 +1457,7 @@ fn expand_sparse_dir_selectively(
                     });
                 } else {
                     if let Some(dag) = guard.as_deref_mut() {
-                        dag.on_tree_edge(root_id, row.oid.into(), hash, &mut |id| {
+                        dag.on_tree_edge(root_id, row.oid.into(), hash, false, &mut |id| {
                             let child_obj = reader.read(id.oid())?;
                             if child_obj.kind != rgit_kernel::oid::ObjectKind::Tree {
                                 return Err(Error::UnexpectedKind {

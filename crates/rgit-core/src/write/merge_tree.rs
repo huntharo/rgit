@@ -1659,10 +1659,13 @@ fn merge_snapshots(
     let mut has_potential_conflict = false;
     let mut visited = 0u64;
     let hash = repo.object_hash();
-    let mut guard = crate::bomb_guard::DagTracker::new(
-        crate::bomb_guard::BombGuardPolicy::for_repo(repo)?,
-        "merge-tree",
-    );
+    let policy = crate::bomb_guard::BombGuardPolicy::for_repo(repo)?;
+    let mut side_guards = [
+        crate::bomb_guard::DagTracker::new(policy, "merge-tree"),
+        crate::bomb_guard::DagTracker::new(policy, "merge-tree"),
+        crate::bomb_guard::DagTracker::new(policy, "merge-tree"),
+    ];
+    let mut entry_guard = crate::bomb_guard::DagTracker::new(policy, "merge-tree");
     loop {
         while let Some((dir, ids, depth)) = pending.pop() {
             if depth >= 128 {
@@ -1736,25 +1739,10 @@ fn merge_snapshots(
                 total_entries += s.len();
             }
             visited += total_entries as u64;
-            guard.charge_entries(total_entries as u64)?;
+            let logical_step = slices.iter().map(|s| s.len()).max().unwrap_or(0) as u64;
+            entry_guard.charge_entries(logical_step)?;
             if visited > u64::from(u32::MAX) {
                 return Err(Error::UnsupportedCapability("tree plumbing entry limit"));
-            }
-            for (side, slice) in slices.iter().enumerate() {
-                for entry in *slice {
-                    if entry.mode == rgit_kernel::tree::TreeMode::Tree {
-                        guard.on_tree_edge(roots[side], entry.oid.into(), hash, &mut |oid| {
-                            let (kind, bytes) = objects.read(oid)?;
-                            if kind != ObjectKind::Tree {
-                                return Err(Error::UnexpectedKind {
-                                    expected: ObjectKind::Tree,
-                                    actual: kind,
-                                });
-                            }
-                            Ok(bytes)
-                        })?;
-                    }
-                }
             }
             // Fast-path: 3-way merge-join in Git tree order! Two entries with
             // the same `name` and same `is_dir` have identical tree keys. If a
@@ -1916,6 +1904,29 @@ fn merge_snapshots(
                 if !directory {
                     continue;
                 }
+                let mut check_descent = |subtrees: [Option<ObjectId>; 3]| -> Result<(), Error> {
+                    for (side, child_opt) in subtrees.into_iter().enumerate() {
+                        if let Some(child_id) = child_opt {
+                            side_guards[side].on_tree_edge(
+                                roots[side],
+                                child_id,
+                                hash,
+                                false,
+                                &mut |oid| {
+                                    let (kind, bytes) = objects.read(oid)?;
+                                    if kind != ObjectKind::Tree {
+                                        return Err(Error::UnexpectedKind {
+                                            expected: ObjectKind::Tree,
+                                            actual: kind,
+                                        });
+                                    }
+                                    Ok(bytes)
+                                },
+                            )?;
+                        }
+                    }
+                    Ok(())
+                };
                 if !file && old == a && a == b {
                     if let Some(leaf) = old {
                         known_trees.insert(leaf.oid.into());
@@ -1923,23 +1934,27 @@ fn merge_snapshots(
                     }
                 } else if !file && old == b && a != old {
                     if need_left {
+                        check_descent(subtrees)?;
                         pending.push((path, subtrees, depth + 1));
                     } else {
                         left_only.push(((path, subtrees, depth + 1), a));
                     }
                 } else if !file && old == a && b != old {
                     if need_right {
+                        check_descent(subtrees)?;
                         pending.push((path, subtrees, depth + 1));
                     } else {
                         right_only.push(((path, subtrees, depth + 1), b));
                     }
                 } else if !file && a == b {
                     if shared_deletion && (need_left || need_right) {
+                        check_descent(subtrees)?;
                         pending.push((path, subtrees, depth + 1));
                     } else {
                         both_same.push(((path, subtrees, depth + 1), a));
                     }
                 } else {
+                    check_descent(subtrees)?;
                     pending.push((path, subtrees, depth + 1));
                 }
             }

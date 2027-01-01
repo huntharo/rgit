@@ -266,7 +266,6 @@ impl Repository {
         let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0, selection.all)];
         let mut zip_directories: Vec<(usize, Vec<u8>)> = Vec::new();
         while let Some((path, mode, id, depth, subtree)) = pending.pop() {
-            dag_guard.charge_entries(1)?;
             if depth > 256 {
                 return Err(store_corrupt("Archive tree traversal limit exceeded"));
             }
@@ -347,14 +346,17 @@ impl Repository {
                             member(id, &directory, b'5', 0o755, b"", b"")?;
                         }
                     }
-                    let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
                     let hash = self.object_hash();
-                    for entry in decode_tree(&data, hash)?.into_iter().rev() {
-                        if entry.mode == TreeMode::Tree {
-                            dag_guard.on_tree_edge(tree, entry.oid.into(), hash, &mut |oid| {
-                                read_kind(&mut objects, oid, ObjectKind::Tree)
-                            })?;
-                        }
+                    if !path.is_empty() {
+                        dag_guard.on_tree_edge(tree, id, hash, selection.all, &mut |oid| {
+                            read_kind(&mut objects, oid, ObjectKind::Tree)
+                        })?;
+                    }
+                    let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
+                    let entries = decode_tree(&data, hash)?;
+                    dag_guard.charge_entries(entries.len() as u64)?;
+                    crate::bomb_guard::try_reserve_entries(&mut pending, entries.len(), "archive")?;
+                    for entry in entries.into_iter().rev() {
                         let child = if path.is_empty() {
                             entry.name.to_vec()
                         } else {
@@ -372,7 +374,6 @@ impl Repository {
                             rules.insert(child.clone(), compiled);
                             attribute_roots.push((depth, child.clone()));
                         }
-                        crate::bomb_guard::try_reserve_entries(&mut pending, 1, "archive")?;
                         pending.push((child, entry.mode, entry.oid.into(), depth + 1, subtree));
                     }
                 }
@@ -467,12 +468,44 @@ impl Repository {
                 }
                 TreeMode::Symlink => {
                     if checking {
+                        if policy.enabled
+                            && (policy.write_byte_cap().is_some() || policy.check_free_space)
+                        {
+                            let size = match blob_sizes.get(&id) {
+                                Some(&size) => size,
+                                None => {
+                                    let (actual, size) = objects.header(id)?;
+                                    if actual != ObjectKind::Blob {
+                                        return Err(Error::UnexpectedKind {
+                                            expected: ObjectKind::Blob,
+                                            actual,
+                                        });
+                                    }
+                                    blob_sizes.insert(id, size);
+                                    size
+                                }
+                            };
+                            let (next, ov) = projected_bytes.overflowing_add(size);
+                            if ov {
+                                projected_bytes = u64::MAX;
+                                projected_saturated = true;
+                            } else {
+                                projected_bytes = next;
+                            }
+                            policy.check_write_budget(
+                                "archive",
+                                projected_bytes,
+                                projected_saturated,
+                                available_space,
+                            )?;
+                        }
                         continue;
                     }
                     let target = read_kind(&mut objects, id, ObjectKind::Blob)?;
                     if target.is_empty() || target.contains(&0) {
                         return Err(store_corrupt("Invalid archived symlink target"));
                     }
+                    live_budget.charge(target.len() as u64)?;
                     member(id, &name, b'2', 0o777, &target, b"")?;
                 }
                 TreeMode::Gitlink => {
@@ -536,7 +569,12 @@ impl Repository {
             Ok(digest)
         };
         let baseline = snapshot()?;
-        let available_space = dir.available_space()?;
+        let policy = crate::bomb_guard::BombGuardPolicy::for_repo(self)?;
+        let available_space = if policy.enforces_free_space() {
+            dir.available_space()?
+        } else {
+            None
+        };
         let export = Export {
             id: self.resolve(revision)?,
             prefix,

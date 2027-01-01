@@ -211,7 +211,7 @@ impl LocalRepository {
                     return Err(WorkflowError::Limit("reset tree").into());
                 }
                 if row.mode == TreeMode::Tree {
-                    guard.on_tree_edge(root_id, row.oid.into(), hash, &mut |id| {
+                    guard.on_tree_edge(root_id, row.oid.into(), hash, true, &mut |id| {
                         let obj = db.read_one(id.oid()).map_err(boxed)?;
                         if obj.kind != ObjectKind::Tree {
                             return Err(WorkflowError::Malformed("reset tree type").into());

@@ -786,21 +786,30 @@ fn tree_snapshots(
                 }
             }
         }
+        let allow_root_preflight = specs.is_empty() && !prune;
+        let allow_duplicate_files = listing.is_some();
         for (path, pair) in children {
             if !prune || pair[0] != pair[1] {
                 for (side, child_opt) in pair.into_iter().enumerate() {
                     if let Some(child_id) = child_opt {
                         let root_for_side = roots[side].or(guard_root).unwrap_or(child_id);
-                        guard.on_tree_edge(root_for_side, child_id, hash, &mut |oid| {
-                            let (kind, bytes) = objects.read(oid)?;
-                            if kind != ObjectKind::Tree {
-                                return Err(Error::UnexpectedKind {
-                                    expected: ObjectKind::Tree,
-                                    actual: kind,
-                                });
-                            }
-                            Ok(bytes)
-                        })?;
+                        guard.on_tree_edge_with_options(
+                            root_for_side,
+                            child_id,
+                            hash,
+                            allow_root_preflight,
+                            allow_duplicate_files,
+                            &mut |oid| {
+                                let (kind, bytes) = objects.read(oid)?;
+                                if kind != ObjectKind::Tree {
+                                    return Err(Error::UnexpectedKind {
+                                        expected: ObjectKind::Tree,
+                                        actual: kind,
+                                    });
+                                }
+                                Ok(bytes)
+                            },
+                        )?;
                     }
                 }
                 crate::bomb_guard::try_reserve_entries(&mut pending, 1, "diff-tree")?;

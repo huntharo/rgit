@@ -2,21 +2,21 @@
 //!
 //! 1. **Logical-entry cap (`rgit.bombGuardMaxEntries`, default 4,000,000)**:
 //!    [`DagTracker`] tracks visited tree OIDs with zero extra tree reads on normal
-//!    non-DAG repositories. On the first repeated tree OID (shared subtree / DAG
-//!    fanout), it runs an iterative post-order memoized `O(unique_trees)` saturating
-//!    count with immediate early exit, refusing `10^10`-entry DAG bombs in
-//!    milliseconds before allocating or walking the expanded tree.
+//!    non-DAG repositories. On repeated tree OIDs (shared subtree / DAG fanout),
+//!    it runs an iterative post-order memoized `O(unique_trees)` saturating count
+//!    with immediate early exit, refusing `10^10`-entry DAG bombs in milliseconds
+//!    before allocating or walking the expanded tree.
 //! 2. **Write-byte cap (`rgit.bombGuardMaxWriteBytes`, default 32 GiB) & free-space
 //!    preflight (`rgit.bombGuardCheckFreeSpace`, default `true`)**:
 //!    Before creating the first file on checkout, clone, reset, restore, read-tree,
 //!    checkout-index, or archive, deduplicated header-only ODB lookups project the
 //!    total uncompressed write size (zero blob inflation) and refuse when it exceeds
-//!    destination free disk space or the configured write-byte cap.
+//!    usable destination free disk space or the configured write-byte cap.
 //! 3. **In-process backstop (`rgit.bombGuardMemoryLimit` + live streaming ceilings)**:
 //!    Live atomic byte/entry counters inside walkers and writers plus an optional
-//!    Linux `RLIMIT_AS` ceiling (auto-derived from cgroup/RAM in the CLI binary)
-//!    ensure even a bad estimate or unsafe override stops cleanly in-process rather
-//!    than invoking the OS OOM killer.
+//!    Linux `RLIMIT_AS` ceiling (auto-derived from the process's current cgroup
+//!    hierarchy and host RAM in the CLI binary) ensure even a bad estimate or
+//!    unsafe override stops cleanly in-process rather than invoking the OOM killer.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +38,9 @@ pub const DEFAULT_MAX_LOGICAL_ENTRIES: u64 = 4_000_000;
 /// Default projected/written byte cap (32 GiB).
 pub const DEFAULT_MAX_WRITE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
+/// Minimum supported nonzero `rgit.bombGuardMemoryLimit` (16 MiB).
+pub const MIN_EXPLICIT_MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
+
 /// Maximum safety reserve subtracted from destination free space (64 MiB).
 const MAX_FREE_SPACE_RESERVE: u64 = 64 * 1024 * 1024;
 
@@ -48,7 +51,7 @@ pub enum BombGuardLimit {
     LogicalEntries,
     /// Projected or streamed write bytes exceeded `rgit.bombGuardMaxWriteBytes`.
     WriteBytes,
-    /// Projected write bytes exceeded available destination filesystem free space.
+    /// Projected write bytes exceeded usable destination filesystem free space.
     FreeSpace,
     /// In-process streaming or memory/allocation backstop tripped.
     ProcessBackstop,
@@ -122,7 +125,7 @@ impl fmt::Display for BombGuardError {
             ),
             BombGuardLimit::FreeSpace => write!(
                 f,
-                "bomb guard refused {}: projected write size ({qualifier}{}) exceeds destination free space ({} available); \
+                "bomb guard refused {}: projected write size ({qualifier}{}) exceeds usable destination free space ({} usable after headroom reserve); \
                  free disk space, or bypass (UNSAFE) with --unsafe-disable-bomb-guard or -c rgit.bombGuardCheckFreeSpace=false",
                 self.operation,
                 format_bytes(self.observed),
@@ -258,10 +261,13 @@ impl BombGuardPolicy {
                     self.check_free_space = config::boolean(entry)?;
                 }
                 b"bombguardmemorylimit" => {
-                    self.memory_limit = Some(parse_non_negative_u64(
-                        entry,
-                        "invalid rgit.bombGuardMemoryLimit",
-                    )?);
+                    let limit = parse_non_negative_u64(entry, "invalid rgit.bombGuardMemoryLimit")?;
+                    if limit > 0 && limit < MIN_EXPLICIT_MEMORY_LIMIT {
+                        return Err(Error::UnsupportedCapability(
+                            "rgit.bombGuardMemoryLimit must be 0 or at least 16 MiB",
+                        ));
+                    }
+                    self.memory_limit = Some(limit);
                 }
                 _ => {}
             }
@@ -343,7 +349,7 @@ impl BombGuardPolicy {
         available.saturating_sub(reserve)
     }
 
-    /// Check projected write bytes against destination free space and `max_write_bytes`.
+    /// Check projected write bytes against usable destination free space and `max_write_bytes`.
     pub fn check_write_budget(
         &self,
         operation: &'static str,
@@ -362,7 +368,7 @@ impl BombGuardPolicy {
                 return Err(Error::BombGuard(Box::new(BombGuardError::new(
                     operation,
                     BombGuardLimit::FreeSpace,
-                    available,
+                    usable,
                     projected_bytes,
                     saturated,
                 ))));
@@ -383,11 +389,96 @@ impl BombGuardPolicy {
     }
 }
 
+fn backstop_alloc_error(operation: &'static str, current: u64, requested: u64) -> Error {
+    Error::BombGuard(Box::new(BombGuardError::new(
+        operation,
+        BombGuardLimit::ProcessBackstop,
+        current,
+        current.saturating_add(requested),
+        true,
+    )))
+}
+
+/// Reserve capacity for `additional` items in `vec`, turning allocation failure
+/// (including `RLIMIT_AS` exhaustion) into a typed [`BombGuardError`] instead of
+/// aborting or invoking the OOM killer.
+#[inline]
+pub(crate) fn try_reserve_entries<T>(
+    vec: &mut Vec<T>,
+    additional: usize,
+    operation: &'static str,
+) -> Result<(), Error> {
+    vec.try_reserve(additional).map_err(|_| {
+        let current = (vec.capacity().saturating_mul(std::mem::size_of::<T>())) as u64;
+        let requested = (additional.saturating_mul(std::mem::size_of::<T>())) as u64;
+        backstop_alloc_error(operation, current, requested)
+    })
+}
+
+#[inline]
+fn try_reserve_map<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    additional: usize,
+    operation: &'static str,
+) -> Result<(), Error> {
+    map.try_reserve(additional).map_err(|_| {
+        let elem = std::mem::size_of::<(K, V)>() as u64;
+        backstop_alloc_error(
+            operation,
+            (map.capacity() as u64).saturating_mul(elem),
+            (additional as u64).saturating_mul(elem),
+        )
+    })
+}
+
+#[inline]
+fn try_reserve_set<T: Eq + std::hash::Hash>(
+    set: &mut HashSet<T>,
+    additional: usize,
+    operation: &'static str,
+) -> Result<(), Error> {
+    set.try_reserve(additional).map_err(|_| {
+        let elem = std::mem::size_of::<T>() as u64;
+        backstop_alloc_error(
+            operation,
+            (set.capacity() as u64).saturating_mul(elem),
+            (additional as u64).saturating_mul(elem),
+        )
+    })
+}
+
+fn decode_tree_entries_for_guard(
+    data: &[u8],
+    hash: HashKind,
+    allow_duplicate_files: bool,
+) -> Result<Vec<rgit_kernel::tree::TreeEntry<'_>>, Error> {
+    match decode_tree(data, hash) {
+        Err(Error::Kernel(rgit_kernel::KernelError::InvalidTreeOrder)) if allow_duplicate_files => {
+            let mut rest = data;
+            let mut records = Vec::new();
+            while !rest.is_empty() {
+                let (entry, tail) = rgit_kernel::tree::parse_entry(rest, hash)?;
+                if let Some(prev) = records.last() {
+                    let order = rgit_kernel::tree::compare(prev, &entry);
+                    if order.is_gt() || (order.is_eq() && entry.mode == TreeMode::Tree) {
+                        return Err(rgit_kernel::KernelError::InvalidTreeOrder.into());
+                    }
+                }
+                try_reserve_entries(&mut records, 1, "diff-tree")?;
+                records.push(entry);
+                rest = tail;
+            }
+            Ok(records)
+        }
+        other => other,
+    }
+}
+
 /// Layer 1: Zero-overhead-on-normal-repos DAG-memoized logical-entry guard.
 ///
 /// While every visited tree OID is unique, `on_tree_edge` does a single hash
-/// set insert (zero extra tree reads). On the first duplicate tree OID (DAG
-/// sharing / exponential fanout), it runs an iterative post-order memoized
+/// set insert (zero extra tree reads). On repeated tree OIDs (DAG sharing /
+/// exponential fanout), it runs an iterative post-order memoized
 /// `O(unique_trees)` saturating count with immediate early exit.
 pub(crate) struct DagTracker {
     policy: BombGuardPolicy,
@@ -399,12 +490,6 @@ pub(crate) struct DagTracker {
     root_checked: bool,
     #[cfg(test)]
     dag_reads: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum VisitState {
-    Visiting,
-    Done(u64),
 }
 
 impl DagTracker {
@@ -446,19 +531,41 @@ impl DagTracker {
         Ok(())
     }
 
-    /// Record a tree edge `child_tree` reachable from `root`.
+    /// Record an actual tree descent `child_tree` reachable from `root`.
     ///
-    /// On a normal non-DAG repository where every tree OID is unique, this only
-    /// inserts into `seen_trees` and performs zero extra ODB reads. When a
-    /// tree OID is seen more than once (shared subtree / DAG bomb), computes
-    /// the memoized `O(unique_trees)` logical entry count of `child_tree` (and
-    /// of `root` once `dup_hits >= 16 || sub >= 1024`) with immediate early
-    /// exit if the cap is exceeded.
+    /// Pass `allow_root_preflight = true` only for unpruned whole-tree walks;
+    /// path-limited, cache-tree-pruned, and sparse walks pass `false` so
+    /// unrelated subtrees outside the selected/changed set are never scanned.
     pub(crate) fn on_tree_edge<F>(
         &mut self,
         root: ObjectId,
         child_tree: ObjectId,
         hash: HashKind,
+        allow_root_preflight: bool,
+        read_tree: &mut F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(ObjectId) -> Result<Vec<u8>, Error>,
+    {
+        self.on_tree_edge_with_options(
+            root,
+            child_tree,
+            hash,
+            allow_root_preflight,
+            false,
+            read_tree,
+        )
+    }
+
+    /// Variant of [`Self::on_tree_edge`] supporting diff-tree's duplicate-file
+    /// listing decoder semantics.
+    pub(crate) fn on_tree_edge_with_options<F>(
+        &mut self,
+        root: ObjectId,
+        child_tree: ObjectId,
+        hash: HashKind,
+        allow_root_preflight: bool,
+        allow_duplicate_files: bool,
         read_tree: &mut F,
     ) -> Result<(), Error>
     where
@@ -467,18 +574,22 @@ impl DagTracker {
         let Some(cap) = self.policy.entry_cap() else {
             return Ok(());
         };
-        if self.seen_trees.insert(child_tree) {
+        if !self.seen_trees.contains(&child_tree) {
+            try_reserve_set(&mut self.seen_trees, 1, self.operation)?;
+            self.seen_trees.insert(child_tree);
             return Ok(());
         }
         self.dup_hits += 1;
-        let sub = self.count_subtree(child_tree, cap, hash, read_tree)?;
-        if !self.root_checked
+        let sub = self.count_subtree(child_tree, cap, hash, allow_duplicate_files, read_tree)?;
+        if allow_root_preflight
+            && !self.root_checked
             && (self.dup_hits >= 16
                 || sub >= 1024
                 || self.visited_entries.saturating_add(sub) > cap)
         {
             self.root_checked = true;
-            let root_total = self.count_subtree(root, cap, hash, read_tree)?;
+            let root_total =
+                self.count_subtree(root, cap, hash, allow_duplicate_files, read_tree)?;
             if root_total > cap {
                 return Err(Error::BombGuard(Box::new(BombGuardError::new(
                     self.operation,
@@ -508,16 +619,18 @@ impl DagTracker {
             return Ok(0);
         };
         self.root_checked = true;
-        self.count_subtree(root, cap, hash, read_tree)
+        self.count_subtree(root, cap, hash, false, read_tree)
     }
 
-    /// Iterative post-order DAG logical-entry counter with memoization and
-    /// immediate early exit when `count > cap`.
+    /// Iterative post-order DAG logical-entry counter consulting `self.memo`
+    /// directly (zero full-map copies across calls) with fallible allocation
+    /// and immediate early exit when `count > cap`.
     fn count_subtree<F>(
         &mut self,
         start: ObjectId,
         cap: u64,
         hash: HashKind,
+        allow_duplicate_files: bool,
         read_tree: &mut F,
     ) -> Result<u64, Error>
     where
@@ -544,40 +657,41 @@ impl DagTracker {
             total: u64,
         }
 
-        let mut states: HashMap<ObjectId, VisitState> = HashMap::new();
-        for (&id, &count) in &self.memo {
-            states.insert(id, VisitState::Done(count));
-        }
-
+        let op = self.operation;
+        let mut visiting: HashSet<ObjectId> = HashSet::new();
         let mut stack: Vec<Frame> = Vec::new();
+
         let mut push_tree = |id: ObjectId,
-                             states: &mut HashMap<ObjectId, VisitState>,
+                             visiting: &mut HashSet<ObjectId>,
                              stack: &mut Vec<Frame>,
                              #[cfg(test)] dag_reads: &mut usize|
          -> Result<(), Error> {
-            states.insert(id, VisitState::Visiting);
+            try_reserve_set(visiting, 1, op)?;
+            visiting.insert(id);
             #[cfg(test)]
             {
                 *dag_reads += 1;
             }
             let data = read_tree(id)?;
-            let decoded = decode_tree(&data, hash)?;
+            let decoded = decode_tree_entries_for_guard(&data, hash, allow_duplicate_files)?;
             let mut leaves: u64 = 0;
             let mut child_counts: HashMap<ObjectId, u64> = HashMap::new();
             let mut child_order: Vec<ObjectId> = Vec::new();
             for entry in decoded {
                 if entry.mode == TreeMode::Tree {
                     let child_id = ObjectId::from(entry.oid);
-                    let entry_slot = child_counts.entry(child_id).or_insert_with(|| {
+                    if let Some(slot) = child_counts.get_mut(&child_id) {
+                        *slot = slot.saturating_add(1);
+                    } else {
+                        try_reserve_map(&mut child_counts, 1, op)?;
+                        try_reserve_entries(&mut child_order, 1, op)?;
+                        child_counts.insert(child_id, 1);
                         child_order.push(child_id);
-                        0
-                    });
-                    *entry_slot = entry_slot.saturating_add(1);
+                    }
                 } else {
                     leaves = leaves.saturating_add(1);
                 }
             }
-            // Count direct tree entries themselves plus direct leaves.
             let direct_trees: u64 = child_counts
                 .values()
                 .copied()
@@ -585,17 +699,19 @@ impl DagTracker {
             let base = leaves.saturating_add(direct_trees);
             if base > cap {
                 return Err(Error::BombGuard(Box::new(BombGuardError::new(
-                    self.operation,
+                    op,
                     BombGuardLimit::LogicalEntries,
                     cap,
                     base,
                     true,
                 ))));
             }
-            let children = child_order
-                .into_iter()
-                .map(|cid| (cid, child_counts[&cid]))
-                .collect();
+            let mut children = Vec::new();
+            try_reserve_entries(&mut children, child_order.len(), op)?;
+            for cid in child_order {
+                children.push((cid, child_counts[&cid]));
+            }
+            try_reserve_entries(stack, 1, op)?;
             stack.push(Frame {
                 id,
                 children,
@@ -607,7 +723,7 @@ impl DagTracker {
 
         push_tree(
             start,
-            &mut states,
+            &mut visiting,
             &mut stack,
             #[cfg(test)]
             &mut self.dag_reads,
@@ -616,48 +732,45 @@ impl DagTracker {
         while let Some(frame) = stack.last_mut() {
             if frame.cursor < frame.children.len() {
                 let (child_id, multiplicity) = frame.children[frame.cursor];
-                match states.get(&child_id).copied() {
-                    Some(VisitState::Done(child_total)) => {
-                        frame.cursor += 1;
-                        let (contrib, ov1) = child_total.overflowing_mul(multiplicity);
-                        let (next, ov2) = frame.total.overflowing_add(contrib);
-                        let observed = if ov1 || ov2 { u64::MAX } else { next };
-                        frame.total = observed;
-                        if ov1 || ov2 || observed > cap {
-                            return Err(Error::BombGuard(Box::new(BombGuardError::new(
-                                self.operation,
-                                BombGuardLimit::LogicalEntries,
-                                cap,
-                                observed,
-                                true,
-                            ))));
-                        }
-                    }
-                    Some(VisitState::Visiting) => {
-                        // Cycle in tree objects -> unbounded expansion.
+                if let Some(&child_total) = self.memo.get(&child_id) {
+                    frame.cursor += 1;
+                    let (contrib, ov1) = child_total.overflowing_mul(multiplicity);
+                    let (next, ov2) = frame.total.overflowing_add(contrib);
+                    let observed = if ov1 || ov2 { u64::MAX } else { next };
+                    frame.total = observed;
+                    if ov1 || ov2 || observed > cap {
                         return Err(Error::BombGuard(Box::new(BombGuardError::new(
-                            self.operation,
+                            op,
                             BombGuardLimit::LogicalEntries,
                             cap,
-                            u64::MAX,
+                            observed,
                             true,
                         ))));
                     }
-                    None => {
-                        push_tree(
-                            child_id,
-                            &mut states,
-                            &mut stack,
-                            #[cfg(test)]
-                            &mut self.dag_reads,
-                        )?;
-                    }
+                } else if visiting.contains(&child_id) {
+                    // Cycle in tree objects -> unbounded expansion.
+                    return Err(Error::BombGuard(Box::new(BombGuardError::new(
+                        op,
+                        BombGuardLimit::LogicalEntries,
+                        cap,
+                        u64::MAX,
+                        true,
+                    ))));
+                } else {
+                    push_tree(
+                        child_id,
+                        &mut visiting,
+                        &mut stack,
+                        #[cfg(test)]
+                        &mut self.dag_reads,
+                    )?;
                 }
             } else {
                 let Some(finished) = stack.pop() else {
                     break;
                 };
-                states.insert(finished.id, VisitState::Done(finished.total));
+                visiting.remove(&finished.id);
+                try_reserve_map(&mut self.memo, 1, op)?;
                 self.memo.insert(finished.id, finished.total);
             }
         }
@@ -666,31 +779,9 @@ impl DagTracker {
     }
 }
 
-/// Reserve capacity for `additional` items in `vec`, turning allocation failure
-/// (including `RLIMIT_AS` exhaustion) into a typed [`BombGuardError`] instead of
-/// aborting or invoking the OOM killer.
-#[inline]
-pub(crate) fn try_reserve_entries<T>(
-    vec: &mut Vec<T>,
-    additional: usize,
-    operation: &'static str,
-) -> Result<(), Error> {
-    vec.try_reserve(additional).map_err(|_| {
-        let current = (vec.capacity().saturating_mul(std::mem::size_of::<T>())) as u64;
-        let requested = (additional.saturating_mul(std::mem::size_of::<T>())) as u64;
-        Error::BombGuard(Box::new(BombGuardError::new(
-            operation,
-            BombGuardLimit::ProcessBackstop,
-            current,
-            current.saturating_add(requested),
-            true,
-        )))
-    })
-}
-
 /// Layer 2: Project total uncompressed checkout/write bytes from deduplicated
-/// header-only ODB lookups (ZERO blob decompression) and check against destination
-/// free disk space and `rgit.bombGuardMaxWriteBytes`.
+/// header-only ODB lookups (ZERO blob decompression) and check against usable
+/// destination free disk space and `rgit.bombGuardMaxWriteBytes`.
 pub(crate) fn preflight_odb_write_bytes(
     policy: BombGuardPolicy,
     operation: &'static str,
@@ -704,7 +795,13 @@ pub(crate) fn preflight_odb_write_bytes(
     }
     let mut counts: HashMap<ObjectId, u64> = HashMap::new();
     for oid in oids {
-        *counts.entry(ObjectId::from(oid)).or_insert(0) += 1;
+        let id = ObjectId::from(oid);
+        if let Some(slot) = counts.get_mut(&id) {
+            *slot = slot.saturating_add(1);
+        } else {
+            try_reserve_map(&mut counts, 1, operation)?;
+            counts.insert(id, 1);
+        }
     }
     if counts.is_empty() {
         return Ok(0);
@@ -724,12 +821,15 @@ pub(crate) fn preflight_odb_write_bytes(
                 projected = next;
             }
         } else {
+            try_reserve_entries(&mut to_lookup, 1, operation)?;
             to_lookup.push((id.oid(), mult));
         }
     }
 
     if !saturated && !to_lookup.is_empty() {
-        let lookup_oids: Vec<Oid> = to_lookup.iter().map(|&(oid, _)| oid).collect();
+        let mut lookup_oids: Vec<Oid> = Vec::new();
+        try_reserve_entries(&mut lookup_oids, to_lookup.len(), operation)?;
+        lookup_oids.extend(to_lookup.iter().map(|&(oid, _)| oid));
         let headers = reader
             .read_headers_batch(&lookup_oids)
             .map_err(|err| Error::Other(Box::new(err)))?;
@@ -764,12 +864,19 @@ pub(crate) fn preflight_inspection_write_bytes(
     }
     let mut counts: HashMap<ObjectId, u64> = HashMap::new();
     for id in oids {
-        *counts.entry(id).or_insert(0) += 1;
+        if let Some(slot) = counts.get_mut(&id) {
+            *slot = slot.saturating_add(1);
+        } else {
+            try_reserve_map(&mut counts, 1, operation)?;
+            counts.insert(id, 1);
+        }
     }
     if counts.is_empty() {
         return Ok(0);
     }
-    let mut unique: Vec<ObjectId> = counts.keys().copied().collect();
+    let mut unique: Vec<ObjectId> = Vec::new();
+    try_reserve_entries(&mut unique, counts.len(), operation)?;
+    unique.extend(counts.keys().copied());
     unique.sort_unstable();
     let mut headers = crate::inspection::IdMap::default();
     if unique.len() >= 64 {
@@ -824,7 +931,6 @@ impl LiveWriteBudget {
                     (
                         BombGuardLimit::FreeSpace,
                         BombGuardPolicy::usable_free_space(avail),
-                        avail,
                     )
                 })
             } else {
@@ -832,16 +938,16 @@ impl LiveWriteBudget {
             };
             let cap_limit = policy
                 .write_byte_cap()
-                .map(|cap| (BombGuardLimit::WriteBytes, cap, cap));
+                .map(|cap| (BombGuardLimit::WriteBytes, cap));
             match (space_limit, cap_limit) {
-                (Some((k1, eff1, _)), Some((k2, eff2, _))) => {
+                (Some((k1, eff1)), Some((k2, eff2))) => {
                     if eff1 <= eff2 {
                         Some((k1, eff1))
                     } else {
                         Some((k2, eff2))
                     }
                 }
-                (Some((k, eff, _)), None) | (None, Some((k, eff, _))) => Some((k, eff)),
+                (Some((k, eff)), None) | (None, Some((k, eff))) => Some((k, eff)),
                 (None, None) => None,
             }
         };
@@ -857,10 +963,14 @@ impl LiveWriteBudget {
         let Some((kind, ceiling)) = self.limit else {
             return Ok(());
         };
+        if bytes == 0 {
+            return Ok(());
+        }
         let previous = self.written.fetch_add(bytes, Ordering::Relaxed);
         let (total, overflow) = previous.overflowing_add(bytes);
         let observed = if overflow { u64::MAX } else { total };
         if overflow || observed > ceiling {
+            self.written.fetch_sub(bytes, Ordering::Relaxed);
             return Err(Error::BombGuard(Box::new(BombGuardError::new(
                 self.operation,
                 kind,
@@ -871,47 +981,112 @@ impl LiveWriteBudget {
         }
         Ok(())
     }
+
+    /// Return reserved bytes that were not written (e.g. after a short write or EINTR).
+    #[inline]
+    pub(crate) fn refund(&self, bytes: u64) {
+        if self.limit.is_some() && bytes > 0 {
+            self.written.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Parse a CLI `-c key=value` pair and return the configured
 /// `rgit.bombGuardMemoryLimit` value (in bytes) if `pair` sets that key.
-pub fn parse_memory_limit_override(pair: &[u8]) -> Option<u64> {
-    let entry = crate::store::config_stack::pair(pair).ok()?;
+pub fn parse_memory_limit_override(pair: &[u8]) -> Result<Option<u64>, Error> {
+    let entry = crate::store::config_stack::pair(pair)?;
     if entry.section.as_ref() == b"rgit"
         && entry.subsection.is_none()
         && entry.name.as_slice() == b"bombguardmemorylimit"
     {
         let mut policy = BombGuardPolicy::default();
-        if policy.apply_entries(std::iter::once(&entry)).is_ok() {
-            return policy.memory_limit;
-        }
+        policy.apply_entries(std::iter::once(&entry))?;
+        return Ok(policy.memory_limit);
     }
-    None
+    Ok(None)
 }
 
-/// Detect the effective RAM / cgroup memory ceiling on Linux (in bytes).
+/// Detect the effective RAM / cgroup memory ceiling for the current process on Linux (in bytes).
+///
+/// Parses `/proc/self/cgroup` to resolve the process's actual cgroup v2 and v1
+/// memory hierarchy paths, walks every ancestor up to the cgroup mount root to
+/// capture inherited limits, and takes the minimum with `/proc/meminfo` `MemTotal`.
 #[cfg(target_os = "linux")]
 pub fn detect_linux_memory_ceiling() -> Option<u64> {
+    use std::path::{Path, PathBuf};
+
     let mut best: Option<u64> = None;
     let mut consider = |bytes: u64| {
         if bytes > 0 {
             best = Some(best.map_or(bytes, |cur| cur.min(bytes)));
         }
     };
-    // cgroup v2: /sys/fs/cgroup/memory.max
-    if let Ok(text) = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-        && let Ok(val) = text.trim().parse::<u64>()
+
+    let read_limit_file = |path: &Path, is_v1: bool| -> Option<u64> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let val = text.trim().parse::<u64>().ok()?;
+        if is_v1 && val >= (1u64 << 60) {
+            return None;
+        }
+        Some(val)
+    };
+
+    let mut walk_hierarchy = |mount: &Path, rel: &str, filename: &str, is_v1: bool| {
+        let trimmed = rel.trim_start_matches('/');
+        let mut current = if trimmed.is_empty() {
+            mount.to_path_buf()
+        } else {
+            mount.join(trimmed)
+        };
+        loop {
+            if let Some(val) = read_limit_file(&current.join(filename), is_v1) {
+                consider(val);
+            }
+            if current == mount {
+                break;
+            }
+            match current.parent() {
+                Some(parent) if parent.starts_with(mount) => current = parent.to_path_buf(),
+                _ => break,
+            }
+        }
+    };
+
+    let mut saw_v2 = false;
+    let mut saw_v1 = false;
+    if let Ok(cgroup_text) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in cgroup_text.lines() {
+            let mut parts = line.splitn(3, ':');
+            let Some(hier) = parts.next() else { continue };
+            let Some(controllers) = parts.next() else {
+                continue;
+            };
+            let Some(rel) = parts.next() else { continue };
+            if hier == "0" && controllers.is_empty() {
+                saw_v2 = true;
+                walk_hierarchy(Path::new("/sys/fs/cgroup"), rel, "memory.max", false);
+            } else if controllers.split(',').any(|c| c == "memory") {
+                saw_v1 = true;
+                walk_hierarchy(
+                    Path::new("/sys/fs/cgroup/memory"),
+                    rel,
+                    "memory.limit_in_bytes",
+                    true,
+                );
+            }
+        }
+    }
+    if !saw_v2 && let Some(val) = read_limit_file(Path::new("/sys/fs/cgroup/memory.max"), false) {
+        consider(val);
+    }
+    if !saw_v1
+        && let Some(val) = read_limit_file(
+            Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            true,
+        )
     {
         consider(val);
     }
-    // cgroup v1: /sys/fs/cgroup/memory/memory.limit_in_bytes
-    if let Ok(text) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-        && let Ok(val) = text.trim().parse::<u64>()
-        && val < (1u64 << 60)
-    {
-        consider(val);
-    }
-    // Physical RAM fallback: /proc/meminfo MemTotal
     if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:")
@@ -923,6 +1098,7 @@ pub fn detect_linux_memory_ceiling() -> Option<u64> {
             }
         }
     }
+    let _ = PathBuf::new();
     best
 }
 
@@ -932,24 +1108,30 @@ pub fn detect_linux_memory_ceiling() -> Option<u64> {
 ///
 /// Only lowers the soft limit; never raises an existing parent limit.
 /// Passing `explicit_limit == Some(0)` explicitly disables the rlimit backstop.
+/// Positive explicit limits below [`MIN_EXPLICIT_MEMORY_LIMIT`] (16 MiB) are
+/// rejected by [`BombGuardPolicy::apply_entries`].
 #[cfg(target_os = "linux")]
-pub fn apply_process_memory_backstop(explicit_limit: Option<u64>) -> Option<u64> {
+pub fn apply_process_memory_backstop(explicit_limit: Option<u64>) -> Result<Option<u64>, Error> {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
     let target = match explicit_limit {
-        Some(0) => return None,
+        Some(0) => return Ok(None),
+        Some(bytes) if bytes < MIN_EXPLICIT_MEMORY_LIMIT => {
+            return Err(Error::UnsupportedCapability(
+                "rgit.bombGuardMemoryLimit must be 0 or at least 16 MiB",
+            ));
+        }
         Some(bytes) => bytes,
         None => {
-            let mem = detect_linux_memory_ceiling()?;
+            let Some(mem) = detect_linux_memory_ceiling() else {
+                return Ok(None);
+            };
             // 85% of effective cgroup/RAM ceiling keeps comfortable headroom
             // for normal multithreaded workloads while stopping runaway heap
             // growth before the kernel OOM killer triggers.
-            mem.saturating_mul(85) / 100
+            (mem.saturating_mul(85) / 100).max(MIN_EXPLICIT_MEMORY_LIMIT)
         }
     };
-    if target < 64 * 1024 * 1024 {
-        return None;
-    }
     let current = getrlimit(Resource::As);
     let mut new_soft = target;
     if let Some(cur) = current.current {
@@ -963,15 +1145,23 @@ pub fn apply_process_memory_backstop(explicit_limit: Option<u64>) -> Option<u64>
         maximum: current.maximum,
     };
     if setrlimit(Resource::As, updated).is_ok() {
-        Some(new_soft)
+        Ok(Some(new_soft))
     } else {
-        None
+        Ok(None)
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn apply_process_memory_backstop(_explicit_limit: Option<u64>) -> Option<u64> {
-    None
+pub fn apply_process_memory_backstop(explicit_limit: Option<u64>) -> Result<Option<u64>, Error> {
+    if let Some(bytes) = explicit_limit
+        && bytes > 0
+        && bytes < MIN_EXPLICIT_MEMORY_LIMIT
+    {
+        return Err(Error::UnsupportedCapability(
+            "rgit.bombGuardMemoryLimit must be 0 or at least 16 MiB",
+        ));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -988,8 +1178,6 @@ mod tests {
         Ok((id, bytes))
     }
 
-    /// Build a synthetic 10-way fanout DAG bomb of `depth` levels (10^depth leaves)
-    /// using only `depth + 1` unique tree objects entirely in memory.
     fn synthetic_dag_bomb(
         fanout: usize,
         depth: usize,
@@ -1000,7 +1188,6 @@ mod tests {
             .map(|i| format!("f{i:02}").into_bytes())
             .collect();
 
-        // Leaf tree containing `fanout` blobs.
         let leaf_entries: Vec<TreeEntry<'_>> = names
             .iter()
             .map(|name| TreeEntry {
@@ -1012,7 +1199,6 @@ mod tests {
         let (mut current_id, bytes) = hash_tree(&leaf_entries)?;
         store.insert(current_id, bytes);
 
-        // `depth` layers each pointing `fanout` times to the previous layer.
         for _ in 0..depth {
             let entries: Vec<TreeEntry<'_>> = names
                 .iter()
@@ -1029,8 +1215,6 @@ mod tests {
         Ok((current_id, store))
     }
 
-    /// Build a binary diamond DAG of `depth` levels (2^depth leaves) where NO
-    /// single tree has duplicate child OIDs (`left != right` at every level).
     fn synthetic_diamond_dag(
         depth: usize,
     ) -> Result<(ObjectId, HashMap<ObjectId, Vec<u8>>), Error> {
@@ -1097,7 +1281,6 @@ mod tests {
 
     #[test]
     fn dag_bomb_refused_in_o_unique_trees_with_typed_error() -> TestResult {
-        // 10^10 logical leaves from 10 unique trees (same shape as Katee/git-bomb).
         let (root, store) = synthetic_dag_bomb(10, 9)?;
         assert_eq!(store.len(), 10);
 
@@ -1108,7 +1291,6 @@ mod tests {
             return Err("10^10 DAG bomb must be refused".into());
         };
 
-        // Must inspect at most O(unique_trees) = 10 trees!
         assert!(
             tracker.dag_reads() <= store.len(),
             "expected <= {} reads, got {}",
@@ -1133,7 +1315,6 @@ mod tests {
 
     #[test]
     fn diamond_dag_without_sibling_dups_still_refused_in_o_unique_trees() -> TestResult {
-        // 2^30 > 10^9 logical entries from only 62 unique trees.
         let (root, store) = synthetic_diamond_dag(30)?;
         assert_eq!(store.len(), 62);
 
@@ -1154,14 +1335,13 @@ mod tests {
 
     #[test]
     fn normal_tree_incurs_zero_dag_reads_in_on_tree_edge() -> TestResult {
-        // Build a unique tree with 200 distinct subtrees (no DAG sharing).
         let mut tracker = DagTracker::new(BombGuardPolicy::default(), "ls-tree");
         let root = ObjectId::Sha1([0xff; 20]);
         for i in 0..200u16 {
             let mut raw = [0u8; 20];
             raw[..2].copy_from_slice(&i.to_be_bytes());
             let child = ObjectId::Sha1(raw);
-            tracker.on_tree_edge(root, child, HashKind::Sha1, &mut |_| {
+            tracker.on_tree_edge(root, child, HashKind::Sha1, true, &mut |_| {
                 Err(Error::Other(
                     "normal unique trees must never trigger DAG reads".into(),
                 ))
@@ -1185,7 +1365,6 @@ mod tests {
             assert!(matches!(err, Error::BombGuard(_)));
             reads.push(tracker.dag_reads());
         }
-        // Reads scale O(depth) = O(unique_trees), never exponentially!
         assert!(reads[0] <= 11);
         assert!(reads[1] <= 21);
         assert!(reads[2] <= 41);
@@ -1193,22 +1372,65 @@ mod tests {
     }
 
     #[test]
-    fn write_budget_checks_free_space_and_write_cap() -> TestResult {
+    fn multi_root_memo_reuse_avoids_rereading_and_scales_linearly() -> TestResult {
+        // Build N distinct leaf trees across two roots, each leaf duplicated twice
+        // inside root 2; verifying total DAG reads is strictly N (never O(N^2)).
+        let mut store = HashMap::new();
+        let mut sub_ids = Vec::new();
+        for i in 0..64u16 {
+            let mut raw = [0u8; 20];
+            raw[..2].copy_from_slice(&i.to_be_bytes());
+            let name = format!("f{i}").into_bytes();
+            let (id, bytes) = hash_tree(&[TreeEntry {
+                mode: TreeMode::File,
+                name: name.as_slice(),
+                oid: Oid::Sha1(raw),
+            }])?;
+            store.insert(id, bytes);
+            sub_ids.push(id);
+        }
+        let mut tracker = DagTracker::new(BombGuardPolicy::default(), "diff-tree");
+        let root_a = ObjectId::Sha1([0xee; 20]);
+        for &sub in &sub_ids {
+            // First sight: zero reads.
+            tracker.on_tree_edge(root_a, sub, HashKind::Sha1, false, &mut |id| {
+                Ok(store[&id].clone())
+            })?;
+            // Second sight: reads `sub` once and caches in `self.memo`.
+            tracker.on_tree_edge(root_a, sub, HashKind::Sha1, false, &mut |id| {
+                Ok(store[&id].clone())
+            })?;
+            // Third sight: hits `self.memo` with zero extra reads!
+            tracker.on_tree_edge(root_a, sub, HashKind::Sha1, false, &mut |id| {
+                Ok(store[&id].clone())
+            })?;
+        }
+        assert_eq!(tracker.dag_reads(), sub_ids.len());
+        Ok(())
+    }
+
+    #[test]
+    fn write_budget_checks_usable_free_space_and_write_cap() -> TestResult {
         let policy = BombGuardPolicy::default();
 
-        // 101 GiB projected on 70 GiB free disk -> FreeSpace refusal.
-        let Err(err) = policy.check_write_budget(
-            "clone",
-            101 * 1024 * 1024 * 1024,
-            false,
-            Some(70 * 1024 * 1024 * 1024),
-        ) else {
-            return Err("must refuse above free space".into());
+        // 97 MiB projected on 100 MiB available -> usable is 93.75 MiB -> FreeSpace refusal
+        // reporting the actual usable limit (93.75 MiB < 97 MiB), never claiming 97 > 100!
+        let avail_100m = 100 * 1024 * 1024;
+        let usable_100m = BombGuardPolicy::usable_free_space(avail_100m);
+        let Err(err) =
+            policy.check_write_budget("clone", 97 * 1024 * 1024, false, Some(avail_100m))
+        else {
+            return Err("must refuse above usable free space".into());
         };
-        assert!(matches!(
-            err,
-            Error::BombGuard(ref e) if e.limit_kind == BombGuardLimit::FreeSpace
-        ));
+        match err {
+            Error::BombGuard(info) => {
+                assert_eq!(info.limit_kind, BombGuardLimit::FreeSpace);
+                assert_eq!(info.limit, usable_100m);
+                assert!(info.observed > info.limit);
+                assert!(info.to_string().contains("usable after headroom reserve"));
+            }
+            other => return Err(format!("expected FreeSpace, got {other:?}").into()),
+        }
 
         // 101 GiB projected on 500 GiB free disk -> WriteBytes refusal (32 GiB cap).
         let Err(err) = policy.check_write_budget(
@@ -1247,7 +1469,23 @@ mod tests {
     }
 
     #[test]
-    fn live_write_budget_enforces_streaming_cap() -> TestResult {
+    fn small_nonzero_memory_limit_is_rejected_and_16m_plus_accepted() -> TestResult {
+        let too_small = crate::store::config_stack::pair(b"rgit.bombGuardMemoryLimit=1M")?;
+        let mut policy = BombGuardPolicy::default();
+        assert!(policy.apply_entries(std::iter::once(&too_small)).is_err());
+
+        let valid_32m = crate::store::config_stack::pair(b"rgit.bombGuardMemoryLimit=32M")?;
+        policy.apply_entries(std::iter::once(&valid_32m))?;
+        assert_eq!(policy.memory_limit, Some(32 * 1024 * 1024));
+
+        let disable_zero = crate::store::config_stack::pair(b"rgit.bombGuardMemoryLimit=0")?;
+        policy.apply_entries(std::iter::once(&disable_zero))?;
+        assert_eq!(policy.memory_limit, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn live_write_budget_enforces_streaming_cap_and_refunds_short_writes() -> TestResult {
         let policy = BombGuardPolicy {
             max_write_bytes: 1024,
             check_free_space: false,
@@ -1255,7 +1493,9 @@ mod tests {
         };
         let live = LiveWriteBudget::new(policy, "checkout", None);
         live.charge(512)?;
-        live.charge(512)?;
+        // Simulate a short write of only 256 bytes out of 512 reserved: refund 256.
+        live.refund(256);
+        live.charge(768)?; // 256 + 768 == 1024 exact cap -> allowed!
         let Err(err) = live.charge(1) else {
             return Err("above cap must fail".into());
         };

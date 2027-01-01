@@ -1310,21 +1310,12 @@ impl Repository {
         let mut files = Vec::new();
         let mut objects = InspectionObjects::new(self, &anchors.common)?;
         let target_anchor = if options.prefix.is_empty() { wt } else { &root };
-        let available_space = target_anchor.available_space()?;
-        crate::bomb_guard::preflight_inspection_write_bytes(
-            policy,
-            "checkout-index",
-            groups
-                .iter()
-                .flatten()
-                .filter(|row| row.mode != 0o160000)
-                .map(|row| row.id),
-            &mut objects,
-            available_space,
-        )?;
-        let live_budget =
-            crate::bomb_guard::LiveWriteBudget::new(policy, "checkout-index", available_space);
-        let mut bytes = 0usize;
+        let available_space = if policy.enforces_free_space() {
+            target_anchor.available_space()?
+        } else {
+            None
+        };
+        let mut eligible = Vec::new();
         for row in groups.into_iter().flatten() {
             if row.mode == 0o160000 && temporary {
                 continue;
@@ -1356,6 +1347,28 @@ impl Repository {
                 }
                 (path, meta)
             };
+            eligible.push((row, dest, before));
+        }
+        crate::bomb_guard::preflight_inspection_write_bytes(
+            policy,
+            "checkout-index",
+            eligible
+                .iter()
+                .filter(|(row, _, before)| {
+                    row.mode != 0o160000
+                        && (temporary
+                            || before.is_none()
+                            || (options.force
+                                && !matches!(before.map(|m| m.kind), Some(Kind::Other))))
+                })
+                .map(|(row, _, _)| row.id),
+            &mut objects,
+            available_space,
+        )?;
+        let live_budget =
+            crate::bomb_guard::LiveWriteBudget::new(policy, "checkout-index", available_space);
+        let mut bytes = 0usize;
+        for (row, dest, before) in eligible {
             let (data, rule) = if row.mode == 0o160000 {
                 (Vec::new(), None)
             } else {
@@ -1379,7 +1392,12 @@ impl Repository {
                     (data, Some(rule))
                 }
             };
-            live_budget.charge(data.len() as u64)?;
+            let will_write = temporary
+                || before.is_none()
+                || (options.force && !matches!(before.map(|m| m.kind), Some(Kind::Other)));
+            if will_write {
+                live_budget.charge(data.len() as u64)?;
+            }
             bytes = bytes.saturating_add(data.len());
             if bytes > CHECKOUT_INDEX_LIMIT {
                 return Err(WorkflowError::Limit("checkout-index bytes").into());
@@ -1427,6 +1445,30 @@ impl Repository {
         if files.is_empty() {
             return Ok(outcome);
         }
+        // Re-check final post-smudge aggregate write bytes before taking locks
+        // or creating any worktree/temporary file.
+        let mut final_bytes: u64 = 0;
+        let mut final_saturated = false;
+        for file in &files {
+            let will_write = temporary
+                || file.before.is_none()
+                || (options.force && !matches!(file.before.map(|m| m.kind), Some(Kind::Other)));
+            if will_write && file.row.mode != 0o160000 {
+                let (next, ov) = final_bytes.overflowing_add(file.data.len() as u64);
+                if ov {
+                    final_bytes = u64::MAX;
+                    final_saturated = true;
+                } else {
+                    final_bytes = next;
+                }
+            }
+        }
+        policy.check_write_budget(
+            "checkout-index",
+            final_bytes,
+            final_saturated,
+            available_space,
+        )?;
         let mut lock = if refresh {
             Some(LockFile::acquire_at(
                 &anchors.git,

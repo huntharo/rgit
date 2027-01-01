@@ -1977,34 +1977,44 @@ pub fn initialize_umask() {
     STARTUP_UMASK.get_or_init(rgit_core::environment::capture_startup_umask);
 }
 
-/// Run the executable with native process arguments and streams.
-pub fn run_cli() -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().collect();
-    let memory_limit = parse_cli_memory_limit(&args);
-    let _ = rgit_core::apply_process_memory_backstop(memory_limit);
-    ExitCode::from(execute(Path::new("."), args, &mut io::stdout().lock()))
-}
+static REAL_BINARY_PROCESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-fn parse_cli_memory_limit(args: &[OsString]) -> Option<u64> {
-    let mut explicit = None;
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        let raw = arg.as_encoded_bytes();
-        if !raw.starts_with(b"-") {
-            break;
-        }
-        let pair = if arg == "-c" {
-            iter.next().map(|v| v.as_encoded_bytes())
-        } else {
-            raw.strip_prefix(b"-c")
-        };
-        if let Some(pair) = pair
-            && let Some(limit) = rgit_core::bomb_guard::parse_memory_limit_override(pair)
-        {
-            explicit = Some(limit);
+fn install_process_memory_backstop_if_binary(
+    directory: &Path,
+    overrides: &[OsString],
+    pre_repo: &[rgit_core::store::config::Entry],
+    env_command: &[rgit_core::store::config::Entry],
+) -> Result<()> {
+    if !REAL_BINARY_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mut policy = rgit_core::BombGuardPolicy::default();
+    policy.apply_entries(pre_repo)?;
+    if let Ok(repo) = Repository::discover_history(directory) {
+        policy = rgit_core::BombGuardPolicy::for_repo(&repo)?;
+    } else {
+        policy.apply_entries(env_command)?;
+        for pair in overrides {
+            if let Some(limit) =
+                rgit_core::bomb_guard::parse_memory_limit_override(pair.as_encoded_bytes())?
+            {
+                policy.memory_limit = Some(limit);
+            }
         }
     }
-    explicit
+    let _ = rgit_core::apply_process_memory_backstop(policy.memory_limit)?;
+    Ok(())
+}
+
+/// Run the executable with native process arguments and streams.
+pub fn run_cli() -> ExitCode {
+    REAL_BINARY_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
+    ExitCode::from(execute(
+        Path::new("."),
+        std::env::args_os(),
+        &mut io::stdout().lock(),
+    ))
 }
 
 fn execute(cwd: &Path, args: impl IntoIterator<Item = OsString>, out: &mut impl Write) -> u8 {
@@ -2600,6 +2610,13 @@ fn dispatch_args(
                             options.directory = dunce::canonicalize(cwd.join(&options.directory))?
                                 .into_boxed_path();
                         }
+                        let initial_bomb_guard = if let Some(initial) = settings.as_deref()
+                            && options.directory.as_ref() == start
+                        {
+                            Some(extract_external_bomb_guard(initial))
+                        } else {
+                            None
+                        };
                         if let Some(initial) = settings.take()
                             && options.config_overrides.is_empty()
                             && options.directory.as_ref() == start
@@ -2612,7 +2629,7 @@ fn dispatch_args(
                             )?;
                         }
                         diff_args.path_separator = sep;
-                        return run_fast_diff(options, diff_args, out);
+                        return run_fast_diff(options, diff_args, out, initial_bomb_guard);
                     }
                 }
             } else {
@@ -2888,8 +2905,19 @@ fn run_fast_diff(
     options: CliOptions,
     args: Box<diff_cli::FastDiffArgs>,
     out: &mut impl Write,
+    initial_bomb_guard: Option<(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+    )>,
 ) -> Result<u8> {
     let directory = options.directory.to_path_buf();
+    let (bg_pre_repo, bg_env_command) = match initial_bomb_guard {
+        Some(pair) => pair,
+        None => {
+            let loaded = rgit_core::store::config_stack::load(&directory, None, None, true, &[])?;
+            extract_external_bomb_guard(&loaded)
+        }
+    };
     let run_it = |out: &mut dyn Write| -> Result<u8> {
         let mut out_wrap = out;
         struct Restore(rgit_core::pathspec::Defaults, bool);
@@ -2909,29 +2937,42 @@ fn run_fast_diff(
         let overrides = options.config_overrides.clone();
         let dir_for_promisor = directory.clone();
         let overrides_for_promisor = overrides.clone();
-        let invoke = || {
-            transport::with_promisor_options(
-                move || {
-                    transport_options(&dir_for_promisor, Some(&overrides_for_promisor))
-                        .map_err(|error| std::io::Error::other(error.to_string()).into())
-                },
-                || {
-                    let overrides_launcher = overrides.clone();
-                    rgit_core::filter::with_launcher(
-                        directory.clone(),
-                        overrides.clone(),
-                        external_git::FilterLauncher {
-                            overrides: overrides_launcher,
+        let invoke = || -> Result<u8> {
+            rgit_core::with_external_bomb_guard_config(
+                bg_pre_repo.clone(),
+                bg_env_command.clone(),
+                || -> Result<u8> {
+                    install_process_memory_backstop_if_binary(
+                        &directory,
+                        &overrides,
+                        &bg_pre_repo,
+                        &bg_env_command,
+                    )?;
+                    transport::with_promisor_options(
+                        move || {
+                            transport_options(&dir_for_promisor, Some(&overrides_for_promisor))
+                                .map_err(|error| std::io::Error::other(error.to_string()).into())
                         },
                         || {
-                            rgit_core::fsmonitor::with_hook(
+                            let overrides_launcher = overrides.clone();
+                            rgit_core::filter::with_launcher(
                                 directory.clone(),
                                 overrides.clone(),
-                                external_git::FsmonitorHook,
+                                external_git::FilterLauncher {
+                                    overrides: overrides_launcher,
+                                },
                                 || {
-                                    let code = args.run(&directory, &overrides, &mut out_wrap)?;
-                                    out_wrap.flush()?;
-                                    Ok(code)
+                                    rgit_core::fsmonitor::with_hook(
+                                        directory.clone(),
+                                        overrides.clone(),
+                                        external_git::FsmonitorHook,
+                                        || {
+                                            let code =
+                                                args.run(&directory, &overrides, &mut out_wrap)?;
+                                            out_wrap.flush()?;
+                                            Ok(code)
+                                        },
+                                    )
                                 },
                             )
                         },
@@ -3090,15 +3131,34 @@ fn run_with_external(
             Err(error) => return Err(error.into()),
         };
     let execute = || {
-        rgit_core::with_external_bomb_guard_config(bg_pre_repo, bg_env_command, || {
-            rgit_core::with_external_fsync_config_and_includes(
-                pre_repo,
-                env_command,
-                has_conditional_include,
-                base_policy,
-                || run_inner(cli, &mut out, &mut err),
-            )
-        })
+        let dir = cli.options.directory.to_path_buf();
+        let overrides = cli.options.config_overrides.clone();
+        rgit_core::with_external_bomb_guard_config(
+            bg_pre_repo.clone(),
+            bg_env_command.clone(),
+            || {
+                let apply_backstop = || {
+                    install_process_memory_backstop_if_binary(
+                        &dir,
+                        &overrides,
+                        &bg_pre_repo,
+                        &bg_env_command,
+                    )
+                };
+                if overrides.is_empty() {
+                    apply_backstop()?;
+                } else {
+                    rgit_core::with_config_overrides(&overrides, apply_backstop)??;
+                }
+                rgit_core::with_external_fsync_config_and_includes(
+                    pre_repo,
+                    env_command,
+                    has_conditional_include,
+                    base_policy,
+                    || run_inner(cli, &mut out, &mut err),
+                )
+            },
+        )
     };
     if is_config_cmd {
         rgit_core::with_permissive_fsync_config(execute)

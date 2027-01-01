@@ -628,7 +628,8 @@ pub(crate) fn head_view(
                     (Some(c), Some(n)) if shared_range(c, n, &path, child_id, index).is_some()
                 );
                 if !is_shared_child {
-                    guard.on_tree_edge(root, child_id, hash, &mut |oid| {
+                    let allow_root_preflight = cache.is_none() || index.len() == 0;
+                    guard.on_tree_edge(root, child_id, hash, allow_root_preflight, &mut |oid| {
                         let (kind, bytes) = objects.read(oid)?;
                         if kind != ObjectKind::Tree {
                             return Err(Error::UnexpectedKind {

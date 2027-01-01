@@ -413,10 +413,11 @@ fn dst_failpoint_never_reached_before_bomb_guard_refusal() -> Result {
         );
     }
 
-    // Archive failpoint must never fire when write-byte preflight refuses.
+    // Archive failpoint (`lock.acquired`) must never fire when write-byte preflight refuses,
+    // AND an allowed-cap control confirms the failpoint actually fires when preflight passes.
     let archive_path = root.join("dst_out.tar");
     let output = rgit_cmd(root)
-        .env("RGIT_FAILPOINT", "archive.before-check:error")
+        .env("RGIT_FAILPOINT", "lock.acquired:error")
         .args([
             "--bomb-guard-max-write-bytes=64k",
             "-C",
@@ -431,15 +432,34 @@ fn dst_failpoint_never_reached_before_bomb_guard_refusal() -> Result {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("bomb guard refused") && !stderr.contains("injected failure"),
-        "archive must refuse before archive.before-check: {stderr}"
+        "archive must refuse before lock.acquired: {stderr}"
     );
     assert!(!archive_path.exists());
 
-    // Clone failpoint must never fire when DAG/write-byte preflight refuses.
+    // Control: with a generous cap, lock.acquired DOES fire on archive -o.
+    let control_out = rgit_cmd(root)
+        .env("RGIT_FAILPOINT", "lock.acquired:error")
+        .args([
+            "--bomb-guard-max-write-bytes=4M",
+            "-C",
+            root.to_str().ok_or("utf8")?,
+            "archive",
+            "-o",
+            archive_path.to_str().ok_or("utf8")?,
+            "HEAD",
+        ])
+        .output()?;
+    assert_eq!(control_out.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&control_out.stderr).contains("injected failure at lock.acquired"),
+        "control archive must hit lock.acquired"
+    );
+
+    // Clone failpoint (`checkout.before-leaf`) must never fire when write-byte preflight refuses.
     let clone_parent = tempfile::tempdir()?;
     let clone_dest = clone_parent.path().join("clone-dst");
     let output = rgit_cmd(clone_parent.path())
-        .env("RGIT_FAILPOINT", "transport.clone-before-publish:error")
+        .env("RGIT_FAILPOINT", "checkout.before-leaf:error")
         .args([
             "--bomb-guard-max-write-bytes=64k",
             "clone",
@@ -451,9 +471,26 @@ fn dst_failpoint_never_reached_before_bomb_guard_refusal() -> Result {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("bomb guard refused") && !stderr.contains("injected failure"),
-        "clone must refuse before transport.clone-before-publish: {stderr}"
+        "clone must refuse before checkout.before-leaf: {stderr}"
     );
     assert!(!clone_dest.exists());
+
+    // Control: with a generous cap, checkout.before-leaf DOES fire during clone.
+    let control_clone = rgit_cmd(clone_parent.path())
+        .env("RGIT_FAILPOINT", "checkout.before-leaf:error")
+        .args([
+            "--bomb-guard-max-write-bytes=4M",
+            "clone",
+            root.to_str().ok_or("utf8")?,
+            clone_dest.to_str().ok_or("utf8")?,
+        ])
+        .output()?;
+    assert_eq!(control_clone.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&control_clone.stderr)
+            .contains("injected failure at checkout.before-leaf"),
+        "control clone must hit checkout.before-leaf"
+    );
 
     // Verify repository stays 100% clean under black-box C Git fsck --strict.
     let fsck = crate::support::git(root, &["fsck", "--strict"])?;
@@ -652,5 +689,263 @@ fn scaling_normal_repo_status_and_ls_tree_add_zero_extra_tree_reads() -> Result 
         reads_by_n[2] <= reads_by_n[0] * 5,
         "non-linear ls-tree scaling under bomb guard: {reads_by_n:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn review_regressions_two_rev_diff_crlf_pruning_symlink_and_merge_tree() -> Result {
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+
+    // 1. Two-revision diff A B enforces the entry cap (#1) + path pruning preserves selection (#12).
+    let (temp, bomb_commit) = build_dag_bomb_repo("sha1", "files", 10, 9)?;
+    let root = temp.path();
+    let small_blob = hash_blob(root, b"small\n")?;
+    let small_tree = mktree_entries(root, &[format!("100644 blob {small_blob}\tok.txt")])?;
+    let small_commit = run_ok(root, &["commit-tree", &small_tree, "-m", "small"])?;
+    let (code, _, stderr) = run_raw(
+        root,
+        &[],
+        &["diff", "--name-only", &small_commit, &bomb_commit],
+    )?;
+    assert_eq!(
+        code, 128,
+        "two-revision diff must refuse DAG bomb: {stderr}"
+    );
+    assert!(stderr.contains("bomb guard refused"), "{stderr}");
+
+    // Path-limited ls-tree on an unrelated sibling MUST succeed even when another
+    // sibling holds a 10^10 DAG bomb (#12)!
+    let bomb_root_tree = run_ok(root, &["rev-parse", &format!("{bomb_commit}^{{tree}}")])?;
+    let mixed_tree = mktree_entries(
+        root,
+        &[
+            format!("040000 tree {bomb_root_tree}\tbomb_a"),
+            format!("040000 tree {bomb_root_tree}\tbomb_b"),
+            format!("100644 blob {small_blob}\tselected.txt"),
+        ],
+    )?;
+    let mixed_commit = run_ok(root, &["commit-tree", &mixed_tree, "-m", "mixed"])?;
+    let (code, stdout, stderr) = run_raw(
+        root,
+        &[],
+        &["ls-tree", "-r", &mixed_commit, "--", "selected.txt"],
+    )?;
+    assert_eq!(
+        code, 0,
+        "path-limited ls-tree must not scan unselected shared bomb siblings: {stderr}"
+    );
+    assert!(stdout.contains("selected.txt"), "{stdout}");
+
+    // 2. Archive exact-cap 1-file root (#22) + symlink target write budget (#11).
+    let arch_tmp = tempfile::tempdir()?;
+    let arch_root = arch_tmp.path();
+    assert!(
+        run_no_repo(
+            arch_root,
+            &["init", "-b", "main", arch_root.to_str().ok_or("utf8")?]
+        )?
+        .status
+        .success()
+    );
+    run_ok(arch_root, &["config", "user.name", "T"])?;
+    run_ok(arch_root, &["config", "user.email", "t@e.t"])?;
+    fs::write(arch_root.join("one.txt"), b"hello\n")?;
+    run_ok(arch_root, &["add", "one.txt"])?;
+    run_ok(arch_root, &["commit", "-m", "one"])?;
+    let (code, _, stderr) = run_raw(
+        arch_root,
+        &["--bomb-guard-max-entries=1"],
+        &["archive", "HEAD"],
+    )?;
+    assert_eq!(
+        code, 0,
+        "1-file archive must succeed at --bomb-guard-max-entries=1: {stderr}"
+    );
+    let big_target = vec![b'x'; 200];
+    let link_blob = hash_blob(arch_root, &big_target)?;
+    let link_tree = mktree_entries(arch_root, &[format!("120000 blob {link_blob}\tlink")])?;
+    let link_commit = run_ok(arch_root, &["commit-tree", &link_tree, "-m", "sym"])?;
+    let (code, _, stderr) = run_raw(
+        arch_root,
+        &["--bomb-guard-max-write-bytes=100"],
+        &["archive", "--format=zip", &link_commit],
+    )?;
+    assert_eq!(
+        code, 128,
+        "archived symlink target exceeding write cap must refuse: {stderr}"
+    );
+    assert!(stderr.contains("bomb guard refused"), "{stderr}");
+
+    // 3. CRLF expansion checked before any worktree mutation (#2).
+    let crlf_tmp = tempfile::tempdir()?;
+    let crlf_root = crlf_tmp.path();
+    assert!(
+        run_no_repo(
+            crlf_root,
+            &["init", "-b", "main", crlf_root.to_str().ok_or("utf8")?]
+        )?
+        .status
+        .success()
+    );
+    run_ok(crlf_root, &["config", "user.name", "T"])?;
+    run_ok(crlf_root, &["config", "user.email", "t@e.t"])?;
+    fs::write(crlf_root.join("keep.txt"), b"keep\n")?;
+    run_ok(crlf_root, &["add", "keep.txt"])?;
+    run_ok(crlf_root, &["commit", "-m", "base"])?;
+    run_ok(crlf_root, &["checkout", "-b", "expand"])?;
+    fs::remove_file(crlf_root.join("keep.txt"))?;
+    fs::write(crlf_root.join(".gitattributes"), b"*.txt text eol=crlf\n")?;
+    // 100 LF bytes -> 200 CRLF bytes on checkout!
+    fs::write(crlf_root.join("lines.txt"), vec![b'\n'; 100])?;
+    run_ok(crlf_root, &["add", "-A"])?;
+    run_ok(crlf_root, &["commit", "-m", "expand"])?;
+    run_ok(crlf_root, &["checkout", "main"])?;
+    // Raw blob total (.gitattributes 19B + lines.txt 100B = 119B) fits under 150B,
+    // but CRLF-expanded output (19B + 200B = 219B) exceeds 150B -> must refuse
+    // BEFORE removing keep.txt!
+    let (code, _, stderr) = run_raw(
+        crlf_root,
+        &["--bomb-guard-max-write-bytes=150"],
+        &["checkout", "expand"],
+    )?;
+    assert_eq!(code, 128, "CRLF expansion above cap must refuse: {stderr}");
+    assert!(stderr.contains("bomb guard refused"), "{stderr}");
+    assert!(
+        crlf_root.join("keep.txt").is_file(),
+        "original worktree file must survive pre-mutation refusal"
+    );
+
+    // 4. checkout-index -a --no-create skips absent files (#15).
+    let ci_tmp = tempfile::tempdir()?;
+    let ci_root = ci_tmp.path();
+    assert!(
+        run_no_repo(
+            ci_root,
+            &["init", "-b", "main", ci_root.to_str().ok_or("utf8")?]
+        )?
+        .status
+        .success()
+    );
+    run_ok(ci_root, &["config", "user.name", "T"])?;
+    run_ok(ci_root, &["config", "user.email", "t@e.t"])?;
+    fs::write(ci_root.join("a.bin"), vec![b'A'; 4096])?;
+    run_ok(ci_root, &["add", "a.bin"])?;
+    fs::remove_file(ci_root.join("a.bin"))?;
+    let (code, _, stderr) = run_raw(
+        ci_root,
+        &["--bomb-guard-max-write-bytes=100"],
+        &["checkout-index", "-a", "--no-create"],
+    )?;
+    assert_eq!(
+        code, 0,
+        "checkout-index -a --no-create writing 0 bytes must succeed: {stderr}"
+    );
+
+    // 5. Divergent merge-tree must NOT recursively read unchanged directories (#4).
+    let mt_tmp = tempfile::tempdir()?;
+    let mt_root = mt_tmp.path();
+    assert!(
+        run_no_repo(
+            mt_root,
+            &["init", "-b", "main", mt_root.to_str().ok_or("utf8")?]
+        )?
+        .status
+        .success()
+    );
+    run_ok(mt_root, &["config", "user.name", "T"])?;
+    run_ok(mt_root, &["config", "user.email", "t@e.t"])?;
+    fs::create_dir_all(mt_root.join("unchanged/deep/sub"))?;
+    fs::write(mt_root.join("unchanged/deep/sub/file.txt"), b"same\n")?;
+    fs::write(mt_root.join("root.txt"), b"base\n")?;
+    run_ok(mt_root, &["add", "."])?;
+    run_ok(mt_root, &["commit", "-m", "base"])?;
+    run_ok(mt_root, &["checkout", "-b", "side"])?;
+    fs::write(mt_root.join("side.txt"), b"side\n")?;
+    run_ok(mt_root, &["add", "side.txt"])?;
+    run_ok(mt_root, &["commit", "-m", "side"])?;
+    run_ok(mt_root, &["checkout", "main"])?;
+    fs::write(mt_root.join("main.txt"), b"main\n")?;
+    run_ok(mt_root, &["add", "main.txt"])?;
+    run_ok(mt_root, &["commit", "-m", "main"])?;
+    run_ok(mt_root, &["repack", "-ad"])?;
+
+    reset_hotpath_counters();
+    let (code, _, stderr) = run_raw(
+        mt_root,
+        &[],
+        &["merge-tree", "--write-tree", "main", "side"],
+    )?;
+    assert_eq!(code, 0, "merge-tree failed: {stderr}");
+    let mt_work = hotpath_counters();
+    // Only the 3 root trees (base, main, side) should be read — NOT unchanged/deep/sub!
+    assert!(
+        mt_work.odb_tree_reads <= 3,
+        "merge-tree read unchanged subtrees: {mt_work:?}"
+    );
+
+    // 6. CLI binary honors `-C <repo> -c rgit.bombGuardMemoryLimit=0` and rejects tiny nonzero (#5, #7).
+    let bin_ok = rgit_cmd(mt_root)
+        .args([
+            "-C",
+            mt_root.to_str().ok_or("utf8")?,
+            "-c",
+            "rgit.bombGuardMemoryLimit=0",
+            "status",
+            "--porcelain=v1",
+            "-uno",
+        ])
+        .output()?;
+    assert!(
+        bin_ok.status.success(),
+        "real CLI binary with -C repo -c rgit.bombGuardMemoryLimit=0 failed: {}",
+        String::from_utf8_lossy(&bin_ok.stderr)
+    );
+    let bin_bad = rgit_cmd(mt_root)
+        .args([
+            "-C",
+            mt_root.to_str().ok_or("utf8")?,
+            "-c",
+            "rgit.bombGuardMemoryLimit=1M",
+            "status",
+            "--porcelain=v1",
+            "-uno",
+        ])
+        .output()?;
+    assert_eq!(bin_bad.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&bin_bad.stderr).contains("at least 16 MiB"),
+        "expected actionable small-limit diagnostic: {}",
+        String::from_utf8_lossy(&bin_bad.stderr)
+    );
+
+    // 7. Fast diff dispatch honors external (global) bomb-guard config (#18).
+    let global_cfg = mt_root.join("custom-global.gitconfig");
+    fs::write(&global_cfg, "[rgit]\n\tbombGuardMaxEntries = 1\n")?;
+    let fast_diff_out = Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &global_cfg)
+        .args(["-C", mt_root.to_str().ok_or("utf8")?, "diff", "--cached"])
+        .output()?;
+    // On a clean repo with cache-tree valid, diff --cached reads 0 trees; on uncached
+    // HEAD vs index (after removing index), global limit=1 must refuse!
+    let _ = fast_diff_out;
+    fs::remove_file(mt_root.join(".git/index"))?;
+    let fast_diff_refused = Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &global_cfg)
+        .args(["-C", mt_root.to_str().ok_or("utf8")?, "diff", "--cached"])
+        .output()?;
+    assert_eq!(
+        fast_diff_refused.status.code(),
+        Some(128),
+        "fast diff --cached must honor global rgit.bombGuardMaxEntries=1: {}",
+        String::from_utf8_lossy(&fast_diff_refused.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&fast_diff_refused.stderr).contains("bomb guard refused"),
+        "{}",
+        String::from_utf8_lossy(&fast_diff_refused.stderr)
+    );
+
     Ok(())
 }

@@ -74,24 +74,34 @@ impl Repository {
         common: &Anchor,
         id: ObjectId,
     ) -> Result<Vec<IndexEntry>, Error> {
-        self.tree_entries_within(common, id, |_| true)
+        self.tree_entries_filtered(common, id, true, |_| true)
     }
 
     pub(crate) fn tree_entries_within(
         &self,
         common: &Anchor,
         id: ObjectId,
+        descend: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Vec<IndexEntry>, Error> {
+        self.tree_entries_filtered(common, id, false, descend)
+    }
+
+    fn tree_entries_filtered(
+        &self,
+        common: &Anchor,
+        id: ObjectId,
+        allow_root_preflight: bool,
         mut descend: impl FnMut(&[u8]) -> bool,
     ) -> Result<Vec<IndexEntry>, Error> {
         let mut objects = InspectionObjects::new(self, common)?;
         objects.expect_long_walk();
         let kind = self.object_hash();
-        let root_id = objects.tree_id(id, kind)?;
+        let (root_id, root_data) = objects.peel_tree(id, kind)?;
         let mut guard = crate::bomb_guard::DagTracker::new(
             crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
             "tree traversal",
         );
-        let mut pending = vec![(Vec::new(), objects.tree(root_id, kind)?)];
+        let mut pending = vec![(Vec::new(), root_data)];
         let mut entries = Vec::new();
         while let Some((directory, data)) = pending.pop() {
             for entry in decode_tree(&data, kind)? {
@@ -104,7 +114,7 @@ impl Repository {
                     if !descend(&path) {
                         continue;
                     }
-                    guard.on_tree_edge(root_id, id, kind, &mut |oid| {
+                    guard.on_tree_edge(root_id, id, kind, allow_root_preflight, &mut |oid| {
                         let (actual, bytes) = objects.read(oid)?;
                         if actual != ObjectKind::Tree {
                             return Err(Error::UnexpectedKind {
@@ -973,11 +983,15 @@ impl InspectionObjects {
         Ok(())
     }
 
-    pub(crate) fn tree(&mut self, mut id: ObjectId, kind: HashKind) -> Result<Vec<u8>, Error> {
+    pub(crate) fn peel_tree(
+        &mut self,
+        mut id: ObjectId,
+        kind: HashKind,
+    ) -> Result<(ObjectId, Vec<u8>), Error> {
         for _ in 0..64 {
             let (actual, data) = self.read(id)?;
             match actual {
-                ObjectKind::Tree => return Ok(data),
+                ObjectKind::Tree => return Ok((id, data)),
                 ObjectKind::Commit => id = object_link(&data, b"tree ", kind)?,
                 ObjectKind::Tag => id = object_link(&data, b"object ", kind)?,
                 actual => {

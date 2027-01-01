@@ -680,46 +680,33 @@ impl Repository {
         let id = self.inspection_revision(&git, &common, revision)?;
         let mut objects = InspectionObjects::new(self, &common)?;
         let hash = self.object_hash();
-        let root_id = objects.tree_id(id, hash)?;
-        let root = objects.tree(root_id, hash)?;
+        let (root_id, root) = objects.peel_tree(id, hash)?;
         let mut guard = crate::bomb_guard::DagTracker::new(
             crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
             "ls-tree",
         );
+        let allow_root_preflight = paths.is_empty();
         let mut pending = Vec::new();
         let load = |parent: &[u8],
                     depth: usize,
                     data: &[u8],
                     pending: &mut Vec<_>,
-                    guard: &mut crate::bomb_guard::DagTracker,
-                    objects: &mut InspectionObjects|
+                    guard: &mut crate::bomb_guard::DagTracker|
          -> Result<(), Error> {
             let entries = decode_tree(data, hash)?;
+            guard.charge_entries(entries.len() as u64)?;
             crate::bomb_guard::try_reserve_entries(pending, entries.len(), "ls-tree")?;
             for entry in entries.into_iter().rev() {
                 let path = join(parent, entry.name);
                 validate_path(&path)?;
-                if opts.recursive && entry.mode == TreeMode::Tree {
-                    guard.on_tree_edge(root_id, entry.oid.into(), hash, &mut |oid| {
-                        let (actual, bytes) = objects.read(oid)?;
-                        if actual != ObjectKind::Tree {
-                            return Err(Error::UnexpectedKind {
-                                expected: ObjectKind::Tree,
-                                actual,
-                            });
-                        }
-                        Ok(bytes)
-                    })?;
-                }
                 pending.push((path, depth, entry.mode, entry.oid));
             }
             Ok(())
         };
-        load(b"", 0, &root, &mut pending, &mut guard, &mut objects)?;
+        load(b"", 0, &root, &mut pending, &mut guard)?;
         let mut visits = 0;
         while let Some((path, depth, mode, id)) = pending.pop() {
             visits += 1;
-            guard.charge_entries(1)?;
             if visits > u32::MAX as usize {
                 return Err(Error::UnsupportedCapability("ls-tree entry limit"));
             }
@@ -770,21 +757,25 @@ impl Repository {
                         depth_exceeded: true,
                     });
                 }
-                let (actual, data) = objects.read(id.into())?;
+                let child_id: ObjectId = id.into();
+                guard.on_tree_edge(root_id, child_id, hash, allow_root_preflight, &mut |oid| {
+                    let (actual, bytes) = objects.read(oid)?;
+                    if actual != ObjectKind::Tree {
+                        return Err(Error::UnexpectedKind {
+                            expected: ObjectKind::Tree,
+                            actual,
+                        });
+                    }
+                    Ok(bytes)
+                })?;
+                let (actual, data) = objects.read(child_id)?;
                 if actual != ObjectKind::Tree {
                     return Err(Error::UnexpectedKind {
                         expected: ObjectKind::Tree,
                         actual,
                     });
                 }
-                load(
-                    &path,
-                    depth + 1,
-                    &data,
-                    &mut pending,
-                    &mut guard,
-                    &mut objects,
-                )?;
+                load(&path, depth + 1, &data, &mut pending, &mut guard)?;
             }
         }
         if opts.long {

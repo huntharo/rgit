@@ -462,14 +462,16 @@ impl TreeChanges {
         select: impl Fn(&[u8]) -> Result<(bool, bool), Error>,
     ) -> Result<Changes, Error> {
         let hash = after.kind();
+        let mut guard_before = crate::bomb_guard::DagTracker::new(self.bomb_guard, "diff");
+        let mut guard_after = crate::bomb_guard::DagTracker::new(self.bomb_guard, "diff");
         let mut changes = Changes::new();
         let mut pending = vec![(Vec::new(), before, Some(after))];
         let first_row = self.tree_rows;
-        while let Some((prefix, before, after)) = pending.pop() {
-            if before == after {
+        while let Some((prefix, before_id, after_id)) = pending.pop() {
+            if before_id == after_id {
                 continue;
             }
-            let data = [before, after].map(|id| id.map(|id| self.read_tree(id)).transpose());
+            let data = [before_id, after_id].map(|id| id.map(|id| self.read_tree(id)).transpose());
             let [old, new] = data;
             let data = [old?, new?];
             let mut sides = [Vec::new(), Vec::new()];
@@ -479,6 +481,8 @@ impl TreeChanges {
                 }
                 self.tree_rows = self.tree_rows.saturating_add(side.len());
             }
+            let decoded_total = sides[0].len().max(sides[1].len()) as u64;
+            guard_after.charge_entries(decoded_total)?;
             if self.tree_rows - first_row > 16_000_000 {
                 return Err(Error::GraphLimit {
                     resource: "history tree entries",
@@ -552,8 +556,19 @@ impl TreeChanges {
                         .map(|(id, _)| id)
                 });
                 if descend && old != new {
+                    if let (Some(root_b), Some(child_b)) = (before, old) {
+                        guard_before.on_tree_edge(root_b, child_b, hash, false, &mut |oid| {
+                            self.read_tree(oid).map(|rc| (*rc).clone())
+                        })?;
+                    }
+                    if let Some(child_a) = new {
+                        guard_after.on_tree_edge(after, child_a, hash, false, &mut |oid| {
+                            self.read_tree(oid).map(|rc| (*rc).clone())
+                        })?;
+                    }
                     let mut path = path;
                     path.push(b'/');
+                    crate::bomb_guard::try_reserve_entries(&mut pending, 1, "diff")?;
                     pending.push((path, old, new));
                 }
             }
@@ -684,7 +699,7 @@ impl TreeChanges {
             }
             for row in rows.iter().rev() {
                 if row.mode == 0o040000 {
-                    guard.on_tree_edge(root, row.id, root.kind(), &mut |oid| {
+                    guard.on_tree_edge(root, row.id, root.kind(), true, &mut |oid| {
                         self.read_tree(oid).map(|rc| (*rc).clone())
                     })?;
                 }

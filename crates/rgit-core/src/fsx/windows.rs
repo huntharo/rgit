@@ -409,7 +409,7 @@ impl Dir {
     }
 
     pub(crate) fn available_space(&self) -> Result<Option<u64>, Error> {
-        Ok(Some(rgit_fs_win::available_space(&self.path)?))
+        Ok(Some(self.held.available_space()?))
     }
 }
 
