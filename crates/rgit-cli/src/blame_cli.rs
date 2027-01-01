@@ -696,6 +696,15 @@ fn date_column(date: &str, display: &Display<'_>) -> String {
     format!("{date:<width$}")
 }
 
+fn digits(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
 fn human(
     out: &mut impl Write,
     repo: &Repository,
@@ -755,21 +764,25 @@ fn human(
         .map(|origin| identity(origin, mailmap, display))
         .collect::<Result<_>>()?;
     let lines = &blame.lines;
+    let author_widths: Vec<usize> = identities
+        .iter()
+        .map(|(author, _)| display_width(author.as_bytes()))
+        .collect();
     let author_width = lines
         .iter()
-        .map(|line| display_width(identities[line.origin].0.as_bytes()))
+        .map(|line| author_widths[line.origin])
         .max()
         .unwrap_or(0);
     let final_width = lines
         .iter()
-        .map(|line| line.final_number.to_string().len())
+        .map(|line| line.final_number)
         .max()
-        .unwrap_or(1);
+        .map_or(1, digits);
     let original_width = lines
         .iter()
-        .map(|line| line.original.to_string().len())
+        .map(|line| line.original)
         .max()
-        .unwrap_or(1);
+        .map_or(1, digits);
     let path_width = lines
         .iter()
         .map(|line| blame.origins[line.origin].path.len())
@@ -785,9 +798,24 @@ fn human(
         .iter()
         .map(|origin| origin.id.to_string())
         .collect();
+    let origin_columns: Vec<String> = blame
+        .origins
+        .iter()
+        .enumerate()
+        .map(|(idx, _)| {
+            let (author, date) = &identities[idx];
+            if compat {
+                format!("\t({author:>10}\t{date}\t")
+            } else if !args.format.suppress_author {
+                let pad = author_width.saturating_sub(author_widths[idx]);
+                format!("({author}{:pad$} {} ", "", date_column(date, display))
+            } else {
+                String::new()
+            }
+        })
+        .collect();
     for line in lines {
         let origin = &blame.origins[line.origin];
-        let (author, date) = &identities[line.origin];
         let hex = &hexes[line.origin];
         if (display.blank_boundary && boundary(origin, display)) && origin.commit.is_some() {
             let blank = width.unwrap_or(hex_len);
@@ -803,8 +831,8 @@ fn human(
             write!(out, "{prefix}{}", &hex[..digits])?;
         }
         if compat {
-            let author = format!("{author:>10}");
-            write!(out, "\t({author}\t{date}\t{})", line.final_number)?;
+            out.write_all(origin_columns[line.origin].as_bytes())?;
+            write!(out, "{})", line.final_number)?;
         } else {
             out.write_all(b" ")?;
             if show_path {
@@ -815,8 +843,7 @@ fn human(
                 write!(out, "{:>original_width$} ", line.original)?;
             }
             if !args.format.suppress_author {
-                let pad = author_width - display_width(author.as_bytes());
-                write!(out, "({author}{:pad$} {} ", "", date_column(date, display))?;
+                out.write_all(origin_columns[line.origin].as_bytes())?;
             }
             write!(out, "{:>final_width$}) ", line.final_number)?;
         }

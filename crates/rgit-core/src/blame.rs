@@ -1,14 +1,88 @@
 //! Attribute lines by carrying matching spans back through their commit parents.
 
+#[cfg(unix)]
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::sync::mpsc;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
     ops::{Range, RangeInclusive},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
 };
+
+/// Fast non-cryptographic hasher for internal blame lookup tables.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add_word(u64::from_ne_bytes(*chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.add_word(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+#[cfg(test)]
+thread_local! {
+    static ZERO_OVERLAP_SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREFETCHED_BLOB_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn blame_perf_counters() -> (usize, usize) {
+    (ZERO_OVERLAP_SKIPS.get(), PREFETCHED_BLOB_HITS.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_blame_perf_counters() {
+    ZERO_OVERLAP_SKIPS.set(0);
+    PREFETCHED_BLOB_HITS.set(0);
+}
 
 use rgit_kernel::tree::TreeMode;
 use similar::DiffOp;
@@ -101,6 +175,9 @@ const BATCH_WORKERS: usize = 4;
 /// walk that ends early has read at most a constant factor too much.
 #[cfg(unix)]
 const MAX_BATCH: usize = 16 * 1024;
+/// Upper bound on prefetched raw blob bytes buffered in the background pipeline.
+#[cfg(unix)]
+const MAX_PREFETCH_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum FileKind {
@@ -118,7 +195,7 @@ enum ParentEntry {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Source {
     commit: ObjectId,
-    path: Vec<u8>,
+    path: Arc<[u8]>,
 }
 
 struct Revision {
@@ -164,7 +241,7 @@ impl Drop for File {
 #[derive(Default)]
 struct LineKeys {
     whitespace: bool,
-    ids: HashMap<Vec<u8>, u32>,
+    ids: FxHashMap<Vec<u8>, u32>,
     /// Zeroed between alignments, with one slot for each key.
     counts: Vec<[u32; 2]>,
     /// Bytes held by the versions that are still in memory.
@@ -269,11 +346,16 @@ impl LineKeys {
         }
         if let Some((near, first)) = tail {
             let from = near.starts[first];
-            starts.extend(
-                near.starts[first..near.len()]
-                    .iter()
-                    .map(|&s| s - from + at as u32),
-            );
+            let delta = (at as u32).wrapping_sub(from);
+            if delta == 0 {
+                starts.extend_from_slice(&near.starts[first..near.len()]);
+            } else {
+                starts.extend(
+                    near.starts[first..near.len()]
+                        .iter()
+                        .map(|&s| s.wrapping_add(delta)),
+                );
+            }
             keys.extend_from_slice(&near.keys[first..]);
         }
         starts.push(data.len() as u32);
@@ -323,7 +405,7 @@ type Step = (Source, FileKind, Arc<File>, Vec<Claim>);
 struct Pending {
     order: BinaryHeap<(Rank, usize)>,
     entries: Vec<Option<Step>>,
-    index: HashMap<Source, usize>,
+    index: FxHashMap<Source, usize>,
 }
 
 /// Topological level, then commit time. A commit outside the commit-graph
@@ -420,16 +502,125 @@ impl Walk<'_> {
 
     /// Pass claims that a line diff can explain.
     fn pass(&mut self, previous: &File, file: &File, claims: &mut Vec<Claim>) -> Vec<Claim> {
-        let mapping = line_matches(
-            previous,
-            file,
+        if claims.is_empty() {
+            return Vec::new();
+        }
+        let fixed = fixed_tail(previous, file, 0..file.len());
+        let (a, b) = (previous.len() - fixed, file.len() - fixed);
+        // For Myers/Minimal, `search` only marks lines inside `[prefix..end]`
+        // and `compact` can only slide a hunk across lines whose keys appear
+        // inside the changed middle. When no live claim touches that safely
+        // widened window, every claim maps identically without running Myers
+        // or building line slice tables.
+        if matches!(
+            self.options.diff_algorithm,
+            DiffAlgorithm::Myers | DiffAlgorithm::Minimal
+        ) {
+            let old_keys = &previous.keys[..a];
+            let new_keys = &file.keys[..b];
+            let prefix = old_keys
+                .iter()
+                .zip(new_keys)
+                .take_while(|(x, y)| x == y)
+                .count();
+            let suffix = old_keys[prefix..]
+                .iter()
+                .rev()
+                .zip(new_keys[prefix..].iter().rev())
+                .take_while(|(x, y)| x == y)
+                .count();
+            let (old_end, new_end) = (a - suffix, b - suffix);
+            if !claims
+                .iter()
+                .any(|claim| (prefix..new_end).contains(&(claim.line as usize)))
+            {
+                let old_mid = &old_keys[prefix..old_end];
+                let new_mid = &new_keys[prefix..new_end];
+                let counts = &mut self.lines.counts;
+                for &k in old_mid {
+                    counts[k as usize][0] = 1;
+                }
+                for &k in new_mid {
+                    counts[k as usize][1] = 1;
+                }
+                let mut safe_prefix = prefix;
+                while safe_prefix > 0 {
+                    let c = counts[new_keys[safe_prefix - 1] as usize];
+                    if c[0] == 0 && c[1] == 0 {
+                        break;
+                    }
+                    safe_prefix -= 1;
+                }
+                let mut safe_new_end = new_end;
+                while safe_new_end < b {
+                    let c = counts[new_keys[safe_new_end] as usize];
+                    if c[0] == 0 && c[1] == 0 {
+                        break;
+                    }
+                    safe_new_end += 1;
+                }
+                for &k in old_mid {
+                    counts[k as usize][0] = 0;
+                }
+                for &k in new_mid {
+                    counts[k as usize][1] = 0;
+                }
+                if !claims
+                    .iter()
+                    .any(|claim| (safe_prefix..safe_new_end).contains(&(claim.line as usize)))
+                {
+                    #[cfg(test)]
+                    ZERO_OVERLAP_SKIPS.set(ZERO_OVERLAP_SKIPS.get() + 1);
+                    let tail_delta = previous.len() as isize - file.len() as isize;
+                    let mut passed = Vec::with_capacity(claims.len());
+                    for claim in claims.drain(..) {
+                        let line = claim.line as usize;
+                        let parent_line = if line < safe_prefix {
+                            line
+                        } else {
+                            (line as isize + tail_delta) as usize
+                        };
+                        passed.push(claim.at(parent_line));
+                    }
+                    return passed;
+                }
+            }
+        }
+        let text = [previous.lines(a), file.lines(b)];
+        let ops = align_ids(
+            &previous.keys[..a],
+            &file.keys[..b],
             &mut self.lines.counts,
             self.options.diff_algorithm,
+            &[],
+            Some([&text[0], &text[1]]),
         );
-        let mut passed = Vec::new();
+        let mut passed = Vec::with_capacity(claims.len());
+        let mut op_idx = 0usize;
+        let mut prev_line = 0usize;
         claims.retain(|claim| {
-            if let Some(parent_line) = mapping[claim.line as usize] {
-                passed.push(claim.at(parent_line));
+            let line = claim.line as usize;
+            if line >= b {
+                passed.push(claim.at(a + (line - b)));
+                return false;
+            }
+            if line < prev_line {
+                op_idx = ops.partition_point(|op| op.new_range().end <= line);
+            } else {
+                while op_idx < ops.len() && ops[op_idx].new_range().end <= line {
+                    op_idx += 1;
+                }
+            }
+            prev_line = line;
+            if let Some(DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            }) = ops.get(op_idx)
+                && line >= *new_index
+                && line < *new_index + *len
+            {
+                passed.push(claim.at(*old_index + (line - *new_index)));
                 false
             } else {
                 true
@@ -1010,7 +1201,7 @@ impl Repository {
                 self.commit_id(name)?
             };
             let revision = read_commit(&mut objects, id, &shallow)?;
-            let mut components = TreeEntryCache::new();
+            let mut components = TreeEntryCache::default();
             let entry =
                 find_tree_entry_cached(&mut objects, &mut components, revision.tree, path, hash)?;
             // A link introduced by this commit has no history to walk.
@@ -1219,14 +1410,19 @@ impl Repository {
         let mut graph_seen = BitSet::with_bits(commit_graph.map_or(0, WalkGraph::len));
         let mut seen_commits = 0usize;
         let mut cached_files = IdMap::default();
+        let mut prefetched_blobs: IdMap<Vec<u8>> = IdMap::default();
+        #[cfg(unix)]
+        let mut upcoming_blobs: VecDeque<ObjectId> = VecDeque::new();
+        #[cfg(unix)]
+        let mut blob_prefetcher: Option<BlobPrefetcher> = None;
         let (mut prepared_revision, mut tree_components, new_link) = match prepared {
             Some(tip) => (Some(tip.revision), tip.components, tip.new_link),
-            None => (None, TreeEntryCache::new(), false),
+            None => (None, TreeEntryCache::default(), false),
         };
         #[cfg(unix)]
-        let mut next_batch = 256;
+        let mut batch_ready = 128usize;
         #[cfg(unix)]
-        let mut batch = 512;
+        let mut batch = 512usize;
         let mut byte_count = 0usize;
         let mut link_count = 0usize;
         let mut parents = vec![tip];
@@ -1411,6 +1607,9 @@ impl Repository {
                     read_file(
                         &mut objects,
                         &mut cached_files,
+                        &mut prefetched_blobs,
+                        #[cfg(unix)]
+                        blob_prefetcher.as_mut(),
                         &mut walk.lines,
                         file_id,
                         near,
@@ -1419,7 +1618,7 @@ impl Repository {
                 sources.push((
                     Source {
                         commit,
-                        path: path.to_vec(),
+                        path: Arc::from(path),
                     },
                     kind,
                     file,
@@ -1471,7 +1670,7 @@ impl Repository {
         };
         let previous = sources
             .first()
-            .map(|(source, _, _)| (source.commit, source.path.clone()));
+            .map(|(source, _, _)| (source.commit, source.path.to_vec()));
         for (source, kind, file) in &sources {
             let passed = if tip_file.id == file.id {
                 std::mem::take(&mut claims)
@@ -1505,7 +1704,7 @@ impl Repository {
                 owners[claim.destination as usize - slice.start] = Some((origin, line));
             }
         }
-        let mut origins = HashMap::new();
+        let mut origins: FxHashMap<Source, usize> = FxHashMap::default();
         let mut steps = 0usize;
         while let Some((source, kind, file, mut claims)) = pending.pop() {
             if damaged.load(Relaxed) {
@@ -1547,7 +1746,7 @@ impl Repository {
                 && let Some(graph) = commit_graph
             {
                 let mut cur_pos = pos;
-                let mut current_tree = tree;
+                let mut current_tree: Option<ObjectId> = Some(tree);
                 // Bloom filters describe an edge to the first parent only.
                 // On a reverse walk the filter belongs to the child.
                 let step = |pos| {
@@ -1571,42 +1770,72 @@ impl Repository {
                     {
                         break;
                     }
-                    let next_tree = graph.tree(next)?.into();
-                    if !(use_bloom && source.path == path && unchanged) && next_tree != current_tree
-                    {
-                        #[cfg(unix)]
-                        if seen_commits >= next_batch && excluded.is_empty() {
-                            // Look no further ahead than the walk has come.
-                            next_batch = seen_commits + batch;
-                            batch_tree_entries(
+                    if use_bloom && source.path.as_ref() == path && unchanged {
+                        current_tree = None;
+                    } else {
+                        let cur_tree = match current_tree {
+                            Some(t) => t,
+                            None => graph.tree(cur_pos)?.into(),
+                        };
+                        let next_tree: ObjectId = graph.tree(next)?.into();
+                        if next_tree != cur_tree {
+                            #[cfg(unix)]
+                            if seen_commits >= batch_ready && excluded.is_empty() {
+                                let root_comp = source
+                                    .path
+                                    .split(|&b| b == b'/')
+                                    .next()
+                                    .unwrap_or(&source.path);
+                                let cached = tree_components
+                                    .get(root_comp)
+                                    .is_some_and(|rows| rows.contains_key(&next_tree));
+                                if !cached {
+                                    let ran = batch_tree_entries(
+                                        &mut objects,
+                                        &mut tree_components,
+                                        &mut upcoming_blobs,
+                                        graph,
+                                        cur_pos,
+                                        step,
+                                        &source.path,
+                                        // Filters describe the requested path only.
+                                        use_bloom && source.path.as_ref() == path,
+                                        batch,
+                                        hash,
+                                    )?;
+                                    if ran {
+                                        batch = (batch * 2).min(MAX_BATCH);
+                                        batch_ready = seen_commits + 1;
+                                        feed_blob_prefetcher(
+                                            &objects,
+                                            &mut blob_prefetcher,
+                                            &mut upcoming_blobs,
+                                            &cached_files,
+                                            &prefetched_blobs,
+                                            file.id,
+                                            file.data.len(),
+                                        );
+                                    } else {
+                                        batch_ready = seen_commits + batch;
+                                    }
+                                }
+                            }
+                            let found = find_tree_entry_cached(
                                 &mut objects,
                                 &mut tree_components,
-                                graph,
-                                cur_pos,
-                                step,
+                                next_tree,
                                 &source.path,
-                                // Filters describe the requested path only.
-                                use_bloom && source.path == path,
-                                batch,
                                 hash,
                             )?;
-                            batch = (batch * 2).min(MAX_BATCH);
+                            if found.and_then(blameable_entry) != Some((kind, file.id)) {
+                                break;
+                            }
                         }
-                        let found = find_tree_entry_cached(
-                            &mut objects,
-                            &mut tree_components,
-                            next_tree,
-                            &source.path,
-                            hash,
-                        )?;
-                        if found.and_then(blameable_entry) != Some((kind, file.id)) {
-                            break;
-                        }
+                        current_tree = Some(next_tree);
                     }
                     if damaged.load(Relaxed) {
                         return Err(store_corrupt("commit-graph changed during blame"));
                     }
-                    current_tree = next_tree;
                     cur_pos = next;
                     link_count += 1;
                     if link_count > limits.max_parent_links {
@@ -1703,7 +1932,7 @@ impl Repository {
                 if let ParentEntry::SameKind(id) = entry
                     && id == file.id
                 {
-                    whole = Some((rank, *parent, source.path.clone()));
+                    whole = Some((rank, *parent, Arc::clone(&source.path)));
                     break;
                 }
                 found.push((rank, entry));
@@ -1712,7 +1941,7 @@ impl Repository {
             if whole.is_none() {
                 for (&(parent, parent_tree), (rank, entry)) in parent_trees.iter().zip(found) {
                     let candidate = match entry {
-                        ParentEntry::SameKind(id) => Some((source.path.clone(), id)),
+                        ParentEntry::SameKind(id) => Some((Arc::clone(&source.path), id)),
                         ParentEntry::TypeChange => None,
                         ParentEntry::Absent => {
                             let renames = rename_candidates(
@@ -1725,6 +1954,7 @@ impl Repository {
                                 rename_limit,
                             )?;
                             renamed_file(&mut objects, &source.path, &file, &renames)?
+                                .map(|(p, id)| (Arc::from(p), id))
                         }
                     };
                     let Some((path, id)) = candidate else {
@@ -1750,6 +1980,18 @@ impl Repository {
                 pending.push(rank, Source { commit, path }, kind, file, claims);
                 continue;
             }
+            #[cfg(unix)]
+            if !upcoming_blobs.is_empty() {
+                feed_blob_prefetcher(
+                    &objects,
+                    &mut blob_prefetcher,
+                    &mut upcoming_blobs,
+                    &cached_files,
+                    &prefetched_blobs,
+                    file.id,
+                    file.data.len(),
+                );
+            }
             let mut loaded = Vec::new();
             for (rank, parent, id) in &candidates {
                 if claims.is_empty() {
@@ -1758,6 +2000,9 @@ impl Repository {
                 let previous = read_file(
                     &mut objects,
                     &mut cached_files,
+                    &mut prefetched_blobs,
+                    #[cfg(unix)]
+                    blob_prefetcher.as_mut(),
                     &mut walk.lines,
                     *id,
                     Some(&file),
@@ -1780,20 +2025,29 @@ impl Repository {
                     let created_in_parent = !candidates.iter().any(|(_, candidate, _)| {
                         candidate.commit == *parent && candidate.path == source.path
                     });
-                    let exclude = (!created_in_parent).then_some(source.path.as_slice());
+                    let exclude = (!created_in_parent).then_some(source.path.as_ref());
                     let every_file = level >= 3 || (level >= 2 && created_in_parent);
                     let sources =
                         copy_sources(&mut objects, tree, *parent_tree, exclude, every_file, hash)?;
                     let rank = rank_of(&revisions[parent]);
                     let load = &mut |lines: &mut LineKeys, at: usize| {
-                        read_file(&mut objects, &mut cached_files, lines, sources[at].2, None)
+                        read_file(
+                            &mut objects,
+                            &mut cached_files,
+                            &mut prefetched_blobs,
+                            #[cfg(unix)]
+                            blob_prefetcher.as_mut(),
+                            lines,
+                            sources[at].2,
+                            None,
+                        )
                     };
                     let all = (0..sources.len()).collect();
                     let copied = walk.blocks(all, load, &file, &mut claims, threshold)?;
                     for (at, previous, passed) in copied {
                         let source = Source {
                             commit: *parent,
-                            path: sources[at].0.clone(),
+                            path: Arc::from(sources[at].0.as_slice()),
                         };
                         pending.push(rank, source, sources[at].1, previous, passed);
                     }
@@ -1823,14 +2077,14 @@ impl Repository {
                         let index = blame.origins.len();
                         blame.origins.push(Origin {
                             id: source.commit,
-                            path: source.path,
+                            path: source.path.to_vec(),
                             commit: Some(commit_data),
                             boundary: !options.reverse && parents.is_empty(),
                             range_boundary: range_boundary
                                 || options.reverse && source.commit == tip,
                             previous: candidates
                                 .first()
-                                .map(|(_, source, _)| (source.commit, source.path.clone())),
+                                .map(|(_, source, _)| (source.commit, source.path.to_vec())),
                             contents: None,
                         });
                         *entry.insert(index)
@@ -1859,7 +2113,7 @@ impl Repository {
 
 // A walk revisits the same few components across thousands of trees.
 // Own each component once, including when caching absent entries.
-type TreeEntryCache = HashMap<Vec<u8>, IdMap<Option<(TreeMode, ObjectId)>>>;
+type TreeEntryCache = FxHashMap<Vec<u8>, IdMap<Option<(TreeMode, ObjectId)>>>;
 
 // After a sustained walk, look ahead at most one batch along first parents.
 // A root or a negative Bloom filter ends the run. Workers only populate the
@@ -1872,6 +2126,7 @@ type TreeEntryCache = HashMap<Vec<u8>, IdMap<Option<(TreeMode, ObjectId)>>>;
 fn batch_tree_entries(
     objects: &mut InspectionObjects,
     cache: &mut TreeEntryCache,
+    upcoming_blobs: &mut VecDeque<ObjectId>,
     graph: &WalkGraph,
     mut pos: u32,
     step: impl Fn(u32) -> Option<(u32, bool)>,
@@ -1879,10 +2134,10 @@ fn batch_tree_entries(
     filtered: bool,
     batch: usize,
     hash: crate::store::HashKind,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let root = path.split(|&b| b == b'/').next().unwrap_or(path);
     let mut trees = Vec::new();
-    let max_steps = batch.saturating_mul(16);
+    let max_steps = batch.saturating_mul(64);
     let mut steps = 0usize;
     while trees.len() < batch && steps < max_steps {
         let Some((parent, unchanged)) = step(pos) else {
@@ -1901,12 +2156,12 @@ fn batch_tree_entries(
         trees.push(tree);
         pos = parent;
     }
-    if trees.len() < 128 {
-        return Ok(());
+    if trees.len() < 64 {
+        return Ok(false);
     }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(BATCH_WORKERS));
     let io = crate::fsx::current_io_scope();
-    std::thread::scope(|scope| {
+    let found_blobs: Vec<Vec<ObjectId>> = std::thread::scope(|scope| {
         let mut jobs = Vec::new();
         let mut chunks = trees.chunks(trees.len().div_ceil(workers));
         let first = chunks.next().unwrap_or_default();
@@ -1917,28 +2172,47 @@ fn batch_tree_entries(
             let io = io.clone();
             let task = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let _guard = crate::fsx::enter_io_scope(io);
-                let mut entries = TreeEntryCache::new();
+                let mut entries = TreeEntryCache::default();
+                let mut blobs = Vec::with_capacity(chunk.len());
                 for &tree in chunk {
-                    if find_tree_entry_cached(&mut reader, &mut entries, tree, path, hash).is_err()
-                    {
-                        break;
+                    match find_tree_entry_cached(&mut reader, &mut entries, tree, path, hash) {
+                        Ok(Some(found)) => {
+                            if let Some((_, id)) = blameable_entry(found)
+                                && blobs.last() != Some(&id)
+                            {
+                                blobs.push(id);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
                     }
                 }
-                (entries, crate::store::hotpath_counters())
+                (entries, blobs, crate::store::hotpath_counters())
             });
             if let Ok(job) = task {
                 jobs.push(job);
             }
         }
+        let mut all_blobs = Vec::with_capacity(jobs.len() + 1);
+        let mut first_blobs = Vec::with_capacity(first.len());
         if !jobs.is_empty() {
             for &tree in first {
-                if find_tree_entry_cached(objects, cache, tree, path, hash).is_err() {
-                    break;
+                match find_tree_entry_cached(objects, cache, tree, path, hash) {
+                    Ok(Some(found)) => {
+                        if let Some((_, id)) = blameable_entry(found)
+                            && first_blobs.last() != Some(&id)
+                        {
+                            first_blobs.push(id);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
                 }
             }
         }
+        all_blobs.push(first_blobs);
         for job in jobs {
-            let (entries, counts) = job
+            let (entries, blobs, counts) = job
                 .join()
                 .map_err(|_| store_corrupt("blame tree worker failed"))?;
             crate::store::count_work(|work| {
@@ -1953,9 +2227,160 @@ fn batch_tree_entries(
                     dest.entry(tree).or_insert(found);
                 }
             }
+            all_blobs.push(blobs);
         }
-        Ok(())
-    })
+        Ok::<_, Error>(all_blobs)
+    })?;
+    for blobs in found_blobs {
+        for id in blobs {
+            if upcoming_blobs.back() != Some(&id) {
+                upcoming_blobs.push_back(id);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Persistent single-worker background blob prefetcher. Keeping one warm
+/// `ReadSession` preserves packfile delta-base cache locality across
+/// consecutive versions of the blamed file (zero extra `pread64` or cold delta
+/// re-reads) while overlapping blob decompression and SHA-1 verification with
+/// `LineKeys` and Myers alignment on the main thread.
+#[cfg(unix)]
+struct BlobPrefetcher {
+    req_tx: Option<mpsc::Sender<ObjectId>>,
+    res_rx: Option<mpsc::Receiver<(ObjectId, Option<Vec<u8>>)>>,
+    in_flight: FxHashMap<ObjectId, ()>,
+    handle: Option<std::thread::JoinHandle<crate::store::HotpathCounters>>,
+}
+
+#[cfg(unix)]
+impl BlobPrefetcher {
+    fn start(objects: &InspectionObjects, approx_blob_len: usize) -> Option<Self> {
+        let mut reader = objects.history_reader()?;
+        let capacity = (MAX_PREFETCH_BYTES / approx_blob_len.max(4096)).clamp(16, 256);
+        let (req_tx, req_rx) = mpsc::channel::<ObjectId>();
+        let (res_tx, res_rx) = mpsc::sync_channel::<(ObjectId, Option<Vec<u8>>)>(capacity);
+        let io = crate::fsx::current_io_scope();
+        let handle = std::thread::Builder::new()
+            .name("rgit-blame-blob".into())
+            .spawn(move || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                while let Ok(id) = req_rx.recv() {
+                    let payload = match reader.read(id) {
+                        Ok((ObjectKind::Blob, data)) => Some(data),
+                        _ => None,
+                    };
+                    if res_tx.send((id, payload)).is_err() {
+                        break;
+                    }
+                }
+                crate::store::hotpath_counters()
+            })
+            .ok()?;
+        Some(Self {
+            req_tx: Some(req_tx),
+            res_rx: Some(res_rx),
+            in_flight: FxHashMap::default(),
+            handle: Some(handle),
+        })
+    }
+
+    fn enqueue(&mut self, id: ObjectId) {
+        if self.in_flight.contains_key(&id) {
+            return;
+        }
+        if let Some(tx) = &self.req_tx
+            && tx.send(id).is_ok()
+        {
+            self.in_flight.insert(id, ());
+        }
+    }
+
+    fn drain_ready(&mut self, prefetched: &mut IdMap<Vec<u8>>) {
+        let Some(rx) = &self.res_rx else {
+            return;
+        };
+        while let Ok((id, payload)) = rx.try_recv() {
+            self.in_flight.remove(&id);
+            if let Some(data) = payload {
+                prefetched.entry(id).or_insert(data);
+            }
+        }
+    }
+
+    fn wait_for(&mut self, target: ObjectId, prefetched: &mut IdMap<Vec<u8>>) -> Option<Vec<u8>> {
+        self.drain_ready(prefetched);
+        if let Some(data) = prefetched.remove(&target) {
+            return Some(data);
+        }
+        if !self.in_flight.contains_key(&target) {
+            return None;
+        }
+        let Some(rx) = &self.res_rx else {
+            return None;
+        };
+        while let Ok((id, payload)) = rx.recv() {
+            self.in_flight.remove(&id);
+            if id == target {
+                return payload;
+            }
+            if let Some(data) = payload {
+                prefetched.entry(id).or_insert(data);
+            }
+            if !self.in_flight.contains_key(&target) {
+                break;
+            }
+        }
+        None
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BlobPrefetcher {
+    fn drop(&mut self) {
+        drop(self.req_tx.take());
+        drop(self.res_rx.take());
+        if let Some(handle) = self.handle.take()
+            && let Ok(counts) = handle.join()
+        {
+            crate::store::count_work(|work| {
+                work.pack_record_reads += counts.pack_record_reads;
+                work.pack_catalog_opens += counts.pack_catalog_opens;
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+fn feed_blob_prefetcher(
+    objects: &InspectionObjects,
+    prefetcher: &mut Option<BlobPrefetcher>,
+    upcoming_blobs: &mut VecDeque<ObjectId>,
+    cached_files: &IdMap<Weak<File>>,
+    prefetched: &IdMap<Vec<u8>>,
+    current_id: ObjectId,
+    approx_blob_len: usize,
+) {
+    if prefetcher.is_none() {
+        if upcoming_blobs.len() < 16 {
+            return;
+        }
+        *prefetcher = BlobPrefetcher::start(objects, approx_blob_len);
+    }
+    let Some(worker) = prefetcher.as_mut() else {
+        upcoming_blobs.clear();
+        return;
+    };
+    while let Some(id) = upcoming_blobs.pop_front() {
+        if id == current_id
+            || prefetched.contains_key(&id)
+            || cached_files.get(&id).and_then(Weak::upgrade).is_some()
+        {
+            continue;
+        }
+        worker.enqueue(id);
+    }
 }
 
 fn find_tree_entry_cached(
@@ -2409,6 +2834,8 @@ fn regular_entry(path: Vec<u8>, id: ObjectId, executable: bool) -> crate::IndexE
 fn read_file(
     objects: &mut InspectionObjects,
     cache: &mut IdMap<Weak<File>>,
+    prefetched: &mut IdMap<Vec<u8>>,
+    #[cfg(unix)] prefetcher: Option<&mut BlobPrefetcher>,
     lines: &mut LineKeys,
     id: ObjectId,
     near: Option<&File>,
@@ -2416,13 +2843,36 @@ fn read_file(
     if let Some(file) = cache.get(&id).and_then(Weak::upgrade) {
         return Ok(file);
     }
-    let (actual, data) = objects.read(id)?;
-    if actual != ObjectKind::Blob {
-        return Err(Error::UnexpectedKind {
-            expected: ObjectKind::Blob,
-            actual,
-        });
-    }
+    let from_prefetch = {
+        #[cfg(unix)]
+        {
+            if let Some(data) = prefetched.remove(&id) {
+                Some(data)
+            } else if let Some(worker) = prefetcher {
+                worker.wait_for(id, prefetched)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            prefetched.remove(&id)
+        }
+    };
+    let data = if let Some(data) = from_prefetch {
+        #[cfg(test)]
+        PREFETCHED_BLOB_HITS.set(PREFETCHED_BLOB_HITS.get() + 1);
+        data
+    } else {
+        let (actual, data) = objects.read(id)?;
+        if actual != ObjectKind::Blob {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Blob,
+                actual,
+            });
+        }
+        data
+    };
     let file = Arc::new(lines.file(id, data, near)?);
     if lines.live.load(Relaxed) > 512 * 1024 * 1024 {
         return Err(store_corrupt("Blame content limit exceeded"));
@@ -2701,6 +3151,39 @@ mod tests {
             assert!(work.odb_tree_reads <= 1);
             assert!(work.odb_commit_reads <= 2);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_overlap_bypass_triggers_on_disjoint_edits() -> Result<(), Error> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        let mut lines: Vec<String> = (0..40).map(|i| format!("line_{i:02}\n")).collect();
+        fs::write(root.join("f.txt"), lines.concat())?;
+        git(root, &["add", "f.txt"])?;
+        git(root, &["commit", "-qm", "base"])?;
+        for step in 0..8usize {
+            lines[35 + (step % 4)] = format!("tail_{step}\n");
+            fs::write(root.join("f.txt"), lines.concat())?;
+            git(root, &["commit", "-qam", &format!("t{step}")])?;
+        }
+        let repo = Repository::discover(root)?;
+        reset_blame_perf_counters();
+        let (blame, _) = repo.blame_with_work(
+            Some(BStr::new(b"HEAD")),
+            b"f.txt",
+            &BlameOptions {
+                range: Some(1..=5),
+                ..Default::default()
+            },
+        )?;
+        let (zero_overlap_skips, _prefetch_hits) = blame_perf_counters();
+        assert_eq!(blame.lines.len(), 5);
+        assert!(
+            zero_overlap_skips >= 8,
+            "expected zero-overlap bypass on all 8 disjoint commits, got {zero_overlap_skips}"
+        );
         Ok(())
     }
 }
