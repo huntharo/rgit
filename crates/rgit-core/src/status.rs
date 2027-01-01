@@ -29,6 +29,9 @@ pub struct StatusPerfCounters {
     pub bloom_dir_negatives: usize,
     pub index_dir_probes: usize,
     pub attribute_lookups: usize,
+    pub clean_diff_exits: usize,
+    pub single_pass_directories: usize,
+    pub single_pass_jobs: usize,
     pub tree_reads: usize,
     #[cfg(target_os = "macos")]
     pub apfs_walk_batches: usize,
@@ -70,6 +73,11 @@ fn bump_status_perf(update: impl FnOnce(&mut StatusPerfCounters)) {
 
 pub(crate) fn record_index_path_range(width: usize) {
     bump_status_perf(|c| c.max_index_path_range = c.max_index_path_range.max(width));
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn record_clean_diff() {
+    bump_status_perf(|c| c.clean_diff_exits += 1);
 }
 
 pub(crate) fn record_attribute_lookup() {
@@ -423,8 +431,6 @@ impl Repository {
                 indexed_attrs.push(entry.to_index_entry());
             }
         }
-        #[cfg(target_os = "linux")]
-        let has_indexed_attrs = !indexed_attrs.is_empty();
         // Gitlinks inside directories the cache-tree shares with HEAD are
         // also index rows, so HEAD's remaining rows and the index cover all.
         let gitlinks = head
@@ -518,7 +524,6 @@ impl Repository {
                             &mut checks,
                             &mut worktree,
                             ignorecase,
-                            has_indexed_attrs,
                         )?;
                         (walk, Some(sp))
                     } else if checks.parallel_stat() && !checkout {
@@ -590,7 +595,6 @@ impl Repository {
                             options.ignored,
                             &walk,
                             worktree.ignorecase,
-                            ignored,
                             filter,
                         )?
                     } else if worktree.ignorecase {
@@ -1233,9 +1237,6 @@ fn record_listing(
     Ok(())
 }
 
-/// Only directory reads run off-thread. Consume them in dispatch order,
-/// keeping metadata, parent links, limits and path validation on the caller.
-#[cfg(target_os = "linux")]
 #[inline]
 fn cmp_ignore_ascii_case(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     let len = a.len().min(b.len());
@@ -1249,7 +1250,6 @@ fn cmp_ignore_ascii_case(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-#[cfg(target_os = "linux")]
 #[inline]
 fn eq_ignore_ascii_case_bytes(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()
@@ -1258,13 +1258,11 @@ fn eq_ignore_ascii_case_bytes(a: &[u8], b: &[u8]) -> bool {
             .all(|(&x, &y)| rgit_kernel::path::fold_ascii(x) == rgit_kernel::path::fold_ascii(y))
 }
 
-#[cfg(target_os = "linux")]
 #[inline]
 fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
     haystack.len() >= prefix.len() && eq_ignore_ascii_case_bytes(&haystack[..prefix.len()], prefix)
 }
 
-#[cfg(target_os = "linux")]
 fn fold_into_buf<'a>(input: &'a [u8], ignorecase: bool, buf: &'a mut Vec<u8>) -> (&'a [u8], bool) {
     if !ignorecase || !input.iter().any(u8::is_ascii_uppercase) {
         return (input, false);
@@ -1274,9 +1272,8 @@ fn fold_into_buf<'a>(input: &'a [u8], ignorecase: bool, buf: &'a mut Vec<u8>) ->
     (buf.as_slice(), true)
 }
 
-/// Read-only index lookup structure for Linux single-pass status walks.
+/// Read-only index lookup structure for single-pass walks.
 /// Avoids copying or sorting index path strings even under `core.ignorecase=true`.
-#[cfg(target_os = "linux")]
 enum SinglePassIndex<'a> {
     /// Index paths are already sorted in lookup order (`!ignorecase`, or
     /// `ignorecase && !index_has_upper` where every index path is already lowercase).
@@ -1291,7 +1288,6 @@ enum SinglePassIndex<'a> {
     },
 }
 
-#[cfg(target_os = "linux")]
 impl<'a> SinglePassIndex<'a> {
     fn new(index: &'a IndexView, ignorecase: bool) -> Self {
         if !ignorecase {
@@ -1441,6 +1437,7 @@ impl<'a> SinglePassIndex<'a> {
 
     /// Check if any tracked entry starts with `prefix` (`prefix` ends with `/` and is
     /// already folded when `ignorecase`).
+    #[cfg(target_os = "linux")]
     fn has_tracked_below(&self, prefix: &[u8]) -> bool {
         match self {
             Self::Exact { index, .. } => {
@@ -1468,7 +1465,6 @@ fn untracked_paths_single_pass(
     include_ignored: IgnoredMode,
     walk: &[WalkEntry],
     ignorecase: bool,
-    is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
     filter: Option<&crate::pathspec::Pathspecs<'_>>,
 ) -> Result<OtherPaths, Error> {
     if matches!(mode, UntrackedMode::None) {
@@ -1482,13 +1478,13 @@ fn untracked_paths_single_pass(
         false,
         |key| sp.contains_key(key),
         |prefix| sp.has_tracked_below(prefix),
-        is_ignored,
+        |_, _| Ok(false),
         filter,
     )
 }
 
-/// Linux single-pass parallel work-stealing directory walk that reuses each
-/// open directory handle to `lstat` plain regular tracked files directly and
+/// Linux single-pass parallel directory walk that reuses each
+/// open directory handle to `lstat` plain tracked files directly and
 /// prunes tracked leaves before `WalkEntry` construction and `PathBloom`.
 /// Supports both case-sensitive and `core.ignorecase=true` worktrees, and
 /// parallelizes large flat directories (e.g. 10k+ files in one directory).
@@ -1500,18 +1496,87 @@ fn walk_status_single_pass<'a>(
     checks: &mut ContentChecks<'_>,
     worktree: &mut WorktreeRead<'_>,
     ignorecase: bool,
-    has_indexed_attrs: bool,
 ) -> Result<(Vec<WalkEntry>, SinglePassIndex<'a>), Error> {
-    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let matched: Vec<_> = (0..index.len()).map(|_| AtomicU8::new(0)).collect();
+    let result = walk_visible(
+        root,
+        index,
+        ignorecase,
+        worktree.walk_rules()?,
+        Some(worktree),
+        |held, name, pos| {
+            if index.plain(pos)
+                && matches!(index.mode(pos), 0o100644 | 0o100755 | 0o120000)
+                && let Some(entry) = index.get(pos)
+            {
+                let same = matches!(held.lstat(name), Ok(Some(meta)) if trust.unchanged_meta(pos, &entry, &meta));
+                matched[pos].store(if same { 1 } else { 2 }, Ordering::Relaxed);
+            }
+        },
+    )?;
+    checks.seed_prefetched_states(&matched, root);
+    Ok(result)
+}
+
+impl Repository {
+    /// Return all untracked files under standard excludes in native byte
+    /// order. Tracked leaves need neither a stat nor a content inspection.
+    pub fn list_others_standard(&self) -> Result<Vec<Vec<u8>>, Error> {
+        let root = self.worktree_anchor()?;
+        let index = self.read_index_view(&self.git_dir_anchor()?)?;
+        let fold = self.config_bool("core.ignorecase")?.unwrap_or(false);
+        let exclude = crate::store::read_optional(
+            &self.common_anchor()?,
+            b"info/exclude",
+            crate::store::METADATA_LIMIT,
+        )?;
+        let ignore =
+            crate::store::read_optional(&root, b".gitignore", crate::store::METADATA_LIMIT)?;
+        let rules = crate::store::ignore::IgnoreStack::root(
+            fold,
+            exclude.as_deref(),
+            ignore.as_deref(),
+            Some(&self.inner),
+        )?;
+        let (walk, sp) = walk_visible(&root, &index, fold, rules, None, |_, _, _| {})?;
+        // The scan already discarded tracked leaves. Only nested repositories
+        // can still be tracked (as gitlinks). No directory collapsing or
+        // parent-state table is needed for this listing.
+        let mut files = Vec::new();
+        for mut item in walk {
+            if item.nested {
+                if sp.contains_key(untracked_cache::fold_key(&item.path, fold).as_ref()) {
+                    continue;
+                }
+                item.path.push(b'/');
+            } else if !matches!(item.kind, Kind::File { .. } | Kind::Symlink) {
+                continue;
+            }
+            files.push(item.path);
+        }
+        files.sort_unstable();
+        Ok(files)
+    }
+}
+
+fn walk_visible<'a>(
+    root: &Anchor,
+    index: &'a IndexView,
+    ignorecase: bool,
+    rules: std::sync::Arc<crate::store::ignore::IgnoreStack>,
+    mut worktree: Option<&mut WorktreeRead<'_>>,
+    inspect: impl Fn(&Anchor, &[u8], usize) + Sync,
+) -> Result<(Vec<WalkEntry>, SinglePassIndex<'a>), Error> {
+    use crate::store::ignore::IgnoreStack;
     use std::sync::{
-        Condvar, Mutex,
-        atomic::{AtomicU8, Ordering},
-        mpsc,
+        Arc,
+        atomic::{AtomicUsize, Ordering},
     };
+    let status = worktree.is_some();
 
     struct DirScan {
         held: Anchor,
-        nested: bool,
         meta_files: Listing,
         remaining: Listing,
         skipped_tracked: usize,
@@ -1525,8 +1590,7 @@ fn walk_status_single_pass<'a>(
                       lo: usize,
                       hi: usize,
                       dir_has_upper: bool,
-                      items: Vec<(Vec<u8>, Kind)>,
-                      matched: &[AtomicU8]|
+                      items: Vec<(Vec<u8>, Kind)>|
      -> Result<(Listing, Listing, usize), Error> {
         let mut meta_files = Vec::new();
         let mut remaining = Vec::new();
@@ -1544,7 +1608,7 @@ fn walk_status_single_pass<'a>(
                 }));
             }
             if name.eq_ignore_ascii_case(b".gitignore")
-                || name.eq_ignore_ascii_case(b".gitattributes")
+                || (status && name.eq_ignore_ascii_case(b".gitattributes"))
             {
                 meta_files.push((name.clone(), kind));
             }
@@ -1553,19 +1617,8 @@ fn walk_status_single_pass<'a>(
                 && let Some((pos, exact_case)) =
                     sp_ref.find_child(lo, hi, dir_path, dir_has_upper, &name, &mut scratch)
             {
-                if exact_case
-                    && matches!(kind, Kind::File { .. })
-                    && index.plain(pos)
-                    && matches!(index.mode(pos), 0o100644 | 0o100755)
-                    && let Some(entry) = index.get(pos)
-                {
-                    let state = if matches!(held.lstat(&name), Ok(Some(meta)) if trust.unchanged_meta(pos, &entry, &meta))
-                    {
-                        1
-                    } else {
-                        2
-                    };
-                    matched[pos].store(state, Ordering::Relaxed);
+                if exact_case && matches!(kind, Kind::File { .. } | Kind::Symlink) {
+                    inspect(held, &name, pos);
                 }
                 skipped_tracked += 1;
                 continue;
@@ -1575,27 +1628,20 @@ fn walk_status_single_pass<'a>(
         Ok((meta_files, remaining, skipped_tracked))
     };
 
-    let scan_listing = |held: &Anchor,
-                        dir_path: &[u8],
-                        listing: Listing,
-                        matched: &[AtomicU8]|
-     -> Result<DirScan, Error> {
-        let (lo, hi) = sp_ref.directory_range(dir_path);
-        let dir_has_upper = ignorecase && dir_path.iter().any(u8::is_ascii_uppercase);
-        let (meta_files, remaining, skipped_tracked) =
-            scan_slice(held, dir_path, lo, hi, dir_has_upper, listing, matched)?;
-        Ok(DirScan {
-            held: held.clone(),
-            nested: false,
-            meta_files,
-            remaining,
-            skipped_tracked,
-        })
-    };
+    let scan_listing =
+        |held: &Anchor, dir_path: &[u8], listing: Listing| -> Result<DirScan, Error> {
+            let (lo, hi) = sp_ref.directory_range(dir_path);
+            let dir_has_upper = ignorecase && dir_path.iter().any(u8::is_ascii_uppercase);
+            let (meta_files, remaining, skipped_tracked) =
+                scan_slice(held, dir_path, lo, hi, dir_has_upper, listing)?;
+            Ok(DirScan {
+                held: held.clone(),
+                meta_files,
+                remaining,
+                skipped_tracked,
+            })
+        };
 
-    let matched: Vec<AtomicU8> = (0..index.len()).map(|_| AtomicU8::new(0)).collect();
-    let mut entries = Vec::with_capacity((index.len() / 16).max(64));
-    let mut seen = 0usize;
     let mut recorded_parallel = false;
 
     let root_listing = root.read_dir_types(b"")?;
@@ -1626,18 +1672,17 @@ fn walk_status_single_pass<'a>(
                     let first = chunks_iter.next().unwrap_or_default();
                     for chunk in chunks_iter {
                         let io = io.clone();
-                        let matched = &matched;
                         let scan_slice = &scan_slice;
                         handles.push(std::thread::Builder::new().spawn_scoped(
                             scope,
                             move || {
                                 let _guard = crate::fsx::enter_io_scope(io);
-                                scan_slice(root, b"", lo, hi, false, chunk, matched)
+                                scan_slice(root, b"", lo, hi, false, chunk)
                             },
                         )?);
                     }
                     let mut out = Vec::with_capacity(handles.len() + 1);
-                    out.push(scan_slice(root, b"", lo, hi, false, first, &matched)?);
+                    out.push(scan_slice(root, b"", lo, hi, false, first)?);
                     for h in handles {
                         let part = h.join().map_err(|_| {
                             Error::UnsupportedCapability("directory listing worker failed")
@@ -1656,306 +1701,221 @@ fn walk_status_single_pass<'a>(
             }
             DirScan {
                 held: root.clone(),
-                nested: false,
                 meta_files,
                 remaining,
                 skipped_tracked,
             }
         } else {
-            scan_listing(root, b"", root_listing, &matched)?
+            scan_listing(root, b"", root_listing)?
         }
     } else {
-        scan_listing(root, b"", root_listing, &matched)?
+        scan_listing(root, b"", root_listing)?
     };
-    seen += root_scan.skipped_tracked;
-    if seen > MAX_WALK_ENTRIES {
-        return Err(Error::UnsupportedCapability(
-            "worktree inspection entry limit",
-        ));
+    #[derive(Clone)]
+    struct Job {
+        parent: Option<Anchor>,
+        path: Vec<u8>,
+        idx: usize,
+        rules: Arc<IgnoreStack>,
+        weight: usize,
     }
-    worktree.read_listed(root, b"", &root_scan.meta_files)?;
-    let mut initial_jobs: Vec<(Anchor, Vec<u8>, usize)> = Vec::new();
-    for (name, kind) in root_scan.remaining {
-        seen += 1;
-        if seen > MAX_WALK_ENTRIES {
+
+    struct Metadata {
+        idx: usize,
+        ignore: Option<Vec<u8>>,
+        attributes: Option<Vec<u8>>,
+    }
+
+    #[derive(Default)]
+    struct Batch {
+        entries: Vec<WalkEntry>,
+        nested: Vec<usize>,
+        metadata: Vec<Metadata>,
+        directories: usize,
+    }
+
+    let seen = AtomicUsize::new(0);
+    let mut prefix = Batch::default();
+    let mut jobs = Vec::new();
+
+    let admit = |scan: DirScan,
+                 path: &[u8],
+                 parent: Option<usize>,
+                 rules: &Arc<IgnoreStack>,
+                 base: usize,
+                 batch: &mut Batch,
+                 jobs: &mut Vec<Job>|
+     -> Result<(), Error> {
+        let count = scan.skipped_tracked + scan.remaining.len();
+        if seen.fetch_add(count, Ordering::Relaxed) + count > MAX_WALK_ENTRIES {
             return Err(Error::UnsupportedCapability(
                 "worktree inspection entry limit",
             ));
         }
-        if kind == Kind::Dir {
-            if worktree.ignored_child(&name, true)? {
+        batch.directories += 1;
+        let mut rules = rules.clone();
+        if let Some(idx) = parent {
+            let mut ignore = None;
+            let mut attributes = None;
+            if !scan.meta_files.is_empty() {
+                let mut local = crate::write::MetadataSnapshot::new(ignorecase, None, None);
+                local.read_listed_directory(&scan.held, b"", &scan.meta_files)?;
+                if let Some(bytes) = local.bytes(b".gitignore") {
+                    rules = rules.push(path.len() + 1, bytes)?;
+                    if status {
+                        ignore = Some(bytes.to_vec());
+                    }
+                }
+                attributes = local.bytes(b".gitattributes").map(<[u8]>::to_vec);
+            }
+            if status {
+                batch.metadata.push(Metadata {
+                    idx,
+                    ignore,
+                    attributes,
+                });
+            }
+        }
+        for (name, kind) in scan.remaining {
+            let child = if path.is_empty() {
+                name
+            } else {
+                join(path, &name)
+            };
+            if rules.ignored(&child, kind == Kind::Dir)? {
                 continue;
             }
-            let idx = entries.len();
-            entries.push(WalkEntry {
-                path: name.clone(),
-                parent: None,
+            if kind == Kind::Dir {
+                let weight = if base == 0 {
+                    let (lo, hi) = sp_ref.directory_range(&child);
+                    hi - lo
+                } else {
+                    0
+                };
+                jobs.push(Job {
+                    parent: if child.iter().filter(|&&b| b == b'/').count() >= 16 {
+                        None
+                    } else {
+                        Some(scan.held.clone())
+                    },
+                    path: child.clone(),
+                    idx: base + batch.entries.len(),
+                    rules: rules.clone(),
+                    weight,
+                });
+            }
+            batch.entries.push(WalkEntry {
+                path: child,
+                parent,
                 kind,
                 nested: false,
             });
-            initial_jobs.push((root.clone(), name, idx));
-        } else {
-            entries.push(WalkEntry {
-                path: name,
-                parent: None,
-                kind,
-                nested: false,
-            });
-        }
-    }
-
-    if initial_jobs.is_empty() {
-        checks.seed_prefetched_states(&matched, root);
-        return Ok((entries, sp));
-    }
-
-    let lanes = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min((index.len() / 512).clamp(2, 8))
-        .min(initial_jobs.len().max(2));
-    if !recorded_parallel {
-        record_parallel_stat_batch();
-    }
-
-    use std::sync::atomic::AtomicUsize;
-
-    struct Queue {
-        items: VecDeque<(Anchor, Vec<u8>, usize)>,
-        closed: bool,
-    }
-    let initial_len = initial_jobs.len();
-    let queue = Mutex::new(Queue {
-        items: initial_jobs.into_iter().collect(),
-        closed: false,
-    });
-    let cond = Condvar::new();
-    let in_flight = AtomicUsize::new(initial_len);
-    let atomic_seen = AtomicUsize::new(seen);
-    enum Msg {
-        Scan(usize, Result<DirScan, Error>),
-        Drained,
-    }
-    let (done_tx, done_rx) = mpsc::channel::<Msg>();
-
-    let failed = || Error::UnsupportedCapability("directory listing worker failed");
-    let io = crate::fsx::current_io_scope();
-    std::thread::scope(|scope| -> Result<(), Error> {
-        let mut workers = Vec::with_capacity(lanes);
-        for _ in 0..lanes {
-            let io = io.clone();
-            let done_tx = done_tx.clone();
-            let queue = &queue;
-            let cond = &cond;
-            let matched = &matched;
-            let scan_listing = &scan_listing;
-            let in_flight = &in_flight;
-            let atomic_seen = &atomic_seen;
-            workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                let _guard = crate::fsx::enter_io_scope(io);
-                loop {
-                    let job = {
-                        let mut q = queue
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        loop {
-                            if let Some(job) = q.items.pop_front() {
-                                break Some(job);
-                            }
-                            if q.closed {
-                                break None;
-                            }
-                            q = cond
-                                .wait(q)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
-                    };
-                    let Some((parent, dir_path, child_idx)) = job else {
-                        break;
-                    };
-                    let leaf = dir_path.rsplit(|&b| b == b'/').next().unwrap_or_default();
-                    let res = parent.sub(leaf).and_then(|held| {
-                        let listing = held.read_dir_types(b"")?;
-                        if nested(&held, &listing)? {
-                            return Ok(DirScan {
-                                held,
-                                nested: true,
-                                meta_files: Vec::new(),
-                                remaining: Vec::new(),
-                                skipped_tracked: 0,
-                            });
-                        }
-                        scan_listing(&held, &dir_path, listing, matched)
-                    });
-                    // Fast leaf completion: a tracked leaf directory with no
-                    // untracked children, no subdirectories, no `.git`, and no
-                    // ignore/attribute metadata completes directly on the worker
-                    // without waking the coordinator or sending its fd across threads.
-                    if let Ok(scan) = &res
-                        && !scan.nested
-                        && scan.remaining.is_empty()
-                        && scan.meta_files.is_empty()
-                        && !has_indexed_attrs
-                    {
-                        let total = atomic_seen.fetch_add(scan.skipped_tracked, Ordering::Relaxed)
-                            + scan.skipped_tracked;
-                        if total <= MAX_WALK_ENTRIES {
-                            if in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                let _ = done_tx.send(Msg::Drained);
-                            }
-                            continue;
-                        }
-                    }
-                    if done_tx.send(Msg::Scan(child_idx, res)).is_err() {
-                        break;
-                    }
-                }
-            })?);
-        }
-        drop(done_tx);
-
-        let mut error: Option<Error> = None;
-        let mut batch = Vec::new();
-        while in_flight.load(Ordering::Acquire) > 0 {
-            let Ok(msg) = done_rx.recv() else {
-                error = Some(failed());
-                break;
-            };
-            let (child_idx, res) = match msg {
-                Msg::Drained => break,
-                Msg::Scan(child_idx, res) => (child_idx, res),
-            };
-            if error.is_some() {
-                in_flight.fetch_sub(1, Ordering::AcqRel);
-                continue;
-            }
-            let scan = match res {
-                Ok(scan) => scan,
-                Err(e) => {
-                    error = Some(e);
-                    let mut q = queue
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    q.items.clear();
-                    q.closed = true;
-                    cond.notify_all();
-                    break;
-                }
-            };
-            if scan.nested {
-                entries[child_idx].nested = true;
-                if in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    break;
-                }
-                continue;
-            }
-            let total_seen = atomic_seen.fetch_add(scan.skipped_tracked, Ordering::Relaxed)
-                + scan.skipped_tracked;
-            if total_seen > MAX_WALK_ENTRIES {
-                error = Some(Error::UnsupportedCapability(
-                    "worktree inspection entry limit",
-                ));
-                let mut q = queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                q.items.clear();
-                q.closed = true;
-                cond.notify_all();
-                break;
-            }
-            let dir_path = entries[child_idx].path.clone();
-            if let Err(e) = worktree.read_listed(&scan.held, &dir_path, &scan.meta_files) {
-                error = Some(e);
-                let mut q = queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                q.items.clear();
-                q.closed = true;
-                cond.notify_all();
-                break;
-            }
-            batch.clear();
-            let mut added_entries = 0usize;
-            for (name, kind) in scan.remaining {
-                added_entries += 1;
-                if total_seen + added_entries > MAX_WALK_ENTRIES {
-                    error = Some(Error::UnsupportedCapability(
-                        "worktree inspection entry limit",
-                    ));
-                    break;
-                }
-                let child = join(&dir_path, &name);
-                if kind == Kind::Dir {
-                    match worktree.ignored_child(&child, true) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(e) => {
-                            error = Some(e);
-                            break;
-                        }
-                    }
-                    let idx = entries.len();
-                    entries.push(WalkEntry {
-                        path: child.clone(),
-                        parent: Some(child_idx),
-                        kind,
-                        nested: false,
-                    });
-                    batch.push((scan.held.clone(), child, idx));
-                } else {
-                    entries.push(WalkEntry {
-                        path: child,
-                        parent: Some(child_idx),
-                        kind,
-                        nested: false,
-                    });
-                }
-            }
-            if added_entries > 0 {
-                atomic_seen.fetch_add(added_entries, Ordering::Relaxed);
-            }
-            if error.is_some() {
-                let mut q = queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                q.items.clear();
-                q.closed = true;
-                cond.notify_all();
-                break;
-            }
-            if !batch.is_empty() {
-                let added_jobs = batch.len();
-                in_flight.fetch_add(added_jobs, Ordering::AcqRel);
-                let mut q = queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                q.items.extend(batch.drain(..));
-                if added_jobs == 1 {
-                    cond.notify_one();
-                } else {
-                    cond.notify_all();
-                }
-            }
-            if in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-                break;
-            }
-        }
-        {
-            let mut q = queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.closed = true;
-            cond.notify_all();
-        }
-        for w in workers {
-            let _ = w.join();
-        }
-        if let Some(e) = error {
-            return Err(e);
         }
         Ok(())
-    })?;
-
-    checks.seed_prefetched_states(&matched, root);
+    };
+    admit(root_scan, b"", None, &rules, 0, &mut prefix, &mut jobs)?;
+    let visit =
+        |job: Job, base: usize, batch: &mut Batch, jobs: &mut Vec<Job>| -> Result<(), Error> {
+            let Job {
+                parent,
+                path,
+                idx,
+                rules,
+                ..
+            } = job;
+            let leaf = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+            let held = match parent {
+                Some(dir) => dir.sub(leaf)?,
+                None => root.sub(&path)?,
+            };
+            let listing = held.read_dir_types(b"")?;
+            if nested(&held, &listing)? {
+                batch.nested.push(idx);
+                return Ok(());
+            }
+            let scan = scan_listing(&held, &path, listing)?;
+            admit(scan, &path, Some(idx), &rules, base, batch, jobs)
+        };
+    let lanes = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(index.len().div_ceil(512).clamp(2, 8));
+    // Split unusually heavy roots (e.g. drivers/) before freezing the
+    // frontier. Bound retained handles even for a very deep single branch.
+    if lanes > 1 {
+        for _ in 0..16 {
+            let Some((i, largest)) = jobs.iter().enumerate().max_by_key(|(_, j)| j.weight) else {
+                break;
+            };
+            if largest.weight <= index.len().div_ceil(lanes).max(256) && jobs.len() != 1 {
+                break;
+            }
+            visit(jobs.swap_remove(i), 0, &mut prefix, &mut jobs)?;
+        }
+        jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.weight));
+    }
+    let base = prefix.entries.len();
+    let next = AtomicUsize::new(0);
+    let run = || -> Result<Batch, Error> {
+        let mut batch = Batch::default();
+        let mut stack = Vec::new();
+        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            stack.push(job.clone());
+            while let Some(job) = stack.pop() {
+                visit(job, base, &mut batch, &mut stack)?;
+            }
+        }
+        Ok(batch)
+    };
+    let workers = lanes.min(jobs.len());
+    if workers > 1 && !recorded_parallel && status {
+        record_parallel_stat_batch();
+    }
+    let io = crate::fsx::current_io_scope();
+    let parts =
+        std::thread::scope(|scope| -> Result<Vec<Batch>, Error> {
+            let mut handles = Vec::new();
+            for _ in 1..workers {
+                let io = io.clone();
+                let run = &run;
+                handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    run()
+                })?);
+            }
+            let mut out = vec![run()?];
+            for h in handles {
+                out.push(h.join().map_err(|_| {
+                    Error::UnsupportedCapability("directory listing worker failed")
+                })??);
+            }
+            Ok(out)
+        })?;
+    // Each worker numbers descendants after the immutable prefix. Relocate
+    // only local links, preserving the parent-before-child walk contract.
+    let mut entries =
+        Vec::with_capacity(base + parts.iter().map(|p| p.entries.len()).sum::<usize>());
+    for mut part in std::iter::once(prefix).chain(parts) {
+        bump_status_perf(|c| c.single_pass_directories += part.directories);
+        let offset = entries.len().saturating_sub(base);
+        let relocate = |idx: usize| if idx < base { idx } else { idx + offset };
+        for entry in &mut part.entries {
+            entry.parent = entry.parent.map(relocate);
+        }
+        entries.append(&mut part.entries);
+        for idx in part.nested {
+            entries[relocate(idx)].nested = true;
+        }
+        if let Some(reader) = &mut worktree {
+            for meta in part.metadata {
+                reader.record_walked(
+                    &entries[relocate(meta.idx)].path,
+                    meta.ignore,
+                    meta.attributes,
+                )?;
+            }
+        }
+    }
+    bump_status_perf(|c| c.single_pass_jobs += jobs.len());
     Ok((entries, sp))
 }
 

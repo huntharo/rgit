@@ -711,6 +711,7 @@ impl<'a> Bitmap<'a> {
         let mut deferred = Vec::new();
         let mut read = ReadSession::new(db);
         let mut reach = Bits::new(objects);
+        let mut first_tag = true;
         while let Some(root) = pending_roots.pop() {
             let Some(row) = find_row(root)? else {
                 return Ok(false);
@@ -724,6 +725,12 @@ impl<'a> Bitmap<'a> {
                 continue;
             }
             if self.types[3].has(position) {
+                if first_tag && roots.len() >= 64 {
+                    // Annotated tags require authenticated bodies, so
+                    // expect a name, offset and CRC probe for each.
+                    read.prepare_tag_reads(roots.len().min(self.types[3].count()))?;
+                    first_tag = false;
+                }
                 let object = read.read(root)?;
                 if object.kind != ObjectKind::Tag {
                     return Err(Error::Malformed("bitmap tag type"));
@@ -801,7 +808,13 @@ impl<'a> Bitmap<'a> {
     ) -> Result<Option<Answer>, Error> {
         let mut included = Bits::new(layout.ids.len());
         let mut excluded = Bits::new(layout.ids.len());
-        let omit_blobs = matches!(query, Query::Pack { omit_blobs: true });
+        let omit_blobs = matches!(
+            query,
+            Query::Pack {
+                omit_blobs: true,
+                ..
+            }
+        );
         if !(self.add_roots(db, positive, layout, &mut included, omit_blobs)?
             && self.add_roots(db, negative, layout, &mut excluded, false)?)
         {
@@ -813,12 +826,36 @@ impl<'a> Bitmap<'a> {
             )?)));
         }
         included.and_not(&excluded);
-        Ok(Some(match query {
+        Ok(Some(self.project(layout, included, query)))
+    }
+
+    fn project(&self, layout: &Layout, mut included: Bits, query: Query) -> Answer {
+        match query {
             Query::Count { commits_only } => {
                 if commits_only {
                     included.and(&self.types[0]);
                 }
                 Answer::Count(included.count())
+            }
+            Query::Pack { .. } if included.count() * 8 >= layout.ids.len() => {
+                // The multi-pack planner needs a sorted set, and a single
+                // pack can merge this selection with its sorted index.
+                let mut objects = Vec::with_capacity(included.count());
+                for (&id, &pos) in layout.ids.iter().zip(&self.inverse) {
+                    if included.has(pos) {
+                        let kind = if self.types[0].has(pos) {
+                            ObjectKind::Commit
+                        } else if self.types[1].has(pos) {
+                            ObjectKind::Tree
+                        } else if self.types[2].has(pos) {
+                            ObjectKind::Blob
+                        } else {
+                            ObjectKind::Tag
+                        };
+                        objects.push((kind, id));
+                    }
+                }
+                Answer::Objects(objects)
             }
             Query::List | Query::Pack { .. } | Query::Transfer => {
                 let mut objects = Vec::with_capacity(included.count());
@@ -838,7 +875,7 @@ impl<'a> Bitmap<'a> {
                 }
                 Answer::Objects(objects)
             }
-        }))
+        }
     }
 
     /// Revision-mode pack-objects excludes the trees of boundary parents,
@@ -932,15 +969,21 @@ fn pack_links(oid: Oid, object: &super::odb::Object) -> Result<Vec<(Oid, ObjectK
 /// What a bitmap query computes over the included minus excluded closure.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Query {
-    Count { commits_only: bool },
+    Count {
+        commits_only: bool,
+    },
     List,
-    Pack { omit_blobs: bool },
+    Pack {
+        omit_blobs: bool,
+        reuse_offsets: Option<bool>,
+    },
     Transfer,
 }
 
 #[derive(Debug)]
 pub(crate) enum Answer {
     Count(usize),
+    Chunks(usize, Vec<Vec<u8>>),
     Objects(Vec<(ObjectKind, Oid)>),
 }
 
@@ -1134,7 +1177,7 @@ impl BitmapFiles {
         }
         let pack = objects.sub(b"pack")?;
         let mut names = pack
-            .read_dir(b"")?
+            .read_dir_types(b"")?
             .into_iter()
             .filter_map(|(name, _)| name.ends_with(b".bitmap").then_some(name))
             .collect::<Vec<_>>();
@@ -1183,11 +1226,14 @@ impl BitmapFiles {
                             indexed &= pack.lstat(index)?.is_some();
                         }
                     }
-                    if indexed && matches!(query, Query::Pack { .. } | Query::Transfer) {
-                        // Check MIDX positions against the physical indexes before
-                        // using them to select data for a new pack.
-                        ReadSession::new(db).validate_bitmap_inventory(&midx, &order)?;
-                    }
+                    let disjoint =
+                        if indexed && matches!(query, Query::Pack { .. } | Query::Transfer) {
+                            // Check MIDX positions against the physical indexes before
+                            // using them to select data for a new pack.
+                            ReadSession::new(db).validate_bitmap_inventory(&midx, &order)?
+                        } else {
+                            None
+                        };
                     // The first root examined by add_roots may be loose.
                     // On a miss, avoid expanding the MIDX into a second
                     // array of every OID. All structural checks ran above.
@@ -1197,7 +1243,36 @@ impl BitmapFiles {
                             None => true,
                         }
                     {
+                        // A full positive closure over validated, disjoint packs
+                        // proves exact membership without a second catalog or
+                        // a pair of per-object sets. Still verify every record.
                         let answer = match query {
+                            Query::Pack {
+                                omit_blobs: false,
+                                reuse_offsets: Some(offsets),
+                            } if negative.is_empty() && disjoint.is_some() => {
+                                let mut included = Bits::new(order.len());
+                                if !bitmap.add_roots_with(
+                                    db,
+                                    positive,
+                                    order.len(),
+                                    |oid| midx.find_row(oid),
+                                    &mut included,
+                                    false,
+                                )? {
+                                    None
+                                } else if included.count() == order.len()
+                                    && let Some(packs) = disjoint
+                                    && let Some(chunks) = packs.complete_chunks(db, offsets)?
+                                {
+                                    return Ok(Some(Answer::Chunks(order.len(), chunks)));
+                                } else {
+                                    // Partial closure or ineligible pack layout. Keep the
+                                    // selected bits, including authenticated tag roots.
+                                    let layout = midx.layout_for_order(kind, order)?;
+                                    Some(bitmap.project(&layout, included, query))
+                                }
+                            }
                             Query::Count { commits_only } => bitmap.answer_count(
                                 db,
                                 order.len(),
@@ -1319,6 +1394,65 @@ mod tests {
         git(temp.path(), &["fast-import", "--quiet"], &stream)?;
         git(temp.path(), &["repack", "-adq"], "")?;
         Ok(temp)
+    }
+
+    #[test]
+    fn disjoint_reuse_fallback_walks_bitmap_and_tags_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = wide_history(350)?;
+        let root = temp.path();
+        for i in 0..8 {
+            git(
+                root,
+                &[
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.org",
+                    "tag",
+                    "-a",
+                    &format!("t{i}"),
+                    "-m",
+                    "tag",
+                ],
+                "",
+            )?;
+        }
+        git(root, &["repack", "-qd", "--window=0"], "")?;
+        git(root, &["multi-pack-index", "write", "--bitmap"], "")?;
+        let shared = Anchor::open(&root.join(".git"), crate::fsx::Root::CommonDir)?;
+        let db = ObjectDatabase::open(&shared, HashKind::Sha1)?;
+        let tips = git(root, &["for-each-ref", "--format=%(objectname)"], "")?;
+        let roots = tips
+            .lines()
+            .map(|line| crate::ObjectId::from_hex(line.as_bytes()).map(|id| id.oid()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let run = |reuse_offsets| -> Result<_, Box<dyn std::error::Error>> {
+            BITMAP_WORDS.set(0);
+            crate::store::reset_hotpath_counters();
+            let selected = objects(
+                &shared.sub(b"objects")?,
+                &db,
+                HashKind::Sha1,
+                &roots,
+                &[],
+                Query::Pack {
+                    omit_blobs: false,
+                    reuse_offsets,
+                },
+            )?
+            .ok_or("expected projected objects")?;
+            Ok((
+                selected,
+                BITMAP_WORDS.get(),
+                crate::store::hotpath_counters().pack_record_reads,
+            ))
+        };
+        let expected = run(None)?;
+        assert!(expected.0.len() > 4096 && expected.1 > 0);
+        assert_eq!(expected.2, 8);
+        assert_eq!(run(Some(true))?, expected);
+        Ok(())
     }
 
     #[test]

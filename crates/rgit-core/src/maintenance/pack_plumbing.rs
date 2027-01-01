@@ -127,7 +127,30 @@ struct PackRoots {
 /// listing position, which puts the newest version of a path first.
 type PathGroups = BTreeMap<Oid, (u32, u32)>;
 
+fn emit_chunks(
+    mut stream: PackStream<impl Write>,
+    chunks: Vec<Vec<u8>>,
+    records_end: u64,
+) -> Result<Option<EncodedPack>, Error> {
+    let mut end = 12u64;
+    for chunk in chunks {
+        end = end
+            .checked_add(chunk.len() as u64)
+            .filter(|&n| n <= records_end)
+            .ok_or(store::Error::Limit("pack size"))?;
+        stream.write_all(&chunk)?;
+    }
+    Ok(Some(EncodedPack {
+        id: stream.finish()?.into(),
+        data: Vec::new(),
+        index: Vec::new(),
+        mtimes: None,
+        reverse: None,
+    }))
+}
+
 enum Selection {
+    Chunks(usize, Vec<Vec<u8>>),
     Ids(BTreeSet<Oid>, PathGroups),
     Indexed(Box<LocalPack>, Vec<u8>),
     SparseRange(PackRoots, Box<store::commit_graph::WalkGraph>),
@@ -800,6 +823,18 @@ impl Repository {
             .clone()
             .filter_map(|line| line.strip_prefix(b"^"))
             .peekable();
+        let can_join_packs = !build_index
+            && options.all
+            && options.filter.is_none()
+            && !options.incremental
+            && !options.stdin_packs
+            && !options.cruft
+            && !options.no_reuse_delta
+            && !options.no_reuse_object
+            && !options.delta_islands
+            && !options.thin
+            && options.window.is_none()
+            && options.depth.is_none();
         let mut groups = PathGroups::new();
         let (mut ids, cruft_mtimes): (BTreeSet<Oid>, Option<BTreeMap<Oid, u32>>) = if options
             .stdin_packs
@@ -813,7 +848,20 @@ impl Repository {
             )?
         } else if options.revisions || options.all {
             let revisions = lines.map(BStr::new).collect::<Vec<_>>();
-            match self.pack_revision_ids(&revisions, &options)? {
+            match self.pack_revision_ids(&revisions, &options, can_join_packs)? {
+                Selection::Chunks(count, chunks) => {
+                    if count > MAX_PACK_OBJECTS {
+                        return Err(store::Error::Limit("pack object count").into());
+                    }
+                    if count == 0 && non_empty {
+                        return Ok(None);
+                    }
+                    return emit_chunks(
+                        PackStream::start(output, self.object_hash(), count)?,
+                        chunks,
+                        records_end,
+                    );
+                }
                 Selection::Ids(ids, listed) => {
                     groups = listed;
                     (ids, None)
@@ -827,7 +875,21 @@ impl Repository {
                         Some(value) => value,
                         None => write_rev_index_configured(Some(self))?,
                     };
-                    let stream = PackStream::start(output, self.object_hash(), count)?;
+                    let mut stream = PackStream::start(output, self.object_hash(), count)?;
+                    if !build_index
+                        && !options.delta_base_offset
+                        && options.depth.is_none()
+                        && options.window.is_none()
+                        && pack.stream_snapshot(&selected, &mut stream, records_end)?
+                    {
+                        return Ok(Some(EncodedPack {
+                            id: stream.finish()?.into(),
+                            data: Vec::new(),
+                            index: Vec::new(),
+                            mtimes: None,
+                            reverse: None,
+                        }));
+                    }
                     let mut writer =
                         PackWriter::new(stream, records_end).with_compression(compression);
                     if !options.delta_base_offset {
@@ -866,7 +928,9 @@ impl Repository {
                             groups = listed;
                             (ids, None)
                         }
-                        Selection::Indexed(..) | Selection::SparseRange(..) => {
+                        Selection::Chunks(..)
+                        | Selection::Indexed(..)
+                        | Selection::SparseRange(..) => {
                             return Err(store::Error::Malformed("unexpected pack selection").into());
                         }
                     }
@@ -925,36 +989,10 @@ impl Repository {
         // Stdout needs neither a new index nor per-object output positions.
         // Join whole verified packs only when every object appears once
         // and no option requires changing the delta plan.
-        if !build_index
-            && options.all
-            && options.filter.is_none()
-            && !options.incremental
-            && !options.stdin_packs
-            && !options.cruft
-            && !options.no_reuse_delta
-            && !options.no_reuse_object
-            && !options.delta_islands
-            && !options.thin
-            && options.window.is_none()
-            && options.depth.is_none()
+        if can_join_packs
             && let Some(chunks) = read.complete_pack_chunks(&ids, options.delta_base_offset)?
         {
-            let mut stream = stream;
-            let mut end = 12u64;
-            for chunk in chunks {
-                end = end
-                    .checked_add(chunk.len() as u64)
-                    .filter(|&n| n <= records_end)
-                    .ok_or(store::Error::Limit("pack size"))?;
-                stream.write_all(&chunk)?;
-            }
-            return Ok(Some(EncodedPack {
-                id: stream.finish()?.into(),
-                data: Vec::new(),
-                index: Vec::new(),
-                mtimes: None,
-                reverse: None,
-            }));
+            return emit_chunks(stream, chunks, records_end);
         }
         let mut writer = PackWriter::new(stream, records_end).with_compression(compression);
         if options.delta_islands {
@@ -1190,6 +1228,7 @@ impl Repository {
         &self,
         revisions: &[&BStr],
         options: &PackOptions,
+        can_join_packs: bool,
     ) -> Result<Selection, Error> {
         let omit_blobs = matches!(options.filter, Some(ObjectFilter::BlobNone));
         if (options.filter.is_none() || omit_blobs)
@@ -1197,20 +1236,78 @@ impl Repository {
             && let Some(roots) = self.pack_roots(revisions, options.all)?
         {
             let db = self.inner.object_database()?;
-            let bitmap = if !options.no_bitmap
-                && (!omit_blobs || roots.negative.is_empty())
-                && let Some(files) =
-                    store::bitmap::BitmapFiles::open(&self.common_anchor()?.sub(b"objects")?)?
-                && let Some(store::bitmap::Answer::Objects(objects)) = files.query(
-                    &db,
-                    self.object_hash(),
-                    &roots.positive,
-                    &roots.negative,
-                    store::bitmap::Query::Pack { omit_blobs },
-                )? {
-                Some(objects)
+            let can_index = !options.incremental
+                && !options.delta_islands
+                && !options.include_tag
+                && !options.thin
+                && !options.no_reuse_delta
+                && !options.no_reuse_object;
+            let files = if !options.no_bitmap && (!omit_blobs || roots.negative.is_empty()) {
+                store::bitmap::BitmapFiles::open(&self.common_anchor()?.sub(b"objects")?)?
             } else {
                 None
+            };
+            let hash = self.object_hash();
+            let has_bitmap = files.is_some();
+            let query = || {
+                let Some(files) = files else { return Ok(None) };
+                files.query(
+                    &db,
+                    hash,
+                    &roots.positive,
+                    &roots.negative,
+                    store::bitmap::Query::Pack {
+                        omit_blobs,
+                        reuse_offsets: (can_join_packs && !options.include_tag)
+                            .then_some(options.delta_base_offset),
+                    },
+                )
+            };
+            // A negative range may take the sparse graph walk instead.
+            // Otherwise the physical index, record headers and pack digest
+            // are independent of bitmap traversal. Join before selecting.
+            let single = if can_index && roots.negative.is_empty() {
+                db.single_pack(MAX_STREAM_PACK)?
+            } else {
+                None
+            };
+            let (answer, prepared) = if let Some((file, index)) = single {
+                let overlap = has_bitmap && index.len() >= 128 * 1024;
+                let open = || LocalPack::open_for_selection(file, index, hash);
+                if cfg!(unix)
+                    && overlap
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+                {
+                    let io = crate::fsx::current_io_scope();
+                    std::thread::scope(|scope| -> Result<_, Error> {
+                        let task = std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let _guard = crate::fsx::enter_io_scope(io);
+                            (
+                                open(),
+                                store::hotpath_counters(),
+                                store::odb::odb_perf_counters(),
+                            )
+                        })?;
+                        let result = query();
+                        let (pack, work, perf) = task
+                            .join()
+                            .map_err(|_| store::Error::Malformed("pack reader failed"))?;
+                        store::add_scan_work(&work);
+                        store::odb::add_scan_perf(&perf);
+                        Ok((result?, Some(pack?)))
+                    })?
+                } else {
+                    (query()?, Some(open()?))
+                }
+            } else {
+                (query()?, None)
+            };
+            let bitmap = match answer {
+                Some(store::bitmap::Answer::Chunks(count, chunks)) => {
+                    return Ok(Selection::Chunks(count, chunks));
+                }
+                Some(store::bitmap::Answer::Objects(objects)) => Some(objects),
+                _ => None,
             };
             // Only commit-graph ranks support pruning the negative walk.
             // Without them, use the complete pack index when available.
@@ -1231,15 +1328,14 @@ impl Repository {
             {
                 return Ok(Selection::SparseRange(roots, Box::new(graph)));
             }
-            if !options.incremental
-                && !options.delta_islands
-                && !options.include_tag
-                && !options.thin
-                && !options.no_reuse_delta
-                && !options.no_reuse_object
-                && let Some((file, index)) = db.single_pack(MAX_STREAM_PACK)?
-            {
-                let pack = Box::new(LocalPack::open(file, index, self.object_hash())?);
+            let prepared = if can_index && !roots.negative.is_empty() {
+                db.single_pack(MAX_STREAM_PACK)?
+                    .map(|(file, index)| LocalPack::open_for_selection(file, index, hash))
+                    .transpose()?
+            } else {
+                prepared
+            };
+            if let Some(pack) = prepared {
                 let selected = if let Some(objects) = bitmap {
                     pack.bitmap_selection(objects)?
                 } else {

@@ -68,6 +68,12 @@ fn daemon_framing_timeouts_and_unavailability_keep_status_and_diff_complete() ->
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
                         Err(error)
+                            if error.kind() == std::io::ErrorKind::Interrupted
+                                && Instant::now() < end =>
+                        {
+                            continue;
+                        }
+                        Err(error)
                             if error.kind() == std::io::ErrorKind::WouldBlock
                                 && Instant::now() < end =>
                         {
@@ -84,8 +90,12 @@ fn daemon_framing_timeouts_and_unavailability_keep_status_and_diff_complete() ->
                 if slow {
                     // Feed a complete prefix then hold the payload past the client's deadline.
                     stream.write_all(&reply[..4])?;
-                    let mut close = [0; 1];
-                    assert_eq!(stream.read(&mut close)?, 0);
+                    // read_exact retries interrupted reads. A single byte
+                    // would mean the client sent data instead of closing.
+                    assert!(matches!(
+                        stream.read_exact(&mut [0]),
+                        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof
+                    ));
                 } else {
                     stream.write_all(reply)?;
                 }

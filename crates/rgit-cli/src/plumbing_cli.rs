@@ -1659,16 +1659,6 @@ impl Batch<'_> {
     /// Print every stored object's formatted ID directly from `.idx`/MIDX OID
     /// tables and loose directories without opening or scanning `.pack` files.
     fn scan_all_ids(&mut self, ordered: bool, out: &mut impl Write) -> Result<()> {
-        const HEX_PAIR: [[u8; 2]; 256] = {
-            const H: &[u8; 16] = b"0123456789abcdef";
-            let mut table = [[0u8; 2]; 256];
-            let mut i = 0;
-            while i < 256 {
-                table[i] = [H[i >> 4], H[i & 15]];
-                i += 1;
-            }
-            table
-        };
         const BLOCK: usize = 256 * 1024;
         let pieces = &self.pieces;
         let delimiter = self.delimiter;
@@ -1683,22 +1673,36 @@ impl Batch<'_> {
                 _ => false,
             });
         let mut block = Vec::with_capacity(BLOCK + 256);
-        let push_hex = |block: &mut Vec<u8>, id: ObjectId| {
-            let mut hex = [0u8; 64];
-            let bytes = id.as_bytes();
-            for (pair, &byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
-                *pair = HEX_PAIR[usize::from(byte)];
-            }
-            block.extend_from_slice(&hex[..bytes.len() * 2]);
-        };
+        if ordered && plain_name_only {
+            let width = self.repo.object_hash().byte_len();
+            let scanned = self.repo.scan_sorted_object_id_blocks(&mut |names| {
+                for name in names.chunks_exact(width) {
+                    let start = block.len();
+                    block.resize(start + width * 2 + 1, delimiter);
+                    for (pair, &byte) in block[start..].as_chunks_mut::<2>().0.iter_mut().zip(name)
+                    {
+                        *pair = BATCH_HEX_PAIR[usize::from(byte)];
+                    }
+                    if block.len() >= BLOCK {
+                        out.write_all(&block)?;
+                        block.clear();
+                    }
+                }
+                Ok(())
+            });
+            let written = out.write_all(&block);
+            scanned?;
+            written?;
+            return Ok(());
+        }
         let scanned = self.repo.scan_object_ids(ordered, &mut |id| {
             if plain_name_only {
-                push_hex(&mut block, id);
+                push_batch_hex(&mut block, id);
             } else {
                 for piece in pieces {
                     match piece {
                         BatchPiece::Text(text) => block.extend_from_slice(text),
-                        BatchPiece::Name => push_hex(&mut block, id),
+                        BatchPiece::Name => push_batch_hex(&mut block, id),
                         BatchPiece::Rest => {}
                         BatchPiece::Kind | BatchPiece::Size | BatchPiece::DiskSize => {}
                     }
@@ -1721,24 +1725,10 @@ impl Batch<'_> {
     /// object directory, without reading a payload. Returns `false`, having
     /// printed nothing, when the storage layout needs per-object lookups.
     fn scan_all(&mut self, ordered: bool, out: &mut impl Write) -> Result<bool> {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         // Standard output flushes at every newline. Hand it whole blocks.
         const BLOCK: usize = 64 * 1024;
         let (pieces, selection, delimiter) = (&self.pieces, &self.selection, self.delimiter);
         let mut block = Vec::with_capacity(BLOCK + 256);
-        fn decimal(block: &mut Vec<u8>, mut value: u64) {
-            let mut digits = [0; 20];
-            let mut at = digits.len();
-            loop {
-                at -= 1;
-                digits[at] = b'0' + (value % 10) as u8;
-                value /= 10;
-                if value == 0 {
-                    break;
-                }
-            }
-            block.extend_from_slice(&digits[at..]);
-        }
         let scanned = self
             .repo
             .scan_object_headers(ordered, &mut |id, info, disk| {
@@ -1748,17 +1738,10 @@ impl Batch<'_> {
                 for piece in pieces {
                     match piece {
                         BatchPiece::Text(text) => block.extend_from_slice(text),
-                        BatchPiece::Name => {
-                            let mut hex = [0; 64];
-                            let bytes = id.as_bytes();
-                            for (pair, &byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
-                                *pair = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]];
-                            }
-                            block.extend_from_slice(&hex[..bytes.len() * 2]);
-                        }
+                        BatchPiece::Name => push_batch_hex(&mut block, id),
                         BatchPiece::Kind => block.extend_from_slice(info.kind.as_str().as_bytes()),
-                        BatchPiece::Size => decimal(&mut block, info.size),
-                        BatchPiece::DiskSize => decimal(&mut block, disk),
+                        BatchPiece::Size => push_batch_decimal(&mut block, info.size),
+                        BatchPiece::DiskSize => push_batch_decimal(&mut block, disk),
                         // Enumerated objects carry no request text.
                         BatchPiece::Rest => {}
                     }

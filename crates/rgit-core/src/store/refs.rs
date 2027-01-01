@@ -177,7 +177,7 @@ impl Repository {
         skip: impl Fn(&[u8]) -> bool,
         project: impl Fn(Reference, Option<Vec<u8>>) -> T,
     ) -> Result<Vec<T>, Error> {
-        let refs = RefView::open(self)?;
+        let refs = RefView::open_inner(self, None, None, true)?;
         refs.enumerate_targets(select, skip, project)
     }
 
@@ -847,6 +847,15 @@ impl<'a> RefView<'a> {
         prefixes: Option<Vec<Vec<u8>>>,
         limit: Option<usize>,
     ) -> Result<Self, Error> {
+        Self::open_inner(repo, prefixes, limit, false)
+    }
+
+    fn open_inner(
+        repo: &'a Repository,
+        prefixes: Option<Vec<Vec<u8>>>,
+        limit: Option<usize>,
+        stream: bool,
+    ) -> Result<Self, Error> {
         let kind = repo.format().hash;
         // Drop repeats and names already covered by a shorter prefix.
         let prefixes = prefixes.map(|mut prefixes| {
@@ -869,7 +878,9 @@ impl<'a> RefView<'a> {
                 }),
                 prefixes,
             };
-            view.table_rows()?;
+            if !stream {
+                view.table_rows()?;
+            }
             return Ok(view);
         }
         let packed_meta = repo.shared().lstat(b"packed-refs")?;
@@ -1204,7 +1215,7 @@ impl<'a> RefView<'a> {
         project: impl Fn(Reference, Option<Vec<u8>>) -> T,
     ) -> Result<Vec<T>, Error> {
         let mut result = Vec::with_capacity(self.estimated_len());
-        self.names(false, None, |name, known| {
+        let mut append = |name: Cow<'_, [u8]>, known: Option<PackedRef>| {
             if !select(&name) {
                 return Ok(());
             }
@@ -1227,7 +1238,38 @@ impl<'a> RefView<'a> {
                 symbolic,
             ));
             Ok(())
-        })?;
+        };
+        if let Some(table) = &self.table
+            && table.rows.get().is_none()
+            && self.prefixes.is_none()
+            && self.limit.is_none()
+        {
+            let mut plain = false;
+            if table
+                .tables
+                .visit_single_common(table_error, |name, shared, value| {
+                    plain = packed::plain_after_shared(name, if plain { shared } else { 0 });
+                    if !plain {
+                        validate_stored_name(name)?;
+                    }
+                    let known = match value {
+                        Found::Direct(oid, peeled) => Some(PackedRef { oid, peeled }),
+                        Found::Symbolic(target) => {
+                            validate_name(&target)?;
+                            None
+                        }
+                        Found::Deletion => return Ok(()),
+                    };
+                    if name.starts_with(b"refs/") {
+                        append(Cow::Borrowed(name), known)?;
+                    }
+                    Ok::<_, Error>(())
+                })?
+            {
+                return Ok(result);
+            }
+        }
+        self.names(false, None, append)?;
         Ok(result)
     }
 

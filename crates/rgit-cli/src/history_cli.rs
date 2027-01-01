@@ -326,6 +326,9 @@ impl WalkArgs {
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[group(skip)]
 pub struct RevList {
+    // Revision listing never performs rename detection.
+    #[arg(long)]
+    no_renames: bool,
     #[command(flatten)]
     existing: Box<query_cli::RevList>,
     #[command(flatten)]
@@ -373,6 +376,10 @@ impl RevList {
             if let Some(n) = s
                 .strip_prefix("--max-count=")
                 .or_else(|| s.strip_prefix("-n"))
+                .or_else(|| {
+                    s.strip_prefix('-')
+                        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                })
                 && !n.is_empty()
             {
                 args.existing.traversal.limits.max_count = Some(n.parse().ok()?);
@@ -413,6 +420,15 @@ impl RevList {
                 continue;
             }
             match s {
+                "--no-renames" if !args.no_renames => args.no_renames = true,
+                "--no-abbrev" => {
+                    use clap::FromArgMatches;
+                    let matches =
+                        query_cli::ListOutput::augment_args(crate::ClapCommand::new("rev-list"))
+                            .try_get_matches_from(["rev-list", s])
+                            .ok()?;
+                    args.output = query_cli::ListOutput::from_arg_matches(&matches).ok()?;
+                }
                 "-n" | "--max-count" => {
                     let val = iter.next()?.to_str()?;
                     args.existing.traversal.limits.max_count = Some(val.parse().ok()?);

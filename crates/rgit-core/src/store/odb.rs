@@ -103,6 +103,10 @@ const LOOSE_SHARD_BLOOM_MAX_ENTRIES: usize = 8_192;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OdbPerfCounters {
+    pub parallel_header_chunks: usize,
+    pub direct_header_bytes: usize,
+    pub point_index_bytes: usize,
+    pub point_resident_bytes: usize,
     pub pack_file_reads: usize,
     pub pack_window_bytes: usize,
     pub pack_window_fills: usize,
@@ -124,6 +128,10 @@ pub struct OdbPerfCounters {
 std::thread_local! {
     static ODB_PERF_COUNTERS: std::cell::Cell<OdbPerfCounters> =
         const { std::cell::Cell::new(OdbPerfCounters {
+            parallel_header_chunks: 0,
+            direct_header_bytes: 0,
+            point_index_bytes: 0,
+            point_resident_bytes: 0,
             pack_file_reads: 0,
             pack_window_bytes: 0,
             pack_window_fills: 0,
@@ -152,6 +160,12 @@ pub fn odb_perf_counters() -> OdbPerfCounters {
     ODB_PERF_COUNTERS.get()
 }
 
+pub(super) fn count_bytes(update: impl FnOnce(&mut OdbPerfCounters)) {
+    let mut perf = odb_perf_counters();
+    update(&mut perf);
+    ODB_PERF_COUNTERS.set(perf);
+}
+
 pub(super) fn bump_pack_file_read() {
     ODB_PERF_COUNTERS.with(|c| {
         let mut v = c.get();
@@ -170,9 +184,13 @@ pub(super) fn bump_pack_window_fill(bytes: usize) {
 }
 
 /// Add a scan worker's thread-local counts to the calling thread's.
-fn add_scan_perf(counters: &OdbPerfCounters) {
+pub(crate) fn add_scan_perf(counters: &OdbPerfCounters) {
     // Name every field, so that a new counter cannot be left out.
     let &OdbPerfCounters {
+        parallel_header_chunks,
+        direct_header_bytes,
+        point_index_bytes,
+        point_resident_bytes,
         pack_file_reads,
         pack_window_bytes,
         pack_window_fills,
@@ -190,6 +208,10 @@ fn add_scan_perf(counters: &OdbPerfCounters) {
         pack_index_rows,
     } = counters;
     let mut total = odb_perf_counters();
+    total.parallel_header_chunks += parallel_header_chunks;
+    total.direct_header_bytes += direct_header_bytes;
+    total.point_index_bytes += point_index_bytes;
+    total.point_resident_bytes += point_resident_bytes;
     total.pack_file_reads += pack_file_reads;
     total.pack_window_bytes += pack_window_bytes;
     total.pack_window_fills += pack_window_fills;
@@ -673,8 +695,7 @@ impl ObjectDatabase {
         Ok(true)
     }
 
-    // Restrict concurrent metadata readers to small numbers of packs.
-    // Avoid replicating a full MIDX, a chain, or large in-memory indexes.
+    // Keep speculative header batches local to simple pack layouts.
     pub(crate) fn parallel_headers(&self) -> bool {
         if self.promisor.is_some() || !self.alternates.is_empty() {
             return false;
@@ -2657,6 +2678,23 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         })
     }
 
+    pub(super) fn prepare_tag_reads(&mut self, tags: usize) -> Result<(), Error> {
+        if tags < 64 {
+            return Ok(());
+        }
+        self.with_points(|_, catalog| {
+            if let Some(catalog) = catalog
+                && let [slot] = &mut catalog.slots[..]
+                && let Some(point) = slot.point.as_mut()
+            {
+                let mut budget = 2 * 1024 * 1024;
+                point.allow_resident(&mut budget);
+                point.promote_if_beneficial(tags.saturating_mul(3))?;
+            }
+            Ok(())
+        })
+    }
+
     fn with_points<T>(
         &mut self,
         read: impl FnMut(&ObjectDatabase, Option<&mut Catalog>) -> Result<T, CatalogError>,
@@ -3687,7 +3725,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         &self,
         midx: &Midx,
         order: &[usize],
-    ) -> Result<(), Error> {
+    ) -> Result<Option<DisjointPacks>, Error> {
         let db = self.db.borrow();
         if let [name] = midx.pack_names()
             && let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)?
@@ -3700,7 +3738,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if index.pack_hash() != idx_oid(name, db.kind)? {
                 return Err(Error::Checksum("pack index name"));
             }
-            return midx.validate_single_index(index);
+            midx.validate_single_index(index)?;
+            return Ok(None);
         }
         if midx.pack_names().len() > 1
             && let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)?
@@ -3723,10 +3762,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
             if indexes.iter().map(|idx| idx.object_count()).sum::<usize>() == midx.object_count() {
                 let indexes: Vec<_> = indexes.iter().map(AsRef::as_ref).collect();
-                return midx.validate_disjoint(db.kind, &indexes);
+                midx.validate_disjoint(db.kind, &indexes)?;
+                return Ok(Some(DisjointPacks(catalog)));
             }
         }
-        midx.validate_inventory(db.kind, &self.physical_pack_inventory(false)?)
+        midx.validate_inventory(db.kind, &self.physical_pack_inventory(false)?)?;
+        Ok(None)
     }
 
     pub(crate) fn physical_pack_inventory(&self, verify: bool) -> Result<PackInventory, Error> {
@@ -5634,6 +5675,29 @@ fn open_pack_budget() -> usize {
     (crate::fsx::descriptor_limit() / 8).clamp(1, PACK_LIMIT)
 }
 
+/// Every MIDX name and offset matches these physical indexes exactly once.
+pub(super) struct DisjointPacks(Catalog);
+
+impl DisjointPacks {
+    pub(super) fn complete_chunks(
+        mut self,
+        db: &ObjectDatabase,
+        offsets: bool,
+    ) -> Result<Option<Vec<Vec<u8>>>, Error> {
+        if !db.replacements.is_empty()
+            || !db.alternates.is_empty()
+            || ReadSession::new(db).shards().0 != [0; 4]
+        {
+            return Ok(None);
+        }
+        ReadSession::<&ObjectDatabase>::pack_batches(
+            &mut self.0,
+            pack_batches::Batch::Disjoint { offsets },
+        )
+        .map_err(Error::from)
+    }
+}
+
 struct Catalog {
     open_limit: usize,
     recent: std::collections::VecDeque<usize>,
@@ -5854,7 +5918,7 @@ impl Catalog {
             return Err(Error::Malformed("duplicate multi-pack-index pack"));
         }
         let mut on_disk = BTreeMap::new();
-        for (name, kind) in pack_dir.read_dir(b"")? {
+        for (name, kind) in pack_dir.read_dir_types(b"")? {
             // A temporary index is a physical index only when MIDX publishes
             // its exact name. Ignore unrelated orphan repack temporary files.
             if valid_idx(&name, hash) || referenced.contains(&name) {

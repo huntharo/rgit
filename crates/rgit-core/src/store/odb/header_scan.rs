@@ -134,6 +134,9 @@ impl Recent {
     /// The position of the record at `offset` among those before `order`,
     /// or `None` when it is older than the window.
     fn find(&self, order: usize, offset: u64) -> Option<usize> {
+        if order > 0 && self.offsets[(order - 1) % Self::WINDOW] == offset {
+            return Some(order - 1);
+        }
         let (mut low, mut high) = (order.saturating_sub(Self::WINDOW), order);
         while low < high {
             let mid = low + (high - low) / 2;
@@ -245,13 +248,9 @@ fn scan_slot(
         pack.data_end()
     };
     let mut recent = Recent::new();
-    let mut stream = catalog.header_stream.take();
-    for order in 0..count {
+    let mut consume = |catalog: &mut Catalog, order: usize, record: pack::RecordHeader| {
         let offset = index.offset_at_order(order);
         let end = index.offset_at_order_end(order, data_end);
-        let record = catalog
-            .open_pack(slot)?
-            .scan_header(offset, end, &mut stream)?;
         let header = match record.kind {
             pack::Kind::Object(kind) => ResolvedHeader {
                 kind,
@@ -280,9 +279,7 @@ fn scan_slot(
                 } else {
                     // A base later in this pack, in another pack or loose.
                     // The point resolver handles each and bounds the chain.
-                    catalog.header_stream = stream.take();
                     catalog.resolve_header(db, slot, index.entry_at(order)?)?;
-                    stream = catalog.header_stream.take();
                     *catalog
                         .headers
                         .get(&(slot, offset))
@@ -292,10 +289,110 @@ fn scan_slot(
         };
         recent.push(order, offset);
         table.set(order, header)?;
-        resolved(order, header, end - offset)?;
+        resolved(order, header, end - offset)
+    };
+
+    #[cfg(unix)]
+    if count >= 131_072 && data_end >= 16 * 1024 * 1024 {
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        if workers > 1 {
+            let pack = catalog.open_pack(slot)?;
+            let readers = (0..workers)
+                .map(|_| pack.private_window_reader(256 * 1024, 2))
+                .collect::<Result<Vec<_>, _>>()?;
+            return parallel_records(index, data_end, readers, |order, record| {
+                consume(catalog, order, record)
+            });
+        }
+    }
+    let mut stream = catalog.header_stream.take();
+    for order in 0..count {
+        let offset = index.offset_at_order(order);
+        let end = index.offset_at_order_end(order, data_end);
+        let record = catalog
+            .open_pack(slot)?
+            .scan_header(offset, end, &mut stream)?;
+        consume(catalog, order, record)?;
     }
     catalog.header_stream = stream;
     Ok(())
+}
+
+// Only the independent prefix/zlib work runs ahead. Resolve dependencies,
+// check chain budgets and emit in physical order, including the valid prefix
+// of a chunk with a corrupt record. Each worker can queue just one chunk.
+#[cfg(unix)]
+fn parallel_records(
+    index: &Index,
+    data_end: u64,
+    readers: Vec<pack::Pack>,
+    mut consume: impl FnMut(usize, pack::RecordHeader) -> Result<(), CatalogError>,
+) -> Result<(), CatalogError> {
+    const CHUNK: usize = 4096;
+    let workers = readers.len();
+    let count = index.object_count();
+    let io = crate::fsx::current_io_scope();
+    std::thread::scope(|scope| {
+        let mut tasks = Vec::new();
+        let mut inputs = Vec::new();
+        for (lane, mut reader) in readers.into_iter().enumerate() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            inputs.push(rx);
+            let io = io.clone();
+            tasks.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        let mut stream = None;
+                        for start in (lane * CHUNK..count).step_by(workers * CHUNK) {
+                            let end = (start + CHUNK).min(count);
+                            let mut records = Vec::with_capacity(end - start);
+                            let mut error = None;
+                            for order in start..end {
+                                let offset = index.offset_at_order(order);
+                                let limit = index.offset_at_order_end(order, data_end);
+                                match reader.scan_header(offset, limit, &mut stream) {
+                                    Ok(record) => records.push(record),
+                                    Err(err) => {
+                                        error = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            let failed = error.is_some();
+                            if tx.send((records, error)).is_err() || failed {
+                                break;
+                            }
+                        }
+                        (crate::store::hotpath_counters(), super::odb_perf_counters())
+                    })
+                    .map_err(Error::from)?,
+            );
+        }
+        for (chunk, start) in (0..count).step_by(CHUNK).enumerate() {
+            let (records, error) = inputs[chunk % workers]
+                .recv()
+                .map_err(|_| Error::Malformed("header scan worker failed"))?;
+            super::count_bytes(|perf| perf.parallel_header_chunks += 1);
+            for (i, record) in records.into_iter().enumerate() {
+                consume(start + i, record)?;
+            }
+            if let Some(err) = error {
+                return Err(err.into());
+            }
+        }
+        for task in tasks {
+            let (work, perf) = task
+                .join()
+                .map_err(|_| Error::Malformed("header scan worker failed"))?;
+            crate::store::count_work(|w| {
+                w.pack_headers += work.pack_headers;
+                w.delta_header_bytes += work.delta_header_bytes;
+            });
+            super::add_scan_perf(&perf);
+        }
+        Ok(())
+    })
 }
 
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {

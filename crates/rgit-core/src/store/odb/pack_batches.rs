@@ -10,6 +10,9 @@ use std::collections::{BTreeSet, HashSet};
 #[derive(Clone, Copy)]
 pub(super) enum Batch<'a> {
     Bitmap(&'a bitmap::Inventory),
+    Disjoint {
+        offsets: bool,
+    },
     Reuse {
         ids: &'a BTreeSet<Oid>,
         offsets: bool,
@@ -43,7 +46,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         batch: Batch<'_>,
     ) -> Result<Option<Vec<Vec<u8>>>, CatalogError> {
         let count = catalog.slots.len();
-        if count < 2 || !cfg!(unix) {
+        if count < 2 || count > catalog.open_limit || !cfg!(unix) {
             return Ok(None);
         }
         let mut rows = 0;
@@ -64,11 +67,11 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 return Ok(None);
             }
             // Equality of counts alone cannot rule out duplicate copies.
-            let mut remaining: HashSet<_> =
-                ids.iter().copied().map(crate::ObjectId::from).collect();
+            let mut remaining: HashSet<&[u8]> = ids.iter().map(|id| id.as_bytes()).collect();
             for slot in 0..count {
-                for row in catalog.scan_index(slot)?.rows() {
-                    if !remaining.remove(&crate::ObjectId::from(row?.0)) {
+                let index = catalog.scan_index(slot)?;
+                for name in index.raw_oids().chunks_exact(catalog.hash.byte_len()) {
+                    if !remaining.remove(name) {
                         return Ok(None);
                     }
                 }
@@ -80,9 +83,6 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if bytes > 32 * 1024 * 1024 {
                 return Ok(None);
             }
-        }
-        for slot in 0..count {
-            catalog.open_pack(slot)?.verify()?;
         }
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8).min(count));
         let dir = &catalog.pack_dir;
@@ -101,11 +101,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                                         .index
                                         .clone()
                                         .ok_or(Error::Malformed("missing scan index"))?;
-                                    let reader = slot
+                                    let pack = slot
                                         .pack
-                                        .as_ref()
-                                        .ok_or(Error::Malformed("missing scan pack"))?
-                                        .scan_reader()?;
+                                        .as_mut()
+                                        .ok_or(Error::Malformed("missing scan pack"))?;
+                                    pack.verify()?;
+                                    let reader = pack.scan_reader()?;
                                     let mut local = Catalog::single_pack(dir, hash, index, reader);
                                     Self::scan_batch(&mut local, batch)
                                 })
@@ -150,7 +151,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             .collect::<Result<Vec<_>, _>>()?;
         let mut bases = local.delta_cache(0, &entries)?;
         let mut bytes = Vec::new();
-        let mut output = Vec::new();
+        let mut output = Vec::with_capacity(match batch {
+            Batch::Reuse { .. } | Batch::Disjoint { .. } => local.open_pack(0)?.len() as usize,
+            Batch::Bitmap(_) => 0,
+        });
         for entry in entries {
             bases.current_offset = entry.offset;
             let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
@@ -176,7 +180,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 Batch::Bitmap(cache) => {
                     let _ = cache.record(id, &checked.object);
                 }
-                Batch::Reuse { offsets, .. } => {
+                Batch::Reuse { offsets, .. } | Batch::Disjoint { offsets } => {
                     if checked.depth > usize::from(pack::write::MAX_DEPTH) {
                         return Ok(None);
                     }

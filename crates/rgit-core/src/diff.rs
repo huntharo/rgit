@@ -857,8 +857,8 @@ impl Repository {
                 })?
             };
             let (entries, baseline) = baseline?;
-            if payload || inspect_lines {
-                indexed_attributes.extend(
+            let collect_attributes = || {
+                Vec::from_iter(
                     (0..view.len())
                         .filter(|&pos| {
                             view.path(pos)
@@ -867,7 +867,10 @@ impl Repository {
                         })
                         .filter_map(|pos| view.get(pos))
                         .map(EntryRef::to_index_entry),
-                );
+                )
+            };
+            if !worktree_source && (payload || inspect_lines) {
+                indexed_attributes = collect_attributes();
             }
             if worktree_source {
                 old = entries;
@@ -876,6 +879,48 @@ impl Repository {
                 // ancestor from the root for every leaf directory dominated
                 // warm APFS diffs even when no tracked file was opened.
                 let ignorecase = self.config_bool("core.ignorecase")?.unwrap_or(false);
+                let from_index = matches!(source, IndexToWorktree);
+                let monitor = crate::fsmonitor::precise(self, &git, view.fsmonitor());
+                let trust = crate::status::Trust::new(self, &view, monitor.as_ref(), ignorecase)?;
+                let mut checks = ContentChecks::new(&view, &trust, paths.is_empty());
+                // A plain, fully proven index has no pairs to render. Reuse the
+                // same stat window on a miss. APFS needs live generation checks
+                // from WorktreeRead and monitor reports must still be honored.
+                #[cfg(not(target_os = "macos"))]
+                if from_index
+                    && paths.is_empty()
+                    && request.order.start.is_none()
+                    && monitor.is_none()
+                    && !failpoint_active()
+                    && !sequential_content_forced()
+                    && self.config_value("core.attributesfile").is_none()
+                    && !request.content.config_settings.is_some_and(|settings| {
+                        settings.iter().any(|s| {
+                            s.entry.section.as_ref() == b"core"
+                                && s.entry.name.as_slice() == b"attributesfile"
+                        })
+                    })
+                    && checks.prove_diff_clean(&anchor)
+                {
+                    self.inspection_execution_policy()?;
+                    crate::conversion::Config::read(&self.inner)?;
+                    crate::replace::for_reads(&self.inner)?;
+                    self.config_bool("core.sparseCheckout")?;
+                    check_metadata_leaf(&anchor, b".gitignore")?;
+                    check_metadata_leaf(&anchor, b".gitattributes")?;
+                    if let Some(info) = common.lstat(b"info")? {
+                        if info.kind != Kind::Dir {
+                            return Err(Error::UnsupportedCapability(
+                                "symlink or special .git/info directory",
+                            ));
+                        }
+                        check_metadata_leaf(&common, b"info/attributes")?;
+                        check_metadata_leaf(&common, b"info/exclude")?;
+                    }
+                    crate::status::record_clean_diff();
+                    return Ok(DiffReport::default());
+                }
+                indexed_attributes = collect_attributes();
                 let mut worktree = WorktreeRead::new_lazy_with_snapshot(
                     self,
                     &anchor,
@@ -886,17 +931,11 @@ impl Repository {
                         request.content.config_settings,
                         ignorecase,
                     )?,
-                    (0..view.len())
-                        .filter(|&pos| view.path(pos).ends_with(b".gitattributes"))
-                        .filter_map(|pos| view.get(pos))
-                        .map(EntryRef::to_index_entry),
+                    indexed_attributes.iter().cloned(),
+                    true,
                 )?;
                 worktree.enable_diff_warnings();
-                let monitor = crate::fsmonitor::precise(self, &git, view.fsmonitor());
-                let trust =
-                    crate::status::Trust::new(self, &view, monitor.as_ref(), worktree.ignorecase)?;
                 worktree.set_monitor(monitor.unwrap_or_default());
-                let from_index = matches!(source, IndexToWorktree);
                 // Merge sorted baseline paths with borrowed index rows.
                 // Elide clean pairs on both sides, retaining copy sources
                 // when requested and all rows needing gitlink inspection.
@@ -906,10 +945,9 @@ impl Repository {
                 #[cfg(target_os = "macos")]
                 worktree.enable_apfs_cache(&git, view.modified());
                 let mut dirs = crate::status::DirCache::new(&anchor);
-                let mut checks = ContentChecks::new(&view, &trust, paths.is_empty());
                 let parallel_stat = checks.parallel_stat();
                 for pos in 0..view.len() {
-                    // A guarded row is plain, regular, and already verified
+                    // A guarded row is plain and already verified
                     // against this index. There is no baseline tree to merge
                     // for index-to-worktree comparisons.
                     if from_index && parallel_stat && checks.proven(&mut worktree, pos) {
@@ -2524,6 +2562,7 @@ pub(crate) struct ContentChecks<'a> {
     rows: Vec<Result<Check, Error>>,
     stat_start: usize,
     stats: Vec<StatCheck>,
+    #[cfg(not(target_os = "macos"))]
     all_match: bool,
     trust: &'a crate::status::Trust,
 }
@@ -2555,6 +2594,7 @@ impl<'a> ContentChecks<'a> {
             rows: Vec::new(),
             stat_start: 0,
             stats: Vec::new(),
+            #[cfg(not(target_os = "macos"))]
             all_match: false,
             trust,
         }
@@ -2567,7 +2607,7 @@ impl<'a> ContentChecks<'a> {
         self.all_match && self.stat_start == 0 && self.stats.len() == self.index.len()
     }
 
-    // Only plain regular rows can be proven clean by the parallel pass.
+    // Plain regular files and supported symlinks can be proven by stat.
     pub(crate) fn proven(&mut self, reader: &mut WorktreeRead<'_>, pos: usize) -> bool {
         #[cfg(target_os = "macos")]
         const PROVEN: StatCheck = StatCheck::Guarded;
@@ -2724,6 +2764,25 @@ impl<'a> ContentChecks<'a> {
     }
 
     #[cfg(not(target_os = "macos"))]
+    fn prove_diff_clean(&mut self, anchor: &Anchor) -> bool {
+        if self.index.len() > Self::WINDOW * 16 {
+            return false;
+        }
+        if !self.parallel_stat() {
+            let mut dirs = crate::status::DirCache::new(anchor);
+            return self.index.iter().enumerate().all(|(pos, entry)| {
+                matches!(entry.mode, 0o100644 | 0o100755 | 0o120000)
+                    && self.index.plain(pos)
+                    && self.trust.unchanged(pos, &entry, &mut dirs)
+            });
+        }
+        if self.prefetch_stats_detached(anchor, 0) {
+            crate::status::record_parallel_stat_batch();
+        }
+        self.all_entries_proven()
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn prefetch_stats_detached(&mut self, anchor: &Anchor, start: usize) -> bool {
         if self.workers > 1 && start >= self.stat_start + self.stats.len() {
             self.stat_start = start;
@@ -2747,7 +2806,10 @@ impl<'a> ContentChecks<'a> {
     ) -> (Vec<StatCheck>, bool) {
         let trust = self.trust;
         let index = self.index;
-        let ranges = partition_index_by_dir(index, start, count, self.workers * 8);
+        // Avoid repeatedly opening upper-level parents on medium indexes.
+        // Retain finer balancing for larger or uneven trees.
+        let chunks = if count < Self::WINDOW { 2 } else { 8 };
+        let ranges = partition_index_by_dir(index, start, count, self.workers * chunks);
         let parallel_batch = ranges.len() > 1;
         let mut result = vec![StatCheck::Read; count];
         let io_scope = crate::fsx::current_io_scope();
@@ -2776,7 +2838,7 @@ impl<'a> ContentChecks<'a> {
                     };
                     for (pos, clean) in (first..).zip(chunk) {
                         if index.plain(pos)
-                            && matches!(index.mode(pos), 0o100644 | 0o100755)
+                            && matches!(index.mode(pos), 0o100644 | 0o100755 | 0o120000)
                             && let Some(entry) = index.get(pos)
                             && trust.unchanged(pos, &entry, &mut dirs)
                         {
@@ -3157,6 +3219,9 @@ struct LazyMetadata {
     last_ensured: Vec<u8>,
     /// Stage-zero `.gitattributes` rows, used when the worktree copy is absent.
     indexed_attributes: BTreeMap<Vec<u8>, IndexEntry>,
+    tracked_only: bool,
+    #[cfg(target_os = "linux")]
+    exclude: Option<Vec<u8>>,
 }
 
 fn indexed_attributes(entry: &IndexEntry) -> bool {
@@ -3164,6 +3229,33 @@ fn indexed_attributes(entry: &IndexEntry) -> bool {
         && !entry.intent_to_add
         && entry.mode & 0o170000 == 0o100000
         && entry.path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
+}
+
+/// Preserve inspection refusals without opening unused root metadata.
+fn check_metadata_leaf(anchor: &Anchor, path: &[u8]) -> Result<(), Error> {
+    if let Some(meta) = anchor.lstat(path)?
+        && (!matches!(meta.kind, Kind::File { .. })
+            || meta.len > crate::store::METADATA_LIMIT as u64)
+    {
+        return Err(Error::UnsupportedCapability(
+            "symlink, special or oversized attribute/ignore file",
+        ));
+    }
+    Ok(())
+}
+
+/// Restrict the anchored metadata reader to the one candidate affecting
+/// tracked content. The reader resolves its actual type without following links.
+fn read_attributes_only(
+    snapshot: &mut MetadataSnapshot,
+    handle: &Anchor,
+    directory: &[u8],
+) -> Result<bool, Error> {
+    snapshot.read_listed_directory(
+        handle,
+        directory,
+        &[(b".gitattributes".to_vec(), Kind::Other)],
+    )
 }
 
 impl<'a> WorktreeRead<'a> {
@@ -3186,7 +3278,7 @@ impl<'a> WorktreeRead<'a> {
         ignorecase: bool,
         candidates: impl IntoIterator<Item = IndexEntry>,
     ) -> Result<Self, Error> {
-        Self::new_lazy_with_snapshot(repo, anchor, common, ignorecase, None, candidates)
+        Self::new_lazy_with_snapshot(repo, anchor, common, ignorecase, None, candidates, false)
     }
 
     fn new_lazy_with_snapshot(
@@ -3196,6 +3288,7 @@ impl<'a> WorktreeRead<'a> {
         ignorecase: bool,
         snapshot: Option<MetadataSnapshot>,
         candidates: impl IntoIterator<Item = IndexEntry>,
+        tracked_only: bool,
     ) -> Result<Self, Error> {
         let mut objects = None;
         crate::write::failpoint("inspect.before-info-read")?;
@@ -3205,12 +3298,23 @@ impl<'a> WorktreeRead<'a> {
             .filter(indexed_attributes)
             .map(|entry| (entry.path.clone(), entry))
             .collect();
+        #[cfg(target_os = "linux")]
+        let mut root_exclude = None;
         let snapshot = if let Some(snapshot) = snapshot {
             snapshot
         } else {
             let (exclude, attributes) = read_info_metadata(common)?;
+            #[cfg(target_os = "linux")]
+            if !tracked_only {
+                root_exclude = exclude.clone();
+            }
             let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
-            snapshot.read_directory(anchor, b"")?;
+            if tracked_only {
+                check_metadata_leaf(anchor, b".gitignore")?;
+                read_attributes_only(&mut snapshot, anchor, b"")?;
+            } else {
+                snapshot.read_directory(anchor, b"")?;
+            }
             if let Some(entry) = indexed_attributes.get(b".gitattributes".as_slice())
                 && snapshot.bytes(&entry.path).is_none()
             {
@@ -3242,8 +3346,49 @@ impl<'a> WorktreeRead<'a> {
                 ensured: std::collections::HashSet::new(),
                 last_ensured: Vec::new(),
                 indexed_attributes,
+                tracked_only,
+                #[cfg(target_os = "linux")]
+                exclude: root_exclude,
             }),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn walk_rules(
+        &self,
+    ) -> Result<std::sync::Arc<crate::store::ignore::IgnoreStack>, Error> {
+        Ok(crate::store::ignore::IgnoreStack::root(
+            self.ignorecase,
+            self.lazy.as_ref().and_then(|lazy| lazy.exclude.as_deref()),
+            self.snapshot.bytes(b".gitignore"),
+            None,
+        )?)
+    }
+
+    /// Transfer metadata read through a worker's held directory without
+    /// reopening it. Index-backed attributes use the caller's object reader.
+    pub(crate) fn record_walked(
+        &mut self,
+        dir: &[u8],
+        ignore: Option<Vec<u8>>,
+        attrs: Option<Vec<u8>>,
+    ) -> Result<(), Error> {
+        self.snapshot.record_absent_directory(dir);
+        if let Some(bytes) = ignore {
+            self.snapshot
+                .insert(crate::status::join(dir, b".gitignore"), bytes);
+        }
+        if let Some(bytes) = attrs {
+            self.snapshot
+                .insert(crate::status::join(dir, b".gitattributes"), bytes);
+        } else if self
+            .lazy
+            .as_ref()
+            .is_some_and(|lazy| !lazy.indexed_attributes.is_empty())
+        {
+            self.index_attributes_fallback(dir, false)?;
+        }
+        Ok(())
     }
 
     /// Record a walked directory's metadata from its held handle and listing.
@@ -3350,7 +3495,12 @@ impl<'a> WorktreeRead<'a> {
                     held = false;
                     break;
                 };
-                if self.snapshot.read_directory_held(&handle, ancestor)? {
+                let scanned = if lazy.tracked_only {
+                    read_attributes_only(&mut self.snapshot, &handle, ancestor)?
+                } else {
+                    self.snapshot.read_directory_held(&handle, ancestor)?
+                };
+                if scanned {
                     read.push(ancestor.to_vec());
                 }
             }
@@ -3367,6 +3517,10 @@ impl<'a> WorktreeRead<'a> {
             crate::status::tracked_parents(anchor, path, |ancestor| {
                 if !snapshot.is_scanned(ancestor) {
                     read.push(ancestor.to_vec());
+                    if lazy.tracked_only {
+                        read_attributes_only(snapshot, &anchor.sub(ancestor)?, ancestor)?;
+                        return Ok(());
+                    }
                 }
                 snapshot.read_directory(anchor, ancestor)
             })?;

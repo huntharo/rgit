@@ -11,6 +11,7 @@ use rgit_kernel::tree::TreeMode;
 
 use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
+    history_filter::TreeChanges,
     inspection::{InspectionObjects, decode_tree},
     log_show::Commit,
     pathspec::Pathspecs,
@@ -64,11 +65,8 @@ fn order_paths(paths: &mut [Vec<u8>]) {
     });
 }
 
-/// Cached parsed tree entries: `name -> (mode, oid)`.
-type DecodedTree = HashMap<Vec<u8>, (TreeMode, ObjectId)>;
-
 struct CommitMeta {
-    unchanged: bool,
+    position: Option<u32>,
     time: i64,
     tree: ObjectId,
     parents: Vec<ObjectId>,
@@ -197,6 +195,7 @@ impl Repository {
         // HEAD and the history walk share one pack catalog, including when
         // the repository has no worktree.
         let mut reader = InspectionObjects::new(self, &self.common_anchor()?)?;
+        reader.expect_long_walk();
         // Parse positive tip and any excluded boundary commits.
         let mut positive_tips = Vec::new();
         let mut has_exclusions = false;
@@ -263,10 +262,11 @@ impl Repository {
         };
 
         let hash = self.object_hash();
-        let mut tree_cache: HashMap<ObjectId, DecodedTree> = HashMap::new();
+        let mut changes = TreeChanges::with_reader(reader);
+        let reader = &mut changes.objects;
         let mut commit_cache: HashMap<ObjectId, CommitMeta> = HashMap::new();
 
-        let tip_meta = load_commit(&mut reader, &mut commit_cache, tip, hash, None)?;
+        let tip_meta = load_commit(reader, &mut commit_cache, tip, hash, None)?;
         let tip_tree = tip_meta.tree;
         let tip_time = tip_meta.time;
 
@@ -280,8 +280,7 @@ impl Repository {
 
         let mut target_paths: Vec<Vec<u8>> = Vec::new();
         collect_target_paths(
-            &mut reader,
-            &mut tree_cache,
+            &mut changes,
             hash,
             tip_tree,
             b"",
@@ -304,18 +303,16 @@ impl Repository {
             .map(|p| p.split(|&b| b == b'/').collect())
             .collect();
 
-        // A Bloom miss for the common top-level component proves all
-        // selected rows (including forced -t ancestors) match parent one.
-        // Only use a closed graph whose entry agrees with the actual tip.
+        // Keep path keys in output-index order. The active subset varies
+        // both as rows resolve and as the walk splits across merge parents.
         let common = self.common_anchor()?;
-        let key = path_components[0][0];
+        let keys: Vec<_> = target_paths.iter().map(Vec::as_slice).collect();
         let mut graph = None;
-        if path_components.iter().all(|parts| parts[0] == key)
-            && self.config_bool("core.commitgraph")? != Some(false)
+        if self.config_bool("core.commitgraph")? != Some(false)
             && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
             && !self.has_history_overrides(&common, GraphLimits::default())?
             && crate::replace::for_reads(&self.inner)?.is_empty()
-            && let Some(rows) = WalkGraph::open_query(&common.sub(b"objects")?, hash, &[key])?
+            && let Some(rows) = WalkGraph::open_query(&common.sub(b"objects")?, hash, &keys)?
         {
             if let Some(pos) = rows.position(tip.oid())
                 && rows.time(pos) == tip_time
@@ -326,6 +323,7 @@ impl Repository {
                     .map(|&p| rows.id(p))
                     .eq(tip_meta.parents.iter().map(|id| id.oid()))
             {
+                tip_meta.position = Some(pos);
                 graph = Some(rows);
             } else {
                 rows.check_query()?;
@@ -347,31 +345,75 @@ impl Repository {
 
         // Each path belongs to exactly one pending commit. Transfer it to
         // the first TREESAME parent, or emit it here if no parent matches.
-        while let Some((_, _, cid)) = heap.pop() {
+        while let Some((_, _, mut cid)) = heap.pop() {
             let Some(mut active) = pending.remove(&cid) else {
                 continue;
             };
+            // With only one pending claim there is no timestamp tie to
+            // settle. Follow a run of Bloom misses directly by position,
+            // avoiding a heap round trip and an OID search at every edge.
+            if pending.is_empty()
+                && !has_exclusions
+                && let Some(rows) = &graph
+                && let Some(start) = commit_cache.get(&cid).and_then(|meta| meta.position)
+            {
+                let mut pos = start;
+                let mut skipped = 0;
+                while rows.unchanged_active(pos, &active) {
+                    let Some(&parent) = rows.parents(pos).first() else {
+                        break;
+                    };
+                    skipped += 1;
+                    if skipped >= rows.len() {
+                        return Err(Error::GraphCycle);
+                    }
+                    pos = parent;
+                }
+                if skipped > 0 {
+                    cid = rows.id(pos).into();
+                    crate::store::count_work(|work| work.graph_visited_nodes += skipped - 1);
+                }
+                rows.check_query()?;
+            }
             let boundary = boundary_set.contains(&cid);
             if !boundary {
-                let meta = load_commit(&mut reader, &mut commit_cache, cid, hash, graph.as_ref())?;
+                let meta = load_commit(
+                    &mut changes.objects,
+                    &mut commit_cache,
+                    cid,
+                    hash,
+                    graph.as_ref(),
+                )?;
                 let tree = meta.tree;
-                let unchanged = meta.unchanged;
+                let unchanged = graph
+                    .as_ref()
+                    .zip(meta.position)
+                    .is_some_and(|(rows, pos)| rows.unchanged_active(pos, &active));
                 for parent in meta.parents.clone() {
                     if active.is_empty() {
                         break;
                     }
-                    let previous =
-                        load_commit(&mut reader, &mut commit_cache, parent, hash, graph.as_ref())?;
+                    let previous = load_commit(
+                        &mut changes.objects,
+                        &mut commit_cache,
+                        parent,
+                        hash,
+                        graph.as_ref(),
+                    )?;
                     let mut same = Vec::new();
                     let mut diff = Vec::new();
-                    if unchanged {
+                    if unchanged || tree == previous.tree {
                         same = std::mem::take(&mut active);
                     } else {
+                        // A claim reaches this commit only via TREESAME
+                        // edges, so each active entry still equals the tip.
+                        // For a small tail of paths, reuse the hot tip tree
+                        // instead of inflating both sides of every Bloom hit.
+                        let reference = if active.len() <= 64 { tip_tree } else { tree };
                         partition_treesame(
-                            &mut reader,
-                            &mut tree_cache,
+                            &mut changes,
                             hash,
-                            tree,
+                            reference,
                             previous.tree,
                             &path_components,
                             &active,
@@ -398,7 +440,7 @@ impl Repository {
                 }
             }
             if graph.is_some() && !active.is_empty() && cid != tip {
-                let (kind, _) = reader.read(cid)?;
+                let (kind, _) = changes.objects.read(cid)?;
                 if kind != ObjectKind::Commit {
                     return Err(Error::UnexpectedKind {
                         expected: ObjectKind::Commit,
@@ -426,7 +468,7 @@ fn load_commit<'a>(
     id: ObjectId,
     hash: HashKind,
     graph: Option<&WalkGraph>,
-) -> Result<&'a CommitMeta, Error> {
+) -> Result<&'a mut CommitMeta, Error> {
     use std::collections::hash_map::Entry;
     match cache.entry(id) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
@@ -442,7 +484,7 @@ fn load_commit<'a>(
                     .map(|&p| rows.id(p).into())
                     .collect();
                 let meta = CommitMeta {
-                    unchanged: rows.unchanged(pos),
+                    position: Some(pos),
                     time: rows.time(pos),
                     tree: rows.tree(pos)?.into(),
                     parents,
@@ -459,7 +501,7 @@ fn load_commit<'a>(
             }
             let parsed = Commit::parse(&data, hash)?;
             Ok(slot.insert(CommitMeta {
-                unchanged: false,
+                position: None,
                 time: parsed.committer.seconds,
                 tree: parsed.tree,
                 parents: parsed.parents,
@@ -468,37 +510,9 @@ fn load_commit<'a>(
     }
 }
 
-fn load_tree<'a>(
-    reader: &mut InspectionObjects,
-    cache: &'a mut HashMap<ObjectId, DecodedTree>,
-    id: ObjectId,
-    hash: HashKind,
-) -> Result<&'a DecodedTree, Error> {
-    use std::collections::hash_map::Entry;
-    match cache.entry(id) {
-        Entry::Occupied(entry) => Ok(entry.into_mut()),
-        Entry::Vacant(slot) => {
-            let (kind, data) = reader.read(id)?;
-            if kind != ObjectKind::Tree {
-                return Err(Error::UnexpectedKind {
-                    expected: ObjectKind::Tree,
-                    actual: kind,
-                });
-            }
-            let entries = decode_tree(&data, hash)?;
-            let mut map = HashMap::with_capacity(entries.len());
-            for entry in entries {
-                map.insert(entry.name.to_vec(), (entry.mode, ObjectId::from(entry.oid)));
-            }
-            Ok(slot.insert(map))
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn collect_target_paths(
-    reader: &mut InspectionObjects,
-    tree_cache: &mut HashMap<ObjectId, DecodedTree>,
+    changes: &mut TreeChanges,
     hash: HashKind,
     tree_id: ObjectId,
     prefix: &[u8],
@@ -509,31 +523,16 @@ fn collect_target_paths(
     subtree_matched: bool,
     out: &mut Vec<Vec<u8>>,
 ) -> Result<(), Error> {
-    let (kind, data) = reader.read(tree_id)?;
-    if kind != ObjectKind::Tree {
-        return Err(Error::UnexpectedKind {
-            expected: ObjectKind::Tree,
-            actual: kind,
-        });
-    }
-    let decoded = decode_tree(&data, hash)?;
-    let mut entries: Vec<(Vec<u8>, TreeMode, ObjectId)> = Vec::with_capacity(decoded.len());
-    let mut map = HashMap::with_capacity(decoded.len());
-    for entry in decoded {
-        let oid = ObjectId::from(entry.oid);
-        map.insert(entry.name.to_vec(), (entry.mode, oid));
-        entries.push((entry.name.to_vec(), entry.mode, oid));
-    }
-    tree_cache.entry(tree_id).or_insert(map);
-
-    for (name, mode, oid) in entries {
+    let data = changes.read_tree(tree_id)?;
+    for entry in decode_tree(&data, hash)? {
+        let (name, mode, oid) = (entry.name, entry.mode, entry.oid.into());
         let path = if prefix.is_empty() {
-            name
+            name.to_vec()
         } else {
             let mut p = Vec::with_capacity(prefix.len() + 1 + name.len());
             p.extend_from_slice(prefix);
             p.push(b'/');
-            p.extend_from_slice(&name);
+            p.extend_from_slice(name);
             p
         };
 
@@ -553,8 +552,7 @@ fn collect_target_paths(
                         out.push(path.clone());
                     }
                     collect_target_paths(
-                        reader,
-                        tree_cache,
+                        changes,
                         hash,
                         oid,
                         &path,
@@ -590,8 +588,7 @@ fn collect_target_paths(
 /// subtrees in O(1) without reading their child tree objects.
 #[allow(clippy::too_many_arguments)]
 fn partition_treesame(
-    reader: &mut InspectionObjects,
-    tree_cache: &mut HashMap<ObjectId, DecodedTree>,
+    changes: &mut TreeChanges,
     hash: HashKind,
     c_tree: ObjectId,
     p_tree: ObjectId,
@@ -606,8 +603,22 @@ fn partition_treesame(
         return Ok(());
     }
 
-    load_tree(reader, tree_cache, c_tree, hash)?;
-    load_tree(reader, tree_cache, p_tree, hash)?;
+    // Keep only bounded raw tree bytes in the shared history cache.
+    // Borrow names and sort by component (Git orders directories with a
+    // trailing slash, which can put "a.c" before the directory "a").
+    let current_data = changes.read_tree(c_tree)?;
+    let previous_data = changes.read_tree(p_tree)?;
+    let mut current_entries = decode_tree(&current_data, hash)?;
+    let mut previous_entries = decode_tree(&previous_data, hash)?;
+    for entries in [&mut current_entries, &mut previous_entries] {
+        entries.sort_unstable_by(|a, b| a.name.cmp(b.name));
+    }
+    let lookup = |entries: &[rgit_kernel::tree::TreeEntry<'_>], name: &[u8]| {
+        entries
+            .binary_search_by(|entry| entry.name.cmp(name))
+            .ok()
+            .map(|i| (entries[i].mode, ObjectId::from(entries[i].oid)))
+    };
     let mut rest = indices;
     while let Some(&first) = rest.first() {
         let name = components[first][level];
@@ -618,8 +629,8 @@ fn partition_treesame(
         };
         let (mut group, tail) = rest.split_at(len);
         rest = tail;
-        let current = tree_cache[&c_tree].get(name).copied();
-        let previous = tree_cache[&p_tree].get(name).copied();
+        let current = lookup(&current_entries, name);
+        let previous = lookup(&previous_entries, name);
         if current == previous {
             same.extend_from_slice(group);
             continue;
@@ -634,8 +645,7 @@ fn partition_treesame(
                 (current, previous)
             {
                 partition_treesame(
-                    reader,
-                    tree_cache,
+                    changes,
                     hash,
                     child,
                     parent,

@@ -1448,7 +1448,8 @@ impl Repository {
         let stored_edges = overrides.is_empty();
         if limit == 0 {
             if options.follow || options.line_trace.is_some() {
-                let (tips, _) = self.log_tips(revisions, walk)?;
+                let (tips, _) =
+                    self.log_tips(revisions, walk, &mut InspectionObjects::new(self, &common)?)?;
                 if options.line_trace.is_some()
                     && (tips.len() != 1
                         || !paths.is_empty()
@@ -2259,7 +2260,7 @@ impl Repository {
             let head = objects.head_commit(self)?;
             return Ok((vec![(head, b"HEAD".to_vec())], Vec::new()));
         }
-        self.log_tips(revisions, walk)
+        self.log_tips(revisions, walk, objects)
     }
 
     /// Walk the commit-graph for `log`. Reads no commit object that the
@@ -2898,10 +2899,8 @@ impl Repository {
             .copied()
             .filter(|&pos| (pos as usize) < rows.len())
             .collect();
-        if (limited || options.follow)
-            && let [start] = starts.as_slice()
-        {
-            // Reuse the path walk's pack catalog. A listed tip has already
+        if let [start] = starts.as_slice() {
+            // Reuse the walk's pack catalog. A listed tip has already
             // passed the row check. For a skipped tip, checking one commit
             // is cheaper than scanning the index again for its presence.
             if entries
@@ -3208,15 +3207,19 @@ impl Repository {
         &self,
         revisions: &[&BStr],
         walk: &RevListOptions,
+        objects: &mut InspectionObjects,
     ) -> Result<(Vec<LogTip>, Vec<ObjectId>), Error> {
         let mut tips = Vec::new();
         let mut excludes = Vec::new();
-        let resolve = |name: &[u8]| {
-            self.commit_id(BStr::new(if name.is_empty() {
-                b"HEAD".as_slice()
-            } else {
-                name
-            }))
+        let mut resolve = |name: &[u8]| {
+            self.inspection_commit(
+                BStr::new(if name.is_empty() {
+                    b"HEAD".as_slice()
+                } else {
+                    name
+                }),
+                objects,
+            )
         };
         for revision in revisions {
             let raw: &[u8] = revision.as_ref();
@@ -3233,8 +3236,8 @@ impl Repository {
                     let left = BStr::new(left);
                     let right = BStr::new(right);
                     tips.extend([
-                        (self.commit_id(left)?, left.to_vec()),
-                        (self.commit_id(right)?, right.to_vec()),
+                        (resolve(left)?, left.to_vec()),
+                        (resolve(right)?, right.to_vec()),
                     ]);
                     excludes.extend(self.merge_bases(left, right, GraphLimits::default())?);
                 } else {
@@ -3252,10 +3255,8 @@ impl Repository {
         if revisions.is_empty() && !walk.has_ref_selectors() {
             tips.push((resolve(b"HEAD")?, b"HEAD".to_vec()));
         }
-        let db = self.inner.object_database()?;
-        let mut reader = ReadSession::new(&db);
         for (id, name) in self.history_refs(walk)? {
-            let (oid, object) = reader.peel(id.oid(), None)?;
+            let (oid, object) = objects.peel_tags(id)?;
             if object.kind == ObjectKind::Commit.kernel() {
                 tips.push((
                     oid.into(),

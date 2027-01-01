@@ -333,17 +333,18 @@ impl Pages {
             return Ok(bytes);
         }
         *misses += 1;
-        // Parent pairs, timestamps and combined 16-byte CDAT records share
-        // CDAT pages. A frontier touching them repeatedly usually visits the
-        // rest of the group. Keep scattered name probes sparse for longer.
-        let threshold = if record_len == 0 {
-            0
-        } else if matches!(record_len, 4 | 8 | 16) {
-            GROUP / 16
-        } else {
-            GROUP / 8
+        // Keep the first 16 scattered CDAT reads within 16 KiB. Path logs
+        // touch many such groups before the wide walk promotes them.
+        let threshold = match record_len {
+            0 => 0, // Explicit wide-walk promotion.
+            4 | 8 | 16 => GROUP / 16,
+            _ => GROUP / 8,
         };
-        if *misses > threshold {
+        // In a sub-group file the fanout, names, dates and CDAT
+        // all contribute to the same miss counter, even for a handful
+        // of commits. Avoid copying those sparse pages a second time.
+        if *misses > threshold && (record_len == 0 || self.len >= GROUP * PAGE) {
+            crate::rev_list::GRAPH_PROMOTIONS.with(|n| n.set(n.get() + 1));
             let offset = (index - local) * PAGE;
             let size = (GROUP * PAGE).min(self.len - offset);
             let bytes = crate::fsx::filled(size, |bytes| {
@@ -460,6 +461,28 @@ mod tests {
                 dense + usize::from(group.dense.get().is_some()),
             )
         })
+    }
+
+    #[test]
+    fn short_cdat_walk_does_not_promote_the_group() -> Outcome {
+        let dir = tempfile::tempdir()?;
+        let data = pattern(PAGE * GROUP);
+        let pages = open(&dir, &data)?;
+        for row in 0..16 {
+            let at = row * 2048;
+            pages.get(at..at + 16)?;
+        }
+        assert_eq!(materialized(&pages), (16, 0));
+        let bytes: usize = pages
+            .groups
+            .iter()
+            .filter_map(OnceLock::get)
+            .flat_map(|group| group.pages.iter())
+            .filter_map(OnceLock::get)
+            .map(|page| page.len())
+            .sum();
+        assert!(bytes <= 16 * 1024, "retained {bytes} sparse bytes");
+        Ok(())
     }
 
     #[test]

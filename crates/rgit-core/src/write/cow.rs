@@ -11,12 +11,11 @@
 //! donor edit can change. Anything unproven falls back to an ordinary write,
 //! and publication stays with the caller's lock-then-rename lifecycle.
 
-use std::{
-    cell::{OnceCell, RefCell},
-    collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::Read,
-};
+#[cfg(unix)]
+use std::cell::OnceCell;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeSet, fs::File, io::Read};
 
 use rgit_kernel::oid::HashKind;
 
@@ -117,6 +116,15 @@ struct Search {
 
 impl Search {
     fn donor(&mut self, position: usize, hash: HashKind) -> Option<&Donor> {
+        self.donor_if(position, hash, || true)
+    }
+
+    fn donor_if(
+        &mut self,
+        position: usize,
+        hash: HashKind,
+        ready: impl Fn() -> bool,
+    ) -> Option<&Donor> {
         if position == self.donors.len() {
             while self.admitted.len() < DONOR_LIMIT {
                 let (wt, git) = self.roots.next()?;
@@ -138,6 +146,11 @@ impl Search {
                 {
                     continue;
                 }
+                // An eligible root is enough to justify a volume probe.
+                // Avoid opening and decoding its index on a negative result.
+                if !ready() {
+                    return None;
+                }
                 if let Some(index) = self.index(&git, hash) {
                     #[cfg(all(feature = "failpoints", debug_assertions))]
                     crate::fsx::observe_io("cow-decoded", index.heap_bytes());
@@ -146,6 +159,8 @@ impl Search {
                     break;
                 }
             }
+        } else if !ready() {
+            return None;
         }
         self.donors.get(position)
     }
@@ -201,6 +216,8 @@ pub(super) struct DonorFile {
 
 /// The verified-donor session of one checkout operation.
 pub(super) struct Donors {
+    #[cfg(unix)]
+    clone_supported: OnceCell<bool>,
     search: RefCell<Search>,
     hash: HashKind,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -210,6 +227,7 @@ pub(super) struct Donors {
     common: Anchor,
     /// Each donor with the leaf cloned from it.
     records: RefCell<Vec<(Meta, Meta)>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     ledger: OnceCell<BTreeMap<(u64, u128), ledger::Record>>,
 }
 
@@ -301,6 +319,12 @@ impl Donors {
             donors: Vec::new(),
         };
         Ok(Some(Self {
+            #[cfg(unix)]
+            clone_supported: if mode == CowMode::Always {
+                OnceCell::from(true)
+            } else {
+                OnceCell::new()
+            },
             search: RefCell::new(search),
             hash: repo.hash(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -309,8 +333,27 @@ impl Donors {
             permissions: OnceCell::new(),
             common: repo.common.clone(),
             records: RefCell::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             ledger: OnceCell::new(),
         }))
+    }
+
+    /// A donor on the same volume says nothing about reflink support.
+    /// Probe once before choosing a serial writer. In auto mode a failed
+    /// probe (including a read-only root) only rules out this optimization.
+    #[cfg(unix)]
+    pub(super) fn usable_for_checkout(&self, wt: &Anchor) -> bool {
+        self.search
+            .borrow_mut()
+            .donor_if(0, self.hash, || {
+                *self.clone_supported.get_or_init(|| {
+                    let usable = probe::clones(wt).unwrap_or(false);
+                    #[cfg(all(feature = "failpoints", debug_assertions))]
+                    crate::fsx::observe_io("checkout-reflink", usize::from(usable));
+                    usable
+                })
+            })
+            .is_some()
     }
 
     /// Retry only after the previous private clone has been discarded.
@@ -327,6 +370,8 @@ impl Donors {
         if !matches!(leaf.mode, 0o100644 | 0o100755) || data.is_empty() {
             return Ok(None);
         }
+        #[cfg(all(feature = "failpoints", debug_assertions))]
+        crate::fsx::observe_io("cow-materialize", 1);
         self.find(path, leaf, data.len() as u64, |_, candidate| {
             Ok(self
                 .try_clone(parent, name, data, leaf.mode, &candidate, sync)?
@@ -586,10 +631,14 @@ pub(super) mod probe {
                 Ok::<_, Error>(cloned)
             })();
             drop(file);
-            if dir.lstat(&copy)?.is_some() {
-                dir.unlink(&copy)?;
-            }
+            // On Linux even an unsupported ioctl leaves our created
+            // target. On macOS only a successful clone creates a name.
+            // Never unlink an existing name when exclusive creation failed.
+            let copied =
+                matches!(result, Ok(true)) || (cfg!(target_os = "linux") && result.is_ok());
+            let cleanup = copied.then(|| dir.unlink(&copy));
             dir.unlink(&source)?;
+            cleanup.transpose()?;
             result
         }
         #[cfg(not(any(
@@ -722,6 +771,7 @@ pub(super) mod ledger {
     }
 
     /// Publish `records` through the held ledger lock.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in super::super) fn publish(
         mut lock: LockFile<'_>,
         records: &BTreeMap<(u64, u128), Record>,

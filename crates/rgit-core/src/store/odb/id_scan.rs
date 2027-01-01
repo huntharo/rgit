@@ -37,13 +37,13 @@ fn lower_hex(byte: u8) -> bool {
 fn collect_loose_ids(objects: &Anchor, hash: HashKind, out: &mut Vec<Oid>) -> Result<(), Error> {
     let suffix_len = hash.byte_len() * 2 - 2;
     let mut hex = [0u8; 64];
-    for (prefix, kind) in objects.read_dir(b"")? {
+    for (prefix, kind) in objects.read_dir_types(b"")? {
         if kind != Kind::Dir || prefix.len() != 2 || !prefix.iter().copied().all(lower_hex) {
             continue;
         }
         hex[..2].copy_from_slice(&prefix);
         let dir = objects.sub(&prefix)?;
-        for (suffix, kind) in dir.read_dir(b"")? {
+        for (suffix, kind) in dir.read_dir_types(b"")? {
             if !matches!(kind, Kind::File { .. })
                 || suffix.len() != suffix_len
                 || !suffix.iter().copied().all(lower_hex)
@@ -64,7 +64,6 @@ fn collect_loose_ids(objects: &Anchor, hash: HashKind, out: &mut Vec<Oid>) -> Re
 /// index or building a reverse offset map.
 struct StreamIdxSource {
     file: File,
-    hash: HashKind,
     width: usize,
     expected_pack_hash: Oid,
     fanout: [u32; 256],
@@ -101,7 +100,6 @@ impl StreamIdxSource {
             .ok_or(Error::Malformed("pack index length"))?;
         let mut source = Self {
             file,
-            hash,
             width,
             expected_pack_hash,
             fanout,
@@ -173,21 +171,21 @@ impl StreamIdxSource {
             digest.update(block);
         }
         let w = self.width;
-        let mut prev = self.prev;
+        let mut prev = self.prev.as_ref().map(|p| &p[..w]);
         for chunk in block.chunks_exact(w) {
-            if let Some(p) = &prev
-                && &p[..w] >= chunk
+            if let Some(p) = prev
+                && p >= chunk
             {
                 return Err(Error::Malformed("object index OID ordering"));
             }
-            let mut next = [0u8; 32];
-            next[..w].copy_from_slice(chunk);
-            prev = Some(next);
+            prev = Some(chunk);
             self.counts[usize::from(chunk[0])] = self.counts[usize::from(chunk[0])]
                 .checked_add(1)
                 .ok_or(Error::Malformed("object index fanout"))?;
         }
-        self.prev = prev;
+        let mut last = [0u8; 32];
+        last[..w].copy_from_slice(&block[bytes_len - w..]);
+        self.prev = Some(last);
         self.remaining_oids -= n;
         self.pos = 0;
         self.valid = bytes_len;
@@ -212,15 +210,10 @@ impl StreamIdxSource {
 
     fn drain_all(
         &mut self,
-        visit: &mut impl FnMut(ObjectId) -> Result<(), crate::Error>,
+        visit: &mut impl FnMut(&[u8]) -> Result<(), crate::Error>,
     ) -> Result<(), crate::Error> {
-        let hash = self.hash;
-        let w = self.width;
         while self.pos < self.valid {
-            for chunk in self.buf[self.pos..self.valid].chunks_exact(w) {
-                let oid = Oid::from_bytes(hash, chunk).map_err(Error::from)?;
-                visit(oid.into())?;
-            }
+            visit(&self.buf[self.pos..self.valid])?;
             self.pos = self.valid;
             self.refill()?;
         }
@@ -232,7 +225,6 @@ impl StreamIdxSource {
 /// in the standard `PNAM -> OIDF -> OIDL` order.
 struct StreamMidxSource {
     file: File,
-    hash: HashKind,
     width: usize,
     expected_checksum: Option<Oid>,
     fanout: [u32; 256],
@@ -378,7 +370,6 @@ impl StreamMidxSource {
             .ok_or(Error::Malformed("multi-pack-index chunk boundaries"))?;
         let mut source = Self {
             file,
-            hash,
             width,
             expected_checksum,
             fanout,
@@ -454,21 +445,21 @@ impl StreamMidxSource {
             digest.update(block);
         }
         let w = self.width;
-        let mut prev = self.prev;
+        let mut prev = self.prev.as_ref().map(|p| &p[..w]);
         for chunk in block.chunks_exact(w) {
-            if let Some(p) = &prev
-                && &p[..w] >= chunk
+            if let Some(p) = prev
+                && p >= chunk
             {
                 return Err(Error::Malformed("object index OID ordering"));
             }
-            let mut next = [0u8; 32];
-            next[..w].copy_from_slice(chunk);
-            prev = Some(next);
+            prev = Some(chunk);
             self.counts[usize::from(chunk[0])] = self.counts[usize::from(chunk[0])]
                 .checked_add(1)
                 .ok_or(Error::Malformed("object index fanout"))?;
         }
-        self.prev = prev;
+        let mut last = [0u8; 32];
+        last[..w].copy_from_slice(&block[bytes_len - w..]);
+        self.prev = Some(last);
         self.remaining_oids -= n;
         self.pos = 0;
         self.valid = bytes_len;
@@ -493,15 +484,10 @@ impl StreamMidxSource {
 
     fn drain_all(
         &mut self,
-        visit: &mut impl FnMut(ObjectId) -> Result<(), crate::Error>,
+        visit: &mut impl FnMut(&[u8]) -> Result<(), crate::Error>,
     ) -> Result<(), crate::Error> {
-        let hash = self.hash;
-        let w = self.width;
         while self.pos < self.valid {
-            for chunk in self.buf[self.pos..self.valid].chunks_exact(w) {
-                let oid = Oid::from_bytes(hash, chunk).map_err(Error::from)?;
-                visit(oid.into())?;
-            }
+            visit(&self.buf[self.pos..self.valid])?;
             self.pos = self.valid;
             self.refill()?;
         }
@@ -558,25 +544,21 @@ impl SortedIdSource {
 
     fn drain_all(
         &mut self,
-        visit: &mut impl FnMut(ObjectId) -> Result<(), crate::Error>,
+        visit: &mut impl FnMut(&[u8]) -> Result<(), crate::Error>,
     ) -> Result<(), crate::Error> {
         match self {
             Self::Loose { ids, pos } => {
                 for &oid in &ids[*pos..] {
-                    visit(oid.into())?;
+                    visit(oid.as_bytes())?;
                 }
                 *pos = ids.len();
                 Ok(())
             }
             Self::Idx(idx) => idx.drain_all(visit),
             Self::MidxStream(midx) => midx.drain_all(visit),
-            Self::MidxParsed { midx, hash, pos } => {
-                let w = hash.byte_len();
+            Self::MidxParsed { midx, pos, .. } => {
                 let oids = midx.oid_bytes();
-                for chunk in oids[*pos..].chunks_exact(w) {
-                    let oid = Oid::from_bytes(*hash, chunk).map_err(Error::from)?;
-                    visit(oid.into())?;
-                }
+                visit(&oids[*pos..])?;
                 *pos = oids.len();
                 Ok(())
             }
@@ -682,7 +664,7 @@ fn open_pack_dir_sources(
 
     let mut on_disk_idxs = Vec::new();
     let mut total_disk = 0usize;
-    for (name, kind) in pack_dir.read_dir(b"")? {
+    for (name, kind) in pack_dir.read_dir_types(b"")? {
         if valid_idx(&name, hash) || covered_by_midx.contains(&name) {
             if !matches!(kind, Kind::File { .. }) {
                 return Err(Error::Malformed("non-regular pack index"));
@@ -713,7 +695,7 @@ fn open_pack_dir_sources(
 
 fn scan_sorted(
     db: &ObjectDatabase,
-    visit: &mut impl FnMut(ObjectId) -> Result<(), crate::Error>,
+    visit: &mut impl FnMut(&[u8]) -> Result<(), crate::Error>,
 ) -> Result<(), crate::Error> {
     let hash = db.kind;
     let width = hash.byte_len();
@@ -747,8 +729,7 @@ fn scan_sorted(
             while let Some(Reverse((key, idx))) = heap.pop() {
                 if last_emitted != Some(key) {
                     last_emitted = Some(key);
-                    let oid = Oid::from_bytes(hash, &key[..width]).map_err(Error::from)?;
-                    visit(oid.into())?;
+                    visit(&key[..width])?;
                 }
                 many[idx].advance()?;
                 if let Some(bytes) = many[idx].current() {
@@ -784,7 +765,7 @@ fn try_scan_unordered_local(
         // If any MIDX references a pack without a physical `.idx` on disk,
         // fall back to the general streaming scan.
         let mut on_disk = BTreeSet::new();
-        for (name, kind) in pack_dir.read_dir(b"")? {
+        for (name, kind) in pack_dir.read_dir_types(b"")? {
             if valid_idx(&name, hash) {
                 if !matches!(kind, Kind::File { .. }) {
                     return Err(Error::Malformed("non-regular pack index").into());
@@ -956,6 +937,22 @@ impl crate::Repository {
             }
             return scan_unordered_mixed(&db, &mut adapter);
         }
-        scan_sorted(&db, &mut adapter)
+        scan_sorted(&db, &mut |block| {
+            for name in block.chunks_exact(db.kind.byte_len()) {
+                adapter(Oid::from_bytes(db.kind, name).map_err(Error::from)?.into())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Visit sorted, distinct object names in blocks of contiguous binary IDs.
+    /// Every block contains a whole number of IDs in the repository hash format.
+    /// A single index can lend its checked name pages directly to the visitor.
+    pub fn scan_sorted_object_id_blocks(
+        &self,
+        visit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<(), crate::Error> {
+        let db = self.inner.raw_object_database()?;
+        scan_sorted(&db, &mut |block| Ok(visit(block)?))
     }
 }

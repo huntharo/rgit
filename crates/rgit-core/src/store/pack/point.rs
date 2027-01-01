@@ -1,9 +1,14 @@
 //! Bounded, positional access to v2 indexes for point reads. Inventory,
 //! maintenance and verification use the full, checksummed Index parser.
 use super::{
-    Anchor, Entry, Error, FANOUT_SIZE, File, HashKind, LARGE, Oid, PACK_HEADER, file_read_exact_at,
-    wide, word,
+    Anchor, Entry, Error, FANOUT_SIZE, File, HashKind, LARGE, Oid, PACK_HEADER, wide, word,
 };
+
+fn file_read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    super::file_read_exact_at(file, buf, offset)?;
+    super::super::odb::count_bytes(|perf| perf.point_index_bytes += buf.len());
+    Ok(())
+}
 
 // The initial LRU holds at most 64 KiB per index. Pages align within a
 // table so an OID or offset never straddles a page boundary.
@@ -18,6 +23,7 @@ pub(in crate::store) struct PointIndex {
     large_rows: usize,
     pages: Vec<(usize, Vec<u8>)>,
     page_reads: usize,
+    prefix_hint: Option<(usize, usize)>,
     promote_len: usize,
     resident: Option<std::sync::Arc<crate::fsx::Snapshot>>,
     // Loaded only by on-disk size queries. An empty snapshot means absent.
@@ -65,6 +71,7 @@ impl PointIndex {
             large_rows,
             pages: Vec::new(),
             page_reads: 0,
+            prefix_hint: None,
             promote_len: 0,
             resident: None,
             reverse: None,
@@ -82,6 +89,7 @@ impl PointIndex {
             large_rows: self.large_rows,
             pages: Vec::new(),
             page_reads: 0,
+            prefix_hint: None,
             promote_len: 0,
             resident: self.resident.clone(),
             reverse: self.reverse.clone(),
@@ -105,10 +113,17 @@ impl PointIndex {
         }
     }
 
+    // Sorted lookups touch a centered name page and often share offset
+    // pages. Do not charge two full pages per hit or allocate a large
+    // snapshot for a short ref listing.
+    fn batch_covers_tables(&self, lookups: usize) -> bool {
+        lookups >= self.promote_len.div_ceil(PAGE_BYTES).max(128)
+            && (lookups >= 2048 || self.promote_len <= 2 * 1024 * 1024)
+    }
+
     /// Promote a medium index once before forking parallel worker readers so
     /// every lane shares the same immutable `Arc<Snapshot>` without repeating
     /// random `.idx` `pread64` syscalls or duplicating table memory.
-    #[cfg(unix)]
     pub(in crate::store) fn promote_if_beneficial(
         &mut self,
         expected_lookups: usize,
@@ -116,16 +131,22 @@ impl PointIndex {
         if self.resident.is_none()
             && self.promote_len != 0
             && self.promote_len <= 8 * 1024 * 1024
-            && expected_lookups.saturating_mul(2) >= (self.promote_len / PAGE_BYTES).max(128)
+            && self.batch_covers_tables(expected_lookups)
         {
-            let file = &mut self.file;
-            let tables = crate::fsx::filled(self.promote_len, |tables| {
-                file_read_exact_at(file, tables, START as u64)
-            })?;
-            self.resident = Some(std::sync::Arc::new(tables));
-            self.pages.clear();
-            self.promote_len = 0;
+            self.promote()?;
         }
+        Ok(())
+    }
+
+    fn promote(&mut self) -> Result<(), Error> {
+        let file = &mut self.file;
+        let tables = crate::fsx::filled(self.promote_len, |tables| {
+            file_read_exact_at(file, tables, START as u64)
+        })?;
+        super::super::odb::count_bytes(|perf| perf.point_resident_bytes += self.promote_len);
+        self.resident = Some(std::sync::Arc::new(tables));
+        self.pages.clear();
+        self.promote_len = 0;
         Ok(())
     }
 
@@ -140,13 +161,7 @@ impl PointIndex {
             return Err(Error::Malformed("pack index row"));
         }
         if self.promote_len != 0 && self.page_reads >= (self.promote_len / PAGE_BYTES).max(128) {
-            let file = &mut self.file;
-            let tables = crate::fsx::filled(self.promote_len, |tables| {
-                file_read_exact_at(file, tables, START as u64)
-            })?;
-            self.resident = Some(std::sync::Arc::new(tables));
-            self.pages.clear();
-            self.promote_len = 0;
+            self.promote()?;
         }
         if self.resident.is_some() {
             let offset = table - START + row * width;
@@ -204,8 +219,8 @@ impl PointIndex {
         // rank. Bounds, not the estimate, determine the actual answer.
         if lo < hi {
             let bytes = id.as_bytes();
-            let fraction = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]));
-            let estimate = lo + (((hi - lo) as u64 * fraction) >> 16) as usize;
+            let (_, estimate) = Self::estimate(bytes, lo, hi, self.prefix_hint);
+            let estimate = estimate.clamp(lo, hi - 1);
             let width = self.pack_hash.kind().byte_len();
             let rows = PAGE_BYTES / width;
             let page = estimate - estimate % rows;
@@ -325,6 +340,26 @@ impl PointIndex {
         Ok(lo)
     }
 
+    // For ascending names the rank error between two neighbors is much
+    // smaller than the error across an entire fanout bucket. A previous
+    // hit shifts the next guess only. Search bounds always come from disk.
+    fn estimate(
+        bytes: &[u8],
+        lo: usize,
+        hi: usize,
+        hint: Option<(usize, usize)>,
+    ) -> (usize, usize) {
+        let fraction = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]));
+        let rank = lo + (((hi - lo) as u64 * fraction) >> 16) as usize;
+        let adjusted = match hint {
+            Some((last, row)) if last >= lo && last <= rank && rank - last < (hi - lo) / 4 => {
+                row + (rank - last)
+            }
+            _ => rank,
+        };
+        (rank, adjusted)
+    }
+
     pub(in crate::store) fn prefix(
         &mut self,
         id: Oid,
@@ -333,7 +368,11 @@ impl PointIndex {
     ) -> Result<(), Error> {
         let whole = digits / 2;
         let prefix = id.as_bytes();
-        for row in self.lower_bound(id)?..self.count() {
+        let first = self.lower_bound(id)?;
+        let bucket = usize::from(prefix[0]);
+        let (lo, hi) = (self.fanout[bucket], self.fanout[bucket + 1]);
+        self.prefix_hint = Some((Self::estimate(prefix, lo, hi, None).0, first));
+        for row in first..self.count() {
             let found = self.id(row)?;
             let bytes = found.as_bytes();
             if !bytes.starts_with(&prefix[..whole])
@@ -515,7 +554,7 @@ impl PointIndex {
         Ok(Some(entry))
     }
 
-    /// Look up a sorted slice of OIDs in one batch. Uses 8 KiB centered
+    /// Look up a sorted slice of OIDs in one batch. Uses centered
     /// interpolation windows for OIDs and adaptive exact/windowed reads for
     /// CRC/offset/large-offset tables, parallelized across workers on Unix.
     pub(in crate::store) fn find_sorted(
@@ -534,15 +573,9 @@ impl PointIndex {
         if self.resident.is_none()
             && self.promote_len != 0
             && self.promote_len <= 32 * 1024 * 1024
-            && sorted_ids.len().saturating_mul(2) >= (self.promote_len / PAGE_BYTES).max(128)
+            && self.batch_covers_tables(sorted_ids.len())
         {
-            let file = &mut self.file;
-            let tables = crate::fsx::filled(self.promote_len, |tables| {
-                file_read_exact_at(file, tables, START as u64)
-            })?;
-            self.resident = Some(std::sync::Arc::new(tables));
-            self.pages.clear();
-            self.promote_len = 0;
+            self.promote()?;
         }
         if let Some(resident) = &self.resident {
             let crc_base = count * width;
@@ -618,16 +651,18 @@ impl PointIndex {
                     for slice in sorted_ids.chunks(chunk) {
                         let mut file = self.file.try_clone()?;
                         tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                            Self::find_sorted_slice(
+                            let hits = Self::find_sorted_slice(
                                 &mut file, &fanout, count, width, large_rows, slice, need_crc,
-                            )
+                            )?;
+                            Ok::<_, Error>((hits, super::super::odb::odb_perf_counters()))
                         })?);
                     }
                     let mut out = Vec::with_capacity(sorted_ids.len());
                     for task in tasks {
-                        let part = task
+                        let (part, counters) = task
                             .join()
                             .map_err(|_| Error::Malformed("pack index batch worker failed"))??;
+                        super::super::odb::add_scan_perf(&counters);
                         out.extend(part);
                     }
                     Ok(out)
@@ -672,9 +707,11 @@ impl PointIndex {
         sorted_ids: &[Oid],
         need_crc: bool,
     ) -> Result<Vec<Option<Entry>>, Error> {
-        const OID_WINDOW_BYTES: usize = 8 * 1024;
+        // A thousand refs in a medium index usually land within 50 rows
+        // of the estimate. Retain wider probes for very large buckets.
+        let oid_window_bytes = if count < 1_500_000 { 2048 } else { 4096 };
         const TABLE_WINDOW_BYTES: usize = 16 * 1024;
-        let oid_rows_cap = (OID_WINDOW_BYTES / width).max(1);
+        let oid_rows_cap = (oid_window_bytes / width).max(1);
         let mut oid_buf = vec![0u8; oid_rows_cap * width];
         let mut oid_start = 0usize;
         let mut oid_len = 0usize;
@@ -683,10 +720,12 @@ impl PointIndex {
         let mut prev_row = 0usize;
         let mut prev_bucket = usize::MAX;
 
+        let mut hint = None;
         for (idx, &id) in sorted_ids.iter().enumerate() {
             let bytes = id.as_bytes();
             let bucket = bytes[0] as usize;
             let (mut lo, mut hi) = (fanout[bucket], fanout[bucket + 1]);
+            let (rank, estimate) = Self::estimate(bytes, lo, hi, hint);
             if bucket == prev_bucket {
                 lo = lo.max(prev_row);
             } else {
@@ -695,7 +734,7 @@ impl PointIndex {
             if lo >= hi {
                 continue;
             }
-            // Fast path: check if the already-loaded 16 KiB OID window covers `id`.
+            // Fast path: check if the already-loaded OID window covers `id`.
             let found_row = if oid_len > 0 {
                 let w_end = oid_start + oid_len;
                 let s = lo.max(oid_start);
@@ -738,11 +777,7 @@ impl PointIndex {
             let matched = match found_row {
                 Some(m) => m,
                 None => {
-                    // Interpolation estimate centered in a 16 KiB window (~819 SHA-1 rows).
-                    let b_lo = fanout[bucket];
-                    let b_hi = fanout[bucket + 1];
-                    let fraction = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]));
-                    let estimate = b_lo + (((b_hi - b_lo) as u64 * fraction) >> 16) as usize;
+                    // Interpolation estimate centered in the first window.
                     let est = estimate.clamp(lo, hi - 1);
                     let load_window = |file: &mut File,
                                        oid_buf: &mut [u8],
@@ -832,6 +867,7 @@ impl PointIndex {
             };
             if let Some(row) = matched {
                 prev_row = row;
+                hint = Some((rank, row));
                 hits.push((idx, row));
             }
         }
@@ -842,10 +878,10 @@ impl PointIndex {
         }
 
         // Adaptive CRC and offset table reads: when hits are sparse across a
-        // multi-million-object index (average gap > 1024 rows), exact 4/8-byte
+        // multi-million-object index (average gap > 256 rows), exact 4/8-byte
         // preads avoid copying 16-32 KiB per single row; when dense, monotonic
         // 16 KiB sliding windows amortize consecutive hits into one pread.
-        let dense_u32 = hits.len().saturating_mul(1024) >= count;
+        let dense_u32 = hits.len().saturating_mul(256) >= count;
         const U32_ROWS: usize = TABLE_WINDOW_BYTES / 4;
         let mut table_buf = if dense_u32 || hits.len().saturating_mul(512) >= large_rows.max(1) {
             vec![0u8; TABLE_WINDOW_BYTES]

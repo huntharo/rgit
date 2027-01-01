@@ -609,14 +609,22 @@ impl Midx {
         hash: HashKind,
         indexes: &[&super::pack::Index],
     ) -> Result<(), Error> {
-        let mut cursors: Vec<_> = indexes.iter().map(|index| index.rows()).collect();
+        let mut cursors: Vec<_> = indexes
+            .iter()
+            .map(|index| {
+                index
+                    .raw_oids()
+                    .chunks_exact(hash.byte_len())
+                    .zip(index.offsets())
+            })
+            .collect();
         for (row, bytes) in self.raw[self.oids.clone()]
             .chunks_exact(hash.byte_len())
             .enumerate()
         {
             let (slot, offset) = self.location(row)?;
-            let physical = cursors.get_mut(slot).and_then(Iterator::next).transpose()?;
-            if physical != Some((Oid::from_bytes(hash, bytes)?, offset)) {
+            let physical = cursors.get_mut(slot).and_then(Iterator::next);
+            if physical != Some((bytes, offset)) {
                 return Err(Error::Malformed("MIDX disagrees with pack index"));
             }
         }

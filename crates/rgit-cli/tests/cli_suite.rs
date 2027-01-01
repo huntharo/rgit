@@ -266,6 +266,14 @@ mod wave19_cli_fast_dispatch_perf;
 mod wave19_cli_parity;
 mod wave20b_audit;
 mod wave21_audit;
+#[path = "cli_suite/wave21_checkout_status_diff.rs"]
+mod wave21_checkout_status_diff;
+#[path = "cli_suite/wave21_history_dag_merge.rs"]
+mod wave21_history_dag_merge;
+#[path = "cli_suite/wave21_pack_odb_midx.rs"]
+mod wave21_pack_odb_midx;
+#[path = "cli_suite/wave21_reftable_ref_format.rs"]
+mod wave21_reftable_ref_format;
 mod wave22_24_audit;
 mod wave26_28_dst_scaling_audit;
 mod wave3_attr_source_worktree;

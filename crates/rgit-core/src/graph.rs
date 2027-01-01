@@ -772,7 +772,7 @@ impl Repository {
         limits: GraphLimits,
         order: BaseOrder,
         indexed_only: bool,
-        shared_objects: Option<&mut crate::inspection::InspectionObjects>,
+        mut shared_objects: Option<&mut crate::inspection::InspectionObjects>,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         let common = self.common_anchor()?;
         if roots.len() < 2 || self.has_history_overrides(&common, limits)? {
@@ -793,15 +793,15 @@ impl Repository {
                     | crate::store::Error::Checksum(_)
             )
         };
-        let fallback = || {
+        let fallback = |objects| {
             if indexed_only {
                 Ok(None)
             } else {
-                self.painted_bases_odb(&common, roots, limits)
+                self.painted_bases_odb(&common, roots, limits, objects)
             }
         };
         if self.config_bool("core.commitgraph")? == Some(false) {
-            return fallback();
+            return fallback(shared_objects);
         }
         match WalkGraph::with_query(
             &common.sub(b"objects")?,
@@ -811,7 +811,7 @@ impl Repository {
                 if indexed_only && roots.iter().any(|id| graph.position(id.oid()).is_none()) {
                     return Ok(None);
                 }
-                match shared_objects {
+                match shared_objects.as_deref_mut() {
                     Some(objects) => self.paint_graph(graph, roots, limits, objects, order),
                     None => {
                         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
@@ -825,11 +825,11 @@ impl Repository {
                     .downcast_ref::<crate::store::Error>()
                     .is_some_and(distrusted) =>
             {
-                fallback()
+                fallback(shared_objects)
             }
             Ok(Some(walked)) => walked,
-            Ok(None) => fallback(),
-            Err(error) if distrusted(&error) => fallback(),
+            Ok(None) => fallback(shared_objects),
+            Err(error) if distrusted(&error) => fallback(shared_objects),
             Err(error) => Err(error.into()),
         }
     }
@@ -1051,8 +1051,9 @@ impl Repository {
         common: &crate::fsx::Anchor,
         roots: &[ObjectId],
         limits: GraphLimits,
+        objects: Option<&mut crate::inspection::InspectionObjects>,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
-        match self.odb_frontier_walk(common, roots, limits, false)? {
+        match self.odb_frontier_walk(common, roots, limits, false, objects)? {
             OdbFrontierOutcome::Exact(bases) => Ok(Some(bases)),
             OdbFrontierOutcome::Ancestor(_) | OdbFrontierOutcome::Fallback => Ok(None),
         }
@@ -1069,7 +1070,7 @@ impl Repository {
         roots: [ObjectId; 2],
         limits: GraphLimits,
     ) -> Result<Option<bool>, Error> {
-        match self.odb_frontier_walk(common, &roots, limits, true)? {
+        match self.odb_frontier_walk(common, &roots, limits, true, None)? {
             OdbFrontierOutcome::Ancestor(answer) => Ok(Some(answer)),
             OdbFrontierOutcome::Exact(_) | OdbFrontierOutcome::Fallback => Ok(None),
         }
@@ -1081,11 +1082,19 @@ impl Repository {
         roots: &[ObjectId],
         limits: GraphLimits,
         stop_on_left_reached: bool,
+        shared: Option<&mut crate::inspection::InspectionObjects>,
     ) -> Result<OdbFrontierOutcome, Error> {
         const LIMIT: usize = 1 << 16;
         const COVERED_DRAIN_LIMIT: usize = 256;
         let hash = self.object_hash();
-        let mut objects = crate::inspection::InspectionObjects::new(self, common)?;
+        let mut owned;
+        let objects = match shared {
+            Some(objects) => objects,
+            None => {
+                owned = crate::inspection::InspectionObjects::new(self, common)?;
+                &mut owned
+            }
+        };
         objects.expect_long_walk();
         odb_frontier_walk_with(
             roots,
@@ -1512,7 +1521,7 @@ impl Repository {
             let cutoff = generations.generation(target);
             let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
             objects.expect_long_walk();
-            let mut seen = VisitedPositions::new(generations.len());
+            let mut seen = crate::store::commit_graph::BitSet::with_bits(generations.len());
             let mut unindexed = HashSet::new();
             let mut visits = 0;
             let mut pending = vec![descendant];
@@ -2173,7 +2182,34 @@ impl Repository {
             .into())
     }
 
+    /// Resolve a history endpoint without opening a second pack catalog.
+    pub(crate) fn inspection_commit(
+        &self,
+        revision: &BStr,
+        objects: &mut crate::inspection::InspectionObjects,
+    ) -> Result<ObjectId, Error> {
+        let id = objects.resolve_revision(self, revision)?;
+        let (oid, object) = objects.peel_tags(id)?;
+        if object.kind != ObjectKind::Commit.kernel() {
+            return Err(crate::store::Error::UnexpectedKind {
+                expected: ObjectKind::Commit.kernel(),
+                actual: object.kind,
+            }
+            .into());
+        }
+        Ok(oid.into())
+    }
+
     pub(crate) fn commit_ids(&self, revisions: &[&BStr]) -> Result<Vec<ObjectId>, Error> {
+        let db = self.inner.object_database()?;
+        self.commit_ids_with(revisions, &mut crate::store::odb::ReadSession::new(&db))
+    }
+
+    pub(crate) fn commit_ids_with<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
+        &self,
+        revisions: &[&BStr],
+        reader: &mut crate::store::odb::ReadSession<D>,
+    ) -> Result<Vec<ObjectId>, Error> {
         let refs = if revisions
             .iter()
             .all(|rev| rev.split(|&b| matches!(b, b'^' | b'~')).next() == Some(b"HEAD"))
@@ -2182,13 +2218,11 @@ impl Repository {
         } else {
             self.inner.lookup_view()?
         };
-        let db = self.inner.object_database()?;
-        let mut reader = crate::store::odb::ReadSession::new(&db);
         revisions
             .iter()
             .map(|revision| {
                 Ok(self
-                    .resolve_commit_with_refs(revision, &refs, &mut reader)?
+                    .resolve_commit_with_refs(revision, &refs, reader)?
                     .into())
             })
             .collect()
@@ -2463,27 +2497,6 @@ enum ResolvedTip {
     Object(ObjectId),
 }
 
-/// Allocate one 512-byte block for each touched group of 4096 rows.
-struct VisitedPositions(Vec<Option<crate::store::commit_graph::BitSet>>);
-
-impl VisitedPositions {
-    fn new(graph_len: usize) -> Self {
-        Self(vec![None; graph_len.div_ceil(4096)])
-    }
-
-    fn insert(&mut self, pos: u32) -> bool {
-        self.0[pos as usize / 4096]
-            .get_or_insert_with(|| crate::store::commit_graph::BitSet::with_bits(4096))
-            .insert(pos % 4096)
-    }
-
-    fn contains(&self, pos: u32) -> bool {
-        self.0[pos as usize / 4096]
-            .as_ref()
-            .is_some_and(|bits| bits.contains(pos % 4096))
-    }
-}
-
 fn independent_in_walk_graph(
     graph: &crate::store::commit_graph::WalkGraph,
     roots: &[u32],
@@ -2510,7 +2523,7 @@ fn independent_in_walk_graph(
     // branches: release tags often form one chain, so those branches may
     // all become irrelevant before we ever need to expand them.
     ranked.sort_unstable();
-    let mut below = VisitedPositions::new(graph.len());
+    let mut below = crate::store::commit_graph::BitSet::with_bits(graph.len());
     let mut remaining = unique.len();
     let mut commits = unique.len();
     let mut links = 0;
@@ -2634,7 +2647,7 @@ fn independent_mixed_walk_graph<D: std::borrow::Borrow<crate::store::odb::Object
         return Ok((out, checked));
     }
     let mut below_obj = HashSet::new();
-    let mut below_pos = VisitedPositions::new(graph.len());
+    let mut below_pos = crate::store::commit_graph::BitSet::with_bits(graph.len());
     let mut pending_obj = Vec::new();
     let mut pending_pos = BinaryHeap::new();
     let mut visited_count = unique.len();
@@ -2815,7 +2828,7 @@ fn independent_mixed_walk_graph<D: std::borrow::Borrow<crate::store::odb::Object
 fn expand_walk_graph_below(
     graph: &crate::store::commit_graph::WalkGraph,
     pending: &mut BinaryHeap<(u64, u32)>,
-    below: &mut VisitedPositions,
+    below: &mut crate::store::commit_graph::BitSet,
     seen_root: &HashSet<u32>,
     remaining_tips: &mut HashSet<u32>,
     min_gen: &mut u64,

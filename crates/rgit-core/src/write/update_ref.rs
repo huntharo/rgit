@@ -420,7 +420,14 @@ impl Repository {
                 .chain([HEAD])
                 .collect::<BTreeSet<_>>();
             let observed = stack.ref_tables_with_list().map_err(boxed)?;
-            let mut script = stack.lock_script(observed, &requested).map_err(boxed)?;
+            // An unconditional append doesn't need the previous log. Deletions
+            // still need every old key, and aliases that introduce extra names
+            // below are resolved against the same locked snapshot.
+            let append_only = edits.iter().all(|edit| !edit.delete())
+                && requested.iter().all(|name| should_log(logging, name));
+            let empty = BTreeSet::new();
+            let log_inputs = if append_only { &empty } else { &requested };
+            let mut script = stack.lock_script(observed, log_inputs).map_err(boxed)?;
             let Normalized {
                 edits,
                 head: head_target,
@@ -462,7 +469,7 @@ impl Repository {
                 .into_iter()
                 .map(|(name, target)| (name, Some(RefValue::Symbolic(target))))
                 .collect();
-            let mut logs = Vec::new();
+            let mut logs = Vec::with_capacity(edits.len() + 1);
             let mut peel = None;
             for (name, edit) in &edits {
                 let expected = script.lookup(name).map_err(boxed)?;
@@ -2431,7 +2438,7 @@ fn normalize(
         edits: BTreeMap::new(),
         head,
         links: BTreeMap::new(),
-        names: Vec::new(),
+        names: Vec::with_capacity(commands.len()),
     };
     let mut dependencies = Vec::new();
     for command in commands {
@@ -2459,8 +2466,13 @@ fn normalize(
             }
         }
         result.names.push(name.clone());
-        if result.edits.insert(name.clone(), command).is_some() {
-            return Err(symbolic_conflict(&name));
+        match result.edits.entry(name) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(command);
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                return Err(symbolic_conflict(slot.key()));
+            }
         }
     }
     // An edit of an alias that another edit followed would invalidate the

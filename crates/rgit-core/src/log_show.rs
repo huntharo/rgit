@@ -1601,12 +1601,19 @@ impl Repository {
                         .and_then(|n| usize::try_from(n).ok()),
                 })
         });
-        let db = self.inner.object_database()?;
-        let mut session = crate::store::odb::ReadSession::new(db);
-        let length = match length {
-            Some(n) => n,
-            None => session.auto_abbrev()?,
-        };
+        // A full-width view never resolves prefixes unless the caller
+        // later overrides its width via abbreviate_to.
+        let (length, session) =
+            if let Some(n) = length.filter(|&n| n >= self.object_hash().byte_len() * 2) {
+                (n, AbbrevSession::Deferred(Box::new(self.inner.clone())))
+            } else {
+                let mut reader = crate::store::odb::ReadSession::new(self.inner.object_database()?);
+                let n = match length {
+                    Some(n) => n,
+                    None => reader.auto_abbrev()?,
+                };
+                (n, AbbrevSession::Open(Box::new(reader)))
+            };
         Ok(Abbreviations {
             session,
             loose: crate::store::odb::LoosePrefixes::default(),
@@ -1738,10 +1745,15 @@ impl Repository {
 /// Each loose fanout is listed and sorted at most once per view, and resolved
 /// prefixes are cached per `(id, min_length, allow_absent)` tuple.
 pub struct Abbreviations {
-    session: crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
+    session: AbbrevSession,
     loose: crate::store::odb::LoosePrefixes,
     cache: HashMap<(ObjectId, usize, bool), String>,
     pub(crate) length: usize,
+}
+
+enum AbbrevSession {
+    Deferred(Box<crate::store::Repository>),
+    Open(Box<crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>>),
 }
 
 impl Abbreviations {
@@ -1780,12 +1792,17 @@ impl Abbreviations {
             return Ok(cached.clone());
         }
         let full = id.to_string();
+        if let AbbrevSession::Deferred(repo) = &self.session {
+            self.session = AbbrevSession::Open(Box::new(crate::store::odb::ReadSession::new(
+                repo.object_database()?,
+            )));
+        }
+        let AbbrevSession::Open(session) = &mut self.session else {
+            return Err(Error::Injected("missing abbreviation reader"));
+        };
         let mut resolved = None;
         for len in min..full.len() {
-            match self
-                .session
-                .resolve_prefix_cached(&full.as_bytes()[..len], &mut self.loose)
-            {
+            match session.resolve_prefix_cached(&full.as_bytes()[..len], &mut self.loose) {
                 Ok(None) if allow_absent => {
                     resolved = Some(full[..len].to_owned());
                     break;

@@ -484,7 +484,7 @@ impl<T> RuleCache<T> {
     }
 }
 
-fn charge_metadata(budget: &mut usize, len: usize) -> Result<(), Error> {
+pub(super) fn charge_metadata(budget: &mut usize, len: usize) -> Result<(), Error> {
     *budget = budget
         .checked_sub(len)
         .ok_or(Error::Limit("worktree metadata bytes"))?;

@@ -16,10 +16,36 @@ pub(crate) mod history_simplify;
 mod rev_parse;
 pub use rev_parse::{RefSelection, RevisionTerm};
 
+std::thread_local! {
+    pub(crate) static GRAPH_PROMOTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TIP_PEELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Drain this thread's tip peel and graph page promotion counts.
+#[doc(hidden)]
+pub fn take_walk_counts() -> (usize, usize) {
+    (TIP_PEELS.replace(0), GRAPH_PROMOTIONS.replace(0))
+}
+
 /// Range syntax applies only to the revision portion, never a tree path
 /// or the regular expression in a commit message search.
 pub fn is_range(raw: &[u8]) -> bool {
     range_prefix(raw).windows(2).any(|pair| pair == b"..")
+}
+
+/// A selector can expand to thousands of identical full object names.
+/// For a count, a run of positive aliases has just one starting point.
+/// Leave expressions and exclusions to the normal ordered resolver.
+fn count_roots<'a>(revisions: &'a [&'a BStr], hash: crate::store::HashKind) -> &'a [&'a BStr] {
+    if let [first, _, ..] = revisions
+        && first.len() == hash.byte_len() * 2
+        && first.iter().all(u8::is_ascii_hexdigit)
+        && revisions[1..].iter().all(|rev| rev == first)
+    {
+        &revisions[..1]
+    } else {
+        revisions
+    }
 }
 
 fn head_distance(range: &[u8]) -> Option<usize> {
@@ -2110,6 +2136,18 @@ impl Repository {
         &self,
         options: &RevListOptions,
     ) -> Result<Vec<(ObjectId, Vec<u8>)>, Error> {
+        self.selected_refs(options, false)
+    }
+
+    // A positive commit set needs no second copy of a ref alias. Keep
+    // names for object walks and history formatting, and never coalesce
+    // explicit revision arguments or missing-object diagnostics here.
+    fn selected_refs(
+        &self,
+        options: &RevListOptions,
+        distinct: bool,
+    ) -> Result<Vec<(ObjectId, Vec<u8>)>, Error> {
+        let mut seen = crate::history_filter::IdSet::default();
         let mut refs = Vec::new();
         if options.has_ref_selectors() {
             let select = |name: &[u8]| {
@@ -2119,17 +2157,22 @@ impl Repository {
                     || options.remotes && name.starts_with(b"refs/remotes/")
             };
             for reference in self.inner.query_refs(select, true)? {
-                let name = reference
-                    .name
-                    .strip_prefix(b"refs/tags/")
-                    .unwrap_or(&reference.name);
-                refs.push((reference.oid.into(), name.to_vec()));
+                let id = ObjectId::from(reference.oid);
+                if distinct && !seen.insert(id) {
+                    continue;
+                }
+                let mut name = reference.name;
+                if name.starts_with(b"refs/tags/") {
+                    name.drain(..b"refs/tags/".len());
+                }
+                refs.push((id, name));
             }
         }
         // A named ref is the source of an attached tip. Keep HEAD as the
         // source only when it contributes a distinct detached commit.
         if options.all
             && let Some(head) = self.inner.head_id()?
+            && (!distinct || seen.insert(head.into()))
         {
             refs.push((head.into(), Vec::new()));
         }
@@ -2406,6 +2449,7 @@ impl Repository {
         {
             return Ok(None);
         }
+        let revisions = count_roots(revisions, self.object_hash());
         // Resolve both endpoints against one ref view. A miss (for example,
         // an exclusion on a merged side branch) needs full subtraction.
         if options.first_parent
@@ -2531,7 +2575,7 @@ impl Repository {
                 }
             }
         }
-        for (id, _) in self.history_refs(options)? {
+        for (id, _) in self.selected_refs(options, true)? {
             let Some(pos) = graph.position(id.oid()) else {
                 return Ok(None);
             };
@@ -2824,6 +2868,15 @@ impl Repository {
         filter: Option<(&mut Filter, bool)>,
         shortlog: bool,
     ) -> Result<RevList, Error> {
+        let revisions = if options.count_only
+            && !options.objects
+            && options.missing == MissingAction::Error
+            && !options.no_walk
+        {
+            count_roots(revisions, self.object_hash())
+        } else {
+            revisions
+        };
         let kept;
         let revisions = if options.ignore_missing && !revisions.is_empty() {
             kept = self.existing_revisions(revisions)?;
@@ -3194,6 +3247,12 @@ impl Repository {
         let mut missing = Vec::new();
         let graph = walk.graph.clone();
         let mut indexed_midpoint = false;
+        // Only memoize successful peels. Replay each occurrence with its own
+        // side, name and polarity, including tag and non-commit objects.
+        // Keep the first tip inline. A single range can still feed the
+        // same object to both sides, even with just one revision argument.
+        let mut first = None;
+        let mut peeled = crate::inspection::IdMap::default();
         let mut add = |id: ObjectId,
                        name: &[u8],
                        side,
@@ -3205,11 +3264,28 @@ impl Repository {
                 }
                 return Ok(());
             }
-            let (oid, object) = reader.peel(id.oid(), None)?;
-            if object.kind == ObjectKind::Commit.kernel() {
-                if let Some(pos) = walk.graph.position(oid) {
+            let (oid, kind) = if let Some((key, hit)) = first
+                && key == id
+            {
+                hit
+            } else if let Some(&hit) = peeled.get(&id) {
+                hit
+            } else {
+                TIP_PEELS.set(TIP_PEELS.get() + 1);
+                let (oid, object) = reader.peel(id.oid(), None)?;
+                if object.kind == ObjectKind::Commit.kernel()
+                    && let Some(pos) = walk.graph.position(oid)
+                {
                     walk.check_row(pos, &object.data)?;
                 }
+                if first.is_none() {
+                    first = Some((id, (oid, object.kind)));
+                } else {
+                    peeled.insert(id, (oid, object.kind));
+                }
+                (oid, object.kind)
+            };
+            if kind == ObjectKind::Commit.kernel() {
                 if negative {
                     exclusions.push(ObjectId::from(oid));
                 } else {
@@ -3221,12 +3297,12 @@ impl Repository {
             } else if !options.objects {
                 return Ok::<_, Error>(());
             }
-            if options.objects && (oid != id.oid() || object.kind != ObjectKind::Commit.kernel()) {
+            if options.objects && (oid != id.oid() || kind != ObjectKind::Commit.kernel()) {
                 let entry = ListedObject {
                     kind: if oid != id.oid() {
                         ObjectKind::Tag
                     } else {
-                        object.kind.into()
+                        kind.into()
                     },
                     id,
                     name: name.to_vec(),
@@ -3337,7 +3413,10 @@ impl Repository {
                 add(id, name, Side::Right, false, &mut reader)?;
             }
         }
-        for (id, name) in self.history_refs(options)? {
+        for (id, name) in self.selected_refs(
+            options,
+            options.count_only && !options.objects && options.missing == MissingAction::Error,
+        )? {
             add(id, &name, Side::Right, false, &mut reader)?;
         }
 

@@ -161,10 +161,11 @@ impl crate::Repository {
             if self.config_bool("core.commitgraph")? != Some(false)
                 && WalkGraph::large_base(&store, self.object_hash())?
             {
-                let mut objects = InspectionObjects::new(self, &common)?;
                 let specs = Pathspecs::with_attributes(&self.inner, options.paths)?;
                 if walk.order == Order::Date {
-                    if self.has_history_overrides(&common, limits)? || objects.has_replacements() {
+                    if self.has_history_overrides(&common, limits)?
+                        || !crate::replace::for_reads(&self.inner)?.is_empty()
+                    {
                         return Ok(None);
                     }
                     return WalkGraph::with_query(
@@ -189,6 +190,7 @@ impl crate::Repository {
                     )?
                     .unwrap_or(Ok(None));
                 }
+                let mut objects = InspectionObjects::new(self, &common)?;
                 let (tips, exclusions) = self.log_starts(revisions, walk, &mut objects)?;
                 if tips.len() == 1 && exclusions.is_empty() {
                     return self
@@ -270,7 +272,7 @@ impl crate::Repository {
             let mut roots: Vec<_> = tips.iter().map(|t| t.0).collect();
             roots.extend(&negatives);
             let mut starts = graph.load(&roots, &mut changes.objects, hash, limits)?;
-            let check: HashSet<_> = graph.indexed_entries(&starts).collect();
+            let mut check: HashSet<_> = graph.indexed_entries(&starts).collect();
             let bottoms = starts.split_off(tips.len());
             let Some(mut walker) = Walker::new(
                 graph,
@@ -292,7 +294,7 @@ impl crate::Repository {
             else {
                 return Ok(None);
             };
-            for pos in check {
+            for &pos in &check {
                 if walker.commit(pos)?.is_none() {
                     return Ok(None);
                 }
@@ -355,6 +357,9 @@ impl crate::Repository {
                     let Some(data) = walker.commit(pos)? else {
                         return Ok(None);
                     };
+                    if line.is_none() {
+                        check.insert(pos);
+                    }
                     if filter.matches_with_mailmap(&Commit::parse(&data, hash)?, mailmap)?
                         && past_skip(&mut skip)
                     {
@@ -386,10 +391,14 @@ impl crate::Repository {
             }
             // Checked the entry and every shown commit against its row.
             // Passed line-history rows require no object probe (ADR 0002).
-            if line.is_none()
-                && !rows.covered(&self.inner.object_database()?, &walker.visited_rows())?
-            {
-                return Ok(None);
+            if line.is_none() {
+                let mut unchecked = walker.visited_rows();
+                unchecked.retain(|pos| !check.contains(pos));
+                if !unchecked.is_empty()
+                    && !rows.covered(&self.inner.object_database()?, &unchecked)?
+                {
+                    return Ok(None);
+                }
             }
             if walk.reverse {
                 entries.reverse();

@@ -4,7 +4,7 @@ use super::pages::Pages;
 use super::*;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 enum Storage {
     Snapshot(Arc<crate::fsx::Snapshot>),
@@ -95,7 +95,7 @@ pub(crate) struct WalkGraph {
     // Retain their first fault and discard the entire speculative result.
     fault: Mutex<Option<Error>>,
     damaged: AtomicBool,
-    checked: Vec<AtomicU64>,
+    checked: Vec<OnceLock<Box<[AtomicU64; WORDS]>>>,
     #[cfg(target_os = "linux")]
     rank_count: AtomicU64,
 }
@@ -127,6 +127,21 @@ struct PathProbe {
     limit: usize,
     hashes: u32,
     keys: Vec<PathKey>,
+    common_directory: Option<(u32, u32)>,
+}
+
+fn common_directory(paths: &[&[u8]]) -> Option<(u32, u32)> {
+    let [first, rest @ ..] = paths else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let end = first.iter().position(|&b| b == b'/')?;
+    let prefix = &first[..=end];
+    rest.iter()
+        .all(|path| path.starts_with(prefix))
+        .then(|| bloom_hashes(&first[..end]))
 }
 
 struct PathKey {
@@ -432,7 +447,7 @@ impl WalkLayer {
         Ok((parents, level, date, time))
     }
 
-    fn unchanged(&self, row: usize) -> Result<bool, Error> {
+    fn unchanged(&self, row: usize, active: Option<&[usize]>) -> Result<bool, Error> {
         let Some(probe) = &self.probe else {
             return Ok(false);
         };
@@ -451,11 +466,27 @@ impl WalkLayer {
             return Ok(false);
         }
         let filter = self.raw.get(probe.filters + begin..probe.filters + end)?;
-        let misses = |key| bloom_misses(&filter, probe.hashes, key);
-        Ok(probe
-            .keys
-            .iter()
-            .all(|key| misses(key.full) || key.directory.is_some_and(misses)))
+        let misses = |key| {
+            #[cfg(debug_assertions)]
+            if active.is_some() {
+                crate::store::count_work(|work| work.active_bloom_probes += 1);
+            }
+            bloom_misses(&filter, probe.hashes, key)
+        };
+        // A miss for the shared directory excludes every subset in one
+        // probe. A hit still needs the individual active path checks.
+        if active.is_some_and(|indices| indices.len() > 1)
+            && probe.common_directory.is_some_and(misses)
+        {
+            return Ok(true);
+        }
+        let absent = |key: &PathKey| misses(key.full) || key.directory.is_some_and(misses);
+        Ok(match active {
+            Some(indices) => indices
+                .iter()
+                .all(|&i| probe.keys.get(i).is_some_and(absent)),
+            None => probe.keys.iter().all(absent),
+        })
     }
 
     fn check_edges(&mut self, extra: Range<usize>) -> Result<(), Error> {
@@ -834,6 +865,7 @@ impl WalkGraph {
                     filters: b.start + 12,
                     limit: b.end,
                     hashes,
+                    common_directory: common_directory(paths),
                     keys: paths.iter().map(|path| PathKey::new(path)).collect(),
                 })
             }
@@ -980,7 +1012,14 @@ impl WalkGraph {
     }
     pub(crate) fn unchanged(&self, pos: u32) -> bool {
         let (l, i) = self.local(pos);
-        self.capture(l.unchanged(i), false)
+        self.capture(l.unchanged(i, None), false)
+    }
+
+    /// Indices refer to the original path list, in any order. Only a
+    /// negative result for every still-active path can skip parent one.
+    pub(crate) fn unchanged_active(&self, pos: u32, active: &[usize]) -> bool {
+        let (layer, row) = self.local(pos);
+        self.capture(layer.unchanged(row, Some(active)), false)
     }
     /// The topological level field, used to detect saturation.
     pub(crate) fn level(&self, pos: u32) -> u64 {
@@ -1191,8 +1230,8 @@ impl WalkGraph {
             }
         }
         graph.uses_v2 = graph.layers.iter().all(|l| l.offsets.is_some());
-        graph.checked = (0..graph.len().div_ceil(64))
-            .map(|_| AtomicU64::new(0))
+        graph.checked = (0..graph.len().div_ceil(BITS))
+            .map(|_| OnceLock::new())
             .collect();
         Ok(Some(graph))
     }
@@ -1243,7 +1282,9 @@ impl WalkGraph {
 
     fn validated(&self, pos: usize) -> bool {
         self.checked.is_empty()
-            || self.checked[pos / 64].load(Ordering::Relaxed) & (1 << (pos % 64)) != 0
+            || self.checked[pos / BITS].get().is_some_and(|block| {
+                block[pos / 64 % WORDS].load(Ordering::Relaxed) & (1 << (pos % 64)) != 0
+            })
     }
 
     fn finish_validate_rank(
@@ -1284,7 +1325,9 @@ impl WalkGraph {
                 layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
             )?;
         }
-        self.checked[pos / 64].fetch_or(1 << (pos % 64), Ordering::Relaxed);
+        self.checked[pos / BITS].get_or_init(|| Box::new([const { AtomicU64::new(0) }; WORDS]))
+            [pos / 64 % WORDS]
+            .fetch_or(1 << (pos % 64), Ordering::Relaxed);
         Ok(if self.uses_v2 {
             stored_date
         } else {

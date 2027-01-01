@@ -113,28 +113,34 @@ mod pages;
 mod walk;
 pub(crate) use walk::{Parents, WalkGraph};
 
-/// Dense 1-bit-per-row bitset over `WalkGraph` `u32` commit positions.
+// Allocate one 512-byte block per 4096 touched positions. Short walks
+// need only the directory and the blocks containing their frontier.
+const WORDS: usize = 64;
+const BITS: usize = WORDS * 64;
+
 #[derive(Clone, Default)]
 pub(crate) struct BitSet {
-    words: Vec<u64>,
+    blocks: Vec<Option<Box<[u64; WORDS]>>>,
 }
 
 impl BitSet {
     pub(crate) fn with_bits(bits: usize) -> Self {
         Self {
-            words: vec![0; bits.div_ceil(64)],
+            blocks: vec![None; bits.div_ceil(BITS)],
         }
     }
 
     pub(crate) fn resize_bits(&mut self, bits: usize) {
-        self.words.resize(bits.div_ceil(64), 0);
+        self.blocks.resize_with(bits.div_ceil(BITS), || None);
     }
 
     #[inline]
     pub(crate) fn contains(&self, bit: u32) -> bool {
         let idx = (bit as usize) >> 6;
-        self.words
-            .get(idx)
+        self.blocks
+            .get(idx / WORDS)
+            .and_then(Option::as_ref)
+            .map(|block| &block[idx % WORDS])
             .is_some_and(|&word| (word & (1u64 << (bit & 63))) != 0)
     }
 
@@ -143,7 +149,8 @@ impl BitSet {
     pub(crate) fn insert(&mut self, bit: u32) -> bool {
         let idx = (bit as usize) >> 6;
         let mask = 1u64 << (bit & 63);
-        let word = &mut self.words[idx];
+        let block = self.blocks[idx / WORDS].get_or_insert_with(|| Box::new([0; WORDS]));
+        let word = &mut block[idx % WORDS];
         let was_set = (*word & mask) != 0;
         *word |= mask;
         !was_set
@@ -152,13 +159,17 @@ impl BitSet {
     /// Collect all set bit positions in ascending order.
     pub(crate) fn set_positions(&self) -> Vec<u32> {
         let mut out = Vec::new();
-        for (word_idx, &raw) in self.words.iter().enumerate() {
-            let mut word = raw;
-            let base = (word_idx as u32) << 6;
-            while word != 0 {
-                let tz = word.trailing_zeros();
-                out.push(base + tz);
-                word &= word - 1;
+        for (index, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block else { continue };
+            for (i, &raw) in block.iter().enumerate() {
+                let word_idx = index * WORDS + i;
+                let mut word = raw;
+                let base = (word_idx as u32) << 6;
+                while word != 0 {
+                    let tz = word.trailing_zeros();
+                    out.push(base + tz);
+                    word &= word - 1;
+                }
             }
         }
         out
