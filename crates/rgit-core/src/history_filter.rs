@@ -1496,7 +1496,8 @@ impl Repository {
             if listed.graph_warning.is_some() {
                 return Ok(false);
             }
-            let graph = if needs_tree || needs_parents {
+            let need_graph = needs_tree || needs_parents || !listed.boundary.is_empty();
+            let graph = if need_graph {
                 match WalkGraph::open_query(&common.sub(b"objects").map_err(E::from)?, hash, &[]) {
                     Ok(Some(g)) => Some(g),
                     Ok(None) => return Ok(false),
@@ -1509,12 +1510,50 @@ impl Repository {
             let mut commit_positions = Vec::new();
             let mut boundary_positions = Vec::new();
             if let Some(g) = graph.as_ref() {
-                commit_positions.reserve(listed.commits.len());
-                for c in &listed.commits {
-                    let Some(pos) = g.position(c.id.oid()) else {
+                // ADR-0002 entry verification: `rev_list` may have fallen back
+                // to objects on a stale tip row without setting `graph_warning`,
+                // so verify entry rows before trusting tree/parent/time fields.
+                let (tips, exclude) = self
+                    .log_starts(revisions, walk, &mut objects)
+                    .map_err(E::from)?;
+                let mut entry_positions = Vec::with_capacity(tips.len() + exclude.len());
+                for (id, _) in &tips {
+                    let Some(pos) = g.position(id.oid()) else {
                         return Ok(false);
                     };
-                    commit_positions.push(pos);
+                    entry_positions.push(pos);
+                }
+                for id in &exclude {
+                    let Some(pos) = g.position(id.oid()) else {
+                        return Ok(false);
+                    };
+                    entry_positions.push(pos);
+                }
+                g.sort_by_id(&mut entry_positions);
+                entry_positions.dedup();
+                let entry_oids: Vec<_> = entry_positions.iter().map(|&p| g.id(p)).collect();
+                let entries_ok = objects
+                    .visit_commits(&entry_oids, |id, data| {
+                        let Ok(at) =
+                            entry_oids.binary_search_by(|e| e.as_bytes().cmp(id.as_bytes()))
+                        else {
+                            return Ok(false);
+                        };
+                        crate::rev_list::row_matches(g, hash, entry_positions[at], data)
+                    })
+                    .map_err(E::from)?;
+                if !entries_ok {
+                    return Ok(false);
+                }
+
+                if needs_tree || needs_parents {
+                    commit_positions.reserve(listed.commits.len());
+                    for c in &listed.commits {
+                        let Some(pos) = g.position(c.id.oid()) else {
+                            return Ok(false);
+                        };
+                        commit_positions.push(pos);
+                    }
                 }
                 boundary_positions.reserve(listed.boundary.len());
                 for &id in &listed.boundary {
@@ -1523,47 +1562,61 @@ impl Repository {
                     };
                     boundary_positions.push(pos);
                 }
+
+                let mut covered_positions =
+                    Vec::with_capacity(commit_positions.len() + boundary_positions.len());
+                covered_positions.extend_from_slice(&commit_positions);
+                covered_positions.extend_from_slice(&boundary_positions);
+                if needs_parents {
+                    for &pos in commit_positions.iter().chain(&boundary_positions) {
+                        covered_positions.extend_from_slice(g.parents(pos).as_ref());
+                    }
+                }
                 if let Err(err) = g.check_query() {
                     if distrusted(&err) {
                         return Ok(false);
                     }
                     return Err(E::from(Error::from(err)));
                 }
+                covered_positions.sort_unstable();
+                covered_positions.dedup();
+                if !covered_positions.is_empty() {
+                    let db = self
+                        .inner
+                        .object_database()
+                        .map_err(|e| E::from(Error::from(e)))?;
+                    if !g
+                        .covered(&db, &covered_positions)
+                        .map_err(|e| E::from(Error::from(e)))?
+                    {
+                        return Ok(false);
+                    }
+                }
             }
             let mut parent_buf = Vec::new();
             let emit_boundary = |emit: &mut dyn FnMut(GraphLogRow<'_>) -> Result<(), E>,
                                  parent_buf: &mut Vec<ObjectId>|
              -> Result<(), E> {
+                let Some(g) = graph.as_ref() else {
+                    return Ok(());
+                };
                 for (idx, &id) in listed.boundary.iter().enumerate() {
-                    let (tree, time) = if let Some(g) = graph.as_ref() {
-                        let pos = boundary_positions[idx];
-                        let t = needs_tree
-                            .then(|| g.tree(pos).map(ObjectId::from))
-                            .transpose()
-                            .map_err(|e| E::from(Error::from(e)))?;
-                        if needs_parents {
-                            parent_buf.clear();
-                            for &p in g.parents(pos).iter() {
-                                parent_buf.push(g.id(p).into());
-                            }
+                    let pos = boundary_positions[idx];
+                    let tree = needs_tree
+                        .then(|| g.tree(pos).map(ObjectId::from))
+                        .transpose()
+                        .map_err(|e| E::from(Error::from(e)))?;
+                    if needs_parents {
+                        parent_buf.clear();
+                        for &p in g.parents(pos).iter() {
+                            parent_buf.push(g.id(p).into());
                         }
-                        (t, g.time(pos))
-                    } else {
-                        let time = match WalkGraph::open_query(
-                            &common.sub(b"objects").map_err(E::from)?,
-                            hash,
-                            &[],
-                        ) {
-                            Ok(Some(g)) => g.position(id.oid()).map_or(0, |p| g.time(p)),
-                            _ => 0,
-                        };
-                        (None, time)
-                    };
+                    }
                     emit(GraphLogRow {
                         id,
                         tree,
                         parents: parent_buf,
-                        committer_time: time,
+                        committer_time: g.time(pos),
                         mark: Some(b'-'),
                     })?;
                 }
@@ -1609,49 +1662,6 @@ impl Repository {
                 }
                 Ok(())
             };
-            if !needs_tree && !needs_parents && !listed.boundary.is_empty() {
-                // Need accurate committer_time for boundary rows when %ct is used.
-                let bgraph = match WalkGraph::open_query(
-                    &common.sub(b"objects").map_err(E::from)?,
-                    hash,
-                    &[],
-                ) {
-                    Ok(g) => g,
-                    Err(err) if distrusted(&err) => return Ok(false),
-                    Err(err) => return Err(E::from(Error::from(err))),
-                };
-                if let Some(bg) = bgraph.as_ref() {
-                    let mut bpos = Vec::with_capacity(listed.boundary.len());
-                    for &id in &listed.boundary {
-                        let Some(pos) = bg.position(id.oid()) else {
-                            return Ok(false);
-                        };
-                        bpos.push(pos);
-                    }
-                    let emit_b_fast =
-                        |emit: &mut dyn FnMut(GraphLogRow<'_>) -> Result<(), E>| -> Result<(), E> {
-                            for (idx, &id) in listed.boundary.iter().enumerate() {
-                                emit(GraphLogRow {
-                                    id,
-                                    tree: None,
-                                    parents: &[],
-                                    committer_time: bg.time(bpos[idx]),
-                                    mark: Some(b'-'),
-                                })?;
-                            }
-                            Ok(())
-                        };
-                    if walk.reverse {
-                        emit_b_fast(&mut emit)?;
-                        emit_commits(&mut emit, &mut parent_buf)?;
-                    } else {
-                        emit_commits(&mut emit, &mut parent_buf)?;
-                        emit_b_fast(&mut emit)?;
-                    }
-                    return Ok(true);
-                }
-                return Ok(false);
-            }
             if walk.reverse {
                 emit_boundary(&mut emit, &mut parent_buf)?;
                 emit_commits(&mut emit, &mut parent_buf)?;
@@ -1986,20 +1996,28 @@ impl Repository {
         }
 
         // Verify graph health AND physical ODB coverage of every emitted row
-        // BEFORE streaming any output bytes (ADR 0002).
+        // (including parent OIDs printed by `%P`/`%p`) BEFORE streaming any
+        // output bytes (ADR 0002).
+        let mut all_positions = Vec::with_capacity(emitted.len() + boundary.len());
+        all_positions.extend_from_slice(&emitted);
+        all_positions.extend_from_slice(&boundary);
+        if needs_parents {
+            for &pos in emitted.iter().chain(&boundary) {
+                all_positions.extend_from_slice(graph.parents(pos).as_ref());
+            }
+        }
         if let Err(err) = graph.check_query() {
             if distrusted(&err) {
                 return Ok(false);
             }
             return Err(E::from(Error::from(err)));
         }
+        all_positions.sort_unstable();
+        all_positions.dedup();
         let db = self
             .inner
             .object_database()
             .map_err(|e| E::from(Error::from(e)))?;
-        let mut all_positions = Vec::with_capacity(emitted.len() + boundary.len());
-        all_positions.extend_from_slice(&emitted);
-        all_positions.extend_from_slice(&boundary);
         if !graph
             .covered(&db, &all_positions)
             .map_err(|e| E::from(Error::from(e)))?

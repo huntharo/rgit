@@ -919,3 +919,157 @@ fn wave23_stream_graph_log_and_author_date_order_boundary_scaling_and_parity() -
     }
     Ok(())
 }
+
+#[test]
+fn wave23_stream_graph_log_rejects_corrupt_parent_oid_and_stale_tip_row() -> Result {
+    // Regression for ADR-0002 coverage on `%P` parent OIDs and `use_rev_list`
+    // entry verification: corrupting an excluded merge-base OID in OIDL or a
+    // tip's tree OID in CDAT must cause `try_stream_graph_log` to decline
+    // (`Ok(false)`) before emitting any row so callers fall back to objects.
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+
+        let mut stream = Vec::new();
+        for i in 1..=6usize {
+            let ts = 1_700_000_000 + i * 60;
+            let parent = if i == 1 {
+                String::new()
+            } else {
+                format!("from :{}\n", i - 1)
+            };
+            writeln!(
+                stream,
+                "commit refs/heads/base\nmark :{i}\nauthor A <a@b.test> {ts} +0000\ncommitter C <c@b.test> {ts} +0000\ndata 2\nb\n{parent}M 100644 inline f.txt\ndata 2\n{i}\n"
+            )?;
+        }
+        writeln!(
+            stream,
+            "commit refs/heads/main\nmark :7\nauthor A <a@b.test> 1700000500 +0000\ncommitter C <c@b.test> 1700000500 +0000\ndata 2\nm\nfrom :4\nM 100644 inline m.txt\ndata 2\nm\n"
+        )?;
+        writeln!(
+            stream,
+            "commit refs/heads/main\nmark :8\nauthor A <a@b.test> 1700000600 +0000\ncommitter C <c@b.test> 1700000600 +0000\ndata 2\nm\nfrom :7\nM 100644 inline m.txt\ndata 3\nm2\n"
+        )?;
+        run_fast_import(root, &stream)?;
+        git(root, &["commit-graph", "write", "--reachable"])?;
+
+        let cg_path = root.join(".git/objects/info/commit-graph");
+        let good = std::fs::read(&cg_path)?;
+        let width = if hash == "sha1" { 20 } else { 32 };
+        // Parse chunk table: 8-byte header + (4-byte id, 8-byte offset) entries.
+        let chunk_count = good[6] as usize;
+        let mut oidl = 0usize;
+        let mut cdat = 0usize;
+        for c in 0..chunk_count {
+            let off = 8 + c * 12;
+            let id = &good[off..off + 4];
+            let start = u64::from_be_bytes(good[off + 4..off + 12].try_into()?) as usize;
+            if id == b"OIDL" {
+                oidl = start;
+            } else if id == b"CDAT" {
+                cdat = start;
+            }
+        }
+        assert!(oidl > 0 && cdat > 0);
+
+        let all_ids: Vec<String> = {
+            let mut v: Vec<String> = git_stdout(root, &["rev-list", "--all"])?
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            v.sort();
+            v
+        };
+        let base_id = git_stdout(root, &["merge-base", "base", "main"])?
+            .trim()
+            .to_owned();
+        let tip_id = git_stdout(root, &["rev-parse", "main"])?.trim().to_owned();
+        let base_row = all_ids
+            .iter()
+            .position(|id| id == &base_id)
+            .ok_or("missing base row")?;
+        let tip_row = all_ids
+            .iter()
+            .position(|id| id == &tip_id)
+            .ok_or("missing tip row")?;
+
+        let overwrite_cg = |bytes: &[u8]| -> Result<()> {
+            let mut perms = std::fs::metadata(&cg_path)?.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            std::fs::set_permissions(&cg_path, perms)?;
+            std::fs::write(&cg_path, bytes)?;
+            Ok(())
+        };
+
+        // 1. Corrupt excluded merge-base OID in OIDL: both primary (`base..main`)
+        //    and `use_rev_list` (`--left-right base...main`) with `needs_parents`
+        //    must return `Ok(false)` and emit zero rows.
+        let mut bad_oidl = good.clone();
+        bad_oidl[oidl + base_row * width + width - 1] ^= 0x01;
+        overwrite_cg(&bad_oidl)?;
+
+        let repo = Repository::discover_history(root)?;
+        let mut emitted = 0usize;
+        let primary_ok = repo.try_stream_graph_log(
+            &[BStr::new(b"base..main")],
+            &RevListOptions::default(),
+            false,
+            true,
+            |_| -> Result<()> {
+                emitted += 1;
+                Ok(())
+            },
+        )?;
+        assert!(
+            !primary_ok && emitted == 0,
+            "{hash}: primary graph-log streamed corrupt excluded parent OID"
+        );
+
+        let revlist_ok = repo.try_stream_graph_log(
+            &[BStr::new(b"base...main")],
+            &RevListOptions {
+                left_right: true,
+                ..Default::default()
+            },
+            false,
+            true,
+            |_| -> Result<()> {
+                emitted += 1;
+                Ok(())
+            },
+        )?;
+        assert!(
+            !revlist_ok && emitted == 0,
+            "{hash}: use_rev_list graph-log streamed corrupt excluded parent OID"
+        );
+
+        // 2. Corrupt tip's tree OID in CDAT: `use_rev_list` (`--left-right`)
+        //    with `needs_tree = true` must re-verify entry rows and decline.
+        let mut bad_tip_tree = good.clone();
+        bad_tip_tree[cdat + tip_row * (width + 16) + 3] ^= 0x01;
+        overwrite_cg(&bad_tip_tree)?;
+
+        let repo = Repository::discover_history(root)?;
+        let tip_ok = repo.try_stream_graph_log(
+            &[BStr::new(b"base...main")],
+            &RevListOptions {
+                left_right: true,
+                ..Default::default()
+            },
+            true,
+            false,
+            |_| -> Result<()> {
+                emitted += 1;
+                Ok(())
+            },
+        )?;
+        assert!(
+            !tip_ok && emitted == 0,
+            "{hash}: use_rev_list graph-log trusted corrupt tip tree OID"
+        );
+    }
+    Ok(())
+}
