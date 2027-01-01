@@ -3881,7 +3881,11 @@ independent-tip queries. `describe --contains` uses the revision name walk.
 
 `rev-list --stdin` accepts newline-delimited revision operands up to 16 MiB.
 `--maximal-only` selects tips unreachable from another selected tip.
-`--exclude-first-parent-only` limits the walk from excluded commits.
+`--exclude-first-parent-only` limits the walk from excluded commits. For all
+range exclusions (including `--exclude-first-parent-only`), rgit computes exact
+parent-edge reachability (ADR 0002) even under large committer-date skew, where
+C Git's date-ordered priority queue can stop negative traversal early or leak
+non-first parents.
 `--parents` follows rewritten paths through omitted commits. `--in-commit-order`
 prints newly encountered objects after the commit that introduces them.
 `--no-kept-objects` stops at commits in packs with a keep marker.

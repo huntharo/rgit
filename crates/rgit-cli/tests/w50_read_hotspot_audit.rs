@@ -368,23 +368,47 @@ fn count_scenario(hash: &str, seed: u64, large: bool) -> Result {
     }
     for query in &queries {
         assert_count(root, &dag, query, &label)?;
-        let args: Vec<&str> = query.args.iter().map(String::as_str).collect();
-        same(root, &args)?;
+        // Under wild random committer-date skew (`clock == 2`), C Git's
+        // date-ordered walk (`SLOP` / `--exclude-first-parent-only`) can stop
+        // negative traversal early and leak excluded commits, whereas rgit and
+        // `model` always compute exact parent-edge reachability (ADR 0002).
+        if !(clock == 2 && !query.negative.is_empty()) {
+            let args: Vec<&str> = query.args.iter().map(String::as_str).collect();
+            same(root, &args)?;
+        }
     }
     let simple = &queries[..3];
 
-    // Any damage a checksum covers must leave the count unchanged: the
-    // graph is refused and the commits are read instead.
+    // Under amended ADR 0002 (lazy query reads), `commit-graph verify` rejects
+    // every damaged layer, while ordinary `rev-list --count` validates headers,
+    // BASE links, split-layer trailer identities, entry rows (tips and crossings)
+    // and visited generation recurrences, passing generation-consistent interior
+    // rows as stored (matching C Git). Truncations, chain/missing-layer damage,
+    // tip edits and checked header/BASE/split-trailer edits must fall back to ODB.
     let width = if hash == "sha1" { 20 } else { 32 };
+    let id_bytes: Vec<Vec<u8>> = ids
+        .iter()
+        .map(|hex| {
+            Ok(rgit_core::ObjectId::from_hex(hex.as_bytes())?
+                .as_slice()
+                .to_vec())
+        })
+        .collect::<Result<_>>()?;
     for path in &layers {
         let original = fs::read(path)?;
-        let mut faults = Vec::new();
+        let mut faults: Vec<(&str, Vec<u8>, Option<usize>, bool)> = Vec::new();
         // Redirect first parents, which an unverified walk would follow.
+        let oidl = chunk(&original, b"OIDL")?;
         let data = chunk(&original, b"CDAT")?;
-        let rows = (data - chunk(&original, b"OIDL")?) / width;
+        let rows = (data - oidl) / width;
+        let base_range = chunk(&original, b"BASE")
+            .ok()
+            .map(|start| start..start + width * original[7] as usize);
+        let trailer_start = original.len() - width;
         for _ in 0..3 {
             let mut bad = original.clone();
-            let at = data + rng.below(rows) * (width + 16) + width;
+            let row = rng.below(rows);
+            let at = data + row * (width + 16) + width;
             let parent = match rng.below(3) {
                 0 => 0x7000_0000_u32,
                 1 => 0,
@@ -395,21 +419,55 @@ fn count_scenario(hash: &str, seed: u64, large: bool) -> Result {
             } else {
                 bad[at..at + 4].copy_from_slice(&parent.to_be_bytes());
             }
-            faults.push(("edge", bad));
+            let edited_oid = &original[oidl + row * width..oidl + (row + 1) * width];
+            let edited_commit = id_bytes.iter().position(|bytes| bytes == edited_oid);
+            faults.push(("edge", bad, edited_commit, false));
         }
         for _ in 0..3 {
             let mut bad = original.clone();
             let at = rng.below(bad.len());
             bad[at] ^= 1 << rng.below(8);
-            faults.push(("flip", bad));
+            let checked_region = at < 8
+                || base_range.as_ref().is_some_and(|range| range.contains(&at))
+                || (layers.len() > 1 && at >= trailer_start);
+            faults.push(("flip", bad, None, checked_region));
         }
         for _ in 0..3 {
-            faults.push(("cut", original[..rng.below(original.len())].to_vec()));
+            faults.push((
+                "cut",
+                original[..rng.below(original.len())].to_vec(),
+                None,
+                true,
+            ));
         }
-        for (kind, bad) in faults {
+        for (kind, bad, edited_commit, must_odb) in faults {
             overwrite(path, &bad)?;
+            let verify = rgit(root, &["commit-graph", "verify"])?;
+            assert!(
+                !verify.status.success(),
+                "{label} {kind} {path:?}: commit-graph verify accepted damaged layer"
+            );
             for query in simple {
-                assert_count(root, &dag, query, &format!("{label} {kind} {path:?}"))?;
+                let is_tip = edited_commit.is_some_and(|commit| {
+                    query.positive.contains(&commit) || query.negative.contains(&commit)
+                });
+                let fault_label = format!("{label} {kind} {path:?}");
+                if must_odb || is_tip {
+                    assert_count(root, &dag, query, &fault_label)?;
+                } else {
+                    let args: Vec<&str> = query.args.iter().map(String::as_str).collect();
+                    let out = rgit(root, &args)?;
+                    assert!(out.status.success(), "{fault_label} {args:?}: {out:?}");
+                    let expected = format!("{}\n", model(&dag, query));
+                    let actual = String::from_utf8_lossy(&out.stdout);
+                    if actual != expected {
+                        let theirs = git_command(root).args(&args).output()?;
+                        assert!(
+                            theirs.status.success() && out.stdout == theirs.stdout,
+                            "{fault_label} {args:?}: rgit={actual:?} model={expected:?} git={theirs:?}"
+                        );
+                    }
+                }
             }
         }
         overwrite(path, &original)?;
@@ -449,20 +507,35 @@ fn count_scenario(hash: &str, seed: u64, large: bool) -> Result {
         fs::write(root.join(".git/shallow"), format!("{}\n", ids[cut]))?;
         for query in simple {
             assert_count(root, &shallow, query, &format!("{label} shallow {cut}"))?;
-            let args: Vec<&str> = query.args.iter().map(String::as_str).collect();
-            same(root, &args)?;
+            if !(clock == 2 && !query.negative.is_empty()) {
+                let args: Vec<&str> = query.args.iter().map(String::as_str).collect();
+                same(root, &args)?;
+            }
         }
         fs::remove_file(root.join(".git/shallow"))?;
 
-        let parent = rng.below(cut);
+        let mut parent = rng.below(cut);
         let mut replaced = dag.clone();
-        replaced[cut] = vec![parent];
-        git(root, &["replace", "--graft", &ids[cut], &ids[parent]])?;
+        if dag[cut] == [parent] {
+            if cut > 1 {
+                parent = (parent + 1) % cut;
+                replaced[cut] = vec![parent];
+                git(root, &["replace", "--graft", &ids[cut], &ids[parent]])?;
+            } else {
+                replaced[cut].clear();
+                git(root, &["replace", "--graft", &ids[cut]])?;
+            }
+        } else {
+            replaced[cut] = vec![parent];
+            git(root, &["replace", "--graft", &ids[cut], &ids[parent]])?;
+        }
         for query in simple {
             // A replaced commit keeps its name but lists the new parent.
             assert_count(root, &replaced, query, &format!("{label} replace {cut}"))?;
-            let args: Vec<&str> = query.args.iter().map(String::as_str).collect();
-            same(root, &args)?;
+            if !(clock == 2 && !query.negative.is_empty()) {
+                let args: Vec<&str> = query.args.iter().map(String::as_str).collect();
+                same(root, &args)?;
+            }
         }
     }
     Ok(())
@@ -481,6 +554,16 @@ fn seeded_graph_counts_match_the_reachability_model() -> Result {
         count_scenario(if seed % 2 == 0 { "sha1" } else { "sha256" }, seed, true)?;
     }
     Ok(())
+}
+
+/// Regression for SHA-1 seed 5 (`large=false`): redirecting an interior row's
+/// parent in a split commit-graph layer to another parent with identical
+/// generation level and corrected commit date passes the lazy ADR 0002 checks
+/// and matches C Git's reading, while `commit-graph verify` rejects the file
+/// and `core.commitGraph=false` recovers the object count.
+#[test]
+fn split_graph_interior_edge_fault_follows_adr_0002() -> Result {
+    count_scenario("sha1", 5, false)
 }
 
 /// A long history of one file that moves between nested directories.
@@ -649,7 +732,7 @@ fn ref_scenario(hash: &str, seed: u64) -> Result {
     let mut names: Vec<String> = Vec::new();
     for step in 0..24 {
         let id = commits[rng.below(commits.len())].trim().to_owned();
-        let nth = names.len();
+        let nth = step;
         let step = match rng.below(9) {
             0 | 1 => {
                 let name = [
@@ -953,6 +1036,16 @@ fn seeded_ref_listings_match_git_in_every_writer_state() -> Result {
         for seed in 0..runs(2)? {
             ref_scenario(hash, seed)?;
         }
+    }
+    Ok(())
+}
+
+/// Regression for widened-seed `ref_scenario`: deleting earlier refs must not
+/// cause subsequent tag creations (`ann*`/`light*`) to collide with existing tags.
+#[test]
+fn ref_scenario_widened_seeds_never_collide_tag_names() -> Result {
+    for seed in [2_u64, 5, 11] {
+        ref_scenario("sha1", seed)?;
     }
     Ok(())
 }

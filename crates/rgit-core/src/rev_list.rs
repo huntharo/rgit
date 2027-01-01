@@ -1501,10 +1501,13 @@ impl QueryWalk {
 
     /// Boundaries start in reverse discovery order. A child on the
     /// boundary must precede its parent even when dates are skewed.
+    /// Date and author-date walks pick the newest ready boundary by the
+    /// requested timestamp, breaking ties in reverse discovery order.
     fn boundary_of(
-        &self,
+        &mut self,
         shown: &[ObjectId],
         parents: &HashMap<ObjectId, Vec<ObjectId>>,
+        order: Order,
     ) -> Result<Vec<ObjectId>, Error> {
         let mut seen: HashSet<_> = shown.iter().copied().collect();
         let mut pending = Vec::new();
@@ -1534,14 +1537,40 @@ impl QueryWalk {
             edges.insert(id, links);
         }
         pending.retain(|id| !children.contains_key(id));
-        let mut result = Vec::new();
-        while let Some(id) = pending.pop() {
-            result.push(id);
-            for parent in edges.remove(&id).unwrap_or_default() {
-                if let Some(n) = children.get_mut(&parent) {
-                    *n -= 1;
-                    if *n == 0 {
-                        pending.push(parent);
+        let mut result = Vec::with_capacity(members.len());
+        match order {
+            Order::Default | Order::Topo => {
+                while let Some(id) = pending.pop() {
+                    result.push(id);
+                    for parent in edges.remove(&id).unwrap_or_default() {
+                        if let Some(n) = children.get_mut(&parent) {
+                            *n -= 1;
+                            if *n == 0 {
+                                pending.push(parent);
+                            }
+                        }
+                    }
+                }
+            }
+            Order::Date | Order::AuthorDate => {
+                let mut serial = 0usize;
+                let mut ready = BinaryHeap::new();
+                for id in pending.into_iter().rev() {
+                    let time = self.boundary_time(id, order)?;
+                    ready.push((time, Reverse(serial), id));
+                    serial += 1;
+                }
+                while let Some((_, _, id)) = ready.pop() {
+                    result.push(id);
+                    for parent in edges.remove(&id).unwrap_or_default() {
+                        if let Some(n) = children.get_mut(&parent) {
+                            *n -= 1;
+                            if *n == 0 {
+                                let time = self.boundary_time(parent, order)?;
+                                ready.push((time, Reverse(serial), parent));
+                                serial += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -1550,6 +1579,18 @@ impl QueryWalk {
             return Err(Error::GraphCycle);
         }
         Ok(result)
+    }
+
+    fn boundary_time(&mut self, id: ObjectId, order: Order) -> Result<i64, Error> {
+        if order == Order::AuthorDate {
+            self.author_time(id)
+        } else if let Some(node) = self.nodes.get(&id) {
+            Ok(node.time)
+        } else if let Some(pos) = self.graph.position(id.oid()) {
+            Ok(self.graph.time(pos))
+        } else {
+            Ok(0)
+        }
     }
 
     fn author_time(&mut self, id: ObjectId) -> Result<i64, Error> {
@@ -3771,7 +3812,7 @@ impl Repository {
             } else {
                 commits.iter().map(|entry| entry.id).collect()
             };
-            let boundary = walk.boundary_of(&forward, &parents)?;
+            let boundary = walk.boundary_of(&forward, &parents, options.order)?;
             if options.include_parents {
                 for &id in &boundary {
                     if !options.first_parent
