@@ -1,0 +1,2370 @@
+{
+  "rgit_sha": "bf237385a89ac0f2de03dfa1fbf8d12a0c3c68c7",
+  "repos": {
+    "gitoxide": {
+      "repo": "gitoxide",
+      "cases": [
+        {
+          "ts": "2027-01-01T01:19:19Z",
+          "fixture": "gitoxide",
+          "case_id": "shootout_index_pack",
+          "upstream": "p5302",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "index-pack --stdin (pack indexing phase)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 12198.705,
+            "cpu_ms": 16625.964,
+            "peak_rss_mib": 167.21,
+            "stdout_bytes": 46,
+            "stdout_sha256": "0cb52a1cb182dfe48471140be2b86d1a325d30eb5bfc5d171d84badbebb3117b",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              12582.088,
+              11961.404,
+              12198.705
+            ],
+            "isolation_violations": [],
+            "state_sha256": "594e81abace09a9d9313c9d5001ab61526760cf5b1ba685104e0df840feeaa09"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 6086.71,
+            "cpu_ms": 10772.299,
+            "peak_rss_mib": 213.44,
+            "stdout_bytes": 46,
+            "stdout_sha256": "0cb52a1cb182dfe48471140be2b86d1a325d30eb5bfc5d171d84badbebb3117b",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              5980.098,
+              6244.58,
+              6086.71
+            ],
+            "isolation_violations": [],
+            "state_sha256": "594e81abace09a9d9313c9d5001ab61526760cf5b1ba685104e0df840feeaa09"
+          },
+          "wall_ratio": 0.498963619498955,
+          "cpu_ratio": 0.6479202649542608,
+          "rss_ratio": 1.2764786795048142,
+          "command": "index-pack --stdin",
+          "samples": {
+            "git": [
+              [
+                12582.088,
+                167.21,
+                0,
+                "0cb52a1cb182dfe48471140be2b86d1a325d30eb5bfc5d171d84badbebb3117b",
+                "594e81abace09a9d9313c9d5001ab61526760cf5b1ba685104e0df840feeaa09"
+              ],
+              [
+                11961.404,
+                172.37,
+                0,
+                "0cb52a1cb182dfe48471140be2b86d1a325d30eb5bfc5d171d84badbebb3117b",
+                "594e81abace09a9d9313c9d5001ab61526760cf5b1ba685104e0df840feeaa09"
+              ],
+              [
+                12198.705,
+                153.27,
+                0,
+                "0cb52a1cb182dfe48471140be2b86d1a325d30eb5bfc5d171d84badbebb3117b",
+                "594e81abace09a9d9313c9d5001ab61526760cf5b1ba685104e0df840feeaa09"
+              ]
+            ],
+            "rgit": [
+              [
+                5980.098,
+                216.47,
+                0,
+                "0cb52a1cb182dfe48471140be2b86d1a325d30eb5bfc5d171d84badbebb3117b",
+                "594e81abace09a9d9313c9d5001ab61526760cf5b1ba685104e0df840feeaa09"
+              ],
+              [
+                6244.58,
+                213.44,
+                0,
+                "0cb52a1cb182dfe48471140be2b86d1a325d30eb5bfc5d171d84badbebb3117b",
+                "594e81abace09a9d9313c9d5001ab61526760cf5b1ba685104e0df840feeaa09"
+              ],
+              [
+                6086.71,
+                198.94,
+                0,
+                "0cb52a1cb182dfe48471140be2b86d1a325d30eb5bfc5d171d84badbebb3117b",
+                "594e81abace09a9d9313c9d5001ab61526760cf5b1ba685104e0df840feeaa09"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:20:55Z",
+          "fixture": "gitoxide",
+          "case_id": "shootout_clone_http_no_checkout",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "clone --no-checkout over Smart HTTP v2 (download + pack indexing)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 15800.884,
+            "cpu_ms": 23142.226,
+            "peak_rss_mib": 175.53,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              15800.884,
+              15910.391,
+              14641.832
+            ],
+            "isolation_violations": [],
+            "state_sha256": "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 7439.825,
+            "cpu_ms": 9746.606,
+            "peak_rss_mib": 246.97,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              7439.044,
+              7910.346,
+              7439.825
+            ],
+            "isolation_violations": [],
+            "state_sha256": "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+          },
+          "wall_ratio": 0.4708486563156846,
+          "cpu_ratio": 0.42116112771519904,
+          "rss_ratio": 1.406995955107389,
+          "command": "clone -q --no-checkout http://127.0.0.1:46335/repo.git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                15800.884,
+                180.74,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                15910.391,
+                175.53,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                14641.832,
+                175.19,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ]
+            ],
+            "rgit": [
+              [
+                7439.044,
+                273.4,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                7910.346,
+                246.97,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                7439.825,
+                229.52,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:22:25Z",
+          "fixture": "gitoxide",
+          "case_id": "shootout_clone_http_checkout",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "clone over Smart HTTP v2 (download + pack indexing + initial checkout)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 14347.836,
+            "cpu_ms": 20423.336,
+            "peak_rss_mib": 181.33,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              14347.836,
+              13047.216,
+              14636.459
+            ],
+            "isolation_violations": [],
+            "state_sha256": "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 7711.141,
+            "cpu_ms": 9221.027,
+            "peak_rss_mib": 279.0,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              7711.141,
+              7273.396,
+              7994.892
+            ],
+            "isolation_violations": [],
+            "state_sha256": "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+          },
+          "wall_ratio": 0.5374427892819517,
+          "cpu_ratio": 0.4514946529793174,
+          "rss_ratio": 1.5386312248386917,
+          "command": "clone -q http://127.0.0.1:46335/repo.git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                14347.836,
+                170.59,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                13047.216,
+                182.27,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                14636.459,
+                181.33,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ]
+            ],
+            "rgit": [
+              [
+                7711.141,
+                279.0,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                7273.396,
+                299.99,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                7994.892,
+                262.29,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:22:25Z",
+          "fixture": "gitoxide",
+          "case_id": "shootout_clone_reference",
+          "upstream": "p5601",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P6",
+          "description": "clone --no-checkout --reference <repo> <repo>",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 37.857,
+            "cpu_ms": 36.918,
+            "peak_rss_mib": 23.61,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              46.829,
+              43.569,
+              34.939,
+              32.388,
+              37.857
+            ],
+            "isolation_violations": [],
+            "state_sha256": "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 29.958,
+            "cpu_ms": 27.497,
+            "peak_rss_mib": 23.75,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              29.822,
+              44.7,
+              29.958,
+              27.977,
+              45.073
+            ],
+            "isolation_violations": [],
+            "state_sha256": "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+          },
+          "wall_ratio": 0.791346382439179,
+          "cpu_ratio": 0.7448128284305758,
+          "rss_ratio": 1.0059296908089792,
+          "command": "clone -q --no-checkout --reference /home/user/oss/gitoxide /home/user/oss/gitoxide $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                46.829,
+                23.76,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                43.569,
+                23.5,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                34.939,
+                23.68,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                32.388,
+                23.61,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                37.857,
+                23.48,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ]
+            ],
+            "rgit": [
+              [
+                29.822,
+                23.75,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                44.7,
+                23.23,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                29.958,
+                23.02,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                27.977,
+                23.91,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                45.073,
+                23.93,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:23:16Z",
+          "fixture": "gitoxide",
+          "case_id": "shootout_clone_filter_tree0",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-A",
+          "description": "clone --no-checkout --filter=tree:0 file://<repo>",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 12035.747,
+            "cpu_ms": 18012.945,
+            "peak_rss_mib": 469.34,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "warning: filtering not recognized by server, ignoring",
+            "samples_wall_ms": [
+              12035.747,
+              11990.049,
+              12386.593
+            ],
+            "isolation_violations": [],
+            "state_sha256": "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 547.617,
+            "cpu_ms": 740.257,
+            "peak_rss_mib": 74.58,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              569.445,
+              547.617,
+              516.731
+            ],
+            "isolation_violations": [],
+            "state_sha256": "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+          },
+          "wall_ratio": 0.045499211640125034,
+          "cpu_ratio": 0.04109583413484025,
+          "rss_ratio": 0.15890399284101078,
+          "command": "clone -q --no-checkout --filter=tree:0 file:///home/user/oss/gitoxide $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                12035.747,
+                467.84,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                11990.049,
+                469.34,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                12386.593,
+                470.31,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ]
+            ],
+            "rgit": [
+              [
+                569.445,
+                75.19,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                547.617,
+                74.38,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ],
+              [
+                516.731,
+                74.58,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "3878d33699b755c378db7cf83ece0220b787df11b7a51c4fffb3605bbe9d80d9"
+              ]
+            ]
+          }
+        }
+      ],
+      "derived_initial_checkout_ms": {
+        "git": 0.0,
+        "rgit": 271.316,
+        "ratio": null
+      }
+    },
+    "git": {
+      "repo": "git",
+      "cases": [
+        {
+          "ts": "2027-01-01T01:24:40Z",
+          "fixture": "git",
+          "case_id": "shootout_index_pack",
+          "upstream": "p5302",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "index-pack --stdin (pack indexing phase)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 12090.358,
+            "cpu_ms": 29889.25,
+            "peak_rss_mib": 68.38,
+            "stdout_bytes": 46,
+            "stdout_sha256": "779b206862b2f7f004ca62149a2d83990cdbb0a325fd484988ab7056ff547d3b",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              11850.494,
+              12547.452,
+              12090.358
+            ],
+            "isolation_violations": [],
+            "state_sha256": "1e33099df536a38b0adcf40fa5f20033d089109a9915e61b7632ee06d7f3b31b"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 6362.374,
+            "cpu_ms": 23561.552,
+            "peak_rss_mib": 117.47,
+            "stdout_bytes": 46,
+            "stdout_sha256": "779b206862b2f7f004ca62149a2d83990cdbb0a325fd484988ab7056ff547d3b",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              7174.585,
+              6362.374,
+              6279.561
+            ],
+            "isolation_violations": [],
+            "state_sha256": "1e33099df536a38b0adcf40fa5f20033d089109a9915e61b7632ee06d7f3b31b"
+          },
+          "wall_ratio": 0.5262353687128205,
+          "cpu_ratio": 0.7882951897421313,
+          "rss_ratio": 1.7178999707516818,
+          "command": "index-pack --stdin",
+          "samples": {
+            "git": [
+              [
+                11850.494,
+                65.97,
+                0,
+                "779b206862b2f7f004ca62149a2d83990cdbb0a325fd484988ab7056ff547d3b",
+                "1e33099df536a38b0adcf40fa5f20033d089109a9915e61b7632ee06d7f3b31b"
+              ],
+              [
+                12547.452,
+                68.38,
+                0,
+                "779b206862b2f7f004ca62149a2d83990cdbb0a325fd484988ab7056ff547d3b",
+                "1e33099df536a38b0adcf40fa5f20033d089109a9915e61b7632ee06d7f3b31b"
+              ],
+              [
+                12090.358,
+                70.97,
+                0,
+                "779b206862b2f7f004ca62149a2d83990cdbb0a325fd484988ab7056ff547d3b",
+                "1e33099df536a38b0adcf40fa5f20033d089109a9915e61b7632ee06d7f3b31b"
+              ]
+            ],
+            "rgit": [
+              [
+                7174.585,
+                117.47,
+                0,
+                "779b206862b2f7f004ca62149a2d83990cdbb0a325fd484988ab7056ff547d3b",
+                "1e33099df536a38b0adcf40fa5f20033d089109a9915e61b7632ee06d7f3b31b"
+              ],
+              [
+                6362.374,
+                113.63,
+                0,
+                "779b206862b2f7f004ca62149a2d83990cdbb0a325fd484988ab7056ff547d3b",
+                "1e33099df536a38b0adcf40fa5f20033d089109a9915e61b7632ee06d7f3b31b"
+              ],
+              [
+                6279.561,
+                120.05,
+                0,
+                "779b206862b2f7f004ca62149a2d83990cdbb0a325fd484988ab7056ff547d3b",
+                "1e33099df536a38b0adcf40fa5f20033d089109a9915e61b7632ee06d7f3b31b"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:26:37Z",
+          "fixture": "git",
+          "case_id": "shootout_clone_http_no_checkout",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "clone --no-checkout over Smart HTTP v2 (download + pack indexing)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 18707.419,
+            "cpu_ms": 34899.039,
+            "peak_rss_mib": 100.96,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              18848.084,
+              18386.375,
+              18707.419
+            ],
+            "isolation_violations": [],
+            "state_sha256": "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 10067.352,
+            "cpu_ms": 20016.681,
+            "peak_rss_mib": 153.26,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              10067.352,
+              9574.896,
+              10470.393
+            ],
+            "isolation_violations": [],
+            "state_sha256": "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+          },
+          "wall_ratio": 0.5381475659469647,
+          "cpu_ratio": 0.573559661628505,
+          "rss_ratio": 1.518026941362916,
+          "command": "clone -q --no-checkout http://127.0.0.1:36777/repo.git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                18848.084,
+                99.52,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                18386.375,
+                103.63,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                18707.419,
+                100.96,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ]
+            ],
+            "rgit": [
+              [
+                10067.352,
+                153.26,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                9574.896,
+                154.22,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                10470.393,
+                152.72,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:28:53Z",
+          "fixture": "git",
+          "case_id": "shootout_clone_http_checkout",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "clone over Smart HTTP v2 (download + pack indexing + initial checkout)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 21377.579,
+            "cpu_ms": 41260.861,
+            "peak_rss_mib": 101.61,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              21377.579,
+              20216.241,
+              23931.772
+            ],
+            "isolation_violations": [],
+            "state_sha256": "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 11649.371,
+            "cpu_ms": 27847.974,
+            "peak_rss_mib": 153.18,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              16232.787,
+              11649.371,
+              11576.174
+            ],
+            "isolation_violations": [],
+            "state_sha256": "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+          },
+          "wall_ratio": 0.5449340638619555,
+          "cpu_ratio": 0.6749246943731979,
+          "rss_ratio": 1.5075287865367584,
+          "command": "clone -q http://127.0.0.1:36777/repo.git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                21377.579,
+                101.61,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                20216.241,
+                98.84,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                23931.772,
+                103.19,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ]
+            ],
+            "rgit": [
+              [
+                16232.787,
+                153.18,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                11649.371,
+                152.07,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                11576.174,
+                156.75,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:28:53Z",
+          "fixture": "git",
+          "case_id": "shootout_clone_reference",
+          "upstream": "p5601",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P6",
+          "description": "clone --no-checkout --reference <repo> <repo>",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 32.904,
+            "cpu_ms": 32.587,
+            "peak_rss_mib": 38.87,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              32.904,
+              30.684,
+              32.429,
+              36.609,
+              39.87
+            ],
+            "isolation_violations": [],
+            "state_sha256": "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 32.725,
+            "cpu_ms": 29.103,
+            "peak_rss_mib": 21.95,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              27.026,
+              27.225,
+              34.623,
+              37.331,
+              32.725
+            ],
+            "isolation_violations": [],
+            "state_sha256": "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+          },
+          "wall_ratio": 0.9945599319231704,
+          "cpu_ratio": 0.8930862000184122,
+          "rss_ratio": 0.5647028556727554,
+          "command": "clone -q --no-checkout --reference /home/user/oss/git /home/user/oss/git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                32.904,
+                38.97,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                30.684,
+                38.86,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                32.429,
+                38.87,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                36.609,
+                38.89,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                39.87,
+                38.75,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ]
+            ],
+            "rgit": [
+              [
+                27.026,
+                21.94,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                27.225,
+                22.02,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                34.623,
+                21.95,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                37.331,
+                21.59,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                32.725,
+                22.11,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:30:12Z",
+          "fixture": "git",
+          "case_id": "shootout_clone_filter_tree0",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-A",
+          "description": "clone --no-checkout --filter=tree:0 file://<repo>",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 18414.928,
+            "cpu_ms": 40841.147,
+            "peak_rss_mib": 528.29,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "warning: filtering not recognized by server, ignoring",
+            "samples_wall_ms": [
+              22015.667,
+              18414.928,
+              18093.875
+            ],
+            "isolation_violations": [],
+            "state_sha256": "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 764.67,
+            "cpu_ms": 1338.58,
+            "peak_rss_mib": 83.19,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              764.67,
+              732.033,
+              881.009
+            ],
+            "isolation_violations": [],
+            "state_sha256": "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+          },
+          "wall_ratio": 0.04152446319638067,
+          "cpu_ratio": 0.032775279303492624,
+          "rss_ratio": 0.15747032879668366,
+          "command": "clone -q --no-checkout --filter=tree:0 file:///home/user/oss/git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                22015.667,
+                528.5,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                18414.928,
+                528.29,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                18093.875,
+                528.15,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ]
+            ],
+            "rgit": [
+              [
+                764.67,
+                82.75,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                732.033,
+                83.33,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ],
+              [
+                881.009,
+                83.19,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "fb916fe9b372aaa00695d44abf7bcf953f06d42ea5fed8aa4321248fdfd3ff77"
+              ]
+            ]
+          }
+        }
+      ],
+      "derived_initial_checkout_ms": {
+        "git": 2670.16,
+        "rgit": 1582.019,
+        "ratio": 0.592
+      }
+    },
+    "go": {
+      "repo": "go",
+      "cases": [
+        {
+          "ts": "2027-01-01T01:32:34Z",
+          "fixture": "go",
+          "case_id": "shootout_index_pack",
+          "upstream": "p5302",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "index-pack --stdin (pack indexing phase)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 18659.907,
+            "cpu_ms": 42896.196,
+            "peak_rss_mib": 159.39,
+            "stdout_bytes": 46,
+            "stdout_sha256": "995c75a79421e6ffce5ed79a0650079e99541c3da8e23937fac1b8d83e3e0dbc",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              18432.027,
+              18659.907,
+              20299.549
+            ],
+            "isolation_violations": [],
+            "state_sha256": "637aecb3a690bed2cb3aed82ef810f85439b0d439130efb20b5eb4c10843608e"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 9782.085,
+            "cpu_ms": 33390.79,
+            "peak_rss_mib": 204.85,
+            "stdout_bytes": 46,
+            "stdout_sha256": "995c75a79421e6ffce5ed79a0650079e99541c3da8e23937fac1b8d83e3e0dbc",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              9664.474,
+              9894.626,
+              9782.085
+            ],
+            "isolation_violations": [],
+            "state_sha256": "637aecb3a690bed2cb3aed82ef810f85439b0d439130efb20b5eb4c10843608e"
+          },
+          "wall_ratio": 0.5242301046838015,
+          "cpu_ratio": 0.778409115810642,
+          "rss_ratio": 1.285212372168894,
+          "command": "index-pack --stdin",
+          "samples": {
+            "git": [
+              [
+                18432.027,
+                155.75,
+                0,
+                "995c75a79421e6ffce5ed79a0650079e99541c3da8e23937fac1b8d83e3e0dbc",
+                "637aecb3a690bed2cb3aed82ef810f85439b0d439130efb20b5eb4c10843608e"
+              ],
+              [
+                18659.907,
+                159.6,
+                0,
+                "995c75a79421e6ffce5ed79a0650079e99541c3da8e23937fac1b8d83e3e0dbc",
+                "637aecb3a690bed2cb3aed82ef810f85439b0d439130efb20b5eb4c10843608e"
+              ],
+              [
+                20299.549,
+                159.39,
+                0,
+                "995c75a79421e6ffce5ed79a0650079e99541c3da8e23937fac1b8d83e3e0dbc",
+                "637aecb3a690bed2cb3aed82ef810f85439b0d439130efb20b5eb4c10843608e"
+              ]
+            ],
+            "rgit": [
+              [
+                9664.474,
+                204.85,
+                0,
+                "995c75a79421e6ffce5ed79a0650079e99541c3da8e23937fac1b8d83e3e0dbc",
+                "637aecb3a690bed2cb3aed82ef810f85439b0d439130efb20b5eb4c10843608e"
+              ],
+              [
+                9894.626,
+                213.58,
+                0,
+                "995c75a79421e6ffce5ed79a0650079e99541c3da8e23937fac1b8d83e3e0dbc",
+                "637aecb3a690bed2cb3aed82ef810f85439b0d439130efb20b5eb4c10843608e"
+              ],
+              [
+                9782.085,
+                199.5,
+                0,
+                "995c75a79421e6ffce5ed79a0650079e99541c3da8e23937fac1b8d83e3e0dbc",
+                "637aecb3a690bed2cb3aed82ef810f85439b0d439130efb20b5eb4c10843608e"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:34:07Z",
+          "fixture": "go",
+          "case_id": "shootout_clone_http_no_checkout",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "clone --no-checkout over Smart HTTP v2 (download + pack indexing)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 29351.645,
+            "cpu_ms": 56008.221,
+            "peak_rss_mib": 216.1,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              29351.645
+            ],
+            "isolation_violations": [],
+            "state_sha256": "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 16602.898,
+            "cpu_ms": 31004.548,
+            "peak_rss_mib": 257.83,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              16602.898
+            ],
+            "isolation_violations": [],
+            "state_sha256": "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+          },
+          "wall_ratio": 0.5656547699456027,
+          "cpu_ratio": 0.553571376602017,
+          "rss_ratio": 1.193105043961129,
+          "command": "clone -q --no-checkout http://127.0.0.1:40557/repo.git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                29351.645,
+                216.1,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ]
+            ],
+            "rgit": [
+              [
+                16602.898,
+                257.83,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:35:35Z",
+          "fixture": "go",
+          "case_id": "shootout_clone_http_checkout",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "clone over Smart HTTP v2 (download + pack indexing + initial checkout)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 26995.22,
+            "cpu_ms": 53117.801,
+            "peak_rss_mib": 211.4,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              26995.22
+            ],
+            "isolation_violations": [],
+            "state_sha256": "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 13923.099,
+            "cpu_ms": 24431.215,
+            "peak_rss_mib": 263.49,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              13923.099
+            ],
+            "isolation_violations": [],
+            "state_sha256": "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+          },
+          "wall_ratio": 0.515761642246294,
+          "cpu_ratio": 0.45994402140254265,
+          "rss_ratio": 1.2464049195837275,
+          "command": "clone -q http://127.0.0.1:40557/repo.git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                26995.22,
+                211.4,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ]
+            ],
+            "rgit": [
+              [
+                13923.099,
+                263.49,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:35:35Z",
+          "fixture": "go",
+          "case_id": "shootout_clone_reference",
+          "upstream": "p5601",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P6",
+          "description": "clone --no-checkout --reference <repo> <repo>",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 34.285,
+            "cpu_ms": 31.229,
+            "peak_rss_mib": 41.94,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              36.844,
+              34.285,
+              34.483,
+              25.759,
+              21.137
+            ],
+            "isolation_violations": [],
+            "state_sha256": "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 21.43,
+            "cpu_ms": 14.974,
+            "peak_rss_mib": 20.6,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              21.43,
+              22.537,
+              14.147,
+              17.141,
+              24.729
+            ],
+            "isolation_violations": [],
+            "state_sha256": "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+          },
+          "wall_ratio": 0.6250546886393467,
+          "cpu_ratio": 0.47949021742611037,
+          "rss_ratio": 0.49117787315212214,
+          "command": "clone -q --no-checkout --reference /home/user/oss/go /home/user/oss/go $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                36.844,
+                41.83,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                34.285,
+                41.94,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                34.483,
+                42.01,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                25.759,
+                41.79,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                21.137,
+                42.04,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ]
+            ],
+            "rgit": [
+              [
+                21.43,
+                20.64,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                22.537,
+                20.6,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                14.147,
+                20.65,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                17.141,
+                20.56,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                24.729,
+                20.46,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:37:15Z",
+          "fixture": "go",
+          "case_id": "shootout_clone_filter_tree0",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-A",
+          "description": "clone --no-checkout --filter=tree:0 file://<repo>",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 23652.89,
+            "cpu_ms": 51795.156,
+            "peak_rss_mib": 749.6,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "warning: filtering not recognized by server, ignoring",
+            "samples_wall_ms": [
+              23652.89,
+              23138.411,
+              24499.383
+            ],
+            "isolation_violations": [],
+            "state_sha256": "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 827.951,
+            "cpu_ms": 1373.17,
+            "peak_rss_mib": 82.86,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              827.951,
+              696.558,
+              987.799
+            ],
+            "isolation_violations": [],
+            "state_sha256": "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+          },
+          "wall_ratio": 0.035004221471456556,
+          "cpu_ratio": 0.026511552547500775,
+          "rss_ratio": 0.11053895410885806,
+          "command": "clone -q --no-checkout --filter=tree:0 file:///home/user/oss/go $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                23652.89,
+                749.6,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                23138.411,
+                749.6,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                24499.383,
+                749.55,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ]
+            ],
+            "rgit": [
+              [
+                827.951,
+                83.31,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                696.558,
+                82.86,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ],
+              [
+                987.799,
+                82.63,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "2496f57c31b8b6b0ae84822cddb3909b6211a8bed0102af010d5cebdcd6e9c47"
+              ]
+            ]
+          }
+        }
+      ],
+      "derived_initial_checkout_ms": {
+        "git": 0.0,
+        "rgit": 0.0,
+        "ratio": null
+      }
+    },
+    "vscode": {
+      "repo": "vscode",
+      "cases": [
+        {
+          "ts": "2027-01-01T01:41:01Z",
+          "fixture": "vscode",
+          "case_id": "shootout_index_pack",
+          "upstream": "p5302",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "index-pack --stdin (pack indexing phase)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 52439.008,
+            "cpu_ms": 115837.623,
+            "peak_rss_mib": 280.51,
+            "stdout_bytes": 46,
+            "stdout_sha256": "2392dfcb35e998112a6ef13c896824e6a300b46299273d8cf0e708e80076d925",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              52439.008
+            ],
+            "isolation_violations": [],
+            "state_sha256": "ebdf27cea16d7887c65b3c892647cf07fafe7cf3239ba4c952a3d7f7d0b85629"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 28139.264,
+            "cpu_ms": 86293.037,
+            "peak_rss_mib": 404.59,
+            "stdout_bytes": 46,
+            "stdout_sha256": "2392dfcb35e998112a6ef13c896824e6a300b46299273d8cf0e708e80076d925",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              28139.264
+            ],
+            "isolation_violations": [],
+            "state_sha256": "ebdf27cea16d7887c65b3c892647cf07fafe7cf3239ba4c952a3d7f7d0b85629"
+          },
+          "wall_ratio": 0.5366093881867483,
+          "cpu_ratio": 0.7449482712538049,
+          "rss_ratio": 1.4423371715803357,
+          "command": "index-pack --stdin",
+          "samples": {
+            "git": [
+              [
+                52439.008,
+                280.51,
+                0,
+                "2392dfcb35e998112a6ef13c896824e6a300b46299273d8cf0e708e80076d925",
+                "ebdf27cea16d7887c65b3c892647cf07fafe7cf3239ba4c952a3d7f7d0b85629"
+              ]
+            ],
+            "rgit": [
+              [
+                28139.264,
+                404.59,
+                0,
+                "2392dfcb35e998112a6ef13c896824e6a300b46299273d8cf0e708e80076d925",
+                "ebdf27cea16d7887c65b3c892647cf07fafe7cf3239ba4c952a3d7f7d0b85629"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:45:04Z",
+          "fixture": "vscode",
+          "case_id": "shootout_clone_http_no_checkout",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "clone --no-checkout over Smart HTTP v2 (download + pack indexing)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 94331.277,
+            "cpu_ms": 162162.321,
+            "peak_rss_mib": 461.66,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              94331.277
+            ],
+            "isolation_violations": [],
+            "state_sha256": "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 38450.094,
+            "cpu_ms": 57280.431,
+            "peak_rss_mib": 468.3,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              38450.094
+            ],
+            "isolation_violations": [],
+            "state_sha256": "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+          },
+          "wall_ratio": 0.40760705486898047,
+          "cpu_ratio": 0.3532289785122155,
+          "rss_ratio": 1.0143828791751506,
+          "command": "clone -q --no-checkout http://127.0.0.1:34797/repo.git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                94331.277,
+                461.66,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ]
+            ],
+            "rgit": [
+              [
+                38450.094,
+                468.3,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:48:28Z",
+          "fixture": "vscode",
+          "case_id": "shootout_clone_http_checkout",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "clone over Smart HTTP v2 (download + pack indexing + initial checkout)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 63582.656,
+            "cpu_ms": 106536.372,
+            "peak_rss_mib": 472.13,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              63582.656
+            ],
+            "isolation_violations": [],
+            "state_sha256": "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 33697.479,
+            "cpu_ms": 50606.963,
+            "peak_rss_mib": 476.21,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              33697.479
+            ],
+            "isolation_violations": [],
+            "state_sha256": "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+          },
+          "wall_ratio": 0.5299791031063565,
+          "cpu_ratio": 0.4750205216299275,
+          "rss_ratio": 1.0086416876707687,
+          "command": "clone -q http://127.0.0.1:34797/repo.git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                63582.656,
+                472.13,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ]
+            ],
+            "rgit": [
+              [
+                33697.479,
+                476.21,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:48:29Z",
+          "fixture": "vscode",
+          "case_id": "shootout_clone_reference",
+          "upstream": "p5601",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P6",
+          "description": "clone --no-checkout --reference <repo> <repo>",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 25.077,
+            "cpu_ms": 23.78,
+            "peak_rss_mib": 91.5,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              23.812,
+              25.077,
+              32.916,
+              29.384,
+              23.556
+            ],
+            "isolation_violations": [],
+            "state_sha256": "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 24.804,
+            "cpu_ms": 21.639,
+            "peak_rss_mib": 21.83,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              21.329,
+              25.403,
+              21.79,
+              28.279,
+              24.804
+            ],
+            "isolation_violations": [],
+            "state_sha256": "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+          },
+          "wall_ratio": 0.989113530326594,
+          "cpu_ratio": 0.9099663582842724,
+          "rss_ratio": 0.23857923497267758,
+          "command": "clone -q --no-checkout --reference /home/user/oss/vscode /home/user/oss/vscode $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                23.812,
+                91.5,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ],
+              [
+                25.077,
+                91.34,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ],
+              [
+                32.916,
+                91.59,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ],
+              [
+                29.384,
+                91.57,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ],
+              [
+                23.556,
+                91.32,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ]
+            ],
+            "rgit": [
+              [
+                21.329,
+                21.96,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ],
+              [
+                25.403,
+                21.81,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ],
+              [
+                21.79,
+                21.37,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ],
+              [
+                28.279,
+                21.83,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ],
+              [
+                24.804,
+                22.27,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T01:50:59Z",
+          "fixture": "vscode",
+          "case_id": "shootout_clone_filter_tree0",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-A",
+          "description": "clone --no-checkout --filter=tree:0 file://<repo>",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 71892.82,
+            "cpu_ms": 144758.587,
+            "peak_rss_mib": 2200.2,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "warning: filtering not recognized by server, ignoring",
+            "samples_wall_ms": [
+              71892.82
+            ],
+            "isolation_violations": [],
+            "state_sha256": "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 2510.417,
+            "cpu_ms": 3944.018,
+            "peak_rss_mib": 183.12,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              2510.417
+            ],
+            "isolation_violations": [],
+            "state_sha256": "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+          },
+          "wall_ratio": 0.03491888341561786,
+          "cpu_ratio": 0.027245485616684002,
+          "rss_ratio": 0.08322879738205619,
+          "command": "clone -q --no-checkout --filter=tree:0 file:///home/user/oss/vscode $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                71892.82,
+                2200.2,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ]
+            ],
+            "rgit": [
+              [
+                2510.417,
+                183.12,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "e6526320e7dd1f869c3b5467bccfe6a3987bee5819531643af493e5c9b8c10fa"
+              ]
+            ]
+          }
+        }
+      ],
+      "derived_initial_checkout_ms": {
+        "git": 0.0,
+        "rgit": 0.0,
+        "ratio": null
+      }
+    },
+    "rust": {
+      "repo": "rust",
+      "cases": [
+        {
+          "ts": "2027-01-01T01:54:07Z",
+          "fixture": "rust",
+          "case_id": "shootout_index_pack",
+          "upstream": "p5302",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "index-pack --stdin (pack indexing phase)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 50689.087,
+            "cpu_ms": 133774.703,
+            "peak_rss_mib": 372.56,
+            "stdout_bytes": 46,
+            "stdout_sha256": "cc1a489ba9117ffb6a7d171bcca7b6c0aa3a0cecff07d78336f5a85e99b09c92",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              50689.087
+            ],
+            "isolation_violations": [],
+            "state_sha256": "37f11eda7adc9cd672d950bc07e03bed069d7c1c75e62030bde1e45e14a22ad5"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 25462.453,
+            "cpu_ms": 94903.912,
+            "peak_rss_mib": 479.25,
+            "stdout_bytes": 46,
+            "stdout_sha256": "cc1a489ba9117ffb6a7d171bcca7b6c0aa3a0cecff07d78336f5a85e99b09c92",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              25462.453
+            ],
+            "isolation_violations": [],
+            "state_sha256": "37f11eda7adc9cd672d950bc07e03bed069d7c1c75e62030bde1e45e14a22ad5"
+          },
+          "wall_ratio": 0.502326131855561,
+          "cpu_ratio": 0.7094309303007759,
+          "rss_ratio": 1.286369980674254,
+          "command": "index-pack --stdin",
+          "samples": {
+            "git": [
+              [
+                50689.087,
+                372.56,
+                0,
+                "cc1a489ba9117ffb6a7d171bcca7b6c0aa3a0cecff07d78336f5a85e99b09c92",
+                "37f11eda7adc9cd672d950bc07e03bed069d7c1c75e62030bde1e45e14a22ad5"
+              ]
+            ],
+            "rgit": [
+              [
+                25462.453,
+                479.25,
+                0,
+                "cc1a489ba9117ffb6a7d171bcca7b6c0aa3a0cecff07d78336f5a85e99b09c92",
+                "37f11eda7adc9cd672d950bc07e03bed069d7c1c75e62030bde1e45e14a22ad5"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T02:00:02Z",
+          "fixture": "rust",
+          "case_id": "shootout_clone_http_no_checkout",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "clone --no-checkout over Smart HTTP v2 (download + pack indexing)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 134633.894,
+            "cpu_ms": 202097.634,
+            "peak_rss_mib": 663.28,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              134633.894
+            ],
+            "isolation_violations": [],
+            "state_sha256": "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 72170.393,
+            "cpu_ms": 103507.724,
+            "peak_rss_mib": 709.75,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              72170.393
+            ],
+            "isolation_violations": [],
+            "state_sha256": "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+          },
+          "wall_ratio": 0.5360492135806456,
+          "cpu_ratio": 0.512166926209537,
+          "rss_ratio": 1.070060909419853,
+          "command": "clone -q --no-checkout http://127.0.0.1:38937/repo.git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                134633.894,
+                663.28,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ]
+            ],
+            "rgit": [
+              [
+                72170.393,
+                709.75,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T02:06:39Z",
+          "fixture": "rust",
+          "case_id": "shootout_clone_http_checkout",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P1",
+          "description": "clone over Smart HTTP v2 (download + pack indexing + initial checkout)",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 121222.906,
+            "cpu_ms": 188425.251,
+            "peak_rss_mib": 667.11,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              121222.906
+            ],
+            "isolation_violations": [],
+            "state_sha256": "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 77919.623,
+            "cpu_ms": 108811.829,
+            "peak_rss_mib": 715.83,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              77919.623
+            ],
+            "isolation_violations": [],
+            "state_sha256": "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+          },
+          "wall_ratio": 0.6427796987476938,
+          "cpu_ratio": 0.577480079885896,
+          "rss_ratio": 1.073031434096326,
+          "command": "clone -q http://127.0.0.1:38937/repo.git $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                121222.906,
+                667.11,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ]
+            ],
+            "rgit": [
+              [
+                77919.623,
+                715.83,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T02:06:39Z",
+          "fixture": "rust",
+          "case_id": "shootout_clone_reference",
+          "upstream": "p5601",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-P6",
+          "description": "clone --no-checkout --reference <repo> <repo>",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 17.808,
+            "cpu_ms": 17.705,
+            "peak_rss_mib": 69.74,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              21.28,
+              15.846,
+              17.808,
+              22.643,
+              14.601
+            ],
+            "isolation_violations": [],
+            "state_sha256": "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 12.439,
+            "cpu_ms": 9.569,
+            "peak_rss_mib": 20.75,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              12.439,
+              14.041,
+              15.457,
+              12.437,
+              10.943
+            ],
+            "isolation_violations": [],
+            "state_sha256": "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+          },
+          "wall_ratio": 0.6985062893081762,
+          "cpu_ratio": 0.5404687941259532,
+          "rss_ratio": 0.29753369658732437,
+          "command": "clone -q --no-checkout --reference /home/user/oss/rust /home/user/oss/rust $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                21.28,
+                69.74,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ],
+              [
+                15.846,
+                69.99,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ],
+              [
+                17.808,
+                69.74,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ],
+              [
+                22.643,
+                69.74,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ],
+              [
+                14.601,
+                69.74,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ]
+            ],
+            "rgit": [
+              [
+                12.439,
+                20.75,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ],
+              [
+                14.041,
+                20.66,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ],
+              [
+                15.457,
+                21.04,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ],
+              [
+                12.437,
+                20.79,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ],
+              [
+                10.943,
+                20.56,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ]
+            ]
+          }
+        },
+        {
+          "ts": "2027-01-01T02:10:05Z",
+          "fixture": "rust",
+          "case_id": "shootout_clone_filter_tree0",
+          "upstream": "p5600",
+          "subsystem": "clone_shootout",
+          "wave_tag": "W19-A",
+          "description": "clone --no-checkout --filter=tree:0 file://<repo>",
+          "scale_group": null,
+          "scale_n": null,
+          "status": "ok",
+          "parity": "state",
+          "git": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 94609.954,
+            "cpu_ms": 206741.907,
+            "peak_rss_mib": 2088.09,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "warning: filtering not recognized by server, ignoring",
+            "samples_wall_ms": [
+              94609.954
+            ],
+            "isolation_violations": [],
+            "state_sha256": "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+          },
+          "rgit": {
+            "rc": 0,
+            "timed_out": false,
+            "wall_ms": 3947.214,
+            "cpu_ms": 7930.54,
+            "peak_rss_mib": 260.79,
+            "stdout_bytes": 0,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_excerpt": "",
+            "samples_wall_ms": [
+              3947.214
+            ],
+            "isolation_violations": [],
+            "state_sha256": "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+          },
+          "wall_ratio": 0.04172091659615435,
+          "cpu_ratio": 0.03835961520854115,
+          "rss_ratio": 0.12489404192348032,
+          "command": "clone -q --no-checkout --filter=tree:0 file:///home/user/oss/rust $TRIAL/dst",
+          "samples": {
+            "git": [
+              [
+                94609.954,
+                2088.09,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ]
+            ],
+            "rgit": [
+              [
+                3947.214,
+                260.79,
+                0,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "1d5c6e52de1ed2a98d853e727af32363aaff5a3e325ea9fe26da0e393269d7fd"
+              ]
+            ]
+          }
+        }
+      ],
+      "derived_initial_checkout_ms": {
+        "git": 0.0,
+        "rgit": 5749.23,
+        "ratio": null
+      }
+    }
+  }
+}
