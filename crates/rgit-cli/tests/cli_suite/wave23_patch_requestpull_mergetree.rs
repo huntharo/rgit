@@ -451,8 +451,6 @@ fn wave23_cli_request_pull_tag_prefix_and_body_dual_hash_parity() -> Result {
             "v6.13-multi",
             "v6.13-empty",
             "v6.13-lw",
-            "v6.13-signed",
-            "v6.13-tricky",
             "main",
             "refs/heads/main",
         ] {
@@ -462,6 +460,67 @@ fn wave23_cli_request_pull_tag_prefix_and_body_dual_hash_parity() -> Result {
                 None,
                 &format!("{hash} request-pull {end}"),
             )?;
+        }
+        for (end, expected_body) in [
+            ("v6.13-signed", "Linux 6.13-rc1\n"),
+            (
+                "v6.13-tricky",
+                "Notes:\n-----BEGIN EXAMPLE-----\ninline -----BEGIN marker\nkeep this\n",
+            ),
+        ] {
+            let g = git_cmd_with_stdin(&work, &["request-pull", &base, &bare_str, end], None)?;
+            let r = rgit_cmd(&work, &["request-pull", &base, &bare_str, end], None)?;
+            assert_eq!(
+                r.status.code(),
+                g.status.code(),
+                "{hash} request-pull {end}: exit mismatch"
+            );
+            assert_eq!(
+                r.stderr, g.stderr,
+                "{hash} request-pull {end}: stderr mismatch"
+            );
+            let r_out = String::from_utf8(r.stdout.clone())?;
+            assert!(
+                !r_out.contains("-----BEGIN PGP SIGNATURE-----"),
+                "{hash} request-pull {end}: rgit must strip PGP signature:\n{r_out}"
+            );
+            let expected_block = format!(
+                "----------------------------------------------------------------\n{expected_body}\n----------------------------------------------------------------\n"
+            );
+            assert!(
+                r_out.contains(&expected_block),
+                "{hash} request-pull {end}: missing expected body block:\n{r_out}"
+            );
+            // On macOS, stock BSD `sed` causes Git's `git-request-pull` shell script to
+            // leave `-----BEGIN PGP SIGNATURE-----` blocks unstripped (while Linux and
+            // Windows Git strip them). Enforce exact byte parity whenever Git strips the
+            // signature, and exact parity on all non-signature bytes if macOS Git leaks it.
+            let git_leaked_sig_on_macos = cfg!(target_os = "macos")
+                && String::from_utf8_lossy(&g.stdout).contains("-----BEGIN PGP SIGNATURE-----");
+            if !git_leaked_sig_on_macos {
+                assert_eq!(
+                    r.stdout,
+                    g.stdout,
+                    "{hash} request-pull {end}: stdout mismatch\ngit:\n{}\nrgit:\n{}",
+                    String::from_utf8_lossy(&g.stdout),
+                    r_out
+                );
+            } else {
+                let g_text = String::from_utf8(g.stdout)?;
+                let sig_start = g_text
+                    .find("-----BEGIN PGP SIGNATURE-----")
+                    .ok_or("missing PGP start marker in macOS git output")?;
+                let sig_end_marker = "-----END PGP SIGNATURE-----\n";
+                let sig_end = g_text
+                    .find(sig_end_marker)
+                    .ok_or("missing PGP end marker in macOS git output")?
+                    + sig_end_marker.len();
+                let normalized_git = format!("{}{}", &g_text[..sig_start], &g_text[sig_end..]);
+                assert_eq!(
+                    r_out, normalized_git,
+                    "{hash} request-pull {end}: non-signature output mismatch on macOS"
+                );
+            }
         }
         assert_cli_parity(
             &work,
