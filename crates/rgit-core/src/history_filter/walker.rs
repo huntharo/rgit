@@ -1394,33 +1394,188 @@ impl TreeChanges {
     /// Simplification only needs equality. A directory ID captures the
     /// whole subtree, so even a positive probe does not need a recursive
     /// listing. Check every literal before declaring the pair unchanged.
-    fn treesame(
+    pub(crate) fn treesame(
         &mut self,
         old: ObjectId,
         new: ObjectId,
         specs: &Pathspecs<'_>,
     ) -> Result<bool, Error> {
+        if old == new {
+            return Ok(true);
+        }
+        if specs.items().is_empty() {
+            return Ok(false);
+        }
         if specs.items().iter().all(|s| {
             s.is_plain()
                 && !s.has_wildcards()
                 && !s.pattern.is_empty()
-                && !s.pattern.ends_with(b"/")
                 && !s.pattern.contains(&b'\\')
         }) {
             for item in specs.items() {
-                // A missing intermediate directory and a non-tree at that
-                // component both mean the nested path is absent. Only the
-                // terminal directory comparison can return None here.
-                if !self
-                    .literal_change(Some(old), new, &item.pattern)?
-                    .is_some_and(|changes| changes.is_empty())
+                let must_be_dir = item.pattern.ends_with(b"/");
+                let trimmed = item.pattern.strip_suffix(b"/").unwrap_or(&item.pattern);
+                if trimmed.is_empty()
+                    || trimmed.starts_with(b"/")
+                    || trimmed.ends_with(b"/")
+                    || trimmed.windows(2).any(|w| w == b"//")
                 {
+                    return Ok(self.between_with(Some(old), new, specs)?.is_empty());
+                }
+                if !self.literal_treesame(old, new, trimmed, must_be_dir)? {
                     return Ok(false);
                 }
             }
             return Ok(true);
         }
         Ok(self.between_with(Some(old), new, specs)?.is_empty())
+    }
+
+    /// Whether the root-level slot for `(tree, path)` is already memoized.
+    pub(crate) fn has_cached_literal(&self, tree: ObjectId, path: &[u8]) -> bool {
+        let Some(&index) = self.memo.paths.get(path) else {
+            return false;
+        };
+        let key = (tree, index, 0);
+        self.memo.recent.contains_key(&key) || self.memo.older.contains_key(&key)
+    }
+
+    /// Resolve a batch of root-tree slots for a single literal path using
+    /// sorted `.idx` batch lookup (`batch_read_exact`) on the warm single-thread
+    /// reader — zero worker thread spawns and zero duplicated pack/delta buffers.
+    pub(crate) fn prefetch_literal_trees_batch(&mut self, trees: &[ObjectId], path: &[u8]) {
+        const MIN_TREES: usize = 8;
+        const GENERATION: usize = 1 << 14;
+        if trees.len() < MIN_TREES || path.is_empty() {
+            return;
+        }
+        let path_idx = if let Some(&idx) = self.memo.paths.get(path) {
+            idx
+        } else {
+            let idx = self.memo.paths.len();
+            self.memo.paths.insert(path.to_vec(), idx);
+            idx
+        };
+        let end = path.iter().position(|&b| b == b'/').unwrap_or(path.len());
+        let target = &path[..end];
+        let hash = trees[0].kind();
+        let width = hash.byte_len();
+        let mut results: Vec<(ObjectId, TreeSlot)> = Vec::with_capacity(trees.len());
+        let _ = self
+            .objects
+            .batch_read_exact::<Error>(trees, |_, tree, obj| {
+                let Some((ObjectKind::Tree, data)) = obj else {
+                    return Ok(());
+                };
+                let mut rest = data.as_slice();
+                let mut found = None;
+                while !rest.is_empty() {
+                    let Ok(space) = rest
+                        .iter()
+                        .position(|&b| b == b' ')
+                        .ok_or(rgit_kernel::KernelError::InvalidTreeMode)
+                    else {
+                        break;
+                    };
+                    let Ok(mode) = crate::inspection::read_tree_mode(&rest[..space]) else {
+                        break;
+                    };
+                    let after_space = &rest[space + 1..];
+                    let Some(nul) = after_space.iter().position(|&b| b == 0) else {
+                        break;
+                    };
+                    let entry_name = &after_space[..nul];
+                    let oid_start = nul + 1;
+                    let oid_end = oid_start + width;
+                    let Some(oid_bytes) = after_space.get(oid_start..oid_end) else {
+                        break;
+                    };
+                    if entry_name == target {
+                        if let Ok(oid) = rgit_kernel::oid::Oid::from_bytes(hash, oid_bytes) {
+                            found = Some((mode, oid.into()));
+                        }
+                        break;
+                    }
+                    let is_dir = mode == rgit_kernel::tree::TreeMode::Tree;
+                    let shared = entry_name.len().min(target.len());
+                    let ord = match entry_name[..shared].cmp(&target[..shared]) {
+                        std::cmp::Ordering::Equal => {
+                            let na = entry_name.get(shared).copied().or(is_dir.then_some(b'/'));
+                            let nb = target.get(shared).copied().or(Some(b'/'));
+                            na.cmp(&nb)
+                        }
+                        other => other,
+                    };
+                    if ord == std::cmp::Ordering::Greater {
+                        break;
+                    }
+                    rest = &after_space[oid_end..];
+                }
+                results.push((tree, found));
+                Ok(())
+            });
+        for (tree, slot) in results {
+            if self.memo.recent.len() >= GENERATION {
+                self.memo.older = std::mem::take(&mut self.memo.recent);
+            }
+            self.memo.recent.insert((tree, path_idx, 0), slot);
+        }
+    }
+
+    /// Compare one plain literal file or directory pathspec between two trees
+    /// without descending into a terminal directory's subtree. Because Git
+    /// trees are canonically content-addressed, differing non-empty subtree
+    /// OIDs guarantee a change within that directory.
+    fn literal_treesame(
+        &mut self,
+        old: ObjectId,
+        new: ObjectId,
+        path: &[u8],
+        must_be_dir: bool,
+    ) -> Result<bool, Error> {
+        use rgit_kernel::tree::TreeMode;
+        let mut a = Some(old);
+        let mut b = Some(new);
+        let mut start = 0;
+        let initial = self.tree_rows;
+        loop {
+            if a == b {
+                return Ok(true);
+            }
+            let end = path[start..]
+                .iter()
+                .position(|&byte| byte == b'/')
+                .map_or(path.len(), |n| n + start);
+            let mut slot = |tree: Option<ObjectId>| match tree {
+                Some(tree) => self.tree_slot(tree, path, start..end, true),
+                None => Ok(None),
+            };
+            let pair = [slot(a)?, slot(b)?];
+            if self.tree_rows - initial > 16_000_000 {
+                return Err(Error::GraphLimit {
+                    resource: "history tree entries",
+                    limit: 16_000_000,
+                });
+            }
+            if pair[0] == pair[1] {
+                return Ok(true);
+            }
+            if end == path.len() {
+                let normalize = |entry: Option<(TreeMode, ObjectId)>| {
+                    entry.filter(|(mode, id)| {
+                        if *mode == TreeMode::Tree {
+                            !id.is_empty_tree()
+                        } else {
+                            !must_be_dir
+                        }
+                    })
+                };
+                return Ok(normalize(pair[0]) == normalize(pair[1]));
+            }
+            [a, b] =
+                pair.map(|slot| slot.and_then(|(mode, id)| (mode == TreeMode::Tree).then_some(id)));
+            start = end + 1;
+        }
     }
 
     // Presence probes often reach many versions of the same directory.

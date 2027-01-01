@@ -1608,10 +1608,13 @@ impl Repository {
                 (n, AbbrevSession::Deferred(Box::new(self.inner.clone())))
             } else {
                 let mut reader = crate::store::odb::ReadSession::new(self.inner.object_database()?);
+                reader.expect_long_walk();
                 let n = match length {
                     Some(n) => n,
                     None => reader.auto_abbrev()?,
                 };
+                #[cfg(unix)]
+                reader.prepare_parallel_reads(4096);
                 (n, AbbrevSession::Open(Box::new(reader)))
             };
         Ok(Abbreviations {
@@ -1761,6 +1764,58 @@ impl Abbreviations {
         self.prefix(id, self.length, false)
     }
 
+    /// Append the abbreviated hex ID of `id` directly into `out` using a
+    /// stack-allocated hex buffer, avoiding per-commit `String` allocations
+    /// and bounding the internal cache for streaming history walks.
+    pub fn abbreviate_into(&mut self, id: ObjectId, out: &mut Vec<u8>) -> Result<(), Error> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let oid = id.oid();
+        let raw = oid.as_bytes();
+        let hex_len = raw.len() * 2;
+        let mut hex = [0u8; 64];
+        for (i, &b) in raw.iter().enumerate() {
+            hex[2 * i] = HEX[(b >> 4) as usize];
+            hex[2 * i + 1] = HEX[(b & 0x0f) as usize];
+        }
+        let min = self.length.clamp(4, hex_len);
+        if min == hex_len {
+            out.extend_from_slice(&hex[..hex_len]);
+            return Ok(());
+        }
+        let key = (id, min, false);
+        if let Some(cached) = self.cache.get(&key) {
+            out.extend_from_slice(cached.as_bytes());
+            return Ok(());
+        }
+        if let AbbrevSession::Deferred(repo) = &self.session {
+            let mut session = crate::store::odb::ReadSession::new(repo.object_database()?);
+            session.expect_long_walk();
+            self.session = AbbrevSession::Open(Box::new(session));
+        }
+        let AbbrevSession::Open(session) = &mut self.session else {
+            return Err(Error::Injected("missing abbreviation reader"));
+        };
+        let mut chosen = hex_len;
+        for len in min..hex_len {
+            match session.resolve_prefix_cached(&hex[..len], &mut self.loose) {
+                Ok(Some(found)) if found == id.oid() => {
+                    chosen = len;
+                    break;
+                }
+                Ok(_) | Err(crate::store::Error::Malformed("ambiguous abbreviated object ID")) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let slice = &hex[..chosen];
+        out.extend_from_slice(slice);
+        if self.cache.len() < 8192
+            && let Ok(text) = std::str::from_utf8(slice)
+        {
+            self.cache.insert(key, text.to_owned());
+        }
+        Ok(())
+    }
+
     /// Abbreviate `id` to at least `length` hex characters (or this view's
     /// default length when `None`), reusing the shared ODB catalog and loose
     /// fanout cache.
@@ -1793,9 +1848,9 @@ impl Abbreviations {
         }
         let full = id.to_string();
         if let AbbrevSession::Deferred(repo) = &self.session {
-            self.session = AbbrevSession::Open(Box::new(crate::store::odb::ReadSession::new(
-                repo.object_database()?,
-            )));
+            let mut session = crate::store::odb::ReadSession::new(repo.object_database()?);
+            session.expect_long_walk();
+            self.session = AbbrevSession::Open(Box::new(session));
         }
         let AbbrevSession::Open(session) = &mut self.session else {
             return Err(Error::Injected("missing abbreviation reader"));
