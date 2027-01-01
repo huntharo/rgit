@@ -921,10 +921,25 @@ impl Repository {
             )?;
             entries.push(entry);
         }
+        let mut has_worktree_subdir_attributes = false;
+        if !fast_removals.is_empty() && indexed_attributes.is_empty() {
+            let mut attr_path = Vec::new();
+            for dir in prune.keys() {
+                attr_path.clear();
+                attr_path.extend_from_slice(dir);
+                attr_path.extend_from_slice(b"/.gitattributes");
+                if lstat_cached(wt, dirs.as_mut(), &attr_path)?.is_some() {
+                    has_worktree_subdir_attributes = true;
+                    break;
+                }
+            }
+        }
         drop(dirs);
-        // If any indexed `.gitattributes` was discovered, fall back to full
-        // content verification for all removals.
-        if !indexed_attributes.is_empty() && !fast_removals.is_empty() {
+        // If any indexed or untracked worktree `.gitattributes` was discovered,
+        // fall back to full content and attribute verification for all removals.
+        if (!indexed_attributes.is_empty() || has_worktree_subdir_attributes)
+            && !fast_removals.is_empty()
+        {
             for (path, _, leaf) in fast_removals.drain(..) {
                 source.insert(path, leaf);
             }

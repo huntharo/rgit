@@ -421,3 +421,148 @@ fn batch_headers_parse_exact_oid_and_count_objects_match_git() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn fast_export_parallel_batch_matches_git_round_trip() -> Result {
+    for format in ["sha1", "sha256"] {
+        let src = tempfile::tempdir()?;
+        git(
+            src.path(),
+            &["init", "-q", "-b", "main", "--object-format", format],
+        )?;
+        // Build 80 commits (>= PARALLEL_BATCH_MIN = 64) with merges, deletions,
+        // and shared/repeated blobs so the parallel commit-batch worker path runs.
+        let mut stream = Vec::new();
+        use std::io::Write;
+        writeln!(stream, "blob\nmark :1\ndata 12\nshared-blob\n")?;
+        let mut mark = 2usize;
+        let mut main_marks = Vec::new();
+        let mut side_mark = None;
+        for i in 0..76usize {
+            let m = mark;
+            mark += 1;
+            let ts = 1_700_000_000 + i * 10;
+            let msg = format!("main commit {i}\n");
+            writeln!(
+                stream,
+                "commit refs/heads/main\nmark :{m}\ncommitter Wave22 <w22@example.invalid> {ts} +0000\ndata {}\n{msg}",
+                msg.len()
+            )?;
+            if let Some(&prev) = main_marks.last() {
+                writeln!(stream, "from :{prev}")?;
+            }
+            let payload = format!("payload-{i:03}\n");
+            writeln!(
+                stream,
+                "M 100644 inline dir{}/file_{i:03}.txt\ndata {}\n{payload}",
+                i % 4,
+                payload.len()
+            )?;
+            writeln!(stream, "M 100644 :1 shared/copy_{}.txt", i % 5)?;
+            if i >= 10 && i % 7 == 0 {
+                writeln!(stream, "D dir{}/file_{:03}.txt", (i - 5) % 4, i - 5)?;
+            }
+            main_marks.push(m);
+            if i == 20 {
+                // Fork a side branch with 3 commits, merged back later.
+                let mut prev = m;
+                for s in 0..3usize {
+                    let sm = mark;
+                    mark += 1;
+                    let sts = ts + 1 + s;
+                    let smsg = format!("side commit {s}\n");
+                    writeln!(
+                        stream,
+                        "commit refs/heads/side\nmark :{sm}\ncommitter Wave22 <w22@example.invalid> {sts} +0000\ndata {}\n{smsg}from :{prev}",
+                        smsg.len()
+                    )?;
+                    let spayload = format!("side-payload-{s}\n");
+                    writeln!(
+                        stream,
+                        "M 100644 inline side/s{s}.txt\ndata {}\n{spayload}",
+                        spayload.len()
+                    )?;
+                    writeln!(stream, "M 100644 :1 side/shared.txt")?;
+                    prev = sm;
+                }
+                side_mark = Some(prev);
+            }
+        }
+        // Merge side branch into main (commit #80).
+        let merge_mark = mark;
+        let mts = 1_700_002_000;
+        let mmsg = "merge side into main\n";
+        writeln!(
+            stream,
+            "commit refs/heads/main\nmark :{merge_mark}\ncommitter Wave22 <w22@example.invalid> {mts} +0000\ndata {}\n{mmsg}from :{}\nmerge :{}",
+            mmsg.len(),
+            main_marks.last().ok_or("main mark")?,
+            side_mark.ok_or("side mark")?
+        )?;
+        writeln!(stream, "M 100644 :1 merged_shared.txt")?;
+        writeln!(stream, "done")?;
+
+        let mut import_child = crate::common::git_command(src.path())
+            .args(["fast-import", "--quiet"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        import_child
+            .stdin
+            .take()
+            .ok_or("git fast-import stdin")?
+            .write_all(&stream)?;
+        assert!(import_child.wait()?.success());
+
+        let repo = Repository::discover(src.path())?;
+        let mut exported = Vec::new();
+        let mut warnings = Vec::new();
+        repo.fast_export(
+            &ExportOptions {
+                all: true,
+                ..ExportOptions::default()
+            },
+            &mut exported,
+            &mut warnings,
+        )?;
+        assert!(warnings.is_empty());
+
+        let dst = tempfile::tempdir()?;
+        git(
+            dst.path(),
+            &["init", "--bare", "-q", "--object-format", format],
+        )?;
+        let mut child = crate::common::git_command(dst.path())
+            .args(["fast-import", "--quiet"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("dst fast-import stdin")?
+            .write_all(&exported)?;
+        assert!(child.wait()?.success());
+
+        let expected_refs = git(
+            src.path(),
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname) %(objecttype)",
+            ],
+        )?
+        .stdout;
+        let actual_refs = git(
+            dst.path(),
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname) %(objecttype)",
+            ],
+        )?
+        .stdout;
+        assert_eq!(
+            actual_refs, expected_refs,
+            "parallel fast-export round-trip refs mismatch ({format})"
+        );
+        assert!(git(dst.path(), &["fsck", "--strict"])?.status.success());
+    }
+    Ok(())
+}

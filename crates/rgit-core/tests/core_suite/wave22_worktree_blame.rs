@@ -315,6 +315,47 @@ fn sparse_checkout_fast_clean_removal_and_dirty_refusal_dual_hash() -> Result {
 }
 
 #[test]
+fn sparse_checkout_untracked_subdir_gitattributes_falls_back_and_refuses_filter() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init_repo(root, hash)?;
+        fs::create_dir_all(root.join("keep"))?;
+        fs::create_dir_all(root.join("dropdir/sub"))?;
+        fs::write(root.join("keep/a.txt"), "keep\n")?;
+        fs::write(root.join("dropdir/sub/f.bin"), "payload\n")?;
+        git_in(root, &["add", "."])?;
+        git_in(root, &["commit", "-qm", "seed"])?;
+        age_index(root)?;
+
+        // Write an UNTRACKED subdirectory `.gitattributes` declaring an unsupported
+        // external filter. Non-macOS fast stat removals must detect it and fail closed.
+        fs::write(
+            root.join("dropdir/sub/.gitattributes"),
+            "*.bin filter=lfs\n",
+        )?;
+        let repo = Repository::discover(root)?;
+        let err = repo.sparse_checkout_with_options(
+            SparseAction::Set(Some(true), &[b"keep".to_vec()]),
+            SparseOptions {
+                sparse_index: Some(true),
+                skip_checks: false,
+            },
+        );
+        assert!(
+            err.is_err(),
+            "{hash}: untracked subdirectory .gitattributes with external filter must fail closed"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dropdir/sub/f.bin"))?,
+            "payload\n",
+            "{hash}: file under untracked .gitattributes must remain intact after refusal"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn blame_zero_overlap_and_compaction_matches_c_git_dual_hash() -> Result {
     for hash in ["sha1", "sha256"] {
         let tmp = tempfile::tempdir()?;

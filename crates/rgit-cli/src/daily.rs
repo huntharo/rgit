@@ -1805,14 +1805,13 @@ pub fn run(
                 similarity.copies_harder = false;
             }
             // Fast path for pure commit-OID listings (`log --format=%H` with
-            // no diff, graph, filters, pathspecs, or per-commit metadata):
-            // verify the compiled format outputs exact `<full-oid>\n` on two
-            // distinct synthetic entries (with decorations, parents, and body)
-            // and stream commit IDs directly via `rev_list` + commit-graph
-            // without inflating commit objects or scanning loose fanouts for
-            // unused abbreviations.
+            // no diff, graph, filters, pathspecs, notes, or per-commit metadata):
+            // check the compiled format directly (`is_pure_full_hash`) and stream
+            // commit IDs via `rev_list` + commit-graph without inflating commit
+            // objects or scanning loose fanouts for unused abbreviations.
             if diff == HistoryDiff::None
                 && !args.pretty.is_oneline()
+                && format.is_pure_full_hash()
                 && !args.order.raw
                 && !args.targets.graph
                 && !display.follow
@@ -1833,82 +1832,20 @@ pub fn run(
                 && decoration_filter.is_empty()
             {
                 let hex_len = repo.object_hash().byte_len() * 2;
-                let id1 = rgit_core::ObjectId::from_hex("1".repeat(hex_len).as_bytes())?;
-                let id2 = rgit_core::ObjectId::from_hex("2".repeat(hex_len).as_bytes())?;
-                let dummy_tree = "0".repeat(hex_len);
-                let data1 = format!(
-                    "tree {dummy_tree}\nparent {id2}\nauthor A <a@b> 100 +0000\ncommitter A <a@b> 100 +0000\n\nsubject1\n\nbody1\n"
-                )
-                .into_bytes();
-                let data2 = format!(
-                    "tree {dummy_tree}\nauthor B <b@c> 200 +0000\ncommitter B <b@c> 200 +0000\n\nsubject2\n"
-                )
-                .into_bytes();
-                let probe_entries = [
-                    rgit_core::log_show::HistoryEntry {
-                        id: id1,
-                        abbreviation: "1111111".to_owned(),
-                        source: Vec::new(),
-                        data: data1,
-                        display_parents: vec![id2],
-                        graph_parents: None,
-                        skipped_graph_rows: Vec::new(),
-                        shallow: false,
-                        decorations: vec![rgit_core::log_show::Decoration {
-                            label: b"main".to_vec(),
-                            kind: rgit_core::log_show::DecorationKind::Branch,
-                        }],
-                        files: Vec::new(),
-                        name_status: false,
-                        diff: Default::default(),
-                        mark: None,
-                    },
-                    rgit_core::log_show::HistoryEntry {
-                        id: id2,
-                        abbreviation: "2222222".to_owned(),
-                        source: Vec::new(),
-                        data: data2,
-                        display_parents: Vec::new(),
-                        graph_parents: None,
-                        skipped_graph_rows: Vec::new(),
-                        shallow: false,
-                        decorations: Vec::new(),
-                        files: Vec::new(),
-                        name_status: false,
-                        diff: Default::default(),
-                        mark: None,
-                    },
-                ];
-                let mut probe = Vec::new();
-                let expected = format!("{id1}\n{id2}\n");
-                let mut no_verifier = None;
-                if pretty::history(
-                    &mut probe,
-                    &probe_entries,
-                    &format,
-                    false,
-                    pretty::StatFormat::Full,
-                    &mut no_verifier,
-                )
-                .is_ok()
-                    && probe == expected.as_bytes()
-                {
-                    let rev_args: Vec<&rgit_core::BStr> =
-                        if revisions.is_empty() && !walk.has_ref_selectors() {
-                            vec![rgit_core::BStr::new(b"HEAD")]
-                        } else {
-                            revisions.clone()
-                        };
-                    let listed =
-                        repo.rev_list(&rev_args, &walk, rgit_core::GraphLimits::default())?;
-                    if listed.graph_warning.is_none() {
-                        let mut buf = Vec::with_capacity(listed.commits.len() * (hex_len + 1));
-                        for commit in listed.commits {
-                            writeln!(buf, "{}", commit.id)?;
-                        }
-                        out.write_all(&buf)?;
-                        return Ok(Some(0));
+                let rev_args: Vec<&rgit_core::BStr> =
+                    if revisions.is_empty() && !walk.has_ref_selectors() {
+                        vec![rgit_core::BStr::new(b"HEAD")]
+                    } else {
+                        revisions.clone()
+                    };
+                let listed = repo.rev_list(&rev_args, &walk, rgit_core::GraphLimits::default())?;
+                if listed.graph_warning.is_none() {
+                    let mut buf = Vec::with_capacity(listed.commits.len() * (hex_len + 1));
+                    for commit in listed.commits {
+                        writeln!(buf, "{}", commit.id)?;
                     }
+                    out.write_all(&buf)?;
+                    return Ok(Some(0));
                 }
             }
             let (mut history, needed) = repo.history_diff_report(

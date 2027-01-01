@@ -144,6 +144,24 @@ pub(crate) struct Format<'a> {
     signature_context: Option<(std::path::PathBuf, Vec<OsString>)>,
 }
 
+impl Format<'_> {
+    /// True when this format renders every commit as exact `<full-oid>\n` with
+    /// no notes, decorations, source/mark prefixes, signatures, or trailers.
+    pub(crate) fn is_pure_full_hash(&self) -> bool {
+        self.notes.is_none()
+            && self.dirstat.is_none()
+            && !self.show_parents
+            && self.children.is_empty()
+            && matches!(
+                self.layout,
+                Layout::Template {
+                    text: b"%H",
+                    terminator: true,
+                }
+            )
+    }
+}
+
 pub(crate) fn validated_format(values: &[String]) -> Result<Option<&str>> {
     for value in values {
         layout(Some(value), false)?;

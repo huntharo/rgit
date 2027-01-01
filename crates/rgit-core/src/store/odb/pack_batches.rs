@@ -341,6 +341,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     if usize::from(depth) > DELTA_LIMIT {
                         return Err(Error::Limit("delta depth").into());
                     }
+                    let declared_delta = scratch.delta_bytes[bp].saturating_add(size);
+                    if declared_delta > DELTA_BUDGET {
+                        return Err(Error::Limit("delta chain instructions").into());
+                    }
                     scratch
                         .decode
                         .inflate_bytes_into(payload, size, &mut scratch.inflated)?;
@@ -425,5 +429,95 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
         scratch.bases.clear();
         Ok(Some(output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rgit_kernel::oid::HashKind;
+    use std::io::Write;
+
+    #[test]
+    fn scan_batch_fast_rejects_oversized_delta_before_inflating()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let base_data = b"base";
+        let base_oid = loose::object_id(HashKind::Sha1, ObjectKind::Blob, base_data)?;
+
+        let mut base_rec = Vec::new();
+        pack::transfer::object_header(&mut base_rec, 3, base_data.len());
+        crate::write::object::compress_at(&mut base_rec, &[], base_data, 1)?;
+        let base_off = pack::PACK_HEADER;
+        let base_crc = crc32fast::hash(&base_rec);
+
+        // Entry 1: valid 7-byte OFS_DELTA onto Entry 0 ("base" -> "bas1") so
+        // `delta_bytes[1] == 7` after resolving the first delta step.
+        let mid_data = b"bas1";
+        let mid_oid = loose::object_id(HashKind::Sha1, ObjectKind::Blob, mid_data)?;
+        let mid_delta: &[u8] = &[4, 4, 4, b'b', b'a', b's', b'1'];
+        let mid_off = base_off + base_rec.len() as u64;
+        let mut mid_rec = Vec::new();
+        pack::transfer::object_header(&mut mid_rec, 6, mid_delta.len());
+        let mid_dist = mid_off - base_off;
+        assert!(mid_dist < 128);
+        mid_rec.push(mid_dist as u8);
+        crate::write::object::compress_at(&mut mid_rec, &[], mid_delta, 1)?;
+        let mid_crc = crc32fast::hash(&mid_rec);
+
+        // Entry 2: OFS_DELTA onto Entry 1 declaring inflated size = DELTA_BUDGET
+        // (passes Pass 1's single-entry 64 MiB header cap) with truncated zlib
+        // bytes [0x00, 0x00]. Because `7 + DELTA_BUDGET > DELTA_BUDGET`, Pass 2
+        // must return Error::Limit("delta chain instructions") BEFORE inflating.
+        let delta_off = mid_off + mid_rec.len() as u64;
+        let mut delta_rec = Vec::new();
+        pack::transfer::object_header(&mut delta_rec, 6, DELTA_BUDGET);
+        let dist = delta_off - mid_off;
+        assert!(dist < 128);
+        delta_rec.push(dist as u8);
+        delta_rec.extend_from_slice(&[0x00, 0x00]);
+        let delta_crc = crc32fast::hash(&delta_rec);
+
+        let mut pack_bytes = Vec::new();
+        let pack_oid = {
+            let mut stream = pack::PackStream::start(&mut pack_bytes, HashKind::Sha1, 3)?;
+            stream.write_all(&base_rec)?;
+            stream.write_all(&mid_rec)?;
+            stream.write_all(&delta_rec)?;
+            stream.finish()?
+        };
+
+        let delta_oid = Oid::Sha1([0x11; 20]);
+        let mut entries = vec![
+            (base_oid, base_off, base_crc),
+            (mid_oid, mid_off, mid_crc),
+            (delta_oid, delta_off, delta_crc),
+        ];
+        entries.sort_unstable_by_key(|&(id, _, _)| id);
+        let idx_bytes = pack::transfer::encode_index_from_sorted(pack_oid, &entries, None)?;
+
+        std::fs::write(dir.path().join("test.pack"), &pack_bytes)?;
+        let anchor = crate::fsx::Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+        let index = pack::Index::parse(HashKind::Sha1, idx_bytes)?;
+        let mut pack_file = pack::Pack::open(&anchor, b"test.pack", HashKind::Sha1, Some(&index))?;
+        let mut scratch = BatchWorkerScratch::new();
+
+        let res = ReadSession::<&ObjectDatabase>::scan_batch_fast(
+            &mut pack_file,
+            &index,
+            HashKind::Sha1,
+            Batch::Disjoint { offsets: true },
+            &mut scratch,
+        );
+        match res {
+            Err(CatalogError::Store(Error::Limit("delta chain instructions"))) => Ok(()),
+            Err(CatalogError::Store(other)) => {
+                panic!("expected pre-inflate delta budget limit error, got: {other:?}")
+            }
+            Err(_) => {
+                panic!("expected pre-inflate delta budget limit error, got non-store CatalogError")
+            }
+            Ok(_) => panic!("oversized delta must fail before inflate"),
+        }
     }
 }

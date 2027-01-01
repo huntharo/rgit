@@ -1410,7 +1410,7 @@ impl Repository {
         let mut graph_seen = BitSet::with_bits(commit_graph.map_or(0, WalkGraph::len));
         let mut seen_commits = 0usize;
         let mut cached_files = IdMap::default();
-        let mut prefetched_blobs: IdMap<Vec<u8>> = IdMap::default();
+        let mut prefetched_blobs = PrefetchedBlobs::default();
         #[cfg(unix)]
         let mut upcoming_blobs: VecDeque<ObjectId> = VecDeque::new();
         #[cfg(unix)]
@@ -1811,7 +1811,7 @@ impl Repository {
                                             &mut blob_prefetcher,
                                             &mut upcoming_blobs,
                                             &cached_files,
-                                            &prefetched_blobs,
+                                            &mut prefetched_blobs,
                                             file.id,
                                             file.data.len(),
                                         );
@@ -1987,7 +1987,7 @@ impl Repository {
                     &mut blob_prefetcher,
                     &mut upcoming_blobs,
                     &cached_files,
-                    &prefetched_blobs,
+                    &mut prefetched_blobs,
                     file.id,
                     file.data.len(),
                 );
@@ -2241,6 +2241,46 @@ fn batch_tree_entries(
     Ok(true)
 }
 
+/// Bounded FIFO map of prefetched raw blob payloads. Guarantees resident
+/// unconsumed bytes never exceed `MAX_PREFETCH_BYTES` even when history walks
+/// skip prefetched lookahead entries or encounter revisions larger than HEAD.
+#[derive(Default)]
+struct PrefetchedBlobs {
+    map: IdMap<Vec<u8>>,
+    order: VecDeque<ObjectId>,
+    bytes: usize,
+}
+
+impl PrefetchedBlobs {
+    fn contains_key(&self, id: &ObjectId) -> bool {
+        self.map.contains_key(id)
+    }
+
+    fn insert(&mut self, id: ObjectId, data: Vec<u8>) {
+        let len = data.len();
+        if len > MAX_PREFETCH_BYTES || self.map.contains_key(&id) {
+            return;
+        }
+        while self.bytes.saturating_add(len) > MAX_PREFETCH_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.map.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.bytes = self.bytes.saturating_add(len);
+        self.map.insert(id, data);
+        self.order.push_back(id);
+    }
+
+    fn remove(&mut self, id: &ObjectId) -> Option<Vec<u8>> {
+        let data = self.map.remove(id)?;
+        self.bytes = self.bytes.saturating_sub(data.len());
+        Some(data)
+    }
+}
+
 /// Persistent single-worker background blob prefetcher. Keeping one warm
 /// `ReadSession` preserves packfile delta-base cache locality across
 /// consecutive versions of the blamed file (zero extra `pread64` or cold delta
@@ -2251,6 +2291,7 @@ struct BlobPrefetcher {
     req_tx: Option<mpsc::Sender<ObjectId>>,
     res_rx: Option<mpsc::Receiver<(ObjectId, Option<Vec<u8>>)>>,
     in_flight: FxHashMap<ObjectId, ()>,
+    max_in_flight: usize,
     handle: Option<std::thread::JoinHandle<crate::store::HotpathCounters>>,
 }
 
@@ -2282,12 +2323,13 @@ impl BlobPrefetcher {
             req_tx: Some(req_tx),
             res_rx: Some(res_rx),
             in_flight: FxHashMap::default(),
+            max_in_flight: capacity,
             handle: Some(handle),
         })
     }
 
     fn enqueue(&mut self, id: ObjectId) {
-        if self.in_flight.contains_key(&id) {
+        if self.in_flight.len() >= self.max_in_flight || self.in_flight.contains_key(&id) {
             return;
         }
         if let Some(tx) = &self.req_tx
@@ -2297,19 +2339,19 @@ impl BlobPrefetcher {
         }
     }
 
-    fn drain_ready(&mut self, prefetched: &mut IdMap<Vec<u8>>) {
+    fn drain_ready(&mut self, prefetched: &mut PrefetchedBlobs) {
         let Some(rx) = &self.res_rx else {
             return;
         };
         while let Ok((id, payload)) = rx.try_recv() {
             self.in_flight.remove(&id);
             if let Some(data) = payload {
-                prefetched.entry(id).or_insert(data);
+                prefetched.insert(id, data);
             }
         }
     }
 
-    fn wait_for(&mut self, target: ObjectId, prefetched: &mut IdMap<Vec<u8>>) -> Option<Vec<u8>> {
+    fn wait_for(&mut self, target: ObjectId, prefetched: &mut PrefetchedBlobs) -> Option<Vec<u8>> {
         self.drain_ready(prefetched);
         if let Some(data) = prefetched.remove(&target) {
             return Some(data);
@@ -2326,7 +2368,7 @@ impl BlobPrefetcher {
                 return payload;
             }
             if let Some(data) = payload {
-                prefetched.entry(id).or_insert(data);
+                prefetched.insert(id, data);
             }
             if !self.in_flight.contains_key(&target) {
                 break;
@@ -2358,7 +2400,7 @@ fn feed_blob_prefetcher(
     prefetcher: &mut Option<BlobPrefetcher>,
     upcoming_blobs: &mut VecDeque<ObjectId>,
     cached_files: &IdMap<Weak<File>>,
-    prefetched: &IdMap<Vec<u8>>,
+    prefetched: &mut PrefetchedBlobs,
     current_id: ObjectId,
     approx_blob_len: usize,
 ) {
@@ -2372,7 +2414,11 @@ fn feed_blob_prefetcher(
         upcoming_blobs.clear();
         return;
     };
-    while let Some(id) = upcoming_blobs.pop_front() {
+    worker.drain_ready(prefetched);
+    while worker.in_flight.len() < worker.max_in_flight && prefetched.bytes < MAX_PREFETCH_BYTES {
+        let Some(id) = upcoming_blobs.pop_front() else {
+            break;
+        };
         if id == current_id
             || prefetched.contains_key(&id)
             || cached_files.get(&id).and_then(Weak::upgrade).is_some()
@@ -2834,7 +2880,7 @@ fn regular_entry(path: Vec<u8>, id: ObjectId, executable: bool) -> crate::IndexE
 fn read_file(
     objects: &mut InspectionObjects,
     cache: &mut IdMap<Weak<File>>,
-    prefetched: &mut IdMap<Vec<u8>>,
+    prefetched: &mut PrefetchedBlobs,
     #[cfg(unix)] prefetcher: Option<&mut BlobPrefetcher>,
     lines: &mut LineKeys,
     id: ObjectId,
@@ -3185,5 +3231,38 @@ mod tests {
             "expected zero-overlap bypass on all 8 disjoint commits, got {zero_overlap_skips}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn prefetched_blobs_enforces_byte_budget_and_evicts_unconsumed() {
+        let mut cache = PrefetchedBlobs::default();
+        let chunk_len = 8 * 1024 * 1024; // 8 MiB
+        let mut ids = Vec::new();
+        for i in 0..8u8 {
+            let mut raw = [0u8; 20];
+            raw[0] = i + 1;
+            let id = ObjectId::from(rgit_kernel::oid::Oid::Sha1(raw));
+            ids.push(id);
+            cache.insert(id, vec![i; chunk_len]);
+            assert!(
+                cache.bytes <= MAX_PREFETCH_BYTES,
+                "prefetched bytes {} exceeded MAX_PREFETCH_BYTES {}",
+                cache.bytes,
+                MAX_PREFETCH_BYTES
+            );
+        }
+        // Only the 4 newest 8 MiB chunks fit within the 32 MiB cap.
+        assert_eq!(cache.bytes, MAX_PREFETCH_BYTES);
+        assert!(!cache.contains_key(&ids[0]));
+        assert!(cache.contains_key(&ids[7]));
+        // Removing decrements tracked bytes accurately.
+        let popped = cache.remove(&ids[7]);
+        assert_eq!(popped.as_ref().map(Vec::len), Some(chunk_len));
+        assert_eq!(cache.bytes, MAX_PREFETCH_BYTES - chunk_len);
+        // Oversized single blobs (> MAX_PREFETCH_BYTES) are dropped immediately.
+        let big_id = ObjectId::from(rgit_kernel::oid::Oid::Sha1([0xff; 20]));
+        cache.insert(big_id, vec![0u8; MAX_PREFETCH_BYTES + 1]);
+        assert!(!cache.contains_key(&big_id));
+        assert!(cache.bytes <= MAX_PREFETCH_BYTES);
     }
 }

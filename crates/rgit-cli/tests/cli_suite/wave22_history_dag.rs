@@ -289,3 +289,82 @@ fn wave22_cli_combined_raw_interspersed_octopus_and_dag_parity() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn wave22_cli_log_format_with_source_mark_notes_and_trailers_dual_hash_parity() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        git(root, &["config", "user.name", "Tester"])?;
+        git(root, &["config", "user.email", "t@example.invalid"])?;
+
+        std::fs::write(root.join("f.txt"), "base\n")?;
+        git(root, &["add", "f.txt"])?;
+        git(
+            root,
+            &[
+                "commit",
+                "-qm",
+                "base\n\nSigned-off-by: Base <b@example.invalid>",
+            ],
+        )?;
+
+        git(root, &["checkout", "-qb", "side"])?;
+        std::fs::write(root.join("f.txt"), "side\n")?;
+        git(
+            root,
+            &[
+                "commit",
+                "-qam",
+                "side change\n\nReviewed-by: Side <s@example.invalid>",
+            ],
+        )?;
+
+        git(root, &["checkout", "-q", "main"])?;
+        std::fs::write(root.join("f.txt"), "main\n")?;
+        git(
+            root,
+            &[
+                "commit",
+                "-qam",
+                "main change\n\nSigned-off-by: Main <m@example.invalid>",
+            ],
+        )?;
+        git(root, &["notes", "add", "-m", "note on main", "HEAD"])?;
+        git(root, &["commit-graph", "write", "--reachable"])?;
+
+        assert_git_parity(
+            root,
+            &["log", "--format=%H%S", "main", "side"],
+            &format!("{hash} log --format=%H%S"),
+        )?;
+        assert_git_parity(
+            root,
+            &["log", "--left-right", "--format=%H%m", "main...side"],
+            &format!("{hash} log --left-right --format=%H%m"),
+        )?;
+        assert_git_parity(
+            root,
+            &[
+                "log",
+                "--left-right",
+                "--cherry-mark",
+                "--format=%H%m",
+                "main...side",
+            ],
+            &format!("{hash} log --left-right --cherry-mark --format=%H%m"),
+        )?;
+        assert_git_parity(
+            root,
+            &["log", "--notes", "--format=%H%N", "main"],
+            &format!("{hash} log --notes --format=%H%N"),
+        )?;
+        assert_git_parity(
+            root,
+            &["log", "--format=%H%(trailers:only,unfold)", "main"],
+            &format!("{hash} log --format=%H%(trailers:only,unfold)"),
+        )?;
+    }
+    Ok(())
+}
