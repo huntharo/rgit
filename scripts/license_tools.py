@@ -44,8 +44,10 @@ def tool(name, env):
     version, rev, features = PINS[name]
     url = f"https://github.com/huntharo/{name}.git"
     package = f"{name} {version} (git+{url}?rev={rev}#{rev})"
-    binary = TOOLS / (name + (".exe" if os.name == "nt" else ""))
-    stamp = TOOLS / f"{name}.receipt"
+    # An older invocation can finish installing between verification and launch.
+    cache = TOOLS / rev
+    binary = cache / (name + (".exe" if os.name == "nt" else ""))
+    stamp = cache / f"{name}.receipt"
     if executable(binary) and stamp.is_file() and stamp.read_bytes() == receipt(binary, package):
         return binary
 
@@ -69,6 +71,7 @@ def tool(name, env):
             sys.exit(f"Cargo did not install the expected {package}")
         new_stamp = install / stamp.name
         new_stamp.write_bytes(receipt(built, package))
+        cache.mkdir(exist_ok=True)
         built.replace(binary)
         new_stamp.replace(stamp)
     return binary

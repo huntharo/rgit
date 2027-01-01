@@ -4883,7 +4883,8 @@ CI and local checks use [scripts/license_tools.py](../scripts/license_tools.py)
 to build the pinned huntharo forks with their committed lockfiles. Both use
 `huntharo/spdx` at `5fa04540eb0284a3b7502f1998d1b3746d40f847` for license scanning.
 The script checks Cargo's Git source and revision and verifies the cached
-executables by SHA-256. It runs them directly from `.local/license-tools`.
+executables by SHA-256. It runs each build directly from its own
+`.local/license-tools/<revision>` directory.
 
 cargo-deny 0.22.3 audits the locked workspace dependency graph for the six
 targets in `deny.toml`. Third-party dependencies must come from crates.io and
