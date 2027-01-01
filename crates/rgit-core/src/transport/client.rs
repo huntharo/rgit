@@ -481,7 +481,7 @@ static PLATFORM_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 impl HttpAgent {
     pub(super) fn new(options: &Options, mode: Scheme) -> Self {
         if mode == Scheme::Http {
-            HttpAgent::Specific(http_config(RootCerts::Specific(Arc::default())).new_agent())
+            HttpAgent::Specific(plain_http_agent())
         } else if options.https_roots.is_empty() {
             HttpAgent::Platform
         } else {
@@ -502,6 +502,30 @@ impl HttpAgent {
             Self::Specific(agent) => agent,
         }
     }
+}
+
+fn plain_http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .max_idle_connections_per_host(super::bundle_uri::MAX_CONNECTIONS)
+        .http_status_as_error(false)
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(600)))
+        .timeout_per_read(Some(Duration::from_secs(180)))
+        .timeout_per_write(Some(TIMEOUT))
+        .timeout_connect(Some(TIMEOUT))
+        .timeout_resolve(Some(TIMEOUT))
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::new_with_certs(&[]))
+                .build(),
+        )
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ().chain(TcpConnector::default()),
+        DefaultResolver::default(),
+    )
 }
 
 fn https_agent(roots: RootCerts) -> ureq::Agent {

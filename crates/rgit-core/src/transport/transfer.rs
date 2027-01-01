@@ -2733,7 +2733,10 @@ pub fn clone_with_mode(
             fsck: fsck.as_ref(),
         },
     )?;
-    if (revision.is_some() || matches!(peer, Peer::Bundle(..)))
+    let is_bundle = matches!(peer, Peer::Bundle(..));
+    // Release network connection pools and transport buffers before repack or checkout.
+    drop(peer);
+    if (revision.is_some() || is_bundle)
         && let Some(id) = checkout_id
     {
         let db = repo.inner.local_object_database()?;
@@ -2802,6 +2805,8 @@ pub fn clone_with_mode(
         Repository::discover_history(&path)?
             .sparse_checkout(write::SparseAction::Init(Some(true)))?;
     }
+    let _ = (branch, default_branch, head, selected, initial);
+    drop(announced);
     if clone.checkout
         && !clone.bare
         && let Some(head) = checkout_id
