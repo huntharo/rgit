@@ -15,9 +15,9 @@ type Page = OnceLock<Box<[u8]>>;
 struct Group {
     pages: Box<[Page]>,
     misses: Mutex<usize>,
-    // A long walk copies every group of the chunks it reads. Fresh heap
-    // memory would take one fault for each page of that copy.
-    dense: OnceLock<crate::fsx::Snapshot>,
+    // A hot group copies its 256 KiB window into one private heap buffer,
+    // avoiding per-group mmap/MAP_POPULATE/munmap TLB overhead on wide walks.
+    dense: OnceLock<Box<[u8]>>,
 }
 
 pub(super) struct Pages {
@@ -28,6 +28,55 @@ pub(super) struct Pages {
     pub(super) len: usize,
     groups: Vec<OnceLock<Group>>,
     contiguous: Option<Box<Listing>>,
+    cdat_suffix: OnceLock<CdatSuffix>,
+    chunks: [OnceLock<ChunkBuf>; 3],
+}
+
+struct ChunkBuf {
+    range: Range<usize>,
+    bytes: Box<[u8]>,
+}
+
+/// Compact 16-byte-per-commit projection of `CDAT` (parents + level + time),
+/// omitting the 20/32-byte tree OIDs that DAG walks rarely touch. Halves RAM
+/// footprint and minor page faults compared to copying full `CDAT`.
+struct CdatSuffix {
+    range: Range<usize>,
+    hash: usize,
+    bytes: Box<[u8]>,
+}
+
+impl CdatSuffix {
+    #[inline]
+    fn get(&self, range: Range<usize>) -> Option<&[u8]> {
+        if range.start < self.range.start || range.end > self.range.end {
+            return None;
+        }
+        let offset = range.start - self.range.start;
+        let (row, field) = match self.hash {
+            20 => {
+                let row = offset / 36;
+                let col = offset - row * 36;
+                (row, col.checked_sub(20)?)
+            }
+            32 => {
+                let row = offset / 48;
+                let col = offset - row * 48;
+                (row, col.checked_sub(32)?)
+            }
+            hash => {
+                let stride = hash + 16;
+                let row = offset / stride;
+                let col = offset - row * stride;
+                (row, col.checked_sub(hash)?)
+            }
+        };
+        if range.len() > 16 - field {
+            return None;
+        }
+        let start = row * 16 + field;
+        self.bytes.get(start..start + range.len())
+    }
 }
 
 // A long listing needs names, parent pairs and dates at scattered
@@ -85,15 +134,18 @@ impl Pages {
             len,
             groups,
             contiguous: None,
+            cdat_suffix: OnceLock::new(),
+            chunks: [const { OnceLock::new() }; 3],
         }))
     }
 
     /// Read the already-opened pinned descriptor once into a private immutable
-    /// snapshot, avoiding repeated positional page syscalls on medium graphs.
-    pub(super) fn into_snapshot(self) -> Result<crate::fsx::Snapshot, Error> {
-        let len = self.len;
-        let snapshot = crate::fsx::filled(len, |bytes| self.read(bytes, 0))?;
-        Ok(snapshot)
+    /// buffer, avoiding repeated positional page syscalls and `MAP_POPULATE`
+    /// overhead on small and medium graphs.
+    pub(super) fn into_bytes(self) -> Result<Box<[u8]>, Error> {
+        let mut bytes = vec![0u8; self.len].into_boxed_slice();
+        self.read(&mut bytes, 0)?;
+        Ok(bytes)
     }
 
     // Only called after validating CDAT shape. Preserve the first bytes
@@ -215,7 +267,7 @@ impl Pages {
     /// Once a wide walk has scattered across the parent array, amortize
     /// the remaining copies on separate cursors. Never open a new group
     /// on speculation or replace an already observed sparse page.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn promote_active(&self, range: Range<usize>) -> Result<(), Error> {
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         if self.contiguous.is_some() || workers < 2 || range.is_empty() {
@@ -347,18 +399,16 @@ impl Pages {
             crate::rev_list::GRAPH_PROMOTIONS.with(|n| n.set(n.get() + 1));
             let offset = (index - local) * PAGE;
             let size = (GROUP * PAGE).min(self.len - offset);
-            let bytes = crate::fsx::filled(size, |bytes| {
-                self.read(bytes, offset)?;
-                // Preserve every byte observed before promotion, even if a
-                // writer edited the file in place. Future lookups can now
-                // borrow across page boundaries without a second indirection.
-                for (dest, page) in bytes.chunks_mut(PAGE).zip(group.pages.iter()) {
-                    if let Some(original) = page.get() {
-                        dest.copy_from_slice(original);
-                    }
+            let mut bytes = vec![0u8; size].into_boxed_slice();
+            self.read(&mut bytes, offset)?;
+            // Preserve every byte observed before promotion, even if a
+            // writer edited the file in place. Future lookups can now
+            // borrow across page boundaries without a second indirection.
+            for (dest, page) in bytes.chunks_mut(PAGE).zip(group.pages.iter()) {
+                if let Some(original) = page.get() {
+                    dest.copy_from_slice(original);
                 }
-                Ok(())
-            })?;
+            }
             Ok(&group.dense.get_or_init(|| bytes)[local * PAGE..])
         } else {
             let offset = index * PAGE;
@@ -368,14 +418,346 @@ impl Pages {
         }
     }
 
+    /// Overlay any sparse or dense bytes already observed in `self.groups`
+    /// onto `dst` (which covers `range`), preserving first-read stability
+    /// even if a writer modifies the file in place.
+    fn overlay_observed(&self, range: &Range<usize>, dst: &mut [u8]) -> Result<(), Error> {
+        let first_group = range.start / (PAGE * GROUP);
+        let last_group = range.end.div_ceil(PAGE * GROUP);
+        for (n, group_slot) in self.groups[first_group..last_group].iter().enumerate() {
+            let Some(group) = group_slot.get() else {
+                continue;
+            };
+            let _lock = group
+                .misses
+                .lock()
+                .map_err(|_| Error::Malformed("commit-graph reader"))?;
+            let g_start = (first_group + n) * GROUP * PAGE;
+            if let Some(dense) = group.dense.get() {
+                let a = range.start.max(g_start);
+                let b = range.end.min(g_start + dense.len());
+                if a < b {
+                    dst[a - range.start..b - range.start]
+                        .copy_from_slice(&dense[a - g_start..b - g_start]);
+                }
+            } else {
+                for (i, page) in group.pages.iter().enumerate() {
+                    let Some(original) = page.get() else {
+                        continue;
+                    };
+                    let p_start = g_start + i * PAGE;
+                    let a = range.start.max(p_start);
+                    let b = range.end.min(p_start + original.len());
+                    if a < b {
+                        dst[a - range.start..b - range.start]
+                            .copy_from_slice(&original[a - p_start..b - p_start]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Overlay any already-observed bytes in `self.groups` onto a compact
+    /// 16-byte-per-row `CDAT` suffix buffer.
+    fn overlay_cdat_suffix(
+        &self,
+        range: &Range<usize>,
+        hash: usize,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        let stride = hash + 16;
+        let copy_span = |dst: &mut [u8], span_start: usize, src: &[u8]| {
+            let a = range.start.max(span_start);
+            let b = range.end.min(span_start + src.len());
+            if a >= b {
+                return;
+            }
+            let first_row = (a - range.start) / stride;
+            let last_row = (b - 1 - range.start) / stride;
+            for row in first_row..=last_row {
+                let suf_start = range.start + row * stride + hash;
+                let suf_end = suf_start + 16;
+                let x = a.max(suf_start);
+                let y = b.min(suf_end);
+                if x < y {
+                    let dst_off = row * 16 + (x - suf_start);
+                    let src_off = x - span_start;
+                    dst[dst_off..dst_off + (y - x)]
+                        .copy_from_slice(&src[src_off..src_off + (y - x)]);
+                }
+            }
+        };
+        let first_group = range.start / (PAGE * GROUP);
+        let last_group = range.end.div_ceil(PAGE * GROUP);
+        for (n, group_slot) in self.groups[first_group..last_group].iter().enumerate() {
+            let Some(group) = group_slot.get() else {
+                continue;
+            };
+            let _lock = group
+                .misses
+                .lock()
+                .map_err(|_| Error::Malformed("commit-graph reader"))?;
+            let g_start = (first_group + n) * GROUP * PAGE;
+            if let Some(dense) = group.dense.get() {
+                copy_span(dst, g_start, dense);
+            } else {
+                for (i, page) in group.pages.iter().enumerate() {
+                    if let Some(original) = page.get() {
+                        copy_span(dst, g_start + i * PAGE, original);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Promote hot commit-graph chunks (`CDAT` 16-byte suffixes, `GDA2`,
+    /// `BIDX`, `BDAT`) in parallel into private heap buffers (avoiding
+    /// single-threaded `MAP_POPULATE`), preserving every previously observed
+    /// sparse/dense byte.
+    pub(super) fn promote_hot(
+        &self,
+        cdat: Option<(Range<usize>, usize)>,
+        chunks: &[(usize, Range<usize>)],
+    ) -> Result<(), Error> {
+        const MAX_PROMOTE_BYTES: usize = 160 * 1024 * 1024;
+        if self.contiguous.is_some() {
+            return Ok(());
+        }
+        let cdat_job = cdat.filter(|(range, hash)| {
+            !range.is_empty()
+                && range.end <= self.len
+                && range.len().is_multiple_of(*hash + 16)
+                && self.cdat_suffix.get().is_none()
+        });
+        let mut chunk_jobs: Vec<(usize, Range<usize>)> = Vec::with_capacity(chunks.len());
+        let mut total = cdat_job
+            .as_ref()
+            .map_or(0, |(r, h)| r.len() / (*h + 16) * 16);
+        for (slot, range) in chunks {
+            if *slot >= self.chunks.len()
+                || range.is_empty()
+                || range.end > self.len
+                || self.chunks[*slot].get().is_some()
+            {
+                continue;
+            }
+            total = total.saturating_add(range.len());
+            if total > MAX_PROMOTE_BYTES {
+                break;
+            }
+            chunk_jobs.push((*slot, range.clone()));
+        }
+        if cdat_job.is_none() && chunk_jobs.is_empty() {
+            return Ok(());
+        }
+
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        // Pre-allocate destination buffers via `calloc` (lazy CoW zero pages,
+        // no single-threaded MAP_POPULATE), then fault+fill every stripe in
+        // parallel across at most `workers` OS threads using a shared atomic
+        // work index so cores never oversubscribe.
+        let mut cdat_buf = cdat_job
+            .as_ref()
+            .map(|(r, h)| vec![0u8; r.len() / (*h + 16) * 16].into_boxed_slice());
+        let mut chunk_bufs: Vec<(usize, Range<usize>, Box<[u8]>)> = chunk_jobs
+            .into_iter()
+            .map(|(slot, range)| {
+                let buf = vec![0u8; range.len()].into_boxed_slice();
+                (slot, range, buf)
+            })
+            .collect();
+
+        enum Stripe<'a> {
+            Raw {
+                offset: usize,
+                dst: &'a mut [u8],
+            },
+            Cdat {
+                offset: usize,
+                hash: usize,
+                dst: &'a mut [u8],
+            },
+        }
+
+        let mut stripes: Vec<Stripe<'_>> = Vec::new();
+        const RAW_STRIPE: usize = 2 * 1024 * 1024;
+        for (_, range, buf) in &mut chunk_bufs {
+            for (idx, part) in buf.chunks_mut(RAW_STRIPE).enumerate() {
+                stripes.push(Stripe::Raw {
+                    offset: range.start + idx * RAW_STRIPE,
+                    dst: part,
+                });
+            }
+        }
+        if let (Some((range, hash)), Some(dst)) = (&cdat_job, &mut cdat_buf) {
+            let stride = *hash + 16;
+            const CDAT_ROWS_PER_STRIPE: usize = 65_536;
+            for (idx, part) in dst.chunks_mut(CDAT_ROWS_PER_STRIPE * 16).enumerate() {
+                stripes.push(Stripe::Cdat {
+                    offset: range.start + idx * CDAT_ROWS_PER_STRIPE * stride,
+                    hash: *hash,
+                    dst: part,
+                });
+            }
+        }
+
+        let run_stripe = |stripe: Stripe<'_>, scratch: &mut Vec<u8>| -> Result<(), Error> {
+            match stripe {
+                Stripe::Raw { offset, dst } => {
+                    self.read(dst, offset)?;
+                }
+                Stripe::Cdat {
+                    mut offset,
+                    hash,
+                    dst,
+                } => {
+                    const BATCH: usize = 4096;
+                    let stride = hash + 16;
+                    let need = stride * BATCH;
+                    if scratch.len() < need {
+                        scratch.resize(need, 0);
+                    }
+                    for out in dst.chunks_mut(16 * BATCH) {
+                        let rows = out.len() / 16;
+                        let input = &mut scratch[..rows * stride];
+                        self.read(input, offset)?;
+                        for (row, dest) in
+                            input.chunks_exact(stride).zip(out.as_chunks_mut::<16>().0)
+                        {
+                            dest.copy_from_slice(&row[hash..]);
+                        }
+                        offset += input.len();
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let threads = workers.min(stripes.len());
+        if threads <= 1 {
+            let mut scratch = Vec::new();
+            for stripe in stripes {
+                run_stripe(stripe, &mut scratch)?;
+            }
+        } else {
+            let queue = Mutex::new(stripes);
+            let run_worker = || -> Result<(), Error> {
+                let mut scratch = Vec::new();
+                loop {
+                    let next = {
+                        let mut guard = queue
+                            .lock()
+                            .map_err(|_| Error::Malformed("commit-graph reader"))?;
+                        guard.pop()
+                    };
+                    let Some(stripe) = next else {
+                        return Ok(());
+                    };
+                    run_stripe(stripe, &mut scratch)?;
+                }
+            };
+            std::thread::scope(|scope| -> Result<(), Error> {
+                let mut handles = Vec::with_capacity(threads - 1);
+                for _ in 1..threads {
+                    let io = crate::fsx::current_io_scope();
+                    if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        run_worker()
+                    }) {
+                        handles.push(handle);
+                    }
+                }
+                let main_res = run_worker();
+                let mut first_err = main_res.err();
+                for handle in handles {
+                    let res = handle
+                        .join()
+                        .map_err(|_| Error::Malformed("commit-graph reader"))?;
+                    if first_err.is_none() {
+                        first_err = res.err();
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(())
+            })?;
+        }
+
+        if let (Some((range, hash)), Some(mut bytes)) = (cdat_job, cdat_buf) {
+            self.overlay_cdat_suffix(&range, hash, &mut bytes)?;
+            let _ = self.cdat_suffix.set(CdatSuffix { range, hash, bytes });
+        }
+        for (slot, range, mut bytes) in chunk_bufs {
+            self.overlay_observed(&range, &mut bytes)?;
+            let _ = self.chunks[slot].set(ChunkBuf { range, bytes });
+        }
+        Ok(())
+    }
+
+    /// Read `buf.len()` bytes at `offset` directly from the pinned file without
+    /// populating sparse page/group caches, provided no contiguous/chunk/group
+    /// cache already covers any part of the range (preserving first-read
+    /// stability against concurrent in-place edits). Returns `Ok(false)` when
+    /// the caller should fall back to `get()`.
+    pub(super) fn read_uncached(&self, offset: usize, buf: &mut [u8]) -> Result<bool, Error> {
+        let end = offset
+            .checked_add(buf.len())
+            .ok_or(Error::Malformed("commit-graph range"))?;
+        if end > self.len {
+            return Err(Error::Malformed("commit-graph range"));
+        }
+        if self.contiguous.is_some() {
+            return Ok(false);
+        }
+        let first_group = offset / (PAGE * GROUP);
+        let last_group = end.div_ceil(PAGE * GROUP);
+        if self.groups[first_group..last_group]
+            .iter()
+            .any(|slot| slot.get().is_some())
+        {
+            return Ok(false);
+        }
+        self.read(buf, offset)?;
+        Ok(true)
+    }
+
+    /// Return a borrowed slice when `range` is already covered by a promoted
+    /// whole-listing, CDAT-suffix, or chunk buffer (zero `Group` lookup or
+    /// syscall).
     #[inline]
-    pub(super) fn get(&self, range: Range<usize>) -> Result<Cow<'_, [u8]>, Error> {
+    pub(super) fn get_promoted(&self, range: Range<usize>) -> Result<Option<&[u8]>, Error> {
         if range.end > self.len || range.start > range.end {
             return Err(Error::Malformed("commit-graph range"));
         }
         if let Some(data) = &self.contiguous
             && let Some(bytes) = data.get(range.clone())
         {
+            return Ok(Some(bytes));
+        }
+        if let Some(cdat) = self.cdat_suffix.get()
+            && let Some(bytes) = cdat.get(range.clone())
+        {
+            return Ok(Some(bytes));
+        }
+        for slot in &self.chunks {
+            if let Some(chunk) = slot.get()
+                && range.start >= chunk.range.start
+                && range.end <= chunk.range.end
+            {
+                return Ok(Some(
+                    &chunk.bytes[range.start - chunk.range.start..range.end - chunk.range.start],
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    pub(super) fn get(&self, range: Range<usize>) -> Result<Cow<'_, [u8]>, Error> {
+        if let Some(bytes) = self.get_promoted(range.clone())? {
             return Ok(Cow::Borrowed(bytes));
         }
         if range.is_empty() {

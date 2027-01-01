@@ -4,7 +4,35 @@
 //! holds, so only the commits it lacks are read here. A range loads what it
 //! selects and the parents next to that, never the history it excludes.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
+};
+
+#[derive(Default)]
+struct PosHasher(u64);
+
+impl Hasher for PosHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type PosMap<V> = HashMap<u32, V, BuildHasherDefault<PosHasher>>;
 
 use super::{IdSet, Node};
 use crate::{
@@ -46,6 +74,7 @@ struct Loader<'a> {
     loaded: Loaded,
     edges: usize,
     retained: usize,
+    pos_ids: PosMap<ObjectId>,
 }
 
 fn limit_exceeded() -> Error {
@@ -101,19 +130,29 @@ impl Loader<'_> {
         Ok(parents)
     }
 
+    #[inline]
+    fn graph_id(&mut self, graph: &WalkGraph, pos: u32) -> ObjectId {
+        *self
+            .pos_ids
+            .entry(pos)
+            .or_insert_with(|| graph.id(pos).into())
+    }
+
     /// Take a commit from its graph row. Returns the rows of its parents.
     fn row(&mut self, graph: &WalkGraph, pos: u32) -> Result<Vec<u32>, Error> {
         let rows = graph.parents(pos).to_vec();
         self.charge(rows.len())?;
         crate::store::bump_graph_visited_nodes();
+        let id = self.graph_id(graph, pos);
+        let parents = rows.iter().map(|&row| self.graph_id(graph, row)).collect();
         let node = Node {
             shallow: false,
             data: Vec::new(),
-            parents: rows.iter().map(|&row| graph.id(row).into()).collect(),
+            parents,
             time: graph.time(pos),
             tree: graph.tree(pos)?.into(),
         };
-        self.loaded.nodes.insert(graph.id(pos).into(), node);
+        self.loaded.nodes.insert(id, node);
         Ok(rows)
     }
 
@@ -150,6 +189,7 @@ pub(super) fn load(
         },
         edges: 0,
         retained: 0,
+        pos_ids: PosMap::default(),
     };
     // The commits outside the graph, down to the rows they lead into.
     let mut entries = Vec::new();
@@ -236,6 +276,7 @@ pub(super) fn load(
     if !complete {
         return Err(stale());
     }
+    loader.pos_ids.reserve(range.len());
     let mut beside = Vec::new();
     for &pos in &range {
         for parent in loader.row(graph, pos)? {
@@ -248,7 +289,7 @@ pub(super) fn load(
     // nothing follows them further down.
     beside.extend(entered.iter().filter(|&&pos| !paint.selected(pos)));
     for pos in beside {
-        let id = graph.id(pos).into();
+        let id = loader.graph_id(graph, pos);
         if !loader.loaded.nodes.contains_key(&id) {
             loader.row(graph, pos)?;
         }
