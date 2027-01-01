@@ -100,6 +100,8 @@ mod wave22_history_dag;
 mod wave22_refs_rss;
 #[path = "core_suite/wave22_worktree_blame.rs"]
 mod wave22_worktree_blame;
+#[path = "core_suite/wave23_bisect_octopus_describe_log.rs"]
+mod wave23_bisect_octopus_describe_log;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;

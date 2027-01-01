@@ -283,6 +283,8 @@ mod wave22_history_dag;
 mod wave22_refs_rss;
 #[path = "cli_suite/wave22_worktree_blame.rs"]
 mod wave22_worktree_blame;
+#[path = "cli_suite/wave23_bisect_octopus_describe_log.rs"]
+mod wave23_bisect_octopus_describe_log;
 mod wave26_28_dst_scaling_audit;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log_cli;
