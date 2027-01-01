@@ -1372,32 +1372,30 @@ impl Repository {
             .filter(|entry| entry.stage == 0 && !entry.intent_to_add)
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
-        let (hashed, needed) = if versions.is_empty()
-            && touched.is_empty()
-            && self.can_overlap_tree_diff()
-        {
-            classify_similarity_odb(
-                &mut changes,
-                &before,
-                &after,
-                renames,
-                request.similarity,
-                &mut objects,
-            )?
-        } else {
-            classify_similarity(
-                &mut changes,
-                &before,
-                &after,
-                renames,
-                request.similarity,
-                |path| touched.contains(path),
-                |entry, old| match (!old).then(|| versions.get(&entry.path)).flatten() {
-                    Some(version) => Ok(version.data.clone()),
-                    None => Ok(diff_blob(&mut objects, entry)?.data),
-                },
-            )?
-        };
+        let (hashed, needed) =
+            if versions.is_empty() && touched.is_empty() && self.can_overlap_tree_diff() {
+                classify_similarity_odb(
+                    &mut changes,
+                    &before,
+                    &after,
+                    renames,
+                    request.similarity,
+                    &mut objects,
+                )?
+            } else {
+                classify_similarity(
+                    &mut changes,
+                    &before,
+                    &after,
+                    renames,
+                    request.similarity,
+                    |path| touched.contains(path),
+                    |entry, old| match (!old).then(|| versions.get(&entry.path)).flatten() {
+                        Some(version) => Ok(version.data.clone()),
+                        None => Ok(diff_blob(&mut objects, entry)?.data),
+                    },
+                )?
+            };
         report.needed_rename_limit = needed.needed;
         report.copies_from_modified_only = needed.modified_only;
         if let Some(id) = request.pickaxe.object {
@@ -2253,7 +2251,11 @@ fn parallel_tree_diff(
             None => Vec::new(),
         };
         let added_rows = old.len().saturating_add(new.len());
-        if tree_rows.fetch_add(added_rows, Relaxed).saturating_add(added_rows) > TREE_ROW_LIMIT {
+        if tree_rows
+            .fetch_add(added_rows, Relaxed)
+            .saturating_add(added_rows)
+            > TREE_ROW_LIMIT
+        {
             return Err(Error::GraphLimit {
                 resource: "history tree entries",
                 limit: TREE_ROW_LIMIT,
@@ -2352,8 +2354,10 @@ fn parallel_tree_diff(
     // Expand top tree levels in BFS order so large subdirectories (e.g. drivers/)
     // split into balanced work units before fanning out across worker threads.
     let mut seed_steps = 0usize;
-    while !queue.is_empty() && queue.len() < 64 && seed_steps < 12 {
-        let dir = queue.pop_front().unwrap();
+    while queue.len() < 64
+        && seed_steps < 12
+        && let Some(dir) = queue.pop_front()
+    {
         seed_steps += 1;
         diff_dir(
             objects,
@@ -2376,9 +2380,8 @@ fn parallel_tree_diff(
         if lanes > 1 {
             let work_items: Vec<DirPair> = queue.into_iter().collect();
             let next_item = AtomicUsize::new(0);
-            let results: Vec<std::sync::Mutex<Option<DiffChunk>>> = (0..lanes)
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
+            let results: Vec<std::sync::Mutex<Option<DiffChunk>>> =
+                (0..lanes).map(|_| std::sync::Mutex::new(None)).collect();
             let worker_count = lanes - 1;
             let io = crate::fsx::current_io_scope();
             let run_lane = |lane: usize, reader: &mut InspectionObjects| -> Result<(), Error> {
@@ -2561,10 +2564,7 @@ fn classify_similarity_impl(
                 continue;
             }
             let (old_bytes, new_bytes) = if let Some(objects) = odb.as_deref_mut() {
-                (
-                    diff_blob(objects, old)?.data,
-                    diff_blob(objects, new)?.data,
-                )
+                (diff_blob(objects, old)?.data, diff_blob(objects, new)?.data)
             } else {
                 (read(old, true)?, read(new, false)?)
             };
@@ -2662,7 +2662,7 @@ fn classify_similarity_impl(
         } else {
             eligible
         };
-        if let Some(objects) = odb.as_deref_mut() {
+        if let Some(objects) = odb {
             rename::copies_odb(retry, &unpaired, threshold, objects)?
         } else {
             rename::copies(retry, &unpaired, threshold, |entry| {

@@ -509,6 +509,8 @@ pub(crate) fn detect_limited(
 
 /// Like [`detect_limited`], reading regular-file blobs directly from `objects`
 /// in parallel and deduplicating identical content hashes.
+type OdbBlobLoader<'a> = BlobLoader<'a, fn(&IndexEntry) -> Result<Vec<u8>, Error>>;
+
 pub(crate) fn detect_limited_odb(
     removed: &[&IndexEntry],
     added: &[&IndexEntry],
@@ -517,7 +519,7 @@ pub(crate) fn detect_limited_odb(
     limit: &mut Limit,
     objects: &mut InspectionObjects,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    let mut loader: BlobLoader<'_, fn(&IndexEntry) -> Result<Vec<u8>, Error>> = BlobLoader::Odb {
+    let mut loader: OdbBlobLoader<'_> = BlobLoader::Odb {
         objects,
         cache: HashMap::new(),
     };
@@ -549,7 +551,7 @@ pub(crate) fn copies_odb(
     threshold: u8,
     objects: &mut InspectionObjects,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    let mut loader: BlobLoader<'_, fn(&IndexEntry) -> Result<Vec<u8>, Error>> = BlobLoader::Odb {
+    let mut loader: OdbBlobLoader<'_> = BlobLoader::Odb {
         objects,
         cache: HashMap::new(),
     };

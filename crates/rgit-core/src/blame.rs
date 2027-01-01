@@ -1150,10 +1150,10 @@ impl Walk<'_> {
                     let next_chunk = AtomicUsize::new(0);
                     let worker_count = active_lanes.saturating_sub(1);
                     let io = crate::fsx::current_io_scope();
-                    let results: Vec<std::sync::Mutex<Vec<(ObjectId, Option<ScreenedCandidate>)>>> =
-                        (0..active_lanes)
-                            .map(|_| std::sync::Mutex::new(Vec::new()))
-                            .collect();
+                    type ScreenedBatch = Vec<(ObjectId, Option<ScreenedCandidate>)>;
+                    let results: Vec<std::sync::Mutex<ScreenedBatch>> = (0..active_lanes)
+                        .map(|_| std::sync::Mutex::new(Vec::new()))
+                        .collect();
                     let run_lane =
                         |lane: usize, reader: &mut InspectionObjects| -> Result<(), Error> {
                             let mut local_strip = Vec::new();
@@ -3402,7 +3402,8 @@ fn collect_changed_parent_files(
         // Both trees are in canonical Git tree order. Skip identical entries
         // with a zero-allocation two-pointer merge; only differing entries
         // are grouped by raw name to handle file<->directory replacements.
-        let mut diff_rows: std::collections::BTreeMap<&[u8], [Option<(TreeMode, ObjectId)>; 2]> =
+        type TreeDiffPair = [Option<(TreeMode, ObjectId)>; 2];
+        let mut diff_rows: std::collections::BTreeMap<&[u8], TreeDiffPair> =
             std::collections::BTreeMap::new();
         let (mut i, mut j) = (0usize, 0usize);
         while i < parent_entries.len() || j < child_entries.len() {
