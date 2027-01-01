@@ -144,9 +144,19 @@ pub(crate) struct Format<'a> {
     signature_context: Option<(std::path::PathBuf, Vec<OsString>)>,
 }
 
+/// Requirements for streaming a graph-only `--format` template directly from
+/// commit-graph rows without inflating commit objects.
+#[derive(Clone, Copy)]
+pub(crate) struct GraphOnlyPlan {
+    pub(crate) needs_tree: bool,
+    pub(crate) needs_parents: bool,
+    pub(crate) needs_abbrev: bool,
+}
+
 impl Format<'_> {
     /// True when this format renders every commit as exact `<full-oid>\n` with
     /// no notes, decorations, source/mark prefixes, signatures, or trailers.
+    #[allow(dead_code)]
     pub(crate) fn is_pure_full_hash(&self) -> bool {
         self.notes.is_none()
             && self.dirstat.is_none()
@@ -160,6 +170,224 @@ impl Format<'_> {
                 }
             )
     }
+
+    /// Returns a [`GraphOnlyPlan`] when every placeholder in this template can
+    /// be satisfied directly from commit-graph rows (`%H`, `%h`, `%P`, `%p`,
+    /// `%T`, `%t`, `%ct`, `%m`, literals, `%n`, `%%`, `%xNN`, `%C(...)`) with
+    /// no commit object inflation or `HistoryEntry` buffering.
+    pub(crate) fn graph_only_plan(&self) -> Option<GraphOnlyPlan> {
+        if self.notes.is_some()
+            || self.dirstat.is_some()
+            || self.show_parents
+            || !self.children.is_empty()
+        {
+            return None;
+        }
+        let Layout::Template { mut text, .. } = self.layout else {
+            return None;
+        };
+        let mut plan = GraphOnlyPlan {
+            needs_tree: false,
+            needs_parents: false,
+            needs_abbrev: false,
+        };
+        while let Some(pos) = text.iter().position(|&b| b == b'%') {
+            let token = &text[pos + 1..];
+            if Padding::parse(token).is_some() {
+                return None;
+            }
+            let len = match token {
+                [b'H', ..] => 1,
+                [b'h', ..] => {
+                    plan.needs_abbrev = true;
+                    1
+                }
+                [b'T', ..] => {
+                    plan.needs_tree = true;
+                    1
+                }
+                [b't', ..] => {
+                    plan.needs_tree = true;
+                    plan.needs_abbrev = true;
+                    1
+                }
+                [b'P', ..] => {
+                    plan.needs_parents = true;
+                    1
+                }
+                [b'p', ..] => {
+                    plan.needs_parents = true;
+                    plan.needs_abbrev = true;
+                    1
+                }
+                [b'm' | b'n' | b'%', ..] => 1,
+                [b'c', b't', ..] => 2,
+                [b'x', high, low, ..] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => 3,
+                [b'C', rest @ ..] => {
+                    if let Some(spec) = rest.strip_prefix(b"(")
+                        && let Some(end) = spec.iter().position(|&b| b == b')')
+                    {
+                        end + 3
+                    } else {
+                        let name = [b"red".as_slice(), b"green", b"blue", b"reset"]
+                            .into_iter()
+                            .find(|name| rest.starts_with(name))?;
+                        name.len() + 1
+                    }
+                }
+                _ => return None,
+            };
+            text = &token[len..];
+        }
+        Some(plan)
+    }
+
+    /// Render one [`rgit_core::history_filter::GraphLogRow`] into `out` using
+    /// the compiled graph-only template without inflating any commit object.
+    pub(crate) fn render_graph_row(
+        &self,
+        out: &mut Vec<u8>,
+        row: &rgit_core::history_filter::GraphLogRow<'_>,
+        abbrev: &mut Option<Abbreviations>,
+        first: bool,
+    ) -> Result<()> {
+        let Layout::Template {
+            mut text,
+            terminator,
+        } = self.layout
+        else {
+            return Err("render_graph_row requires template layout".into());
+        };
+        if !first && !terminator {
+            out.push(b'\n');
+        }
+        let mut automatic = false;
+        while let Some(pos) = text.iter().position(|&b| b == b'%') {
+            out.extend_from_slice(&text[..pos]);
+            let token = &text[pos + 1..];
+            let len = match token {
+                [token @ (b'H' | b'h'), ..] => {
+                    if automatic {
+                        out.extend_from_slice(b"\x1b[33m");
+                    }
+                    if *token == b'H' {
+                        write_oid_hex(out, row.id);
+                    } else {
+                        let view = match abbrev {
+                            Some(v) => v,
+                            None => abbrev.insert(self.repo.abbreviations(self.abbreviation)?),
+                        };
+                        view.abbreviate_into(row.id, out)?;
+                    }
+                    if automatic {
+                        out.extend_from_slice(b"\x1b[m");
+                    }
+                    1
+                }
+                [b'T', ..] => {
+                    if let Some(tree) = row.tree {
+                        write_oid_hex(out, tree);
+                    }
+                    1
+                }
+                [b't', ..] => {
+                    if let Some(tree) = row.tree {
+                        let view = match abbrev {
+                            Some(v) => v,
+                            None => abbrev.insert(self.repo.abbreviations(self.abbreviation)?),
+                        };
+                        view.abbreviate_into(tree, out)?;
+                    }
+                    1
+                }
+                [token @ (b'P' | b'p'), ..] => {
+                    for (index, &parent) in row.parents.iter().enumerate() {
+                        if index > 0 {
+                            out.push(b' ');
+                        }
+                        if *token == b'P' {
+                            write_oid_hex(out, parent);
+                        } else {
+                            let view = match abbrev {
+                                Some(v) => v,
+                                None => abbrev.insert(self.repo.abbreviations(self.abbreviation)?),
+                            };
+                            view.abbreviate_into(parent, out)?;
+                        }
+                    }
+                    1
+                }
+                [b'm', ..] => {
+                    out.push(row.mark.unwrap_or(b'>'));
+                    1
+                }
+                [b'c', b't', ..] => {
+                    write!(out, "{}", row.committer_time)?;
+                    2
+                }
+                [b'C', rest @ ..] => {
+                    if let Some(spec) = rest.strip_prefix(b"(")
+                        && let Some(end) = spec.iter().position(|&b| b == b')')
+                    {
+                        automatic = &spec[..end] == b"auto" && self.color_enabled(b"auto");
+                        color(out, &spec[..end], self)?;
+                        end + 3
+                    } else if let Some(name) = [b"red".as_slice(), b"green", b"blue", b"reset"]
+                        .into_iter()
+                        .find(|name| rest.starts_with(name))
+                    {
+                        automatic = false;
+                        color(out, name, self)?;
+                        name.len() + 1
+                    } else {
+                        out.push(b'%');
+                        0
+                    }
+                }
+                [b'x', high, low, ..] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                    let nibble = |byte: u8| {
+                        if byte.is_ascii_digit() {
+                            byte - b'0'
+                        } else {
+                            byte.to_ascii_lowercase() - b'a' + 10
+                        }
+                    };
+                    out.push(nibble(*high) * 16 + nibble(*low));
+                    3
+                }
+                [b'%', ..] => {
+                    out.push(b'%');
+                    1
+                }
+                [b'n', ..] => {
+                    out.push(b'\n');
+                    1
+                }
+                _ => {
+                    out.push(b'%');
+                    0
+                }
+            };
+            text = &token[len..];
+        }
+        out.extend_from_slice(text);
+        if terminator {
+            out.push(b'\n');
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn write_oid_hex(out: &mut Vec<u8>, id: ObjectId) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let raw = id.as_slice();
+    let mut hex = [0u8; 64];
+    for (i, &b) in raw.iter().enumerate() {
+        hex[2 * i] = HEX[(b >> 4) as usize];
+        hex[2 * i + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out.extend_from_slice(&hex[..raw.len() * 2]);
 }
 
 pub(crate) fn validated_format(values: &[String]) -> Result<Option<&str>> {
