@@ -83,6 +83,7 @@ After merge, remove 👀 and 🚀 and leave other reactions alone. After a direc
 ## Clean-room development and verification
 
 - Never read C Git source files (GPL-2.0). Use public Git specifications and black-box C Git on independent test fixtures. Access `~/github/git` only through `git ls-files`, `git log --numstat`, `git rev-parse` and `loccount` for LOC and history metadata. Never copy or translate C Git code. Gitoxide (MIT OR Apache-2.0) metadata and concepts may inform a design. Never copy or translate Gitoxide code.
+- For Ubuntu 24.04 (`noble`) Boat sandboxes and PwrSuiteLab AWS EC2 (`SSM`) hosts, follow [`docs/black-box-git-oracle.md`](docs/black-box-git-oracle.md) to install `git 2.56.1` or build `git 2.98.0` into `/opt/git-2.98.0` as a black-box oracle without reading C Git source files.
 - Follow [ADR-0005](docs/decisions/0005-zero-gix-verified-architecture.md). Keep `rgit-kernel` Sans-I/O, free of external dependencies, `#![no_std]` with `alloc`, and `#![forbid(unsafe_code)]`. Use Anneal Profile v2-admitted MIR and typed errors. Keep repository orchestration in `rgit-core`, filesystem effects handle-anchored in `rgit-core/src/fsx/`, and CLI presentation in `rgit-cli`.
 - Apply the [formal verification SOP](docs/formal-verification.md) to affected requirements. Update Lean traceability, inspect untainted v3 receipts, run Rust anti-vacuity mutations for changed proofs, and keep native boundary oracles current.
 
