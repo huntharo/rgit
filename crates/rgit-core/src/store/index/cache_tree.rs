@@ -82,7 +82,7 @@ impl Cache {
     /// Bind ranges to the sorted rows, independently of the extension's
     /// entry counts. An invalid child also invalidates every ancestor.
     pub(crate) fn bind<'a>(&mut self, entries: impl Iterator<Item = EntryRef<'a>>) {
-        let mut previous: Option<&[u8]> = None;
+        let mut stack: Vec<(&'a [u8], usize)> = Vec::new();
         let mut current = 0;
         let mut count = 0;
         for (i, row) in entries.enumerate() {
@@ -91,20 +91,31 @@ impl Cache {
                 .iter()
                 .rposition(|&b| b == b'/')
                 .map_or(&[][..], |j| &path[..=j]);
-            if previous != Some(dir) {
-                current = 0;
-                let mut offset = 0;
-                for name in dir.split(|&b| b == b'/').filter(|part| !part.is_empty()) {
-                    current = self.child(current, name);
-                    offset += name.len() + 1;
-                    let node = &mut self.dirs[current];
-                    node.prefix_len = offset;
-                    if node.rows.is_empty() {
-                        node.rows.start = i;
+            if stack.last().map_or(&[][..], |&(open, _)| open) != dir {
+                while let Some(&(open, _)) = stack.last() {
+                    if dir.starts_with(open) {
+                        break;
                     }
-                    node.rows.end = i + 1;
+                    stack.pop();
                 }
-                previous = Some(dir);
+                let mut offset = stack.last().map_or(0, |&(open, _)| open.len());
+                current = stack.last().map_or(0, |&(_, id)| id);
+                if offset < dir.len() {
+                    for name in dir[offset..]
+                        .split(|&b| b == b'/')
+                        .filter(|part| !part.is_empty())
+                    {
+                        current = self.child(current, name);
+                        offset += name.len() + 1;
+                        let node = &mut self.dirs[current];
+                        node.prefix_len = offset;
+                        if node.rows.is_empty() {
+                            node.rows.start = i;
+                        }
+                        node.rows.end = i + 1;
+                        stack.push((&dir[..offset], current));
+                    }
+                }
             }
             self.dirs[current].rows.end = i + 1;
             if row.stage != 0 || row.intent_to_add {
