@@ -1,10 +1,13 @@
 # Benchmark snapshots
 
-[Wave 21 ledger](bf237385-linux-x86_64.json) · [Clone shootout](bf237385-clone-shootout.json) · [Results and caveats](../benchmarks.md)
+[Wave 22 ledger](a9eab4e4-linux-x86_64.json) · [Clone shootout](a9eab4e4-clone-shootout.json) · [Results and caveats](../benchmarks.md)
 
-Each ledger identifies one release binary. Wave 21 used four matching Boat VMs.
+Each ledger identifies one release binary. Wave 22 used four matching Boat VMs
+(with the five `--reference` shootout cases measured on a matching same-mount VM
+carrying identical executable digests).
 The ledger records shard A's host details. The [run notes](../benchmarks.md#host-and-fixtures)
 map workloads to machines. Prior snapshots remain available for
+[Wave 21](bf237385-linux-x86_64.json) ([shootout](bf237385-clone-shootout.json)),
 [Wave 20](4c718fb1-linux-x86_64.json) ([shootout](4c718fb1-clone-shootout.json)),
 [Wave 19](414014e7-linux-x86_64.json) ([shootout](414014e7-clone-shootout.json))
 and [Wave 18](b3b12cb0-linux-x86_64.json).
@@ -60,10 +63,11 @@ Compare both executable digests across all four before combining results.
 
 ```sh
 set -eu
-sha=bf237385a89ac0f2de03dfa1fbf8d12a0c3c68c7
-snapshot=docs/benchmarks/4c718fb1-linux-x86_64.json
+sha=a9eab4e441179f5fa644082f818fd5ea74a8f914
+snapshot=docs/benchmarks/bf237385-linux-x86_64.json
 git rev-parse "$sha^{tree}"
-mkdir source oss results
+mkdir source oss results tmp
+export TMPDIR=$PWD/tmp
 git archive "$sha" | tar -x -C source
 cp scripts/bench_oss_ledger.py source/scripts/
 (cd source && cargo build --release --locked -p rgit-cli --bin rgit)
