@@ -24,6 +24,26 @@ use std::{
     thread,
 };
 
+fn file_url(path: &Path) -> Result<String> {
+    let path = path
+        .to_str()
+        .ok_or("fixture path encoding")?
+        .replace('\\', "/");
+    let mut url = String::from("file://");
+    if !path.starts_with('/') {
+        url.push('/');
+    }
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.:".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            write!(url, "%{byte:02X}")?;
+        }
+    }
+    Ok(url)
+}
+
 fn rows_as_output(rows: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     for row in rows {
@@ -544,7 +564,7 @@ fn fresh_clone_zero_copy_streaming_and_large_blob_parity_dual_hash() -> Result {
         assert!(fi.wait()?.success());
         git(&src, &["repack", "-ad", "-q"])?;
 
-        let url = format!("file://{}", src.display());
+        let url = file_url(&src)?;
         clone(url.as_bytes(), &dst, false, true, &Options::default())?;
 
         assert_eq!(

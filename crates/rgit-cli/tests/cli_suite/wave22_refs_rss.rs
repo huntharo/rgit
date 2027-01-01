@@ -247,7 +247,7 @@ fn cli_clone_large_tree_checkout_parity_dual_hash() -> Result {
         assert!(fi.wait()?.success());
         git(&src, &["repack", "-ad", "-q"])?;
 
-        let url = format!("file://{}", src.display());
+        let url = crate::transport_local::file_url(&src)?;
         rgit_ok(dir.path(), &["clone", "-q", &url, "dst_rgit"])?;
         git(dir.path(), &["clone", "-q", &url, "dst_git"])?;
 
