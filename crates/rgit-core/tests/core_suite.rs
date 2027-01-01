@@ -102,6 +102,8 @@ mod wave22_refs_rss;
 mod wave22_worktree_blame;
 #[path = "core_suite/wave23_bisect_octopus_describe_log.rs"]
 mod wave23_bisect_octopus_describe_log;
+#[path = "core_suite/wave23_patch_requestpull_mergetree.rs"]
+mod wave23_patch_requestpull_mergetree;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;
