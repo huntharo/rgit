@@ -273,12 +273,20 @@ impl KeyBuf {
 struct Cursor<'a>(&'a [u8]);
 
 impl<'a> Cursor<'a> {
+    #[inline(always)]
     fn varint(&mut self) -> Result<u64, FormatError> {
+        if let Some(&first) = self.0.first()
+            && first < 0x80
+        {
+            self.0 = &self.0[1..];
+            return Ok(u64::from(first));
+        }
         let (value, used) = read_varint(self.0)?;
         self.0 = &self.0[used..];
         Ok(value)
     }
 
+    #[inline(always)]
     fn take(&mut self, count: usize) -> Result<&'a [u8], FormatError> {
         let (head, tail) = self
             .0
@@ -288,9 +296,23 @@ impl<'a> Cursor<'a> {
         Ok(head)
     }
 
+    #[inline(always)]
     fn sized(&mut self) -> Result<&'a [u8], FormatError> {
         let count = usize::try_from(self.varint()?).map_err(|_| FormatError::Overflow)?;
         self.take(count)
+    }
+}
+
+#[inline(always)]
+fn memchr_zero(bytes: &[u8]) -> bool {
+    bstr::ByteSlice::find_byte(bytes, 0).is_some()
+}
+
+#[inline(always)]
+fn decode_oid_exact(kind: HashKind, raw: &[u8]) -> Result<Oid, FormatError> {
+    match kind {
+        HashKind::Sha1 => Ok(Oid::Sha1(raw.try_into().map_err(|_| FormatError::Value)?)),
+        HashKind::Sha256 => Ok(Oid::Sha256(raw.try_into().map_err(|_| FormatError::Value)?)),
     }
 }
 
@@ -2326,21 +2348,16 @@ impl<'a> TableStream<'a> {
         }
     }
 
+    #[inline]
     fn decode_value(&self) -> Result<Found, FormatError> {
         let bytes = self.current_bytes();
         let slice = &bytes[self.val_start..self.val_end];
         match self.val_tag {
             0 => Ok(Found::Deletion),
-            1 => Ok(Found::Direct(
-                Oid::from_bytes(self.kind, slice).map_err(|_| FormatError::Value)?,
-                None,
-            )),
+            1 => Ok(Found::Direct(decode_oid_exact(self.kind, slice)?, None)),
             2 => Ok(Found::Direct(
-                Oid::from_bytes(self.kind, &slice[..self.width]).map_err(|_| FormatError::Value)?,
-                Some(
-                    Oid::from_bytes(self.kind, &slice[self.width..])
-                        .map_err(|_| FormatError::Value)?,
-                ),
+                decode_oid_exact(self.kind, &slice[..self.width])?,
+                Some(decode_oid_exact(self.kind, &slice[self.width..])?),
             )),
             3 => Ok(Found::Symbolic(slice.to_vec())),
             _ => Err(FormatError::Value),
@@ -2535,10 +2552,6 @@ impl RefTables {
         Ok(rows)
     }
 
-    pub(crate) fn first_rows(&self, limit: usize) -> Result<RefRows, Error> {
-        self.first_rows_under(b"refs/", limit)
-    }
-
     pub(crate) fn first_rows_under(&self, prefix: &[u8], limit: usize) -> Result<RefRows, Error> {
         let prefix = if prefix.is_empty() { b"refs/" } else { prefix };
         self.bounded_rows(prefix, limit.saturating_add(16), true)
@@ -2557,24 +2570,196 @@ impl RefTables {
         if self.local.is_some() {
             return Ok(false);
         }
-        if let Some(mut stream) = TableStream::open(table, b"").map_err(&map_error)? {
-            let mut previous_live = false;
-            while stream.ready {
-                if stream.val_tag != 0 {
-                    let shared = if previous_live { stream.shared } else { 0 };
-                    visit(
-                        &stream.key,
-                        shared,
-                        stream
-                            .decode_value()
-                            .map_err(Error::from)
-                            .map_err(&map_error)?,
-                    )?;
+        let (bytes, blocks) = table
+            .loaded_refs()
+            .map_err(Error::from)
+            .map_err(&map_error)?;
+        if blocks.is_empty() {
+            return Ok(true);
+        }
+        let kind = match table.header.hash {
+            Hash::Sha1 => HashKind::Sha1,
+            Hash::Sha256 => HashKind::Sha256,
+        };
+        let width = kind.byte_len();
+        let min_update = table.header.min;
+        let max_update = table.header.max;
+        let mut key = KeyBuf::default();
+        let mut previous_live = false;
+        let mut total_visits = 0usize;
+        let flush_visits = |v: &mut usize| {
+            if *v != 0 {
+                VISITS.set(VISITS.get().saturating_add(*v));
+                *v = 0;
+            }
+        };
+        for block in blocks {
+            let restart_chunks = bytes[block.restarts.clone()].as_chunks::<3>().0;
+            if restart_chunks.first().map(|&at| block.start + read_u24(at))
+                != Some(block.records.start)
+            {
+                flush_visits(&mut total_visits);
+                return Err(map_error(FormatError::Restart.into()));
+            }
+            let mut r_idx = 0usize;
+            let mut next_restart = restart_chunks
+                .first()
+                .map_or(usize::MAX, |&at| block.start + read_u24(at));
+            let mut input = Cursor(&bytes[block.records.start..block.records.end]);
+            let mut first_in_block = true;
+            while !input.0.is_empty() {
+                total_visits += 1;
+                let at = block.records.end - input.0.len();
+                let shared = match input
+                    .varint()
+                    .and_then(|v| usize::try_from(v).map_err(|_| FormatError::Overflow))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        flush_visits(&mut total_visits);
+                        return Err(map_error(e.into()));
+                    }
+                };
+                if next_restart != usize::MAX {
+                    if next_restart < at || (next_restart == at && shared != 0) {
+                        flush_visits(&mut total_visits);
+                        return Err(map_error(FormatError::Restart.into()));
+                    }
+                    if next_restart == at {
+                        r_idx += 1;
+                        next_restart = restart_chunks
+                            .get(r_idx)
+                            .map_or(usize::MAX, |&at| block.start + read_u24(at));
+                    }
                 }
-                previous_live = stream.val_tag != 0;
-                stream.advance().map_err(&map_error)?;
+                let packed = match input.varint() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        flush_visits(&mut total_visits);
+                        return Err(map_error(e.into()));
+                    }
+                };
+                let length = match usize::try_from(packed >> 3) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        flush_visits(&mut total_visits);
+                        return Err(map_error(FormatError::Overflow.into()));
+                    }
+                };
+                let suffix = match input.take(length) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        flush_visits(&mut total_visits);
+                        return Err(map_error(e.into()));
+                    }
+                };
+                if shared > if first_in_block { 0 } else { key.len() }
+                    || shared.saturating_add(length) > MAX_BLOCK_SIZE
+                {
+                    flush_visits(&mut total_visits);
+                    return Err(map_error(FormatError::Key.into()));
+                }
+                let Some(tail) = key.get(shared..) else {
+                    flush_visits(&mut total_visits);
+                    return Err(map_error(FormatError::Key.into()));
+                };
+                if !key.is_empty() && tail >= suffix {
+                    flush_visits(&mut total_visits);
+                    return Err(map_error(FormatError::Order.into()));
+                }
+                key.set(shared, suffix);
+                if key.is_empty() || memchr_zero(suffix) {
+                    flush_visits(&mut total_visits);
+                    return Err(map_error(FormatError::Key.into()));
+                }
+                first_in_block = false;
+                let update_delta = match input.varint() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        flush_visits(&mut total_visits);
+                        return Err(map_error(e.into()));
+                    }
+                };
+                if min_update
+                    .checked_add(update_delta)
+                    .is_none_or(|u| u > max_update)
+                {
+                    flush_visits(&mut total_visits);
+                    return Err(map_error(FormatError::UpdateRange.into()));
+                }
+                let tag = (packed & 7) as u8;
+                let found = match tag {
+                    0 => {
+                        previous_live = false;
+                        continue;
+                    }
+                    1 => {
+                        let raw = match input.take(width) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                flush_visits(&mut total_visits);
+                                return Err(map_error(e.into()));
+                            }
+                        };
+                        match decode_oid_exact(kind, raw) {
+                            Ok(oid) => Found::Direct(oid, None),
+                            Err(e) => {
+                                flush_visits(&mut total_visits);
+                                return Err(map_error(e.into()));
+                            }
+                        }
+                    }
+                    2 => {
+                        let raw = match input.take(width * 2) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                flush_visits(&mut total_visits);
+                                return Err(map_error(e.into()));
+                            }
+                        };
+                        match (
+                            decode_oid_exact(kind, &raw[..width]),
+                            decode_oid_exact(kind, &raw[width..]),
+                        ) {
+                            (Ok(oid), Ok(peeled)) => Found::Direct(oid, Some(peeled)),
+                            (Err(e), _) | (_, Err(e)) => {
+                                flush_visits(&mut total_visits);
+                                return Err(map_error(e.into()));
+                            }
+                        }
+                    }
+                    3 => {
+                        let target = match input.sized() {
+                            Ok(s) => s,
+                            Err(e) => {
+                                flush_visits(&mut total_visits);
+                                return Err(map_error(e.into()));
+                            }
+                        };
+                        if target.is_empty() || memchr_zero(target) {
+                            flush_visits(&mut total_visits);
+                            return Err(map_error(FormatError::Key.into()));
+                        }
+                        Found::Symbolic(target.to_vec())
+                    }
+                    _ => {
+                        flush_visits(&mut total_visits);
+                        return Err(map_error(FormatError::Value.into()));
+                    }
+                };
+                let effective_shared = if previous_live { shared } else { 0 };
+                previous_live = true;
+                if let Err(err) = visit(key.bytes(), effective_shared, found) {
+                    flush_visits(&mut total_visits);
+                    return Err(err);
+                }
+            }
+            if r_idx != restart_chunks.len() {
+                flush_visits(&mut total_visits);
+                return Err(map_error(FormatError::Restart.into()));
             }
         }
+        flush_visits(&mut total_visits);
         Ok(true)
     }
 
@@ -3107,7 +3292,7 @@ mod tests {
                 common: vec![RefTable::open(b"large.ref".to_vec(), raw, Hash::Sha1)?],
                 local: None,
             };
-            let page = tables.first_rows(100)?;
+            let page = tables.first_rows_under(b"", 100)?;
             assert_eq!(page.rows.len(), 116);
             assert_eq!(
                 page.iter().nth(99).map(|r| r.0),

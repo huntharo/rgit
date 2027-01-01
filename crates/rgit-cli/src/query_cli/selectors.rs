@@ -45,10 +45,15 @@ pub(super) enum Expansion {
 #[derive(Default)]
 pub(super) struct Selectors {
     pending: RefSelection,
+    has_excludes: bool,
     pub negative: bool,
 }
 
 impl Selectors {
+    pub fn has_pending_excludes(&self) -> bool {
+        self.has_excludes
+    }
+
     pub fn expand(
         &mut self,
         repo: &Repository,
@@ -68,11 +73,17 @@ impl Selectors {
             b"--exclude" | b"--exclude-hidden" | b"--not" => {
                 match flag {
                     b"--not" => self.negative = !self.negative,
-                    b"--exclude" => self.pending.exclude(pattern),
-                    _ => self.pending.exclude_hidden(
-                        pattern,
-                        &repo.config_stack(directory, None, true, overrides)?,
-                    )?,
+                    b"--exclude" => {
+                        self.has_excludes = true;
+                        self.pending.exclude(pattern);
+                    }
+                    _ => {
+                        self.has_excludes = true;
+                        self.pending.exclude_hidden(
+                            pattern,
+                            &repo.config_stack(directory, None, true, overrides)?,
+                        )?;
+                    }
                 }
                 return Ok(Expansion::Refs(Vec::new()));
             }
@@ -85,6 +96,7 @@ impl Selectors {
             );
             return Ok(Expansion::Incompatible);
         }
+        self.has_excludes = false;
         Ok(Expansion::Refs(self.pending.select(
             repo,
             namespace,
@@ -108,15 +120,23 @@ pub(super) fn roots(
 ) -> Result<Option<Vec<Vec<u8>>>> {
     let mut selectors = Selectors::default();
     let mut roots = Vec::new();
+    let mut seen_ref_tips = std::collections::HashSet::new();
+    let mut push_ref_tip = |roots: &mut Vec<Vec<u8>>, negative: bool, id: rgit_core::ObjectId| {
+        if seen_ref_tips.insert((negative, id)) {
+            let value = id.to_string().into_bytes();
+            roots.push(if negative { invert(&value) } else { value });
+        }
+    };
     for arg in &args.inputs {
+        if arg == b"--all" && !selectors.has_pending_excludes() {
+            for id in repo.all_ref_tips(true)? {
+                push_ref_tip(&mut roots, selectors.negative, id);
+            }
+            continue;
+        }
         if arg == b"--alternate-refs" {
             for tip in repo.alternate_ref_tips(directory, overrides)? {
-                let value = tip.to_string().into_bytes();
-                roots.push(if selectors.negative {
-                    invert(&value)
-                } else {
-                    value
-                });
+                push_ref_tip(&mut roots, selectors.negative, tip);
             }
             continue;
         }
@@ -146,12 +166,7 @@ pub(super) fn roots(
             Expansion::Incompatible => return Ok(None),
             Expansion::Refs(refs) => {
                 for reference in refs {
-                    let value = reference.id.to_string().into_bytes();
-                    roots.push(if selectors.negative {
-                        invert(&value)
-                    } else {
-                        value
-                    });
+                    push_ref_tip(&mut roots, selectors.negative, reference.id);
                 }
                 continue;
             }

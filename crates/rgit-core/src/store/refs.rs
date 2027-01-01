@@ -159,6 +159,82 @@ impl Repository {
         Ok((references, defects))
     }
 
+    /// Collect deduplicated object IDs of every live reference under `refs/`
+    /// (plus `HEAD` when `include_head` is true) in first-seen order without
+    /// allocating per-reference name buffers.
+    pub(crate) fn all_ref_tips(&self, include_head: bool) -> Result<Vec<Oid>, Error> {
+        let refs = RefView::open_inner(self, None, None, true)?;
+        let mut tips = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut last: Option<Oid> = None;
+        let mut push_oid = |oid: Oid| {
+            if last == Some(oid) {
+                return;
+            }
+            last = Some(oid);
+            if seen.insert(crate::ObjectId::from(oid)) {
+                tips.push(oid);
+            }
+        };
+        let resolve_sym = |name: &[u8]| -> Result<Option<Oid>, Error> {
+            match refs.follow(name) {
+                Ok(Some(target)) => Ok(Some(target.oid)),
+                Ok(None) | Err(Error::MissingRef(_) | Error::RefCycle) => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let mut streamed = false;
+        if let Some(table) = &refs.table
+            && table.rows.get().is_none()
+            && refs.prefixes.is_none()
+            && refs.limit.is_none()
+        {
+            let mut plain = false;
+            streamed = table
+                .tables
+                .visit_single_common(table_error, |name, shared, value| {
+                    plain = packed::plain_after_shared(name, if plain { shared } else { 0 });
+                    if !plain {
+                        validate_stored_name(name)?;
+                    }
+                    match value {
+                        Found::Direct(oid, _) => {
+                            if name.starts_with(b"refs/") {
+                                push_oid(oid);
+                            }
+                        }
+                        Found::Symbolic(target) => {
+                            validate_name(&target)?;
+                            if name.starts_with(b"refs/")
+                                && let Some(oid) = resolve_sym(name)?
+                            {
+                                push_oid(oid);
+                            }
+                        }
+                        Found::Deletion => {}
+                    }
+                    Ok::<_, Error>(())
+                })?;
+        }
+        if !streamed {
+            refs.names(false, None, |name, known| {
+                match known {
+                    Some(target) => push_oid(target.oid),
+                    None => {
+                        if let Some(oid) = resolve_sym(&name)? {
+                            push_oid(oid);
+                        }
+                    }
+                }
+                Ok(true)
+            })?;
+        }
+        if include_head && let Some(oid) = resolve_sym(b"HEAD")? {
+            push_oid(oid);
+        }
+        Ok(tips)
+    }
+
     pub(crate) fn query_refs_with_targets(
         &self,
         select: impl Fn(&[u8]) -> bool,

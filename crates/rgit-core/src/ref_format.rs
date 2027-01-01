@@ -1156,6 +1156,18 @@ struct Row<'a> {
 }
 
 impl Repository {
+    /// Return deduplicated object IDs of all live references (plus `HEAD` when
+    /// `include_head` is true) in first-seen order without materializing
+    /// per-reference name strings.
+    pub fn all_ref_tips(&self, include_head: bool) -> Result<Vec<ObjectId>, Error> {
+        Ok(self
+            .inner
+            .all_ref_tips(include_head)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
     /// Format the exact tag bytes that passed verification, even if the
     /// caller supplied a raw object ID or a ref moved during verification.
     pub fn format_verified_tag(
