@@ -35,9 +35,206 @@ impl<'a> CacheTree<'a> {
             .extension(b"TREE")
             .and_then(|data| Self::parse(data, hash))
         {
-            Some(tree) => Ok(tree),
+            Some(tree) => tree.repair_invalid(index, hash),
             None => Self::from_index(index, hash),
         }
+    }
+
+    /// Fill in invalid (`-1`) cache-tree nodes in memory from `index` while
+    /// preserving valid subtrees verbatim. This avoids re-reading unchanged
+    /// HEAD trees from packs after `git add` invalidates ancestor chains.
+    pub(crate) fn repair_invalid(
+        self,
+        index: &'a IndexView,
+        hash: HashKind,
+    ) -> Result<Self, Error> {
+        if self.nodes.is_empty()
+            || index.len() == 0
+            || self.nodes.iter().all(|node| node.valid.is_some())
+        {
+            return Ok(self);
+        }
+        fn is_in_dir(path: &[u8], dir: &[u8]) -> bool {
+            path.len() > dir.len() && path.starts_with(dir) && path[dir.len()] == b'/'
+        }
+        struct Level<'a> {
+            path: &'a [u8],
+            node: usize,
+            start: usize,
+            data: Vec<u8>,
+            valid: bool,
+            parsed_children: Vec<(&'a [u8], usize)>,
+        }
+        fn close<'a>(
+            stack: &mut Vec<Level<'a>>,
+            end: usize,
+            hash: HashKind,
+            nodes: &mut [Node<'a>],
+            next: usize,
+        ) -> Result<(), Error> {
+            let Some(level) = stack.pop() else {
+                return Ok(());
+            };
+            let id = level
+                .valid
+                .then(|| crate::write::hash_object(hash, ObjectKind::Tree, &level.data))
+                .transpose()?;
+            if let Some(node) = nodes.get_mut(level.node) {
+                node.valid = id.map(|id| (end - level.start, id));
+                node.end = next;
+            }
+            if let Some(parent) = stack.last_mut() {
+                match id {
+                    Some(id) if parent.valid => {
+                        let name = match level.path.iter().rposition(|&byte| byte == b'/') {
+                            Some(slash) => &level.path[slash + 1..],
+                            None => level.path,
+                        };
+                        parent.data.extend_from_slice(b"40000 ");
+                        parent.data.extend_from_slice(name);
+                        parent.data.push(0);
+                        parent.data.extend_from_slice(id.as_bytes());
+                    }
+                    _ => parent.valid = false,
+                }
+            }
+            Ok(())
+        }
+
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        nodes.push(Node {
+            name: b"",
+            valid: None,
+            end: 0,
+        });
+        let mut stack = vec![Level {
+            path: b"",
+            node: 0,
+            start: 0,
+            data: Vec::new(),
+            valid: true,
+            parsed_children: self.child_index(0),
+        }];
+        let mut pos = 0usize;
+        'outer: while pos < index.len() {
+            let Some(entry) = index.get(pos) else {
+                break;
+            };
+            let path = if entry.mode == 0o040000 {
+                entry.path.strip_suffix(b"/").unwrap_or(entry.path)
+            } else {
+                entry.path
+            };
+            let (directory, name) = match path.iter().rposition(|&byte| byte == b'/') {
+                Some(slash) => (&path[..slash], &path[slash + 1..]),
+                None => (&path[..0], path),
+            };
+            while let Some(open) = stack.last().map(|level| level.path)
+                && !open.is_empty()
+                && directory != open
+                && !(directory.starts_with(open) && directory.get(open.len()) == Some(&b'/'))
+            {
+                let next = nodes.len();
+                close(&mut stack, pos, hash, &mut nodes, next)?;
+            }
+            let open = stack.last().map_or(0, |level| level.path.len());
+            if directory.len() > open {
+                let start = if open == 0 { 0 } else { open + 1 };
+                let mut end = start;
+                for component in directory[start..].split(|&byte| byte == b'/') {
+                    end += component.len();
+                    let sub_dir = &directory[..end];
+                    let child_parsed = stack.last().and_then(|parent| {
+                        parent
+                            .parsed_children
+                            .binary_search_by(|(child_name, _)| child_name.cmp(&component))
+                            .ok()
+                            .and_then(|idx| parent.parsed_children.get(idx))
+                            .map(|&(_, child)| child)
+                    });
+                    if let Some(cp) = child_parsed
+                        && let Some((count, id)) = self.nodes[cp].valid
+                        && count > 0
+                    {
+                        let skip_end = pos.saturating_add(count);
+                        if skip_end <= index.len()
+                            && is_in_dir(index.path(skip_end - 1), sub_dir)
+                            && (skip_end == index.len()
+                                || !is_in_dir(index.path(skip_end), sub_dir))
+                            && (index.fully_staged()
+                                || (pos..skip_end).all(|p| {
+                                    index.stage(p) == 0
+                                        && index.mode(p) & 0o170000 != 0o040000
+                                        && !index.intent_to_add(p)
+                                }))
+                        {
+                            let base = nodes.len();
+                            let p_end = self.nodes[cp].end;
+                            for n in &self.nodes[cp..p_end] {
+                                nodes.push(Node {
+                                    name: n.name,
+                                    valid: n.valid,
+                                    end: base + (n.end - cp),
+                                });
+                            }
+                            if let Some(parent) = stack.last_mut()
+                                && parent.valid
+                            {
+                                parent.data.extend_from_slice(b"40000 ");
+                                parent.data.extend_from_slice(component);
+                                parent.data.push(0);
+                                parent.data.extend_from_slice(id.as_bytes());
+                            }
+                            pos = skip_end;
+                            continue 'outer;
+                        }
+                    }
+                    let parsed_children = child_parsed
+                        .map(|cp| self.child_index(cp))
+                        .unwrap_or_default();
+                    stack.push(Level {
+                        path: sub_dir,
+                        node: nodes.len(),
+                        start: pos,
+                        data: Vec::new(),
+                        valid: true,
+                        parsed_children,
+                    });
+                    nodes.push(Node {
+                        name: component,
+                        valid: None,
+                        end: 0,
+                    });
+                    end += 1;
+                }
+            }
+            let Some(level) = stack.last_mut() else {
+                break;
+            };
+            let mode: &[u8] = match entry.mode {
+                0o040000 if entry.skip_worktree && entry.path.ends_with(b"/") => b"40000",
+                0o100644 => b"100644",
+                0o100755 => b"100755",
+                0o120000 => b"120000",
+                0o160000 => b"160000",
+                _ => b"",
+            };
+            if entry.stage != 0 || entry.intent_to_add || mode.is_empty() {
+                level.valid = false;
+            } else if level.valid {
+                level.data.extend_from_slice(mode);
+                level.data.push(b' ');
+                level.data.extend_from_slice(name);
+                level.data.push(0);
+                level.data.extend_from_slice(entry.id.as_bytes());
+            }
+            pos += 1;
+        }
+        while !stack.is_empty() {
+            let next = nodes.len();
+            close(&mut stack, index.len(), hash, &mut nodes, next)?;
+        }
+        Ok(Self { nodes })
     }
 
     /// Parse the extension; malformed data yields `None` (no shortcut).

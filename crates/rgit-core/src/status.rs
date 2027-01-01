@@ -278,8 +278,15 @@ impl Repository {
         wt: &Anchor,
         head: Option<ObjectId>,
     ) -> Result<Option<IndexView>, Error> {
+        if head.is_none()
+            && !crate::diff::failpoint_active()
+            && let Some(view) = IndexView::read_sparse_visible_at(git, self.object_hash(), wt)?
+        {
+            return Ok(Some(view));
+        }
         let mut state = self.read_index_raw_anchored(git)?;
         let mut collapsed = false;
+        let mut dirs = DirCache::new(wt);
         for row in &state.entries {
             if row.mode != 0o040000 {
                 continue;
@@ -287,7 +294,7 @@ impl Repository {
             let Some(path) = row.path.strip_suffix(b"/") else {
                 return Ok(None);
             };
-            if !row.skip_worktree || row.stage != 0 || !matches!(wt.lstat(path), Ok(None)) {
+            if !row.skip_worktree || row.stage != 0 || !matches!(dirs.lstat(path), Ok(None)) {
                 return Ok(None);
             }
             collapsed = true;

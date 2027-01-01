@@ -884,17 +884,17 @@ impl Repository {
                 Vec::from_iter(
                     (0..view.len())
                         .filter(|&pos| {
-                            view.path(pos)
-                                .strip_suffix(b".gitattributes")
-                                .is_some_and(|dir| dir.is_empty() || dir.ends_with(b"/"))
+                            let path = view.path(pos);
+                            path.len() >= 14
+                                && path.last() == Some(&b's')
+                                && path
+                                    .strip_suffix(b".gitattributes")
+                                    .is_some_and(|dir| dir.is_empty() || dir.ends_with(b"/"))
                         })
                         .filter_map(|pos| view.get(pos))
                         .map(EntryRef::to_index_entry),
                 )
             };
-            if !worktree_source && (payload || inspect_lines) {
-                indexed_attributes = collect_attributes();
-            }
             if worktree_source {
                 old = entries;
                 let anchor = self.worktree_anchor()?;
@@ -1141,7 +1141,9 @@ impl Repository {
                             objects.expect_long_walk();
                         }
                         let cache = CacheTree::for_index(&view, hash)?;
-                        head_view(&mut objects, root, hash, &view, Some(&cache))?
+                        let result = head_view(&mut objects, root, hash, &view, Some(&cache))?;
+                        tree_objects = Some(objects);
+                        result
                     }
                     None => HeadView::empty(),
                 };
@@ -1172,6 +1174,46 @@ impl Repository {
                     )
                     .map(EntryRef::to_index_entry)
                     .collect();
+                if payload || inspect_lines {
+                    let changed_count = staged.len() + old.len() + new.len();
+                    if changed_count > 0 {
+                        if request.similarity.copies_harder || changed_count >= view.len() / 4 {
+                            indexed_attributes = collect_attributes();
+                        } else {
+                            let mut checked_dirs = std::collections::HashSet::<&[u8]>::new();
+                            let mut attr_buf = Vec::new();
+                            let mut push_attr = |attr_path: &[u8]| {
+                                let mut pos = view.lower_bound(attr_path);
+                                while let Some(entry) = view.get(pos) {
+                                    if entry.path != attr_path {
+                                        break;
+                                    }
+                                    indexed_attributes.push(entry.to_index_entry());
+                                    pos += 1;
+                                }
+                            };
+                            push_attr(b".gitattributes");
+                            for path in staged
+                                .iter()
+                                .map(|(p, _)| p.as_slice())
+                                .chain(old.iter().map(|e| e.path.as_slice()))
+                                .chain(new.iter().map(|e| e.path.as_slice()))
+                            {
+                                for (idx, &byte) in path.iter().enumerate() {
+                                    if byte == b'/' && checked_dirs.insert(&path[..idx]) {
+                                        attr_buf.clear();
+                                        attr_buf.extend_from_slice(&path[..idx]);
+                                        attr_buf.extend_from_slice(b"/.gitattributes");
+                                        push_attr(&attr_buf);
+                                    }
+                                }
+                            }
+                            indexed_attributes.sort_unstable_by(|a, b| {
+                                (&a.path, a.stage).cmp(&(&b.path, b.stage))
+                            });
+                        }
+                    }
+                }
                 legacy = Some(staged);
             }
         }
