@@ -92,10 +92,16 @@ fn nested_rules_untracked_directories_symlinks_and_dirty_stat() -> Result {
             symlink("src/lib0/f2", root.join("tracked-link"))?;
             symlink("src/lib1", root.join("link"))?;
             symlink("absent", root.join("src/lib1/dangling"))?;
-            fs::write(
-                root.join(std::ffi::OsStr::from_bytes(b"src/lib1/nonutf8-\xff")),
-                "bytes",
-            )?;
+            let raw = root.join(std::ffi::OsStr::from_bytes(b"src/lib1/nonutf8-\xff"));
+            match fs::write(raw, "bytes") {
+                Ok(()) => {}
+                Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(92) => {
+                    eprintln!("SKIP: {hash} non-UTF-8 filename refused by macOS: {error}");
+                    // Keep non-ASCII quoting and NUL-delimited output in the matrix.
+                    fs::write(root.join("src/lib1/utf8-\u{2603}"), "bytes")?;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         for args in [
             vec!["ls-files", "-o", "--exclude-standard"],
