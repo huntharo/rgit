@@ -11,6 +11,18 @@
 - Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `RUST_MIN_STACK=2097152 cargo test -p rgit-cli --bin rgit --locked`, targeted tests for the crates/modules you touched (e.g. `cargo test -p rgit-cli --test cli_suite <module> --locked` and affected `rgit-core`/`rgit-kernel` tests), `python3 scripts/check-policy.py`, and `python3 formal/spec/check_spec.py` under the local CPU checkout and parallelism caps in [`docs/local-cpu-checkout.md`](docs/local-cpu-checkout.md). Leave the full cross-OS `cargo test --workspace --locked` matrix to GitHub Actions CI unless full local verification is explicitly requested — never run `cargo test --workspace --locked` concurrently across multiple worktrees on the same Mac (parallel `cli_suite` subprocess storms saturate `syspolicyd` and `fseventsd`).
 - Keep PRs/MRs scoped. Record compatibility differences and decisions in `docs/`.
 
+## First-version bar: 100% correctness and meet, beat, or CRUSH C Git
+
+Do not treat any feature or bug fix as "make a naive version work now and optimize it later." Your **first version** must retain **100% correctness** and **meet or beat — ideally CRUSH — C Git** on wall time, syscalls, and peak RSS. We do not ship `O(n²)` or `O(repo)` first drafts and clean them up in follow-up waves.
+
+- **Design for asymptotic efficiency up front.** Work must scale with the output or changed set (`O(output)`, `O(changed)`, `O(log n)`), never full-repo walks, full-file loads when bounded/indexed reads exist, repeated object/tree/ref decodes, unbatched per-entry syscalls or lock acquisitions, or unbounded heap buffers.
+- **Wire into existing fast paths from day one.** New commands, flags, and bug fixes must use `rgit`'s commit-graph (generation numbers + changed-path Bloom filters), MIDX/bitmaps, sparse/bounded pack and reftable windows, `TREE` cache-tree, and parallel worktree walks instead of routing through a slow fallback path that silently bypasses them.
+- **Verify full Git correctness up front, not just the happy path.** Test against black-box C Git across SHA-1 and SHA-256, `files` and `reftable`, shallow/partial/sparse/linked-worktree/alternates repositories, non-linear history, whitespace/encoding edge cases, and concurrent lock contention. Do not leave an "unsupported capability" refusal for a routine Git case unless an ADR explicitly scopes it out.
+- **Prove scale and head-to-head speed before review.**
+  - Pin the complexity class with deterministic `n`/`2n`/`4n` work-count, syscall, or byte-read tests so an `O(n²)` or `O(repo)` regression fails CI immediately.
+  - Benchmark release `rgit` head-to-head against black-box C Git on realistic scale (large synthetic fixtures or real OSS repos such as `linux.git`) on Boat Linux. If `rgit` is slower than C Git (`> 1.00×`) or uses materially more RSS, profile (`perf`/`strace`) and fix the hot path before shipping; if a residual gap is genuinely unavoidable, report the measured numbers and exact root cause upfront.
+  - Never ship a cross-component performance regression: when touching shared layers (`store/pack`, `store/odb`, `store/refs`, `graph`, `status`, `diff`, `write/`), check that existing fast paths stay fast before review and PR creation.
+
 ## Local CPU checkout, Rust parallelism & warm worktrees
 
 Before local `cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo mutants`, `cargo about generate`, or benchmarks, reserve CPUs via PwrAgent Resources and cap Cargo parallelism as [`docs/local-cpu-checkout.md`](docs/local-cpu-checkout.md) specifies:
