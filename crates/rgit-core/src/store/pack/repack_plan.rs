@@ -1857,7 +1857,8 @@ impl<'a> PlannedPack<'a> {
             let mut objs = 0usize;
             while g_end < group_table.groups.len()
                 && g_end - g_pos < SMALL_GROUP_CHUNK_MAX_GROUPS
-                && (objs == 0 || objs + group_table.groups[g_end].len as usize <= SMALL_GROUP_CHUNK_OBJECTS)
+                && (objs == 0
+                    || objs + group_table.groups[g_end].len as usize <= SMALL_GROUP_CHUNK_OBJECTS)
             {
                 objs += group_table.groups[g_end].len as usize;
                 g_end += 1;
@@ -3102,7 +3103,9 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
     if kind == ObjectKind::Commit && !any_commit_delta_eligible {
         for lu in 0..gn {
             let gi = ws.active_members[lu];
-            let tgt = ws.lru.get_or_read(lu as u32, remaining[gi as usize], read)?;
+            let tgt = ws
+                .lru
+                .get_or_read(lu as u32, remaining[gi as usize], read)?;
             let rel_offset = batch.comp.len();
             ws.deflater.reset();
             compress_with(
@@ -3198,11 +3201,27 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
         let node_max_depth = plan.max_root_depth[lu];
         let is_hub = plan.subtree_height[lu] > 0;
 
-        let (win_parent_l, win_parent_g, win_depth, win_raw_len, win_zbytes_is_delta) =
-            if planned_p == NO_PARENT
-                || node_max_depth == 0
-                || (kind == ObjectKind::Commit && tgt.data.len() < 120)
-            {
+        let (win_parent_l, win_parent_g, win_depth, win_raw_len, win_zbytes_is_delta) = if planned_p
+            == NO_PARENT
+            || node_max_depth == 0
+            || (kind == ObjectKind::Commit && tgt.data.len() < 120)
+        {
+            ws.full_zbuf.clear();
+            ws.deflater.reset();
+            compress_with(
+                &mut ws.full_zbuf,
+                b"",
+                &tgt.data,
+                &mut ws.deflater,
+                &mut ws.z_scratch,
+            )?;
+            (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
+        } else {
+            // Commits always need `ws.full_zbuf` to evaluate `CommitDeltaGate`
+            // (`>= 96 B` compressed savings). Deflating `tgt.data` once up front
+            // lets us skip all delta attempts when `full_zbuf` is too small to
+            // ever pass the gate (any valid zlib-wrapped delta is >= 10 bytes).
+            let commit_full_ready = if kind == ObjectKind::Commit {
                 ws.full_zbuf.clear();
                 ws.deflater.reset();
                 compress_with(
@@ -3212,72 +3231,136 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
                     &mut ws.deflater,
                     &mut ws.z_scratch,
                 )?;
+                true
+            } else {
+                false
+            };
+            if commit_full_ready && ws.full_zbuf.len() < 106 {
                 (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
             } else {
-                // Commits always need `ws.full_zbuf` to evaluate `CommitDeltaGate`
-                // (`>= 96 B` compressed savings). Deflating `tgt.data` once up front
-                // lets us skip all delta attempts when `full_zbuf` is too small to
-                // ever pass the gate (any valid zlib-wrapped delta is >= 10 bytes).
-                let commit_full_ready = if kind == ObjectKind::Commit {
-                    ws.full_zbuf.clear();
-                    ws.deflater.reset();
-                    compress_with(
-                        &mut ws.full_zbuf,
-                        b"",
-                        &tgt.data,
-                        &mut ws.deflater,
-                        &mut ws.z_scratch,
-                    )?;
-                    true
-                } else {
-                    false
-                };
-                if commit_full_ready && ws.full_zbuf.len() < 106 {
-                    (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
-                } else {
-                    // Any chosen parent `p` must have `emitted_depth[p] + 1 <= node_max_depth`
-                    // so neither `lu` nor any planned descendant exceeds its role budget or `max_depth`.
-                    let max_p_depth = node_max_depth - 1;
-                    let mut primary = [u32::MAX; 4];
-                    let mut primary_len = 0usize;
-                    if ws.emitted[planned_p as usize]
-                        && ws.emitted_depth[planned_p as usize] <= max_p_depth
+                // Any chosen parent `p` must have `emitted_depth[p] + 1 <= node_max_depth`
+                // so neither `lu` nor any planned descendant exceeds its role budget or `max_depth`.
+                let max_p_depth = node_max_depth - 1;
+                let mut primary = [u32::MAX; 4];
+                let mut primary_len = 0usize;
+                if ws.emitted[planned_p as usize]
+                    && ws.emitted_depth[planned_p as usize] <= max_p_depth
+                {
+                    primary[primary_len] = planned_p;
+                    primary_len += 1;
+                }
+                let h_start = ws.local_hist_off[lu] as usize;
+                let h_end = ws.local_hist_off[lu + 1] as usize;
+                for idx in h_start..h_end {
+                    if primary_len >= 4 {
+                        break;
+                    }
+                    let hn = ws.local_hist_tgt[idx];
+                    if hn != planned_p
+                        && ws.emitted[hn as usize]
+                        && ws.lru.contains(hn)
+                        && ws.emitted_depth[hn as usize] <= max_p_depth
+                        && !primary[..primary_len].contains(&hn)
                     {
-                        primary[primary_len] = planned_p;
+                        primary[primary_len] = hn;
                         primary_len += 1;
                     }
-                    let h_start = ws.local_hist_off[lu] as usize;
-                    let h_end = ws.local_hist_off[lu + 1] as usize;
-                    for idx in h_start..h_end {
-                        if primary_len >= 4 {
+                }
+
+                let mut best_delta_len = if kind == ObjectKind::Commit {
+                    (tgt.data.len().saturating_mul(75) / 100)
+                        .min(tgt.data.len().saturating_sub(112))
+                } else {
+                    tgt.data.len().saturating_sub(12)
+                }
+                .min(crate::store::odb::OBJECT_LIMIT);
+                let mut best_meta: Option<(u32, u8)> = None;
+                let mut early_exit = false;
+                let mut tried = 0usize;
+
+                // Phase 1: try `planned_p` and `local_hist` first. Only score `recent_q`
+                // if none of these hit the early-exit threshold (bit-for-bit identical).
+                for &cand in &primary[..primary_len] {
+                    let ci = tried;
+                    tried += 1;
+                    let c_depth = ws.emitted_depth[cand as usize];
+                    if c_depth > max_p_depth {
+                        continue;
+                    }
+                    let eff_limit = if is_hub
+                        && ci > 0
+                        && best_meta.is_some_and(|b| c_depth > b.1.saturating_sub(1))
+                    {
+                        best_delta_len * 95 / 100
+                    } else {
+                        best_delta_len
+                    };
+                    if eff_limit < 8 {
+                        early_exit = true;
+                        break;
+                    }
+                    let ok = ws.lru.make_delta_from(
+                        cand,
+                        remaining[ws.active_members[cand as usize] as usize],
+                        kind,
+                        hash,
+                        &tgt.data,
+                        eff_limit,
+                        ws.planned_children[cand as usize],
+                        read,
+                        &mut ws.delta_scratch,
+                        &mut ws.cand_delta,
+                    )?;
+                    if ok && ws.cand_delta.len() < eff_limit {
+                        best_delta_len = ws.cand_delta.len();
+                        best_meta = Some((cand, c_depth + 1));
+                        std::mem::swap(&mut ws.best_delta, &mut ws.cand_delta);
+                        if (kind == ObjectKind::Tree && best_delta_len <= 64)
+                            || (kind != ObjectKind::Tree
+                                && (best_delta_len * 32 <= tgt.data.len() || best_delta_len <= 48))
+                        {
+                            early_exit = true;
                             break;
                         }
-                        let hn = ws.local_hist_tgt[idx];
-                        if hn != planned_p
-                            && ws.emitted[hn as usize]
-                            && ws.lru.contains(hn)
-                            && ws.emitted_depth[hn as usize] <= max_p_depth
-                            && !primary[..primary_len].contains(&hn)
+                    }
+                }
+
+                // Phase 2: lazily select top-K (`<= 4`) candidates from `recent_q`
+                // using a stack-allocated fixed buffer (zero heap Vec, zero quicksort).
+                if !early_exit && best_delta_len >= 8 && !ws.recent_q.is_empty() {
+                    let extra = if kind == ObjectKind::Tree { 4 } else { 2 };
+                    let mut top = [(u64::MAX, u32::MAX, u32::MAX); 4];
+                    let mut top_len = 0usize;
+                    let lu_sketch = &ws.group_members_in[lu].sketch;
+                    for &rn in ws.recent_q.iter().rev() {
+                        if rn != planned_p
+                            && ws.emitted[rn as usize]
+                            && ws.lru.contains(rn)
+                            && ws.emitted_depth[rn as usize] <= max_p_depth
+                            && !primary[..primary_len].contains(&rn)
                         {
-                            primary[primary_len] = hn;
-                            primary_len += 1;
+                            let est = lu_sketch
+                                .est_symmetric_diff_bytes(&ws.group_members_in[rn as usize].sketch);
+                            let key = (est, ws.active_members[rn as usize], rn);
+                            if top_len < extra {
+                                let mut pos = top_len;
+                                while pos > 0 && key < top[pos - 1] {
+                                    top[pos] = top[pos - 1];
+                                    pos -= 1;
+                                }
+                                top[pos] = key;
+                                top_len += 1;
+                            } else if key < top[extra - 1] {
+                                let mut pos = extra - 1;
+                                while pos > 0 && key < top[pos - 1] {
+                                    top[pos] = top[pos - 1];
+                                    pos -= 1;
+                                }
+                                top[pos] = key;
+                            }
                         }
                     }
-
-                    let mut best_delta_len = if kind == ObjectKind::Commit {
-                        (tgt.data.len().saturating_mul(75) / 100)
-                            .min(tgt.data.len().saturating_sub(112))
-                    } else {
-                        tgt.data.len().saturating_sub(12)
-                    }
-                    .min(crate::store::odb::OBJECT_LIMIT);
-                    let mut best_meta: Option<(u32, u8)> = None;
-                    let mut early_exit = false;
-                    let mut tried = 0usize;
-
-                    // Phase 1: try `planned_p` and `local_hist` first. Only score `recent_q`
-                    // if none of these hit the early-exit threshold (bit-for-bit identical).
-                    for &cand in &primary[..primary_len] {
+                    for &(_, _, cand) in &top[..top_len] {
                         let ci = tried;
                         tried += 1;
                         let c_depth = ws.emitted_depth[cand as usize];
@@ -3293,7 +3376,6 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
                             best_delta_len
                         };
                         if eff_limit < 8 {
-                            early_exit = true;
                             break;
                         }
                         let ok = ws.lru.make_delta_from(
@@ -3317,141 +3399,31 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
                                     && (best_delta_len * 32 <= tgt.data.len()
                                         || best_delta_len <= 48))
                             {
-                                early_exit = true;
                                 break;
                             }
                         }
                     }
+                }
 
-                    // Phase 2: lazily select top-K (`<= 4`) candidates from `recent_q`
-                    // using a stack-allocated fixed buffer (zero heap Vec, zero quicksort).
-                    if !early_exit && best_delta_len >= 8 && !ws.recent_q.is_empty() {
-                        let extra = if kind == ObjectKind::Tree { 4 } else { 2 };
-                        let mut top = [(u64::MAX, u32::MAX, u32::MAX); 4];
-                        let mut top_len = 0usize;
-                        let lu_sketch = &ws.group_members_in[lu].sketch;
-                        for &rn in ws.recent_q.iter().rev() {
-                            if rn != planned_p
-                                && ws.emitted[rn as usize]
-                                && ws.lru.contains(rn)
-                                && ws.emitted_depth[rn as usize] <= max_p_depth
-                                && !primary[..primary_len].contains(&rn)
-                            {
-                                let est = lu_sketch.est_symmetric_diff_bytes(
-                                    &ws.group_members_in[rn as usize].sketch,
-                                );
-                                let key = (est, ws.active_members[rn as usize], rn);
-                                if top_len < extra {
-                                    let mut pos = top_len;
-                                    while pos > 0 && key < top[pos - 1] {
-                                        top[pos] = top[pos - 1];
-                                        pos -= 1;
-                                    }
-                                    top[pos] = key;
-                                    top_len += 1;
-                                } else if key < top[extra - 1] {
-                                    let mut pos = extra - 1;
-                                    while pos > 0 && key < top[pos - 1] {
-                                        top[pos] = top[pos - 1];
-                                        pos -= 1;
-                                    }
-                                    top[pos] = key;
-                                }
-                            }
-                        }
-                        for &(_, _, cand) in &top[..top_len] {
-                            let ci = tried;
-                            tried += 1;
-                            let c_depth = ws.emitted_depth[cand as usize];
-                            if c_depth > max_p_depth {
-                                continue;
-                            }
-                            let eff_limit = if is_hub
-                                && ci > 0
-                                && best_meta.is_some_and(|b| c_depth > b.1.saturating_sub(1))
-                            {
-                                best_delta_len * 95 / 100
-                            } else {
-                                best_delta_len
-                            };
-                            if eff_limit < 8 {
-                                break;
-                            }
-                            let ok = ws.lru.make_delta_from(
-                                cand,
-                                remaining[ws.active_members[cand as usize] as usize],
-                                kind,
-                                hash,
-                                &tgt.data,
-                                eff_limit,
-                                ws.planned_children[cand as usize],
-                                read,
-                                &mut ws.delta_scratch,
-                                &mut ws.cand_delta,
-                            )?;
-                            if ok && ws.cand_delta.len() < eff_limit {
-                                best_delta_len = ws.cand_delta.len();
-                                best_meta = Some((cand, c_depth + 1));
-                                std::mem::swap(&mut ws.best_delta, &mut ws.cand_delta);
-                                if (kind == ObjectKind::Tree && best_delta_len <= 64)
-                                    || (kind != ObjectKind::Tree
-                                        && (best_delta_len * 32 <= tgt.data.len()
-                                            || best_delta_len <= 48))
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some((win_l, win_d)) = best_meta {
-                        let d_len = ws.best_delta.len();
-                        ws.delta_zbuf.clear();
-                        ws.deflater.reset();
-                        compress_with(
-                            &mut ws.delta_zbuf,
-                            b"",
-                            &ws.best_delta,
-                            &mut ws.deflater,
-                            &mut ws.z_scratch,
-                        )?;
-                        if kind != ObjectKind::Commit && d_len.saturating_mul(4) < tgt.data.len() {
-                            (
-                                win_l,
-                                ws.active_members[win_l as usize],
-                                win_d,
-                                d_len as u32,
-                                true,
-                            )
-                        } else {
-                            if !commit_full_ready {
-                                ws.full_zbuf.clear();
-                                ws.deflater.reset();
-                                compress_with(
-                                    &mut ws.full_zbuf,
-                                    b"",
-                                    &tgt.data,
-                                    &mut ws.deflater,
-                                    &mut ws.z_scratch,
-                                )?;
-                            }
-                            let accept = if kind == ObjectKind::Commit {
-                                commit_gate.accepts(ws.full_zbuf.len(), ws.delta_zbuf.len())
-                            } else {
-                                ws.delta_zbuf.len().saturating_add(16) <= ws.full_zbuf.len()
-                            };
-                            if accept {
-                                (
-                                    win_l,
-                                    ws.active_members[win_l as usize],
-                                    win_d,
-                                    d_len as u32,
-                                    true,
-                                )
-                            } else {
-                                (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
-                            }
-                        }
+                if let Some((win_l, win_d)) = best_meta {
+                    let d_len = ws.best_delta.len();
+                    ws.delta_zbuf.clear();
+                    ws.deflater.reset();
+                    compress_with(
+                        &mut ws.delta_zbuf,
+                        b"",
+                        &ws.best_delta,
+                        &mut ws.deflater,
+                        &mut ws.z_scratch,
+                    )?;
+                    if kind != ObjectKind::Commit && d_len.saturating_mul(4) < tgt.data.len() {
+                        (
+                            win_l,
+                            ws.active_members[win_l as usize],
+                            win_d,
+                            d_len as u32,
+                            true,
+                        )
                     } else {
                         if !commit_full_ready {
                             ws.full_zbuf.clear();
@@ -3464,10 +3436,39 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
                                 &mut ws.z_scratch,
                             )?;
                         }
-                        (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
+                        let accept = if kind == ObjectKind::Commit {
+                            commit_gate.accepts(ws.full_zbuf.len(), ws.delta_zbuf.len())
+                        } else {
+                            ws.delta_zbuf.len().saturating_add(16) <= ws.full_zbuf.len()
+                        };
+                        if accept {
+                            (
+                                win_l,
+                                ws.active_members[win_l as usize],
+                                win_d,
+                                d_len as u32,
+                                true,
+                            )
+                        } else {
+                            (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
+                        }
                     }
+                } else {
+                    if !commit_full_ready {
+                        ws.full_zbuf.clear();
+                        ws.deflater.reset();
+                        compress_with(
+                            &mut ws.full_zbuf,
+                            b"",
+                            &tgt.data,
+                            &mut ws.deflater,
+                            &mut ws.z_scratch,
+                        )?;
+                    }
+                    (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
                 }
-            };
+            }
+        };
 
         let rel_offset = batch.comp.len();
         if win_zbytes_is_delta {

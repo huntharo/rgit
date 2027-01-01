@@ -212,11 +212,7 @@ impl Repository {
         let last_mark = marks.last_key_value().map_or(0, |(&value, _)| value);
         let mut read = ReadSession::new(&db);
         read.expect_long_walk();
-        if options.all
-            || options.branches
-            || options.tags
-            || options.remotes
-            || excluded.is_empty()
+        if options.all || options.branches || options.tags || options.remotes || excluded.is_empty()
         {
             let _ = read.prepare_bulk_transfer_budgeted(32 * 1024 * 1024, 65_536);
         }
@@ -603,7 +599,12 @@ impl Exporter<'_> {
                         None
                     };
                     pending.push((id, true, keep));
-                    pending.extend(parents.into_iter().rev().map(|parent| (parent, false, None)));
+                    pending.extend(
+                        parents
+                            .into_iter()
+                            .rev()
+                            .map(|parent| (parent, false, None)),
+                    );
                 }
                 ObjectKind::Tag => {
                     if !visiting.insert(OidKey(id)) {
@@ -743,9 +744,9 @@ impl Exporter<'_> {
         }
 
         if self.workers.is_none() {
-            let workers = self
-                .read
-                .repack_workers(n_workers, 16 * 1024 * 1024, 32 * 1024 * 1024)?;
+            let workers =
+                self.read
+                    .repack_workers(n_workers, 16 * 1024 * 1024, 32 * 1024 * 1024)?;
             self.workers = Some(workers);
         }
         let workers = match self.workers.as_mut() {
@@ -1522,9 +1523,7 @@ fn tree_delta_with_session<D: std::borrow::Borrow<ObjectDatabase>>(
                         path.push(b'/');
                         sub_pushes.push((path, [Some(a.oid), Some(b.oid)]));
                     } else if a.mode != b.mode || a.oid != b.oid || full_snapshot {
-                        delta
-                            .changed
-                            .push((path, (tree_mode_bits(b.mode), b.oid)));
+                        delta.changed.push((path, (tree_mode_bits(b.mode), b.oid)));
                     }
                 }
                 Ordering::Less => {
@@ -1558,9 +1557,7 @@ fn tree_delta_with_session<D: std::borrow::Borrow<ObjectDatabase>>(
                         path.push(b'/');
                         sub_pushes.push((path, [None, Some(b.oid)]));
                     } else {
-                        delta
-                            .changed
-                            .push((path, (tree_mode_bits(b.mode), b.oid)));
+                        delta.changed.push((path, (tree_mode_bits(b.mode), b.oid)));
                     }
                 }
             }

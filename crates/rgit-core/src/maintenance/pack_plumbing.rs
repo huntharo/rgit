@@ -821,7 +821,15 @@ impl Repository {
     ) -> Result<EncodedPack, Error> {
         let mut data = Vec::new();
         let mut pack = self
-            .encode_pack(input, options, false, &mut data, None, MAX_BUFFERED_PACK, true)?
+            .encode_pack(
+                input,
+                options,
+                false,
+                &mut data,
+                None,
+                MAX_BUFFERED_PACK,
+                true,
+            )?
             .ok_or(store::Error::Malformed("missing output pack"))?;
         pack.data = data;
         Ok(pack)
@@ -953,13 +961,8 @@ impl Repository {
                         return Ok(None);
                     }
                     if let Some((direct, wrote_direct)) = direct_out {
-                        let res = emit_chunks(
-                            direct,
-                            self.object_hash(),
-                            count,
-                            chunks,
-                            records_end,
-                        )?;
+                        let res =
+                            emit_chunks(direct, self.object_hash(), count, chunks, records_end)?;
                         *wrote_direct = true;
                         return Ok(res);
                     }
@@ -1469,9 +1472,12 @@ impl Repository {
             if let Some((file, index)) = single {
                 let pack = LocalPack::open_for_selection(file, index, hash)?;
                 if let Some(files) = files {
-                    if let Some(selected) =
-                        files.select_single_pack_unverified(&db, &pack, &roots.positive, omit_blobs)?
-                    {
+                    if let Some(selected) = files.select_single_pack_unverified(
+                        &db,
+                        &pack,
+                        &roots.positive,
+                        omit_blobs,
+                    )? {
                         return Ok(Selection::IndexedUnverified(pack, selected));
                     }
                     if let Some(answer) = files.query(

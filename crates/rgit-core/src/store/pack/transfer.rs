@@ -435,8 +435,9 @@ impl LocalPack {
         {
             let mut verify_file = file.try_clone()?;
             let (idx_res, verify_res) = std::thread::scope(|scope| {
+                type VerifiedWholePack = (Oid, Option<std::sync::Arc<Vec<u8>>>);
                 let handle = scope.spawn(move || {
-                    let res = (|| -> Result<(Oid, Option<std::sync::Arc<Vec<u8>>>), Error> {
+                    let res = (|| -> Result<VerifiedWholePack, Error> {
                         if len <= 8 * 1024 * 1024 {
                             let mut bytes = vec![0u8; len as usize];
                             super::file_read_exact_at(&mut verify_file, &mut bytes, 0)?;
@@ -455,7 +456,8 @@ impl LocalPack {
                             let mut pos = 0u64;
                             while pos < end {
                                 let want = (end - pos).min(buf.len() as u64) as usize;
-                                let n = super::read_at_file(&mut verify_file, &mut buf[..want], pos)?;
+                                let n =
+                                    super::read_at_file(&mut verify_file, &mut buf[..want], pos)?;
                                 if n == 0 {
                                     return Err(std::io::Error::new(
                                         std::io::ErrorKind::UnexpectedEof,
@@ -469,7 +471,11 @@ impl LocalPack {
                             let actual = digest.finish()?;
                             let mut trailer = [0u8; 32];
                             let width = hash.byte_len();
-                            super::file_read_exact_at(&mut verify_file, &mut trailer[..width], end)?;
+                            super::file_read_exact_at(
+                                &mut verify_file,
+                                &mut trailer[..width],
+                                end,
+                            )?;
                             if &trailer[..width] != actual.as_bytes() {
                                 return Err(Error::Checksum("pack"));
                             }
@@ -1164,8 +1170,7 @@ impl LocalPack {
         let light_batch = 64usize;
         let total_units = heavy_end + (roots.len() - heavy_end).div_ceil(light_batch);
         let workers = if cfg!(unix) && selected_count >= 512 && total_units >= 2 {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get().min(12).min(total_units))
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(12).min(total_units))
         } else {
             1
         };

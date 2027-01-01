@@ -275,6 +275,8 @@ mod wave21_pack_odb_midx;
 #[path = "cli_suite/wave21_reftable_ref_format.rs"]
 mod wave21_reftable_ref_format;
 mod wave22_24_audit;
+#[path = "cli_suite/wave22_fastio_pack.rs"]
+mod wave22_fastio_pack;
 #[path = "cli_suite/wave22_history_dag.rs"]
 mod wave22_history_dag;
 #[path = "cli_suite/wave22_worktree_blame.rs"]

@@ -92,6 +92,8 @@ mod wave21_checkout_status_diff_perf;
 mod wave21_history_dag_merge_perf;
 mod wave21_pack_odb_midx_perf;
 mod wave21_reftable_ref_format_perf;
+#[path = "core_suite/wave22_fastio_pack.rs"]
+mod wave22_fastio_pack;
 #[path = "core_suite/wave22_history_dag.rs"]
 mod wave22_history_dag;
 #[path = "core_suite/wave22_worktree_blame.rs"]

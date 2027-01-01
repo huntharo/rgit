@@ -1180,7 +1180,10 @@ impl Index {
 
     #[inline]
     pub(super) fn offset_at_order_end(&self, order: usize, data_end: u64) -> u64 {
-        self.sorted_offsets.get(order + 1).copied().unwrap_or(data_end)
+        self.sorted_offsets
+            .get(order + 1)
+            .copied()
+            .unwrap_or(data_end)
     }
 
     #[inline]
@@ -2549,8 +2552,7 @@ impl Pack {
     /// pack trailer digest against `self.expected` on `buf`, and check EOF.
     /// Reusing `buf` across packs eliminates per-pack heap churn and extra reads.
     pub(super) fn read_whole_and_verify(&mut self, buf: &mut Vec<u8>) -> Result<(), Error> {
-        let len = usize::try_from(self.windows.file_len)
-            .map_err(|_| Error::Limit("pack size"))?;
+        let len = usize::try_from(self.windows.file_len).map_err(|_| Error::Limit("pack size"))?;
         buf.resize(len, 0);
         file_read_exact_at(&mut self.file, buf, 0)?;
         if file_read_at(&mut self.file, &mut [0], self.windows.file_len)? != 0 {

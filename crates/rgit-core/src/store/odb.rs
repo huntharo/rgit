@@ -1839,7 +1839,11 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
 
         // Fallbacks for any unresolved OIDs: concurrent loose writes, alternates, promisor.
-        let check_oids = if no_replacements { oids } else { &resolved_oids };
+        let check_oids = if no_replacements {
+            oids
+        } else {
+            &resolved_oids
+        };
         for (i, &oid) in check_oids.iter().enumerate() {
             if results[i].is_none() {
                 let mut header = if no_loose_shards || !loose_probed[i] {
@@ -2956,8 +2960,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         mut first_record: Option<&CompressedRecord<'_>>,
         limit: Option<usize>,
     ) -> Result<Resolved, CatalogError> {
+        type DeltaFrame = ((usize, u64), Option<Oid>, Vec<u8>);
         let mut visited: Option<BTreeSet<(usize, u64)>> = None;
-        let mut deltas: Vec<((usize, u64), Option<Oid>, Vec<u8>)> = Vec::new();
+        let mut deltas: Vec<DeltaFrame> = Vec::new();
         let mut bytes = 0;
         let mut resolved: Resolved = loop {
             let key = (slot, entry.offset);
@@ -3960,13 +3965,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                             for name in chunk {
                                 let res = (|| -> Result<Arc<Index>, Error> {
                                     let expected = idx_oid(name, hash)?;
-                                    let raw = pack::read_index(
-                                        pack_dir,
-                                        name,
-                                        hash,
-                                        PACK_INDEX_LIMIT,
-                                    )?
-                                    .ok_or(Error::Malformed("MIDX pack has no index"))?;
+                                    let raw =
+                                        pack::read_index(pack_dir, name, hash, PACK_INDEX_LIMIT)?
+                                            .ok_or(Error::Malformed("MIDX pack has no index"))?;
                                     let index = Index::parse(hash, raw)?;
                                     if index.pack_hash() != expected {
                                         return Err(Error::Checksum("pack index name"));
@@ -8317,7 +8318,8 @@ mod tests {
                 assert_eq!(header, (full.kind, full.data.len() as u64));
             }
             let w = super::super::hotpath_counters();
-            assert_eq!(w.pack_headers, 4);
+            // All three records (ref delta, ofs delta, and shared base) are read once and cached.
+            assert_eq!(w.pack_headers, 3);
             assert_eq!(w.delta_header_bytes, 6);
             assert_eq!(w.loose_header_probes, 0);
         }

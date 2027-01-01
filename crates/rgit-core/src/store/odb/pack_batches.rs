@@ -131,7 +131,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 .ok_or(Error::Malformed("missing scan pack"))?;
             items.push((slot_idx, index, pack));
         }
-        items.sort_unstable_by(|a, b| b.1.object_count().cmp(&a.1.object_count()));
+        items.sort_unstable_by_key(|item| std::cmp::Reverse(item.1.object_count()));
         let mut buckets: Vec<Vec<(usize, std::sync::Arc<pack::Index>, pack::Pack)>> =
             (0..workers).map(|_| Vec::new()).collect();
         for (i, item) in items.into_iter().enumerate() {
@@ -344,7 +344,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     scratch
                         .decode
                         .inflate_bytes_into(payload, size, &mut scratch.inflated)?;
-                    let total_delta = scratch.delta_bytes[bp].saturating_add(scratch.inflated.len());
+                    let total_delta =
+                        scratch.delta_bytes[bp].saturating_add(scratch.inflated.len());
                     if total_delta > DELTA_BUDGET {
                         return Err(Error::Limit("delta chain instructions").into());
                     }

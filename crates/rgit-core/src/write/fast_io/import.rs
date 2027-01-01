@@ -384,8 +384,10 @@ impl Importer<'_> {
         );
         self.work.staged_objects += 1;
 
-        if matches!(kind, ObjectKind::Commit | ObjectKind::Tree | ObjectKind::Tag)
-            && bytes.len() <= OBJECT_CACHE_BYTES / 4
+        if matches!(
+            kind,
+            ObjectKind::Commit | ObjectKind::Tree | ObjectKind::Tag
+        ) && bytes.len() <= OBJECT_CACHE_BYTES / 4
         {
             if self.object_cache_bytes.saturating_add(bytes.len()) > OBJECT_CACHE_BYTES {
                 self.object_cache.clear();
@@ -642,13 +644,7 @@ impl Importer<'_> {
             if mode == 0o040000 {
                 entries.insert(row.name.to_vec(), DirEntry::LazyTree(row.oid));
             } else {
-                entries.insert(
-                    row.name.to_vec(),
-                    DirEntry::Leaf {
-                        mode,
-                        oid: row.oid,
-                    },
-                );
+                entries.insert(row.name.to_vec(), DirEntry::Leaf { mode, oid: row.oid });
             }
         }
         Ok(DirNode {
@@ -717,8 +713,7 @@ impl Importer<'_> {
         };
         if let Some(sub_oid) = need_expand {
             let expanded = self.decode_dir_node(sub_oid, &next_prefix)?;
-            node.entries
-                .insert(first.to_vec(), DirEntry::Dir(expanded));
+            node.entries.insert(first.to_vec(), DirEntry::Dir(expanded));
         } else if !matches!(node.entries.get(first), Some(DirEntry::Dir(_))) {
             // Replaces any existing file leaf at an ancestor component (like remove_ancestors).
             node.entries
@@ -754,8 +749,7 @@ impl Importer<'_> {
         };
         if let Some(sub_oid) = need_expand {
             let expanded = self.decode_dir_node(sub_oid, &next_prefix)?;
-            node.entries
-                .insert(first.to_vec(), DirEntry::Dir(expanded));
+            node.entries.insert(first.to_vec(), DirEntry::Dir(expanded));
         }
         let (removed, prune_child) = match node.entries.get_mut(first) {
             Some(DirEntry::Dir(child)) => {
@@ -793,8 +787,7 @@ impl Importer<'_> {
         };
         if let Some(sub_oid) = need_expand {
             let expanded = self.decode_dir_node(sub_oid, &next_prefix)?;
-            node.entries
-                .insert(first.to_vec(), DirEntry::Dir(expanded));
+            node.entries.insert(first.to_vec(), DirEntry::Dir(expanded));
         }
         match node.entries.get_mut(first) {
             Some(DirEntry::Dir(child)) => self.dir_get_entry(child, rest, &next_prefix),
@@ -1627,7 +1620,8 @@ fn read_staged_pack_record(
         out_off += (inflate.total_out() - before_out) as usize;
         match status {
             zlib_rs::Status::StreamEnd => break,
-            zlib_rs::Status::Ok | zlib_rs::Status::BufError if out_off < size && in_off < compressed.len() => {}
+            zlib_rs::Status::Ok | zlib_rs::Status::BufError
+                if out_off < size && in_off < compressed.len() => {}
             _ => return Err(invalid("fast-import quarantined object changed")),
         }
     }
