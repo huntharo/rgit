@@ -250,6 +250,29 @@ pub fn change_damage(old: &[u8], new: &[u8]) -> usize {
     crate::rename::changed_bytes(old, new).max(1)
 }
 
+/// Verify root worktree and `.git/info` metadata leaves without building a full
+/// `WorktreeRead` when all tracked entries are already stat-proven clean.
+pub(crate) fn verify_clean_status_metadata(
+    repo: &Repository,
+    anchor: &Anchor,
+    common: &Anchor,
+) -> Result<(), Error> {
+    crate::conversion::Config::read(&repo.inner)?;
+    crate::replace::for_reads(&repo.inner)?;
+    check_metadata_leaf(anchor, b".gitignore")?;
+    check_metadata_leaf(anchor, b".gitattributes")?;
+    if let Some(info) = common.lstat(b"info")? {
+        if info.kind != Kind::Dir {
+            return Err(Error::UnsupportedCapability(
+                "symlink or special .git/info directory",
+            ));
+        }
+        check_metadata_leaf(common, b"info/attributes")?;
+        check_metadata_leaf(common, b"info/exclude")?;
+    }
+    Ok(())
+}
+
 impl Repository {
     /// Speculative tree comparisons must never trigger object fetching
     /// or depend on a thread-local replacement policy.
@@ -2838,8 +2861,8 @@ impl<'a> ContentChecks<'a> {
                     };
                     for (pos, clean) in (first..).zip(chunk) {
                         if index.plain(pos)
-                            && matches!(index.mode(pos), 0o100644 | 0o100755 | 0o120000)
                             && let Some(entry) = index.get(pos)
+                            && matches!(entry.mode, 0o100644 | 0o100755 | 0o120000)
                             && trust.unchanged(pos, &entry, &mut dirs)
                         {
                             *clean = StatCheck::Match;
