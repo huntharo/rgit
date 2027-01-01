@@ -1141,6 +1141,41 @@ fn show_branch(
     Ok(0)
 }
 
+fn format_pull_ref(refname: &[u8]) -> Vec<u8> {
+    if refname == b"HEAD" {
+        Vec::new()
+    } else if let Some(branch) = refname.strip_prefix(b"refs/heads/") {
+        branch.to_vec()
+    } else if let Some(tag) = refname.strip_prefix(b"refs/tags/") {
+        [b"tags/".as_slice(), tag].concat()
+    } else {
+        refname.to_vec()
+    }
+}
+
+fn annotated_tag_body(repo: &Repository, id: ObjectId) -> Result<Option<Vec<u8>>> {
+    let hex = id.to_string();
+    if repo.object_info(BStr::new(hex.as_bytes()))?.kind != ObjectKind::Tag {
+        return Ok(None);
+    }
+    let data = repo.object_data(BStr::new(hex.as_bytes()), ObjectKind::Tag)?;
+    let body = data
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .map_or(&[][..], |at| &data[at + 2..]);
+    let body = body
+        .windows(b"-----BEGIN ".len())
+        .position(|window| window == b"-----BEGIN ")
+        .filter(|&at| at == 0 || body[at - 1] == b'\n')
+        .map_or(body, |at| &body[..at]);
+    let trimmed = body.trim_ascii_end();
+    let mut out = trimmed.to_vec();
+    if !out.is_empty() {
+        out.push(b'\n');
+    }
+    Ok(Some(out))
+}
+
 fn request_pull(
     directory: &Path,
     overrides: &[OsString],
@@ -1157,7 +1192,13 @@ fn request_pull(
         None => (b"HEAD".to_vec(), None),
     };
     let start = peel_commit(&repo, os_bytes(&args.start)?)?;
-    let end = peel_commit(&repo, &local_end)?;
+    let local_id = repo.resolve(BStr::new(&local_end))?;
+    let tag_body = annotated_tag_body(&repo, local_id)?;
+    let end = if tag_body.is_some() {
+        peel_commit(&repo, local_id.to_string().as_bytes())?
+    } else {
+        peel_commit(&repo, &local_end)?
+    };
     let (start_hex, end_hex) = (start.to_string(), end.to_string());
     let bases = repo.merge_bases(
         BStr::new(start_hex.as_bytes()),
@@ -1168,10 +1209,11 @@ fn request_pull(
         .first()
         .ok_or("No commits in common between the start and end")?;
     let url = os_bytes(&args.url)?;
-    // Find the advertised ref that carries the end commit.
+    // Find the advertised ref that carries the end object (exact OID match so
+    // annotated tags match remote tags and commits match remote branches/HEAD).
     let advertised = transport_refs(directory, overrides, url);
-    let found = match (&advertised, &remote_end) {
-        (Err(_), _) => None,
+    let (found, fallback_ref) = match (&advertised, &remote_end) {
+        (Err(_), _) => (None, None),
         (Ok(refs), Some(name)) => {
             let candidates: Vec<Vec<u8>> = if name.starts_with(b"refs/") {
                 vec![name.clone()]
@@ -1182,15 +1224,28 @@ fn request_pull(
                     name.clone(),
                 ]
             };
-            refs.iter()
-                .find(|(refname, ids)| candidates.contains(refname) && ids.contains(&end))
-                .map(|_| name.clone())
+            let matched = refs
+                .iter()
+                .find(|(refname, id, _)| candidates.contains(refname) && *id == Some(local_id))
+                .map(|(refname, _, _)| format_pull_ref(refname));
+            let name_only = if matched.is_none() {
+                refs.iter()
+                    .find(|(refname, _, _)| candidates.contains(refname))
+                    .map(|(refname, _, _)| format_pull_ref(refname))
+            } else {
+                None
+            };
+            (matched, name_only)
         }
         // Without <end>, only the remote HEAD is a match, shown unnamed.
-        (Ok(refs), None) => refs
-            .iter()
-            .any(|(name, ids)| name == b"HEAD" && ids.contains(&end))
-            .then(Vec::new),
+        (Ok(refs), None) => (
+            refs.iter()
+                .any(|(name, id, peeled)| {
+                    name == b"HEAD" && (*id == Some(local_id) || *peeled == Some(end))
+                })
+                .then(Vec::new),
+            None,
+        ),
     };
     let status = if found.is_none() {
         diagnostic!(
@@ -1206,7 +1261,10 @@ fn request_pull(
     } else {
         0
     };
-    let shown_name = found.or(remote_end).unwrap_or_default();
+    let shown_name = found
+        .or(fallback_ref)
+        .or(remote_end.map(|name| format_pull_ref(&name)))
+        .unwrap_or_default();
     let summary = |id: ObjectId| -> Result<Vec<u8>> {
         let data = read_commit_data(&repo, id)?;
         let commit = Commit::parse(&data, repo.object_hash())?;
@@ -1229,6 +1287,13 @@ fn request_pull(
     write!(text, "\n\nfor you to fetch changes up to {end}:\n\n")?;
     text.extend_from_slice(&summary(end)?);
     text.extend_from_slice(b"\n----------------------------------------------------------------\n");
+    if let Some(tag_body) = &tag_body {
+        text.extend_from_slice(tag_body);
+        text.push(b'\n');
+        text.extend_from_slice(
+            b"----------------------------------------------------------------\n",
+        );
+    }
     let mailmap = Mailmap::from_config(&repo, directory, overrides, None, Some(b"log.mailmap"))?;
     crate::metadata_cli::report_mailmap_link(&mailmap);
     let range = format!("{base}..{end}");
@@ -1303,12 +1368,14 @@ pub(super) fn append_diffstat(
     Ok(())
 }
 
-/// Advertised refs as (name, [id, peeled id]).
+/// Advertised ref as (name, direct id, peeled id).
+type AdvertisedRef = (Vec<u8>, Option<ObjectId>, Option<ObjectId>);
+
 fn transport_refs(
     directory: &Path,
     overrides: &[OsString],
     url: &[u8],
-) -> Result<Vec<(Vec<u8>, Vec<ObjectId>)>> {
+) -> Result<Vec<AdvertisedRef>> {
     use rgit_core::transport;
     let repo = transport::TransportRepository::discover(directory).ok();
     let options = crate::transport_options(directory, Some(overrides))?;
@@ -1317,13 +1384,13 @@ fn transport_refs(
         .refs
         .into_iter()
         .map(|reference| {
-            let ids = reference
+            let id = reference
                 .id
-                .into_iter()
-                .chain(reference.peeled)
-                .filter_map(|id| ObjectId::from_hex(id.to_string().as_bytes()).ok())
-                .collect();
-            (reference.name, ids)
+                .and_then(|id| ObjectId::from_hex(id.to_string().as_bytes()).ok());
+            let peeled = reference
+                .peeled
+                .and_then(|id| ObjectId::from_hex(id.to_string().as_bytes()).ok());
+            (reference.name, id, peeled)
         })
         .collect())
 }

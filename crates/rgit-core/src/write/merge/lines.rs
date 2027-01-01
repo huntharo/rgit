@@ -10,6 +10,49 @@ use rgit_kernel::merge::{
 };
 use similar::DiffTag;
 
+pub(in crate::write) fn blob_with_algorithm(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    labels: MergeLabels<'_>,
+    style: ConflictStyle,
+    options: BlobOptions,
+    algorithm: Option<DiffAlgorithm>,
+) -> Result<BlobPlan, MergeError> {
+    match algorithm {
+        None | Some(DiffAlgorithm::Histogram) => blob(base, ours, theirs, labels, style, options),
+        Some(DiffAlgorithm::Patience) => {
+            super::patience::merge([base, ours, theirs], labels, style, options)
+        }
+        Some(alg) => {
+            if [base, ours, theirs]
+                .iter()
+                .any(|data| data.iter().take(8000).copied().any(merge::binary_byte))
+            {
+                return merge::merge_blob_styled_with_options(
+                    base, ours, theirs, labels, style, options,
+                );
+            }
+            let merged = combine(
+                [base, ours, theirs],
+                &FileOptions {
+                    labels: [labels.ours, labels.base, labels.theirs],
+                    style,
+                    favor: options.favor,
+                    marker_width: options.marker_width,
+                },
+                options.space,
+                alg,
+            )?;
+            Ok(if merged.conflicts == 0 {
+                BlobPlan::Clean(merged.output)
+            } else {
+                BlobPlan::Conflict(merged.output)
+            })
+        }
+    }
+}
+
 pub(in crate::write) fn blob(
     base: &[u8],
     ours: &[u8],

@@ -74,6 +74,8 @@ pub struct MergeTreeArgs {
     no_messages: bool,
     #[arg(short = 'z')]
     nul: bool,
+    #[arg(short = 'X', long = "strategy-option", value_name = "option")]
+    strategy_options: Vec<OsString>,
     left: OsString,
     right: OsString,
 }
@@ -88,6 +90,7 @@ impl MergeTreeArgs {
         let mut messages = false;
         let mut no_messages = false;
         let mut nul = false;
+        let mut strategy_options = Vec::new();
         let mut left: Option<OsString> = None;
         let mut right: Option<OsString> = None;
         let mut iter = rest.iter();
@@ -113,6 +116,16 @@ impl MergeTreeArgs {
                 merge_base = Some(OsString::from(base));
                 continue;
             }
+            if let Some(opt) = s.strip_prefix("--strategy-option=") {
+                strategy_options.push(OsString::from(opt));
+                continue;
+            }
+            if let Some(opt) = s.strip_prefix("-X")
+                && !opt.is_empty()
+            {
+                strategy_options.push(OsString::from(opt));
+                continue;
+            }
             match s {
                 "--write-tree" => {
                     if write_tree {
@@ -135,6 +148,13 @@ impl MergeTreeArgs {
                         return None;
                     }
                     merge_base = Some(val.clone());
+                }
+                "-X" | "--strategy-option" => {
+                    let val = iter.next()?;
+                    if val.to_str().is_some_and(|v| v.starts_with('-')) {
+                        return None;
+                    }
+                    strategy_options.push(val.clone());
                 }
                 "--name-only" => {
                     if name_only {
@@ -183,6 +203,7 @@ impl MergeTreeArgs {
             messages,
             no_messages,
             nul,
+            strategy_options,
             left: left?,
             right: right?,
         })
@@ -612,11 +633,17 @@ pub fn run(
             }
         }
         TreePlumbingCommand::MergeTree(args) => {
-            let result = repo()?.merge_tree_with_policy(
+            let options = args
+                .strategy_options
+                .iter()
+                .map(|opt| os_bytes(opt).map(AsRef::as_ref))
+                .collect::<Result<Vec<_>>>()?;
+            let result = repo()?.merge_tree_with_options(
                 os_bytes(&args.left)?,
                 os_bytes(&args.right)?,
                 args.merge_base.as_deref().map(os_bytes).transpose()?,
                 args.allow_unrelated_histories,
+                &options,
             )?;
             merge_tree_output(args, &result, out)?
         }
