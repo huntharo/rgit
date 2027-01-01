@@ -3883,15 +3883,74 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 .map(|s| &s.idx_name)
                 .eq(midx.pack_names())
         {
-            let mut indexes = Vec::with_capacity(catalog.slots.len());
-            for (slot, name) in midx.pack_names().iter().enumerate() {
-                let index = catalog
-                    .index(slot)?
-                    .ok_or(Error::Malformed("MIDX pack has no index"))?;
-                if index.pack_hash() != idx_oid(name, db.kind)? {
-                    return Err(Error::Checksum("pack index name"));
+            let count = catalog.slots.len();
+            let mut indexes = Vec::with_capacity(count);
+            let workers = if cfg!(unix) && count >= 8 {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(4).min(count))
+            } else {
+                1
+            };
+            if workers >= 2 {
+                let pack_dir = &catalog.pack_dir;
+                let hash = db.kind;
+                let names = midx.pack_names();
+                let parsed: Vec<Result<Arc<Index>, Error>> = std::thread::scope(|scope| {
+                    let chunk_len = count.div_ceil(workers);
+                    let mut handles = Vec::with_capacity(workers);
+                    for chunk in names.chunks(chunk_len) {
+                        handles.push(scope.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for name in chunk {
+                                let res = (|| -> Result<Arc<Index>, Error> {
+                                    let expected = idx_oid(name, hash)?;
+                                    let raw = pack::read_index(
+                                        pack_dir,
+                                        name,
+                                        hash,
+                                        PACK_INDEX_LIMIT,
+                                    )?
+                                    .ok_or(Error::Malformed("MIDX pack has no index"))?;
+                                    let index = Index::parse(hash, raw)?;
+                                    if index.pack_hash() != expected {
+                                        return Err(Error::Checksum("pack index name"));
+                                    }
+                                    Ok(Arc::new(index))
+                                })();
+                                out.push(res);
+                            }
+                            out
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(count);
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(part) => all.extend(part),
+                            Err(_) => all.push(Err(Error::Malformed("index parse worker failed"))),
+                        }
+                    }
+                    all
+                });
+                for (slot, res) in parsed.into_iter().enumerate() {
+                    let arc = res?;
+                    let len = arc.as_bytes().len();
+                    if len > catalog.index_budget {
+                        return Err(Error::Limit("repository index size"));
+                    }
+                    catalog.index_budget -= len;
+                    catalog.slots[slot].index = Some(Arc::clone(&arc));
+                    catalog.slots[slot].point = None;
+                    indexes.push(arc);
                 }
-                indexes.push(catalog.scan_index(slot)?);
+            } else {
+                for (slot, name) in midx.pack_names().iter().enumerate() {
+                    let index = catalog
+                        .index(slot)?
+                        .ok_or(Error::Malformed("MIDX pack has no index"))?;
+                    if index.pack_hash() != idx_oid(name, db.kind)? {
+                        return Err(Error::Checksum("pack index name"));
+                    }
+                    indexes.push(catalog.scan_index(slot)?);
+                }
             }
             if indexes.iter().map(|idx| idx.object_count()).sum::<usize>() == midx.object_count() {
                 let indexes: Vec<_> = indexes.iter().map(AsRef::as_ref).collect();
