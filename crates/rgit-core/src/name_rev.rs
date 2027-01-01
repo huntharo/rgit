@@ -479,9 +479,11 @@ impl Repository {
             for tip in &tips {
                 let class_bits = u64::from(tip.class) << 61;
                 if class_bits >= worst_target_key {
+                    crate::store::bump_graph_pruned_edges(1);
                     break;
                 }
                 if class_bits >= (best_in[tip.pos as usize] & KEY_MASK) {
+                    crate::store::bump_graph_pruned_edges(1);
                     continue;
                 }
                 heap.clear();
@@ -537,6 +539,7 @@ impl Repository {
                             });
                             if single_target.is_some() {
                                 worst_target_key = packed_dist;
+                                crate::store::bump_graph_pruned_edges(1);
                                 break;
                             }
                             if verified_targets

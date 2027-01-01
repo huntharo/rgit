@@ -2204,8 +2204,43 @@ fn parallel_tree_diff(
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     const TREE_ROW_LIMIT: usize = 16_000_000;
+    const TREE_CACHE_MAX_ENTRIES: usize = 256;
+    const TREE_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
     type DirPair = (Vec<u8>, Option<ObjectId>, Option<ObjectId>);
     type DiffChunk = (Vec<IndexEntry>, Vec<IndexEntry>, Vec<(Vec<u8>, u8)>);
+
+    #[derive(Default)]
+    struct TreeBufCache {
+        entries: std::collections::HashMap<ObjectId, std::rc::Rc<[u8]>>,
+        bytes: usize,
+    }
+
+    impl TreeBufCache {
+        fn read(
+            &mut self,
+            reader: &mut InspectionObjects,
+            id: ObjectId,
+        ) -> Result<std::rc::Rc<[u8]>, Error> {
+            if let Some(cached) = self.entries.get(&id) {
+                return Ok(std::rc::Rc::clone(cached));
+            }
+            let (kind, data) = reader.read(id)?;
+            if kind != ObjectKind::Tree {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Tree,
+                    actual: kind,
+                });
+            }
+            let rc: std::rc::Rc<[u8]> = data.into();
+            if self.entries.len() < TREE_CACHE_MAX_ENTRIES
+                && self.bytes.saturating_add(rc.len()) <= TREE_CACHE_MAX_BYTES
+            {
+                self.bytes += rc.len();
+                self.entries.insert(id, std::rc::Rc::clone(&rc));
+            }
+            Ok(rc)
+        }
+    }
 
     let select = |path: &[u8]| -> (bool, bool) {
         if relative.is_empty() {
@@ -2218,18 +2253,8 @@ fn parallel_tree_diff(
         (below, below || ancestor)
     };
 
-    let read_tree = |reader: &mut InspectionObjects, id: ObjectId| -> Result<Vec<u8>, Error> {
-        let (kind, data) = reader.read(id)?;
-        if kind != ObjectKind::Tree {
-            return Err(Error::UnexpectedKind {
-                expected: ObjectKind::Tree,
-                actual: kind,
-            });
-        }
-        Ok(data)
-    };
-
     let diff_dir = |reader: &mut InspectionObjects,
+                    tree_cache: &mut TreeBufCache,
                     (prefix, before, after): DirPair,
                     tree_rows: &AtomicUsize,
                     out_before: &mut Vec<IndexEntry>,
@@ -2240,8 +2265,8 @@ fn parallel_tree_diff(
         if before == after {
             return Ok(());
         }
-        let old_data = before.map(|id| read_tree(reader, id)).transpose()?;
-        let new_data = after.map(|id| read_tree(reader, id)).transpose()?;
+        let old_data = before.map(|id| tree_cache.read(reader, id)).transpose()?;
+        let new_data = after.map(|id| tree_cache.read(reader, id)).transpose()?;
         let old = match &old_data {
             Some(data) => crate::inspection::decode_tree(data, hash)?,
             None => Vec::new(),
@@ -2345,6 +2370,7 @@ fn parallel_tree_diff(
     };
 
     let tree_rows = AtomicUsize::new(0);
+    let mut main_tree_cache = TreeBufCache::default();
     let mut out_before = Vec::new();
     let mut out_after = Vec::new();
     let mut out_staged = Vec::new();
@@ -2361,6 +2387,7 @@ fn parallel_tree_diff(
         seed_steps += 1;
         diff_dir(
             objects,
+            &mut main_tree_cache,
             dir,
             &tree_rows,
             &mut out_before,
@@ -2385,6 +2412,7 @@ fn parallel_tree_diff(
             let worker_count = lanes - 1;
             let io = crate::fsx::current_io_scope();
             let run_lane = |lane: usize, reader: &mut InspectionObjects| -> Result<(), Error> {
+                let mut lane_tree_cache = TreeBufCache::default();
                 let mut local_before = Vec::new();
                 let mut local_after = Vec::new();
                 let mut local_staged = Vec::new();
@@ -2398,6 +2426,7 @@ fn parallel_tree_diff(
                     while let Some(dir) = stack.pop() {
                         diff_dir(
                             reader,
+                            &mut lane_tree_cache,
                             dir,
                             &tree_rows,
                             &mut local_before,
@@ -2483,6 +2512,7 @@ fn parallel_tree_diff(
     while let Some(dir) = stack.pop() {
         diff_dir(
             objects,
+            &mut main_tree_cache,
             dir,
             &tree_rows,
             &mut out_before,
