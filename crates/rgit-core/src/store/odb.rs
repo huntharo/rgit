@@ -7155,14 +7155,16 @@ impl Catalog {
     }
 
     fn open_pack(&mut self, slot: usize) -> Result<&mut Pack, CatalogError> {
-        if self.slots.len() > self.open_limit && self.recent.back() != Some(&slot) {
+        if self.slots.len() > 1 && self.recent.back() != Some(&slot) {
             if let Some(pos) = self.recent.iter().position(|&i| i == slot) {
                 self.recent.remove(pos);
-            } else if self.recent.len() == self.open_limit
-                && let Some(old) = self.recent.pop_front()
-            {
-                self.slots[old].evicted = true;
-                self.slots[old].pack = None;
+            } else {
+                while self.recent.len() >= self.open_limit {
+                    if let Some(old) = self.recent.pop_front() {
+                        self.slots[old].evicted = true;
+                        self.slots[old].pack = None;
+                    }
+                }
             }
             self.recent.push_back(slot);
         }
@@ -10655,6 +10657,7 @@ mod tests {
                     std::fs::remove_file(pack_dir.join(old_idx_s))?;
                     std::fs::remove_file(pack_dir.join(old_pack_s))?;
                 }
+                let _ = std::fs::remove_file(pack_dir.join("multi-pack-index"));
                 git(root, &["multi-pack-index", "write"])?;
 
                 // Reading evicted pack 0's object MUST trigger CatalogError::Unavailable
