@@ -1141,6 +1141,28 @@ impl WalkGraph {
         }
     }
 
+    /// Eagerly promote compact `CDAT` suffixes + `GDA2` for a single-layer
+    /// non-path walk that already knows it will traverse thousands of commits
+    /// (e.g. `describe --match` across a release span).
+    pub(crate) fn promote_wide_non_path(&self) {
+        if self.layers.len() == 1
+            && let Some(layer) = self.layers.first()
+            && layer.probe.is_none()
+            && (32_768..=2_500_000).contains(&layer.end)
+            && let Storage::Paged(pages) = &layer.raw
+        {
+            let cdat = (
+                layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
+                layer.hash.byte_len(),
+            );
+            let mut chunks = Vec::with_capacity(1);
+            if let Some(at) = layer.offsets {
+                chunks.push((0, at..at + layer.end * 4));
+            }
+            let _ = pages.promote_hot(Some(cdat), &chunks);
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.layers.last().map_or(0, |l| l.end)
     }
@@ -1504,7 +1526,14 @@ impl WalkGraph {
         {
             let seen = self.rank_count.fetch_add(1, Ordering::Relaxed);
             if layer.probe.is_none() {
-                if seen == 512 {
+                // Keep short/medium DAG walks (`merge-base`, `merge-tree`,
+                // `merge-base --octopus`, nearby `describe`) on demand-paged
+                // sparse reads (zero 30 MiB heap copy, zero worker threads,
+                // zero minor page fault storms). Promote compact 16B `CDAT`
+                // suffixes + `GDA2` only once a walk crosses 4,096 commits so
+                // wide walks (`describe --match`, `--contains`, `--topo-order`)
+                // still amortize parallel loading.
+                if seen == 4096 {
                     let cdat = (
                         layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
                         layer.hash.byte_len(),
