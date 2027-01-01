@@ -1036,106 +1036,408 @@ impl Repository {
         settings: Option<&[crate::store::config_stack::Setting]>,
         rename_override: Option<Option<u8>>,
     ) -> Result<Vec<MailPatch>, Error> {
+        const MAX_COMMITS: usize = 10_000;
+        if count == Some(0) {
+            return Ok(Vec::new());
+        }
         let renames = match rename_override {
             Some(value) => value,
             None => self.mail_renames(settings)?,
         };
-        let mut reader = ObjectReader::new(self)?;
         let revision: Option<&[u8]> = revision.map(AsRef::as_ref);
-        let range = revision.and_then(|rev| {
-            rev.find(b"..")
-                .map(|index| (&rev[..index], &rev[index + 2..]))
-        });
-        let resolve = |rev: &[u8]| -> Result<ObjectId, Error> {
-            let rev = if rev.is_empty() { b"HEAD" } else { rev };
-            let id = self.resolve(rev.as_bstr())?;
-            Ok(self
-                .inner
-                .object_database()?
-                .peel(id.oid(), crate::store::ObjectKind::Commit)?
-                .0
-                .into())
+        let max_count = match count {
+            Some(n) => n.min(MAX_COMMITS),
+            None => MAX_COMMITS + 1,
         };
-        let (mut tip, base) = match range {
-            Some((base, tip)) => (resolve(tip)?, Some(resolve(base)?)),
-            None if count.is_some() => (resolve(revision.unwrap_or(b"HEAD"))?, None),
-            None => (
-                resolve(b"HEAD")?,
-                Some(resolve(revision.unwrap_or(b"HEAD^"))?),
-            ),
+        let walk_opts = crate::rev_list::RevListOptions {
+            no_merges: true,
+            reverse: true,
+            max_count: Some(max_count),
+            ..crate::rev_list::RevListOptions::default()
         };
-        let stop = match base {
-            Some(base_id) if base_id == tip => Some(tip),
-            Some(base_id) => {
-                let left = base_id.to_string();
-                let right = tip.to_string();
-                let bases = self.merge_bases(
-                    left.as_bytes().as_bstr(),
-                    right.as_bytes().as_bstr(),
-                    crate::GraphLimits::default(),
-                )?;
-                if bases.is_empty() {
-                    return Err(Error::UnsupportedCapability(
-                        "format-patch base is not an ancestor",
-                    ));
-                }
-                bases.into_iter().next()
+        let listed = match revision {
+            Some(rev) if crate::rev_list::is_range(rev) => {
+                self.rev_list(&[rev.as_bstr()], &walk_opts, crate::GraphLimits::default())?
             }
-            None => None,
+            _ if count.is_some() => {
+                let tip = revision.unwrap_or(b"HEAD");
+                self.rev_list(&[tip.as_bstr()], &walk_opts, crate::GraphLimits::default())?
+            }
+            _ => {
+                let base = revision.unwrap_or(b"HEAD^");
+                let mut excluded = Vec::with_capacity(base.len() + 1);
+                excluded.push(b'^');
+                excluded.extend_from_slice(base);
+                self.rev_list(
+                    &[BStr::new(b"HEAD"), excluded.as_slice().as_bstr()],
+                    &walk_opts,
+                    crate::GraphLimits::default(),
+                )?
+            }
         };
-        let limit = count.unwrap_or(10_000).min(10_000);
-        let mut patches = Vec::new();
-        let mut bytes = 0usize;
-        while Some(tip) != stop && patches.len() < limit {
-            let object = reader.by_id(tip)?;
-            if object.kind != crate::ObjectKind::Commit {
+        if count.is_none() && listed.commits.len() > MAX_COMMITS {
+            return Err(Error::UnsupportedCapability("format-patch commit limit"));
+        }
+        if listed.commits.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let hash = self.object_hash();
+        let empty_tree = ObjectId::empty_tree(hash);
+
+        // Single-session tree walk: reuse ONE `TreeChanges` (pack/tree LRU
+        // cache) for commit reads, parent tree reads, tree diffs, and blob
+        // reads across the entire series, avoiding repeated ODB/pack opens.
+        let mut walk = crate::history_filter::TreeChanges::new(self)?;
+        walk.objects.expect_long_walk();
+
+        let mut tree_cache = std::collections::HashMap::<ObjectId, ObjectId>::with_capacity(
+            listed.commits.len() + 1,
+        );
+        let mut items = Vec::with_capacity(listed.commits.len());
+        let mut commit_bytes = 0usize;
+        for row in &listed.commits {
+            let (kind, data) = walk.objects.read(row.id)?;
+            if kind != crate::ObjectKind::Commit {
                 return Err(Error::UnexpectedKind {
                     expected: crate::ObjectKind::Commit,
-                    actual: object.kind,
+                    actual: kind,
                 });
             }
-            let commit = Commit::parse(&object.data, self.object_hash())?;
-            if commit.parents.len() > 1 {
+            commit_bytes = commit_bytes.saturating_add(data.len());
+            if commit_bytes > PATCH_LIMIT {
                 return Err(Error::UnsupportedCapability(
-                    "format-patch requires linear history",
+                    "format-patch series byte limit",
                 ));
             }
-            let parent = commit.parents.first().copied();
-            let (stats, patch) = self.mail_diff(parent, commit.tree, settings, renames)?;
-            if stats.iter().any(|stat| stat.binary_sizes.is_some()) {
-                return Err(Error::UnsupportedCapability("format-patch binary changes"));
+            let commit = Commit::parse(&data, hash)?;
+            let parent_id = commit.parents.first().copied();
+            let commit_tree = commit.tree;
+            tree_cache.insert(row.id, commit_tree);
+            items.push((row.id, data, parent_id, commit_tree));
+        }
+
+        let mut pairs = Vec::with_capacity(items.len());
+        for (id, data, parent_id, commit_tree) in items {
+            let parent_tree = match parent_id {
+                None => empty_tree,
+                Some(pid) => {
+                    if let Some(&tree) = tree_cache.get(&pid) {
+                        tree
+                    } else {
+                        let (_, parent_data) = walk.objects.read(pid)?;
+                        let ptree = crate::inspection::object_link(&parent_data, b"tree ", hash)?;
+                        tree_cache.insert(pid, ptree);
+                        ptree
+                    }
+                }
+            };
+            pairs.push((id, data, parent_tree, commit_tree));
+        }
+
+        type MailDiff = (Vec<FileStat>, Vec<u8>);
+        let empty_specs = crate::pathspec::Pathspecs::new(&[])?;
+        let mut headings =
+            crate::diff_options::heading::Headings::new(self, &[], settings, Vec::new(), true);
+        let content = crate::diff_options::ContentDiff {
+            config_settings: settings,
+            binary: true,
+            ..Default::default()
+        };
+
+        // Avoid repeated worktree directory probes when no global, repo, tree,
+        // or root `.gitattributes` rules exist and a path's top-level directory
+        // is absent from the worktree.
+        let has_global_or_tree_attrs = {
+            let has_config_attr = if let Some(list) = settings {
+                list.iter().any(|s| {
+                    let e = &s.entry;
+                    e.subsection.is_none()
+                        && ((e.section.as_ref() == b"core" && e.name == b"attributesfile")
+                            || (e.section.as_ref() == b"attr" && e.name == b"tree"))
+                })
+            } else {
+                self.config_value("core.attributesfile").is_some()
+                    || self.config_value("attr.tree").is_some()
+            };
+            let has_env_attr = crate::store::discover::Selection::explicit_attr_source().is_some()
+                || crate::environment::var_os("GIT_ATTR_SOURCE").is_some();
+            let has_info_attr = self
+                .common_anchor()
+                .ok()
+                .is_some_and(|a| a.lstat(b"info/attributes").ok().flatten().is_some());
+            let has_root_attr = self
+                .inner
+                .worktree_anchor()
+                .is_some_and(|w| w.lstat(b".gitattributes").ok().flatten().is_some());
+            has_config_attr || has_env_attr || has_info_attr || has_root_attr
+        };
+        let worktree_anchor = (!has_global_or_tree_attrs)
+            .then(|| self.inner.worktree_anchor())
+            .flatten();
+        let mut root_exists: std::collections::HashMap<Vec<u8>, bool> =
+            std::collections::HashMap::new();
+        let mut path_attr_cache: std::collections::HashMap<Vec<u8>, bool> =
+            std::collections::HashMap::new();
+
+        struct FastFile {
+            path: Vec<u8>,
+            code: u8,
+            old: Option<crate::diff::Version>,
+            new: Option<crate::diff::Version>,
+        }
+
+        let mut diffs: Vec<Option<MailDiff>> = vec![None; pairs.len()];
+        let mut fast_jobs: Vec<(usize, Vec<FastFile>)> = Vec::new();
+        let mut fast_blob_bytes = 0usize;
+        let mut fallback_indices: Vec<usize> = Vec::new();
+        for (idx, &(_, _, parent_tree, commit_tree)) in pairs.iter().enumerate() {
+            if parent_tree == commit_tree {
+                diffs[idx] = Some((Vec::new(), Vec::new()));
+                continue;
             }
-            if patch.is_empty() {
-                return Err(Error::UnsupportedCapability("format-patch empty commit"));
+            let rows = walk.for_diff(parent_tree, commit_tree, &empty_specs, b"")?;
+            if rows.is_empty() {
+                diffs[idx] = Some((Vec::new(), Vec::new()));
+                continue;
             }
-            bytes = bytes
-                .saturating_add(object.data.len())
-                .saturating_add(patch.len());
+            let mut has_add = false;
+            let mut has_del = false;
+            let mut needs_fallback = false;
+            for (path, row) in &rows {
+                has_add |= row.before.is_none() && row.after.is_some();
+                has_del |= row.before.is_some() && row.after.is_none();
+                if row.before.as_ref().is_some_and(|e| e.mode == 0o160000)
+                    || row.after.as_ref().is_some_and(|e| e.mode == 0o160000)
+                {
+                    needs_fallback = true;
+                    break;
+                }
+                if let Some(&cached) = path_attr_cache.get(path) {
+                    if cached {
+                        needs_fallback = true;
+                        break;
+                    }
+                    continue;
+                }
+                if !has_global_or_tree_attrs {
+                    let skip = match worktree_anchor {
+                        None => true,
+                        Some(anchor) => match path.find_byte(b'/') {
+                            None => true,
+                            Some(slash) => {
+                                let top = &path[..slash];
+                                let present = if let Some(&v) = root_exists.get(top) {
+                                    v
+                                } else {
+                                    let v = anchor.lstat(top).ok().flatten().is_some();
+                                    root_exists.insert(top.to_vec(), v);
+                                    v
+                                };
+                                !present
+                            }
+                        },
+                    };
+                    if skip {
+                        path_attr_cache.insert(path.clone(), false);
+                        continue;
+                    }
+                }
+                let pa = headings.for_path(path)?;
+                let special = pa.heading.is_some() || pa.binary.is_some();
+                path_attr_cache.insert(path.clone(), special);
+                if special {
+                    needs_fallback = true;
+                    break;
+                }
+            }
+            if needs_fallback || (renames.is_some() && has_add && has_del) {
+                fallback_indices.push(idx);
+                continue;
+            }
+
+            let mut files = Vec::with_capacity(rows.len());
+            let mut read_version =
+                |entry: Option<&crate::IndexEntry>| -> Result<Option<crate::diff::Version>, Error> {
+                    let Some(entry) = entry else {
+                        return Ok(None);
+                    };
+                    let (kind, data) = walk.objects.read(entry.id)?;
+                    if kind != crate::ObjectKind::Blob {
+                        return Err(Error::UnexpectedKind {
+                            expected: crate::ObjectKind::Blob,
+                            actual: kind,
+                        });
+                    }
+                    fast_blob_bytes = fast_blob_bytes.saturating_add(data.len());
+                    Ok(Some(crate::diff::Version {
+                        mode: entry.mode,
+                        id: entry.id,
+                        data,
+                    }))
+                };
+            for (path, row) in rows {
+                let old = read_version(row.before.as_ref())?;
+                let new = read_version(row.after.as_ref())?;
+                let code = match (&row.before, &row.after) {
+                    (None, Some(_)) => b'A',
+                    (Some(_), None) => b'D',
+                    (Some(a), Some(b)) if (a.mode & 0o170000) != (b.mode & 0o170000) => b'T',
+                    _ => b'M',
+                };
+                files.push(FastFile {
+                    path,
+                    code,
+                    old,
+                    new,
+                });
+            }
+            fast_jobs.push((idx, files));
+        }
+        drop(walk);
+
+        let render_job = |files: &[FastFile]| -> Result<MailDiff, Error> {
+            let mut report = crate::DiffReport::default();
+            for file in files {
+                let change = crate::DiffChange {
+                    path: file.path.clone(),
+                    code: file.code,
+                    rename: None,
+                    dissimilarity: None,
+                };
+                crate::diff::render_classified(
+                    &mut report,
+                    &change,
+                    file.old.as_ref(),
+                    file.new.as_ref(),
+                    HistoryDiff::StatPatch,
+                    content,
+                )?;
+            }
+            Ok((report.diff.stats, report.diff.patch))
+        };
+
+        if fast_jobs.len() >= 8 && fast_blob_bytes >= 32 * 1024 {
+            let max_workers = std::env::var("RAYON_NUM_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(usize::from)
+                        .unwrap_or(1)
+                })
+                .clamp(1, 8);
+            let workers = (fast_jobs.len() / 4).clamp(1, max_workers);
+            let chunk_size = fast_jobs.len().div_ceil(workers);
+            let jobs_ref = fast_jobs.as_slice();
+            let mut results: Vec<Result<Vec<(usize, MailDiff)>, Error>> =
+                Vec::with_capacity(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in jobs_ref.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for (idx, files) in chunk {
+                            out.push((*idx, render_job(files)?));
+                        }
+                        Ok::<_, Error>(out)
+                    }));
+                }
+                for handle in handles {
+                    results.push(
+                        handle.join().unwrap_or_else(|_| {
+                            Err(Error::Injected("format-patch worker panicked"))
+                        }),
+                    );
+                }
+            });
+            for chunk in results {
+                for (idx, diff) in chunk? {
+                    diffs[idx] = Some(diff);
+                }
+            }
+        } else {
+            for (idx, files) in &fast_jobs {
+                diffs[*idx] = Some(render_job(files)?);
+            }
+        }
+        drop(fast_jobs);
+
+        if !fallback_indices.is_empty() {
+            if fallback_indices.len() >= 16 {
+                let max_workers = std::env::var("RAYON_NUM_THREADS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map(usize::from)
+                            .unwrap_or(1)
+                    })
+                    .clamp(1, 8);
+                let workers = (fallback_indices.len() / 4).clamp(1, max_workers);
+                let chunk_size = fallback_indices.len().div_ceil(workers);
+                let mut results: Vec<Result<Vec<(usize, MailDiff)>, Error>> =
+                    Vec::with_capacity(workers);
+                let pairs_ref = pairs.as_slice();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for chunk in fallback_indices.chunks(chunk_size) {
+                        handles.push(scope.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for &idx in chunk {
+                                let (_, _, parent_tree, commit_tree) = pairs_ref[idx];
+                                out.push((
+                                    idx,
+                                    self.mail_diff(
+                                        Some(parent_tree),
+                                        commit_tree,
+                                        settings,
+                                        renames,
+                                    )?,
+                                ));
+                            }
+                            Ok::<_, Error>(out)
+                        }));
+                    }
+                    for handle in handles {
+                        results.push(handle.join().unwrap_or_else(|_| {
+                            Err(Error::Injected("format-patch worker panicked"))
+                        }));
+                    }
+                });
+                for chunk in results {
+                    for (idx, diff) in chunk? {
+                        diffs[idx] = Some(diff);
+                    }
+                }
+            } else {
+                for idx in fallback_indices {
+                    let (_, _, parent_tree, commit_tree) = pairs[idx];
+                    diffs[idx] =
+                        Some(self.mail_diff(Some(parent_tree), commit_tree, settings, renames)?);
+                }
+            }
+        }
+
+        let mut patches = Vec::with_capacity(pairs.len());
+        let mut bytes = commit_bytes;
+        for ((id, commit, _, _), diff) in pairs.into_iter().zip(diffs) {
+            let (stats, patch) = diff.ok_or(Error::Injected("missing format-patch diff"))?;
+            bytes = bytes.saturating_add(patch.len());
             if bytes > PATCH_LIMIT {
                 return Err(Error::UnsupportedCapability(
                     "format-patch series byte limit",
                 ));
             }
             patches.push(MailPatch {
-                id: tip,
-                commit: object.data,
+                id,
+                commit,
                 stats,
                 patch,
             });
-            if let Some(parent) = parent {
-                tip = parent;
-            } else if stop.is_some() {
-                return Err(Error::UnsupportedCapability(
-                    "format-patch base is not an ancestor",
-                ));
-            } else {
-                break;
-            }
         }
-        if count.is_none() && patches.len() == limit && Some(tip) != stop {
-            return Err(Error::UnsupportedCapability("format-patch commit limit"));
-        }
-        patches.reverse();
         Ok(patches)
     }
 }
@@ -1215,6 +1517,7 @@ impl Repository {
             renames,
             crate::diff_options::ContentDiff {
                 config_settings: settings,
+                binary: true,
                 ..Default::default()
             },
         )?;
@@ -1229,6 +1532,7 @@ impl Repository {
         base: &BStr,
         parent: Option<ObjectId>,
     ) -> Result<(ObjectId, Vec<ObjectId>), Error> {
+        const MAX_BASE_DISTANCE: usize = 10_000;
         let base = self.resolve(base)?;
         let base: ObjectId = self
             .inner
@@ -1236,29 +1540,50 @@ impl Repository {
             .peel(base.oid(), crate::store::ObjectKind::Commit)?
             .0
             .into();
+        if parent == Some(base) {
+            return Ok((base, Vec::new()));
+        }
+        let Some(parent_id) = parent else {
+            return Err(Error::UnsupportedCapability(
+                "base commit should be the ancestor of revision list",
+            ));
+        };
+        let base_hex = base.to_string();
+        let parent_hex = parent_id.to_string();
+        if !self.is_ancestor(
+            base_hex.as_bytes().as_bstr(),
+            parent_hex.as_bytes().as_bstr(),
+            crate::GraphLimits::default(),
+        )? {
+            return Err(Error::UnsupportedCapability(
+                "base commit should be the ancestor of revision list",
+            ));
+        }
+        let excluded = format!("^{base_hex}");
+        let listed = self.rev_list(
+            &[
+                parent_hex.as_bytes().as_bstr(),
+                excluded.as_bytes().as_bstr(),
+            ],
+            &crate::rev_list::RevListOptions {
+                no_merges: true,
+                max_count: Some(MAX_BASE_DISTANCE + 1),
+                ..crate::rev_list::RevListOptions::default()
+            },
+            crate::GraphLimits::default(),
+        )?;
+        if listed.commits.len() > MAX_BASE_DISTANCE {
+            return Err(Error::UnsupportedCapability("format-patch base distance"));
+        }
         let common = self.common_anchor()?;
         let mut reader = ObjectReader::new(self)?;
-        let mut ids = Vec::new();
-        let mut current = parent;
-        while current != Some(base) {
-            let Some(id) = current else {
-                return Err(Error::UnsupportedCapability(
-                    "base commit should be the ancestor of revision list",
-                ));
-            };
-            if ids.len() >= 10_000 {
-                return Err(Error::UnsupportedCapability("format-patch base distance"));
-            }
-            let object = reader.by_id(id)?;
+        let mut ids = Vec::with_capacity(listed.commits.len());
+        for row in &listed.commits {
+            let object = reader.by_id(row.id)?;
             let commit = Commit::parse(&object.data, self.object_hash())?;
-            if commit.parents.len() > 1 {
-                return Err(Error::UnsupportedCapability(
-                    "format-patch base requires linear history",
-                ));
-            }
             let next = commit.parents.first().copied();
             let patch = self
-                .compare_trees(&common, next, id, &[], HistoryDiff::Patch)?
+                .compare_trees(&common, next, row.id, &[], HistoryDiff::Patch)?
                 .patch;
             let mut found = None;
             crate::patch_id::read(
@@ -1273,7 +1598,6 @@ impl Repository {
             if let Some(found) = found {
                 ids.push(found);
             }
-            current = next;
         }
         Ok((base, ids))
     }
