@@ -1444,14 +1444,27 @@ impl Repository {
                 version: false,
             }]
         );
+        let exact_prefix_patterns = match query.source {
+            RefSource::All => {
+                query.patterns.is_empty()
+                    || (query.patterns.len() == 1 && {
+                        let pat = &query.patterns[0];
+                        pat.ends_with(b"/")
+                            && !pat.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+                    })
+            }
+            RefSource::Tags => query.patterns.is_empty(),
+            RefSource::Branches { locals, remotes } => {
+                query.patterns.is_empty() && (locals ^ remotes)
+            }
+        };
         let limit = query.count.filter(|&n| {
             n > 0
                 && ordered
-                && matches!(query.source, RefSource::All)
+                && exact_prefix_patterns
                 && !query.ignore_case
                 && !query.include_root
                 && !shortens
-                && query.patterns.is_empty()
                 && query.exclude.is_empty()
                 && query.start_after.is_none()
                 && query.points_at.is_empty()
@@ -1486,12 +1499,13 @@ impl Repository {
             Vec::new()
         };
         let mut candidates = self.ref_candidates(query, references)?;
-        let no_table_replacements = if needs_objects {
+        let need_open_objects = needs_objects && !candidates.is_empty();
+        let no_table_replacements = if need_open_objects {
             refs.no_table_replacements()?
         } else {
             false
         };
-        let mut objects = if needs_objects {
+        let mut objects = if need_open_objects {
             let common = self.common_anchor()?;
             let open = || InspectionObjects::new(self, &common);
             Some(if no_table_replacements {

@@ -249,7 +249,8 @@ impl PackedRefs {
         let Store::Sorted { file, first, len } = &self.store else {
             return Ok(None);
         };
-        let mut size = 16384;
+        let line_est = self.kind.byte_len() * 2 + 28;
+        let mut size = count.saturating_mul(line_est).clamp(4096, 65536);
         loop {
             let mut bytes = read_range(
                 &mut file.borrow_mut(),
@@ -272,6 +273,119 @@ impl PackedRefs {
                 return Self::parse(bytes, self.kind).map(Some);
             }
             size *= 2;
+        }
+    }
+
+    /// Read at most `count` records starting with `prefix` from a sorted file,
+    /// stopping immediately at the `count`-th record or the first record past
+    /// `prefix`. Returns `Ok(None)` when the file is already parsed or a probed
+    /// line is malformed/unexpected.
+    pub(super) fn first_rows_under(
+        &self,
+        prefix: &[u8],
+        count: usize,
+    ) -> Result<Option<Self>, Error> {
+        if prefix.is_empty() {
+            return self.first_rows(count);
+        }
+        let Store::Sorted { file, first, len } = &self.store else {
+            return Ok(None);
+        };
+        let digits = self.kind.byte_len() * 2;
+        let mut file = file.borrow_mut();
+        let Some((start, buf, at)) = seek_with_tail(&mut file, digits, *first..*len, prefix)?
+        else {
+            return Ok(None);
+        };
+        if start == *len {
+            return Ok(Some(Self::empty(self.kind)));
+        }
+        let line_est = digits + prefix.len() + 24;
+        let mut size = count.saturating_mul(line_est).clamp(4096, 65536);
+        let mut bytes = buf[at..].to_vec();
+        loop {
+            let mut seen = 0usize;
+            let mut pos = 0usize;
+            let mut done = false;
+            while pos < bytes.len() {
+                let end = line_end(&bytes, pos);
+                if end == bytes.len() && start + bytes.len() < *len {
+                    break;
+                }
+                if bytes[pos] == b'^' {
+                    pos = end + 1;
+                    continue;
+                }
+                if seen >= count {
+                    bytes.truncate(pos);
+                    done = true;
+                    break;
+                }
+                let Some((found, _)) = line_name(&bytes, pos, digits) else {
+                    return Ok(None);
+                };
+                if !found.starts_with(prefix) {
+                    bytes.truncate(pos);
+                    done = true;
+                    break;
+                }
+                seen += 1;
+                pos = end + 1;
+            }
+            if done || start + bytes.len() == *len {
+                return Self::parse(bytes, self.kind).map(Some);
+            }
+            let target_end = (*len).min(start.saturating_add(size.max(bytes.len() * 2)));
+            let more = read_range(&mut file, (start + bytes.len())..target_end)?;
+            bytes.extend_from_slice(&more);
+            size = bytes.len() * 2;
+        }
+    }
+
+    /// Check whether this already-opened `packed-refs` holds any name starting
+    /// with `prefix`, without re-opening the file or re-reading the header.
+    /// Returns `Ok(None)` if the sorted header cannot be trusted for this probe.
+    pub(super) fn has_prefix(&self, prefix: &[u8]) -> Result<Option<bool>, Error> {
+        match &self.store {
+            Store::All { .. } => Ok(Some(self.range(prefix).next().is_some())),
+            Store::Sorted { file, first, len } => {
+                if *first >= *len {
+                    return Ok(Some(false));
+                }
+                let digits = self.kind.byte_len() * 2;
+                let mut file = file.borrow_mut();
+                // Fast tail bound: if the final ref line in the sorted file is
+                // already `< prefix` (e.g., all `refs/heads/*` < `refs/replace/`),
+                // a single 512-byte tail read proves absence without binary search.
+                let tail_start = (*len).saturating_sub(512).max(*first);
+                let tail = read_range(&mut file, tail_start..*len)?;
+                if let Some(last_name) = last_ref_name_in_slice(&tail, tail_start == *first, digits)
+                    && last_name < prefix
+                {
+                    return Ok(Some(false));
+                }
+                let Some((start, buf, at)) =
+                    seek_with_tail(&mut file, digits, *first..*len, prefix)?
+                else {
+                    return Ok(None);
+                };
+                if start == *len {
+                    return Ok(Some(false));
+                }
+                let slice_tail = &buf[at..];
+                let extra;
+                let need_more =
+                    start + slice_tail.len() < *len && slice_tail.find_byte(b'\n').is_none();
+                let line = if need_more {
+                    extra = read_range(&mut file, start..(*len).min(start + PROBE))?;
+                    extra.as_slice()
+                } else {
+                    slice_tail
+                };
+                Ok(Some(
+                    line_name(line, 0, digits).is_some_and(|(name, _)| name.starts_with(prefix)),
+                ))
+            }
         }
     }
 
@@ -536,6 +650,34 @@ fn seek_with_tail(
     }
     let pos = at.min(bytes.len());
     Ok(Some((low + pos, bytes, pos)))
+}
+
+/// Return the ref name of the last non-peel, non-comment ref line completely
+/// contained inside `slice`, or `None` if no complete ref line is present.
+fn last_ref_name_in_slice(slice: &[u8], starts_at_line: bool, digits: usize) -> Option<&[u8]> {
+    let mut end = slice.len();
+    while end > 0 && matches!(slice[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    while end > 0 {
+        let start = match slice[..end].rfind_byte(b'\n') {
+            Some(nl) => nl + 1,
+            None if starts_at_line => 0,
+            None => return None,
+        };
+        let line = slice[start..end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&slice[start..end]);
+        if !line.is_empty() && !line.starts_with(b"^") && !line.starts_with(b"#") {
+            let name = line.get(digits..)?.strip_prefix(b" ")?;
+            return Some(name);
+        }
+        if start == 0 {
+            return None;
+        }
+        end = start - 1;
+    }
+    None
 }
 
 /// The name on the line at `at`, and the end of that line.

@@ -2536,7 +2536,12 @@ impl RefTables {
     }
 
     pub(crate) fn first_rows(&self, limit: usize) -> Result<RefRows, Error> {
-        self.bounded_rows(b"refs/", limit.saturating_add(16), true)
+        self.first_rows_under(b"refs/", limit)
+    }
+
+    pub(crate) fn first_rows_under(&self, prefix: &[u8], limit: usize) -> Result<RefRows, Error> {
+        let prefix = if prefix.is_empty() { b"refs/" } else { prefix };
+        self.bounded_rows(prefix, limit.saturating_add(16), true)
     }
 
     /// Borrow each live name directly from the decoder. No row arena is
