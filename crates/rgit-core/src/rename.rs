@@ -784,7 +784,7 @@ impl<F: FnMut(&IndexEntry) -> Result<Vec<u8>, Error>> BlobLoader<'_, F> {
         }
         #[cfg(unix)]
         if missing.len() >= 32 {
-            objects.prepare_parallel_reads(missing.len());
+            objects.prepare_parallel_reads(missing.len().saturating_mul(4).max(4096));
             let lanes = std::thread::available_parallelism()
                 .map_or(1, |n| n.get().min(8))
                 .min((missing.len() / 16).max(1));
@@ -829,7 +829,7 @@ impl<F: FnMut(&IndexEntry) -> Result<Vec<u8>, Error>> BlobLoader<'_, F> {
                             break;
                         };
                         reader.expect_long_walk();
-                        reader.set_delta_cache_limit(1024 * 1024);
+                        reader.set_delta_cache_limit(4 * 1024 * 1024);
                         readers.push(reader);
                     }
                     let mut handles = Vec::with_capacity(readers.len());
@@ -839,21 +839,32 @@ impl<F: FnMut(&IndexEntry) -> Result<Vec<u8>, Error>> BlobLoader<'_, F> {
                         let run_lane = &run_lane;
                         handles.push(std::thread::Builder::new().spawn_scoped(
                             scope,
-                            move || -> Result<(), Error> {
+                            move || -> Result<crate::store::HotpathCounters, Error> {
                                 let _guard = crate::fsx::enter_io_scope(io);
-                                run_lane(lane, &mut reader)
+                                run_lane(lane, &mut reader)?;
+                                Ok(crate::store::hotpath_counters())
                             },
                         )?);
                     }
                     let main_res = run_lane(0, objects);
                     let mut worker_err = None;
                     for handle in handles {
-                        if let Err(err) = handle
+                        match handle
                             .join()
                             .map_err(|_| crate::inspection::store_corrupt("rename worker failed"))?
-                            && worker_err.is_none()
                         {
-                            worker_err = Some(err);
+                            Ok(counts) => {
+                                crate::store::count_work(|work| {
+                                    work.object_reads += counts.object_reads;
+                                    work.pack_record_reads += counts.pack_record_reads;
+                                    work.pack_catalog_opens += counts.pack_catalog_opens;
+                                });
+                            }
+                            Err(err) => {
+                                if worker_err.is_none() {
+                                    worker_err = Some(err);
+                                }
+                            }
                         }
                     }
                     main_res?;

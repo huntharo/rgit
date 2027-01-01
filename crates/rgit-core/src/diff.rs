@@ -822,25 +822,44 @@ impl Repository {
                 _ => unreachable!(),
             };
             let right = walk.objects.tree_id(right, hash)?;
-            let rows = walk.for_diff(left, right, &specs, request.relative)?;
-            tree_objects = Some(walk.objects);
-            let mut before = Vec::new();
-            let mut after = Vec::new();
-            let mut added = false;
-            for row in rows.into_values() {
-                added |= row.before.is_none();
-                before.extend(row.before);
-                after.extend(row.after);
-            }
-            // Unchanged files are potential sources only for -C --find-copies-harder.
-            old = if added && request.similarity.copies_harder {
-                // Compute changes before adding unchanged copy sources.
-                legacy = Some(crate::status::staged_changes(&before, &after));
-                self.tree_entries_at(&common, left)?
+            if left == right {
+                tree_objects = Some(walk.objects);
+                legacy = Some(Vec::new());
+                old = Vec::new();
+                new = Vec::new();
+            } else if paths.is_empty() && self.can_overlap_tree_diff() {
+                let (before, after, staged) =
+                    parallel_tree_diff(&mut walk.objects, left, right, request.relative, hash)?;
+                let added = staged.iter().any(|(_, code)| *code == b'A');
+                tree_objects = Some(walk.objects);
+                legacy = Some(staged);
+                old = if added && request.similarity.copies_harder {
+                    self.tree_entries_at(&common, left)?
+                } else {
+                    before
+                };
+                new = after;
             } else {
-                before
-            };
-            new = after;
+                let rows = walk.for_diff(left, right, &specs, request.relative)?;
+                tree_objects = Some(walk.objects);
+                let mut before = Vec::new();
+                let mut after = Vec::new();
+                let mut added = false;
+                for row in rows.into_values() {
+                    added |= row.before.is_none();
+                    before.extend(row.before);
+                    after.extend(row.after);
+                }
+                // Unchanged files are potential sources only for -C --find-copies-harder.
+                old = if added && request.similarity.copies_harder {
+                    // Compute changes before adding unchanged copy sources.
+                    legacy = Some(crate::status::staged_changes(&before, &after));
+                    self.tree_entries_at(&common, left)?
+                } else {
+                    before
+                };
+                new = after;
+            }
         } else {
             let worktree_source = matches!(source, IndexToWorktree | TreeToWorktree(_));
             if !worktree_source {
@@ -1716,7 +1735,12 @@ impl Repository {
             // entries count even for empty blobs. Pair inexact renames first
             // so that only the destination contributes to its directory.
             if count_files && old_entry.map(|e| e.id) != new_entry.map(|e| e.id) {
-                report.damage.push(([prefix, shown].concat(), 1));
+                let path_bytes = if prefix.is_empty() {
+                    shown.to_vec()
+                } else {
+                    [prefix, shown].concat()
+                };
+                report.damage.push((path_bytes, 1));
             }
             let gitlink_only = old_entry.is_none_or(|entry| entry.mode == GITLINK)
                 && new_entry.is_none_or(|entry| entry.mode == GITLINK)
@@ -2166,6 +2190,305 @@ pub(crate) fn report_pair(
         }
     }
     Ok(stat)
+}
+
+#[allow(clippy::type_complexity)]
+fn parallel_tree_diff(
+    objects: &mut InspectionObjects,
+    left: ObjectId,
+    right: ObjectId,
+    relative: &[u8],
+    hash: crate::store::HashKind,
+) -> Result<(Vec<IndexEntry>, Vec<IndexEntry>, Vec<(Vec<u8>, u8)>), Error> {
+    use rgit_kernel::tree::TreeMode;
+    use std::cmp::Ordering;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    const TREE_ROW_LIMIT: usize = 16_000_000;
+    type DirPair = (Vec<u8>, Option<ObjectId>, Option<ObjectId>);
+    type DiffChunk = (Vec<IndexEntry>, Vec<IndexEntry>, Vec<(Vec<u8>, u8)>);
+
+    let select = |path: &[u8]| -> (bool, bool) {
+        if relative.is_empty() {
+            return (true, true);
+        }
+        let below = path.starts_with(relative);
+        let ancestor = relative
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with(b"/"));
+        (below, below || ancestor)
+    };
+
+    let read_tree = |reader: &mut InspectionObjects, id: ObjectId| -> Result<Vec<u8>, Error> {
+        let (kind, data) = reader.read(id)?;
+        if kind != ObjectKind::Tree {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Tree,
+                actual: kind,
+            });
+        }
+        Ok(data)
+    };
+
+    let diff_dir = |reader: &mut InspectionObjects,
+                    (prefix, before, after): DirPair,
+                    tree_rows: &AtomicUsize,
+                    out_before: &mut Vec<IndexEntry>,
+                    out_after: &mut Vec<IndexEntry>,
+                    out_staged: &mut Vec<(Vec<u8>, u8)>,
+                    push_dir: &mut dyn FnMut(DirPair)|
+     -> Result<(), Error> {
+        if before == after {
+            return Ok(());
+        }
+        let old_data = before.map(|id| read_tree(reader, id)).transpose()?;
+        let new_data = after.map(|id| read_tree(reader, id)).transpose()?;
+        let old = match &old_data {
+            Some(data) => crate::inspection::decode_tree(data, hash)?,
+            None => Vec::new(),
+        };
+        let new = match &new_data {
+            Some(data) => crate::inspection::decode_tree(data, hash)?,
+            None => Vec::new(),
+        };
+        let added_rows = old.len().saturating_add(new.len());
+        if tree_rows.fetch_add(added_rows, Relaxed).saturating_add(added_rows) > TREE_ROW_LIMIT {
+            return Err(Error::GraphLimit {
+                resource: "history tree entries",
+                limit: TREE_ROW_LIMIT,
+            });
+        }
+        let mut rows: BTreeMap<&[u8], [Option<(ObjectId, TreeMode)>; 2]> = BTreeMap::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < old.len() || j < new.len() {
+            let order = match (old.get(i), new.get(j)) {
+                (Some(a), Some(b)) => rgit_kernel::tree::compare(a, b),
+                (Some(_), None) => Ordering::Less,
+                _ => Ordering::Greater,
+            };
+            let a = order.is_le().then(|| &old[i]);
+            let b = order.is_ge().then(|| &new[j]);
+            i += usize::from(a.is_some());
+            j += usize::from(b.is_some());
+            if let (Some(a), Some(b)) = (a, b)
+                && (a.oid, a.mode) == (b.oid, b.mode)
+            {
+                continue;
+            }
+            if let Some(entry) = a {
+                rows.entry(entry.name).or_insert([None; 2])[0] =
+                    Some((entry.oid.into(), entry.mode));
+            }
+            if let Some(entry) = b {
+                rows.entry(entry.name).or_insert([None; 2])[1] =
+                    Some((entry.oid.into(), entry.mode));
+            }
+        }
+        for (name, pair) in rows {
+            if pair[0] == pair[1] {
+                continue;
+            }
+            let mut path = Vec::with_capacity(prefix.len() + name.len() + 1);
+            path.extend_from_slice(&prefix);
+            path.extend_from_slice(name);
+            crate::inspection::validate_path(&path)?;
+            let (leaf, descend) = select(&path);
+            if !leaf && !descend {
+                continue;
+            }
+            let old_file = pair[0].filter(|(_, mode)| *mode != TreeMode::Tree);
+            let new_file = pair[1].filter(|(_, mode)| *mode != TreeMode::Tree);
+            if leaf && old_file != new_file {
+                let make_entry = |(id, mode)| IndexEntry {
+                    path: path.clone(),
+                    id,
+                    mode: crate::inspection::tree_mode_bits(mode),
+                    stage: 0,
+                    assume_unchanged: false,
+                    skip_worktree: false,
+                    intent_to_add: false,
+                };
+                let code = match (old_file, new_file) {
+                    (None, Some(_)) => b'A',
+                    (Some(_), None) => b'D',
+                    (Some((_, m1)), Some((_, m2)))
+                        if crate::inspection::tree_mode_bits(m1) & 0o170000
+                            != crate::inspection::tree_mode_bits(m2) & 0o170000 =>
+                    {
+                        b'T'
+                    }
+                    _ => b'M',
+                };
+                if let Some(row) = old_file {
+                    out_before.push(make_entry(row));
+                }
+                if let Some(row) = new_file {
+                    out_after.push(make_entry(row));
+                }
+                out_staged.push((path.clone(), code));
+            }
+            let old_dir = pair[0]
+                .filter(|(_, mode)| *mode == TreeMode::Tree)
+                .map(|(id, _)| id);
+            let new_dir = pair[1]
+                .filter(|(_, mode)| *mode == TreeMode::Tree)
+                .map(|(id, _)| id);
+            if descend && old_dir != new_dir {
+                path.push(b'/');
+                push_dir((path, old_dir, new_dir));
+            }
+        }
+        Ok(())
+    };
+
+    let tree_rows = AtomicUsize::new(0);
+    let mut out_before = Vec::new();
+    let mut out_after = Vec::new();
+    let mut out_staged = Vec::new();
+    let mut queue: VecDeque<DirPair> = VecDeque::new();
+    queue.push_back((Vec::new(), Some(left), Some(right)));
+
+    // Expand top tree levels in BFS order so large subdirectories (e.g. drivers/)
+    // split into balanced work units before fanning out across worker threads.
+    let mut seed_steps = 0usize;
+    while !queue.is_empty() && queue.len() < 64 && seed_steps < 12 {
+        let dir = queue.pop_front().unwrap();
+        seed_steps += 1;
+        diff_dir(
+            objects,
+            dir,
+            &tree_rows,
+            &mut out_before,
+            &mut out_after,
+            &mut out_staged,
+            &mut |child| queue.push_back(child),
+        )?;
+    }
+
+    #[cfg(unix)]
+    if queue.len() >= 4 {
+        objects.expect_long_walk();
+        objects.prepare_parallel_reads(queue.len().saturating_mul(64).max(4096));
+        let lanes = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(8))
+            .min(queue.len());
+        if lanes > 1 {
+            let work_items: Vec<DirPair> = queue.into_iter().collect();
+            let next_item = AtomicUsize::new(0);
+            let results: Vec<std::sync::Mutex<Option<DiffChunk>>> = (0..lanes)
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let worker_count = lanes - 1;
+            let io = crate::fsx::current_io_scope();
+            let run_lane = |lane: usize, reader: &mut InspectionObjects| -> Result<(), Error> {
+                let mut local_before = Vec::new();
+                let mut local_after = Vec::new();
+                let mut local_staged = Vec::new();
+                let mut stack = Vec::new();
+                loop {
+                    let idx = next_item.fetch_add(1, Relaxed);
+                    let Some(item) = work_items.get(idx) else {
+                        break;
+                    };
+                    stack.push(item.clone());
+                    while let Some(dir) = stack.pop() {
+                        diff_dir(
+                            reader,
+                            dir,
+                            &tree_rows,
+                            &mut local_before,
+                            &mut local_after,
+                            &mut local_staged,
+                            &mut |child| stack.push(child),
+                        )?;
+                    }
+                }
+                *results[lane]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((local_before, local_after, local_staged));
+                Ok(())
+            };
+            std::thread::scope(|scope| -> Result<(), Error> {
+                let mut readers = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let Some(mut reader) = objects.history_reader() else {
+                        break;
+                    };
+                    reader.expect_long_walk();
+                    reader.set_delta_cache_limit(4 * 1024 * 1024);
+                    readers.push(reader);
+                }
+                let mut handles = Vec::with_capacity(readers.len());
+                for (idx, mut reader) in readers.into_iter().enumerate() {
+                    let lane = idx + 1;
+                    let io = io.clone();
+                    let run_lane = &run_lane;
+                    handles.push(std::thread::Builder::new().spawn_scoped(
+                        scope,
+                        move || -> Result<crate::store::HotpathCounters, Error> {
+                            let _guard = crate::fsx::enter_io_scope(io);
+                            run_lane(lane, &mut reader)?;
+                            Ok(crate::store::hotpath_counters())
+                        },
+                    )?);
+                }
+                let main_res = run_lane(0, objects);
+                let mut worker_err = None;
+                for handle in handles {
+                    match handle
+                        .join()
+                        .map_err(|_| crate::inspection::store_corrupt("tree diff worker failed"))?
+                    {
+                        Ok(counts) => {
+                            crate::store::count_work(|work| {
+                                work.object_reads += counts.object_reads;
+                                work.odb_tree_reads += counts.odb_tree_reads;
+                                work.pack_record_reads += counts.pack_record_reads;
+                                work.pack_catalog_opens += counts.pack_catalog_opens;
+                            });
+                        }
+                        Err(err) => {
+                            if worker_err.is_none() {
+                                worker_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                main_res?;
+                if let Some(err) = worker_err {
+                    return Err(err);
+                }
+                Ok(())
+            })?;
+            for slot in results {
+                if let Some((b, a, s)) = slot
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    out_before.extend(b);
+                    out_after.extend(a);
+                    out_staged.extend(s);
+                }
+            }
+            return Ok((out_before, out_after, out_staged));
+        }
+    }
+
+    let mut stack: Vec<DirPair> = queue.into_iter().rev().collect();
+    while let Some(dir) = stack.pop() {
+        diff_dir(
+            objects,
+            dir,
+            &tree_rows,
+            &mut out_before,
+            &mut out_after,
+            &mut out_staged,
+            &mut |child| stack.push(child),
+        )?;
+    }
+    Ok((out_before, out_after, out_staged))
 }
 
 pub(crate) fn classify_similarity_odb(
