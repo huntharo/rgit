@@ -213,9 +213,444 @@ impl Repository {
         opts: &NameRevOptions<'_>,
         targets: &[ObjectId],
     ) -> Result<RevisionNames, Error> {
+        if !targets.is_empty()
+            && let Some(names) = self.revision_names_graph(opts, targets)?
+        {
+            return Ok(names);
+        }
         let mut namer = self.start_naming(opts, targets, false)?;
-        namer.advance(None)?;
+        if targets.len() == 1 {
+            namer.advance(Some(targets[0]))?;
+        } else {
+            namer.advance(None)?;
+        }
         Ok(namer.names)
+    }
+
+    /// Generation-pruned commit-graph fast path for `describe --contains` and
+    /// explicit-target `name-rev`.
+    ///
+    /// Sorts candidate tips in ascending `(class, date, reference)` order
+    /// (tags before non-tags, oldest tip first) and runs per-tip Dijkstra over
+    /// `u32` commit-graph positions sharing one `best_out` array. Because each
+    /// tip strictly dominates later tips on `(class, date, reference)`, any
+    /// node previously expanded with `best_out[pos] <= current_out_dist` is
+    /// pruned immediately, visiting each commit in the target's future ~1x
+    /// with zero commit-object inflations while preserving exact `MERGE_COST`
+    /// two-state semantics and ADR-0002 entry/answer verification.
+    fn revision_names_graph(
+        &self,
+        opts: &NameRevOptions<'_>,
+        targets: &[ObjectId],
+    ) -> Result<Option<RevisionNames>, Error> {
+        let common = self.common_anchor()?;
+        let limits = GraphLimits::default();
+        if self.has_history_overrides(&common, limits)?
+            || self.config_bool("core.commitgraph")? == Some(false)
+        {
+            return Ok(None);
+        }
+        let db = self.inner.object_database()?;
+        if db.has_replacements() {
+            return Ok(None);
+        }
+        let distrusted = |error: &crate::store::Error| {
+            matches!(
+                error,
+                crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_)
+            )
+        };
+        let hash = self.object_hash();
+        let walked = WalkGraph::with_query(&common.sub(b"objects")?, hash, &[], |graph, _| {
+            let mut reader = ReadSession::new(&db);
+            reader.expect_long_walk();
+            // Resolve target positions and verify every target commit row (ADR-0002).
+            let mut target_positions = Vec::with_capacity(targets.len());
+            let mut verified_targets = HashMap::<u32, usize>::new();
+            let mut floor = u64::MAX;
+            for (idx, &target) in targets.iter().enumerate() {
+                let Some(pos) = graph.position(target.oid()) else {
+                    return Ok(None);
+                };
+                if let std::collections::hash_map::Entry::Vacant(slot) = verified_targets.entry(pos)
+                {
+                    let raw = reader.read(target.oid())?;
+                    if raw.kind != ObjectKind::Commit.kernel()
+                        || !crate::rev_list::row_matches(graph, hash, pos, &raw.data)?
+                    {
+                        return Ok(None);
+                    }
+                    floor = floor.min(graph.generation(pos));
+                    slot.insert(idx);
+                }
+                target_positions.push(pos);
+            }
+            if floor == u64::MAX {
+                return Ok(None);
+            }
+            struct Tip {
+                class: u8,
+                date: i64,
+                reference: usize,
+                pos: u32,
+                peeled: bool,
+                label: Rc<[u8]>,
+            }
+            let mut tips = Vec::new();
+            let mut direct = HashMap::<ObjectId, Rc<[u8]>>::new();
+            let mut budget = glob::budget();
+            let refs = self
+                .inner
+                .query_refs(|name| !opts.tags || name.starts_with(b"refs/tags/"), true)?;
+            for (reference, row) in refs.into_iter().enumerate() {
+                if match_ref(opts.exclude, &row.name, &mut budget)?.is_some() {
+                    continue;
+                }
+                let matched = match_ref(opts.patterns, &row.name, &mut budget)?;
+                if !opts.patterns.is_empty() && matched.is_none() {
+                    continue;
+                }
+                let is_tag = row.name.starts_with(b"refs/tags/");
+                let mut label = match matched {
+                    Some(offset) if offset != 0 => &row.name[offset..],
+                    _ if opts.tags && opts.name_only && opts.patterns.is_empty() => {
+                        &row.name[b"refs/tags/".len()..]
+                    }
+                    _ => row
+                        .name
+                        .strip_prefix(b"refs/heads/")
+                        .or_else(|| row.name.strip_prefix(b"refs/"))
+                        .unwrap_or(&row.name),
+                };
+                if label == b"HEAD" && row.name.starts_with(b"refs/heads/") {
+                    label = &row.name[b"refs/".len()..];
+                }
+                let path: Rc<[u8]> = Rc::from(label);
+                // Fast path for packed peeled tags and graph-indexed lightweight refs:
+                // prune any ref whose generation is strictly below `floor` with zero object reads.
+                if let Some(peeled_oid) = row.peeled {
+                    if peeled_oid != row.oid {
+                        let entry = direct.entry(row.oid.into()).or_insert_with(|| path.clone());
+                        if path.len() < entry.len() {
+                            *entry = path.clone();
+                        }
+                    }
+                    if let Some(pos) = graph.position(peeled_oid) {
+                        if graph.generation(pos) < floor {
+                            crate::store::bump_graph_pruned_edges(1);
+                            continue;
+                        }
+                        let committer_time = graph.time(pos);
+                        let date = if is_tag && peeled_oid != row.oid {
+                            let raw = reader.read(row.oid)?;
+                            if raw.kind != ObjectKind::Tag.kernel() {
+                                return Ok(None);
+                            }
+                            raw.data
+                                .split(|&byte| byte == b'\n')
+                                .take_while(|line| !line.is_empty())
+                                .find_map(|line| line.strip_prefix(b"tagger "))
+                                .map(Person::parse)
+                                .transpose()?
+                                .map_or(committer_time, |person| person.seconds)
+                        } else {
+                            committer_time
+                        };
+                        tips.push(Tip {
+                            class: u8::from(!is_tag),
+                            date,
+                            reference,
+                            pos,
+                            peeled: peeled_oid != row.oid,
+                            label: path,
+                        });
+                        continue;
+                    }
+                } else if let Some(pos) = graph.position(row.oid) {
+                    if graph.generation(pos) < floor {
+                        crate::store::bump_graph_pruned_edges(1);
+                        continue;
+                    }
+                    tips.push(Tip {
+                        class: u8::from(!is_tag),
+                        date: graph.time(pos),
+                        reference,
+                        pos,
+                        peeled: false,
+                        label: path,
+                    });
+                    continue;
+                }
+                // Loose annotated tag or unindexed ref: peel via ODB.
+                let (id, object) = reader.peel(row.oid, None)?;
+                if id != row.oid || object.kind != ObjectKind::Commit.kernel() {
+                    let entry = direct.entry(row.oid.into()).or_insert_with(|| path.clone());
+                    if path.len() < entry.len() {
+                        *entry = path.clone();
+                    }
+                }
+                if object.kind != ObjectKind::Commit.kernel() {
+                    continue;
+                }
+                let Some(pos) = graph.position(id) else {
+                    // Unindexed tip commit: fall back to full object-aware walk.
+                    return Ok(None);
+                };
+                if graph.generation(pos) < floor {
+                    crate::store::bump_graph_pruned_edges(1);
+                    continue;
+                }
+                let committer_time = graph.time(pos);
+                let date = if is_tag && id != row.oid {
+                    let raw = reader.read(row.oid)?;
+                    raw.data
+                        .split(|&byte| byte == b'\n')
+                        .take_while(|line| !line.is_empty())
+                        .find_map(|line| line.strip_prefix(b"tagger "))
+                        .map(Person::parse)
+                        .transpose()?
+                        .map_or(committer_time, |person| person.seconds)
+                } else {
+                    committer_time
+                };
+                tips.push(Tip {
+                    class: u8::from(!is_tag),
+                    date,
+                    reference,
+                    pos,
+                    peeled: id != row.oid,
+                    label: path,
+                });
+            }
+
+            // Oldest tip first (tags before non-tags). Earlier tips strictly
+            // dominate later tips at equal `(class, out_dist)`.
+            tips.sort_unstable_by_key(|t| (t.class, t.date, t.reference));
+
+            #[derive(Clone)]
+            struct TipMerge {
+                previous: u32,
+                generation: u32,
+                parent: u32,
+            }
+            struct BestTarget {
+                packed_dist: u64,
+                name: Name,
+                tip_pos: u32,
+                /// Path components `(generation, parent)` from tip to target.
+                components: Vec<(usize, usize)>,
+                label: Rc<[u8]>,
+            }
+            // Per-node best settled arrival key `(class << 61) | dist` across
+            // tips, matching Git's settle-once semantics (only the minimum
+            // arrival at `pos` expands `pos`'s parents). Bit 63 marks nodes
+            // previously expanded without `MERGE_COST` so any rare cross-tip
+            // merge interception falls back cleanly to global Dijkstra.
+            const KEY_MASK: u64 = (1u64 << 63) - 1;
+            const EXPANDED_NON_MERGED: u64 = 1u64 << 63;
+            let single_target = (verified_targets.len() == 1).then_some(target_positions[0]);
+            let mut best_targets: Vec<Option<BestTarget>> =
+                (0..targets.len()).map(|_| None).collect();
+            let mut worst_target_key = KEY_MASK;
+            let mut best_in = vec![KEY_MASK; graph.len()];
+            let mut heap: BinaryHeap<Reverse<(u64, u32, u32, u32)>> = BinaryHeap::new();
+            let mut tip_merges: Vec<TipMerge> = Vec::new();
+
+            let reconstruct_components = |mut path_idx: u32, merges: &[TipMerge]| {
+                let mut comps = Vec::new();
+                while path_idx != 0 {
+                    let m = &merges[(path_idx - 1) as usize];
+                    comps.push((m.generation as usize, m.parent as usize));
+                    path_idx = m.previous;
+                }
+                comps.reverse();
+                comps
+            };
+
+            let is_target_pos = |pos: u32| -> bool {
+                match single_target {
+                    Some(t) => pos == t,
+                    None => verified_targets.contains_key(&pos),
+                }
+            };
+
+            for tip in &tips {
+                let class_bits = u64::from(tip.class) << 61;
+                if class_bits >= worst_target_key {
+                    break;
+                }
+                if class_bits >= (best_in[tip.pos as usize] & KEY_MASK) {
+                    continue;
+                }
+                heap.clear();
+                tip_merges.clear();
+                heap.push(Reverse((0u64, 0u32, 0u32, tip.pos)));
+                let mut found_in_this_tip = false;
+
+                while let Some(Reverse((dist, generation, path_idx, pos))) = heap.pop() {
+                    let packed_dist = class_bits | dist;
+                    if packed_dist >= worst_target_key {
+                        // Since `tips` are sorted by ascending `(class, date, ref)`,
+                        // `worst_target_key` from earlier tips cannot be tied or beaten;
+                        // and within this tip, Dijkstra pops in non-decreasing `dist`.
+                        if !found_in_this_tip || packed_dist > worst_target_key {
+                            break;
+                        }
+                    }
+                    let prev_raw = best_in[pos as usize];
+                    if packed_dist >= (prev_raw & KEY_MASK) {
+                        continue;
+                    }
+                    let just_merged = generation == 0 && path_idx != 0;
+                    if just_merged && (prev_raw & EXPANDED_NON_MERGED) != 0 {
+                        // An earlier tip expanded `pos` at a larger distance
+                        // without MERGE_COST; fall back to global Dijkstra for
+                        // exact multi-tip merge-interception parity.
+                        return Ok(None);
+                    }
+                    best_in[pos as usize] =
+                        packed_dist | if just_merged { 0 } else { EXPANDED_NON_MERGED };
+                    if let Some(&target_idx) = verified_targets.get(&pos) {
+                        let candidate = Name {
+                            class: tip.class,
+                            distance: dist,
+                            date: tip.date,
+                            reference: tip.reference,
+                            generation: generation as usize,
+                            path: path_idx as usize,
+                            peeled: dist == 0 && tip.peeled,
+                        };
+                        let better = best_targets[target_idx]
+                            .as_ref()
+                            .is_none_or(|old| candidate < old.name);
+                        if better {
+                            found_in_this_tip = true;
+                            let components = reconstruct_components(path_idx, &tip_merges);
+                            best_targets[target_idx] = Some(BestTarget {
+                                packed_dist,
+                                name: candidate,
+                                tip_pos: tip.pos,
+                                components,
+                                label: tip.label.clone(),
+                            });
+                            if single_target.is_some() {
+                                worst_target_key = packed_dist;
+                                break;
+                            }
+                            if verified_targets
+                                .values()
+                                .all(|&idx| best_targets[idx].is_some())
+                            {
+                                worst_target_key = verified_targets
+                                    .values()
+                                    .filter_map(|&idx| {
+                                        best_targets[idx].as_ref().map(|b| b.packed_dist)
+                                    })
+                                    .max()
+                                    .unwrap_or(KEY_MASK);
+                            }
+                        } else if single_target.is_some() {
+                            break;
+                        }
+                    }
+                    let out_dist = if just_merged {
+                        dist + MERGE_COST - 1
+                    } else {
+                        dist
+                    };
+                    let next_dist = out_dist + 1;
+                    let packed_next = class_bits | next_dist;
+                    if packed_next >= worst_target_key && !found_in_this_tip {
+                        continue;
+                    }
+                    crate::store::bump_graph_visited_nodes();
+                    for (index, &parent) in graph.parents(pos).iter().enumerate() {
+                        if graph.generation(parent) < floor {
+                            crate::store::bump_graph_pruned_edges(1);
+                            continue;
+                        }
+                        if packed_next >= (best_in[parent as usize] & KEY_MASK) {
+                            continue;
+                        }
+                        if !is_target_pos(parent)
+                            && packed_next >= worst_target_key
+                            && !found_in_this_tip
+                        {
+                            continue;
+                        }
+                        if index == 0 {
+                            heap.push(Reverse((next_dist, generation + 1, path_idx, parent)));
+                        } else {
+                            let next_path = (tip_merges.len() + 1) as u32;
+                            tip_merges.push(TipMerge {
+                                previous: path_idx,
+                                generation,
+                                parent: (index + 1) as u32,
+                            });
+                            heap.push(Reverse((next_dist, 0, next_path, parent)));
+                        }
+                    }
+                }
+            }
+
+            // ADR-0002 verification: verify every winning tip commit row against ODB
+            // before returning any graph-derived answer.
+            let mut verified_tips = HashMap::<u32, bool>::new();
+            let mut known = HashMap::new();
+            let mut paths = Vec::new();
+            for (&target_pos, &target_idx) in &verified_targets {
+                let Some(best) = &best_targets[target_idx] else {
+                    continue;
+                };
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    verified_tips.entry(best.tip_pos)
+                {
+                    let tip_oid = graph.id(best.tip_pos);
+                    let raw = reader.read(tip_oid)?;
+                    if raw.kind != ObjectKind::Commit.kernel()
+                        || !crate::rev_list::row_matches(graph, hash, best.tip_pos, &raw.data)?
+                    {
+                        return Ok(None);
+                    }
+                    slot.insert(true);
+                }
+                let mut cursor = paths.len();
+                paths.push(Path::Ref(best.label.clone()));
+                for &(generation, parent) in &best.components {
+                    let next = paths.len();
+                    paths.push(Path::MergeParent {
+                        previous: cursor,
+                        generation,
+                        parent,
+                    });
+                    cursor = next;
+                }
+                let mut name = best.name.clone();
+                name.path = cursor;
+                known.insert(ObjectId::from(graph.id(target_pos)), name);
+            }
+            Ok(Some(RevisionNames {
+                known,
+                direct,
+                paths,
+            }))
+        });
+        match walked {
+            Ok(Some(Ok(names))) => Ok(names),
+            Ok(Some(Err(Error::Other(cause))))
+                if cause
+                    .downcast_ref::<crate::store::Error>()
+                    .is_some_and(distrusted) =>
+            {
+                Ok(None)
+            }
+            Ok(Some(Err(error))) => Err(error),
+            Ok(None) => Ok(None),
+            Err(error) if distrusted(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn start_naming(
