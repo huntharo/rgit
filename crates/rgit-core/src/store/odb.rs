@@ -83,7 +83,7 @@ const PEEL_LIMIT: usize = 64;
 const DELTA_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DELTA_CACHE_MAX_ENTRIES: usize = 256;
 const LONG_WALK_DELTA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-const LONG_WALK_DELTA_CACHE_MAX_ENTRIES: usize = 16_384;
+const LONG_WALK_DELTA_CACHE_MAX_ENTRIES: usize = 65_536;
 const LONG_WALK_INDEX_PROMOTE_BUDGET: usize = 512 * 1024 * 1024;
 const SHARED_BASE_MIN: usize = 256 * 1024;
 // Leave room for neighboring roots even after one oversized object.
@@ -967,13 +967,72 @@ impl Resolved {
 }
 
 /// Bounded LRU cache of reconstructed pack delta bases for a single `Catalog`.
+/// Fast non-cryptographic hasher for `(slot, offset)` and `(usize, usize)` keys.
+#[derive(Clone, Copy, Default)]
+struct OdbKeyBuildHasher;
+
+#[derive(Default)]
+struct OdbKeyHasher(u64);
+
+impl std::hash::BuildHasher for OdbKeyBuildHasher {
+    type Hasher = OdbKeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        OdbKeyHasher(0)
+    }
+}
+
+impl std::hash::Hasher for OdbKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(c)).wrapping_mul(K);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+const LRU_NONE: u32 = u32::MAX;
+
+struct LruNode {
+    key: (usize, u64),
+    value: Option<Resolved>,
+    prev: u32,
+    next: u32,
+}
+
 /// Enforces both a strict total-byte cap (`DELTA_CACHE_MAX_BYTES`) and an entry
 /// count cap (`DELTA_CACHE_MAX_ENTRIES`) so peak RSS stays bounded.
+/// O(1) array-backed intrusive doubly-linked LRU with zero BTreeMap allocations.
 struct DeltaBaseCache {
-    entries: HashMap<(usize, u64), (Resolved, u64)>,
-    recency: BTreeMap<u64, (usize, u64)>,
+    index: HashMap<(usize, u64), u32, OdbKeyBuildHasher>,
+    nodes: Vec<LruNode>,
+    head: u32,
+    tail: u32,
+    free: u32,
     bytes: usize,
-    clock: u64,
     max_bytes: usize,
     max_entries: usize,
 }
@@ -981,10 +1040,12 @@ struct DeltaBaseCache {
 impl Default for DeltaBaseCache {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
+            index: HashMap::with_hasher(OdbKeyBuildHasher),
+            nodes: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            free: LRU_NONE,
             bytes: 0,
-            clock: 0,
             max_bytes: DELTA_CACHE_MAX_BYTES,
             max_entries: DELTA_CACHE_MAX_ENTRIES,
         }
@@ -995,23 +1056,56 @@ impl DeltaBaseCache {
     #[cfg(test)]
     fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            recency: BTreeMap::new(),
-            bytes: 0,
-            clock: 0,
             max_bytes,
             max_entries,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn unlink(&mut self, idx: u32) {
+        let prev = self.nodes[idx as usize].prev;
+        let next = self.nodes[idx as usize].next;
+        if prev != LRU_NONE {
+            self.nodes[prev as usize].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.nodes[idx as usize].prev = LRU_NONE;
+        self.nodes[idx as usize].next = LRU_NONE;
+    }
+
+    #[inline]
+    fn push_tail(&mut self, idx: u32) {
+        let old_tail = self.tail;
+        self.nodes[idx as usize].prev = old_tail;
+        self.nodes[idx as usize].next = LRU_NONE;
+        if old_tail != LRU_NONE {
+            self.nodes[old_tail as usize].next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+    }
+
+    #[inline]
+    fn touch(&mut self, idx: u32) {
+        if self.tail != idx {
+            self.unlink(idx);
+            self.push_tail(idx);
         }
     }
 
     fn get(&mut self, key: (usize, u64)) -> Option<Resolved> {
-        if let Some((resolved, last_used)) = self.entries.get_mut(&key) {
-            self.clock = self.clock.wrapping_add(1);
-            self.recency.remove(last_used);
-            self.recency.insert(self.clock, key);
-            *last_used = self.clock;
+        if let Some(&idx) = self.index.get(&key) {
+            self.touch(idx);
             bump_delta_cache_hit();
-            Some(resolved.clone())
+            self.nodes[idx as usize].value.clone()
         } else {
             bump_delta_cache_miss();
             None
@@ -1023,33 +1117,59 @@ impl DeltaBaseCache {
         if len > self.max_bytes || self.max_entries == 0 {
             return;
         }
-        if let Some((existing, last_used)) = self.entries.get_mut(&key) {
-            self.clock = self.clock.wrapping_add(1);
-            self.recency.remove(last_used);
-            self.recency.insert(self.clock, key);
-            *last_used = self.clock;
-            if existing.verified_oid.is_none() && value.verified_oid.is_some() {
+        if let Some(&idx) = self.index.get(&key) {
+            self.touch(idx);
+            if let Some(existing) = &mut self.nodes[idx as usize].value
+                && existing.verified_oid.is_none()
+                && value.verified_oid.is_some()
+            {
                 existing.verified_oid = value.verified_oid;
             }
             return;
         }
-        while self.bytes + len > self.max_bytes || self.entries.len() >= self.max_entries {
-            let Some((_, evict_key)) = self.recency.pop_first() else {
+        while self.bytes + len > self.max_bytes || self.index.len() >= self.max_entries {
+            let evict_idx = self.head;
+            if evict_idx == LRU_NONE {
                 return;
-            };
-            if let Some((old, _)) = self.entries.remove(&evict_key) {
+            }
+            self.unlink(evict_idx);
+            let evict_key = self.nodes[evict_idx as usize].key;
+            self.index.remove(&evict_key);
+            if let Some(old) = self.nodes[evict_idx as usize].value.take() {
                 self.bytes -= old.object.data.len();
                 bump_delta_cache_eviction();
             }
+            self.nodes[evict_idx as usize].next = self.free;
+            self.free = evict_idx;
         }
-        self.clock = self.clock.wrapping_add(1);
-        self.recency.insert(self.clock, key);
-        self.entries.insert(key, (value.clone(), self.clock));
+        let idx = if self.free != LRU_NONE {
+            let slot = self.free;
+            self.free = self.nodes[slot as usize].next;
+            let node = &mut self.nodes[slot as usize];
+            node.key = key;
+            node.value = Some(value.clone());
+            node.prev = LRU_NONE;
+            node.next = LRU_NONE;
+            slot
+        } else {
+            let slot = self.nodes.len() as u32;
+            self.nodes.push(LruNode {
+                key,
+                value: Some(value.clone()),
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            });
+            slot
+        };
+        self.push_tail(idx);
+        self.index.insert(key, idx);
         self.bytes += len;
     }
 
     fn mark_verified(&mut self, key: (usize, u64), oid: Oid) {
-        if let Some((existing, _)) = self.entries.get_mut(&key) {
+        if let Some(&idx) = self.index.get(&key)
+            && let Some(existing) = &mut self.nodes[idx as usize].value
+        {
             existing.verified_oid = Some(oid);
         }
     }
@@ -2779,8 +2899,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         mut first_record: Option<&CompressedRecord<'_>>,
         limit: Option<usize>,
     ) -> Result<Resolved, CatalogError> {
-        let mut visited = BTreeSet::new();
-        let mut deltas = Vec::new();
+        let mut visited: Option<BTreeSet<(usize, u64)>> = None;
+        let mut deltas: Vec<((usize, u64), Option<Oid>, Vec<u8>)> = Vec::new();
         let mut bytes = 0;
         let mut resolved: Resolved = loop {
             let key = (slot, entry.offset);
@@ -2812,7 +2932,20 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
                 break cached;
             }
-            if !visited.insert(key) {
+            let is_cycle = if let Some(set) = visited.as_mut() {
+                !set.insert(key)
+            } else if deltas.iter().any(|&(k, _, _)| k == key) {
+                true
+            } else {
+                if deltas.len() == 16 {
+                    let mut set: BTreeSet<(usize, u64)> =
+                        deltas.iter().map(|&(k, _, _)| k).collect();
+                    set.insert(key);
+                    visited = Some(set);
+                }
+                false
+            };
+            if is_cycle {
                 return Err(Error::DeltaCycle.into());
             }
             // Only share full, positional OFS bases. Indexed reads must
@@ -8646,28 +8779,37 @@ mod tests {
         cache.insert((0, 20), &make(2, 300));
         cache.insert((0, 30), &make(3, 300));
         assert_eq!(cache.bytes, 900);
-        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.index.len(), 3);
 
         // Touch (0, 10) so (0, 20) becomes LRU.
         assert!(cache.get((0, 10)).is_some());
         // Inserting 300 bytes exceeds both byte cap (1200 > 1024) and entry cap (3).
         cache.insert((0, 40), &make(4, 300));
         assert!(cache.bytes <= 1024);
-        assert!(cache.entries.len() <= 3);
-        assert!(cache.entries.contains_key(&(0, 10)));
-        assert!(!cache.entries.contains_key(&(0, 20)));
-        assert!(cache.entries.contains_key(&(0, 40)));
+        assert!(cache.index.len() <= 3);
+        assert!(cache.index.contains_key(&(0, 10)));
+        assert!(!cache.index.contains_key(&(0, 20)));
+        assert!(cache.index.contains_key(&(0, 40)));
 
         // Oversized entry (> max_bytes) is rejected without evicting existing entries.
         let before = cache.bytes;
         cache.insert((0, 50), &make(5, 2048));
         assert_eq!(cache.bytes, before);
-        assert!(!cache.entries.contains_key(&(0, 50)));
+        assert!(!cache.index.contains_key(&(0, 50)));
         assert!(odb_perf_counters().delta_cache_evictions >= 1);
-        assert_eq!(cache.recency.len(), cache.entries.len());
-        for (key, (_, clock)) in &cache.entries {
-            assert_eq!(cache.recency.get(clock), Some(key));
+        let mut walked = 0usize;
+        let mut cur = cache.head;
+        let mut prev = LRU_NONE;
+        while cur != LRU_NONE {
+            let node = &cache.nodes[cur as usize];
+            assert_eq!(node.prev, prev);
+            assert_eq!(cache.index.get(&node.key), Some(&cur));
+            prev = cur;
+            cur = node.next;
+            walked += 1;
         }
+        assert_eq!(prev, cache.tail);
+        assert_eq!(walked, cache.index.len());
     }
 
     #[test]

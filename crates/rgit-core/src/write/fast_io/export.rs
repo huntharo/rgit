@@ -1,23 +1,96 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Write,
     path::Path,
+    sync::Arc,
 };
 
-use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
+use rgit_kernel::{
+    oid::{HashKind, ObjectKind, Oid},
+    tree::{self, TreeMode},
+};
 
 use crate::{
     BStr, Error, GraphLimits, ObjectId, Repository,
-    inspection::{decode_tree, tree_mode_bits, validate_path},
+    inspection::{decode_tree, native_component_ok, tree_mode_bits},
     log_show::split_message,
     plumbing::split_once,
-    store::odb::{ObjectDatabase, ReadSession},
+    store::odb::{Object, ObjectDatabase, ReadSession},
 };
 
 use super::{
-    MAX_OBJECTS, MAX_PATH, MAX_TREE_PATH_BYTES, Marks, Tree, import::commit_tree, invalid,
-    load_marks, oid, write_data, write_marks, write_path,
+    FastBuildHasher, MAX_OBJECTS, MAX_PATH, MAX_TREE_PATH_BYTES, Marks, OidKey,
+    import::commit_tree, invalid, load_marks, oid, write_data, write_marks, write_path,
+    write_u32_octal, write_u64_ascii,
 };
+
+const MAX_PENDING_OBJECT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const PARALLEL_BATCH_MIN: usize = 64;
+const PARALLEL_BATCH_MAX: usize = 2048;
+const PARALLEL_WORKER_BLOB_CAP: usize = 4 * 1024 * 1024;
+const PARALLEL_SINGLE_BLOB_CAP: usize = 1024 * 1024;
+
+const HEX_DECODE: [u8; 256] = {
+    let mut t = [0xffu8; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] = b - b'0';
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'f' {
+        t[b as usize] = 10 + (b - b'a');
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'F' {
+        t[b as usize] = 10 + (b - b'A');
+        b += 1;
+    }
+    t
+};
+
+#[inline]
+fn fast_parse_oid(hash: HashKind, hex: &[u8]) -> Result<Oid, Error> {
+    let n = hash.byte_len();
+    if hex.len() != n * 2 {
+        return Err(invalid("invalid commit object ID"));
+    }
+    let mut raw = [0u8; 32];
+    for i in 0..n {
+        let hi = HEX_DECODE[usize::from(hex[i * 2])];
+        let lo = HEX_DECODE[usize::from(hex[i * 2 + 1])];
+        if (hi | lo) & 0xf0 != 0 {
+            return Err(invalid("invalid commit object ID"));
+        }
+        raw[i] = (hi << 4) | lo;
+    }
+    Ok(Oid::from_bytes(hash, &raw[..n])?)
+}
+
+/// Parse `tree` and all `parent` OIDs from a commit object in a single pass.
+fn parse_commit_tree_and_parents(hash: HashKind, bytes: &[u8]) -> Result<(Oid, Vec<Oid>), Error> {
+    let mut tree_oid = None;
+    let mut parents = Vec::with_capacity(2);
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"tree ") {
+            if tree_oid.is_some() {
+                return Err(invalid("duplicate commit tree header"));
+            }
+            tree_oid = Some(fast_parse_oid(hash, rest)?);
+        } else if let Some(rest) = line.strip_prefix(b"parent ") {
+            parents.push(fast_parse_oid(hash, rest)?);
+        } else if line.starts_with(b"author ") || line.starts_with(b"committer ") {
+            break;
+        }
+    }
+    let tree_oid = tree_oid.ok_or_else(|| invalid("commit has no tree"))?;
+    Ok((tree_oid, parents))
+}
 
 #[derive(Clone, Copy, Default)]
 pub enum SignedTags {
@@ -59,7 +132,7 @@ impl Repository {
         output: impl Write,
         mut warnings: impl Write,
     ) -> Result<(), Error> {
-        let mut output = std::io::BufWriter::with_capacity(128 * 1024, output);
+        let mut output = std::io::BufWriter::with_capacity(256 * 1024, output);
         let common = self.common_anchor()?;
         if !self
             .history_boundaries(&common, GraphLimits::default())?
@@ -131,18 +204,33 @@ impl Repository {
             }
         }
         let marks = load_marks(options.import_marks, hash)?;
-        let imported = marks.iter().map(|(&key, &value)| (value, key)).collect();
+        let mut imported: HashMap<OidKey, u32, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(marks.len(), FastBuildHasher);
+        for (&key, &value) in &marks {
+            imported.insert(OidKey(value), key);
+        }
         let last_mark = marks.last_key_value().map_or(0, |(&value, _)| value);
+        let mut read = ReadSession::new(&db);
+        read.expect_long_walk();
+        if options.all
+            || options.branches
+            || options.tags
+            || options.remotes
+            || excluded.is_empty()
+        {
+            let _ = read.prepare_bulk_transfer_budgeted(32 * 1024 * 1024, 65_536);
+        }
         let mut exporter = Exporter {
             hash,
-            read: ReadSession::new(&db),
+            read,
             marks,
             imported,
             last_mark,
-            emitted: BTreeMap::new(),
+            emitted: HashMap::with_hasher(FastBuildHasher),
+            commit_trees: HashMap::with_hasher(FastBuildHasher),
             snapshots: Snapshots::default(),
-            omitted: BTreeSet::new(),
-            tags: BTreeMap::new(),
+            omitted: HashSet::with_hasher(FastBuildHasher),
+            tags: HashMap::with_hasher(FastBuildHasher),
             stream_started: false,
             single_tip: if tips.len() == 1 {
                 tips.values().next().copied()
@@ -151,6 +239,8 @@ impl Repository {
             },
             options,
             anonymous: options.anonymize.then(Default::default),
+            workers: None,
+            recent_trees: [None, None],
             work: 0,
         };
         if !excluded.is_empty() {
@@ -188,10 +278,10 @@ impl Repository {
                 for row in listing.commits {
                     starts.remove(&row.id.oid());
                 }
-                exporter.omitted = starts;
+                exporter.omitted.extend(starts.into_iter().map(OidKey));
                 exporter
                     .omitted
-                    .extend(listing.boundary.into_iter().map(ObjectId::oid));
+                    .extend(listing.boundary.into_iter().map(|id| OidKey(id.oid())));
             }
         }
 
@@ -212,10 +302,10 @@ impl Repository {
             }
         }
         for (name, id) in &tips {
-            if exporter.omitted.contains(id) {
+            if exporter.omitted.contains(&OidKey(*id)) {
                 continue;
             }
-            if let Some(tag) = exporter.tags.get(id) {
+            if let Some(tag) = exporter.tags.get(&OidKey(*id)) {
                 if tag != name {
                     return Err(Error::UnsupportedCapability(
                         "fast-export alternate ref for an annotated tag",
@@ -223,27 +313,29 @@ impl Repository {
                 }
                 continue;
             }
-            if exporter.imported.contains_key(id)
-                && exporter.read.read(*id)?.kind == ObjectKind::Tag
+            if exporter.imported.contains_key(&OidKey(*id))
+                && exporter.read.read_arc(*id)?.kind == ObjectKind::Tag
             {
                 continue;
             }
             // A commit command already sets the stream ref. Multi-tip
             // exports share it and still need their final resets.
             if exporter.single_tip == Some(*id)
-                && exporter.emitted.contains_key(id)
-                && exporter.read.read(*id)?.kind == ObjectKind::Commit
+                && exporter.emitted.contains_key(&OidKey(*id))
+                && (exporter.commit_trees.contains_key(&OidKey(*id))
+                    || exporter.read.read_arc(*id)?.kind == ObjectKind::Commit)
             {
                 continue;
             }
-            let reference = exporter.spelling(*id)?;
             output.write_all(b"reset ")?;
             if let Some(anonymous) = &mut exporter.anonymous {
                 output.write_all(&anonymous.reference(name)?)?;
             } else {
                 output.write_all(name)?;
             }
-            writeln!(output, "\nfrom {reference}\n")?;
+            output.write_all(b"\nfrom ")?;
+            exporter.write_spelling(*id, &mut output)?;
+            output.write_all(b"\n\n")?;
         }
         output.flush()?;
         write_marks(options.export_marks, &exporter.marks)
@@ -255,21 +347,25 @@ struct Exporter<'a> {
     read: ReadSession<&'a ObjectDatabase>,
     options: &'a ExportOptions<'a>,
     marks: Marks,
-    imported: BTreeMap<Oid, u32>,
-    emitted: BTreeMap<Oid, u32>,
+    imported: HashMap<OidKey, u32, FastBuildHasher>,
+    emitted: HashMap<OidKey, u32, FastBuildHasher>,
+    commit_trees: HashMap<OidKey, Oid, FastBuildHasher>,
     snapshots: Snapshots,
     last_mark: u32,
-    omitted: BTreeSet<Oid>,
-    tags: BTreeMap<Oid, Vec<u8>>,
+    omitted: HashSet<OidKey, FastBuildHasher>,
+    tags: HashMap<OidKey, Vec<u8>, FastBuildHasher>,
     single_tip: Option<Oid>,
     stream_started: bool,
     anonymous: Option<super::anonymize::Anonymizer>,
+    workers: Option<Vec<ReadSession<ObjectDatabase>>>,
+    recent_trees: [Option<(Oid, Arc<Object>)>; 2],
     work: usize,
 }
 
 impl Exporter<'_> {
+    #[inline]
     fn known(&self, id: Oid) -> bool {
-        self.emitted.contains_key(&id) || self.imported.contains_key(&id)
+        self.emitted.contains_key(&OidKey(id)) || self.imported.contains_key(&OidKey(id))
     }
 
     fn new_mark(&mut self, id: Oid, persist: bool) -> Result<u32, Error> {
@@ -283,26 +379,35 @@ impl Exporter<'_> {
         if persist && self.options.export_marks.is_some() {
             self.marks.insert(self.last_mark, id);
         }
-        self.emitted.insert(id, self.last_mark);
+        self.emitted.insert(OidKey(id), self.last_mark);
         Ok(self.last_mark)
     }
 
-    fn spelling(&mut self, id: Oid) -> Result<String, Error> {
-        if let Some(mark) = self.emitted.get(&id).or_else(|| self.imported.get(&id)) {
-            return Ok(format!(":{mark}"));
+    fn write_spelling(&mut self, id: Oid, output: &mut impl Write) -> Result<(), Error> {
+        if let Some(&mark) = self
+            .emitted
+            .get(&OidKey(id))
+            .or_else(|| self.imported.get(&OidKey(id)))
+        {
+            output.write_all(b":")?;
+            write_u64_ascii(output, u64::from(mark))?;
+            return Ok(());
         }
         if self.options.no_data {
-            return self.object_name(id);
+            return self.write_object_name(id, output);
         }
         Err(invalid("missing fast-export object mark"))
     }
 
-    fn object_name(&mut self, id: Oid) -> Result<String, Error> {
+    fn write_object_name(&mut self, id: Oid, output: &mut impl Write) -> Result<(), Error> {
         if let Some(anonymous) = &mut self.anonymous {
-            anonymous.object(id)
+            let name = anonymous.object(id)?;
+            output.write_all(name.as_bytes())?;
         } else {
-            Ok(ObjectId::from(id).to_string())
+            let hex = id.to_hex()?;
+            output.write_all(&hex)?;
         }
+        Ok(())
     }
 
     fn charge(&mut self, work: usize) -> Result<(), Error> {
@@ -320,21 +425,74 @@ impl Exporter<'_> {
             return Ok(());
         }
         if self.anonymous.is_some() {
-            let data = self.read.read(id)?;
+            let data = self.read.read_arc(id)?;
             if data.kind != ObjectKind::Blob {
                 return Err(invalid("fast-export tree points to a non-blob object"));
             }
             return self.blob(id, &data.data, output);
         }
-        let (kind, len) = self.read.read_header(id)?;
-        if kind != ObjectKind::Blob {
-            return Err(invalid("fast-export tree points to a non-blob object"));
+        // Fast single-lookup path: hits ReadSession's delta base cache and avoids
+        // double pack lookups + double delta chain inflation. Falls back to
+        // streaming `checkout_blob` only for gigantic (>256 MiB) blobs.
+        match self.read.read_arc(id) {
+            Ok(object) => {
+                if object.kind != ObjectKind::Blob {
+                    return Err(invalid("fast-export tree points to a non-blob object"));
+                }
+                let mark = self.new_mark(id, false)?;
+                output.write_all(b"blob\nmark :")?;
+                write_u64_ascii(output, u64::from(mark))?;
+                output.write_all(b"\ndata ")?;
+                write_u64_ascii(output, object.data.len() as u64)?;
+                output.write_all(b"\n")?;
+                output.write_all(&object.data)?;
+                output.write_all(b"\n")?;
+                Ok(())
+            }
+            Err(crate::store::Error::Limit("object size")) => {
+                let (kind, len) = self.read.read_header(id)?;
+                if kind != ObjectKind::Blob {
+                    return Err(invalid("fast-export tree points to a non-blob object"));
+                }
+                let mark = self.new_mark(id, false)?;
+                output.write_all(b"blob\nmark :")?;
+                write_u64_ascii(output, u64::from(mark))?;
+                output.write_all(b"\ndata ")?;
+                write_u64_ascii(output, len)?;
+                output.write_all(b"\n")?;
+                self.read.checkout_blob(id, output)?;
+                output.write_all(b"\n")?;
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
         }
-        let mark = self.new_mark(id, false)?;
-        writeln!(output, "blob\nmark :{mark}\ndata {len}")?;
-        self.read.checkout_blob(id, output)?;
-        output.write_all(b"\n")?;
-        Ok(())
+    }
+
+    fn emit_predecoded_blob(
+        &mut self,
+        mode: u32,
+        id: Oid,
+        pre: Option<Arc<Object>>,
+        output: &mut impl Write,
+    ) -> Result<(), Error> {
+        if mode == 0o160000 || self.options.no_data || self.known(id) {
+            return Ok(());
+        }
+        if let Some(object) = pre {
+            if object.kind != ObjectKind::Blob {
+                return Err(invalid("fast-export tree points to a non-blob object"));
+            }
+            let mark = self.new_mark(id, false)?;
+            output.write_all(b"blob\nmark :")?;
+            write_u64_ascii(output, u64::from(mark))?;
+            output.write_all(b"\ndata ")?;
+            write_u64_ascii(output, object.data.len() as u64)?;
+            output.write_all(b"\n")?;
+            output.write_all(&object.data)?;
+            output.write_all(b"\n")?;
+            return Ok(());
+        }
+        self.file_blob(mode, id, output)
     }
 
     fn history(
@@ -344,19 +502,82 @@ impl Exporter<'_> {
         output: &mut impl Write,
         warnings: &mut impl Write,
     ) -> Result<(), Error> {
-        let mut visiting = BTreeSet::new();
-        let mut pending = vec![(root, false)];
-        while let Some((id, emit)) = pending.pop() {
-            if self.known(id) || self.omitted.contains(&id) {
+        type PendingCommit = (Arc<Object>, Oid, Vec<Oid>);
+        let mut visiting: HashSet<OidKey, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+        let mut batch_seen: HashSet<OidKey, FastBuildHasher> =
+            HashSet::with_hasher(FastBuildHasher);
+        let mut ready_batch: Vec<(Oid, Arc<Object>, Oid, Vec<Oid>)> = Vec::new();
+        let mut pending: Vec<(Oid, bool, Option<PendingCommit>)> = vec![(root, false, None)];
+        let mut cached_bytes = 0usize;
+        while let Some((id, emit, cached_obj)) = pending.pop() {
+            if let Some((obj, _, _)) = &cached_obj {
+                cached_bytes = cached_bytes.saturating_sub(obj.data.len());
+            }
+            if self.known(id)
+                || batch_seen.contains(&OidKey(id))
+                || self.omitted.contains(&OidKey(id))
+            {
                 continue;
             }
+            if emit && let Some((obj, tree_oid, parents)) = cached_obj {
+                if obj.kind == ObjectKind::Commit {
+                    visiting.remove(&OidKey(id));
+                    if self.anonymous.is_none() {
+                        batch_seen.insert(OidKey(id));
+                        ready_batch.push((id, obj, tree_oid, parents));
+                        if ready_batch.len() >= PARALLEL_BATCH_MAX {
+                            batch_seen.clear();
+                            self.emit_commit_batch(
+                                std::mem::take(&mut ready_batch),
+                                reference,
+                                output,
+                            )?;
+                        }
+                    } else {
+                        self.charge(1)?;
+                        self.commit(
+                            id,
+                            &obj.data,
+                            Some((tree_oid, parents)),
+                            None,
+                            reference,
+                            output,
+                        )?;
+                    }
+                    continue;
+                }
+                if !ready_batch.is_empty() {
+                    batch_seen.clear();
+                    self.emit_commit_batch(std::mem::take(&mut ready_batch), reference, output)?;
+                }
+                self.charge(1)?;
+                visiting.remove(&OidKey(id));
+                match obj.kind {
+                    ObjectKind::Tag => self.tag(id, &obj.data, output, warnings)?,
+                    _ => return Err(invalid("unexpected fast-export traversal state")),
+                }
+                continue;
+            }
+            if emit && !ready_batch.is_empty() {
+                batch_seen.clear();
+                self.emit_commit_batch(std::mem::take(&mut ready_batch), reference, output)?;
+            }
             self.charge(1)?;
-            let object = self.read.read(id)?;
+            let object = self.read.read_arc(id)?;
             if emit {
-                visiting.remove(&id);
+                visiting.remove(&OidKey(id));
                 match object.kind {
                     ObjectKind::Commit => {
-                        self.commit(id, &object.data, reference, output)?;
+                        let (tree_oid, parents) =
+                            parse_commit_tree_and_parents(self.hash, &object.data)?;
+                        self.commit(
+                            id,
+                            &object.data,
+                            Some((tree_oid, parents)),
+                            None,
+                            reference,
+                            output,
+                        )?;
                     }
                     ObjectKind::Tag => self.tag(id, &object.data, output, warnings)?,
                     ObjectKind::Tree | ObjectKind::Blob => {
@@ -366,25 +587,49 @@ impl Exporter<'_> {
                 continue;
             }
             match object.kind {
-                ObjectKind::Commit | ObjectKind::Tag => {
-                    if !visiting.insert(id) {
+                ObjectKind::Commit => {
+                    if !visiting.insert(OidKey(id)) {
                         return Err(Error::GraphCycle);
                     }
-                    pending.push((id, true));
-                    if object.kind == ObjectKind::Commit {
-                        let parents = crate::graph::commit_parents(&object.data, self.hash)?;
-                        self.charge(parents.len())?;
-                        pending.extend(
-                            parents
-                                .into_iter()
-                                .rev()
-                                .map(|parent| (parent.oid(), false)),
-                        );
+                    let (tree_oid, parents) =
+                        parse_commit_tree_and_parents(self.hash, &object.data)?;
+                    self.charge(parents.len())?;
+                    let keep = if cached_bytes.saturating_add(object.data.len())
+                        <= MAX_PENDING_OBJECT_CACHE_BYTES
+                    {
+                        cached_bytes += object.data.len();
+                        Some((Arc::clone(&object), tree_oid, parents.clone()))
                     } else {
-                        pending.push((tag_target(self.hash, &object.data)?, false));
+                        None
+                    };
+                    pending.push((id, true, keep));
+                    pending.extend(parents.into_iter().rev().map(|parent| (parent, false, None)));
+                }
+                ObjectKind::Tag => {
+                    if !visiting.insert(OidKey(id)) {
+                        return Err(Error::GraphCycle);
                     }
+                    let target = tag_target(self.hash, &object.data)?;
+                    let keep = if cached_bytes.saturating_add(object.data.len())
+                        <= MAX_PENDING_OBJECT_CACHE_BYTES
+                    {
+                        cached_bytes += object.data.len();
+                        Some((Arc::clone(&object), target, Vec::new()))
+                    } else {
+                        None
+                    };
+                    pending.push((id, true, keep));
+                    pending.push((target, false, None));
                 }
                 ObjectKind::Blob => {
+                    if !ready_batch.is_empty() {
+                        batch_seen.clear();
+                        self.emit_commit_batch(
+                            std::mem::take(&mut ready_batch),
+                            reference,
+                            output,
+                        )?;
+                    }
                     self.blob(id, &object.data, output)?;
                 }
                 ObjectKind::Tree => {
@@ -394,13 +639,254 @@ impl Exporter<'_> {
                 }
             }
         }
+        if !ready_batch.is_empty() {
+            batch_seen.clear();
+            self.emit_commit_batch(ready_batch, reference, output)?;
+        }
+        Ok(())
+    }
+
+    fn emit_commit_batch(
+        &mut self,
+        batch: Vec<(Oid, Arc<Object>, Oid, Vec<Oid>)>,
+        reference: &[u8],
+        output: &mut impl Write,
+    ) -> Result<(), Error> {
+        let n_workers = if batch.len() >= PARALLEL_BATCH_MIN && self.anonymous.is_none() {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(8))
+                .min(batch.len() / 32)
+        } else {
+            1
+        };
+        if n_workers <= 1 {
+            for (id, obj, tree_oid, parents) in batch {
+                if self.known(id) || self.omitted.contains(&OidKey(id)) {
+                    continue;
+                }
+                self.charge(1)?;
+                self.commit(
+                    id,
+                    &obj.data,
+                    Some((tree_oid, parents)),
+                    None,
+                    reference,
+                    output,
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Precompute each commit's `(base_tree, current_tree, base_emitted, full_snapshot, skip)`
+        // in exact sequential commit order before fanning out tree diffs & blob reads.
+        struct Job {
+            base: Option<Oid>,
+            current: Oid,
+            base_emitted: bool,
+            full_snapshot: bool,
+            skip_delta: bool,
+        }
+        let mut planned_trees: HashMap<OidKey, Oid, FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(batch.len(), FastBuildHasher);
+        let mut planned_emitted: HashSet<OidKey, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(batch.len(), FastBuildHasher);
+        let mut jobs: Vec<Job> = Vec::with_capacity(batch.len());
+
+        for (id, _, tree_oid, parents) in &batch {
+            let dup = self.known(*id)
+                || self.omitted.contains(&OidKey(*id))
+                || planned_emitted.contains(&OidKey(*id));
+            if dup {
+                jobs.push(Job {
+                    base: None,
+                    current: *tree_oid,
+                    base_emitted: false,
+                    full_snapshot: false,
+                    skip_delta: true,
+                });
+                continue;
+            }
+            planned_trees.insert(OidKey(*id), *tree_oid);
+            let first = parents
+                .iter()
+                .copied()
+                .find(|p| !self.omitted.contains(&OidKey(*p)));
+            let base = match first {
+                Some(p_oid) => {
+                    if let Some(&t) = planned_trees
+                        .get(&OidKey(p_oid))
+                        .or_else(|| self.commit_trees.get(&OidKey(p_oid)))
+                    {
+                        Some(t)
+                    } else {
+                        let parent_obj = self.read.read_arc(p_oid)?;
+                        let t = commit_tree(self.hash, &parent_obj.data)?;
+                        self.commit_trees.insert(OidKey(p_oid), t);
+                        Some(t)
+                    }
+                }
+                None => None,
+            };
+            let base_emitted = first.is_some_and(|p| {
+                self.emitted.contains_key(&OidKey(p)) || planned_emitted.contains(&OidKey(p))
+            });
+            let full = first != parents.first().copied();
+            let snapshot = first.is_none() || full;
+            planned_emitted.insert(OidKey(*id));
+            jobs.push(Job {
+                base,
+                current: *tree_oid,
+                base_emitted,
+                full_snapshot: full && !snapshot,
+                skip_delta: snapshot && first.is_none(),
+            });
+        }
+
+        if self.workers.is_none() {
+            let workers = self
+                .read
+                .repack_workers(n_workers, 16 * 1024 * 1024, 32 * 1024 * 1024)?;
+            self.workers = Some(workers);
+        }
+        let workers = match self.workers.as_mut() {
+            Some(w) if !w.is_empty() => w,
+            _ => {
+                for (id, obj, tree_oid, parents) in batch {
+                    if self.known(id) || self.omitted.contains(&OidKey(id)) {
+                        continue;
+                    }
+                    self.charge(1)?;
+                    self.commit(
+                        id,
+                        &obj.data,
+                        Some((tree_oid, parents)),
+                        None,
+                        reference,
+                        output,
+                    )?;
+                }
+                return Ok(());
+            }
+        };
+
+        let active = workers.len().min(n_workers);
+        let chunk_len = jobs.len().div_ceil(active);
+        let hash = self.hash;
+        let read_blobs = !self.options.no_data;
+        let jobs_ref = &jobs;
+
+        let slice_results: Vec<Result<Vec<PredecodedDelta>, Error>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(active);
+            for (w_idx, w_read) in workers.iter_mut().take(active).enumerate() {
+                let start = w_idx * chunk_len;
+                let end = (start + chunk_len).min(jobs_ref.len());
+                if start >= end {
+                    continue;
+                }
+                let slice = &jobs_ref[start..end];
+                handles.push(scope.spawn(move || {
+                    let mut recent_trees: [Option<(Oid, Arc<Object>)>; 2] = [None, None];
+                    let mut seen_blobs: HashSet<OidKey, FastBuildHasher> =
+                        HashSet::with_hasher(FastBuildHasher);
+                    let mut blob_bytes = 0usize;
+                    let mut out = Vec::with_capacity(slice.len());
+                    for job in slice {
+                        if job.skip_delta {
+                            out.push(PredecodedDelta {
+                                delta: TreeDelta::default(),
+                                blobs: Vec::new(),
+                                work: 0,
+                            });
+                            continue;
+                        }
+                        let (mut delta, work) = tree_delta_with_session(
+                            w_read,
+                            hash,
+                            job.base,
+                            job.current,
+                            job.base_emitted,
+                            job.full_snapshot,
+                            &mut recent_trees,
+                        )?;
+                        if delta.changed.len() > 1 {
+                            delta.changed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                        }
+                        let mut blobs = Vec::new();
+                        if read_blobs && !delta.changed.is_empty() {
+                            blobs.reserve(delta.changed.len());
+                            for (_, (mode, blob_id)) in &delta.changed {
+                                if *mode == 0o160000
+                                    || blob_bytes >= PARALLEL_WORKER_BLOB_CAP
+                                    || !seen_blobs.insert(OidKey(*blob_id))
+                                {
+                                    blobs.push(None);
+                                    continue;
+                                }
+                                match w_read.read_arc(*blob_id) {
+                                    Ok(obj) => {
+                                        if obj.kind != ObjectKind::Blob {
+                                            return Err(invalid(
+                                                "fast-export tree points to a non-blob object",
+                                            ));
+                                        }
+                                        if obj.data.len() <= PARALLEL_SINGLE_BLOB_CAP {
+                                            blob_bytes = blob_bytes.saturating_add(obj.data.len());
+                                            blobs.push(Some(obj));
+                                        } else {
+                                            blobs.push(None);
+                                        }
+                                    }
+                                    Err(crate::store::Error::Limit("object size")) => {
+                                        blobs.push(None);
+                                    }
+                                    Err(err) => return Err(err.into()),
+                                }
+                            }
+                        }
+                        out.push(PredecodedDelta { delta, blobs, work });
+                    }
+                    Ok(out)
+                }));
+            }
+            let mut results = Vec::with_capacity(handles.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(res) => results.push(res),
+                    Err(_) => results.push(Err(invalid("fast-export worker panicked"))),
+                }
+            }
+            results
+        });
+
+        let mut pre_iter = Vec::with_capacity(batch.len());
+        for res in slice_results {
+            pre_iter.extend(res?);
+        }
+
+        for ((id, obj, tree_oid, parents), pre) in batch.into_iter().zip(pre_iter) {
+            if self.known(id) || self.omitted.contains(&OidKey(id)) {
+                continue;
+            }
+            self.charge(1)?;
+            self.charge(pre.work)?;
+            self.commit(
+                id,
+                &obj.data,
+                Some((tree_oid, parents)),
+                Some(pre),
+                reference,
+                output,
+            )?;
+        }
         Ok(())
     }
 
     fn blob(&mut self, id: Oid, data: &[u8], output: &mut impl Write) -> Result<(), Error> {
         if !self.options.no_data {
             let mark = self.new_mark(id, false)?;
-            writeln!(output, "blob\nmark :{mark}")?;
+            output.write_all(b"blob\nmark :")?;
+            write_u64_ascii(output, u64::from(mark))?;
+            output.write_all(b"\n")?;
             if let Some(anonymous) = &mut self.anonymous {
                 write_data(output, &anonymous.blob())?;
             } else {
@@ -486,7 +972,7 @@ impl Exporter<'_> {
                     buffer.extend_from_slice(&cached.commands);
                 }
             } else {
-                let object = self.read.read(id)?;
+                let object = self.read.read_arc(id)?;
                 if object.kind != ObjectKind::Tree {
                     return Err(invalid(
                         "fast-export tree points to an object of another kind",
@@ -509,11 +995,15 @@ impl Exporter<'_> {
                 }
                 let mut children = Vec::with_capacity(rows.len());
                 for row in rows {
-                    let mut name = [key.1.as_slice(), row.name].concat();
+                    let mut name = Vec::with_capacity(key.1.len() + row.name.len() + 1);
+                    name.extend_from_slice(&key.1);
+                    name.extend_from_slice(row.name);
                     if name.len() > MAX_PATH {
                         return Err(invalid("fast-export tree path budget"));
                     }
-                    validate_path(&name)?;
+                    if !native_component_ok(row.name) {
+                        return Err(Error::InvalidPath(name));
+                    }
                     paths += name.len() + 1;
                     if paths > MAX_TREE_PATH_BYTES {
                         return Err(invalid("fast-export tree path budget"));
@@ -551,12 +1041,15 @@ impl Exporter<'_> {
         mode: u32,
         object: Oid,
     ) -> Result<(), Error> {
-        let reference = if mode == 0o160000 {
-            self.object_name(object)?
+        output.write_all(b"M ")?;
+        write_u32_octal(output, mode)?;
+        output.write_all(b" ")?;
+        if mode == 0o160000 {
+            self.write_object_name(object, output)?;
         } else {
-            self.spelling(object)?
-        };
-        write!(output, "M {mode:o} {reference} ")?;
+            self.write_spelling(object, output)?;
+        }
+        output.write_all(b" ")?;
         self.path(output, name)
     }
 
@@ -567,68 +1060,16 @@ impl Exporter<'_> {
         base_emitted: bool,
         full_snapshot: bool,
     ) -> Result<TreeDelta, Error> {
-        let mut delta = TreeDelta::default();
-        let mut pending = vec![(Vec::new(), [base, Some(current)])];
-        let mut path_bytes = [0usize; 2];
-        let mut leaves = [0usize; 2];
-        while let Some((dir, trees)) = pending.pop() {
-            // An emitted parent has already checked the paths and tree kinds
-            // inherited unchanged by the child. Imported marks alone do not
-            // establish that those trees were checked by this exporter.
-            if !full_snapshot && base_emitted && trees[0] == trees[1] {
-                continue;
-            }
-            let mut entries = BTreeMap::new();
-            for (side, id) in trees.into_iter().enumerate() {
-                let Some(id) = id else { continue };
-                let object = self.read.read(id)?;
-                if object.kind != ObjectKind::Tree {
-                    return Err(invalid(
-                        "fast-export tree points to an object of another kind",
-                    ));
-                }
-                let rows = decode_tree(&object.data, self.hash)?;
-                self.charge(1 + rows.len())?;
-                if rows.is_empty() && !dir.is_empty() {
-                    return Err(Error::UnsupportedCapability(
-                        "fast-export of nested empty trees",
-                    ));
-                }
-                for row in rows {
-                    let len = dir.len() + row.name.len();
-                    let mode = tree_mode_bits(row.mode);
-                    path_bytes[side] = path_bytes[side].saturating_add(len + 1);
-                    leaves[side] += usize::from(mode != 0o040000);
-                    if len > MAX_PATH
-                        || path_bytes[side] > MAX_TREE_PATH_BYTES
-                        || leaves[side] > MAX_OBJECTS
-                    {
-                        return Err(invalid("fast-export tree path budget"));
-                    }
-                    entries.entry(row.name.to_vec()).or_insert([None; 2])[side] =
-                        Some((mode, row.oid));
-                }
-            }
-            for (name, entries) in entries {
-                let mut path = [dir.as_slice(), &name].concat();
-                validate_path(&path)?;
-                let [before, after] =
-                    entries.map(|entry| entry.filter(|&(mode, _)| mode != 0o040000));
-                if before != after || full_snapshot && after.is_some() {
-                    if let Some(after) = after {
-                        delta.changed.insert(path.clone(), after);
-                    } else {
-                        delta.removed.insert(path.clone());
-                    }
-                }
-                let subtrees = entries
-                    .map(|entry| entry.and_then(|(mode, id)| (mode == 0o040000).then_some(id)));
-                if subtrees.iter().any(Option::is_some) {
-                    path.push(b'/');
-                    pending.push((path, subtrees));
-                }
-            }
-        }
+        let (delta, work) = tree_delta_with_session(
+            &mut self.read,
+            self.hash,
+            base,
+            current,
+            base_emitted,
+            full_snapshot,
+            &mut self.recent_trees,
+        )?;
+        self.charge(work)?;
         Ok(delta)
     }
 
@@ -636,6 +1077,8 @@ impl Exporter<'_> {
         &mut self,
         id: Oid,
         bytes: &[u8],
+        pre_parsed: Option<(Oid, Vec<Oid>)>,
+        pre_delta: Option<PredecodedDelta>,
         reference: &[u8],
         output: &mut impl Write,
     ) -> Result<(), Error> {
@@ -643,8 +1086,11 @@ impl Exporter<'_> {
         let mut author = None;
         let mut committer = None;
         let mut encoding = None;
-        let object_tree = commit_tree(self.hash, bytes)?;
-        let parents = crate::graph::commit_parents(bytes, self.hash)?;
+        let (object_tree, parents) = match pre_parsed {
+            Some(pair) => pair,
+            None => parse_commit_tree_and_parents(self.hash, bytes)?,
+        };
+        self.commit_trees.insert(OidKey(id), object_tree);
         for header in headers
             .split(|&byte| byte == b'\n')
             .filter(|line| !line.is_empty())
@@ -664,30 +1110,52 @@ impl Exporter<'_> {
         let first = parents
             .iter()
             .copied()
-            .find(|parent| !self.omitted.contains(&parent.oid()));
-        let base = first
-            .map(|parent| {
-                let parent = self.read.read(parent.oid())?;
-                commit_tree(self.hash, &parent.data)
-            })
-            .transpose()?;
-        let base_emitted = first.is_some_and(|id| self.emitted.contains_key(&id.oid()));
+            .find(|parent| !self.omitted.contains(&OidKey(*parent)));
         // Git emits every path when the original first parent was cut.
         // A surviving merge parent still supplies "from", so also compute
         // deletions against that tree, pruning directories equal by ID.
-        let full = first.as_ref() != parents.first();
+        let full = first != parents.first().copied();
         let snapshot = (first.is_none() || full) && self.anonymous.is_none();
-        let mut delta = if snapshot && first.is_none() {
-            TreeDelta::default()
-        } else {
-            self.tree_delta(base, object_tree, base_emitted, full && !snapshot)?
+        let (mut delta, pre_blobs) = match pre_delta {
+            Some(pre) => (pre.delta, pre.blobs),
+            None => {
+                let base = match first {
+                    Some(p_oid) => {
+                        if let Some(&tree_oid) = self.commit_trees.get(&OidKey(p_oid)) {
+                            Some(tree_oid)
+                        } else {
+                            let parent_obj = self.read.read_arc(p_oid)?;
+                            let tree_oid = commit_tree(self.hash, &parent_obj.data)?;
+                            self.commit_trees.insert(OidKey(p_oid), tree_oid);
+                            Some(tree_oid)
+                        }
+                    }
+                    None => None,
+                };
+                let base_emitted = first.is_some_and(|id| self.emitted.contains_key(&OidKey(id)));
+                let mut delta = if snapshot && first.is_none() {
+                    TreeDelta::default()
+                } else {
+                    self.tree_delta(base, object_tree, base_emitted, full && !snapshot)?
+                };
+                if delta.changed.len() > 1 {
+                    delta.changed.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                }
+                (delta, Vec::new())
+            }
         };
         if snapshot {
             delta.changed.clear();
             self.snapshot(object_tree, true, output)?;
         }
-        for &(mode, object) in delta.changed.values() {
-            self.file_blob(mode, object, output)?;
+        if !pre_blobs.is_empty() {
+            for ((_, (mode, object)), pre_obj) in delta.changed.iter().zip(pre_blobs) {
+                self.emit_predecoded_blob(*mode, *object, pre_obj, output)?;
+            }
+        } else {
+            for (_, (mode, object)) in &delta.changed {
+                self.file_blob(*mode, *object, output)?;
+            }
         }
         // No original encoding header or payload survives anonymization.
         let encoding = encoding.filter(|_| self.anonymous.is_none());
@@ -695,10 +1163,14 @@ impl Exporter<'_> {
             (None, _) => (None, None),
             (Some(encoding), Reencode::No) => (Some(encoding), None),
             (Some(encoding), Reencode::Abort) => {
-                return Err(Error::Other(format!(
-                    "encountered commit-specific encoding {} in commit {}; use --reencode=[yes|no] to handle it",
-                    String::from_utf8_lossy(encoding), ObjectId::from(id)
-                ).into()));
+                return Err(Error::Other(
+                    format!(
+                        "encountered commit-specific encoding {} in commit {}; use --reencode=[yes|no] to handle it",
+                        String::from_utf8_lossy(encoding),
+                        ObjectId::from(id)
+                    )
+                    .into(),
+                ));
             }
             (Some(encoding), Reencode::Yes) if encoding.eq_ignore_ascii_case(b"UTF-8") => {
                 std::str::from_utf8(message)
@@ -730,7 +1202,9 @@ impl Exporter<'_> {
         let mark = self.new_mark(id, true)?;
         output.write_all(b"commit ")?;
         output.write_all(reference)?;
-        writeln!(output, "\nmark :{mark}")?;
+        output.write_all(b"\nmark :")?;
+        write_u64_ascii(output, u64::from(mark))?;
+        output.write_all(b"\n")?;
         if let Some(author) = author {
             self.identity(output, b"author ", author)?;
         }
@@ -745,12 +1219,17 @@ impl Exporter<'_> {
         self.message(output, message)?;
         // A range can omit the first parent of a merge. The first
         // remaining parent starts the commit, even in that case.
-        let mut directive = "from";
+        let mut directive = b"from ".as_slice();
         for parent in parents {
-            if !self.omitted.contains(&parent.oid()) {
-                writeln!(output, "{directive} {}", self.spelling(parent.oid())?)?;
-                directive = "merge";
+            if !self.omitted.contains(&OidKey(parent)) {
+                output.write_all(directive)?;
+                self.write_spelling(parent, output)?;
+                output.write_all(b"\n")?;
+                directive = b"merge ".as_slice();
             }
+        }
+        if delta.removed.len() > 1 {
+            delta.removed.sort_unstable();
         }
         for name in delta.removed {
             output.write_all(b"D ")?;
@@ -762,9 +1241,12 @@ impl Exporter<'_> {
         // Blob marks follow ordinary byte order. Git emits file commands
         // with a longer path before its exact prefix (abc, ab, a). Keep
         // deletions first so replacing a file with a directory round-trips.
-        let mut changes: Vec<_> = delta.changed.into_iter().collect();
-        changes.sort_unstable_by(|(a, _), (b, _)| command_order(a, b));
-        for (name, (mode, object)) in changes {
+        if delta.changed.len() > 1 {
+            delta
+                .changed
+                .sort_unstable_by(|(a, _), (b, _)| command_order(a, b));
+        }
+        for (name, (mode, object)) in delta.changed {
             self.modification(output, &name, mode, object)?;
         }
         output.write_all(b"\n")?;
@@ -779,7 +1261,7 @@ impl Exporter<'_> {
         warnings: &mut impl Write,
     ) -> Result<(), Error> {
         let target = tag_target(self.hash, bytes)?;
-        if self.omitted.contains(&target) {
+        if self.omitted.contains(&OidKey(target)) {
             return Err(Error::UnsupportedCapability(
                 "fast-export tag whose target is excluded",
             ));
@@ -807,7 +1289,7 @@ impl Exporter<'_> {
         } else {
             name
         };
-        self.tags.insert(id, full_ref);
+        self.tags.insert(OidKey(id), full_ref);
         if let Some(offset) = super::signature_start(message) {
             match self.options.signed_tags {
                 SignedTags::Abort => {
@@ -844,9 +1326,13 @@ impl Exporter<'_> {
         // shared tips and incremental streams that can refer back to them.
         if self.single_tip != Some(id) || self.options.export_marks.is_some() {
             let mark = self.new_mark(id, true)?;
-            writeln!(output, "mark :{mark}")?;
+            output.write_all(b"mark :")?;
+            write_u64_ascii(output, u64::from(mark))?;
+            output.write_all(b"\n")?;
         }
-        writeln!(output, "from {}", self.spelling(target)?)?;
+        output.write_all(b"from ")?;
+        self.write_spelling(target, output)?;
+        output.write_all(b"\n")?;
         if let Some(tagger) = tagger {
             self.identity(output, b"tagger ", tagger)?;
         }
@@ -856,7 +1342,7 @@ impl Exporter<'_> {
     }
 }
 
-fn command_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+fn command_order(a: &[u8], b: &[u8]) -> Ordering {
     let common = a.len().min(b.len());
     a[..common]
         .cmp(&b[..common])
@@ -896,8 +1382,194 @@ impl Snapshots {
 
 #[derive(Default)]
 struct TreeDelta {
-    removed: BTreeSet<Vec<u8>>,
-    changed: Tree,
+    removed: Vec<Vec<u8>>,
+    changed: Vec<(Vec<u8>, (u32, Oid))>,
+}
+
+struct PredecodedDelta {
+    delta: TreeDelta,
+    blobs: Vec<Option<Arc<Object>>>,
+    work: usize,
+}
+
+fn read_tree_cached<D: std::borrow::Borrow<ObjectDatabase>>(
+    read: &mut ReadSession<D>,
+    id: Oid,
+    recent: &mut [Option<(Oid, Arc<Object>)>; 2],
+) -> Result<Arc<Object>, Error> {
+    if let Some((oid, obj)) = &recent[0]
+        && *oid == id
+    {
+        return Ok(Arc::clone(obj));
+    }
+    if let Some((oid, obj)) = &recent[1]
+        && *oid == id
+    {
+        let out = Arc::clone(obj);
+        recent.swap(0, 1);
+        return Ok(out);
+    }
+    let obj = read.read_arc(id)?;
+    if obj.kind != ObjectKind::Tree {
+        return Err(invalid(
+            "fast-export tree points to an object of another kind",
+        ));
+    }
+    recent[1] = recent[0].take();
+    recent[0] = Some((id, Arc::clone(&obj)));
+    Ok(obj)
+}
+
+fn tree_delta_with_session<D: std::borrow::Borrow<ObjectDatabase>>(
+    read: &mut ReadSession<D>,
+    hash: HashKind,
+    base: Option<Oid>,
+    current: Oid,
+    base_emitted: bool,
+    full_snapshot: bool,
+    recent_trees: &mut [Option<(Oid, Arc<Object>)>; 2],
+) -> Result<(TreeDelta, usize), Error> {
+    let mut delta = TreeDelta::default();
+    let mut pending = vec![(Vec::new(), [base, Some(current)])];
+    let mut path_bytes = [0usize; 2];
+    let mut leaves = [0usize; 2];
+    let mut work = 0usize;
+    while let Some((dir, trees)) = pending.pop() {
+        // An emitted parent has already checked the paths and tree kinds
+        // inherited unchanged by the child. Imported marks alone do not
+        // establish that those trees were checked by this exporter.
+        if !full_snapshot && base_emitted && trees[0] == trees[1] {
+            continue;
+        }
+        let obj0 = match trees[0] {
+            Some(id) => Some(read_tree_cached(read, id, recent_trees)?),
+            None => None,
+        };
+        let obj1 = match trees[1] {
+            Some(id) => Some(read_tree_cached(read, id, recent_trees)?),
+            None => None,
+        };
+        let rows0 = match &obj0 {
+            Some(o) => {
+                let rows = decode_tree(&o.data, hash)?;
+                work = work.saturating_add(1 + rows.len());
+                if rows.is_empty() && !dir.is_empty() {
+                    return Err(Error::UnsupportedCapability(
+                        "fast-export of nested empty trees",
+                    ));
+                }
+                rows
+            }
+            None => Vec::new(),
+        };
+        let rows1 = match &obj1 {
+            Some(o) => {
+                let rows = decode_tree(&o.data, hash)?;
+                work = work.saturating_add(1 + rows.len());
+                if rows.is_empty() && !dir.is_empty() {
+                    return Err(Error::UnsupportedCapability(
+                        "fast-export of nested empty trees",
+                    ));
+                }
+                rows
+            }
+            None => Vec::new(),
+        };
+
+        // Zero-allocation two-pointer merge over two Git-sorted trees.
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut charge_side = |side: usize, row: &tree::TreeEntry<'_>| -> Result<(), Error> {
+            let len = dir.len() + row.name.len();
+            let is_dir = row.mode == TreeMode::Tree;
+            path_bytes[side] = path_bytes[side].saturating_add(len + 1);
+            leaves[side] += usize::from(!is_dir);
+            if len > MAX_PATH
+                || path_bytes[side] > MAX_TREE_PATH_BYTES
+                || leaves[side] > MAX_OBJECTS
+            {
+                return Err(invalid("fast-export tree path budget"));
+            }
+            Ok(())
+        };
+        let mut sub_pushes: Vec<(Vec<u8>, [Option<Oid>; 2])> = Vec::new();
+        while i < rows0.len() || j < rows1.len() {
+            let ord = match (rows0.get(i), rows1.get(j)) {
+                (Some(a), Some(b)) => tree::compare(a, b),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => break,
+            };
+            match ord {
+                Ordering::Equal => {
+                    let a = &rows0[i];
+                    let b = &rows1[j];
+                    i += 1;
+                    j += 1;
+                    charge_side(0, a)?;
+                    charge_side(1, b)?;
+                    let is_dir = a.mode == TreeMode::Tree;
+                    if !full_snapshot && base_emitted && a.mode == b.mode && a.oid == b.oid {
+                        continue;
+                    }
+                    let mut path = Vec::with_capacity(dir.len() + a.name.len() + 1);
+                    path.extend_from_slice(&dir);
+                    path.extend_from_slice(a.name);
+                    if !native_component_ok(a.name) {
+                        return Err(Error::InvalidPath(path));
+                    }
+                    if is_dir {
+                        path.push(b'/');
+                        sub_pushes.push((path, [Some(a.oid), Some(b.oid)]));
+                    } else if a.mode != b.mode || a.oid != b.oid || full_snapshot {
+                        delta
+                            .changed
+                            .push((path, (tree_mode_bits(b.mode), b.oid)));
+                    }
+                }
+                Ordering::Less => {
+                    let a = &rows0[i];
+                    i += 1;
+                    charge_side(0, a)?;
+                    let mut path = Vec::with_capacity(dir.len() + a.name.len() + 1);
+                    path.extend_from_slice(&dir);
+                    path.extend_from_slice(a.name);
+                    if !native_component_ok(a.name) {
+                        return Err(Error::InvalidPath(path));
+                    }
+                    if a.mode == TreeMode::Tree {
+                        path.push(b'/');
+                        sub_pushes.push((path, [Some(a.oid), None]));
+                    } else {
+                        delta.removed.push(path);
+                    }
+                }
+                Ordering::Greater => {
+                    let b = &rows1[j];
+                    j += 1;
+                    charge_side(1, b)?;
+                    let mut path = Vec::with_capacity(dir.len() + b.name.len() + 1);
+                    path.extend_from_slice(&dir);
+                    path.extend_from_slice(b.name);
+                    if !native_component_ok(b.name) {
+                        return Err(Error::InvalidPath(path));
+                    }
+                    if b.mode == TreeMode::Tree {
+                        path.push(b'/');
+                        sub_pushes.push((path, [None, Some(b.oid)]));
+                    } else {
+                        delta
+                            .changed
+                            .push((path, (tree_mode_bits(b.mode), b.oid)));
+                    }
+                }
+            }
+        }
+        for item in sub_pushes.into_iter().rev() {
+            pending.push(item);
+        }
+    }
+    Ok((delta, work))
 }
 
 fn tag_target(hash: HashKind, bytes: &[u8]) -> Result<Oid, Error> {
@@ -955,20 +1627,25 @@ mod tests {
             }
             let db = repo.inner.local_object_database()?;
             let options = ExportOptions::default();
+            let mut read = ReadSession::new(&db);
+            read.expect_long_walk();
             let mut exporter = Exporter {
                 hash: repo.object_hash(),
-                read: ReadSession::new(&db),
+                read,
                 options: &options,
                 anonymous: None,
                 marks: Marks::new(),
-                imported: BTreeMap::new(),
-                emitted: BTreeMap::new(),
+                imported: HashMap::with_hasher(FastBuildHasher),
+                emitted: HashMap::with_hasher(FastBuildHasher),
+                commit_trees: HashMap::with_hasher(FastBuildHasher),
                 snapshots: Snapshots::default(),
                 last_mark: 0,
-                omitted: BTreeSet::new(),
-                tags: BTreeMap::new(),
+                omitted: HashSet::with_hasher(FastBuildHasher),
+                tags: HashMap::with_hasher(FastBuildHasher),
                 single_tip: None,
                 stream_started: false,
+                workers: None,
+                recent_trees: [None, None],
                 work: 0,
             };
             let mut stream = Vec::new();

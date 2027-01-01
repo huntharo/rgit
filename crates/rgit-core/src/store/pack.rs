@@ -568,6 +568,8 @@ pub(super) struct Index {
     crc: usize,
     offsets: Vec<u64>,
     by_offset: Vec<u32>,
+    sorted_offsets: Vec<u64>,
+    row_to_order: Vec<u32>,
     pack_hash: Oid,
 }
 
@@ -910,12 +912,13 @@ impl PackPositions {
     const SHIFT: u32 = 12;
 
     pub(super) fn new(index: &Index) -> Self {
-        let pages = index.by_offset.last().map_or(0, |&row| {
-            (index.offsets[row as usize] >> Self::SHIFT) as usize + 1
-        });
+        let pages = index
+            .sorted_offsets
+            .last()
+            .map_or(0, |&off| (off >> Self::SHIFT) as usize + 1);
         let mut first = Vec::with_capacity(pages + 1);
-        for (pos, &row) in index.by_offset.iter().enumerate() {
-            let page = (index.offsets[row as usize] >> Self::SHIFT) as usize;
+        for (pos, &off) in index.sorted_offsets.iter().enumerate() {
+            let page = (off >> Self::SHIFT) as usize;
             if page >= first.len() {
                 first.resize(page + 1, pos as u32);
             }
@@ -935,10 +938,11 @@ impl PackPositions {
         let Some(&end) = self.first.get(page + 1) else {
             return Err(invalid);
         };
-        let start = self.first[page];
-        (start..end)
-            .find(|&pos| index.offsets[index.by_offset[pos as usize] as usize] == offset)
-            .map(|pos| pos as usize)
+        let start = self.first[page] as usize;
+        index.sorted_offsets[start..end as usize]
+            .iter()
+            .position(|&off| off == offset)
+            .map(|rel| start + rel)
             .ok_or(invalid)
     }
 }
@@ -1097,6 +1101,12 @@ impl Index {
         {
             return Err(Error::Malformed("pack index offsets"));
         }
+        let mut sorted_offsets = Vec::with_capacity(count);
+        let mut row_to_order = vec![0u32; count];
+        for (order_idx, &row) in by_offset.iter().enumerate() {
+            sorted_offsets.push(offsets[row as usize]);
+            row_to_order[row as usize] = order_idx as u32;
+        }
         let pack_hash = Oid::from_bytes(kind, &body[trailer..])?;
         Ok(Self {
             kind,
@@ -1105,6 +1115,8 @@ impl Index {
             crc,
             offsets,
             by_offset,
+            sorted_offsets,
+            row_to_order,
             pack_hash,
         })
     }
@@ -1131,21 +1143,17 @@ impl Index {
 
     #[inline]
     pub(super) fn offset_at_order(&self, order: usize) -> u64 {
-        self.offsets[self.by_offset[order] as usize]
+        self.sorted_offsets[order]
     }
 
     #[inline]
     pub(super) fn offset_at_order_end(&self, order: usize, data_end: u64) -> u64 {
-        self.by_offset
-            .get(order + 1)
-            .map_or(data_end, |&row| self.offsets[row as usize])
+        self.sorted_offsets.get(order + 1).copied().unwrap_or(data_end)
     }
 
     #[inline]
     pub(super) fn order_of_offset(&self, offset: u64) -> Option<usize> {
-        self.by_offset
-            .binary_search_by_key(&offset, |&row| self.offsets[row as usize])
-            .ok()
+        self.sorted_offsets.binary_search(&offset).ok()
     }
 
     pub(super) fn offsets(&self) -> impl Iterator<Item = u64> + '_ {
@@ -1159,8 +1167,9 @@ impl Index {
     }
 
     /// The physical position of the record named by OID-table row `row`.
+    #[inline]
     pub(super) fn order_of_row(&self, row: usize) -> Option<usize> {
-        self.order_of_offset(*self.offsets.get(row)?)
+        self.row_to_order.get(row).map(|&o| o as usize)
     }
 
     /// The OID-table row naming `oid`, if this pack stores it.
@@ -1210,9 +1219,11 @@ impl Index {
     }
 
     pub(super) fn find(&self, oid: Oid) -> Result<Option<Entry>, Error> {
-        self.find_offset(oid)?
-            .map(|offset| self.at(offset))
-            .transpose()
+        let Some(row) = self.row_of(oid)? else {
+            return Ok(None);
+        };
+        let order = self.row_to_order[row] as usize;
+        self.entry_at(order).map(Some)
     }
 
     pub(super) fn with_prefix<'a>(
@@ -1227,8 +1238,8 @@ impl Index {
         #[cfg(test)]
         OFFSET_SEARCHES.set(OFFSET_SEARCHES.get() + 1);
         let order = self
-            .by_offset
-            .binary_search_by_key(&offset, |&row| self.offsets[row as usize])
+            .sorted_offsets
+            .binary_search(&offset)
             .map_err(|_| Error::Malformed("pack offset outside index"))?;
         self.entry_at(order)
     }
@@ -1251,16 +1262,13 @@ impl Index {
     pub(super) fn entry_at(&self, order: usize) -> Result<Entry, Error> {
         super::odb::bump_pack_index_row();
         let row = self.by_offset[order] as usize;
-        let offset = self.offsets[row];
+        let offset = self.sorted_offsets[order];
         let width = self.kind.byte_len();
         let oid = Oid::from_bytes(
             self.kind,
             &self.raw[self.oids.start + row * width..][..width],
         )?;
-        let end = self
-            .by_offset
-            .get(order + 1)
-            .map(|&row| self.offsets[row as usize]);
+        let end = self.sorted_offsets.get(order + 1).copied();
         let crc = word(&self.raw, self.crc + row * 4)?;
         Ok(Entry {
             position: order as u32,

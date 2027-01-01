@@ -4,10 +4,13 @@ mod export;
 mod import;
 
 pub use export::{ExportOptions, Reencode, SignedTags};
+#[doc(hidden)]
+pub use import::{FastImportWork, last_fast_import_work};
 pub use import::{ImportOptions, ImportStats, SignedCommits};
 
 use std::{
     collections::BTreeMap,
+    hash::{BuildHasher, Hasher},
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
 };
@@ -28,6 +31,101 @@ const MAX_PATH: usize = 4096;
 const MAX_TREE_PATH_BYTES: usize = 32 * 1024 * 1024;
 type Marks = BTreeMap<u32, Oid>;
 type Tree = BTreeMap<Vec<u8>, (u32, Oid)>;
+
+/// Fast deterministic hasher for already-cryptographic OID keys and u32 mark IDs.
+#[derive(Clone, Copy, Default)]
+pub(super) struct FastBuildHasher;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct OidKey(pub(super) Oid);
+
+impl std::hash::Hash for OidKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let b = self.0.as_bytes();
+        state.write_u64(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]));
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FastHasher(u64);
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        if bytes.len() >= 8 {
+            let v = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(K);
+            return;
+        }
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+#[inline]
+pub(super) fn write_u64_ascii(out: &mut impl Write, value: u64) -> io::Result<()> {
+    let mut buf = [0u8; 20];
+    let mut n = value;
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.write_all(&buf[i..])
+}
+
+#[inline]
+pub(super) fn write_u32_octal(out: &mut impl Write, value: u32) -> io::Result<()> {
+    let mut buf = [0u8; 11];
+    let mut n = value;
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n & 7) as u8;
+        n >>= 3;
+        if n == 0 {
+            break;
+        }
+    }
+    out.write_all(&buf[i..])
+}
 
 fn signature_start(message: &[u8]) -> Option<usize> {
     let mut offset = 0;
@@ -119,9 +217,14 @@ fn data(input: &mut impl BufRead, field: &[u8]) -> Result<Vec<u8>, Error> {
         if size > MAX_DATA {
             return Err(invalid("fast-import data exceeds object size limit"));
         }
-        input.by_ref().take(size as u64).read_to_end(&mut result)?;
-        if result.len() != size {
-            return Err(invalid("truncated fast-import data"));
+        result.resize(size, 0);
+        let mut read_total = 0;
+        while read_total < size {
+            let n = input.read(&mut result[read_total..])?;
+            if n == 0 {
+                return Err(invalid("truncated fast-import data"));
+            }
+            read_total += n;
         }
     }
     if input.fill_buf()?.first() == Some(&b'\n') {
