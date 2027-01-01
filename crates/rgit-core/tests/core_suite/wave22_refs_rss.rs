@@ -660,3 +660,86 @@ fn files_ref_update_failpoint_leaves_no_head_lock_or_ref_change() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn for_each_ref_empty_candidates_with_commit_or_points_at_filters_dual_hash() -> Result {
+    let format = Format::parse("%(refname) %(objectname)")?;
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let (c1, _) = init_seeded_repo(root, hash, backend)?;
+            let c1_hex = c1.to_string();
+            let repo = Repository::discover_scripting(root)?;
+
+            let patterns = [b"refs/none".to_vec()];
+            let c1_ref = BStr::new(c1_hex.as_bytes());
+            let c1_slice: &[&BStr] = &[c1_ref];
+
+            for (label, merged, no_merged, contains, no_contains, points_at) in [
+                ("merged", c1_slice, &[][..], &[][..], &[][..], &[][..]),
+                ("no-merged", &[][..], c1_slice, &[][..], &[][..], &[][..]),
+                ("contains", &[][..], &[][..], c1_slice, &[][..], &[][..]),
+                ("no-contains", &[][..], &[][..], &[][..], c1_slice, &[][..]),
+                ("points-at", &[][..], &[][..], &[][..], &[][..], c1_slice),
+            ] {
+                let rows = repo.ref_rows(&RefQuery {
+                    source: RefSource::All,
+                    patterns: &patterns,
+                    include_root: false,
+                    exclude: &[],
+                    start_after: None,
+                    quote: None,
+                    merged,
+                    no_merged,
+                    contains,
+                    no_contains,
+                    points_at,
+                    ignore_case: false,
+                    sort: &[],
+                    count: None,
+                    format: &format,
+                    config_directory: None,
+                    config_overrides: &[],
+                })?;
+                assert!(
+                    rows.is_empty(),
+                    "{hash}/{backend}/{label} expected empty rows"
+                );
+            }
+
+            // Invalid filter revisions must still fail even when no ref matches the pattern.
+            let missing_ref = BStr::new(b"refs/heads/does-not-exist");
+            let missing: &[&BStr] = &[missing_ref];
+            for (label, merged, points_at) in [
+                ("bad-merged", missing, &[][..]),
+                ("bad-points-at", &[][..], missing),
+            ] {
+                assert!(
+                    repo.ref_rows(&RefQuery {
+                        source: RefSource::All,
+                        patterns: &patterns,
+                        include_root: false,
+                        exclude: &[],
+                        start_after: None,
+                        quote: None,
+                        merged,
+                        no_merged: &[],
+                        contains: &[],
+                        no_contains: &[],
+                        points_at,
+                        ignore_case: false,
+                        sort: &[],
+                        count: None,
+                        format: &format,
+                        config_directory: None,
+                        config_overrides: &[],
+                    })
+                    .is_err(),
+                    "{hash}/{backend}/{label} should reject unresolved filter target"
+                );
+            }
+        }
+    }
+    Ok(())
+}

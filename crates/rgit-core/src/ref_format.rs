@@ -1511,7 +1511,8 @@ impl Repository {
             Vec::new()
         };
         let mut candidates = self.ref_candidates(query, references)?;
-        let need_open_objects = needs_objects && !candidates.is_empty();
+        let need_open_objects =
+            needs_objects && (!candidates.is_empty() || !query.points_at.is_empty() || filtering);
         let no_table_replacements = if need_open_objects {
             refs.no_table_replacements()?
         } else {
