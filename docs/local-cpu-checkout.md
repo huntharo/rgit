@@ -15,14 +15,13 @@ RUST_TEST_THREADS=4 RAYON_NUM_THREADS=4 TOKIO_WORKER_THREADS=4`).
 ## When to check out
 
 Reserve CPUs before any local `cargo build`, `cargo check`, `cargo clippy`,
-`cargo test`, `cargo mutants`, `cargo about generate`, or benchmark run, and
-whenever the operator asks you to reserve capacity.
+`cargo test`, `cargo mutants`, `scripts/license_tools.py`, or benchmark run, and
+whenever the operator asks you to reserve capacity. Either license check can
+build a tool on first use.
 
 Lightweight inspection (`git`, `gh`, `rg`, `cargo fmt --check`,
 `cargo metadata`, `python3 scripts/check-policy.py`, `loccount`, reading or
-editing docs) needs no checkout. `cargo deny --locked check` averages ~1 core
-but still embeds Rayon and ignores `CARGO_BUILD_JOBS`, so always pass
-`RAYON_NUM_THREADS=$N` (for example `N=4`).
+editing docs) needs no checkout.
 
 Run `resource_checkout_discover` on the host running the work. On a counted
 resource, cap your request at the discovered `sharing.capacity` and set Cargo's
@@ -33,7 +32,7 @@ above 33% of logical CPUs and for all benchmarks.
 
 Direct `cargo` invocations do not read PwrAgent grant files automatically. You
 must pass the granted CPU count `N` in the command environment. Outside CI,
-`scripts/run-ci-shard.py` automatically defaults unset `CARGO_BUILD_JOBS`,
+`scripts/run-ci-shard.py` and `scripts/license_tools.py` default unset `CARGO_BUILD_JOBS`,
 `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, and `TOKIO_WORKER_THREADS` from
 `PWRAGENT_CPU_BUDGET` or active `<pwragentRoot>/runtime/machine-cpu-budgets/*.json`
 (falling back to `4` CPUs capped at host logical CPUs while preserving explicit
@@ -42,9 +41,9 @@ overrides).
 - **Focused tests and targeted checks (default for PR/feature branches): `4` CPUs**
   (`min(4, capacity)`). Covers single-crate or filtered test runs,
   `cargo clippy --workspace --all-targets --locked -- -D warnings` on a warm
-  target directory, `cargo about generate`, and `cargo deny --locked check`
-  (for example `cargo test --locked -p rgit-cli --test cli_suite diff::` and
-  `RUST_MIN_STACK=2097152 cargo test -p rgit-cli --bin rgit --locked`). Never
+  target directory, and both pinned license tools. Examples include
+  `cargo test --locked -p rgit-cli --test cli_suite diff::` and
+  `RUST_MIN_STACK=2097152 cargo test -p rgit-cli --bin rgit --locked`. Never
   inflate a sequence of focused commands into a heavy checkout; keep the budget
   at `4` CPUs and run them sequentially. Let GitHub Actions CI run the full
   cross-OS `cargo test --workspace --locked` matrix on every PR rather than
@@ -60,12 +59,12 @@ overrides).
   - *Why `min(8, max(1, capacity - 2))` instead of 12–16 on an 18-core M5 Max:*
     uncontested M5 Max (6 Super + 12 Perf cores) measurements show cold
     `cargo check` averages only 7.0 busy cores even at 18 jobs (12 → 18 jobs
-    saves only 1.2s / 5% while spiking peak RSS +19% and sys time +14%);
-    `cargo-about` (Rayon 1.12, ignores `CARGO_BUILD_JOBS`) regresses in wall
-    time past 12 threads (14.7s → 15.0s at 18 threads, burning ~162 CPU-s and
-    488 MB RSS), while capping to 8 → 4 threads cuts total CPU by 10.5%–16.6%
-    and peak RSS by 33%–55%; and `cargo-deny` averages ~1 core (2 threads ties
-    uncapped 1.05s wall time with 16% lower CPU time). Capping heavy runs at 8
+    saves only 1.2s / 5% while spiking peak RSS +19% and sys time +14%).
+    Before the scanner update, `cargo-about` took longer past 12 threads
+    (14.7s → 15.0s at 18 threads, burning ~162 CPU-s and 488 MB RSS).
+    Capping it to 8 → 4 threads cut total CPU by 10.5%–16.6% and peak RSS
+    by 33%–55%. In those measurements `cargo-deny` averaged ~1 core (2 threads
+    tied uncapped 1.05s wall time with 16% lower CPU time). Capping heavy runs at 8
     CPUs lets two heavy threads (or one heavy + two focused threads) coexist on
     an 18-core host (~36% faster aggregate throughput) with 2 spare cores left
     for linkers, test subprocesses, and the OS.
@@ -86,12 +85,14 @@ RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
     RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
     cargo test --locked -p rgit-cli --test cli_suite diff::
 
-# Dependency / license checks (cargo-deny and cargo-about embed Rayon and ignore CARGO_BUILD_JOBS; N=4)
+# Audit dependencies and regenerate notices after a dependency change (N=4).
 N=4
-CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
-    cargo deny --locked check
-CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
-    cargo about generate --locked --fail licenses/about.hbs > THIRD_PARTY_LICENSES
+RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
+    RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
+    python3 scripts/license_tools.py deny
+RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
+    RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
+    python3 scripts/license_tools.py update-notices
 
 # Full workspace clippy / test / failpoints (N=8 on an 18-CPU shared host)
 N=8
@@ -151,10 +152,10 @@ for differential and concurrency checks.
 
 ## Automatic budget enforcement in repo scripts
 
-Outside CI (`CI` unset, `"0"`, or `"false"`), `scripts/run-ci-shard.py`
-resolves the local CPU budget and populates any unset or blank variable among
-`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, and
-`TOKIO_WORKER_THREADS` for every `cargo` process it spawns:
+Outside CI (`CI` unset, `"0"`, or `"false"`), `scripts/run-ci-shard.py` and
+`scripts/license_tools.py` populate unset or blank values of `CARGO_BUILD_JOBS`,
+`RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, and `TOKIO_WORKER_THREADS`. They use the
+first applicable CPU budget below.
 
 1. Explicit positive integer `PWRAGENT_CPU_BUDGET`.
 2. Active PwrAgent grant in `<pwragentRoot>/runtime/machine-cpu-budgets/*.json`
@@ -165,7 +166,8 @@ resolves the local CPU budget and populates any unset or blank variable among
 3. Local fallback of **`4` CPUs** (capped at host logical CPUs).
 
 Explicit caller overrides for any of the four environment variables are always
-preserved, and CI runs are left uncapped.
+preserved. In CI the shard runner leaves parallelism uncapped. The license
+tools default to four CPUs or the host count if smaller.
 
 ## Reserving capacity
 

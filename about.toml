@@ -1,4 +1,4 @@
-# Generate THIRD_PARTY_LICENSES with cargo about generate licenses/about.hbs.
+# Generate THIRD_PARTY_LICENSES with python3 scripts/license_tools.py update-notices.
 # Keep these license choices in sync with deny.toml.
 accepted = [
     "0BSD",
