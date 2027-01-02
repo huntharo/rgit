@@ -888,6 +888,37 @@ pub(crate) fn revision_count(
     Ok(args.len())
 }
 
+pub(crate) fn run_rev_list_with_repo(
+    repo: &Repository,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    args: &crate::history_cli::RevList,
+) -> Result<u8> {
+    if args.inputs.iter().any(|arg| arg == b"--alternate-refs")
+        && let Some(paths) = rgit_core::environment::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+    {
+        let repo =
+            Repository::discover_history(directory)?.with_read_alternates(directory, &paths)?;
+        return rev_list(
+            &repo,
+            directory,
+            overrides,
+            out,
+            args,
+            args.filters()?.as_ref(),
+        );
+    }
+    rev_list(
+        repo,
+        directory,
+        overrides,
+        out,
+        args,
+        args.filters()?.as_ref(),
+    )
+}
+
 fn rev_list(
     repo: &Repository,
     directory: &Path,
@@ -1191,6 +1222,55 @@ fn rev_list(
     }
     if scope.missing_only {
         return write_missing(out, &result, walk);
+    }
+    if !display.timestamp
+        && !traversal.left_right
+        && !cherry_mark
+        && pretty.is_none()
+        && !presentation.show_parents
+        && !presentation.oneline
+        && !presentation.abbrev_commit
+        && !filter_args.bisect_all
+        && !filter_args.bisect_vars
+        && !filter_args.filter_print_omitted
+        && result.objects.is_empty()
+        && result.edges.is_empty()
+        && result.boundary.is_empty()
+        && result.missing.is_empty()
+    {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let hex_len = repo.object_hash().byte_len() * 2;
+        let row_len = hex_len + end.len();
+        let mut buf = Vec::with_capacity(
+            result
+                .commits
+                .len()
+                .saturating_mul(row_len)
+                .min(CHUNK_BYTES),
+        );
+        let mut hex = [0u8; 64];
+        for entry in &result.commits {
+            if buf.len() + row_len > CHUNK_BYTES && !buf.is_empty() {
+                out.write_all(&buf)?;
+                buf.clear();
+            }
+            for (pair, &byte) in hex
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(entry.id.as_bytes())
+            {
+                pair[0] = HEX[usize::from(byte >> 4)];
+                pair[1] = HEX[usize::from(byte & 0x0f)];
+            }
+            buf.extend_from_slice(&hex[..hex_len]);
+            buf.extend_from_slice(end);
+        }
+        if !buf.is_empty() {
+            out.write_all(&buf)?;
+        }
+        return Ok(0);
     }
     for edge in &result.edges {
         writeln!(out, "-{edge}")?;

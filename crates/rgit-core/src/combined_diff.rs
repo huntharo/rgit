@@ -464,9 +464,143 @@ fn history_pair(
 
 type PendingTriplet = (usize, Vec<u8>, [Option<crate::ObjectId>; 3]);
 
-/// Compare one directory triplet `[left, right, result]` already loaded into
-/// memory, emitting leaf combined rows and any differing subdirectory triplets
-/// that still need inspection.
+/// Validate a raw Git tree payload once upon insertion into the tree cache
+/// (canonical framing + strict ascending Git tree order) without copying OIDs,
+/// so repeated 3-way scans over the same tree never re-verify framing or order.
+fn validate_tree_once(data: &[u8], hash: crate::store::HashKind) -> Result<(), crate::Error> {
+    let width = hash.byte_len();
+    let mut slice = data;
+    let mut prev: Option<(&[u8], bool)> = None;
+    while !slice.is_empty() {
+        let (is_dir, after_space) = if slice.len() > 5 && slice[5] == b' ' {
+            if &slice[..5] == b"40000" {
+                (true, &slice[6..])
+            } else {
+                let mode = crate::inspection::read_tree_mode(&slice[..5])?;
+                (mode == rgit_kernel::tree::TreeMode::Tree, &slice[6..])
+            }
+        } else if slice.len() > 6 && slice[6] == b' ' {
+            match &slice[..6] {
+                b"100644" | b"100755" | b"120000" | b"160000" => (false, &slice[7..]),
+                other => {
+                    let mode = crate::inspection::read_tree_mode(other)?;
+                    (mode == rgit_kernel::tree::TreeMode::Tree, &slice[7..])
+                }
+            }
+        } else {
+            let Some(space) = bstr::ByteSlice::find_byte(slice, b' ') else {
+                return Err(
+                    crate::store::Error::from(rgit_kernel::KernelError::InvalidTreeMode).into(),
+                );
+            };
+            let mode = crate::inspection::read_tree_mode(&slice[..space])?;
+            (
+                mode == rgit_kernel::tree::TreeMode::Tree,
+                &slice[space + 1..],
+            )
+        };
+        let Some(nul) = bstr::ByteSlice::find_byte(after_space, 0) else {
+            return Err(crate::store::Error::from(rgit_kernel::KernelError::InvalidPath).into());
+        };
+        let name = &after_space[..nul];
+        rgit_kernel::path::validate_component(name).map_err(crate::store::Error::from)?;
+        let oid_end = nul + 1 + width;
+        if oid_end > after_space.len() {
+            return Err(crate::store::Error::from(rgit_kernel::KernelError::Truncated).into());
+        }
+        if let Some((prev_name, prev_dir)) = prev {
+            let shared = prev_name.len().min(name.len());
+            let ord = match prev_name[..shared].cmp(&name[..shared]) {
+                std::cmp::Ordering::Equal => {
+                    let na = prev_name.get(shared).copied().or(prev_dir.then_some(b'/'));
+                    let nb = name.get(shared).copied().or(is_dir.then_some(b'/'));
+                    na.cmp(&nb)
+                }
+                other => other,
+            };
+            if !ord.is_lt() {
+                return Err(crate::inspection::store_corrupt("Unsorted tree entries"));
+            }
+        }
+        prev = Some((name, is_dir));
+        slice = &after_space[oid_end..];
+    }
+    Ok(())
+}
+
+/// Fast byte-for-byte common prefix length across three slices, comparing
+/// 8-byte words before trailing bytes.
+#[inline]
+fn common_prefix_3(a: &[u8], b: &[u8], c: &[u8]) -> usize {
+    let limit = a.len().min(b.len()).min(c.len());
+    let mut i = 0usize;
+    while i + 8 <= limit {
+        let wa = u64::from_ne_bytes([
+            a[i],
+            a[i + 1],
+            a[i + 2],
+            a[i + 3],
+            a[i + 4],
+            a[i + 5],
+            a[i + 6],
+            a[i + 7],
+        ]);
+        let wb = u64::from_ne_bytes([
+            b[i],
+            b[i + 1],
+            b[i + 2],
+            b[i + 3],
+            b[i + 4],
+            b[i + 5],
+            b[i + 6],
+            b[i + 7],
+        ]);
+        let wc = u64::from_ne_bytes([
+            c[i],
+            c[i + 1],
+            c[i + 2],
+            c[i + 3],
+            c[i + 4],
+            c[i + 5],
+            c[i + 6],
+            c[i + 7],
+        ]);
+        if wa != wb || wa != wc {
+            break;
+        }
+        i += 8;
+    }
+    while i < limit && a[i] == b[i] && a[i] == c[i] {
+        i += 1;
+    }
+    i
+}
+
+#[derive(Clone, Copy)]
+struct FastEntry<'a> {
+    mode: rgit_kernel::tree::TreeMode,
+    name: &'a [u8],
+    oid: &'a [u8],
+}
+
+#[inline]
+fn compare_fast(a: &FastEntry<'_>, b: &FastEntry<'_>) -> std::cmp::Ordering {
+    let a_dir = a.mode == rgit_kernel::tree::TreeMode::Tree;
+    let b_dir = b.mode == rgit_kernel::tree::TreeMode::Tree;
+    let shared = a.name.len().min(b.name.len());
+    match a.name[..shared].cmp(&b.name[..shared]) {
+        std::cmp::Ordering::Equal => {
+            let na = a.name.get(shared).copied().or(a_dir.then_some(b'/'));
+            let nb = b.name.get(shared).copied().or(b_dir.then_some(b'/'));
+            na.cmp(&nb)
+        }
+        other => other,
+    }
+}
+
+/// Compare one validated directory triplet `[left, right, result]` already
+/// loaded into memory, emitting leaf combined rows and any differing
+/// subdirectory triplets that still need inspection.
 fn step_three_way_triplet(
     merge_idx: usize,
     prefix: &[u8],
@@ -476,37 +610,118 @@ fn step_three_way_triplet(
     rows_out: &mut Vec<CombinedRow>,
     next_pending: &mut Vec<PendingTriplet>,
 ) -> Result<(), crate::Error> {
-    use crate::inspection::{tree_mode_bits, validate_path};
-    use rgit_kernel::tree::{TreeEntry, TreeMode, compare, parse_entry};
+    use crate::inspection::tree_mode_bits;
+    use rgit_kernel::tree::TreeMode;
 
-    fn step<'a>(
+    let width = hash.byte_len();
+
+    #[inline]
+    fn fast_step<'a>(
         slice: &mut &'a [u8],
-        prev: &mut Option<TreeEntry<'a>>,
+        width: usize,
         budget: &mut usize,
-        hash: crate::store::HashKind,
-    ) -> Result<Option<TreeEntry<'a>>, crate::Error> {
-        if slice.is_empty() {
+    ) -> Result<Option<FastEntry<'a>>, crate::Error> {
+        let s = *slice;
+        if s.is_empty() {
             return Ok(None);
         }
-        let (entry, rest) = parse_entry(slice, hash).map_err(crate::store::Error::from)?;
-        *slice = rest;
-        if prev.is_some_and(|p| !compare(&p, &entry).is_lt()) {
-            return Err(crate::inspection::store_corrupt("Unsorted tree entries"));
+        let (mode, after_space) = if s.len() > 5 && s[5] == b' ' {
+            let mode = if &s[..5] == b"40000" {
+                TreeMode::Tree
+            } else {
+                crate::inspection::read_tree_mode(&s[..5])?
+            };
+            (mode, &s[6..])
+        } else if s.len() > 6 && s[6] == b' ' {
+            let mode = match &s[..6] {
+                b"100644" => TreeMode::File,
+                b"100755" => TreeMode::Executable,
+                b"120000" => TreeMode::Symlink,
+                b"160000" => TreeMode::Gitlink,
+                other => crate::inspection::read_tree_mode(other)?,
+            };
+            (mode, &s[7..])
+        } else {
+            let Some(space) = bstr::ByteSlice::find_byte(s, b' ') else {
+                return Err(crate::inspection::store_corrupt("Malformed tree entry"));
+            };
+            let mode = crate::inspection::read_tree_mode(&s[..space])?;
+            (mode, &s[space + 1..])
+        };
+        let Some(nul) = bstr::ByteSlice::find_byte(after_space, 0) else {
+            return Err(crate::inspection::store_corrupt("Malformed tree entry"));
+        };
+        let oid_start = nul + 1;
+        let oid_end = oid_start + width;
+        if oid_end > after_space.len() {
+            return Err(crate::inspection::store_corrupt("Truncated tree entry"));
         }
-        *prev = Some(entry);
+        *slice = &after_space[oid_end..];
         *budget = budget.checked_sub(1).ok_or(crate::Error::GraphLimit {
             resource: "history tree entries",
             limit: 16_000_000,
         })?;
-        Ok(Some(entry))
+        Ok(Some(FastEntry {
+            mode,
+            name: &after_space[..nul],
+            oid: &after_space[oid_start..oid_end],
+        }))
+    }
+
+    #[inline]
+    fn skip_identical_prefix(
+        iters: &mut [&[u8]; 3],
+        width: usize,
+        budget: &mut usize,
+    ) -> Result<(), crate::Error> {
+        let common = common_prefix_3(iters[0], iters[1], iters[2]);
+        if common < width + 8 {
+            return Ok(());
+        }
+        let s = iters[0];
+        let mut p = 0usize;
+        let mut skipped = 0usize;
+        while p < common {
+            let rest = &s[p..];
+            let mode_end = if rest.len() > 5 && rest[5] == b' ' {
+                6
+            } else if rest.len() > 6 && rest[6] == b' ' {
+                7
+            } else if let Some(sp) = bstr::ByteSlice::find_byte(rest, b' ') {
+                sp + 1
+            } else {
+                break;
+            };
+            let Some(nul) = bstr::ByteSlice::find_byte(&rest[mode_end..], 0) else {
+                break;
+            };
+            let entry_len = mode_end + nul + 1 + width;
+            if p + entry_len > common {
+                break;
+            }
+            p += entry_len;
+            skipped += 1;
+        }
+        if p > 0 {
+            let charge = skipped.saturating_mul(3);
+            *budget = budget.checked_sub(charge).ok_or(crate::Error::GraphLimit {
+                resource: "history tree entries",
+                limit: 16_000_000,
+            })?;
+            iters[0] = &iters[0][p..];
+            iters[1] = &iters[1][p..];
+            iters[2] = &iters[2][p..];
+        }
+        Ok(())
     }
 
     let mut iters = slices;
-    let mut prev: [Option<TreeEntry<'_>>; 3] = [None, None, None];
-    let mut heads: [Option<TreeEntry<'_>>; 3] = [None, None, None];
-    for i in 0..3 {
-        heads[i] = step(&mut iters[i], &mut prev[i], budget, hash)?;
-    }
+    skip_identical_prefix(&mut iters, width, budget)?;
+    let mut heads: [Option<FastEntry<'_>>; 3] = [
+        fast_step(&mut iters[0], width, budget)?,
+        fast_step(&mut iters[1], width, budget)?,
+        fast_step(&mut iters[2], width, budget)?,
+    ];
     loop {
         // Fast path for the overwhelmingly common case: all three trees are
         // aligned on the same entry and result matches at least one parent.
@@ -517,12 +732,18 @@ fn step_three_way_triplet(
             && h1.mode == h2.mode
             && (h0.oid == h2.oid || h1.oid == h2.oid)
         {
-            heads[0] = step(&mut iters[0], &mut prev[0], budget, hash)?;
-            heads[1] = step(&mut iters[1], &mut prev[1], budget, hash)?;
-            heads[2] = step(&mut iters[2], &mut prev[2], budget, hash)?;
+            skip_identical_prefix(&mut iters, width, budget)?;
+            heads[0] = fast_step(&mut iters[0], width, budget)?;
+            heads[1] = fast_step(&mut iters[1], width, budget)?;
+            heads[2] = fast_step(&mut iters[2], width, budget)?;
             continue;
         }
-        let Some(first) = heads.iter().flatten().min_by(|a, b| compare(a, b)).copied() else {
+        let Some(first) = heads
+            .iter()
+            .flatten()
+            .min_by(|a, b| compare_fast(a, b))
+            .copied()
+        else {
             break;
         };
         let mut row = [None; 3];
@@ -531,8 +752,10 @@ fn step_three_way_triplet(
                 && head.name == first.name
                 && (head.mode == TreeMode::Tree) == (first.mode == TreeMode::Tree)
             {
-                row[i] = Some((crate::ObjectId::from(head.oid), head.mode));
-                heads[i] = step(&mut iters[i], &mut prev[i], budget, hash)?;
+                let oid =
+                    crate::store::Oid::from_bytes(hash, head.oid).map_err(crate::Error::from)?;
+                row[i] = Some((crate::ObjectId::from(oid), head.mode));
+                heads[i] = fast_step(&mut iters[i], width, budget)?;
             }
         }
         if row[..2].contains(&row[2]) {
@@ -541,7 +764,7 @@ fn step_three_way_triplet(
         let mut path = Vec::with_capacity(prefix.len() + first.name.len() + 1);
         path.extend_from_slice(prefix);
         path.extend_from_slice(first.name);
-        validate_path(&path)?;
+        crate::inspection::validate_path(&path)?;
         if first.mode == TreeMode::Tree {
             path.push(b'/');
             next_pending.push((merge_idx, path, row.map(|slot| slot.map(|(id, _)| id))));
@@ -583,12 +806,22 @@ fn intersect_pair(
             continue;
         }
         let d0 = ids[0].map(|id| walk.read_tree(id)).transpose()?;
+        if let Some(d) = &d0 {
+            validate_tree_once(d, hash)?;
+        }
         let d1 = if ids[1] == ids[0] {
             d0.clone()
         } else {
-            ids[1].map(|id| walk.read_tree(id)).transpose()?
+            let d = ids[1].map(|id| walk.read_tree(id)).transpose()?;
+            if let Some(bytes) = &d {
+                validate_tree_once(bytes, hash)?;
+            }
+            d
         };
         let d2 = ids[2].map(|id| walk.read_tree(id)).transpose()?;
+        if let Some(d) = &d2 {
+            validate_tree_once(d, hash)?;
+        }
         let slices: [&[u8]; 3] = [
             d0.as_deref().map_or(&[], Vec::as_slice),
             d1.as_deref().map_or(&[], Vec::as_slice),
@@ -641,62 +874,6 @@ impl SharedTrees {
 
     const LOCAL_MAX_BYTES: usize = 8 * 1024 * 1024;
     const MAX_CACHEABLE_BYTES: usize = 2 * 1024 * 1024;
-
-    fn get(
-        &self,
-        id: crate::ObjectId,
-        local: &mut crate::inspection::IdMap<std::sync::Arc<Vec<u8>>>,
-        local_bytes: &mut usize,
-        reader: &mut crate::inspection::InspectionObjects,
-    ) -> Result<std::sync::Arc<Vec<u8>>, crate::Error> {
-        if let Some(hit) = local.get(&id) {
-            return Ok(std::sync::Arc::clone(hit));
-        }
-        if let Ok(guard) = self.cache.read()
-            && let Some(hit) = guard.0.get(&id)
-        {
-            let arc = std::sync::Arc::clone(hit);
-            let len = arc.len();
-            if len <= Self::MAX_CACHEABLE_BYTES {
-                if local.len() >= 4096 || local_bytes.saturating_add(len) > Self::LOCAL_MAX_BYTES {
-                    local.clear();
-                    *local_bytes = 0;
-                }
-                if local.insert(id, std::sync::Arc::clone(&arc)).is_none() {
-                    *local_bytes = local_bytes.saturating_add(len);
-                }
-            }
-            return Ok(arc);
-        }
-        let (kind, data) = reader.read(id)?;
-        if kind != crate::ObjectKind::Tree {
-            return Err(crate::Error::UnexpectedKind {
-                expected: crate::ObjectKind::Tree,
-                actual: kind,
-            });
-        }
-        let arc = std::sync::Arc::new(data);
-        let len = arc.len();
-        if len <= Self::MAX_CACHEABLE_BYTES {
-            if local.len() >= 4096 || local_bytes.saturating_add(len) > Self::LOCAL_MAX_BYTES {
-                local.clear();
-                *local_bytes = 0;
-            }
-            if local.insert(id, std::sync::Arc::clone(&arc)).is_none() {
-                *local_bytes = local_bytes.saturating_add(len);
-            }
-            if let Ok(mut guard) = self.cache.write() {
-                if guard.1.saturating_add(len) > Self::MAX_BYTES {
-                    guard.0.clear();
-                    guard.1 = 0;
-                }
-                if guard.0.insert(id, std::sync::Arc::clone(&arc)).is_none() {
-                    guard.1 = guard.1.saturating_add(len);
-                }
-            }
-        }
-        Ok(arc)
-    }
 }
 
 #[cfg(unix)]
@@ -708,58 +885,194 @@ fn run_triplet_chunk(
 ) -> Result<Vec<(usize, Vec<CombinedRow>)>, crate::Error> {
     let mut local: crate::inspection::IdMap<std::sync::Arc<Vec<u8>>> = Default::default();
     let mut local_bytes = 0usize;
-    let mut results = Vec::with_capacity(chunk.len());
-    let mut pending: Vec<PendingTriplet> = Vec::new();
-    for &(merge_idx, [left, right, result]) in chunk {
-        pending.clear();
-        pending.push((
-            merge_idx,
-            Vec::new(),
-            [Some(left), Some(right), Some(result)],
-        ));
-        let mut budget = 16_000_000usize;
-        let mut out = Vec::new();
-        while let Some((_, prefix, ids)) = pending.pop() {
-            if ids[..2].contains(&ids[2]) {
-                continue;
-            }
-            let d0 = match ids[0] {
-                Some(id) if !id.is_empty_tree() => {
-                    Some(shared.get(id, &mut local, &mut local_bytes, reader)?)
-                }
-                _ => None,
-            };
-            let d1 = if ids[1] == ids[0] {
-                d0.clone()
-            } else {
-                match ids[1] {
-                    Some(id) if !id.is_empty_tree() => {
-                        Some(shared.get(id, &mut local, &mut local_bytes, reader)?)
+    let mut outs: Vec<Vec<CombinedRow>> = (0..chunk.len()).map(|_| Vec::new()).collect();
+    let mut budgets: Vec<usize> = vec![16_000_000; chunk.len()];
+    let mut pending: Vec<PendingTriplet> = chunk
+        .iter()
+        .enumerate()
+        .map(|(local_idx, &(_, [l, r, res]))| {
+            (local_idx, Vec::new(), [Some(l), Some(r), Some(res)])
+        })
+        .collect();
+    let mut missing_trees = Vec::new();
+    let mut seen_trees = crate::history_filter::IdSet::default();
+    const LEVEL_BATCH: usize = 512;
+    const MAX_BATCH_TREE_BYTES: usize = 16 * 1024 * 1024;
+    while !pending.is_empty() {
+        let mut next_pending: Vec<PendingTriplet> = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < pending.len() {
+            let window_end = (cursor + LEVEL_BATCH).min(pending.len());
+            let mut batch_end = cursor + 1;
+            if window_end > batch_end {
+                let mut probe_seen = crate::history_filter::IdSet::default();
+                let mut probe_ids = Vec::new();
+                for (_, _, ids) in &pending[cursor..window_end] {
+                    for id in ids.iter().flatten() {
+                        if !id.is_empty_tree() && !local.contains_key(id) && probe_seen.insert(*id)
+                        {
+                            probe_ids.push(*id);
+                        }
                     }
-                    _ => None,
                 }
-            };
-            let d2 = match ids[2] {
-                Some(id) if !id.is_empty_tree() => {
-                    Some(shared.get(id, &mut local, &mut local_bytes, reader)?)
+                let mut uncached_sizes: crate::inspection::IdMap<usize> = Default::default();
+                if !probe_ids.is_empty() {
+                    if let Ok(guard) = shared.cache.read() {
+                        probe_ids.retain(|id| {
+                            if let Some(hit) = guard.0.get(id) {
+                                uncached_sizes.insert(*id, hit.len());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    if !probe_ids.is_empty() {
+                        let headers = reader.batch_headers_optional(&probe_ids)?;
+                        for (id, hdr) in probe_ids.into_iter().zip(headers) {
+                            let sz = hdr
+                                .map(|(_, s)| usize::try_from(s).unwrap_or(usize::MAX))
+                                .unwrap_or(0);
+                            uncached_sizes.insert(id, sz);
+                        }
+                    }
                 }
-                _ => None,
-            };
-            let slices: [&[u8]; 3] = [
-                d0.as_deref().map_or(&[], Vec::as_slice),
-                d1.as_deref().map_or(&[], Vec::as_slice),
-                d2.as_deref().map_or(&[], Vec::as_slice),
-            ];
-            step_three_way_triplet(
-                merge_idx,
-                &prefix,
-                slices,
-                hash,
-                &mut budget,
-                &mut out,
-                &mut pending,
-            )?;
+                let mut counted = crate::history_filter::IdSet::default();
+                let mut batch_bytes = 0usize;
+                for (offset, (_, _, ids)) in pending[cursor..window_end].iter().enumerate() {
+                    let mut delta = 0usize;
+                    for id in ids.iter().flatten() {
+                        if !id.is_empty_tree() && counted.insert(*id) {
+                            let sz = local
+                                .get(id)
+                                .map(|arc| arc.len())
+                                .or_else(|| uncached_sizes.get(id).copied())
+                                .unwrap_or(0);
+                            delta = delta.saturating_add(sz);
+                        }
+                    }
+                    if offset > 0 && batch_bytes.saturating_add(delta) > MAX_BATCH_TREE_BYTES {
+                        break;
+                    }
+                    batch_bytes = batch_bytes.saturating_add(delta);
+                    batch_end = cursor + offset + 1;
+                }
+            }
+            let batch = &pending[cursor..batch_end];
+            cursor = batch_end;
+            missing_trees.clear();
+            seen_trees.clear();
+            let mut batch_trees: crate::inspection::IdMap<std::sync::Arc<Vec<u8>>> =
+                Default::default();
+            for (_, _, ids) in batch {
+                for id in ids.iter().flatten() {
+                    if id.is_empty_tree() || !seen_trees.insert(*id) {
+                        continue;
+                    }
+                    if let Some(hit) = local.get(id) {
+                        batch_trees.insert(*id, std::sync::Arc::clone(hit));
+                    } else if let Ok(guard) = shared.cache.read()
+                        && let Some(hit) = guard.0.get(id)
+                    {
+                        let arc = std::sync::Arc::clone(hit);
+                        let len = arc.len();
+                        if len <= SharedTrees::MAX_CACHEABLE_BYTES {
+                            if local.len() >= 4096
+                                || local_bytes.saturating_add(len) > SharedTrees::LOCAL_MAX_BYTES
+                            {
+                                local.clear();
+                                local_bytes = 0;
+                            }
+                            if local.insert(*id, std::sync::Arc::clone(&arc)).is_none() {
+                                local_bytes = local_bytes.saturating_add(len);
+                            }
+                        }
+                        batch_trees.insert(*id, arc);
+                    } else {
+                        missing_trees.push(*id);
+                    }
+                }
+            }
+            if !missing_trees.is_empty() {
+                let mut fetched: Vec<(crate::ObjectId, std::sync::Arc<Vec<u8>>)> =
+                    Vec::with_capacity(missing_trees.len());
+                reader.batch_read_exact::<crate::Error>(&missing_trees, |_, id, obj| {
+                    let Some((kind, data)) = obj else {
+                        return Err(crate::Error::MissingObject(id));
+                    };
+                    if kind != crate::ObjectKind::Tree {
+                        return Err(crate::Error::UnexpectedKind {
+                            expected: crate::ObjectKind::Tree,
+                            actual: kind,
+                        });
+                    }
+                    validate_tree_once(&data, hash)?;
+                    let arc = std::sync::Arc::new(data);
+                    let len = arc.len();
+                    if len <= SharedTrees::MAX_CACHEABLE_BYTES {
+                        if local.len() >= 4096
+                            || local_bytes.saturating_add(len) > SharedTrees::LOCAL_MAX_BYTES
+                        {
+                            local.clear();
+                            local_bytes = 0;
+                        }
+                        if local.insert(id, std::sync::Arc::clone(&arc)).is_none() {
+                            local_bytes = local_bytes.saturating_add(len);
+                        }
+                        fetched.push((id, std::sync::Arc::clone(&arc)));
+                    }
+                    batch_trees.insert(id, arc);
+                    Ok(())
+                })?;
+                reader.set_delta_cache_limit(32 * 1024 * 1024);
+                if !fetched.is_empty()
+                    && let Ok(mut guard) = shared.cache.write()
+                {
+                    for (id, arc) in fetched {
+                        let len = arc.len();
+                        if guard.1.saturating_add(len) > SharedTrees::MAX_BYTES {
+                            guard.0.clear();
+                            guard.1 = 0;
+                        }
+                        if guard.0.insert(id, arc).is_none() {
+                            guard.1 = guard.1.saturating_add(len);
+                        }
+                    }
+                }
+            }
+            for (local_idx, prefix, ids) in batch {
+                if ids[..2].contains(&ids[2]) {
+                    continue;
+                }
+                let slices: [&[u8]; 3] = [
+                    ids[0]
+                        .filter(|id| !id.is_empty_tree())
+                        .and_then(|id| batch_trees.get(&id))
+                        .map_or(&[], |v| v.as_slice()),
+                    ids[1]
+                        .filter(|id| !id.is_empty_tree())
+                        .and_then(|id| batch_trees.get(&id))
+                        .map_or(&[], |v| v.as_slice()),
+                    ids[2]
+                        .filter(|id| !id.is_empty_tree())
+                        .and_then(|id| batch_trees.get(&id))
+                        .map_or(&[], |v| v.as_slice()),
+                ];
+                step_three_way_triplet(
+                    *local_idx,
+                    prefix,
+                    slices,
+                    hash,
+                    &mut budgets[*local_idx],
+                    &mut outs[*local_idx],
+                    &mut next_pending,
+                )?;
+            }
         }
+        pending = next_pending;
+    }
+    let mut results = Vec::with_capacity(chunk.len());
+    for (&(merge_idx, _), mut out) in chunk.iter().zip(outs) {
         if out.len() > 1 {
             out.sort_unstable_by(|a, b| a.path().cmp(b.path()));
         }
@@ -847,9 +1160,13 @@ impl<'a> CombinedHistory<'a> {
             Some(walk) => walk,
             None => self
                 .walk
-                .insert(Box::new(crate::history_filter::TreeChanges::new(repo)?)),
+                .insert(Box::new(crate::history_filter::TreeChanges::new_bounded(
+                    repo,
+                )?)),
         };
-        walk.objects.expect_long_walk();
+        if entries.len() >= 1024 {
+            walk.objects.expect_long_walk();
+        }
         #[cfg(unix)]
         walk.objects.set_delta_cache_limit(32 * 1024 * 1024);
 
@@ -935,10 +1252,16 @@ impl<'a> CombinedHistory<'a> {
         let workers = 1usize;
 
         #[cfg(unix)]
-        if entries.len() >= 8 && workers >= 2 {
-            walk.objects
-                .prepare_parallel_reads(entries.len().saturating_mul(16).max(2048));
+        if triplets.len() >= 16 && workers >= 2 {
+            // Only call `prepare_parallel_reads` (which switches to 256 KiB pack
+            // windows) for very large merge batches; smaller batches keep 16 KiB
+            // scattered pack windows to avoid 256 KiB mmap/munmap churn.
+            if triplets.len() >= 1024 {
+                walk.objects
+                    .prepare_parallel_reads(triplets.len().saturating_mul(4));
+            }
             let shared = SharedTrees::from_cache(&mut self.tree_cache, &mut self.tree_cache_bytes);
+            let common = repo.common_anchor().ok();
             let io = crate::fsx::current_io_scope();
             let chunk_len = triplets.len().div_ceil(workers);
             let chunks: Vec<&[(usize, [crate::ObjectId; 3])]> =
@@ -949,7 +1272,12 @@ impl<'a> CombinedHistory<'a> {
                 let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
                 let first_chunk = chunks[0];
                 for chunk in &chunks[1..] {
-                    let Some(mut reader) = walk.objects.history_reader() else {
+                    let reader = walk.objects.history_reader().or_else(|| {
+                        common
+                            .as_ref()
+                            .and_then(|c| crate::inspection::InspectionObjects::new(repo, c).ok())
+                    });
+                    let Some(mut reader) = reader else {
                         break;
                     };
                     reader.set_delta_cache_limit(32 * 1024 * 1024);
@@ -1009,11 +1337,62 @@ impl<'a> CombinedHistory<'a> {
             .collect();
         let mut missing_trees = Vec::new();
         let mut seen_trees = crate::history_filter::IdSet::default();
-        const LEVEL_BATCH: usize = 32;
+        const LEVEL_BATCH: usize = 512;
+        const MAX_BATCH_TREE_BYTES: usize = 16 * 1024 * 1024;
         const MAX_CACHEABLE_SERIAL: usize = 2 * 1024 * 1024;
         while !pending.is_empty() {
             let mut next_pending: Vec<PendingTriplet> = Vec::new();
-            for chunk in pending.chunks(LEVEL_BATCH) {
+            let mut cursor = 0usize;
+            while cursor < pending.len() {
+                let window_end = (cursor + LEVEL_BATCH).min(pending.len());
+                let mut batch_end = cursor + 1;
+                if window_end > batch_end {
+                    let mut probe_seen = crate::history_filter::IdSet::default();
+                    let mut probe_ids = Vec::new();
+                    for (_, _, ids) in &pending[cursor..window_end] {
+                        for id in ids.iter().flatten() {
+                            if !id.is_empty_tree()
+                                && !self.tree_cache.contains_key(id)
+                                && probe_seen.insert(*id)
+                            {
+                                probe_ids.push(*id);
+                            }
+                        }
+                    }
+                    let mut uncached_sizes: crate::inspection::IdMap<usize> = Default::default();
+                    if !probe_ids.is_empty() {
+                        let headers = walk.objects.batch_headers_optional(&probe_ids)?;
+                        for (id, hdr) in probe_ids.into_iter().zip(headers) {
+                            let sz = hdr
+                                .map(|(_, s)| usize::try_from(s).unwrap_or(usize::MAX))
+                                .unwrap_or(0);
+                            uncached_sizes.insert(id, sz);
+                        }
+                    }
+                    let mut counted = crate::history_filter::IdSet::default();
+                    let mut batch_bytes = 0usize;
+                    for (offset, (_, _, ids)) in pending[cursor..window_end].iter().enumerate() {
+                        let mut delta = 0usize;
+                        for id in ids.iter().flatten() {
+                            if !id.is_empty_tree() && counted.insert(*id) {
+                                let sz = self
+                                    .tree_cache
+                                    .get(id)
+                                    .map(|arc| arc.len())
+                                    .or_else(|| uncached_sizes.get(id).copied())
+                                    .unwrap_or(0);
+                                delta = delta.saturating_add(sz);
+                            }
+                        }
+                        if offset > 0 && batch_bytes.saturating_add(delta) > MAX_BATCH_TREE_BYTES {
+                            break;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(delta);
+                        batch_end = cursor + offset + 1;
+                    }
+                }
+                let chunk = &pending[cursor..batch_end];
+                cursor = batch_end;
                 missing_trees.clear();
                 seen_trees.clear();
                 let mut chunk_trees: crate::inspection::IdMap<std::sync::Arc<Vec<u8>>> =
@@ -1044,6 +1423,7 @@ impl<'a> CombinedHistory<'a> {
                                     actual: kind,
                                 });
                             }
+                            validate_tree_once(&data, hash)?;
                             let len = data.len();
                             let arc = std::sync::Arc::new(data);
                             chunk_trees.insert(id, std::sync::Arc::clone(&arc));
@@ -1329,11 +1709,40 @@ impl crate::Repository {
             ));
         }
         let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
-        let mut walk = crate::history_filter::TreeChanges::new(self)?;
+        let mut walk = crate::history_filter::TreeChanges::new_bounded(self)?;
+        let hash = self.object_hash();
+        let resolve_id = |walk: &mut crate::history_filter::TreeChanges,
+                          rev: &crate::BStr|
+         -> Result<crate::ObjectId, crate::Error> {
+            if let Ok(id) = crate::ObjectId::from_hex(rev.as_ref())
+                && id.kind() == hash
+            {
+                return Ok(id);
+            }
+            walk.objects.resolve_revision(self, rev)
+        };
+        let result_id = resolve_id(&mut walk, result)?;
+        let mut parent_ids = Vec::with_capacity(parents.len());
+        for parent in parents {
+            parent_ids.push(resolve_id(&mut walk, parent)?);
+        }
+        if parent_ids.len() == 2 && paths.is_empty() {
+            let result_tree = walk.objects.tree_id(result_id, hash)?;
+            let left_tree = walk.objects.tree_id(parent_ids[0], hash)?;
+            let right_tree = walk.objects.tree_id(parent_ids[1], hash)?;
+            let rows = intersect_pair(&mut walk, [left_tree, right_tree, result_tree])?;
+            let needs_rename_fallback = renames.is_some()
+                && rows
+                    .iter()
+                    .any(|row| row.result.is_none() || row.parents.iter().any(Option::is_none));
+            if !needs_rename_fallback {
+                return Ok(rows);
+            }
+        }
         self.intersect_trees(
             &mut walk,
-            self.resolve(result)?,
-            parents.iter().map(|p| self.resolve(p)),
+            result_id,
+            parent_ids.into_iter().map(Ok),
             &specs,
             renames,
             maximum,
@@ -1468,14 +1877,6 @@ impl crate::Repository {
             diff_plumbing::TreeDiffOptions,
             log_show::{CommitDiff, HistoryDiff},
         };
-        let id = entry.id.to_string();
-        let result = BStr::new(id.as_bytes());
-        let ids: Vec<_> = entry
-            .display_parents
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        let parents: Vec<_> = ids.iter().map(|s| BStr::new(s.as_bytes())).collect();
         let style = selection.style;
         let options = TreeDiffOptions {
             recursive: true,
@@ -1487,30 +1888,110 @@ impl crate::Repository {
         };
         let mut diff = CommitDiff::default();
         if matches!(style, HistoryDiff::Stat | HistoryDiff::StatPatch) {
-            let first = parents
+            let id = entry.id.to_string();
+            let result = BStr::new(id.as_bytes());
+            let first_id = entry
+                .display_parents
                 .first()
-                .ok_or(crate::Error::UnsupportedCapability("missing merge parent"))?;
+                .ok_or(crate::Error::UnsupportedCapability("missing merge parent"))?
+                .to_string();
+            let first = BStr::new(first_id.as_bytes());
             diff.stats = self.combined_first_parent_stats(first, result, &options)?;
         }
-        if matches!(style, HistoryDiff::NameOnly | HistoryDiff::NameStatus) {
-            let rows = self.combined_rows_with_options(result, &parents, &options)?;
-            diff.combined = Some(
-                rows.iter()
-                    .map(|row| (row.path().to_vec(), row.statuses().collect()))
-                    .collect(),
-            );
-        }
-        if matches!(style, HistoryDiff::Patch | HistoryDiff::StatPatch) {
-            let rows = self.combined_rows_with_options(result, &parents, &options)?;
-            diff.combined = Some(Vec::new());
-            diff.patch = self.combined_patch(
-                &rows,
-                true,
-                &crate::diff_options::ContentDiff {
+        let needs_rows = matches!(
+            style,
+            HistoryDiff::NameOnly
+                | HistoryDiff::NameStatus
+                | HistoryDiff::Patch
+                | HistoryDiff::StatPatch
+        );
+        if needs_rows {
+            let fast_eligible = !options.similarity.active()
+                && !options.filter.is_some_and(|filter| filter.all_or_none())
+                && (2..=32).contains(&entry.display_parents.len());
+            let (rows, mut warm_walk) = if fast_eligible {
+                let mut similarity = options.similarity;
+                similarity.configure_limit(self)?;
+                let maximum = similarity
+                    .rename_limit
+                    .unwrap_or(crate::rename::DEFAULT_DIFF_LIMIT);
+                let specs =
+                    crate::pathspec::Pathspecs::with_attributes(&self.inner, options.paths)?;
+                let mut walk = crate::history_filter::TreeChanges::new_bounded(self)?;
+                let hash = self.object_hash();
+                let mut rows = if entry.display_parents.len() == 2 && options.paths.is_empty() {
+                    let result_tree = crate::log_show::Commit::parse(&entry.data, hash)?.tree;
+                    let left_tree = walk.objects.tree_id(entry.display_parents[0], hash)?;
+                    let right_tree = walk.objects.tree_id(entry.display_parents[1], hash)?;
+                    let fast = intersect_pair(&mut walk, [left_tree, right_tree, result_tree])?;
+                    let needs_rename_fallback = options.renames.is_some()
+                        && fast.iter().any(|row| {
+                            row.result.is_none() || row.parents.iter().any(Option::is_none)
+                        });
+                    if needs_rename_fallback {
+                        similarity.combined_comparisons(|| {
+                            self.intersect_trees(
+                                &mut walk,
+                                entry.id,
+                                entry.display_parents.iter().copied().map(Ok),
+                                &specs,
+                                options.renames,
+                                maximum,
+                            )
+                        })?
+                    } else {
+                        fast
+                    }
+                } else {
+                    similarity.combined_comparisons(|| {
+                        self.intersect_trees(
+                            &mut walk,
+                            entry.id,
+                            entry.display_parents.iter().copied().map(Ok),
+                            &specs,
+                            options.renames,
+                            maximum,
+                        )
+                    })?
+                };
+                if let Some(filter) = options.filter {
+                    rows.retain(|row| row.statuses().all(|status| filter.matches(status)));
+                }
+                (rows, Some(walk))
+            } else {
+                let id = entry.id.to_string();
+                let result = BStr::new(id.as_bytes());
+                let ids: Vec<_> = entry
+                    .display_parents
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                let parents: Vec<_> = ids.iter().map(|s| BStr::new(s.as_bytes())).collect();
+                (
+                    self.combined_rows_with_options(result, &parents, &options)?,
+                    None,
+                )
+            };
+            if matches!(style, HistoryDiff::NameOnly | HistoryDiff::NameStatus) {
+                diff.combined = Some(
+                    rows.iter()
+                        .map(|row| (row.path().to_vec(), row.statuses().collect()))
+                        .collect(),
+                );
+            }
+            if matches!(style, HistoryDiff::Patch | HistoryDiff::StatPatch) {
+                diff.combined = Some(Vec::new());
+                let content = crate::diff_options::ContentDiff {
                     abbreviation: Some(abbreviation.unwrap_or(7)),
                     ..Default::default()
-                },
-            )?;
+                };
+                diff.patch = match warm_walk.as_mut() {
+                    Some(walk) => {
+                        self.combined_patch_with_objects(&mut walk.objects, &rows, true, &content)?
+                    }
+                    None => self.combined_patch(&rows, true, &content)?,
+                };
+            }
         }
         Ok(diff)
     }
@@ -1538,6 +2019,20 @@ impl crate::Repository {
         dense: bool,
         content: &crate::diff_options::ContentDiff,
     ) -> Result<Vec<u8>, crate::Error> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut objects = crate::inspection::InspectionObjects::new(self, &self.common_anchor()?)?;
+        self.combined_patch_with_objects(&mut objects, rows, dense, content)
+    }
+
+    fn combined_patch_with_objects(
+        &self,
+        objects: &mut crate::inspection::InspectionObjects,
+        rows: &[CombinedRow],
+        dense: bool,
+        content: &crate::diff_options::ContentDiff,
+    ) -> Result<Vec<u8>, crate::Error> {
         use std::io::Write;
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -1546,7 +2041,6 @@ impl crate::Repository {
             .indent_heuristic
             .or(self.config_bool("diff.indentheuristic")?)
             .unwrap_or(true);
-        let mut objects = crate::inspection::InspectionObjects::new(self, &self.common_anchor()?)?;
         let algorithm = content
             .algorithm
             .or_else(|| {
@@ -1554,11 +2048,15 @@ impl crate::Repository {
                     .and_then(|name| DiffAlgorithm::parse(name).ok())
             })
             .unwrap_or_default();
-        let mut abbreviations = self.abbreviations(if content.auto_abbrev {
-            None
-        } else {
-            Some(content.abbreviation.unwrap_or(usize::MAX))
-        })?;
+        let expected_abbrevs = rows.len().saturating_mul(3).max(1);
+        let mut abbreviations = self.abbreviations_for(
+            if content.auto_abbrev {
+                None
+            } else {
+                Some(content.abbreviation.unwrap_or(usize::MAX))
+            },
+            Some(expected_abbrevs),
+        )?;
         let null = crate::ObjectId::null(self.object_hash());
         let mut attributes = crate::diff_options::heading::Headings::new(
             self,
@@ -1588,12 +2086,12 @@ impl crate::Repository {
             let mut data = Vec::with_capacity(sides.len());
             for side in sides {
                 data.push(match side {
-                    Some(entry) => crate::diff::diff_blob(&mut objects, entry)?.data,
+                    Some(entry) => crate::diff::diff_blob(objects, entry)?.data,
                     None => Vec::new(),
                 });
             }
             let result_data = match current {
-                Some(entry) => crate::diff::diff_blob(&mut objects, entry)?.data,
+                Some(entry) => crate::diff::diff_blob(objects, entry)?.data,
                 None => Vec::new(),
             };
             let binary = attributes.for_path(path)?.binary.unwrap_or_else(|| {

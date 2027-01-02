@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     fmt,
-    io::{self, Read, Write},
+    io::{self, Cursor, Read, Write},
     net::{SocketAddr, TcpStream},
     sync::{
         Arc, OnceLock, Weak,
@@ -562,6 +562,41 @@ pub(super) struct Http<'a> {
     tried_helper: bool,
     pending_helper: bool,
     protocol: Option<&'static str>,
+    cached_v2_upload_ad: Option<CachedV2Discovery>,
+}
+
+struct CachedV2Discovery {
+    base: String,
+    protocol: Option<&'static str>,
+    authorization: Option<header::HeaderValue>,
+    body: Vec<u8>,
+}
+
+enum HttpBodyReader {
+    Live(Box<dyn Read + Send>),
+    Cached(Cursor<Vec<u8>>),
+    Chained(io::Chain<Cursor<Vec<u8>>, Box<dyn Read + Send>>),
+}
+
+impl Read for HttpBodyReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Live(reader) => reader.read(buf),
+            Self::Cached(cursor) => cursor.read(buf),
+            Self::Chained(chain) => chain.read(buf),
+        }
+    }
+}
+
+/// Cap on cached Smart HTTP v2 capability advertisements (typical response is ~200 B).
+const MAX_CACHED_V2_ADVERTISEMENT: usize = 64 * 1024;
+
+fn is_v2_upload_advertisement(body: &[u8]) -> bool {
+    const SERVICE: &[u8] = b"001e# service=git-upload-pack\n0000";
+    let Some(rest) = body.strip_prefix(SERVICE) else {
+        return false;
+    };
+    rest.starts_with(b"000eversion 2\n") || rest.starts_with(b"000dversion 2")
 }
 
 impl<'a> Http<'a> {
@@ -615,6 +650,7 @@ impl<'a> Http<'a> {
             tried_helper: false,
             pending_helper: false,
             protocol: Some("version=2"),
+            cached_v2_upload_ad: None,
         })
     }
 
@@ -655,6 +691,7 @@ impl<'a> Http<'a> {
         let extra = extra_headers(&http_uri(base.as_bytes())?, &self.extra_settings)?;
         self.extra = extra;
         self.base = base;
+        self.cached_v2_upload_ad = None;
         Ok(target)
     }
 
@@ -663,6 +700,16 @@ impl<'a> Http<'a> {
         service: Service,
         request: Option<&[u8]>,
     ) -> Result<impl Read + use<>, Error> {
+        self.options.cancellation.check()?;
+        if matches!(service, Service::Upload)
+            && request.is_none()
+            && let Some(cached) = &self.cached_v2_upload_ad
+            && cached.base == self.base
+            && cached.protocol == self.protocol
+            && cached.authorization == self.authorization
+        {
+            return Ok(HttpBodyReader::Cached(Cursor::new(cached.body.clone())));
+        }
         let service_name = service.name();
         let advertisement = format!("/info/refs?service={service_name}");
         let path = if request.is_some() {
@@ -713,6 +760,7 @@ impl<'a> Http<'a> {
                 use super::CredentialOperation;
                 if self.tried_helper {
                     if self.authorization.take().is_some() {
+                        self.cached_v2_upload_ad = None;
                         exchange.notify(runner, CredentialOperation::Erase)?;
                         self.pending_helper = false;
                     }
@@ -731,6 +779,7 @@ impl<'a> Http<'a> {
                             ))
                             .map_err(|_| Error::Protocol("invalid credential authorization"))?,
                         );
+                        self.cached_v2_upload_ad = None;
                         self.pending_helper = true;
                         continue;
                     }
@@ -770,7 +819,30 @@ impl<'a> Http<'a> {
                 exchange.notify(runner, super::CredentialOperation::Store)?;
                 self.pending_helper = false;
             }
-            return Ok(response.into_body().into_reader());
+            let mut reader = response.into_body().into_reader();
+            if matches!(service, Service::Upload)
+                && request.is_none()
+                && self.protocol == Some("version=2")
+            {
+                let mut buffered = Vec::new();
+                let mut probe = (&mut reader).take((MAX_CACHED_V2_ADVERTISEMENT + 1) as u64);
+                probe.read_to_end(&mut buffered)?;
+                if buffered.len() <= MAX_CACHED_V2_ADVERTISEMENT {
+                    if is_v2_upload_advertisement(&buffered) {
+                        self.cached_v2_upload_ad = Some(CachedV2Discovery {
+                            base: self.base.clone(),
+                            protocol: self.protocol,
+                            authorization: self.authorization.clone(),
+                            body: buffered.clone(),
+                        });
+                    }
+                    return Ok(HttpBodyReader::Cached(Cursor::new(buffered)));
+                }
+                return Ok(HttpBodyReader::Chained(
+                    Cursor::new(buffered).chain(Box::new(reader)),
+                ));
+            }
+            return Ok(HttpBodyReader::Live(Box::new(reader)));
         }
     }
 }
@@ -1104,8 +1176,21 @@ fn try_connect_single(
     if config.no_delay() {
         stream.set_nodelay(true)?;
     }
+    arm_tcp_quickack(&stream);
     let _ = apply_tcp_congestion(&stream, congestion);
     Ok(stream)
+}
+
+#[inline]
+fn arm_tcp_quickack(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = rustix::net::sockopt::set_tcp_quickack(stream, true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+    }
 }
 
 struct CongestionTcpTransport {
@@ -1243,6 +1328,7 @@ impl HttpTransport for CongestionTcpTransport {
         );
         let amount = normalize_would_block(result)
             .map_err(|error| map_timeout_err(error, timeout.reason))?;
+        arm_tcp_quickack(&self.stream);
         self.buffers.input_appended(amount);
         Ok(amount > 0)
     }

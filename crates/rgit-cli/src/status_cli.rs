@@ -322,7 +322,8 @@ pub(crate) fn run_selected(
     let display_prefix = if relative { prefix.as_slice() } else { b"" };
     match format {
         Format::Long => {
-            let context = repo.long_status_context(show_stash)?;
+            let resolved_head = report.branch.as_ref().map(|b| (b.name.is_some(), b.id));
+            let context = repo.long_status_context_with_head(show_stash, resolved_head)?;
             let hints = !no_advice && config_bool("advice.statushints").unwrap_or(true);
             Long {
                 report: &report,

@@ -60,12 +60,28 @@ impl Repository {
     /// Collect the operation, detached-HEAD and stash facts that the long
     /// status format reports.
     pub fn long_status_context(&self, stash: bool) -> Result<LongStatusContext, Error> {
+        self.long_status_context_with_head(stash, None)
+    }
+
+    /// Like [`Self::long_status_context`], reusing an already-resolved HEAD
+    /// branch/commit from [`StatusReport::branch`] to avoid re-reading `HEAD`
+    /// and its branch reference.
+    pub fn long_status_context_with_head(
+        &self,
+        stash: bool,
+        resolved_head: Option<(bool, Option<ObjectId>)>,
+    ) -> Result<LongStatusContext, Error> {
         let git = self.git_dir_anchor()?;
-        let (head_name, head_id) = self.inner.head_reference()?;
-        let head_id = head_id.map(ObjectId::from);
+        let (on_branch, head_id) = match resolved_head {
+            Some(pair) => pair,
+            None => {
+                let (head_name, head_id) = self.inner.head_reference()?;
+                (head_name.is_some(), head_id.map(ObjectId::from))
+            }
+        };
         let mut context = LongStatusContext::default();
         let mut abbreviations = None;
-        if head_name.is_none() {
+        if !on_branch {
             context.detached_from = self.detached_from(head_id, &mut abbreviations)?;
         }
         let exists = |name: &[u8]| -> Result<bool, Error> { Ok(git.lstat(name)?.is_some()) };
@@ -91,18 +107,23 @@ impl Repository {
         } else {
             None
         };
-        context.operation = if self.pseudo_ref(&git, b"MERGE_HEAD")?.is_some() {
+        let mut reftable_checked = false;
+        let mut reftable_stack = None;
+        let mut pseudo_ref = |name: &[u8]| -> Result<Option<Option<ObjectId>>, Error> {
+            self.pseudo_ref_cached(&git, name, &mut reftable_checked, &mut reftable_stack)
+        };
+        context.operation = if pseudo_ref(b"MERGE_HEAD")?.is_some() {
             context.merge_rebase = rebase.filter(|progress| progress.interactive);
             Some(Operation::Merge)
         } else if let Some(am) = am {
             Some(am)
         } else if let Some(rebase) = rebase {
             Some(Operation::Rebase(rebase))
-        } else if let Some(id) = self.pseudo_ref(&git, b"CHERRY_PICK_HEAD")? {
+        } else if let Some(id) = pseudo_ref(b"CHERRY_PICK_HEAD")? {
             Some(Operation::CherryPick(
                 self.marker_commit(id, &mut abbreviations)?,
             ))
-        } else if let Some(id) = self.pseudo_ref(&git, b"REVERT_HEAD")? {
+        } else if let Some(id) = pseudo_ref(b"REVERT_HEAD")? {
             Some(Operation::Revert(
                 self.marker_commit(id, &mut abbreviations)?,
             ))
@@ -154,11 +175,21 @@ impl Repository {
     /// A sequencer pseudo-ref: a file in the git directory, or (as C Git
     /// writes them) a record in the reftable stack. The outer option says
     /// whether it exists; the inner one holds a parsed object ID.
-    fn pseudo_ref(&self, git: &Anchor, name: &[u8]) -> Result<Option<Option<ObjectId>>, Error> {
+    fn pseudo_ref_cached(
+        &self,
+        git: &Anchor,
+        name: &[u8],
+        reftable_checked: &mut bool,
+        reftable_stack: &mut Option<crate::reftable::Stack>,
+    ) -> Result<Option<Option<ObjectId>>, Error> {
         if let Some(data) = crate::store::read_optional(git, name, LIMIT)? {
             return Ok(Some(ObjectId::from_hex(first_line(&data)).ok()));
         }
-        let Some(stack) = self.inner.transport_reftable()? else {
+        if !*reftable_checked {
+            *reftable_stack = self.inner.transport_reftable()?;
+            *reftable_checked = true;
+        }
+        let Some(stack) = reftable_stack.as_ref() else {
             return Ok(None);
         };
         let snapshot = stack

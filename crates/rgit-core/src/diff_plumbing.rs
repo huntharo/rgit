@@ -289,17 +289,236 @@ impl Repository {
         renames: Option<u8>,
         similarity: crate::SimilarityOptions,
     ) -> Result<Vec<RawDiff>, Error> {
+        #[cfg(not(target_os = "macos"))]
+        if !cached
+            && revision.is_none()
+            && !similarity.copies_harder
+            && paths.is_empty()
+            && !crate::diff::failpoint_active()
+            && self.config_bool("index.sparse")? != Some(true)
+            && matches!(self.config_bool("core.fsmonitor"), Ok(None | Some(false)))
+        {
+            let git = self.git_dir_anchor()?;
+            let common = self.common_anchor()?;
+            let hash = self.object_hash();
+            if let Some(rows) = crate::status::cache_tree::with_verified_v2_index_mtime(
+                &git,
+                hash,
+                |v2, modified| -> Result<Option<Vec<RawDiff>>, Error> {
+                    if v2.has_fsmonitor() || v2.len() < 512 {
+                        return Ok(None);
+                    }
+                    let wt = self.worktree_anchor()?;
+                    let policy = crate::status::StatPolicy::read(self, modified)?;
+                    let Some((dirty_list, saw_gitlink, parallel_batch)) =
+                        v2.parallel_stat_dirty(&wt, &policy)
+                    else {
+                        return Ok(None);
+                    };
+                    if parallel_batch {
+                        crate::status::record_parallel_stat_batch();
+                    }
+                    if dirty_list.is_empty() && !saw_gitlink {
+                        self.inspection_execution_policy()?;
+                        crate::conversion::Config::read(&self.inner)?;
+                        crate::replace::for_reads(&self.inner)?;
+                        self.config_bool("core.sparseCheckout")?;
+                        return Ok(Some(Vec::new()));
+                    }
+                    if saw_gitlink || dirty_list.len() > 256 {
+                        return Ok(None);
+                    }
+                    // Reuse the verified v2 index and parallel stat pass for
+                    // small dirty sets instead of re-reading and re-statting
+                    // the whole index on fallback.
+                    self.inspection_execution_policy()?;
+                    let mut indexed_attributes = Vec::new();
+                    let mut checked_dirs = std::collections::HashSet::<&[u8]>::new();
+                    let mut attr_buf = Vec::new();
+                    let mut push_attr = |attr_path: &[u8]| {
+                        let mut pos = v2.lower_bound(attr_path);
+                        while pos < v2.len() && v2.path(pos) == attr_path {
+                            if let Some(entry) = v2.entry(pos) {
+                                indexed_attributes.push(entry);
+                            }
+                            pos += 1;
+                        }
+                    };
+                    push_attr(b".gitattributes");
+                    for &pos in &dirty_list {
+                        let path = v2.path(pos);
+                        for (idx, &byte) in path.iter().enumerate() {
+                            if byte == b'/' && checked_dirs.insert(&path[..idx]) {
+                                attr_buf.clear();
+                                attr_buf.extend_from_slice(&path[..idx]);
+                                attr_buf.extend_from_slice(b"/.gitattributes");
+                                push_attr(&attr_buf);
+                            }
+                        }
+                    }
+                    indexed_attributes
+                        .sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+                    let mut worktree =
+                        WorktreeRead::new_lazy(self, &wt, &common, indexed_attributes)?;
+                    let pairing = renames.is_some() || similarity.active();
+                    let mut old = Vec::new();
+                    let mut target = Vec::new();
+                    let mut versions = BTreeMap::new();
+                    for pos in dirty_list {
+                        let Some(row) = v2.entry_ref(pos) else {
+                            return Ok(None);
+                        };
+                        let change = worktree.change_row(row, None)?;
+                        if change.is_none() && !row.intent_to_add {
+                            continue;
+                        }
+                        if !row.intent_to_add {
+                            old.push(row.to_index_entry());
+                        }
+                        match change {
+                            Some((_, Some(version))) => {
+                                let mut current = row.to_index_entry();
+                                current.mode = version.mode;
+                                current.id = ObjectId::null(hash);
+                                current.intent_to_add = false;
+                                target.push(current);
+                                if stats || pairing {
+                                    versions.insert(row.path.to_vec(), version);
+                                }
+                            }
+                            Some((_, None)) => {}
+                            None => target.push(row.to_index_entry()),
+                        }
+                    }
+                    let before = stage_zero(&old);
+                    let after = stage_zero(&target);
+                    let ignored = BTreeSet::new();
+                    let mut rows = compare(&before, &after, &ignored);
+                    if pairing {
+                        let mut objects = InspectionObjects::new(self, &common)?;
+                        pair_rows(
+                            &mut rows,
+                            &before,
+                            &after,
+                            renames,
+                            similarity,
+                            |entry, is_old| {
+                                if !is_old && let Some(version) = versions.get(&entry.path) {
+                                    return Ok(version.data.clone());
+                                }
+                                Ok(diff_blob(&mut objects, entry)?.data)
+                            },
+                        )?;
+                    }
+                    rows.sort_by(|a, b| a.path.cmp(&b.path));
+                    if stats {
+                        let mut objects = InspectionObjects::new(self, &common)?;
+                        collect_stats(&mut objects, &mut rows, &mut versions)?;
+                    }
+                    Ok(Some(rows))
+                },
+            )? {
+                return Ok(rows);
+            }
+        }
+        if cached
+            && !similarity.copies_harder
+            && paths.is_empty()
+            && let Some(rev) = revision
+        {
+            let git = self.git_dir_anchor()?;
+            let common = self.common_anchor()?;
+            let hash = self.object_hash();
+            if let Some(rows) = crate::status::cache_tree::with_verified_v2_index(
+                &git,
+                hash,
+                |v2| -> Result<Option<Vec<RawDiff>>, Error> {
+                    use crate::status::cache_tree::{head_view_v2, staged_against_v2};
+                    let mut objects = InspectionObjects::new(self, &common)?;
+                    if objects.has_replacements() {
+                        return Ok(None);
+                    }
+                    let root = objects.tree_id(self.resolve(rev)?, hash)?;
+                    let cache = v2.cache_tree();
+                    let head = head_view_v2(
+                        &mut objects,
+                        root,
+                        hash,
+                        v2,
+                        cache.as_ref(),
+                        crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                    )?;
+                    let staged =
+                        staged_against_v2(&head.entries, v2, head.outside_shared(v2.len()));
+                    let old = head.entries;
+                    let target: Vec<IndexEntry> = staged
+                        .iter()
+                        .filter_map(|(path, _)| v2.stage_zero(path))
+                        .collect();
+                    let before = stage_zero(&old);
+                    let after = stage_zero(&target);
+                    let ignored = BTreeSet::new();
+                    let mut rows = compare(&before, &after, &ignored);
+                    if renames.is_some() || similarity.active() {
+                        pair_rows(
+                            &mut rows,
+                            &before,
+                            &after,
+                            renames,
+                            similarity,
+                            |entry, _| Ok(diff_blob(&mut objects, entry)?.data),
+                        )?;
+                    }
+                    rows.sort_by(|a, b| a.path.cmp(&b.path));
+                    if stats {
+                        collect_stats(&mut objects, &mut rows, &mut BTreeMap::new())?;
+                    }
+                    Ok(Some(rows))
+                },
+            )?
+            .flatten()
+            {
+                return Ok(rows);
+            }
+        }
+        let mut pending = crate::store::index::PendingChecksum::default();
+        let rows = self.diff_index_with_similarity_unverified(
+            revision,
+            paths,
+            cached,
+            stats,
+            renames,
+            similarity,
+            &mut pending,
+        );
+        // A damaged index outranks whatever it led to.
+        pending.finish()?;
+        rows
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diff_index_with_similarity_unverified(
+        &self,
+        revision: Option<&BStr>,
+        paths: &[Vec<u8>],
+        cached: bool,
+        stats: bool,
+        renames: Option<u8>,
+        similarity: crate::SimilarityOptions,
+        pending: &mut crate::store::index::PendingChecksum,
+    ) -> Result<Vec<RawDiff>, Error> {
         let pairing = renames.is_some() || similarity.active();
         let specs = validate_paths(paths)?;
         let git = self.git_dir_anchor()?;
         let common = self.common_anchor()?;
         let hash = self.object_hash();
-        let (index, baseline) = self.read_index_view_with(&git, || -> Result<_, Error> {
-            let Some(rev) = revision else { return Ok(None) };
-            let mut objects = InspectionObjects::new(self, &common)?;
-            let root = objects.tree_id(self.resolve(rev)?, hash)?;
-            Ok(Some((objects, root)))
-        })?;
+        let (index, baseline) =
+            self.read_index_view_deferred(&git, pending, || -> Result<_, Error> {
+                let Some(rev) = revision else { return Ok(None) };
+                let mut objects = InspectionObjects::new(self, &common)?;
+                let root = objects.tree_id(self.resolve(rev)?, hash)?;
+                Ok(Some((objects, root)))
+            })?;
         let mut old = Vec::new();
         let mut target = Vec::new();
         let mut versions = BTreeMap::new();
@@ -418,7 +637,10 @@ impl Repository {
                 }
             }
             #[cfg(target_os = "macos")]
-            worktree.finish_apfs_cache();
+            {
+                pending.finish()?;
+                worktree.finish_apfs_cache();
+            }
         }
         let before = stage_zero(&old);
         let after = stage_zero(&target);

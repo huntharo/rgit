@@ -557,8 +557,10 @@ impl Repository {
         let _fsync = self.enter_fsync_policy()?;
         let common = self.common_anchor()?;
         check_object_store(&common)?;
+        // Keep default 64 KiB scattered pack windows so single-merge tree
+        // lookups stay below glibc's MMAP_THRESHOLD (avoiding 260 KiB
+        // mmap/munmap churn and 4x pack over-reading).
         let mut objects = InspectionObjects::new(self, &common)?;
-        objects.expect_long_walk();
         let resolve_fast =
             |revs: &[&BStr], objects: &mut InspectionObjects| -> Result<Vec<ObjectId>, Error> {
                 if let Some(ids) = self.resolve_hex_commits_with(revs, objects)? {
@@ -568,24 +570,33 @@ impl Repository {
                     objects.commit_ids(self, revs)
                 }
             };
-        let (ours_id, theirs_id, bases) = match base {
+        let (ours_id, theirs_id, bases, known_commit_trees) = match base {
             Some(base) => {
                 let ids = resolve_fast(&[ours, theirs, base], &mut objects)?;
-                (ids[0], ids[1], vec![ids[2]])
+                (ids[0], ids[1], vec![ids[2]], Default::default())
             }
             None => {
                 let ids = resolve_fast(&[ours, theirs], &mut objects)?;
-                let bases = self.integration_bases_with(ids[0], ids[1], &mut objects)?;
-                (ids[0], ids[1], bases)
+                let (bases, known_trees) =
+                    self.integration_bases_and_trees_with(ids[0], ids[1], &mut objects)?;
+                (ids[0], ids[1], bases, known_trees)
             }
         };
         if bases.is_empty() && !allow_unrelated {
             return Err(Error::UnsupportedHistory("unrelated merge-tree histories"));
         }
-        let left = objects.tree_id(ours_id, self.object_hash())?;
-        let right = objects.tree_id(theirs_id, self.object_hash())?;
+        let hash = self.object_hash();
+        let tree_for = |id: ObjectId, objects: &mut InspectionObjects| -> Result<ObjectId, Error> {
+            if let Some(&tree) = known_commit_trees.get(&id) {
+                Ok(tree)
+            } else {
+                objects.tree_id(id, hash)
+            }
+        };
+        let left = tree_for(ours_id, &mut objects)?;
+        let right = tree_for(theirs_id, &mut objects)?;
         let single = match bases.as_slice() {
-            [id] => Some(objects.tree_id(*id, self.object_hash())?),
+            [id] => Some(tree_for(*id, &mut objects)?),
             _ => None,
         };
         self.conflict_style()?;
@@ -664,22 +675,6 @@ impl Repository {
                 checked.insert((id, leaf.mode == DIRECTORY));
             }
         }
-        if !checked.is_empty() {
-            let ids = checked.iter().map(|&(id, _)| id).collect::<Vec<_>>();
-            let mut headers = Default::default();
-            objects.batch_headers(&ids, &mut headers)?;
-            for (id, directory) in checked {
-                let expected = if directory {
-                    ObjectKind::Tree
-                } else {
-                    ObjectKind::Blob
-                };
-                let actual = headers[&id].0;
-                if actual != expected {
-                    return Err(Error::UnexpectedKind { expected, actual });
-                }
-            }
-        }
         let mut files = Vec::with_capacity(plan.tree.len() + unchanged.len());
         files.extend(
             plan.tree
@@ -694,7 +689,96 @@ impl Repository {
             );
             files.sort_unstable_by(|a, b| a.0.cmp(b.0));
         }
-        let mut trees = Self::plan_trees(self.object_hash(), &files)?;
+        let trees = if !checked.is_empty() {
+            let checked_vec: Vec<(ObjectId, bool)> = checked.into_iter().collect();
+            #[cfg(unix)]
+            let parallel_verify = checked_vec.len() >= 64
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2);
+            #[cfg(not(unix))]
+            let parallel_verify = false;
+            if parallel_verify {
+                #[cfg(unix)]
+                {
+                    let verify_chunk = |reader: &mut InspectionObjects,
+                                        slice: &[(ObjectId, bool)]|
+                     -> Result<(), Error> {
+                        let ids: Vec<ObjectId> = slice.iter().map(|&(id, _)| id).collect();
+                        let mut headers = Default::default();
+                        reader.batch_headers(&ids, &mut headers)?;
+                        for &(id, directory) in slice {
+                            let expected = if directory {
+                                ObjectKind::Tree
+                            } else {
+                                ObjectKind::Blob
+                            };
+                            let actual = headers[&id].0;
+                            if actual != expected {
+                                return Err(Error::UnexpectedKind { expected, actual });
+                            }
+                        }
+                        Ok(())
+                    };
+                    let mid = checked_vec.len() / 2;
+                    let (left_slice, right_slice) = checked_vec.split_at(mid);
+                    let io = crate::fsx::current_io_scope();
+                    let hash = self.object_hash();
+                    let helper = objects
+                        .history_reader()
+                        .or_else(|| InspectionObjects::new(self, &common).ok());
+                    if let Some(mut helper) = helper {
+                        let (verify_res, plan_res) = std::thread::scope(|scope| {
+                            let handle =
+                                std::thread::Builder::new().spawn_scoped(scope, move || {
+                                    let _guard = crate::fsx::enter_io_scope(io);
+                                    let res = verify_chunk(&mut helper, right_slice);
+                                    (res, crate::store::hotpath_counters())
+                                });
+                            let r1 = verify_chunk(&mut objects, left_slice);
+                            let p = Self::plan_trees(hash, &files);
+                            let r2 = match handle {
+                                Ok(h) => match h.join() {
+                                    Ok((res, counters)) => {
+                                        crate::store::add_scan_work(&counters);
+                                        res
+                                    }
+                                    Err(_) => Err(Error::UnsupportedCapability(
+                                        "merge-tree verify worker failed",
+                                    )),
+                                },
+                                Err(_) => verify_chunk(&mut objects, right_slice),
+                            };
+                            (r1.and(r2), p)
+                        });
+                        verify_res?;
+                        plan_res?
+                    } else {
+                        verify_chunk(&mut objects, &checked_vec)?;
+                        Self::plan_trees(hash, &files)?
+                    }
+                }
+                #[cfg(not(unix))]
+                unreachable!()
+            } else {
+                let ids = checked_vec.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+                let mut headers = Default::default();
+                objects.batch_headers(&ids, &mut headers)?;
+                for (id, directory) in checked_vec {
+                    let expected = if directory {
+                        ObjectKind::Tree
+                    } else {
+                        ObjectKind::Blob
+                    };
+                    let actual = headers[&id].0;
+                    if actual != expected {
+                        return Err(Error::UnexpectedKind { expected, actual });
+                    }
+                }
+                Self::plan_trees(self.object_hash(), &files)?
+            }
+        } else {
+            Self::plan_trees(self.object_hash(), &files)?
+        };
+        let mut trees = trees;
         if !known_trees.is_empty() {
             trees.objects.retain(|(id, _)| !known_trees.contains(id));
         }

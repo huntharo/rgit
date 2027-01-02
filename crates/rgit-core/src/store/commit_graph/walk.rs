@@ -30,6 +30,23 @@ impl Storage {
     }
 
     #[inline]
+    fn get_borrowed(&self, range: Range<usize>) -> Result<Option<&[u8]>, Error> {
+        match self {
+            Self::Snapshot(bytes) => Ok(Some(
+                bytes
+                    .get(range)
+                    .ok_or(Error::Malformed("commit-graph range"))?,
+            )),
+            Self::Bytes(bytes) => Ok(Some(
+                bytes
+                    .get(range)
+                    .ok_or(Error::Malformed("commit-graph range"))?,
+            )),
+            Self::Paged(pages) => pages.get_promoted(range),
+        }
+    }
+
+    #[inline]
     fn get(&self, range: Range<usize>) -> Result<Cow<'_, [u8]>, Error> {
         match self {
             Self::Snapshot(bytes) => bytes
@@ -69,10 +86,10 @@ impl Storage {
                     buf.copy_from_slice(slice);
                     return Ok(());
                 }
-                // On large demand-paged graphs (>= 4 MiB), avoid allocating
-                // 1 KiB pages and 256 KiB groups for sparse row reads before
-                // chunk promotion; issue one tiny stack `pread64` directly.
-                if pages.len >= 4 * 1024 * 1024 && pages.read_uncached(at, buf)? {
+                // On demand-paged graphs (>= 512 KiB), avoid allocating 1 KiB
+                // pages and 256 KiB groups for sparse row reads before chunk
+                // promotion; issue one tiny stack `pread64` directly.
+                if pages.len >= 512 * 1024 && pages.read_uncached(at, buf)? {
                     return Ok(());
                 }
                 buf.copy_from_slice(&pages.get(at..end)?);
@@ -647,11 +664,20 @@ impl WalkLayer {
             return Ok(false);
         };
         let (begin, end) = if row == 0 {
-            (0, self.raw.word(probe.index)? as usize)
+            let end = if let Some(slice) = self.raw.get_borrowed(probe.index..probe.index + 4)? {
+                be(slice, 0) as usize
+            } else {
+                self.raw.word(probe.index)? as usize
+            };
+            (0, end)
         } else {
             let at = probe.index + 4 * row - 4;
-            let bytes = self.raw.read_fixed::<8>(at)?;
-            (be(&bytes, 0) as usize, be(&bytes, 4) as usize)
+            if let Some(slice) = self.raw.get_borrowed(at..at + 8)? {
+                (be(slice, 0) as usize, be(slice, 4) as usize)
+            } else {
+                let bytes = self.raw.read_fixed::<8>(at)?;
+                (be(&bytes, 0) as usize, be(&bytes, 4) as usize)
+            }
         };
         if begin > end || end > probe.limit - probe.filters {
             return Err(Error::Malformed("commit-graph BIDX offsets"));
@@ -663,7 +689,12 @@ impl WalkLayer {
         }
         let mut stack = [0u8; 64];
         let owned;
-        let filter: &[u8] = if flen <= stack.len() {
+        let filter: &[u8] = if let Some(slice) = self
+            .raw
+            .get_borrowed(probe.filters + begin..probe.filters + end)?
+        {
+            slice
+        } else if flen <= stack.len() {
             let slice = &mut stack[..flen];
             self.raw.read_small(probe.filters + begin, slice)?;
             slice
@@ -1104,7 +1135,7 @@ impl WalkGraph {
             }
             _ => return Err(Error::Malformed("commit-graph Bloom chunks")),
         };
-        let cdat_cache = matches!(&raw, Storage::Paged(pages) if pages.len >= 4 * 1024 * 1024)
+        let cdat_cache = matches!(&raw, Storage::Paged(pages) if pages.len >= 512 * 1024)
             .then(|| Mutex::new(CdatRowCache::new()));
         let mut layer = WalkLayer {
             raw,
@@ -1385,12 +1416,13 @@ impl WalkGraph {
         self.alternate.is_some()
     }
 
-    /// Small and medium commit-graphs (up to 4 MiB for path walks) are read in
-    /// one contiguous syscall into a private heap buffer instead of repeated
-    /// paged `pread64`s. General queries stay demand-paged (so unread pages
-    /// detect in-place truncation), promoting hot chunks once a wide walk
-    /// amortizes parallel loading.
-    const SNAPSHOT_BUDGET: usize = 4 * 1024 * 1024;
+    /// Small and medium commit-graphs (up to 24 MiB for path walks, e.g.
+    /// `gitoxide` 1.5 MiB, `git` 5.8 MiB, `go` 5.4 MiB, `vscode` 16.4 MiB) are
+    /// read in parallel stripes into a private heap buffer instead of thousands
+    /// of tiny paged `pread64`s. General non-path queries (`merge-base`,
+    /// `merge-tree`) and mega-graphs (`linux` ~110 MiB) stay demand-paged,
+    /// promoting hot compact chunks once the walk crosses break-even.
+    const SNAPSHOT_BUDGET: usize = 24 * 1024 * 1024;
 
     pub(crate) fn open_query(
         objects: &Anchor,
@@ -1585,29 +1617,38 @@ impl WalkGraph {
                 "commit-graph corrected commit date",
             ));
         }
-        // Sparse and medium walks stay on direct uncached stack `pread64`s
-        // (zero page/group allocations, zero `munmap` TLB shootdowns). Once a
-        // wide walk validates enough commits to amortize parallel loading:
-        // - Non-path DAG walks (`merge-base`, `topo-order`, `describe`,
-        //   `left-right`) promote compact 16B `CDAT` suffixes + `GDA2` at 512.
-        // - Path/pickaxe walks promote compact `GDA2` + `BIDX` (~12 MiB,
-        //   ~1.5 ms) at 256 so 1k–5k commit walks eliminate half of all
-        //   syscalls without paying 70 MiB `CDAT`/`BDAT` copy + `munmap`,
-        //   promoting `CDAT` suffixes + `BDAT` only past 12,288 commits.
+        // Sparse walks stay on direct uncached stack `pread64`s (zero page/group
+        // allocations, zero `munmap` TLB shootdowns). Once a walk validates
+        // enough commits to amortize parallel loading:
+        // - Non-path DAG walks (`merge-base`, `merge-tree`, `topo-order`,
+        //   `describe`, `left-right`) promote compact 16B `CDAT` suffixes +
+        //   `GDA2` at 1,024 commits (<= 250k) or 2,048 commits (> 250k), so
+        //   short merge-base/merge-tree queries never pay a multi-MiB copy.
+        // - Bloom path/pickaxe walks promote compact `CDAT` 16B suffixes +
+        //   `GDA2` + `BIDX` at break-even (~128..1,024 commits) and promote
+        //   `BDAT` at break-even (~512..2,048 commits) proportional to `BDAT`
+        //   size so short walks on wide graphs (`vscode` 1,400 commits) never
+        //   copy untouched multi-MiB `BDAT` while deep walks (`git`, `go`,
+        //   `linux`) eliminate thousands of tiny `pread64`s.
         if self.layers.len() == 1
-            && (32_768..=2_500_000).contains(&layer.end)
+            && (8_192..=2_500_000).contains(&layer.end)
             && let Storage::Paged(pages) = &layer.raw
         {
             let seen = self.rank_count.fetch_add(1, Ordering::Relaxed);
             if layer.probe.is_none() {
-                // Keep short/medium DAG walks (`merge-base`, `merge-tree`,
-                // `merge-base --octopus`, nearby `describe`) on demand-paged
-                // sparse reads (zero 30 MiB heap copy, zero worker threads,
-                // zero minor page fault storms). Promote compact 16B `CDAT`
-                // suffixes + `GDA2` only once a walk crosses 4,096 commits so
-                // wide walks (`describe --match`, `--contains`, `--topo-order`)
-                // still amortize parallel loading.
-                if seen == 4096 {
+                // For medium graphs whose GDA2 chunk is tiny (<= 512 KiB, e.g.
+                // `git` 339 KiB, `go` 292 KiB, `gitoxide` 115 KiB), one serial
+                // `pread64` at 32 commits eliminates half of all commit-graph
+                // syscalls in `merge-base`/`merge-tree` with zero threads.
+                let gda2_len = layer.end.saturating_mul(4);
+                if seen == 32
+                    && gda2_len <= 512 * 1024
+                    && let Some(at) = layer.offsets
+                {
+                    pages.promote_hot(None, &[(0, at..at + gda2_len)])?;
+                }
+                let promote_at = if layer.end <= 250_000 { 1_024 } else { 2_048 };
+                if seen == promote_at {
                     let cdat = (
                         layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
                         layer.hash.byte_len(),
@@ -1618,25 +1659,37 @@ impl WalkGraph {
                     }
                     pages.promote_hot(Some(cdat), &chunks)?;
                 }
-            } else if seen == 256 {
-                let mut chunks = Vec::with_capacity(2);
-                if let Some(at) = layer.offsets {
-                    chunks.push((0, at..at + layer.end * 4));
+            } else {
+                let meta_bytes = layer
+                    .end
+                    .saturating_mul(16 + 4 * usize::from(layer.offsets.is_some()))
+                    .saturating_add(layer.bloom.0.as_ref().map_or(0, Range::len));
+                let meta_at = ((meta_bytes / 12_288) as u64).clamp(128, 1_024);
+                let bdat_bytes = layer.bloom.1.as_ref().map_or(0, Range::len);
+                let bdat_at = ((bdat_bytes / 4_096) as u64).clamp(512, 2_048);
+                if seen == meta_at {
+                    let cdat = (
+                        layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
+                        layer.hash.byte_len(),
+                    );
+                    let mut chunks = Vec::with_capacity(3);
+                    if let Some(at) = layer.offsets {
+                        chunks.push((0, at..at + layer.end * 4));
+                    }
+                    if let Some(bidx) = &layer.bloom.0 {
+                        chunks.push((1, bidx.clone()));
+                    }
+                    if seen == bdat_at
+                        && let Some(bdat) = &layer.bloom.1
+                    {
+                        chunks.push((2, bdat.clone()));
+                    }
+                    pages.promote_hot(Some(cdat), &chunks)?;
+                } else if seen == bdat_at
+                    && let Some(bdat) = &layer.bloom.1
+                {
+                    pages.promote_hot(None, &[(2, bdat.clone())])?;
                 }
-                if let Some(bidx) = &layer.bloom.0 {
-                    chunks.push((1, bidx.clone()));
-                }
-                pages.promote_hot(None, &chunks)?;
-            } else if seen == 12_288 {
-                let cdat = (
-                    layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
-                    layer.hash.byte_len(),
-                );
-                let mut chunks = Vec::with_capacity(1);
-                if let Some(bdat) = &layer.bloom.1 {
-                    chunks.push((2, bdat.clone()));
-                }
-                pages.promote_hot(Some(cdat), &chunks)?;
             }
         }
         self.checked[pos / BITS].get_or_init(|| Box::new([const { AtomicU64::new(0) }; WORDS]))

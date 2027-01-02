@@ -346,22 +346,28 @@ impl Repository {
         // without opening a write session, per-worktree files or a catalog.
         let objects = self.inner.shared().sub(b"objects")?;
         let hash = self.object_hash();
-        if objects.lstat(b"info/alternates")?.is_some() {
-            store::alternates::load(&objects)?;
-        }
         let mut counts = ObjectCounts::default();
         let mut loose_ids = HashSet::new();
         let mut prefix_dirs = Vec::new();
         let mut has_pack = false;
+        let mut has_info = false;
         for (prefix, kind) in objects.read_dir_types(b"")? {
-            if kind == Kind::Dir && prefix == b"pack" {
-                has_pack = true;
-                continue;
+            if kind == Kind::Dir {
+                if prefix == b"pack" {
+                    has_pack = true;
+                    continue;
+                }
+                if prefix == b"info" {
+                    has_info = true;
+                    continue;
+                }
+                if prefix.len() == 2 && prefix.iter().copied().all(lower_hex) {
+                    prefix_dirs.push(prefix);
+                }
             }
-            if kind != Kind::Dir || prefix.len() != 2 || !prefix.iter().copied().all(lower_hex) {
-                continue;
-            }
-            prefix_dirs.push(prefix);
+        }
+        if has_info && objects.lstat(b"info/alternates")?.is_some() {
+            store::alternates::load(&objects)?;
         }
         let suffix_len = hash.byte_len() * 2 - 2;
         let scan_chunk = |prefixes: &[Vec<u8>]| -> Result<(ObjectCounts, Vec<ObjectId>), Error> {
@@ -401,7 +407,7 @@ impl Repository {
         #[cfg(unix)]
         let workers = if prefix_dirs.len() >= 32 {
             std::thread::available_parallelism()
-                .map_or(1, |n| n.get().min(4))
+                .map_or(1, |n| n.get().min(8))
                 .min(prefix_dirs.len() / 8)
         } else {
             1
@@ -409,7 +415,6 @@ impl Repository {
         #[cfg(not(unix))]
         let workers = 1;
         if workers >= 2 {
-            prefix_dirs.sort_unstable();
             let chunk_len = prefix_dirs.len().div_ceil(workers);
             let io_scope = crate::fsx::current_io_scope();
             let mut chunks = prefix_dirs.chunks(chunk_len);
@@ -3553,38 +3558,52 @@ fn try_reuse_existing_midx(
 fn verify_pack_pairs(pack: &Anchor, pack_oids: &[(Vec<u8>, Oid)]) -> Result<(), Error> {
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
-        .saturating_sub(1)
-        .clamp(1, 7)
+        .clamp(1, 8)
         .min(pack_oids.len() / 2);
     if workers <= 1 {
-        for (name, expected) in pack_oids {
+        if pack_oids.len() == 1 {
+            let (name, expected) = &pack_oids[0];
             store::pack::verify_pair(pack, name, *expected)?;
+        } else {
+            for (name, expected) in pack_oids {
+                store::pack::transfer::verify_pair_checksums(pack, name, *expected)?;
+            }
         }
         return Ok(());
     }
     let chunk_size = pack_oids.len().div_ceil(workers);
+    let mut chunks = pack_oids.chunks(chunk_size);
+    let first = chunks.next().unwrap_or(&[]);
     let results: Vec<Result<(usize, u64), store::Error>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = pack_oids
-            .chunks(chunk_size)
+        let handles: Vec<_> = chunks
             .map(|chunk| {
                 scope.spawn(move || {
                     store::reset_hotpath_counters();
                     for (name, expected) in chunk {
-                        store::pack::verify_pair(pack, name, *expected)?;
+                        store::pack::transfer::verify_pair_checksums(pack, name, *expected)?;
                     }
                     let counters = store::hotpath_counters();
                     Ok::<_, store::Error>((counters.pack_verifies, counters.pack_verify_bytes))
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
+        let first_res = (|| {
+            for (name, expected) in first {
+                store::pack::transfer::verify_pair_checksums(pack, name, *expected)?;
+            }
+            Ok::<_, store::Error>((0usize, 0u64))
+        })();
+        let mut out = Vec::with_capacity(handles.len() + 1);
+        out.push(first_res);
+        for handle in handles {
+            out.push(
                 handle
                     .join()
-                    .map_err(|_| store::Error::Malformed("pack verification worker failed"))?
-            })
-            .collect()
+                    .map_err(|_| store::Error::Malformed("pack verification worker failed"))
+                    .and_then(|res| res),
+            );
+        }
+        out
     });
     let mut total_verifies = 0usize;
     let mut total_bytes = 0u64;
@@ -3620,6 +3639,8 @@ fn count_packs(
             .binary_search_by(|(path, _)| path.as_slice().cmp(name))
             .is_ok_and(|i| matches!(files[i].1, Kind::File { .. }))
     };
+    let mut probe = Vec::with_capacity(80);
+    let mut valid_idx_stems: Vec<&[u8]> = Vec::new();
     for (name, kind) in &files {
         if matches!(name.as_slice(), MIDX | b"multi-pack-index.d")
             || (name.starts_with(b"multi-pack-index-")
@@ -3637,29 +3658,119 @@ fn count_packs(
             }
             continue;
         };
-        let pack = [stem, b".pack"].concat();
-        let index = [stem, b".idx"].concat();
-        let valid = matches!(kind, Kind::File { .. }) && regular(&pack) && regular(&index);
+        let is_known_ext = matches!(
+            ext,
+            b".idx" | b".pack" | b".keep" | b".rev" | b".bitmap" | b".mtimes" | b".promisor"
+        );
+        let valid = if is_known_ext && matches!(kind, Kind::File { .. }) {
+            let has_pack = if ext == b".pack" {
+                true
+            } else {
+                probe.clear();
+                probe.extend_from_slice(stem);
+                probe.extend_from_slice(b".pack");
+                regular(&probe)
+            };
+            has_pack
+                && if ext == b".idx" {
+                    true
+                } else {
+                    probe.clear();
+                    probe.extend_from_slice(stem);
+                    probe.extend_from_slice(b".idx");
+                    regular(&probe)
+                }
+        } else {
+            false
+        };
         if valid && ext == b".idx" {
-            let (packed, duplicates, index_len) =
-                store::pack::count_index(&dir, &index, hash, loose)?;
-            counts.packs += 1;
-            counts.packed += packed;
-            counts.pack_bytes += index_len
-                + dir
-                    .lstat(&pack)?
-                    .ok_or_else(|| changed("pack inventory"))?
-                    .len;
-            counts.prune_packable += duplicates;
-        } else if !(valid
-            && matches!(
-                ext,
-                b".pack" | b".keep" | b".rev" | b".bitmap" | b".mtimes" | b".promisor"
-            ))
-            && let Some(meta) = dir.lstat(name)?
-        {
+            valid_idx_stems.push(stem);
+        } else if !valid && let Some(meta) = dir.lstat(name)? {
             garbage(counts, b"pack", name, meta.len);
         }
+    }
+    if loose.is_empty() && valid_idx_stems.len() >= 16 {
+        #[cfg(unix)]
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(4))
+            .min(valid_idx_stems.len() / 8);
+        #[cfg(not(unix))]
+        let workers = 1;
+        if workers >= 2 {
+            let chunk_len = valid_idx_stems.len().div_ceil(workers);
+            let io_scope = crate::fsx::current_io_scope();
+            let scan_stems = |stems: &[&[u8]]| -> Result<(usize, usize, u64), Error> {
+                let mut empty = HashSet::new();
+                let mut name_buf = Vec::with_capacity(80);
+                let mut packs = 0usize;
+                let mut packed = 0usize;
+                let mut pack_bytes = 0u64;
+                for &stem in stems {
+                    name_buf.clear();
+                    name_buf.extend_from_slice(stem);
+                    name_buf.extend_from_slice(b".idx");
+                    let (n, _, index_len) =
+                        store::pack::count_index(&dir, &name_buf, hash, &mut empty)?;
+                    name_buf.truncate(stem.len());
+                    name_buf.extend_from_slice(b".pack");
+                    let pack_len = dir
+                        .lstat(&name_buf)?
+                        .ok_or_else(|| changed("pack inventory"))?
+                        .len;
+                    packs += 1;
+                    packed += n;
+                    pack_bytes += index_len + pack_len;
+                }
+                Ok((packs, packed, pack_bytes))
+            };
+            let mut chunks = valid_idx_stems.chunks(chunk_len);
+            let first = chunks.next().unwrap_or(&[]);
+            let parts: Vec<Result<(usize, usize, u64), Error>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+                for slice in chunks {
+                    let io = io_scope.clone();
+                    handles.push(scope.spawn(move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        scan_stems(slice)
+                    }));
+                }
+                let mut out = Vec::with_capacity(workers);
+                out.push(scan_stems(first));
+                for handle in handles {
+                    match handle.join() {
+                        Ok(res) => out.push(res),
+                        Err(_) => out
+                            .push(Err(
+                                store::Error::Malformed("pack count worker failed").into()
+                            )),
+                    }
+                }
+                out
+            });
+            for part in parts {
+                let (packs, packed, pack_bytes) = part?;
+                counts.packs += packs;
+                counts.packed += packed;
+                counts.pack_bytes += pack_bytes;
+            }
+            return Ok(());
+        }
+    }
+    for stem in valid_idx_stems {
+        probe.clear();
+        probe.extend_from_slice(stem);
+        probe.extend_from_slice(b".idx");
+        let (packed, duplicates, index_len) = store::pack::count_index(&dir, &probe, hash, loose)?;
+        probe.truncate(stem.len());
+        probe.extend_from_slice(b".pack");
+        counts.packs += 1;
+        counts.packed += packed;
+        counts.pack_bytes += index_len
+            + dir
+                .lstat(&probe)?
+                .ok_or_else(|| changed("pack inventory"))?
+                .len;
+        counts.prune_packable += duplicates;
     }
     Ok(())
 }

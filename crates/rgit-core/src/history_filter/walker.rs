@@ -360,6 +360,7 @@ impl WalkParents {
 }
 
 pub(super) struct Walker<'a> {
+    repo: &'a crate::Repository,
     pub(super) graph: LogGraph<'a>,
     pub(super) changes: TreeChanges,
     options: WalkOptions<'a>,
@@ -386,11 +387,13 @@ pub(super) struct Walker<'a> {
     simplified: PosMap<Option<u32>>,
     tree_cache: PosMap<ObjectId>,
     prefetched: usize,
+    remaining: Option<usize>,
 }
 
 impl<'a> Walker<'a> {
     /// `None` when stored generations cannot order this history.
     pub(super) fn new(
+        repo: &'a crate::Repository,
         graph: LogGraph<'a>,
         changes: TreeChanges,
         damaged: &'a AtomicBool,
@@ -407,6 +410,7 @@ impl<'a> Walker<'a> {
         }
         let ranged = !excludes.is_empty();
         let mut walker = Self {
+            repo,
             visited: BitSet::with_bits(bits),
             queued: (waits || ranged).then(|| BitSet::with_bits(bits)),
             excluded: if ranged {
@@ -437,7 +441,9 @@ impl<'a> Walker<'a> {
             simplified: PosMap::default(),
             tree_cache: PosMap::default(),
             prefetched: 0,
+            remaining: None,
         };
+        walker.remaining = walker.options.max_count;
         for &pos in excludes {
             walker.exclude(pos)?;
         }
@@ -473,6 +479,11 @@ impl<'a> Walker<'a> {
             walker.admit(pos)?;
         }
         Ok(Some(walker))
+    }
+
+    #[inline]
+    pub(super) fn set_remaining(&mut self, remaining: Option<usize>) {
+        self.remaining = remaining;
     }
 
     fn waits(&self) -> bool {
@@ -812,9 +823,17 @@ impl<'a> Walker<'a> {
                 (show, Vec::new())
             } else {
                 // On a memo miss for a single plain literal pathspec, look
-                // ahead along the first-parent chain and resolve path slots in
-                // parallel on cloned readers sharing promoted pack indexes.
-                if self.prefetched < 8
+                // ahead along the first-parent chain and batch-resolve path
+                // slots in sorted `.idx` order (only spawning workers for large
+                // unbounded walks so bounded `-n 50` never promotes a full
+                // pack `.idx` into RAM).
+                let max_prefetches = if self.options.max_count.is_some_and(|n| n <= 256) {
+                    1
+                } else {
+                    8
+                };
+                if self.prefetched < max_prefetches
+                    && self.remaining.is_none_or(|r| r >= 4)
                     && !self.waits()
                     && !self.ranged
                     && self.options.use_bloom
@@ -1003,13 +1022,13 @@ impl<'a> Walker<'a> {
         #[cfg(unix)]
         const WORKERS: usize = 8;
 
-        let max_steps = self.options.max_count.map_or(MAX_SCAN_STEPS, |n| {
-            n.saturating_mul(32).clamp(256, MAX_SCAN_STEPS)
+        let target_commits = self.remaining.or(self.options.max_count);
+        let bounded = self.options.max_count.is_some_and(|n| n <= 256);
+        let max_steps = target_commits.map_or(MAX_SCAN_STEPS, |n| {
+            n.saturating_mul(24).clamp(128, MAX_SCAN_STEPS)
         });
-        let max_trees = self
-            .options
-            .max_count
-            .map_or(MAX_TREES, |n| n.saturating_mul(2).clamp(16, MAX_TREES));
+        let max_trees =
+            target_commits.map_or(MAX_TREES, |n| n.saturating_mul(2).clamp(16, MAX_TREES));
         #[cfg(unix)]
         let path_idx = if let Some(&idx) = self.changes.memo.paths.get(path) {
             idx
@@ -1039,6 +1058,7 @@ impl<'a> Walker<'a> {
             None => return,
         };
         let _ = start_pos;
+        let mut merges_seen = 0usize;
         for _ in 0..max_steps {
             if trees.len() >= max_trees {
                 break;
@@ -1052,8 +1072,14 @@ impl<'a> Walker<'a> {
                 cur = first;
                 continue;
             }
-            if slice.len() > 1 && !self.options.first_parent && max_steps < MAX_SCAN_STEPS {
-                break;
+            // For a Bloom-positive merge, always prefetch `cur` and its first
+            // parent (which `decide` always compares first), without
+            // speculating down side-branch parents (`slice[1..]`).
+            if slice.len() > 1 && !self.options.first_parent {
+                merges_seen += 1;
+                if merges_seen > 24 && bounded {
+                    break;
+                }
             }
             if let Ok(t) = self.tree_cached(cur)
                 && seen_trees.insert(t)
@@ -1061,21 +1087,12 @@ impl<'a> Walker<'a> {
             {
                 trees.push(t);
             }
-            let take = if self.options.first_parent {
-                1
-            } else {
-                slice.len()
-            };
-            for &p in &slice[..take] {
-                if trees.len() >= max_trees {
-                    break;
-                }
-                if let Ok(t) = self.tree_cached(p)
-                    && seen_trees.insert(t)
-                    && !self.changes.has_cached_literal(t, path)
-                {
-                    trees.push(t);
-                }
+            if trees.len() < max_trees
+                && let Ok(t) = self.tree_cached(first)
+                && seen_trees.insert(t)
+                && !self.changes.has_cached_literal(t, path)
+            {
+                trees.push(t);
             }
             cur = first;
         }
@@ -1088,13 +1105,32 @@ impl<'a> Walker<'a> {
         }
         #[cfg(unix)]
         {
-            let workers = std::thread::available_parallelism()
-                .map_or(1, |n| n.get().min(WORKERS).min(trees.len() / 16));
+            // Partition in history order (preserving pack delta-chain locality
+            // per worker!) while each worker runs `batch_read_exact` (sorted
+            // `.idx` order within its chunk). For bounded pages (`-n 50`), keep
+            // 16 KiB scattered pack windows and zero `.idx` promotion by opening
+            // lightweight per-worker `InspectionObjects::new` readers when
+            // `history_reader()` is unavailable.
+            let max_workers = if bounded { 4 } else { WORKERS };
+            let min_per_worker = if bounded { 8 } else { 16 };
+            let workers = if trees.len() < 16 {
+                1
+            } else {
+                std::thread::available_parallelism().map_or(1, |n| {
+                    n.get().min(max_workers).min(trees.len() / min_per_worker)
+                })
+            };
             if workers < 2 {
                 self.changes.prefetch_literal_trees_batch(&trees, path);
                 return;
             }
-            self.changes.objects.prepare_parallel_reads(4096);
+            if !bounded && trees.len() >= 128 {
+                self.changes
+                    .objects
+                    .prepare_parallel_reads(trees.len().saturating_mul(4));
+            }
+            let common = self.repo.common_anchor().ok();
+            let repo = self.repo;
             let hash = self.options.hash;
             let io = crate::fsx::current_io_scope();
             let results: Vec<Vec<(ObjectId, usize, TreeSlot)>> = std::thread::scope(|scope| {
@@ -1103,29 +1139,19 @@ impl<'a> Walker<'a> {
                 let mut chunks = trees.chunks(chunk_len);
                 let first_chunk = chunks.next().unwrap_or_default();
                 for chunk in chunks {
-                    let Some(mut reader) = self.changes.objects.history_reader() else {
+                    let reader = self.changes.objects.history_reader().or_else(|| {
+                        common
+                            .as_ref()
+                            .and_then(|c| InspectionObjects::new(repo, c).ok())
+                    });
+                    let Some(mut reader) = reader else {
                         break;
                     };
-                    reader.set_delta_cache_limit(32 * 1024 * 1024);
+                    reader.set_delta_cache_limit(16 * 1024 * 1024);
                     let io = io.clone();
                     if let Ok(job) = std::thread::Builder::new().spawn_scoped(scope, move || {
                         let _guard = crate::fsx::enter_io_scope(io);
-                        let mut out = Vec::with_capacity(chunk.len());
-                        let mut seen = HashSet::new();
-                        for &root_tree in chunk {
-                            if scan_path_slots(
-                                &mut reader,
-                                root_tree,
-                                path,
-                                hash,
-                                &mut seen,
-                                &mut out,
-                            )
-                            .is_err()
-                            {
-                                break;
-                            }
-                        }
+                        let out = scan_literal_trees_batch(&mut reader, chunk, path, hash);
                         (out, crate::store::hotpath_counters())
                     }) {
                         jobs.push(job);
@@ -1133,41 +1159,19 @@ impl<'a> Walker<'a> {
                 }
                 let mut all = Vec::with_capacity(jobs.len() + 1);
                 if !jobs.is_empty() {
-                    let mut local = Vec::with_capacity(first_chunk.len());
-                    let mut seen = HashSet::new();
-                    for &root_tree in first_chunk {
-                        if scan_path_slots(
-                            &mut self.changes.objects,
-                            root_tree,
-                            path,
-                            hash,
-                            &mut seen,
-                            &mut local,
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    all.push(local);
+                    all.push(scan_literal_trees_batch(
+                        &mut self.changes.objects,
+                        first_chunk,
+                        path,
+                        hash,
+                    ));
                 } else {
-                    let mut local = Vec::with_capacity(trees.len());
-                    let mut seen = HashSet::new();
-                    for &root_tree in &trees {
-                        if scan_path_slots(
-                            &mut self.changes.objects,
-                            root_tree,
-                            path,
-                            hash,
-                            &mut seen,
-                            &mut local,
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    all.push(local);
+                    all.push(scan_literal_trees_batch(
+                        &mut self.changes.objects,
+                        &trees,
+                        path,
+                        hash,
+                    ));
                 }
                 for job in jobs {
                     if let Ok((out, counters)) = job.join() {
@@ -1230,6 +1234,7 @@ impl crate::Repository {
             .transpose()?;
         let damaged = AtomicBool::new(false);
         let Some(mut walker) = Walker::new(
+            self,
             LogGraph::new(rows),
             TreeChanges::with_reader(objects),
             &damaged,
@@ -1703,7 +1708,20 @@ impl TreeChanges {
                     let mut found = None;
                     let mut malformed = false;
                     while !rest.is_empty() {
-                        let (mode, after_space) = if rest.len() > 6 && rest[6] == b' ' {
+                        let (mode, after_space) = if rest.len() > 5 && rest[5] == b' ' {
+                            let mode = if &rest[..5] == b"40000" {
+                                Ok(rgit_kernel::tree::TreeMode::Tree)
+                            } else {
+                                crate::inspection::read_tree_mode(&rest[..5])
+                            };
+                            match mode {
+                                Ok(m) => (m, &rest[6..]),
+                                Err(_) => {
+                                    malformed = true;
+                                    break;
+                                }
+                            }
+                        } else if rest.len() > 6 && rest[6] == b' ' {
                             let mode = match &rest[..6] {
                                 b"100644" => Ok(rgit_kernel::tree::TreeMode::File),
                                 b"100755" => Ok(rgit_kernel::tree::TreeMode::Executable),
@@ -1713,19 +1731,6 @@ impl TreeChanges {
                             };
                             match mode {
                                 Ok(m) => (m, &rest[7..]),
-                                Err(_) => {
-                                    malformed = true;
-                                    break;
-                                }
-                            }
-                        } else if rest.len() > 5 && rest[5] == b' ' {
-                            let mode = if &rest[..5] == b"40000" {
-                                Ok(rgit_kernel::tree::TreeMode::Tree)
-                            } else {
-                                crate::inspection::read_tree_mode(&rest[..5])
-                            };
-                            match mode {
-                                Ok(m) => (m, &rest[6..]),
                                 Err(_) => {
                                     malformed = true;
                                     break;
@@ -2116,94 +2121,136 @@ impl TreeChanges {
 }
 
 /// Scan a root tree down one literal path in chronological pack-offset order
-/// (using 1-probe interpolation `.idx` lookups and the worker's 32 MiB delta
-/// cache) with fast canonical mode + `find_byte` scanning.
+/// Resolve a batch of root trees along every component of `path` using
+/// level-by-level sorted `.idx` batch reads (`batch_read_exact`) and fast
+/// raw-byte canonical tree scanning.
 #[cfg(unix)]
-fn scan_path_slots(
+fn scan_literal_trees_batch(
     objects: &mut InspectionObjects,
-    mut tree: ObjectId,
+    trees: &[ObjectId],
     path: &[u8],
     hash: HashKind,
-    seen: &mut HashSet<(ObjectId, usize)>,
-    out: &mut Vec<(ObjectId, usize, TreeSlot)>,
-) -> Result<(), Error> {
-    use bstr::ByteSlice;
-    let oid_len = hash.byte_len();
+) -> Vec<(ObjectId, usize, TreeSlot)> {
+    let width = hash.byte_len();
+    let mut out = Vec::with_capacity(trees.len());
+    let mut current: Vec<ObjectId> = trees
+        .iter()
+        .copied()
+        .filter(|id| !id.is_empty_tree())
+        .collect();
     let mut start = 0usize;
-    while !tree.is_empty_tree() {
+    while start < path.len() && !current.is_empty() {
         let end = path[start..]
             .iter()
             .position(|&b| b == b'/')
             .map_or(path.len(), |n| start + n);
-        if !seen.insert((tree, start)) {
-            break;
-        }
         let target = &path[start..end];
-        let (kind, data) = objects.read(tree)?;
-        if kind != ObjectKind::Tree {
-            return Err(Error::UnexpectedKind {
-                expected: ObjectKind::Tree,
-                actual: kind,
-            });
-        }
-        let mut found = None;
-        let mut rest = data.as_slice();
-        while !rest.is_empty() {
-            let Some(space) = rest.find_byte(b' ') else {
-                return Err(store_corrupt("malformed tree entry"));
+        let mut level_results: Vec<(ObjectId, TreeSlot)> = Vec::with_capacity(current.len());
+        let _ = objects.batch_read_exact::<Error>(&current, |_, tree, obj| {
+            let Some((ObjectKind::Tree, data)) = obj else {
+                return Ok(());
             };
-            let mode = match &rest[..space] {
-                b"100644" => rgit_kernel::tree::TreeMode::File,
-                b"40000" => rgit_kernel::tree::TreeMode::Tree,
-                b"100755" => rgit_kernel::tree::TreeMode::Executable,
-                b"120000" => rgit_kernel::tree::TreeMode::Symlink,
-                b"160000" => rgit_kernel::tree::TreeMode::Gitlink,
-                _ => return Err(store_corrupt("malformed tree mode")),
-            };
-            let after_space = &rest[space + 1..];
-            let Some(nul) = after_space.find_byte(0) else {
-                return Err(store_corrupt("malformed tree entry"));
-            };
-            let entry_name = &after_space[..nul];
-            let oid_start = nul + 1;
-            let oid_end = oid_start + oid_len;
-            if oid_end > after_space.len() {
-                return Err(store_corrupt("truncated tree entry"));
-            }
-            if entry_name == target {
-                let id = ObjectId::from(crate::store::Oid::from_bytes(
-                    hash,
-                    &after_space[oid_start..oid_end],
-                )?);
-                found = Some((mode, id));
-                break;
-            }
-            let is_dir = mode == rgit_kernel::tree::TreeMode::Tree;
-            let shared = entry_name.len().min(target.len());
-            let ord = match entry_name[..shared].cmp(&target[..shared]) {
-                std::cmp::Ordering::Equal => {
-                    let na = entry_name.get(shared).copied().or(is_dir.then_some(b'/'));
-                    let nb = target.get(shared).copied().or(Some(b'/'));
-                    na.cmp(&nb)
+            let mut rest = data.as_slice();
+            let mut found = None;
+            let mut malformed = false;
+            while !rest.is_empty() {
+                let (mode, after_space) = if rest.len() > 5 && rest[5] == b' ' {
+                    let mode = if &rest[..5] == b"40000" {
+                        Ok(rgit_kernel::tree::TreeMode::Tree)
+                    } else {
+                        crate::inspection::read_tree_mode(&rest[..5])
+                    };
+                    match mode {
+                        Ok(m) => (m, &rest[6..]),
+                        Err(_) => {
+                            malformed = true;
+                            break;
+                        }
+                    }
+                } else if rest.len() > 6 && rest[6] == b' ' {
+                    let mode = match &rest[..6] {
+                        b"100644" => Ok(rgit_kernel::tree::TreeMode::File),
+                        b"100755" => Ok(rgit_kernel::tree::TreeMode::Executable),
+                        b"120000" => Ok(rgit_kernel::tree::TreeMode::Symlink),
+                        b"160000" => Ok(rgit_kernel::tree::TreeMode::Gitlink),
+                        other => crate::inspection::read_tree_mode(other),
+                    };
+                    match mode {
+                        Ok(m) => (m, &rest[7..]),
+                        Err(_) => {
+                            malformed = true;
+                            break;
+                        }
+                    }
+                } else {
+                    let Some(space) = rest.iter().position(|&b| b == b' ') else {
+                        malformed = true;
+                        break;
+                    };
+                    let Ok(mode) = crate::inspection::read_tree_mode(&rest[..space]) else {
+                        malformed = true;
+                        break;
+                    };
+                    (mode, &rest[space + 1..])
+                };
+                let Some(nul) = bstr::ByteSlice::find_byte(after_space, 0) else {
+                    malformed = true;
+                    break;
+                };
+                let entry_name = &after_space[..nul];
+                let oid_start = nul + 1;
+                let oid_end = oid_start + width;
+                let Some(oid_bytes) = after_space.get(oid_start..oid_end) else {
+                    malformed = true;
+                    break;
+                };
+                if entry_name == target {
+                    match rgit_kernel::oid::Oid::from_bytes(hash, oid_bytes) {
+                        Ok(oid) => found = Some((mode, oid.into())),
+                        Err(_) => malformed = true,
+                    }
+                    break;
                 }
-                other => other,
-            };
-            if ord == std::cmp::Ordering::Greater {
-                break;
+                let is_dir = mode == rgit_kernel::tree::TreeMode::Tree;
+                let shared = entry_name.len().min(target.len());
+                let ord = match entry_name[..shared].cmp(&target[..shared]) {
+                    std::cmp::Ordering::Equal => {
+                        let na = entry_name.get(shared).copied().or(is_dir.then_some(b'/'));
+                        let nb = target.get(shared).copied().or(Some(b'/'));
+                        na.cmp(&nb)
+                    }
+                    other => other,
+                };
+                if ord == std::cmp::Ordering::Greater {
+                    break;
+                }
+                rest = &after_space[oid_end..];
             }
-            rest = &after_space[oid_end..];
+            if !malformed {
+                level_results.push((tree, found));
+            }
+            Ok(())
+        });
+        let next_start = end + 1;
+        let mut next_level = Vec::new();
+        let mut next_seen = super::IdSet::default();
+        for (tree, slot) in level_results {
+            out.push((tree, start, slot));
+            if next_start < path.len()
+                && let Some((rgit_kernel::tree::TreeMode::Tree, child)) = slot
+                && !child.is_empty_tree()
+                && next_seen.insert(child)
+            {
+                next_level.push(child);
+            }
         }
-        out.push((tree, start, found));
-        if end == path.len() {
+        if next_start >= path.len() {
             break;
         }
-        let Some((rgit_kernel::tree::TreeMode::Tree, next)) = found else {
-            break;
-        };
-        tree = next;
-        start = end + 1;
+        current = next_level;
+        start = next_start;
     }
-    Ok(())
+    out
 }
 
 #[cfg(test)]

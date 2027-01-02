@@ -1980,6 +1980,20 @@ pub fn initialize_umask() {
 static REAL_BINARY_PROCESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+fn apply_memory_backstop_for_repo(repo: &Repository, bounded_pure_read: bool) -> Result<()> {
+    if !REAL_BINARY_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let policy = rgit_core::BombGuardPolicy::for_repo(repo)?;
+    // Validate and honor any explicit `rgit.bombGuardMemoryLimit` config; skip
+    // Linux cgroup/meminfo probing only on proven bounded pure-read fast paths
+    // that never expand trees or inflate blobs (never unbounded `rev-list`).
+    if policy.memory_limit.is_some() || !bounded_pure_read {
+        let _ = rgit_core::apply_process_memory_backstop(policy.memory_limit)?;
+    }
+    Ok(())
+}
+
 fn install_process_memory_backstop_if_binary(
     directory: &Path,
     overrides: &[OsString],
@@ -2704,11 +2718,11 @@ fn dispatch_args(
                 | "url-parse"
                 | "http-backend"
         ) {
-            if let Some(initial) = settings.take()
+            if let Some(initial) = settings.as_deref()
                 && cli.options.config_overrides.is_empty()
                 && cli.options.directory.as_ref() == start
             {
-                external_git::admit_with_settings(start, &initial)?;
+                external_git::admit_with_settings(start, initial)?;
             } else {
                 external_git::admit_repository(
                     &cli.options.directory,
@@ -2730,6 +2744,18 @@ fn dispatch_args(
                 }
             }
             _ => {}
+        }
+        let external_for_fast = settings.take();
+        if let Some(code) = try_run_fast_read(
+            &cli,
+            &argv,
+            &subcommand,
+            start,
+            external_for_fast.as_deref(),
+            initial_bomb_guard.as_ref(),
+            out,
+        )? {
+            return Ok(code);
         }
         let Command::External(args) = &cli.command else {
             return run_with_pager(cli, &subcommand, out, initial_fsync, initial_bomb_guard);
@@ -2923,6 +2949,243 @@ fn extract_external_fsync(
         }
     }
     (pre_repo, env_command, has_conditional_include)
+}
+
+/// Parse plain read-only `branch` listing flags directly from normalized `argv`.
+/// Returns `Some((locals, remotes))` only for clean flag-only listings without
+/// patterns, format, sort, verbose, filter, or color-always options.
+fn fast_branch_list_flags(argv: &[OsString]) -> Option<(bool, bool)> {
+    let idx = subcommand_index(argv)?;
+    if argv.get(idx)?.to_str()? != "branch" {
+        return None;
+    }
+    let mut all = false;
+    let mut remotes = false;
+    for arg in &argv[idx + 1..] {
+        let s = arg.to_str()?;
+        match s {
+            "-a" | "--all" => all = true,
+            "-r" | "--remotes" => remotes = true,
+            "-l" | "--list" | "-q" | "--quiet" | "--no-color" | "--color=never"
+            | "--color=auto" => {}
+            _ => return None,
+        }
+    }
+    Some((all || !remotes, all || remotes))
+}
+
+/// True when `argv` is a plain default `for-each-ref` listing (no patterns,
+/// sort, count, format, quote, filter, or color-always options).
+fn fast_default_for_each_ref(argv: &[OsString]) -> bool {
+    let Some(idx) = subcommand_index(argv) else {
+        return false;
+    };
+    if argv.get(idx).and_then(|s| s.to_str()) != Some("for-each-ref") {
+        return false;
+    }
+    argv[idx + 1..].iter().all(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("--no-color" | "--color=never" | "--color=auto")
+        )
+    })
+}
+
+fn fast_color_is_always_or_invalid(
+    repo: &Repository,
+    external: &[rgit_core::store::config_stack::Setting],
+    command: &[u8],
+) -> bool {
+    let entry = repo
+        .effective_config_entry(external, b"color", None, command)
+        .or_else(|| repo.effective_config_entry(external, b"color", None, b"ui"));
+    let Some(entry) = entry else {
+        return false;
+    };
+    match entry
+        .value
+        .as_deref()
+        .map(<[u8]>::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some(b"auto" | b"never") => false,
+        Some(b"always") => true,
+        _ => entry.boolean().is_err(),
+    }
+}
+
+/// Single-repo-open, zero-duplicate-config fast dispatcher for the hottest
+/// pure read-only commands (`branch`, `tag`, `for-each-ref`, `rev-list`, `log`)
+/// when stdout is non-TTY (or `--no-pager`), there are no `-c` overrides,
+/// pathspec flags, or conditional/local config includes, and no promisor remote.
+/// Returns `Ok(None)` to fall back cleanly to the full `run_with_pager` path.
+fn try_run_fast_read(
+    cli: &Cli,
+    argv: &[OsString],
+    subcommand: &str,
+    start: &Path,
+    external_settings: Option<&[rgit_core::store::config_stack::Setting]>,
+    initial_bomb_guard: Option<&(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+    )>,
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
+    if !matches!(
+        subcommand,
+        "branch" | "tag" | "for-each-ref" | "rev-list" | "log"
+    ) {
+        return Ok(None);
+    }
+    if cli.options.directory.as_ref() != start
+        || !cli.options.config_overrides.is_empty()
+        || cli.options.no_replace_objects
+        || cli.options.glob_pathspecs
+        || cli.options.noglob_pathspecs
+        || cli.options.literal_pathspecs
+        || cli.options.icase_pathspecs
+        || (!cli.options.no_pager && terminal::is_terminal())
+    {
+        return Ok(None);
+    }
+    let Some(external) = external_settings else {
+        return Ok(None);
+    };
+    if external
+        .iter()
+        .any(|s| s.entry.section.eq_ignore_ascii_case(b"includeif"))
+    {
+        return Ok(None);
+    }
+    // Check cheap command-shape gates before touching the filesystem so
+    // non-qualifying invocations (e.g. `branch new`, `tag -a`, `log -p`)
+    // never open the repository twice.
+    let branch_flags = if subcommand == "branch" {
+        match fast_branch_list_flags(argv) {
+            Some(flags) => Some(flags),
+            None => return Ok(None),
+        }
+    } else {
+        None
+    };
+    if subcommand == "for-each-ref" && !fast_default_for_each_ref(argv) {
+        return Ok(None);
+    }
+    if let Command::Daily(daily::DailyCommand::Tag(args)) = &cli.command
+        && !daily::is_fast_tag_candidate(args)
+    {
+        return Ok(None);
+    }
+    if let Command::History(history_cli::HistoryCommand::Log(args)) = &cli.command
+        && !daily::is_fast_log_candidate(args)
+    {
+        return Ok(None);
+    }
+    if let Command::Core(CoreCommand::RevList(args)) = &cli.command
+        && args.inputs.iter().any(|arg| arg == b"--stdin")
+    {
+        return Ok(None);
+    }
+
+    let directory = cli.options.directory.as_ref();
+    let repo = Repository::discover_history(directory)?;
+    if repo.has_local_config_includes() || repo.has_promisor_remote() {
+        return Ok(None);
+    }
+
+    let (bg_pre_repo, bg_env_command) = match initial_bomb_guard {
+        Some((pre, env)) => (pre.clone(), env.clone()),
+        None => extract_external_bomb_guard(external),
+    };
+    struct Restore(rgit_core::pathspec::Defaults, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PATH_FLAGS.set(self.0);
+            QUOTE_HIGH.set(self.1);
+        }
+    }
+    let previous = PATH_FLAGS.replace(rgit_core::pathspec::Defaults::default());
+    let _restore = Restore(previous, QUOTE_HIGH.replace(true));
+
+    rgit_core::with_external_bomb_guard_config(bg_pre_repo, bg_env_command, || {
+        let bounded_pure_read = !matches!(&cli.command, Command::Core(CoreCommand::RevList(_)));
+        apply_memory_backstop_for_repo(&repo, bounded_pure_read)?;
+        match &cli.command {
+            Command::Core(CoreCommand::Branch(_)) => {
+                let Some((locals, remotes)) = branch_flags else {
+                    return Ok(None);
+                };
+                if fast_color_is_always_or_invalid(&repo, external, b"branch") {
+                    return Ok(None);
+                }
+                let mut buf = Vec::new();
+                if repo.fast_branch_listing(locals, remotes, &mut buf)? {
+                    out.write_all(&buf)?;
+                    out.flush()?;
+                    return Ok(Some(0));
+                }
+                Ok(None)
+            }
+            Command::Daily(daily::DailyCommand::Tag(args)) => {
+                daily::run_tag_fast(&repo, args, external, out)
+            }
+            Command::Object(plumbing_cli::ObjectCommand::ForEachRef(_)) => {
+                if fast_color_is_always_or_invalid(&repo, external, b"ui") {
+                    return Ok(None);
+                }
+                let format = rgit_core::ref_format::Format::parse(
+                    "%(objectname) %(objecttype)\t%(refname)",
+                )?;
+                let mut warnings = Vec::new();
+                let rows = repo.ref_rows_with_warnings(
+                    &rgit_core::ref_format::RefQuery {
+                        source: rgit_core::ref_format::RefSource::All,
+                        patterns: &[],
+                        include_root: false,
+                        exclude: &[],
+                        start_after: None,
+                        quote: None,
+                        merged: &[],
+                        no_merged: &[],
+                        contains: &[],
+                        no_contains: &[],
+                        points_at: &[],
+                        ignore_case: false,
+                        sort: &[],
+                        count: None,
+                        format: &format,
+                        config_directory: Some(directory),
+                        config_overrides: &[],
+                    },
+                    &mut warnings,
+                )?;
+                for warning in warnings {
+                    use rgit_core::ref_format::RefWarning;
+                    let (kind, name) = match warning {
+                        RefWarning::NonCommit(id, kind) => {
+                            diagnostic!("error: object {id} is a {kind}, not a commit");
+                            continue;
+                        }
+                        RefWarning::BadName(name) => ("ref with broken name", name),
+                        RefWarning::Broken(name) => ("broken ref", name),
+                    };
+                    diagnostic!("warning: ignoring {kind} {}", BStr::new(&name));
+                }
+                out.write_all(rows.as_lines())?;
+                out.flush()?;
+                Ok(Some(0))
+            }
+            Command::Core(CoreCommand::RevList(args)) => {
+                let code = query_cli::run_rev_list_with_repo(&repo, directory, &[], out, args)?;
+                out.flush()?;
+                Ok(Some(code))
+            }
+            Command::History(history_cli::HistoryCommand::Log(args)) => {
+                daily::run_log_fast(&repo, directory, args, external, out)
+            }
+            _ => Ok(None),
+        }
+    })
 }
 
 fn run_fast_diff(

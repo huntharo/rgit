@@ -141,9 +141,55 @@ impl Pages {
 
     /// Read the already-opened pinned descriptor once into a private immutable
     /// buffer, avoiding repeated positional page syscalls and `MAP_POPULATE`
-    /// overhead on small and medium graphs.
+    /// overhead on small and medium graphs. For medium graphs (>= 4 MiB), fill
+    /// stripes in parallel across CPU cores so page-faulting and copies scale.
     pub(super) fn into_bytes(self) -> Result<Box<[u8]>, Error> {
         let mut bytes = vec![0u8; self.len].into_boxed_slice();
+        #[cfg(unix)]
+        {
+            const STRIPE: usize = 2 * 1024 * 1024;
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+            if self.len >= 4 * 1024 * 1024 && workers >= 2 {
+                let stripe_len = self.len.div_ceil(workers).max(STRIPE);
+                let file = &self.file;
+                let io = crate::fsx::current_io_scope();
+                let parallel = std::thread::scope(|scope| -> std::io::Result<bool> {
+                    let mut chunks = bytes.chunks_mut(stripe_len);
+                    let Some(first) = chunks.next() else {
+                        return Ok(true);
+                    };
+                    let mut handles = Vec::new();
+                    let mut offset = first.len();
+                    let mut all_spawned = true;
+                    for chunk in chunks {
+                        let off = offset;
+                        offset += chunk.len();
+                        let io = io.clone();
+                        if let Ok(h) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let _guard = crate::fsx::enter_io_scope(io);
+                            std::os::unix::fs::FileExt::read_exact_at(file, chunk, off as u64)
+                        }) {
+                            handles.push(h);
+                        } else {
+                            all_spawned = false;
+                            break;
+                        }
+                    }
+                    if all_spawned {
+                        std::os::unix::fs::FileExt::read_exact_at(file, first, 0)?;
+                    }
+                    for h in handles {
+                        h.join().map_err(|_| {
+                            std::io::Error::other("commit-graph snapshot worker failed")
+                        })??;
+                    }
+                    Ok(all_spawned)
+                })?;
+                if parallel {
+                    return Ok(bytes);
+                }
+            }
+        }
         self.read(&mut bytes, 0)?;
         Ok(bytes)
     }
@@ -635,7 +681,11 @@ impl Pages {
             Ok(())
         };
 
-        let threads = workers.min(stripes.len());
+        let threads = if total < 2 * 1024 * 1024 {
+            1
+        } else {
+            workers.min(stripes.len())
+        };
         if threads <= 1 {
             let mut scratch = Vec::new();
             for stripe in stripes {

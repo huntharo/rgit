@@ -86,9 +86,12 @@ impl PointMidx {
         if body_len < 12 {
             return Err(Error::Malformed("multi-pack-index header"));
         }
-        let mut head = [0u8; 12];
-        file_read_exact_at(&mut file, &mut head, 0)?;
-        let &[b'M', b'I', b'D', b'X', version, h, chunk_count, bases, ..] = &head else {
+        // Cold-open in one 4 KiB read covering header, chunk table, PNAM, and OIDF
+        // for typical MIDX files, cutting 4 sequential pread64s down to 1.
+        let prefix_len = usize::try_from(body_len.min(4096)).unwrap_or(4096);
+        let mut prefix = vec![0u8; prefix_len];
+        file_read_exact_at(&mut file, &mut prefix, 0)?;
+        let &[b'M', b'I', b'D', b'X', version, h, chunk_count, bases, ..] = &prefix[..12] else {
             return Err(Error::Malformed("multi-pack-index header"));
         };
         if !matches!(version, 1 | 2) || bases != 0 {
@@ -99,7 +102,7 @@ impl PointMidx {
         if h != hash_version(hash) {
             return Err(Error::Malformed("multi-pack-index hash type"));
         }
-        let packs = word(&head, 8)? as usize;
+        let packs = word(&prefix[..12], 8)? as usize;
         if packs > pack_limit {
             return Err(Error::Limit("pack count"));
         }
@@ -112,8 +115,15 @@ impl PointMidx {
         if table_end > body_len {
             return Err(Error::Malformed("multi-pack-index chunk table"));
         }
-        let mut table = vec![0u8; table_bytes_len];
-        file_read_exact_at(&mut file, &mut table, 12)?;
+        let table_owned;
+        let table: &[u8] = if table_end <= prefix.len() as u64 {
+            &prefix[12..table_end as usize]
+        } else {
+            let mut buf = vec![0u8; table_bytes_len];
+            file_read_exact_at(&mut file, &mut buf, 12)?;
+            table_owned = buf;
+            &table_owned
+        };
 
         let mut expected_off = table_end;
         let mut pnam = None;
@@ -126,9 +136,9 @@ impl PointMidx {
         let mut seen_ids = BTreeSet::new();
         for row in 0..chunk_count {
             let at = row * 12;
-            let id = word(&table, at)?;
-            let start = wide(&table, at + 4)?;
-            let end = wide(&table, at + 16)?;
+            let id = word(table, at)?;
+            let start = wide(table, at + 4)?;
+            let end = wide(table, at + 16)?;
             if id == 0
                 || start != expected_off
                 || end < start
@@ -149,7 +159,7 @@ impl PointMidx {
             }
             expected_off = end;
         }
-        if expected_off != body_len || word(&table, chunk_count * 12)? != 0 {
+        if expected_off != body_len || word(table, chunk_count * 12)? != 0 {
             return Err(Error::Malformed("multi-pack-index chunk terminator"));
         }
         let (Some(pnam), Some(oidf), Some(oidl), Some(ooff)) = (pnam, oidf, oidl, ooff) else {
@@ -159,15 +169,26 @@ impl PointMidx {
         if pnam_len > (packs as u64).saturating_mul(256).saturating_add(4) {
             return Err(Error::Malformed("multi-pack-index pack name"));
         }
-        let mut pnam_bytes = vec![0u8; pnam_len as usize];
-        file_read_exact_at(&mut file, &mut pnam_bytes, pnam.0)?;
-        let names = Midx::parse_names_checked(&pnam_bytes, packs, version, hash)?;
+        let pnam_owned;
+        let pnam_bytes: &[u8] = if pnam.1 <= prefix.len() as u64 {
+            &prefix[pnam.0 as usize..pnam.1 as usize]
+        } else {
+            let mut buf = vec![0u8; pnam_len as usize];
+            file_read_exact_at(&mut file, &mut buf, pnam.0)?;
+            pnam_owned = buf;
+            &pnam_owned
+        };
+        let names = Midx::parse_names_checked(pnam_bytes, packs, version, hash)?;
 
         if oidf.1 - oidf.0 != FANOUT_SIZE as u64 {
             return Err(Error::Malformed("object index fanout"));
         }
         let mut fanout_raw = [0u8; FANOUT_SIZE];
-        file_read_exact_at(&mut file, &mut fanout_raw, oidf.0)?;
+        if oidf.1 <= prefix.len() as u64 {
+            fanout_raw.copy_from_slice(&prefix[oidf.0 as usize..oidf.1 as usize]);
+        } else {
+            file_read_exact_at(&mut file, &mut fanout_raw, oidf.0)?;
+        }
         let count = positional_object_count(&fanout_raw)?;
         let mut fanout = [0usize; 257];
         for i in 0..256 {
@@ -362,7 +383,7 @@ impl PointMidx {
     #[inline]
     fn promote_threshold(&self) -> usize {
         if self.promote_len <= 8 * 1024 * 1024 || self.promote_len > PROMOTE_BENEFICIAL_CAP {
-            (self.promote_len / PAGE_BYTES).max(128)
+            self.promote_len / PAGE_BYTES
         } else {
             2048
         }
@@ -537,15 +558,50 @@ impl PointMidx {
         if let Some(resident) = &self.resident {
             let width = self.hash.byte_len();
             let bytes = id.as_bytes();
+            let table: &[u8] = resident.oidl.as_ref();
+            if hi - lo >= 64 {
+                let est = Self::estimate(bytes, lo, hi, None).0.clamp(lo, hi - 1);
+                match table[est * width..][..width].cmp(bytes) {
+                    std::cmp::Ordering::Equal => return Ok((est, Some(true))),
+                    std::cmp::Ordering::Less => {
+                        lo = est + 1;
+                        let mut step = 16usize;
+                        while lo < hi {
+                            let probe = (lo + step - 1).min(hi - 1);
+                            if &table[probe * width..][..width] < bytes {
+                                lo = probe + 1;
+                                step = step.saturating_mul(2);
+                            } else {
+                                hi = probe + 1;
+                                break;
+                            }
+                        }
+                    }
+                    std::cmp::Ordering::Greater => {
+                        hi = est;
+                        let mut step = 16usize;
+                        while lo < hi {
+                            let probe = hi.saturating_sub(step).max(lo);
+                            if &table[probe * width..][..width] >= bytes {
+                                hi = probe;
+                                step = step.saturating_mul(2);
+                            } else {
+                                lo = probe + 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if &resident.oidl[mid * width..][..width] < bytes {
+                if &table[mid * width..][..width] < bytes {
                     lo = mid + 1;
                 } else {
                     hi = mid;
                 }
             }
-            let matched = lo < bucket_end && &resident.oidl[lo * width..][..width] == bytes;
+            let matched = lo < bucket_end && &table[lo * width..][..width] == bytes;
             return Ok((lo, Some(matched)));
         }
         if lo < hi {

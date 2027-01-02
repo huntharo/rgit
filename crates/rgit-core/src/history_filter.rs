@@ -348,6 +348,16 @@ impl TreeChanges {
         Self::with_reader_for_repo(repo, objects)
     }
 
+    /// Open a tree-diff reader tuned for bounded queries (e.g. `log -n 50`,
+    /// `show --cc`, single-commit diffs) that read tens to a few hundred
+    /// scattered trees. Keeps 64 KiB pack windows instead of 256 KiB history
+    /// windows so pack window reads stay below glibc's `MMAP_THRESHOLD` and
+    /// avoid `mmap`/`munmap` TLB churn and 4× over-reading.
+    pub(crate) fn new_bounded(repo: &Repository) -> Result<Self, Error> {
+        let objects = InspectionObjects::new(repo, &repo.common_anchor()?)?;
+        Self::with_reader_for_repo(repo, objects)
+    }
+
     pub(crate) fn with_reader_for_repo(
         repo: &Repository,
         objects: InspectionObjects,
@@ -3261,7 +3271,16 @@ impl Repository {
         let limit = walk.max_count.unwrap_or(usize::MAX);
         let waits = order != crate::rev_list::Order::Default;
         let limited = !options.paths.is_empty() && !options.follow;
-        let mut changes = crate::replace::without_objects(|| TreeChanges::new(self))?;
+        let bounded_page =
+            walk.max_count.is_some_and(|n| n <= 256) && !options.follow && pickaxe.is_none();
+        let bounded_reader = bounded_page || (!limited && !options.follow && pickaxe.is_none());
+        let mut changes = crate::replace::without_objects(|| {
+            if bounded_reader {
+                TreeChanges::new_bounded(self)
+            } else {
+                TreeChanges::new(self)
+            }
+        })?;
         let mut graph = LogGraph::new(rows);
         let (tips, excludes) = match self.graph_starts(rows, revisions, walk)? {
             Some(starts) => starts,
@@ -3296,20 +3315,21 @@ impl Repository {
         if walk.first_parent && waits && tips.len() > 1 {
             return Ok(None);
         }
-        if options.follow || limited {
+        if (options.follow || limited) && !bounded_page {
             changes.objects.expect_long_walk();
         }
         // Promote compact 16B CDAT suffixes for medium non-path graphs on
-        // wider pages (`limit > 100`) so traversal avoids thousands of
+        // wider pages (`limit > 500`) so deep listings avoid thousands of
         // unbuffered 16-byte `pread64`s without paying a multi-MiB copy on
-        // short `-n 50` pages.
-        if !limited && rows.len() <= 250_000 && limit > 100 {
+        // short `-n 50` / `-n 200` pages.
+        if !limited && rows.len() <= 250_000 && limit > 500 {
             rows.promote_wide_non_path();
         }
         let positions: Vec<_> = tips.iter().map(|tip| tip.0).collect();
         let mut renamed = None;
         let mut presence = walker::Presence::default();
         let Some(mut walker) = Walker::new(
+            self,
             graph,
             changes,
             damaged,
@@ -3438,6 +3458,9 @@ impl Repository {
                 continue;
             }
             let bloom_hit = limited && use_bloom && !waits && !rewrite && !replayed;
+            if let Some(max) = walk.max_count {
+                walker.set_remaining(Some(max.saturating_sub(entries.len() + batched_rows.len())));
+            }
             let (show, following) =
                 walker.decide_with_bloom_and_parents(pos, raw_parents.as_slice(), bloom_hit)?;
             let mut data = None;

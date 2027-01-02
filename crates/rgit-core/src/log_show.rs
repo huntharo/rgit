@@ -633,11 +633,623 @@ pub struct ShowDiff<'a> {
     pub filter: Option<&'a DiffFilter>,
 }
 
+/// Compute exact minimum unique hex prefix lengths (`>= min_abbrev`) for a
+/// batch of OIDs in ONE sorted pass over local pack `.idx` files when there
+/// are zero loose object shards and no alternates.
+///
+/// Because every `.idx` OID table is strictly sorted, the longest common hex
+/// prefix between `target` and every other object in a pack is attained by
+/// `target`'s immediate sorted neighbors in its first-byte fanout bucket
+/// (since `min_abbrev >= 4` > 1 nibble, other first-byte buckets cannot extend
+/// the collision past 1 nibble). Returns `None` to fall back cleanly to
+/// `ReadSession::resolve_prefix_cached` whenever loose shards, alternates,
+/// >16 packs, or unexpected `.idx` headers are present.
+#[cfg(unix)]
+fn batch_unique_abbrev_packed(
+    common: &crate::fsx::Anchor,
+    hash: crate::store::HashKind,
+    ids: &[ObjectId],
+    min_abbrev: usize,
+) -> Option<Vec<usize>> {
+    use std::os::unix::fs::FileExt;
+
+    if ids.is_empty() || min_abbrev < 4 {
+        return None;
+    }
+    if common.lstat(b"objects/info/alternates").ok()?.is_some() {
+        return None;
+    }
+    let objects = common.sub(b"objects").ok()?;
+    for (name, _) in objects.read_dir_types(b"").ok()? {
+        if name.len() == 2 && name.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+    }
+    let pack_dir = objects.sub(b"pack").ok()?;
+    let mut idx_names: Vec<Vec<u8>> = pack_dir
+        .read_dir_types(b"")
+        .ok()?
+        .into_iter()
+        .filter_map(|(name, _)| name.ends_with(b".idx").then_some(name))
+        .collect();
+    if idx_names.is_empty() || idx_names.len() > 16 {
+        return None;
+    }
+    idx_names.sort();
+
+    let oid_len = hash.byte_len();
+    let hex_len = oid_len * 2;
+    let mut sorted: Vec<(ObjectId, usize)> =
+        ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    sorted.sort_unstable_by_key(|&(id, _)| id);
+
+    let mut lengths = vec![min_abbrev.min(hex_len); ids.len()];
+    const WINDOW: usize = 4096;
+    let max_per_win = (WINDOW / oid_len).max(1);
+    let mut win_buf = [0u8; WINDOW];
+    let mut idx_hdr = [0u8; 8 + 256 * 4];
+    let mut nbr_buf = [0u8; 32];
+
+    #[inline]
+    fn common_hex_nibbles(a: &[u8], b: &[u8]) -> usize {
+        let mut n = 0usize;
+        for (&x, &y) in a.iter().zip(b) {
+            if x == y {
+                n += 2;
+            } else {
+                if (x >> 4) == (y >> 4) {
+                    n += 1;
+                }
+                break;
+            }
+        }
+        n
+    }
+
+    for idx_name in &idx_names {
+        let (idx_file, idx_meta) = pack_dir.open_read(idx_name).ok()?;
+        let idx_len = idx_meta.len;
+        if idx_len < (idx_hdr.len() + 2 * oid_len) as u64 {
+            return None;
+        }
+        if idx_file.read_at(&mut idx_hdr, 0).ok()? != idx_hdr.len()
+            || &idx_hdr[..8] != b"\xfftOc\x00\x00\x00\x02"
+        {
+            return None;
+        }
+        let fanout = |b: usize| -> usize {
+            let at = 8 + b * 4;
+            u32::from_be_bytes([
+                idx_hdr[at],
+                idx_hdr[at + 1],
+                idx_hdr[at + 2],
+                idx_hdr[at + 3],
+            ]) as usize
+        };
+        let total = fanout(255);
+        if total == 0 {
+            continue;
+        }
+        let oids_start = idx_hdr.len() as u64;
+        let min_end = (total as u64)
+            .checked_mul((oid_len + 8) as u64)?
+            .checked_add(oids_start)?
+            .checked_add((2 * oid_len) as u64)?;
+        if min_end > idx_len {
+            return None;
+        }
+
+        let mut cached_lo = 0usize;
+        let mut cached_count = 0usize;
+
+        for &(id, orig_idx) in &sorted {
+            let target = id.as_bytes();
+            let b0 = usize::from(target[0]);
+            let bucket_lo = if b0 == 0 { 0 } else { fanout(b0 - 1) };
+            let bucket_hi = fanout(b0);
+            if bucket_lo > bucket_hi || bucket_hi > total {
+                return None;
+            }
+            if bucket_lo == bucket_hi {
+                continue;
+            }
+            let mut lo = bucket_lo;
+            let mut hi = bucket_hi;
+            let mut lower_bound = None;
+
+            if cached_count > 0 && cached_lo >= bucket_lo && cached_lo + cached_count <= bucket_hi {
+                let first_c = &win_buf[..oid_len];
+                let last_c = &win_buf[(cached_count - 1) * oid_len..cached_count * oid_len];
+                if target >= first_c && target <= last_c {
+                    let mut a = 0usize;
+                    let mut b = cached_count;
+                    while a < b {
+                        let mid = a + (b - a) / 2;
+                        let cand = &win_buf[mid * oid_len..(mid + 1) * oid_len];
+                        if cand < target {
+                            a = mid + 1;
+                        } else {
+                            b = mid;
+                        }
+                    }
+                    lower_bound = Some(cached_lo + a);
+                } else if target > last_c {
+                    lo = cached_lo + cached_count;
+                }
+            }
+
+            let mut first_probe = true;
+            while lower_bound.is_none() && lo < hi {
+                let count = hi - lo;
+                let (win_lo, win_count) = if count <= max_per_win {
+                    (lo, count)
+                } else if first_probe {
+                    first_probe = false;
+                    let key = u64::from(u16::from_be_bytes([target[1], target[2]]));
+                    let est = bucket_lo + (((bucket_hi - bucket_lo) as u64 * key) >> 16) as usize;
+                    let half = max_per_win / 2;
+                    let start = est.saturating_sub(half).max(lo).min(hi - max_per_win);
+                    (start, max_per_win)
+                } else {
+                    let mid = lo + count / 2;
+                    let half = max_per_win / 2;
+                    let start = mid.saturating_sub(half).max(lo).min(hi - max_per_win);
+                    (start, max_per_win)
+                };
+                let byte_len = win_count * oid_len;
+                let file_off = oids_start + (win_lo as u64) * (oid_len as u64);
+                if idx_file.read_at(&mut win_buf[..byte_len], file_off).ok()? != byte_len {
+                    return None;
+                }
+                cached_lo = win_lo;
+                cached_count = win_count;
+                let first_c = &win_buf[..oid_len];
+                let last_c = &win_buf[(win_count - 1) * oid_len..byte_len];
+                if target < first_c {
+                    hi = win_lo;
+                    continue;
+                }
+                if target > last_c {
+                    lo = win_lo + win_count;
+                    continue;
+                }
+                let mut a = 0usize;
+                let mut b = win_count;
+                while a < b {
+                    let mid = a + (b - a) / 2;
+                    let cand = &win_buf[mid * oid_len..(mid + 1) * oid_len];
+                    if cand < target {
+                        a = mid + 1;
+                    } else {
+                        b = mid;
+                    }
+                }
+                lower_bound = Some(win_lo + a);
+            }
+            let pos = lower_bound.unwrap_or(lo);
+
+            let mut check_row = |row: usize| -> Option<bool> {
+                let bytes: &[u8] =
+                    if cached_count > 0 && row >= cached_lo && row < cached_lo + cached_count {
+                        let rel = (row - cached_lo) * oid_len;
+                        &win_buf[rel..rel + oid_len]
+                    } else {
+                        let off = oids_start + (row as u64) * (oid_len as u64);
+                        if idx_file.read_at(&mut nbr_buf[..oid_len], off).ok()? != oid_len {
+                            return None;
+                        }
+                        &nbr_buf[..oid_len]
+                    };
+                if bytes == target {
+                    return Some(true);
+                }
+                let need = (common_hex_nibbles(target, bytes) + 1).min(hex_len);
+                if need > lengths[orig_idx] {
+                    lengths[orig_idx] = need;
+                }
+                Some(false)
+            };
+
+            if pos > bucket_lo {
+                check_row(pos - 1)?;
+            }
+            if pos < bucket_hi {
+                let exact = check_row(pos)?;
+                if exact && pos + 1 < bucket_hi {
+                    check_row(pos + 1)?;
+                }
+            }
+        }
+    }
+    Some(lengths)
+}
+
 impl Repository {
     pub fn discover_history(directory: &std::path::Path) -> Result<Self, Error> {
         Ok(Self {
             inner: crate::store::Repository::discover_transport(directory)?,
         })
+    }
+
+    /// True when repository-local or worktree config contains `[include]` or
+    /// `[includeIf]` directives that require full `config_stack` expansion.
+    pub fn has_local_config_includes(&self) -> bool {
+        let has_inc = |cfg: &crate::store::config::Config| {
+            cfg.entries().iter().any(|entry| {
+                entry.section.eq_ignore_ascii_case(b"include")
+                    || entry.section.eq_ignore_ascii_case(b"includeif")
+            })
+        };
+        has_inc(self.inner.config()) || self.inner.worktree_config().is_some_and(has_inc)
+    }
+
+    /// True when the repository has a partial-clone promisor remote configured.
+    pub fn has_promisor_remote(&self) -> bool {
+        crate::transport::promisor::configured(&self.inner)
+    }
+
+    /// Look up the effective last-wins config entry across already-loaded
+    /// external settings (system/global/command) and this repository's local +
+    /// worktree config without re-reading any config files from disk.
+    ///
+    /// Callers must only use this when `overrides` are empty and neither
+    /// `external` nor this repository has conditional/local includes.
+    pub fn effective_config_entry(
+        &self,
+        external: &[crate::store::config_stack::Setting],
+        section: &[u8],
+        subsection: Option<&[u8]>,
+        name: &[u8],
+    ) -> Option<crate::store::config::Entry> {
+        use crate::store::config_stack::Scope;
+        let matches = |entry: &crate::store::config::Entry| {
+            entry.section.as_ref() == section
+                && entry.subsection.as_deref() == subsection
+                && entry.name.as_slice() == name
+        };
+        if let Some(found) = external
+            .iter()
+            .rev()
+            .find(|s| s.scope == Scope::Command && matches(&s.entry))
+        {
+            return Some(found.entry.clone());
+        }
+        if let Some(worktree) = self.inner.worktree_config()
+            && let Some(found) = worktree.entries().iter().rev().find(|e| matches(e))
+        {
+            return Some(found.clone());
+        }
+        if let Some(found) = self
+            .inner
+            .config()
+            .entries()
+            .iter()
+            .rev()
+            .find(|e| matches(e))
+        {
+            return Some(found.clone());
+        }
+        external
+            .iter()
+            .rev()
+            .find(|s| matches!(s.scope, Scope::System | Scope::Global) && matches(&s.entry))
+            .map(|s| s.entry.clone())
+    }
+
+    /// True if a worktree `.mailmap` entry exists as a symlink.
+    pub fn worktree_mailmap_is_symlink(&self) -> Result<bool, Error> {
+        Ok(self
+            .inner
+            .worktree_anchor()
+            .map(|root| root.lstat(b".mailmap"))
+            .transpose()?
+            .flatten()
+            .is_some_and(|meta| meta.kind == crate::fsx::Kind::Symlink))
+    }
+
+    /// Single-session streaming fast path for plain `log -n N --oneline`
+    /// (`1 <= N <= 256`, default committer-date order, no diffs, paths, filters,
+    /// decorations, notes, color, or graph).
+    ///
+    /// Opens ONE `ObjectDatabase` / `ReadSession` shared between commit reads,
+    /// `auto_abbrev`, and prefix disambiguation, avoiding a second `.idx` open,
+    /// commit-graph load, and intermediate `Vec<HistoryEntry>` allocations.
+    /// Returns `Ok(true)` when formatted into `out`, or `Ok(false)` (leaving
+    /// `out` untouched) when any edge case requires the general history path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_stream_oneline_log(
+        &self,
+        revisions: &[&BStr],
+        first_parent: bool,
+        limit: usize,
+        abbrev_override: Option<usize>,
+        no_abbrev_commit: bool,
+        encoding: Encoding,
+        effective_core_abbrev: Option<&[u8]>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
+        use std::cmp::Reverse;
+        use std::collections::{BinaryHeap, HashSet};
+        use std::ops::Range;
+
+        if limit == 0 {
+            return Ok(true);
+        }
+        if limit > 256 || revisions.len() > 1 {
+            return Ok(false);
+        }
+        let target_rev = match revisions {
+            [] => None,
+            [rev] => {
+                let bytes: &[u8] = rev.as_ref();
+                if bytes == b"HEAD" {
+                    None
+                } else if bytes.is_empty()
+                    || bytes.starts_with(b"^")
+                    || bytes.contains(&b'.')
+                    || bytes.contains(&b':')
+                {
+                    return Ok(false);
+                } else {
+                    Some(*rev)
+                }
+            }
+            _ => return Ok(false),
+        };
+
+        let limits = GraphLimits::default();
+        let common = self.common_anchor()?;
+        if self.config_bool("core.commitgraph")? != Some(false)
+            && let Err(error) = crate::store::commit_graph::WalkGraph::open_query(
+                &common.sub(b"objects")?,
+                self.object_hash(),
+                &[],
+            )
+            && !matches!(
+                error,
+                crate::store::Error::Malformed("missing commit-graph chain layer")
+            )
+        {
+            return Err(error.into());
+        }
+        let mut overrides = self.parent_overrides(&common, limits)?;
+        let db = self.inner.object_database()?;
+        if db.has_replacements() {
+            return Ok(false);
+        }
+        let mut session = crate::store::odb::ReadSession::new(db);
+        let tip: ObjectId = match target_rev {
+            None => {
+                let refs = self.inner.head_view()?;
+                match self.resolve_commit_with_refs(BStr::new(b"HEAD"), &refs, &mut session) {
+                    Ok(oid) => oid.into(),
+                    Err(_) => return Ok(false),
+                }
+            }
+            Some(rev) => {
+                let refs = self.inner.lookup_view()?;
+                match self.resolve_commit_with_refs(rev, &refs, &mut session) {
+                    Ok(oid) => oid.into(),
+                    Err(_) => return Ok(false),
+                }
+            }
+        };
+
+        let hash = self.object_hash();
+        let hex_len = hash.byte_len() * 2;
+        let min_abbrev = if no_abbrev_commit {
+            hex_len
+        } else if let Some(n) = abbrev_override {
+            n.clamp(4, hex_len)
+        } else {
+            let configured = effective_core_abbrev
+                .map(std::borrow::Cow::Borrowed)
+                .or_else(|| self.config_cow("core.abbrev"));
+            let explicit = configured
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|value| match value {
+                    v if ["no", "false", "off"]
+                        .iter()
+                        .any(|word| v.eq_ignore_ascii_case(word)) =>
+                    {
+                        Some(hex_len)
+                    }
+                    number => crate::store::config_query::parse_integer(number.as_bytes())
+                        .ok()
+                        .and_then(|n| usize::try_from(n).ok()),
+                });
+            match explicit {
+                Some(n) => n.clamp(4, hex_len),
+                None => session.auto_abbrev()?.clamp(4, hex_len),
+            }
+        };
+
+        struct ParsedOneline {
+            data: Vec<u8>,
+            parents: Vec<ObjectId>,
+            time: i64,
+            encoding: Option<Range<usize>>,
+            message_start: usize,
+        }
+
+        let parse_commit = |data: Vec<u8>,
+                            id: ObjectId,
+                            overrides: &mut crate::graph::ParentOverrides|
+         -> Option<ParsedOneline> {
+            let (parents, time, encoding_range, message_start) = {
+                let parsed = Commit::parse(&data, hash).ok()?;
+                let base = data.as_ptr() as usize;
+                let encoding_range = parsed.encoding.map(|enc| {
+                    let start = (enc.as_ptr() as usize) - base;
+                    start..start + enc.len()
+                });
+                let message_start = (parsed.message.as_ptr() as usize) - base;
+                (
+                    parsed.parents,
+                    parsed.committer.seconds,
+                    encoding_range,
+                    message_start,
+                )
+            };
+            let parents = overrides.take_parents(id, parents);
+            Some(ParsedOneline {
+                data,
+                parents,
+                time,
+                encoding: encoding_range,
+                message_start,
+            })
+        };
+
+        let start_len = out.len();
+        let mut nodes: HashMap<ObjectId, ParsedOneline, crate::store::odb::OdbKeyBuildHasher> =
+            HashMap::with_capacity_and_hasher(
+                limit.saturating_mul(2),
+                crate::store::odb::OdbKeyBuildHasher,
+            );
+        let mut queued: HashSet<ObjectId, crate::store::odb::OdbKeyBuildHasher> =
+            HashSet::with_capacity_and_hasher(
+                limit.saturating_mul(2),
+                crate::store::odb::OdbKeyBuildHasher,
+            );
+        let mut ready: BinaryHeap<(i64, Reverse<usize>, ObjectId)> =
+            BinaryHeap::with_capacity(limit.min(64) + 4);
+        let mut edges = 0usize;
+
+        let load_into =
+            |id: ObjectId,
+             session: &mut crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
+             overrides: &mut crate::graph::ParentOverrides,
+             nodes: &mut HashMap<ObjectId, ParsedOneline, crate::store::odb::OdbKeyBuildHasher>,
+             edges: &mut usize|
+             -> Result<Option<i64>, Error> {
+                let Ok(obj) = session.read(id.oid()) else {
+                    return Ok(None);
+                };
+                if obj.kind != crate::store::ObjectKind::Commit {
+                    return Ok(None);
+                }
+                let Some(parsed) = parse_commit(obj.data, id, overrides) else {
+                    return Ok(None);
+                };
+                *edges = edges.saturating_add(parsed.parents.len());
+                if nodes.len() >= limits.max_commits || *edges > limits.max_parent_links {
+                    return Err(store_corrupt("History query limit exceeded"));
+                }
+                let time = parsed.time;
+                nodes.insert(id, parsed);
+                Ok(Some(time))
+            };
+
+        let Some(tip_time) = load_into(tip, &mut session, &mut overrides, &mut nodes, &mut edges)?
+        else {
+            return Ok(false);
+        };
+        queued.insert(tip);
+        ready.push((tip_time, Reverse(queued.len()), tip));
+
+        let mut emitted_commits: Vec<(ObjectId, ParsedOneline)> = Vec::with_capacity(limit);
+        while emitted_commits.len() < limit
+            && let Some((_, _, id)) = ready.pop()
+        {
+            let Some(parsed) = nodes.remove(&id) else {
+                out.truncate(start_len);
+                return Ok(false);
+            };
+            if emitted_commits.len() + 1 < limit {
+                let follow_len = if first_parent {
+                    parsed.parents.len().min(1)
+                } else {
+                    parsed.parents.len()
+                };
+                for &parent in &parsed.parents[..follow_len] {
+                    if queued.insert(parent) {
+                        let Some(ptime) = load_into(
+                            parent,
+                            &mut session,
+                            &mut overrides,
+                            &mut nodes,
+                            &mut edges,
+                        )?
+                        else {
+                            out.truncate(start_len);
+                            return Ok(false);
+                        };
+                        ready.push((ptime, Reverse(queued.len()), parent));
+                    }
+                }
+            }
+            emitted_commits.push((id, parsed));
+        }
+
+        // Batch-compute exact minimum unique abbreviation lengths in ONE sorted
+        // `.idx` neighbor pass when there are zero loose object shards and no
+        // alternates (eliminates N loose-shard `newfstatat`s + ~3N `.idx` reads).
+        let fast_abbrevs: Option<Vec<usize>> = if min_abbrev == hex_len {
+            Some(vec![hex_len; emitted_commits.len()])
+        } else {
+            #[cfg(unix)]
+            {
+                let ids: Vec<ObjectId> = emitted_commits.iter().map(|(id, _)| *id).collect();
+                batch_unique_abbrev_packed(&common, hash, &ids, min_abbrev)
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        };
+
+        let mut loose = crate::store::odb::LoosePrefixes::default();
+        let mut hex_buf = [0u8; 64];
+        out.reserve(emitted_commits.len().saturating_mul(80));
+
+        for (idx, (id, parsed)) in emitted_commits.into_iter().enumerate() {
+            for (pair, &byte) in hex_buf.as_chunks_mut::<2>().0.iter_mut().zip(id.as_bytes()) {
+                *pair = rgit_kernel::oid::hex_byte(byte);
+            }
+            let chosen = if let Some(lengths) = &fast_abbrevs {
+                lengths[idx]
+            } else {
+                let mut len_ok = hex_len;
+                for len in min_abbrev..hex_len {
+                    match session.resolve_prefix_cached(&hex_buf[..len], &mut loose) {
+                        Ok(Some(found)) if found == id.oid() => {
+                            len_ok = len;
+                            break;
+                        }
+                        Ok(_)
+                        | Err(crate::store::Error::Malformed("ambiguous abbreviated object ID")) => {
+                        }
+                        Err(error) => {
+                            out.truncate(start_len);
+                            return Err(error.into());
+                        }
+                    }
+                }
+                len_ok
+            };
+            out.extend_from_slice(&hex_buf[..chosen]);
+            out.push(b' ');
+
+            let commit_enc = parsed.encoding.as_ref().map(|r| &parsed.data[r.clone()]);
+            let raw_msg = &parsed.data[parsed.message_start..];
+            let msg = if commit_enc.is_some() || encoding != Encoding::Utf8 {
+                encoding.convert(commit_enc, raw_msg)
+            } else {
+                std::borrow::Cow::Borrowed(raw_msg)
+            };
+            let mut first_line = true;
+            for line in subject_lines(&msg) {
+                if !first_line {
+                    out.push(b' ');
+                }
+                first_line = false;
+                out.extend_from_slice(line);
+            }
+            out.push(b'\n');
+        }
+        Ok(true)
     }
 
     pub fn history_diff(

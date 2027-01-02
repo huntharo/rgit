@@ -1080,7 +1080,6 @@ impl LocalRepository {
             snapshot.modified(),
             |_| {
                 let mut reader = crate::store::odb::ReadSession::new(db);
-                reader.expect_long_walk();
                 self.diff_checkout_trees(&mut reader, old_oid, dest_oid)
             },
         )? {
@@ -1210,7 +1209,6 @@ impl LocalRepository {
             (wt, &self.store),
             |path| updates.contains(path),
         );
-
         let checkout = Checkout::branch_immediate(
             self,
             &source_sub,
@@ -1244,6 +1242,27 @@ impl LocalRepository {
         let mut first_dirty = records_end;
         let mut new_count = 0u32;
         let mut installed_offsets: Vec<(Vec<u8>, usize)> = Vec::with_capacity(updates.len());
+        let mut delta_spans: Vec<journal::IndexDeltaSpan> = Vec::with_capacity(updates.len() + 4);
+        let push_span = |spans: &mut Vec<journal::IndexDeltaSpan>,
+                         old_lo: usize,
+                         old_hi: usize,
+                         new_lo: usize,
+                         new_hi: usize| {
+            if let Some(last) = spans.last_mut()
+                && last.old_hi == old_lo
+                && last.new_hi == new_lo
+            {
+                last.old_hi = old_hi;
+                last.new_hi = new_hi;
+            } else {
+                spans.push(journal::IndexDeltaSpan {
+                    old_lo,
+                    old_hi,
+                    new_lo,
+                    new_hi,
+                });
+            }
+        };
         let mut stale_iter = stale.iter().copied().peekable();
         let mut upd_iter = updates.iter().peekable();
         let mut pos = 0usize;
@@ -1275,6 +1294,7 @@ impl LocalRepository {
                         let rec_offset = out.len();
                         first_dirty = first_dirty.min(rec_offset);
                         append_v2_record(&mut out, &row, self.hash());
+                        push_span(&mut delta_spans, start, start, rec_offset, out.len());
                         installed_offsets.push((up.clone(), rec_offset));
                         new_count = new_count
                             .checked_add(1)
@@ -1306,6 +1326,7 @@ impl LocalRepository {
                             .checked_add(1)
                             .ok_or(Error::UnsupportedCapability("index entry count"))?;
                     }
+                    push_span(&mut delta_spans, start, end, rec_offset, out.len());
                     cursor = end;
                     pos += 1;
                 }
@@ -1320,6 +1341,7 @@ impl LocalRepository {
                         first_dirty = first_dirty.min(rec_offset);
                         out.extend_from_slice(&original[start..end]);
                         super::index::stat::write_stat_at(&mut out, rec_offset, new_stat)?;
+                        push_span(&mut delta_spans, start, end, rec_offset, out.len());
                         cursor = end;
                     }
                     new_count = new_count
@@ -1343,6 +1365,13 @@ impl LocalRepository {
                         let rec_offset = out.len();
                         first_dirty = first_dirty.min(rec_offset);
                         append_v2_record(&mut out, &row, self.hash());
+                        push_span(
+                            &mut delta_spans,
+                            records_end,
+                            records_end,
+                            rec_offset,
+                            out.len(),
+                        );
                         installed_offsets.push((up.clone(), rec_offset));
                         new_count = new_count
                             .checked_add(1)
@@ -1357,94 +1386,259 @@ impl LocalRepository {
         }
         if new_count != view.len() as u32 {
             first_dirty = 8;
+            delta_spans.insert(
+                0,
+                journal::IndexDeltaSpan {
+                    old_lo: 8,
+                    old_hi: 12,
+                    new_lo: 8,
+                    new_hi: 12,
+                },
+            );
         }
         out[8..12].copy_from_slice(&new_count.to_be_bytes());
+        let new_records_end = out.len();
         if let Some(mut cache) = cache_tree {
-            let mut p = 0usize;
-            let mut u = updates.iter().peekable();
-            let row_iter = std::iter::from_fn(|| {
-                loop {
-                    let cp = (p < view.len()).then(|| view.path(p));
-                    let up = u.peek().copied();
-                    match (cp, up) {
-                        (Some(cp), Some(up)) if up.as_slice() < cp => {
-                            let up = u.next()?;
-                            if let Some(&leaf) = target_sub.get(up) {
-                                return Some(crate::store::index::EntryRef {
-                                    path: up.as_slice(),
-                                    mode: leaf.mode,
-                                    id: leaf.oid.into(),
-                                    stage: 0,
-                                    assume_valid: false,
-                                    skip_worktree: false,
-                                    intent_to_add: false,
-                                    stat: Default::default(),
-                                });
-                            }
+            if root_tree_matches_old && !saw_staged_diff && updates.len() < view.len() / 8 {
+                // O(updates * depth * log N) incremental cache-tree update:
+                // compute exact per-directory entry count deltas and apply
+                // authenticated new directory OIDs without scanning all rows.
+                let mut dir_deltas: std::collections::HashMap<&[u8], isize> =
+                    std::collections::HashMap::new();
+                for path in &updates {
+                    let was_present = source_sub.contains_key(path);
+                    let now_present = target_sub.contains_key(path);
+                    let delta = isize::from(now_present) - isize::from(was_present);
+                    if delta != 0 {
+                        *dir_deltas.entry(b"").or_insert(0) += delta;
+                        for parent in super::branch::parents(path) {
+                            *dir_deltas.entry(parent).or_insert(0) += delta;
                         }
-                        (Some(cp), Some(up)) if up.as_slice() == cp => {
-                            let up = u.next()?;
-                            p += 1;
-                            if let Some(&leaf) = target_sub.get(up) {
-                                return Some(crate::store::index::EntryRef {
-                                    path: up.as_slice(),
-                                    mode: leaf.mode,
-                                    id: leaf.oid.into(),
-                                    stage: 0,
-                                    assume_valid: false,
-                                    skip_worktree: false,
-                                    intent_to_add: false,
-                                    stat: Default::default(),
-                                });
-                            }
-                        }
-                        (Some(_), _) => {
-                            let cur = view.get(p);
-                            p += 1;
-                            return cur;
-                        }
-                        (None, Some(_)) => {
-                            let up = u.next()?;
-                            if let Some(&leaf) = target_sub.get(up) {
-                                return Some(crate::store::index::EntryRef {
-                                    path: up.as_slice(),
-                                    mode: leaf.mode,
-                                    id: leaf.oid.into(),
-                                    stage: 0,
-                                    assume_valid: false,
-                                    skip_worktree: false,
-                                    intent_to_add: false,
-                                    stat: Default::default(),
-                                });
-                            }
-                        }
-                        (None, None) => return None,
                     }
                 }
-            });
-            cache.bind(row_iter);
-            if root_tree_matches_old && !saw_staged_diff {
-                for (dir, &oid) in &diff.new_dirs {
-                    let mut idx = 0usize;
-                    let mut ok = true;
-                    for name in dir.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
-                        if let Some(&child) = cache.dirs[idx].children.get(name) {
-                            idx = child;
-                        } else {
-                            ok = false;
-                            break;
+                // Drop directories whose entire contents were removed.
+                let mut maybe_empty: Vec<&[u8]> = dir_deltas
+                    .iter()
+                    .filter(|&(&dir, &d)| !dir.is_empty() && d < 0)
+                    .map(|(&dir, _)| dir)
+                    .collect();
+                maybe_empty.sort_unstable_by_key(|a| std::cmp::Reverse(a.len()));
+                for dir in maybe_empty {
+                    let (lo, hi) = view.directory_range(dir);
+                    let next = (hi - lo) as isize + dir_deltas[dir];
+                    if next <= 0 && !diff.new_dirs.contains_key(dir) {
+                        let mut parts = dir.split(|&b| b == b'/');
+                        if let Some(leaf) = parts.next_back() {
+                            let mut idx = 0usize;
+                            let mut ok = true;
+                            for part in parts {
+                                if let Some(&child) = cache.dirs[idx].children.get(part) {
+                                    idx = child;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                cache.dirs[idx].children.remove(leaf);
+                            }
                         }
                     }
-                    if ok && !cache.dirs[idx].rows.is_empty() {
-                        cache.dirs[idx].cached = Some((cache.dirs[idx].rows.len(), oid.into()));
+                }
+                for (dir, &oid) in &diff.new_dirs {
+                    let (lo, hi) = view.directory_range(dir);
+                    let delta = dir_deltas.get(dir.as_slice()).copied().unwrap_or(0);
+                    let next_count = (hi - lo) as isize + delta;
+                    if next_count > 0 {
+                        let mut idx = 0usize;
+                        for name in dir.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
+                            idx = if let Some(&child) = cache.dirs[idx].children.get(name) {
+                                child
+                            } else {
+                                let next = cache.dirs.len();
+                                cache
+                                    .dirs
+                                    .push(crate::store::index::cache_tree::Directory::default());
+                                cache.dirs[idx].children.insert(name.to_vec(), next);
+                                next
+                            };
+                        }
+                        cache.dirs[idx].cached = Some((next_count as usize, oid.into()));
+                    }
+                }
+            } else {
+                let mut p = 0usize;
+                let mut u = updates.iter().peekable();
+                let row_iter = std::iter::from_fn(|| {
+                    loop {
+                        let cp = (p < view.len()).then(|| view.path(p));
+                        let up = u.peek().copied();
+                        match (cp, up) {
+                            (Some(cp), Some(up)) if up.as_slice() < cp => {
+                                let up = u.next()?;
+                                if let Some(&leaf) = target_sub.get(up) {
+                                    return Some(crate::store::index::EntryRef {
+                                        path: up.as_slice(),
+                                        mode: leaf.mode,
+                                        id: leaf.oid.into(),
+                                        stage: 0,
+                                        assume_valid: false,
+                                        skip_worktree: false,
+                                        intent_to_add: false,
+                                        stat: Default::default(),
+                                    });
+                                }
+                            }
+                            (Some(cp), Some(up)) if up.as_slice() == cp => {
+                                let up = u.next()?;
+                                p += 1;
+                                if let Some(&leaf) = target_sub.get(up) {
+                                    return Some(crate::store::index::EntryRef {
+                                        path: up.as_slice(),
+                                        mode: leaf.mode,
+                                        id: leaf.oid.into(),
+                                        stage: 0,
+                                        assume_valid: false,
+                                        skip_worktree: false,
+                                        intent_to_add: false,
+                                        stat: Default::default(),
+                                    });
+                                }
+                            }
+                            (Some(_), _) => {
+                                let cur = view.get(p);
+                                p += 1;
+                                return cur;
+                            }
+                            (None, Some(_)) => {
+                                let up = u.next()?;
+                                if let Some(&leaf) = target_sub.get(up) {
+                                    return Some(crate::store::index::EntryRef {
+                                        path: up.as_slice(),
+                                        mode: leaf.mode,
+                                        id: leaf.oid.into(),
+                                        stage: 0,
+                                        assume_valid: false,
+                                        skip_worktree: false,
+                                        intent_to_add: false,
+                                        stat: Default::default(),
+                                    });
+                                }
+                            }
+                            (None, None) => return None,
+                        }
+                    }
+                });
+                cache.bind(row_iter);
+                if root_tree_matches_old && !saw_staged_diff {
+                    for (dir, &oid) in &diff.new_dirs {
+                        let mut idx = 0usize;
+                        let mut ok = true;
+                        for name in dir.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
+                            if let Some(&child) = cache.dirs[idx].children.get(name) {
+                                idx = child;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok && !cache.dirs[idx].rows.is_empty() {
+                            cache.dirs[idx].cached = Some((cache.dirs[idx].rows.len(), oid.into()));
+                        }
                     }
                 }
             }
             let tree_ext = cache.extension()?;
             out.extend_from_slice(&tree_ext);
         }
-        let digest = view.updated_checksum_from(&out, first_dirty)?;
+        let min_installed = installed_offsets
+            .iter()
+            .map(|(_, off)| *off)
+            .min()
+            .unwrap_or(out.len());
+        // When `first_dirty` is earlier than `min_installed` (for example,
+        // byte 8 when entry count changes, or an earlier deleted file), save
+        // a checksum state right at `min_installed` during the first pass so
+        // post-install stat patching never re-hashes `out[..min_installed]`.
+        let (digest, post_install_checkpoint) = if first_dirty < 128 * 1024
+            && min_installed >= 64 * 1024
+            && min_installed < out.len()
+        {
+            let mut hasher = crate::store::loose::Checksum::new(self.hash());
+            hasher.update(&out[..min_installed]);
+            let saved = match &hasher {
+                crate::store::loose::Checksum::Sha1(h) => {
+                    crate::store::loose::Checksum::Sha1(h.clone())
+                }
+                crate::store::loose::Checksum::Sha256(h) => {
+                    crate::store::loose::Checksum::Sha256(h.clone())
+                }
+            };
+            hasher.update(&out[min_installed..]);
+            (
+                ObjectId::from(hasher.finish()?),
+                Some((min_installed, saved)),
+            )
+        } else {
+            (view.updated_checksum_from(&out, first_dirty)?, None)
+        };
         out.extend_from_slice(digest.as_slice());
+        // Diff the extension + checksum tail (`records_end..`) via common
+        // prefix/suffix so unchanged TREE subtrees are copied rather than stored.
+        {
+            let old_tail = &original[records_end..];
+            let new_tail = &out[new_records_end..];
+            let min_t = old_tail.len().min(new_tail.len());
+            let mut tp = 0usize;
+            while tp + 64 <= min_t && old_tail[tp..tp + 64] == new_tail[tp..tp + 64] {
+                tp += 64;
+            }
+            while tp < min_t && old_tail[tp] == new_tail[tp] {
+                tp += 1;
+            }
+            // Keep the trailing checksum outside the shared suffix.
+            let width = self.hash().byte_len();
+            let old_body_tail = old_tail.len().saturating_sub(width);
+            let new_body_tail = new_tail.len().saturating_sub(width);
+            let tp_body = tp.min(old_body_tail).min(new_body_tail);
+            let rem_min = (old_body_tail - tp_body).min(new_body_tail - tp_body);
+            let mut ts = 0usize;
+            while ts + 64 <= rem_min
+                && old_tail[old_body_tail - ts - 64..old_body_tail - ts]
+                    == new_tail[new_body_tail - ts - 64..new_body_tail - ts]
+            {
+                ts += 64;
+            }
+            while ts < rem_min
+                && old_tail[old_body_tail - ts - 1] == new_tail[new_body_tail - ts - 1]
+            {
+                ts += 1;
+            }
+            if ts > 64 {
+                push_span(
+                    &mut delta_spans,
+                    records_end + tp_body,
+                    records_end + old_body_tail - ts,
+                    new_records_end + tp_body,
+                    new_records_end + new_body_tail - ts,
+                );
+                push_span(
+                    &mut delta_spans,
+                    original.len() - width,
+                    original.len(),
+                    out.len() - width,
+                    out.len(),
+                );
+            } else {
+                push_span(
+                    &mut delta_spans,
+                    records_end + tp_body,
+                    original.len(),
+                    new_records_end + tp_body,
+                    out.len(),
+                );
+            }
+        }
         let mut bytes = out;
 
         let donors = super::cow::Donors::discover(self, wt, true)?;
@@ -1491,7 +1685,7 @@ impl LocalRepository {
                     }
                 })?;
                 if journaled {
-                    journal::save(
+                    journal::save_with_delta(
                         self,
                         (!detached_same).then_some((
                             old,
@@ -1503,6 +1697,7 @@ impl LocalRepository {
                         (&target_sub, &checkout),
                         snapshot,
                         Some(&bytes),
+                        Some(&delta_spans),
                     )?;
                 }
                 checkout.apply_checkout_confirmed(wt, donors.as_ref())?;
@@ -1513,6 +1708,7 @@ impl LocalRepository {
                     &view,
                     &installed_offsets,
                     first_dirty,
+                    post_install_checkpoint,
                 )?;
                 index_lock.write_all(&bytes)?;
                 index_lock.sync_content()?;

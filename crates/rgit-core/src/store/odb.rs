@@ -999,6 +999,11 @@ impl OdbSession<'_> {
     pub fn contains_local(&mut self, oid: Oid) -> Result<bool, Error> {
         self.0.contains_local(oid)
     }
+
+    #[doc(hidden)]
+    pub fn expect_long_walk(&mut self) {
+        self.0.expect_long_walk();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

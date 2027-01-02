@@ -64,6 +64,29 @@ impl PrettyArgs {
     pub(crate) fn fast_parse_color(&mut self, flag: &str) -> bool {
         self.color.fast_parse_flag(flag)
     }
+
+    pub(crate) fn is_plain_oneline(&self) -> bool {
+        self.format.oneline
+            && self.format.format.iter().all(|spec| spec == "oneline")
+            && self.format.date.is_none()
+            && self.format.expand_tabs.is_none()
+    }
+
+    pub(crate) fn encoding_arg(&self) -> Option<&str> {
+        self.format.encoding.as_deref()
+    }
+
+    pub(crate) fn no_abbrev_commit(&self) -> bool {
+        self.display.no_abbrev_commit
+    }
+
+    pub(crate) fn explicit_color(&self) -> &ColorArgs {
+        &self.color
+    }
+
+    pub(crate) fn no_mailmap(&self) -> bool {
+        self.display.no_mailmap
+    }
 }
 
 #[derive(Args, Default)]
@@ -600,6 +623,12 @@ pub(crate) struct NotesArgs {
     notes: Vec<OsString>,
     #[arg(long, overrides_with = "notes")]
     no_notes: bool,
+}
+
+impl NotesArgs {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
 }
 
 struct NotesDisplay<'a> {
