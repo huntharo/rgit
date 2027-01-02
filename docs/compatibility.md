@@ -2636,6 +2636,25 @@ Smart HTTP uses native requests without curl verbose traces or external
 one-time scripts. A 429 response ends the exchange immediately. Configurable
 HTTP retries and proxy routing are outside the supported transport policy.
 
+On platforms exposing per-socket `TCP_CONGESTION` (Linux, FreeBSD, illumos,
+Fuchsia), Smart HTTP and Smart HTTPS client sockets apply best-effort TCP
+congestion control immediately upon connect via `rgit.httpCongestionControl`
+(default `auto`). Leading and trailing ASCII spaces and tabs are trimmed; an
+empty (or space/tab-only) value selects `auto`. `auto` (also `true`, `yes`,
+`on`, `1`) probes `bbr3` -> `bbr2` -> `bbr` and silently falls back to the OS
+default on `EPERM`, `ENOENT`, `ENOPROTOOPT`, or unsupported kernels without
+failing the connection. Set `rgit.httpCongestionControl` to `default`, `off`,
+`none`, `false`, `no`, or `0` to leave the socket on the OS default without
+issuing `TCP_CONGESTION` socket options, or specify an explicit algorithm name
+(1–64 ASCII alphanumeric, `_`, `-`, or `.` characters, such as `cubic` or
+`bbr`), which likewise falls back silently to the OS default when unavailable
+or disallowed. Values outside that grammar—including internal whitespace,
+newlines or other control characters, non-ASCII bytes, or tokens longer than 64
+bytes—fail before connecting. macOS/XNU exposes no per-socket `TCP_CONGESTION`
+option, and Windows manages congestion providers (including `bbr2`) at the
+system/template level via `netsh`/`Set-NetTCPSetting`, so both platforms
+cleanly leave client sockets on their OS/template defaults.
+
 `update-server-info [-f]` writes the static `info/refs` advertisement,
 including peeled tags, and the local pack list in `objects/info/packs`.
 This is a publishing command for repositories served to other clients.

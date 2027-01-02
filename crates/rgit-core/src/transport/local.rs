@@ -59,10 +59,26 @@ impl<'a> Peer<'a> {
         options: &'a Options,
         source: Option<&Repository>,
     ) -> Result<Self, Error> {
+        Self::open_with_congestion(url, executable, options, source, None)
+    }
+
+    pub(super) fn open_with_congestion(
+        url: &[u8],
+        executable: Option<Vec<u8>>,
+        options: &'a Options,
+        source: Option<&Repository>,
+        congestion_override: Option<&super::HttpCongestionControl>,
+    ) -> Result<Self, Error> {
         options.cancellation.check()?;
         let Some(path) = path(url)? else {
             return Ok(Self::Network(
-                Box::new(Connection::new(url, executable, options, source)?),
+                Box::new(Connection::new_with_congestion(
+                    url,
+                    executable,
+                    options,
+                    source,
+                    congestion_override,
+                )?),
                 wire::PromisorPolicy::load(source, options)?,
                 None,
             ));

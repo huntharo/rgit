@@ -527,6 +527,7 @@ pub(crate) const CONFIG_KEYS: &[&str] = &[
     "rgit.bombGuardMaxEntries",
     "rgit.bombGuardMaxWriteBytes",
     "rgit.bombGuardMemoryLimit",
+    "rgit.httpCongestionControl",
     "rgit.repackAutoBloatMinBytes",
     "rgit.repackPlanner",
     "safe.bareRepository",

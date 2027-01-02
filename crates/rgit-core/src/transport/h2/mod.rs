@@ -31,7 +31,10 @@ use ureq::{
 };
 
 use self::conn::{ExitCallback, H2Connection, H2Error, H2Response, TlsIo};
-use crate::transport::{Cancellation, Error};
+use crate::transport::{
+    Cancellation, Error,
+    client::{HttpCongestionControl, apply_tcp_congestion, record_tcp_connect},
+};
 
 /// `http.version` preference (matches Git's `HTTP/2` / `HTTP/1.1` config values).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -156,9 +159,14 @@ fn resolve_addrs_bounded(host: &str, port: u16, deadline: Instant) -> io::Result
     }
 }
 
-/// Dial TCP across pre-resolved addresses within `deadline` and enable `TCP_NODELAY`.
+/// Dial TCP across pre-resolved addresses within `deadline`, enable `TCP_NODELAY`,
+/// and apply best-effort TCP congestion control (`rgit.httpCongestionControl`).
 /// Single socket-creation seam so TCP congestion control / quickack compose cleanly.
-pub(super) fn connect_tcp_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
+pub(super) fn connect_tcp_addrs(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    congestion: &HttpCongestionControl,
+) -> io::Result<TcpStream> {
     if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
@@ -176,7 +184,9 @@ pub(super) fn connect_tcp_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::
         }
         match TcpStream::connect_timeout(&addr, rem) {
             Ok(stream) => {
+                record_tcp_connect();
                 let _ = stream.set_nodelay(true);
+                let _ = apply_tcp_congestion(&stream, congestion);
                 return Ok(stream);
             }
             Err(err) => last_err = Some(err),
@@ -195,9 +205,10 @@ pub(super) fn dial_tls_addrs(
     host: &str,
     addrs: &[SocketAddr],
     tls_config: Arc<ClientConfig>,
+    congestion: &HttpCongestionControl,
     deadline: Instant,
 ) -> Result<DialedTls, ureq::Error> {
-    let mut tcp = connect_tcp_addrs(addrs, deadline).map_err(ureq::Error::Io)?;
+    let mut tcp = connect_tcp_addrs(addrs, deadline, congestion).map_err(ureq::Error::Io)?;
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
     let server_name = ServerName::try_from(bare_host.to_owned())
         .map_err(|_| ureq::Error::Tls("invalid TLS server name"))?;
@@ -225,10 +236,11 @@ pub(super) fn dial_tls(
     host: &str,
     port: u16,
     tls_config: Arc<ClientConfig>,
+    congestion: &HttpCongestionControl,
     deadline: Instant,
 ) -> Result<DialedTls, ureq::Error> {
     let addrs = resolve_addrs_bounded(host, port, deadline).map_err(ureq::Error::Io)?;
-    dial_tls_addrs(host, &addrs, tls_config, deadline)
+    dial_tls_addrs(host, &addrs, tls_config, congestion, deadline)
 }
 
 /// Wraps an already-handshaken `rustls::StreamOwned<ClientConnection, TcpStream>`
@@ -521,6 +533,7 @@ impl H2Pool {
         idempotent: bool,
         user_agent: &str,
         tls_config: impl Fn() -> Result<Arc<ClientConfig>, rustls::Error>,
+        congestion: &HttpCongestionControl,
         cancel: &Cancellation,
         connect_timeout: Duration,
         read_timeout: Duration,
@@ -572,7 +585,7 @@ impl H2Pool {
                             .checked_add(connect_timeout)
                             .unwrap_or(global_deadline)
                             .min(global_deadline);
-                        match dial_tls(&host, port, cfg, dial_deadline)? {
+                        match dial_tls(&host, port, cfg, congestion, dial_deadline)? {
                             DialedTls::H2(tcp, tls) => {
                                 let io = TlsIo::new(tcp, tls)?;
                                 let on_exit = self.exit_reclaim_callback(key.clone());
