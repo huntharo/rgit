@@ -4,7 +4,10 @@
 mod boundary_policy_matrix_audit;
 mod bundle_uri;
 mod client;
-pub use client::tls_initializations;
+pub use client::{
+    HttpCongestionControl, HttpTransportWorkCounters, apply_tcp_congestion, current_tcp_congestion,
+    http_transport_work_counters, reset_http_transport_work_counters, tls_initializations,
+};
 mod credential;
 mod daemon;
 mod fetch_pack;
@@ -251,6 +254,9 @@ pub struct Options {
     pub http_credential_origin: Option<String>,
     /// Explicit DER trust anchors. An empty list uses the platform trust store.
     pub https_roots: Vec<Vec<u8>>,
+    /// Optional explicit client-socket TCP congestion control policy for Smart HTTP(S).
+    /// When `None`, `rgit.httpCongestionControl` governs (default `auto`).
+    pub http_congestion_control: Option<HttpCongestionControl>,
     /// Operator-selected remote SSH services, never local programs.
     pub upload_pack: Option<Vec<u8>>,
     pub receive_pack: Option<Vec<u8>>,
@@ -301,7 +307,14 @@ fn protocol_parameter(
     options: &Options,
 ) -> Result<Option<&'static str>, Error> {
     let stack = config_stack(repo, options)?;
-    let entry = match &stack {
+    protocol_parameter_from_stack(repo, stack.as_deref())
+}
+
+fn protocol_parameter_from_stack(
+    repo: Option<&Repository>,
+    stack: Option<&[crate::store::config_stack::Setting]>,
+) -> Result<Option<&'static str>, Error> {
+    let entry = match stack {
         Some(entries) => entries.iter().rev().map(|s| &s.entry).find(|e| {
             e.section.as_ref() == b"protocol" && e.subsection.is_none() && e.name == b"version"
         }),
@@ -313,6 +326,36 @@ fn protocol_parameter(
         Some(b"0") => Ok(None),
         _ => Err(Error::Protocol("unsupported protocol.version")),
     }
+}
+
+fn http_congestion_control(
+    repo: Option<&Repository>,
+    options: &Options,
+    stack: Option<&[crate::store::config_stack::Setting]>,
+) -> Result<HttpCongestionControl, Error> {
+    if let Some(explicit) = &options.http_congestion_control {
+        return Ok(explicit.clone());
+    }
+    if let Some(entries) = stack {
+        if let Some(entry) = entries.iter().rev().map(|s| &s.entry).find(|e| {
+            e.section.as_ref() == b"rgit"
+                && e.subsection.is_none()
+                && e.name == b"httpcongestioncontrol"
+        }) {
+            return HttpCongestionControl::parse_entry(entry);
+        }
+        return Ok(HttpCongestionControl::Auto);
+    }
+    if let Some(overrides) = crate::config_overrides()
+        && let Some(entry) = overrides.get(b"rgit", None, b"httpcongestioncontrol")
+    {
+        return HttpCongestionControl::parse_entry(entry);
+    }
+    if let Some((_, entry)) = repo.and_then(|repo| repo.config_entry("rgit.httpcongestioncontrol"))
+    {
+        return HttpCongestionControl::parse_entry(entry);
+    }
+    Ok(HttpCongestionControl::Auto)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -339,6 +382,7 @@ impl Options {
             cancellation: self.cancellation.clone(),
             config_overrides: self.config_overrides.clone(),
             https_roots: self.https_roots.clone(),
+            http_congestion_control: self.http_congestion_control.clone(),
             ..Self::default()
         }
     }

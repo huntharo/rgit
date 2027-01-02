@@ -322,7 +322,9 @@ pub(super) fn seed(
     let budget = options
         .bundle_max_bytes
         .map_or(MAX_DOWNLOAD, |limit| limit.get().min(MAX_DOWNLOAD));
-    let http = HttpAgent::new(options, Scheme::Https);
+    let config = super::config_stack(Some(repo), options)?;
+    let congestion = super::http_congestion_control(Some(repo), options, config.as_deref())?;
+    let http = HttpAgent::new(options, Scheme::Https, congestion);
     let db = repo.inner.local_object_database()?;
     let ready = |file: &mut File| prerequisites_present(&BundleHeader::read(file)?, &db);
     let count = Downloads {
