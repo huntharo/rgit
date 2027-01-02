@@ -69,8 +69,12 @@ const PACK_WINDOW_MAX_COUNT: usize = 16;
 const WHOLE_PACK_THRESHOLD: u64 = 64 * 1024;
 /// Initial lazy window size for cold point / medium-pack reads (32 KiB).
 const LAZY_PACK_WINDOW_SIZE: usize = 32 * 1024;
-/// Escalated window size for sustained header or history walks (64 KiB).
+/// Escalated window size for sustained header scans (64 KiB).
 const SUSTAINED_PACK_WINDOW_SIZE: usize = 64 * 1024;
+/// Escalated window size for long commit/tree history walks (256 KiB; 64
+/// windows = 16 MiB bounded cap, matching `PACK_WINDOW_SIZE * PACK_WINDOW_MAX_COUNT`).
+const HISTORY_PACK_WINDOW_SIZE: usize = 256 * 1024;
+const HISTORY_PACK_WINDOW_MAX_COUNT: usize = 64;
 /// Average record size floor above which large (> 8 MiB) unindexed-point packs
 /// immediately use 1 MiB windows instead of small lazy windows.
 const LARGE_OBJECT_AVG_BYTES: u64 = 16 * 1024;
@@ -2400,16 +2404,17 @@ impl Pack {
         }
     }
 
-    // Long histories revisit nearby delta bases. Retain larger positional
-    // windows across commits and trees without reading whole huge packs.
+    // Long histories revisit nearby delta bases and walk contiguous commit
+    // regions. Escalate past tiny 16 KiB/32 KiB cold windows even if the
+    // pack was already opened before `expect_long_walk()` fired, keeping a
+    // strict 16 MiB resident window ceiling.
     pub(super) fn history_reads(&mut self) {
         if self.windows.file_len > WHOLE_PACK_THRESHOLD
-            && self.windows.window_size < SUSTAINED_PACK_WINDOW_SIZE
+            && self.windows.window_size < HISTORY_PACK_WINDOW_SIZE
         {
-            if self.windows.windows.is_empty() {
-                self.windows.window_size = SUSTAINED_PACK_WINDOW_SIZE;
-            }
-            self.windows.max_windows = self.windows.max_windows.max(256);
+            self.windows.clear_windows();
+            self.windows.window_size = HISTORY_PACK_WINDOW_SIZE;
+            self.windows.max_windows = HISTORY_PACK_WINDOW_MAX_COUNT;
         }
     }
 
@@ -2822,6 +2827,121 @@ impl Pack {
             return Err(Error::Malformed("pack entry size"));
         }
         Ok((kind, data, end))
+    }
+
+    /// Walk `Kind::Offset` delta headers without inflating any payload to check
+    /// whether the chain terminates at `ObjectKind::Commit`. Avoids inflating
+    /// multi-megabyte `Tree`/`Blob` delta chains when a sequential commit pack
+    /// run encounters an adjacent delta-encoded tree or blob.
+    fn offset_chain_is_commit(&mut self, mut offset: u64) -> Result<bool, Error> {
+        for _ in 0..=super::odb::DELTA_LIMIT {
+            let entry = Entry::from_offset(offset, None);
+            let len = self.record_len(entry)?;
+            let mut reader = WindowReader {
+                file: &mut self.file,
+                windows: &mut self.windows,
+                pos: entry.offset,
+                remaining: len.min(64),
+            };
+            let (kind, _) = read_header(&mut reader, entry.offset, self.hash)?;
+            match kind {
+                Kind::Object(ObjectKind::Commit) => return Ok(true),
+                Kind::Object(_) => return Ok(false),
+                Kind::Offset(base) => offset = base,
+                Kind::Reference(_) => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Fast zero-allocation sequential pack commit decode into a reusable
+    /// scratch buffer `out`. Non-commit base objects (`Tree`/`Blob`/`Tag`) and
+    /// `OFS_DELTA` chains rooted at non-commits stop immediately after reading
+    /// varint headers without inflating.
+    pub(super) fn read_commit_stream_into(
+        &mut self,
+        entry: Entry,
+        decode: &mut DecodeBuffers,
+        limit: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(Kind, u64)>, Error> {
+        let len = self.record_len(entry)?;
+        let mut reader = WindowReader {
+            file: &mut self.file,
+            windows: &mut self.windows,
+            pos: entry.offset,
+            remaining: len.min(BLOB_COMPRESSED_LIMIT as u64),
+        };
+        let (kind, size) = read_header(&mut reader, entry.offset, self.hash)?;
+        let hdr_len = reader.pos - entry.offset;
+        match kind {
+            Kind::Object(ObjectKind::Commit) => {}
+            Kind::Object(_) => return Ok(None),
+            Kind::Offset(base) => {
+                if !self.offset_chain_is_commit(base)? {
+                    return Ok(None);
+                }
+            }
+            Kind::Reference(_) => {}
+        }
+        let comp_limit = compressed_limit_for_kind(kind) as u64;
+        if hdr_len > comp_limit {
+            return Err(Error::Limit("compressed pack entry size"));
+        }
+        let mut reader = WindowReader {
+            file: &mut self.file,
+            windows: &mut self.windows,
+            pos: entry.offset + hdr_len,
+            remaining: (len - hdr_len).min(comp_limit - hdr_len),
+        };
+        if size > limit {
+            return Ok(None);
+        }
+        decode.stream.reset(true);
+        if size <= 128 * 1024 {
+            out.resize(size + 1, 0);
+            let mut total_out = 0usize;
+            loop {
+                let before_in = decode.stream.total_in();
+                let before_out = decode.stream.total_out();
+                let src = reader.fill_buf()?;
+                let status = decode
+                    .stream
+                    .decompress(src, &mut out[total_out..], InflateFlush::NoFlush)
+                    .map_err(Error::Inflate)?;
+                let consumed = (decode.stream.total_in() - before_in) as usize;
+                let produced = (decode.stream.total_out() - before_out) as usize;
+                if consumed > 0 {
+                    #[cfg(test)]
+                    super::loose::INFLATE_BYTES.set(super::loose::INFLATE_BYTES.get() + consumed);
+                    reader.consume(consumed);
+                }
+                total_out += produced;
+                if total_out > size {
+                    return Err(Error::Limit("inflated object size"));
+                }
+                if status == Status::StreamEnd {
+                    break;
+                }
+                if consumed == 0 && produced == 0 {
+                    return Err(Error::Malformed("truncated zlib stream"));
+                }
+            }
+            if total_out != size {
+                return Err(Error::Malformed("pack entry size"));
+            }
+            out.truncate(total_out);
+        } else {
+            *out = inflate_buffered(&mut reader, size, &mut decode.stream, &mut decode.scratch)?;
+            if out.len() != size {
+                return Err(Error::Malformed("pack entry size"));
+            }
+        }
+        let end = reader.pos;
+        if entry.stream_crc.or(entry.crc).is_some() {
+            self.verify_record_crc(entry, end)?;
+        }
+        Ok(Some((kind, end)))
     }
 
     pub(super) fn point_record_size(

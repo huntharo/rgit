@@ -1,6 +1,6 @@
 //! Bounded object reads and tag/commit peeling.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::File,
     sync::Arc,
 };
@@ -85,7 +85,7 @@ fn auto_abbrev_digits(count: usize) -> usize {
     (usize::BITS - count.leading_zeros()).div_ceil(2).max(7) as usize
 }
 const PACK_CATALOG_RELOADS: usize = 2;
-const DELTA_LIMIT: usize = 512;
+pub(super) const DELTA_LIMIT: usize = 512;
 const PEEL_LIMIT: usize = 64;
 const DELTA_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DELTA_CACHE_MAX_ENTRIES: usize = 256;
@@ -130,6 +130,8 @@ pub struct OdbPerfCounters {
     pub loose_shard_scans: usize,
     /// Index rows decoded in physical pack order.
     pub pack_index_rows: usize,
+    /// Commits decoded sequentially from a pack run without `.idx` lookup.
+    pub commit_run_hits: usize,
 }
 
 std::thread_local! {
@@ -154,6 +156,7 @@ std::thread_local! {
             loose_probes: 0,
             loose_shard_scans: 0,
             pack_index_rows: 0,
+            commit_run_hits: 0,
         }) };
 }
 
@@ -213,6 +216,7 @@ pub(crate) fn add_scan_perf(counters: &OdbPerfCounters) {
         loose_probes,
         loose_shard_scans,
         pack_index_rows,
+        commit_run_hits,
     } = counters;
     let mut total = odb_perf_counters();
     total.parallel_header_chunks += parallel_header_chunks;
@@ -234,7 +238,16 @@ pub(crate) fn add_scan_perf(counters: &OdbPerfCounters) {
     total.loose_probes += loose_probes;
     total.loose_shard_scans += loose_shard_scans;
     total.pack_index_rows += pack_index_rows;
+    total.commit_run_hits += commit_run_hits;
     ODB_PERF_COUNTERS.set(total);
+}
+
+fn bump_commit_run_hit() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.commit_run_hits = v.commit_run_hits.saturating_add(1);
+        c.set(v);
+    });
 }
 
 pub(super) fn bump_point_crc_read() {
@@ -1025,12 +1038,82 @@ impl Resolved {
 }
 
 /// Bounded LRU cache of reconstructed pack delta bases for a single `Catalog`.
-/// Fast non-cryptographic hasher for `(slot, offset)` and `(usize, usize)` keys.
+/// Fast non-cryptographic hasher for `(slot, offset)`, `(usize, usize)`, and
+/// cryptographic `Oid` / `ObjectId` keys.
 #[derive(Clone, Copy, Default)]
-struct OdbKeyBuildHasher;
+pub(crate) struct OdbKeyBuildHasher;
+
+/// Fast hashable wrapper around `Oid`: since `Oid` is already a cryptographic
+/// SHA-1/SHA-256 digest, mixing the leading 8 bytes gives uniform distribution
+/// in a single `u64` hash op.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct OidKey(Oid);
+
+impl std::hash::Hash for OidKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let b = self.0.as_bytes();
+        state.write_u64(u64::from_ne_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]));
+    }
+}
+
+/// Compact parent OID list: inline `[Oid; 2]` avoids heap allocation for
+/// normal commits and 2-parent merges, falling back to `Vec<Oid>` for octopus
+/// merges (`>= 3` parents).
+pub(crate) enum SmallParents {
+    Inline { ids: [Oid; 2], len: u8 },
+    Many(Vec<Oid>),
+}
+
+impl SmallParents {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::Inline {
+            ids: [Oid::Sha1([0; 20]), Oid::Sha1([0; 20])],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, oid: Oid) {
+        match self {
+            Self::Inline { ids, len } => {
+                if (*len as usize) < 2 {
+                    ids[*len as usize] = oid;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(4);
+                    v.push(ids[0]);
+                    v.push(ids[1]);
+                    v.push(oid);
+                    *self = Self::Many(v);
+                }
+            }
+            Self::Many(v) => v.push(oid),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Oid] {
+        match self {
+            Self::Inline { ids, len } => &ids[..usize::from(*len)],
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Many(v) => v.len(),
+        }
+    }
+}
 
 #[derive(Default)]
-struct OdbKeyHasher(u64);
+pub(crate) struct OdbKeyHasher(u64);
 
 impl std::hash::BuildHasher for OdbKeyBuildHasher {
     type Hasher = OdbKeyHasher;
@@ -2958,18 +3041,22 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         order: impl IntoIterator<Item = Oid>,
         mut visit: impl FnMut(Oid, &[u8]) -> Result<bool, Error>,
     ) -> Result<bool, Error> {
-        /// Unrelated records to pass over before another lookup is cheaper.
-        const MISSES: usize = 32;
         /// Results held before they are handed out.
         const BATCH: usize = 1024;
+        let mut scratch = Vec::with_capacity(1024);
         for oid in order {
             if !wanted.contains(&oid) {
                 continue;
             }
             let mut next = None;
             loop {
+                let remaining_target = wanted.len();
+                // For small seed sets (e.g. merge-base checking 2-4 tips),
+                // scanning 32 unrelated commits inflates & hashes far more
+                // than 1 direct `.idx` lookup costs.
+                let max_misses = if remaining_target <= 8 { 4 } else { 32 };
                 let (found, resume) = self.with_points(|db, catalog| {
-                    let mut found = Vec::new();
+                    let mut found: Vec<(Oid, Vec<u8>)> = Vec::new();
                     let Some(catalog) = catalog else {
                         return Ok((found, None));
                     };
@@ -2983,18 +3070,31 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         },
                     };
                     let mut misses = 0;
+                    let mut unique_hits = 0usize;
                     while found.len() < BATCH {
                         // A bad record ends the run. If a wanted commit is
                         // behind it, reading that by name reports the problem.
-                        let Some((id, data, end)) = catalog.commit_at(db, slot, offset)? else {
+                        let Some((id, end)) = catalog.commit_at_into(
+                            db,
+                            slot,
+                            Entry::from_offset(offset, None),
+                            &mut scratch,
+                        )?
+                        else {
                             return Ok((found, None));
                         };
                         if wanted.contains(&id) {
-                            found.push((id, data));
+                            if !found.iter().any(|(seen, _)| *seen == id) {
+                                unique_hits += 1;
+                                found.push((id, scratch.clone()));
+                            }
+                            if unique_hits >= remaining_target {
+                                return Ok((found, None));
+                            }
                             misses = 0;
                         } else {
                             misses += 1;
-                            if misses > MISSES {
+                            if misses > max_misses {
                                 return Ok((found, None));
                             }
                         }
@@ -3014,6 +3114,256 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
         }
         Ok(true)
+    }
+
+    /// Count reachable commits from `seed_commits` without a commit-graph by
+    /// streaming consecutive commits directly out of pack windows into a
+    /// reusable buffer. Every run-decoded commit is authenticated by its full
+    /// cryptographic SHA-1/SHA-256 object ID, while any commit whose loose
+    /// shard exists or that misses local packs falls back to `self.read()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn walk_unindexed_positive_commits<E>(
+        &mut self,
+        seed_commits: Vec<(Oid, SmallParents)>,
+        parent_limit: usize,
+        selects_parent_count: impl Fn(usize) -> bool,
+        max_commits: usize,
+        max_parent_links: usize,
+        mut parse_parents: impl FnMut(Oid, &[u8]) -> Result<SmallParents, E>,
+        limit_err: impl Fn(&'static str, usize) -> E,
+        kind_err: impl Fn(ObjectKind) -> E,
+    ) -> Result<usize, E>
+    where
+        E: From<Error>,
+    {
+        const LOOKAHEAD_CAP: usize = 2048;
+
+        enum RunOutcome<E> {
+            Done,
+            FallbackSingle,
+            UserError(E),
+        }
+
+        let mut visited: HashSet<OidKey, OdbKeyBuildHasher> =
+            HashSet::with_capacity_and_hasher(seed_commits.len().max(64), OdbKeyBuildHasher);
+        let mut wanted: HashSet<OidKey, OdbKeyBuildHasher> =
+            HashSet::with_capacity_and_hasher(seed_commits.len().max(64), OdbKeyBuildHasher);
+        let mut frontier: Vec<Oid> = Vec::with_capacity(seed_commits.len().max(64));
+        let mut lookahead: HashMap<OidKey, SmallParents, OdbKeyBuildHasher> =
+            HashMap::with_hasher(OdbKeyBuildHasher);
+        let mut ready_expand: Vec<(Oid, SmallParents)> = Vec::new();
+        let mut scratch: Vec<u8> = Vec::with_capacity(4096);
+        let mut commits_visited = 0usize;
+        let mut edges = 0usize;
+        let mut count = 0usize;
+
+        let expand = |first_parents: SmallParents,
+                      visited: &mut HashSet<OidKey, OdbKeyBuildHasher>,
+                      wanted: &mut HashSet<OidKey, OdbKeyBuildHasher>,
+                      frontier: &mut Vec<Oid>,
+                      lookahead: &mut HashMap<OidKey, SmallParents, OdbKeyBuildHasher>,
+                      ready_expand: &mut Vec<(Oid, SmallParents)>,
+                      commits_visited: &mut usize,
+                      edges: &mut usize,
+                      count: &mut usize|
+         -> Result<(), E> {
+            let mut cur = Some(first_parents);
+            while let Some(parents) = cur.take().or_else(|| ready_expand.pop().map(|(_, p)| p)) {
+                if *commits_visited >= max_commits {
+                    return Err(limit_err("commits", max_commits));
+                }
+                *commits_visited += 1;
+                let plen = parents.len();
+                *edges = edges.saturating_add(plen);
+                if *edges > max_parent_links {
+                    return Err(limit_err("parent links", max_parent_links));
+                }
+                if selects_parent_count(plen) {
+                    *count += 1;
+                }
+                let slice = parents.as_slice();
+                let take = slice.len().min(parent_limit);
+                // Push in reverse order so LIFO frontier follows first-parent chains first.
+                for &parent in slice[..take].iter().rev() {
+                    if visited.insert(OidKey(parent)) {
+                        if let Some(cached) = lookahead.remove(&OidKey(parent)) {
+                            ready_expand.push((parent, cached));
+                        } else {
+                            wanted.insert(OidKey(parent));
+                            frontier.push(parent);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        for (oid, parents) in seed_commits {
+            if visited.insert(OidKey(oid)) || wanted.remove(&OidKey(oid)) {
+                expand(
+                    parents,
+                    &mut visited,
+                    &mut wanted,
+                    &mut frontier,
+                    &mut lookahead,
+                    &mut ready_expand,
+                    &mut commits_visited,
+                    &mut edges,
+                    &mut count,
+                )?;
+            }
+        }
+
+        while let Some(seed) = frontier.pop() {
+            if !wanted.contains(&OidKey(seed)) {
+                continue;
+            }
+            if commits_visited >= 16 && !self.long_walk {
+                self.expect_long_walk();
+            }
+            let shards = self.shards();
+            let outcome = if !self.verify_packs && !shards.contains(seed) {
+                self.with_points(|db, catalog| {
+                    if !wanted.contains(&OidKey(seed)) {
+                        return Ok(RunOutcome::Done);
+                    }
+                    let Some(catalog) = catalog else {
+                        return Ok(RunOutcome::FallbackSingle);
+                    };
+                    let Some((slot, entry)) = catalog.lookup(seed)? else {
+                        return Ok(RunOutcome::FallbackSingle);
+                    };
+                    let Some((id, mut offset)) =
+                        catalog.commit_at_into(db, slot, entry, &mut scratch)?
+                    else {
+                        return Ok(RunOutcome::FallbackSingle);
+                    };
+                    if id != seed {
+                        return Ok(RunOutcome::FallbackSingle);
+                    }
+                    let parents = match parse_parents(seed, &scratch) {
+                        Ok(p) => p,
+                        Err(e) => return Ok(RunOutcome::UserError(e)),
+                    };
+                    wanted.remove(&OidKey(seed));
+                    if let Err(e) = expand(
+                        parents,
+                        &mut visited,
+                        &mut wanted,
+                        &mut frontier,
+                        &mut lookahead,
+                        &mut ready_expand,
+                        &mut commits_visited,
+                        &mut edges,
+                        &mut count,
+                    ) {
+                        return Ok(RunOutcome::UserError(e));
+                    }
+
+                    let mut misses = 0usize;
+                    while !wanted.is_empty() {
+                        if commits_visited >= 16 && !catalog.long_walk {
+                            catalog.enable_long_walk();
+                        }
+                        let max_misses = if parent_limit == 1 {
+                            4
+                        } else if wanted.len() <= 2 {
+                            8
+                        } else {
+                            64
+                        };
+                        let Some((next_id, next_end)) = catalog.commit_at_into(
+                            db,
+                            slot,
+                            Entry::from_offset(offset, None),
+                            &mut scratch,
+                        )?
+                        else {
+                            break;
+                        };
+                        offset = next_end;
+                        if shards.contains(next_id) {
+                            misses += 1;
+                            if misses > max_misses {
+                                break;
+                            }
+                            continue;
+                        }
+                        if wanted.remove(&OidKey(next_id)) {
+                            if frontier.last() == Some(&next_id) {
+                                frontier.pop();
+                            }
+                            bump_commit_run_hit();
+                            let parents = match parse_parents(next_id, &scratch) {
+                                Ok(p) => p,
+                                Err(e) => return Ok(RunOutcome::UserError(e)),
+                            };
+                            if let Err(e) = expand(
+                                parents,
+                                &mut visited,
+                                &mut wanted,
+                                &mut frontier,
+                                &mut lookahead,
+                                &mut ready_expand,
+                                &mut commits_visited,
+                                &mut edges,
+                                &mut count,
+                            ) {
+                                return Ok(RunOutcome::UserError(e));
+                            }
+                            misses = 0;
+                        } else {
+                            if parent_limit > 1
+                                && wanted.len() > 1
+                                && !visited.contains(&OidKey(next_id))
+                                && lookahead.len() < LOOKAHEAD_CAP
+                                && let Ok(parents) = parse_parents(next_id, &scratch)
+                            {
+                                lookahead.insert(OidKey(next_id), parents);
+                            }
+                            misses += 1;
+                            if misses > max_misses {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(RunOutcome::Done)
+                })
+                .map_err(E::from)?
+            } else {
+                RunOutcome::FallbackSingle
+            };
+
+            if commits_visited >= 16 && !self.long_walk {
+                self.expect_long_walk();
+            }
+
+            match outcome {
+                RunOutcome::Done => {}
+                RunOutcome::UserError(err) => return Err(err),
+                RunOutcome::FallbackSingle => {
+                    let obj = self.read(seed).map_err(E::from)?;
+                    if obj.kind != ObjectKind::Commit {
+                        return Err(kind_err(obj.kind));
+                    }
+                    let parents = parse_parents(seed, &obj.data)?;
+                    wanted.remove(&OidKey(seed));
+                    expand(
+                        parents,
+                        &mut visited,
+                        &mut wanted,
+                        &mut frontier,
+                        &mut lookahead,
+                        &mut ready_expand,
+                        &mut commits_visited,
+                        &mut edges,
+                        &mut count,
+                    )?;
+                }
+            }
+        }
+
+        Ok(count)
     }
 
     pub(crate) fn auto_abbrev(&mut self) -> Result<usize, Error> {
@@ -3251,7 +3601,11 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 let resolved = Resolved::from_verified(object, entry.oid);
                 if let Some(mut bases) = bases {
                     bases.insert(key, &resolved);
-                } else {
+                } else if !(deltas.is_empty()
+                    && entry.oid.is_some()
+                    && kind == ObjectKind::Commit
+                    && matches!(cache, BaseCache::Session))
+                {
                     cache.insert(catalog, key, &resolved);
                 }
                 break resolved;
@@ -7415,27 +7769,28 @@ impl Catalog {
             .ok_or_else(|| Error::Malformed("pack slot").into())
     }
 
-    /// The commit stored at `offset`, named by its content, and the offset of
-    /// the record after it. `None` for anything else, including damage.
-    fn commit_at(
+    /// The commit stored at `entry.offset`, decoded into `scratch`, named by
+    /// its full cryptographic object ID, and the offset of the next record.
+    /// `None` for non-commit records, oversized commits, or damage.
+    fn commit_at_into(
         &mut self,
         db: &ObjectDatabase,
         slot: usize,
-        offset: u64,
-    ) -> Result<Option<(Oid, Vec<u8>, u64)>, CatalogError> {
+        entry: Entry,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Option<(Oid, u64)>, CatalogError> {
         /// Commits are small. Leave an unusual one to the ordinary reader.
         const LIMIT: usize = 1024 * 1024;
-        let entry = Entry::from_offset(offset, None);
         let mut decode = self.decode.take().unwrap_or_default();
-        let Ok((kind, data, end)) =
+        let read =
             self.open_pack(slot)?
-                .read_stream(entry, &mut decode, Some(LIMIT))
-        else {
+                .read_commit_stream_into(entry, &mut decode, LIMIT, scratch);
+        self.decode = Some(decode);
+        let Ok(Some((kind, end))) = read else {
             return Ok(None);
         };
-        self.decode = Some(decode);
-        let data = match kind {
-            pack::Kind::Object(ObjectKind::Commit) => data,
+        match kind {
+            pack::Kind::Object(ObjectKind::Commit) => {}
             pack::Kind::Object(_) => return Ok(None),
             pack::Kind::Offset(_) | pack::Kind::Reference(_) => {
                 let cache = BaseCache::Session;
@@ -7449,15 +7804,16 @@ impl Catalog {
                     Some(LIMIT),
                 ) {
                     Ok(resolved) if resolved.object.kind == ObjectKind::Commit => {
-                        Arc::unwrap_or_clone(resolved.object).data
+                        scratch.clear();
+                        scratch.extend_from_slice(&resolved.object.data);
                     }
                     Err(error @ CatalogError::Unavailable(_)) => return Err(error),
                     _ => return Ok(None),
                 }
             }
-        };
-        let id = loose::object_id(self.hash, ObjectKind::Commit, &data)?;
-        Ok(Some((id, data, end)))
+        }
+        let id = loose::object_id(self.hash, ObjectKind::Commit, scratch)?;
+        Ok(Some((id, end)))
     }
 
     fn read(
