@@ -33,6 +33,15 @@ Before local `cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo 
 - Reuse existing warm worktrees (via `move_thread_workspace`) instead of creating fresh worktrees that recompile all 149 packages from scratch. Squash-merge warm-worktree PRs **without `--delete-branch`**.
 - After pushing or merging a PR, skip extra local build/test loops and delete the worktree’s `target/` and `.local/` caches once idle.
 
+## Boat Linux sandboxes
+
+When running Linux builds, tests, audits, or benchmarks on Boat:
+- **Prefer `small`** (2 vCPU / 4 GiB RAM) as the default sandbox size.
+- **Use `default` (4 vCPU / 8 GiB RAM) only in a pinch** when a workload genuinely needs >4 GiB RAM (e.g., Chromium's ~4.3–5.3 GiB RSS peak) or 4 vCPUs for a heavy workspace build/audit.
+- **Stop using `large`** (8 vCPU / 16 GiB RAM). Do not create `large` sandboxes unless the operator explicitly authorizes `large` for that run.
+- **Never disable auto-stop** on a sandbox or fork (never leave a sandbox set to `Never on its own`).
+- **Delete every sandbox you create as soon as it finishes** — including stopped parent/golden base sandboxes — and verify with `boat list --all --json` that none of your sandboxes remain before completing a task.
+
 ## Branch workflow
 
 Follow this order for every PR, including drafts, unless the operator overrides it: commit, audit, fix, review with auto-fix, settle findings, open the PR. Mark progress on the work thread with `manage_thread_reactions`. Use only `add` and `remove`, because `set` and `clear` drop unrelated reactions.
