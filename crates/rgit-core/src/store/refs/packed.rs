@@ -263,7 +263,7 @@ impl PackedRefs {
 
     /// Open `packed-refs` for searching. A missing file holds no names.
     pub(super) fn open_in(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
-        Ok(Self::open_in_with_meta(shared, kind, 256)?.0)
+        Ok(Self::open_in_with_meta(shared, kind, 4096)?.0)
     }
 
     /// Open `packed-refs` and return its `Meta` from the same `open_read` call,
@@ -673,13 +673,104 @@ impl PackedRefs {
     /// Lines of names from `from` up to, but not including, `to`.
     fn between(&self, from: &[u8], to: Option<&[u8]>) -> Result<Option<Vec<u8>>, Error> {
         let Store::Sorted {
-            file, first, len, ..
+            file,
+            first,
+            len,
+            head,
+            tail_last,
+            ..
         } = &self.store
         else {
             return Ok(None);
         };
-        let file = &mut file.borrow_mut();
+        if *first >= *len {
+            return Ok(Some(Vec::new()));
+        }
         let digits = self.kind.byte_len() * 2;
+        // Fast path over cached leading bytes (`head`): avoids binary-searching
+        // early namespaces (`refs/heads/`, `refs/remotes/`, start of `refs/tags/`)
+        // and avoids re-reading bytes already in memory.
+        if head.len() > *first {
+            let slice = &head[*first..];
+            if slice.starts_with(b"^") {
+                return Ok(None);
+            }
+            let is_eof = head.len() == *len;
+            let mut pos = 0usize;
+            let mut start_in_slice: Option<usize> = None;
+            let mut unexpected = false;
+            while pos < slice.len() {
+                let line_stop = line_end(slice, pos);
+                if line_stop == slice.len() && !is_eof {
+                    break;
+                }
+                if slice[pos] != b'^' {
+                    let Some((found, _)) = line_name(slice, pos, digits) else {
+                        unexpected = true;
+                        break;
+                    };
+                    if start_in_slice.is_none() {
+                        if found >= from {
+                            start_in_slice = Some(pos);
+                            if let Some(to) = to
+                                && found >= to
+                            {
+                                return Ok(Some(Vec::new()));
+                            }
+                        }
+                    } else if let Some(to) = to
+                        && found >= to
+                    {
+                        let s = start_in_slice.unwrap_or(0);
+                        return Ok(Some(slice[s..pos].to_vec()));
+                    }
+                }
+                pos = (line_stop + 1).min(slice.len());
+            }
+            if unexpected {
+                return Ok(None);
+            }
+            if let Some(start_rel) = start_in_slice {
+                let start = *first + start_rel;
+                if is_eof {
+                    return Ok(Some(head[start..].to_vec()));
+                }
+                let file = &mut file.borrow_mut();
+                let end = match to {
+                    Some(to) => {
+                        if cached_tail_last(tail_last, file, *first, *len, digits)?
+                            .is_some_and(|last| last < to)
+                        {
+                            *len
+                        } else {
+                            let Some(end) = seek(file, digits, start..*len, to)? else {
+                                return Ok(None);
+                            };
+                            end
+                        }
+                    }
+                    None => *len,
+                };
+                if end <= start {
+                    return Ok(Some(Vec::new()));
+                }
+                if end <= head.len() {
+                    return Ok(Some(head[start..end].to_vec()));
+                }
+                let mut out = Vec::with_capacity(end - start);
+                out.extend_from_slice(&head[start..]);
+                read_range_append(file, head.len()..end, &mut out)?;
+                return Ok(Some(out));
+            }
+            if is_eof {
+                return Ok(Some(Vec::new()));
+            }
+        }
+        let file = &mut file.borrow_mut();
+        if cached_tail_last(tail_last, file, *first, *len, digits)?.is_some_and(|last| last < from)
+        {
+            return Ok(Some(Vec::new()));
+        }
         let Some((start, buf, at)) = seek_with_tail(file, digits, *first..*len, from)? else {
             return Ok(None);
         };
@@ -713,11 +804,26 @@ impl PackedRefs {
             return Ok(Some(buf[at..].to_vec()));
         }
         let end = match to {
-            Some(to) => seek(file, digits, start..*len, to)?,
+            Some(to) => {
+                if cached_tail_last(tail_last, file, *first, *len, digits)?
+                    .is_some_and(|last| last < to)
+                {
+                    Some(*len)
+                } else {
+                    seek(file, digits, start..*len, to)?
+                }
+            }
             None => Some(*len),
         };
         match end {
-            Some(end) => read_range(file, start..end).map(Some),
+            Some(end) if end <= start => Ok(Some(Vec::new())),
+            Some(end) if end <= window_end => Ok(Some(buf[at..at + (end - start)].to_vec())),
+            Some(end) => {
+                let mut out = Vec::with_capacity(end - start);
+                out.extend_from_slice(&buf[at..]);
+                read_range_append(file, window_end..end, &mut out)?;
+                Ok(Some(out))
+            }
             None => Ok(None),
         }
     }
@@ -954,6 +1060,19 @@ fn read_range(file: &mut File, range: Range<usize>) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+fn read_range_append(
+    file: &mut File,
+    range: Range<usize>,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let add = range.len();
+    crate::store::bump_packed_refs_read(add);
+    let base = out.len();
+    out.resize(base + add, 0);
+    file_read_exact_at(file, &mut out[base..], range.start as u64)?;
+    Ok(())
+}
+
 fn checked_len(len: u64) -> Result<usize, Error> {
     if len > PACKED_REFS_LIMIT as u64 {
         return Err(Error::Limit("repository file size"));
@@ -1035,7 +1154,7 @@ pub(super) fn sorted_has_prefix(
     prefix: &[u8],
 ) -> Result<Option<bool>, Error> {
     let len = checked_len(len)?;
-    let Some((first, head)) = sorted_lines(file, len, 256)? else {
+    let Some((first, head)) = sorted_lines(file, len, 4096)? else {
         return Ok(None);
     };
     if first >= len {

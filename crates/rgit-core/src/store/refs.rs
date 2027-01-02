@@ -969,7 +969,7 @@ impl<'a> RefView<'a> {
                     .saturating_mul(kind.byte_len() * 2 + 28)
                     .saturating_add(64)
                     .clamp(4096, 65536),
-                _ => 256,
+                _ => 4096,
             };
             PackedRefs::open_in_with_meta(repo.shared(), kind, head_hint)?
         } else {
