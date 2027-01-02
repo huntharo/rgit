@@ -418,6 +418,7 @@ impl LocalRepository {
             VecDeque::from([(Vec::new(), Some(old_root), Some(new_root), 0)]);
         let mut count = 0usize;
         let mut path_bytes = 0usize;
+        let mut trees_read = 0usize;
         let mut lanes = Vec::new();
         // Charge a bounded batch before fetching more siblings. A level may
         // name the same large subtree many times. Keep both sides together.
@@ -432,6 +433,10 @@ impl LocalRepository {
                     .map(|frame| [frame.1, frame.2]),
                 |id| reader.read_header(id).map(|(_, size)| size).map_err(boxed),
             )?;
+            trees_read = trees_read.saturating_add(ids.len());
+            if trees_read >= 8 {
+                reader.expect_long_walk();
+            }
             let payloads = read_level(reader, &mut lanes, &ids)?;
             let objects: BTreeMap<_, _> = ids.into_iter().zip(payloads).collect();
             for _ in 0..width {
@@ -3438,6 +3443,7 @@ impl Checkout {
         view: &IndexView,
         offsets: &[(Vec<u8>, usize)],
         base_first_dirty: usize,
+        checkpoint: Option<(usize, crate::store::loose::Checksum)>,
     ) -> Result<bool, Error> {
         let installed = self
             .installed
@@ -3447,6 +3453,7 @@ impl Checkout {
             return Ok(false);
         }
         let mut min_dirty = base_first_dirty;
+        let mut min_patched = usize::MAX;
         let mut patched = false;
         for (path, start) in offsets {
             let Some(change) = self.write.get(path) else {
@@ -3461,12 +3468,21 @@ impl Checkout {
             let stat = super::index::stat_of_meta(meta);
             super::index::stat::write_stat_at(bytes, *start, stat)?;
             min_dirty = min_dirty.min(*start);
+            min_patched = min_patched.min(*start);
             patched = true;
         }
         if patched {
             let body = bytes.len() - hash.byte_len();
             if bytes[body..].iter().any(|&b| b != 0) {
-                let digest = view.updated_checksum_from(&bytes[..body], min_dirty)?;
+                let digest = if let Some((cp_at, mut hasher)) = checkpoint
+                    && cp_at <= min_patched
+                    && cp_at <= body
+                {
+                    hasher.update(&bytes[cp_at..body]);
+                    crate::ObjectId::from(hasher.finish()?)
+                } else {
+                    view.updated_checksum_from(&bytes[..body], min_dirty)?
+                };
                 bytes[body..].copy_from_slice(digest.as_slice());
             }
         }
