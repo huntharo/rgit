@@ -120,6 +120,8 @@ mod wave24_unindexed_walk_pack_idx;
 mod wave25_pathlog_merge_show;
 #[path = "core_suite/wave25_startup_short_cmds.rs"]
 mod wave25_startup_short_cmds;
+#[path = "core_suite/wave25_worktree_daily.rs"]
+mod wave25_worktree_daily;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;
