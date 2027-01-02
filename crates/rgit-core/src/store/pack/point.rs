@@ -60,11 +60,7 @@ impl PointIndex {
             meta.len - (2 * width) as u64,
         )?;
         let pack_hash = Oid::from_bytes(hash, &trailer[..width])?;
-        if name
-            .strip_prefix(b"pack-")
-            .and_then(|n| n.strip_suffix(b".idx"))
-            != Some(&pack_hash.to_hex()?[..])
-        {
+        if super::super::midx::idx_oid(name, hash).ok() != Some(pack_hash) {
             return Err(Error::Checksum("pack index name"));
         }
         Ok(Self {
@@ -614,6 +610,8 @@ impl PointIndex {
                         hi,
                     )?;
                     let mut step = oid_rows_cap;
+                    let mut went_left = false;
+                    let mut went_right = false;
                     loop {
                         let first_k = &oid_buf[..width];
                         let last_k = &oid_buf[(w_end - w_start - 1) * width..][..width];
@@ -622,7 +620,12 @@ impl PointIndex {
                             if lo >= hi {
                                 break;
                             }
-                            let target = hi.saturating_sub(step);
+                            went_left = true;
+                            let target = if went_right {
+                                (lo + (hi - lo) / 2).saturating_sub(oid_rows_cap / 2)
+                            } else {
+                                hi.saturating_sub(step)
+                            };
                             (w_start, w_end) = load_window(
                                 file,
                                 &mut oid_buf,
@@ -638,7 +641,12 @@ impl PointIndex {
                             if lo >= hi {
                                 break;
                             }
-                            let target = (lo + step).saturating_sub(oid_rows_cap);
+                            went_right = true;
+                            let target = if went_left {
+                                (lo + (hi - lo) / 2).saturating_sub(oid_rows_cap / 2)
+                            } else {
+                                (lo + step).saturating_sub(oid_rows_cap)
+                            };
                             (w_start, w_end) = load_window(
                                 file,
                                 &mut oid_buf,
@@ -1052,6 +1060,8 @@ impl PointIndex {
                         hi,
                     )?;
                     let mut step = oid_rows_cap;
+                    let mut went_left = false;
+                    let mut went_right = false;
                     loop {
                         let first_k = &oid_buf[..width];
                         let last_k = &oid_buf[(w_end - w_start - 1) * width..][..width];
@@ -1060,7 +1070,12 @@ impl PointIndex {
                             if lo >= hi {
                                 break;
                             }
-                            let target = hi.saturating_sub(step);
+                            went_left = true;
+                            let target = if went_right {
+                                (lo + (hi - lo) / 2).saturating_sub(oid_rows_cap / 2)
+                            } else {
+                                hi.saturating_sub(step)
+                            };
                             (w_start, w_end) = load_window(
                                 file,
                                 &mut oid_buf,
@@ -1076,7 +1091,12 @@ impl PointIndex {
                             if lo >= hi {
                                 break;
                             }
-                            let target = (lo + step).saturating_sub(oid_rows_cap);
+                            went_right = true;
+                            let target = if went_left {
+                                (lo + (hi - lo) / 2).saturating_sub(oid_rows_cap / 2)
+                            } else {
+                                (lo + step).saturating_sub(oid_rows_cap)
+                            };
                             (w_start, w_end) = load_window(
                                 file,
                                 &mut oid_buf,

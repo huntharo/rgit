@@ -167,42 +167,93 @@ impl Shadow {
     }
 }
 
-/// Mark the rows of `later` whose object `earlier` also stores. Both name
-/// tables are sorted, so walk them together unless one is far smaller.
-pub(super) fn mark_shadowed(
-    earlier: &Index,
-    later: &Index,
-    shadow: &mut Shadow,
-) -> Result<(), Error> {
-    const SKEW: usize = 16;
-    let (first, second) = (earlier.raw_oids(), later.raw_oids());
-    let (m, n) = (earlier.object_count(), later.object_count());
-    if m == 0 || n == 0 {
-        return Ok(());
+/// Mark shadowed rows across all `indexes` (and any `loose` OIDs) in a single
+/// `O(N log P)` sorted multi-way merge instead of `O(P^2)` pairwise comparisons.
+/// Earlier sources shadow later ones: `loose` shadows every pack, and
+/// `indexes[i]` shadows `indexes[j]` for all `j > i`.
+pub(super) fn mark_all_shadowed<I: std::ops::Deref<Target = Index>>(
+    indexes: &[I],
+    loose_sorted: &[Oid],
+    width: usize,
+) -> (Vec<Shadow>, usize) {
+    let mut shadows: Vec<Shadow> = (0..indexes.len()).map(|_| Shadow::default()).collect();
+    let mut comparisons = 0usize;
+    if indexes.is_empty() {
+        return (shadows, comparisons);
     }
-    let width = second.len() / n;
-    if m.saturating_mul(SKEW) < n {
-        for name in first.chunks_exact(width) {
-            if let Some(row) = later.row_of_bytes(name)? {
-                shadow.set(row, n);
+    // Single-pack fast path: merge `loose_sorted` directly against `indexes[0]`.
+    if indexes.len() == 1 {
+        let index: &Index = &indexes[0];
+        let count = index.object_count();
+        if count > 0 && !loose_sorted.is_empty() {
+            let oids = index.raw_oids();
+            let mut row = 0usize;
+            for &id in loose_sorted {
+                let target = id.as_bytes();
+                while row < count {
+                    comparisons += 1;
+                    match oids[row * width..][..width].cmp(target) {
+                        std::cmp::Ordering::Less => row += 1,
+                        std::cmp::Ordering::Equal => {
+                            shadows[0].set(row, count);
+                            row += 1;
+                            break;
+                        }
+                        std::cmp::Ordering::Greater => break,
+                    }
+                }
             }
         }
-    } else if n.saturating_mul(SKEW) < m {
-        for (row, name) in second.chunks_exact(width).enumerate() {
-            if earlier.row_of_bytes(name)?.is_some() {
-                shadow.set(row, n);
-            }
+        return (shadows, comparisons);
+    }
+
+    // Source 0 = loose objects; source `1 + i` = `indexes[i]`.
+    // Ordering the heap key by `(oid_bytes, source_idx)` guarantees the
+    // earliest (highest-precedence) owner pops first for any duplicate OID.
+    let mut heap: BinaryHeap<Reverse<([u8; 32], usize, usize)>> =
+        BinaryHeap::with_capacity(indexes.len() + usize::from(!loose_sorted.is_empty()));
+    if !loose_sorted.is_empty() {
+        let mut key = [0u8; 32];
+        key[..width].copy_from_slice(loose_sorted[0].as_bytes());
+        heap.push(Reverse((key, 0, 0)));
+    }
+    for (i, index) in indexes.iter().enumerate() {
+        let idx: &Index = index;
+        if idx.object_count() > 0 {
+            let mut key = [0u8; 32];
+            key[..width].copy_from_slice(&idx.raw_oids()[..width]);
+            heap.push(Reverse((key, i + 1, 0)));
         }
-    } else {
-        let mut left = first.chunks_exact(width).peekable();
-        for (row, name) in second.chunks_exact(width).enumerate() {
-            while left.next_if(|&other| other < name).is_some() {}
-            if left.peek() == Some(&name) {
-                shadow.set(row, n);
+    }
+
+    let mut last_oid: Option<[u8; 32]> = None;
+    while let Some(Reverse((key, source, row))) = heap.pop() {
+        comparisons += 1;
+        if last_oid == Some(key) {
+            if source > 0 {
+                let idx: &Index = &indexes[source - 1];
+                shadows[source - 1].set(row, idx.object_count());
+            }
+        } else {
+            last_oid = Some(key);
+        }
+        let next_row = row + 1;
+        if source == 0 {
+            if next_row < loose_sorted.len() {
+                let mut next_key = [0u8; 32];
+                next_key[..width].copy_from_slice(loose_sorted[next_row].as_bytes());
+                heap.push(Reverse((next_key, 0, next_row)));
+            }
+        } else {
+            let idx: &Index = &indexes[source - 1];
+            if next_row < idx.object_count() {
+                let mut next_key = [0u8; 32];
+                next_key[..width].copy_from_slice(&idx.raw_oids()[next_row * width..][..width]);
+                heap.push(Reverse((next_key, source, next_row)));
             }
         }
     }
-    Ok(())
+    (shadows, comparisons)
 }
 
 /// Apply one delta header to its resolved base, with the same checks and
@@ -496,19 +547,8 @@ fn scan(
         }
     }
 
-    let mut shadows: Vec<Shadow> = Vec::new();
-    for (i, index) in indexes.iter().enumerate() {
-        let mut shadow = Shadow::default();
-        for header in &loose_rows {
-            if let Some(row) = index.row_of(header.id)? {
-                shadow.set(row, index.object_count());
-            }
-        }
-        for earlier in &indexes[..i] {
-            mark_shadowed(earlier, index, &mut shadow)?;
-        }
-        shadows.push(shadow);
-    }
+    let loose_ids: Vec<Oid> = loose_rows.iter().map(|h| h.id).collect();
+    let (shadows, _) = mark_all_shadowed(&indexes, &loose_ids, db.kind.byte_len());
 
     if !ordered {
         for &header in &loose_rows {

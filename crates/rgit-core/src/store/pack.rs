@@ -1299,19 +1299,6 @@ impl Index {
         )
     }
 
-    /// [`Self::row_of`] for a name borrowed from another index of this
-    /// object format.
-    pub(super) fn row_of_bytes(&self, name: &[u8]) -> Result<Option<usize>, Error> {
-        if name.len() != self.kind.byte_len() {
-            return Err(Error::Malformed("object ID width"));
-        }
-        find_oid_bytes(
-            &self.raw[8..8 + FANOUT_SIZE],
-            &self.raw[self.oids.clone()],
-            name,
-        )
-    }
-
     pub(super) fn oid_at_row(&self, row: usize) -> Result<Oid, Error> {
         let width = self.kind.byte_len();
         let name = self.raw[self.oids.clone()]
@@ -2311,14 +2298,15 @@ impl Pack {
         if point.is_some_and(|idx| idx.count() != count) {
             return Err(Error::Malformed("pack count or bounds"));
         }
-        let expected = match index {
-            Some(index) => index.pack_hash,
-            None => {
-                let spelling = name
-                    .strip_prefix(b"pack-")
-                    .and_then(|name| name.strip_suffix(b".pack"))
+        let expected = match (index, point) {
+            (Some(index), _) => index.pack_hash,
+            (None, Some(point)) => point.pack_hash,
+            (None, None) => {
+                let stem = name
+                    .strip_suffix(b".pack")
                     .ok_or(Error::Malformed("pack name"))?;
-                super::oid_from_hex(hash, spelling)?
+                let idx_name = [stem, b".idx"].concat();
+                super::midx::idx_oid(&idx_name, hash)?
             }
         };
         if expected.as_bytes() != &trailer[..width as usize] {

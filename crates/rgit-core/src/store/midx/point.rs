@@ -34,7 +34,11 @@ struct ResidentMidxTables {
 }
 
 pub(crate) struct PointMidx {
-    file: File,
+    file: Option<File>,
+    pack_dir: Anchor,
+    name: Vec<u8>,
+    checksum: Oid,
+    expected_len: u64,
     hash: HashKind,
     names: Vec<Vec<u8>>,
     fanout: [usize; 257],
@@ -198,7 +202,11 @@ impl PointMidx {
         }
 
         Ok(Self {
-            file,
+            file: Some(file),
+            pack_dir: dir.clone(),
+            name: name.to_vec(),
+            checksum,
+            expected_len: meta.len,
             hash,
             names,
             fanout,
@@ -213,10 +221,45 @@ impl PointMidx {
         })
     }
 
+    pub(in crate::store) fn close_handle(&mut self) {
+        self.file = None;
+        self.pages.clear();
+    }
+
+    pub(in crate::store) fn is_handle_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    pub(in crate::store) fn ensure_open(&mut self) -> Result<(), Error> {
+        if self.file.is_some() {
+            return Ok(());
+        }
+        let (mut file, meta) = self.pack_dir.open_read(&self.name)?;
+        let width = self.hash.byte_len();
+        if meta.len != self.expected_len {
+            return Err(Error::Checksum("multi-pack-index chain"));
+        }
+        let mut trailer = [0u8; 32];
+        file_read_exact_at(&mut file, &mut trailer[..width], meta.len - width as u64)?;
+        if &trailer[..width] != self.checksum.as_bytes() {
+            return Err(Error::Checksum("multi-pack-index chain"));
+        }
+        self.file = Some(file);
+        Ok(())
+    }
+
     #[cfg(unix)]
     pub(in crate::store) fn history_reader(&self) -> std::io::Result<Self> {
+        let file = match &self.file {
+            Some(f) => Some(f.try_clone()?),
+            None => None,
+        };
         Ok(Self {
-            file: self.file.try_clone()?,
+            file,
+            pack_dir: self.pack_dir.clone(),
+            name: self.name.clone(),
+            checksum: self.checksum,
+            expected_len: self.expected_len,
             hash: self.hash,
             names: self.names.clone(),
             fanout: self.fanout,
@@ -273,10 +316,14 @@ impl PointMidx {
     }
 
     fn promote(&mut self) -> Result<(), Error> {
+        self.ensure_open()?;
         let count = self.count();
         let oidl_len = count * self.hash.byte_len();
         let ooff_len = count * 8;
-        let file = &mut self.file;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or(Error::Malformed("multi-pack-index file handle"))?;
         let oidl_start = self.oidl_start;
         let ooff_start = self.ooff_start;
         let oidl = crate::fsx::filled(oidl_len, |buf| file_read_exact_at(file, buf, oidl_start))?;
@@ -307,7 +354,11 @@ impl PointMidx {
         if self.promote_len != 0 && self.page_reads >= (self.promote_len / PAGE_BYTES).max(128) {
             self.promote()?;
         }
-        if let Some(resident) = &self.resident {
+        if self.resident.is_some() {
+            let resident = self
+                .resident
+                .as_ref()
+                .ok_or(Error::Malformed("multi-pack-index row"))?;
             let slice = if table == self.oidl_start {
                 resident.oidl.as_ref()
             } else if table == self.ooff_start {
@@ -337,7 +388,12 @@ impl PointMidx {
                 Vec::new()
             };
             data.resize((rows - first).min(per_page) * width, 0);
-            file_read_exact_at(&mut self.file, &mut data, at)?;
+            self.ensure_open()?;
+            let file = self
+                .file
+                .as_mut()
+                .ok_or(Error::Malformed("multi-pack-index file handle"))?;
+            file_read_exact_at(file, &mut data, at)?;
             self.page_reads += 1;
             self.pages.insert(0, (at, data));
         }
@@ -608,10 +664,12 @@ impl PointMidx {
                     if slot >= pack_count {
                         return Err(Error::Malformed("multi-pack-index object location"));
                     }
-                    let offset = if let Some(loff) = &resident.loff
-                        && val & LARGE != 0
-                    {
+                    let offset = if self.loff.is_some() && val & LARGE != 0 {
                         let pos = (val & !LARGE) as usize;
+                        let loff = resident
+                            .loff
+                            .as_deref()
+                            .ok_or(Error::Malformed("multi-pack-index large offset index"))?;
                         if pos >= loff.len() / 8 {
                             return Err(Error::Malformed("multi-pack-index large offset index"));
                         }
@@ -633,6 +691,7 @@ impl PointMidx {
         if sorted_ids.len() < 32 {
             return sorted_ids.iter().map(|&id| self.find(id)).collect();
         }
+        self.ensure_open()?;
         let fanout = self.fanout;
         let oidl_start = self.oidl_start;
         let ooff_start = self.ooff_start;
@@ -644,10 +703,14 @@ impl PointMidx {
                 .min(sorted_ids.len() / 256);
             if workers >= 2 {
                 let chunk = sorted_ids.len().div_ceil(workers);
+                let base_file = self
+                    .file
+                    .as_ref()
+                    .ok_or(Error::Malformed("multi-pack-index file handle"))?;
                 return std::thread::scope(|scope| {
                     let mut tasks = Vec::with_capacity(workers);
                     for slice in sorted_ids.chunks(chunk) {
-                        let mut file = self.file.try_clone()?;
+                        let mut file = base_file.try_clone()?;
                         tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                             let hits = Self::find_sorted_slice(
                                 &mut file, &fanout, count, width, pack_count, oidl_start,
@@ -668,16 +731,12 @@ impl PointMidx {
                 });
             }
         }
+        let file = self
+            .file
+            .as_mut()
+            .ok_or(Error::Malformed("multi-pack-index file handle"))?;
         Self::find_sorted_slice(
-            &mut self.file,
-            &fanout,
-            count,
-            width,
-            pack_count,
-            oidl_start,
-            ooff_start,
-            loff,
-            sorted_ids,
+            file, &fanout, count, width, pack_count, oidl_start, ooff_start, loff, sorted_ids,
         )
     }
 
@@ -790,6 +849,8 @@ impl PointMidx {
                         hi,
                     )?;
                     let mut step = oid_rows_cap;
+                    let mut went_left = false;
+                    let mut went_right = false;
                     loop {
                         let first_k = &oid_buf[..width];
                         let last_k = &oid_buf[(w_end - w_start - 1) * width..][..width];
@@ -798,7 +859,12 @@ impl PointMidx {
                             if lo >= hi {
                                 break;
                             }
-                            let target = hi.saturating_sub(step);
+                            went_left = true;
+                            let target = if went_right {
+                                (lo + (hi - lo) / 2).saturating_sub(oid_rows_cap / 2)
+                            } else {
+                                hi.saturating_sub(step)
+                            };
                             (w_start, w_end) = load_window(
                                 file,
                                 &mut oid_buf,
@@ -814,7 +880,12 @@ impl PointMidx {
                             if lo >= hi {
                                 break;
                             }
-                            let target = (lo + step).saturating_sub(oid_rows_cap);
+                            went_right = true;
+                            let target = if went_left {
+                                (lo + (hi - lo) / 2).saturating_sub(oid_rows_cap / 2)
+                            } else {
+                                (lo + step).saturating_sub(oid_rows_cap)
+                            };
                             (w_start, w_end) = load_window(
                                 file,
                                 &mut oid_buf,
@@ -964,8 +1035,9 @@ impl PointMidx {
     }
 
     /// Mark graph positions present in this MIDX as `u32::MAX`.
-    /// Returns `Some(touched_slots)` when sparse lookups tracked exact touched
-    /// pack slots, or `None` when a dense streaming scan matched at least one
+    /// Returns `Some(touched_slots)` when small sparse lookups tracked exact
+    /// touched pack slots, `Some(empty)` when no pending position matched, or
+    /// `None` when a windowed or streaming OIDL scan matched at least one
     /// position (requiring trailer checks on all packs in this layer).
     pub(in crate::store) fn mark_present(
         &mut self,
@@ -974,8 +1046,8 @@ impl PointMidx {
     ) -> Result<Option<BTreeSet<usize>>, Error> {
         let width = self.hash.byte_len();
         let count = self.count();
-        let sparse = (count / (4 * (PAGE_BYTES / width))).clamp(64, 16_384);
-        if pending.len() <= sparse {
+        let small_sparse = (count / (4 * (PAGE_BYTES / width))).clamp(64, 2048);
+        if pending.len() <= small_sparse {
             let mut touched = BTreeSet::new();
             for pos in pending {
                 if let Some((slot, _)) = self.find(id_at(*pos))? {
@@ -985,10 +1057,86 @@ impl PointMidx {
             }
             return Ok(Some(touched));
         }
+        self.ensure_open()?;
         let oidl_start = self.oidl_start;
+        // Scale the sparse/dense cutoff with actual OIDL table bytes:
+        // when projected windowed probes (<= 2 * 4 KiB per query) read less
+        // than half of the OIDL table, use interpolation+bisection windows so
+        // 16k+ sparse queries never stream gigabytes of a 500M-row MIDX.
+        let oid_window_bytes = if count < 1_500_000 { 2048 } else { 4096 };
+        let oidl_bytes = (count as u64).saturating_mul(width as u64);
+        let projected_window_bytes = (pending.len() as u64)
+            .saturating_mul(oid_window_bytes as u64)
+            .saturating_mul(2);
+        if projected_window_bytes < oidl_bytes / 2 {
+            let fanout = self.fanout;
+            #[cfg(unix)]
+            if pending.len() >= 1024 && count >= 524_288 {
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get().min(8))
+                    .min(pending.len() / 256);
+                if workers >= 2 {
+                    let chunk = pending.len().div_ceil(workers);
+                    let base_file = self
+                        .file
+                        .as_ref()
+                        .ok_or(Error::Malformed("multi-pack-index file handle"))?;
+                    let matched = std::thread::scope(|scope| {
+                        let mut tasks = Vec::with_capacity(workers);
+                        let id_at = &id_at;
+                        for slice in pending.chunks_mut(chunk) {
+                            let mut file = base_file.try_clone()?;
+                            tasks.push(std::thread::Builder::new().spawn_scoped(
+                                scope,
+                                move || {
+                                    let hit = Self::mark_present_windowed_slice(
+                                        &mut file,
+                                        &fanout,
+                                        oidl_start,
+                                        width,
+                                        oid_window_bytes,
+                                        slice,
+                                        id_at,
+                                    )?;
+                                    Ok::<_, Error>((hit, super::super::odb::odb_perf_counters()))
+                                },
+                            )?);
+                        }
+                        let mut any = false;
+                        for task in tasks {
+                            let (hit, counters) = task
+                                .join()
+                                .map_err(|_| Error::Malformed("MIDX coverage worker failed"))??;
+                            super::super::odb::add_scan_perf(&counters);
+                            any |= hit;
+                        }
+                        Ok::<bool, Error>(any)
+                    })?;
+                    return Ok((!matched).then(BTreeSet::new));
+                }
+            }
+            let file = self
+                .file
+                .as_mut()
+                .ok_or(Error::Malformed("multi-pack-index file handle"))?;
+            let matched = Self::mark_present_windowed_slice(
+                file,
+                &fanout,
+                oidl_start,
+                width,
+                oid_window_bytes,
+                pending,
+                &id_at,
+            )?;
+            return Ok((!matched).then(BTreeSet::new));
+        }
         #[cfg(unix)]
         if pending.len() >= 4096 && count >= 65_536 {
             let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+            let base_file = self
+                .file
+                .as_ref()
+                .ok_or(Error::Malformed("multi-pack-index file handle"))?;
             let matched = std::thread::scope(|scope| {
                 let mut tasks = Vec::new();
                 let mut rest = pending;
@@ -1003,24 +1151,211 @@ impl PointMidx {
                     if ids.is_empty() || rows.is_empty() {
                         continue;
                     }
-                    let mut file = self.file.try_clone()?;
+                    let mut file = base_file.try_clone()?;
                     tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                        Self::mark_rows(&mut file, oidl_start, rows, width, ids, id_at)
+                        let hit = Self::mark_rows(&mut file, oidl_start, rows, width, ids, id_at)?;
+                        Ok::<_, Error>((hit, super::super::odb::odb_perf_counters()))
                     })?);
                 }
                 let mut any = false;
                 for task in tasks {
-                    any |= task
+                    let (hit, counters) = task
                         .join()
                         .map_err(|_| Error::Malformed("MIDX coverage worker failed"))??;
+                    super::super::odb::add_scan_perf(&counters);
+                    any |= hit;
                 }
                 Ok::<bool, Error>(any)
             })?;
             return Ok((!matched).then(BTreeSet::new));
         }
-        let matched =
-            Self::mark_rows(&mut self.file, oidl_start, 0..count, width, pending, &id_at)?;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or(Error::Malformed("multi-pack-index file handle"))?;
+        let matched = Self::mark_rows(file, oidl_start, 0..count, width, pending, &id_at)?;
         Ok((!matched).then(BTreeSet::new))
+    }
+
+    fn mark_present_windowed_slice(
+        file: &mut File,
+        fanout: &[usize; 257],
+        oidl_start: u64,
+        width: usize,
+        oid_window_bytes: usize,
+        pending: &mut [u32],
+        id_at: &impl Fn(u32) -> Oid,
+    ) -> Result<bool, Error> {
+        let oid_rows_cap = (oid_window_bytes / width).max(1);
+        let mut oid_buf = vec![0u8; oid_rows_cap * width];
+        let mut oid_start = 0usize;
+        let mut oid_len = 0usize;
+        let mut prev_row = 0usize;
+        let mut prev_bucket = usize::MAX;
+        let mut hint = None;
+        let mut matched_any = false;
+
+        for pos in pending.iter_mut() {
+            let id = id_at(*pos);
+            let bytes = id.as_bytes();
+            let bucket = bytes[0] as usize;
+            let (mut lo, mut hi) = (fanout[bucket], fanout[bucket + 1]);
+            let (rank, estimate) = Self::estimate(bytes, lo, hi, hint);
+            if bucket == prev_bucket {
+                lo = lo.max(prev_row);
+            } else {
+                prev_bucket = bucket;
+            }
+            if lo >= hi {
+                continue;
+            }
+            let found_row = if oid_len > 0 {
+                let w_end = oid_start + oid_len;
+                let s = lo.max(oid_start);
+                let e = hi.min(w_end);
+                if s < e {
+                    let first_k = &oid_buf[(s - oid_start) * width..][..width];
+                    let last_k = &oid_buf[(e - 1 - oid_start) * width..][..width];
+                    if first_k <= bytes && bytes <= last_k {
+                        let (mut l, mut r) = (s, e);
+                        while l < r {
+                            let mid = l + (r - l) / 2;
+                            if &oid_buf[(mid - oid_start) * width..][..width] < bytes {
+                                l = mid + 1;
+                            } else {
+                                r = mid;
+                            }
+                        }
+                        if l < e && &oid_buf[(l - oid_start) * width..][..width] == bytes {
+                            Some(Some(l))
+                        } else {
+                            Some(None)
+                        }
+                    } else if bytes < first_k {
+                        hi = s;
+                        None
+                    } else {
+                        lo = e;
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if lo >= hi {
+                continue;
+            }
+            let matched = match found_row {
+                Some(m) => m,
+                None => {
+                    let est = estimate.clamp(lo, hi - 1);
+                    let load_window = |file: &mut File,
+                                       oid_buf: &mut [u8],
+                                       oid_start: &mut usize,
+                                       oid_len: &mut usize,
+                                       center_lo: usize,
+                                       cur_lo: usize,
+                                       cur_hi: usize|
+                     -> Result<(usize, usize), Error> {
+                        let win_rows = oid_rows_cap.min(cur_hi - cur_lo);
+                        let start = center_lo.clamp(cur_lo, cur_hi - win_rows);
+                        let byte_len = win_rows * width;
+                        file_read_exact_at(
+                            file,
+                            &mut oid_buf[..byte_len],
+                            oidl_start + start as u64 * width as u64,
+                        )?;
+                        *oid_start = start;
+                        *oid_len = win_rows;
+                        Ok((start, start + win_rows))
+                    };
+                    let mut res = None;
+                    let (mut w_start, mut w_end) = load_window(
+                        file,
+                        &mut oid_buf,
+                        &mut oid_start,
+                        &mut oid_len,
+                        est.saturating_sub(oid_rows_cap / 2),
+                        lo,
+                        hi,
+                    )?;
+                    let mut step = oid_rows_cap;
+                    let mut went_left = false;
+                    let mut went_right = false;
+                    loop {
+                        let first_k = &oid_buf[..width];
+                        let last_k = &oid_buf[(w_end - w_start - 1) * width..][..width];
+                        if bytes < first_k {
+                            hi = w_start;
+                            if lo >= hi {
+                                break;
+                            }
+                            went_left = true;
+                            let target = if went_right {
+                                (lo + (hi - lo) / 2).saturating_sub(oid_rows_cap / 2)
+                            } else {
+                                hi.saturating_sub(step)
+                            };
+                            (w_start, w_end) = load_window(
+                                file,
+                                &mut oid_buf,
+                                &mut oid_start,
+                                &mut oid_len,
+                                target,
+                                lo,
+                                hi,
+                            )?;
+                            step = step.saturating_mul(2);
+                        } else if bytes > last_k {
+                            lo = w_end;
+                            if lo >= hi {
+                                break;
+                            }
+                            went_right = true;
+                            let target = if went_left {
+                                (lo + (hi - lo) / 2).saturating_sub(oid_rows_cap / 2)
+                            } else {
+                                (lo + step).saturating_sub(oid_rows_cap)
+                            };
+                            (w_start, w_end) = load_window(
+                                file,
+                                &mut oid_buf,
+                                &mut oid_start,
+                                &mut oid_len,
+                                target,
+                                lo,
+                                hi,
+                            )?;
+                            step = step.saturating_mul(2);
+                        } else {
+                            let (mut l, mut r) = (w_start, w_end);
+                            while l < r {
+                                let mid = l + (r - l) / 2;
+                                if &oid_buf[(mid - w_start) * width..][..width] < bytes {
+                                    l = mid + 1;
+                                } else {
+                                    r = mid;
+                                }
+                            }
+                            if l < w_end && &oid_buf[(l - w_start) * width..][..width] == bytes {
+                                res = Some(l);
+                            }
+                            break;
+                        }
+                    }
+                    res
+                }
+            };
+            if let Some(row) = matched {
+                prev_row = row;
+                hint = Some((rank, row));
+                *pos = u32::MAX;
+                matched_any = true;
+            }
+        }
+        Ok(matched_any)
     }
 
     fn mark_rows(
@@ -1590,6 +1925,255 @@ mod tests {
         assert!(matches!(
             PointMidx::open(&anchor, b"hi32-no-loff", hash, 16, None, &mut tiny_budget),
             Err(Error::Limit("repository file size"))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn point_midx_skewed_batch_bisects_after_overshoot_n_2n_4n()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut bytes_at_scale = Vec::new();
+        for &bucket_rows in &[16_384usize, 32_768, 65_536] {
+            let dir = tempfile::tempdir()?;
+            let hash = HashKind::Sha1;
+            let width = hash.byte_len();
+            let p0 = format!("pack-{}.idx", "33".repeat(width));
+            // Skewed bucket 0x33: all `bucket_rows` rows live in bucket 0x33,
+            // and the populated tail rows sit at the very top while 99% of
+            // rows are small (0x33, 0x00, ...), forcing interpolation estimates
+            // to overshoot and reverse direction.
+            let mut entries = Vec::new();
+            for r in 0..8usize {
+                let mut raw = [0u8; 20];
+                raw[0] = 0x33;
+                raw[1] = 0xff;
+                raw[2] = 0xff;
+                raw[19] = (r + 1) as u8;
+                entries.push((
+                    bucket_rows - 8 + r,
+                    Oid::from_bytes(hash, &raw).map_err(Error::from)?,
+                    0u32,
+                    64u64,
+                ));
+            }
+            // Write a custom fanout where bucket 0x33 owns all `bucket_rows`.
+            let path = dir.path().join("multi-pack-index");
+            let mut file = File::create(&path)?;
+            let mut pnam = p0.as_bytes().to_vec();
+            pnam.push(0);
+            while pnam.len() % 4 != 0 {
+                pnam.push(0);
+            }
+            let table_end = 12u64 + 5 * 12;
+            let pnam_start = table_end;
+            let oidf_start = pnam_start + pnam.len() as u64;
+            let oidl_start = oidf_start + FANOUT_SIZE as u64;
+            let ooff_start = oidl_start + bucket_rows as u64 * width as u64;
+            let body_len = ooff_start + bucket_rows as u64 * 8;
+            let total_len = body_len + width as u64;
+
+            let mut head = Vec::new();
+            head.extend_from_slice(b"MIDX");
+            head.extend_from_slice(&[1, 1, 4, 0]);
+            head.extend_from_slice(&1u32.to_be_bytes());
+            for (tag, off) in [
+                (b"PNAM", pnam_start),
+                (b"OIDF", oidf_start),
+                (b"OIDL", oidl_start),
+                (b"OOFF", ooff_start),
+                (b"\0\0\0\0", body_len),
+            ] {
+                head.extend_from_slice(tag);
+                head.extend_from_slice(&off.to_be_bytes());
+            }
+            file.write_all(&head)?;
+            file.write_all(&pnam)?;
+            for b in 0..256usize {
+                let cum = if b < 0x33 { 0u32 } else { bucket_rows as u32 };
+                file.write_all(&cum.to_be_bytes())?;
+            }
+            file.set_len(total_len)?;
+            for &(row, oid, slot, off) in &entries {
+                file.seek(SeekFrom::Start(oidl_start + row as u64 * width as u64))?;
+                file.write_all(oid.as_bytes())?;
+                file.seek(SeekFrom::Start(ooff_start + row as u64 * 8))?;
+                file.write_all(&slot.to_be_bytes())?;
+                file.write_all(&(off as u32).to_be_bytes())?;
+            }
+            drop(file);
+
+            // Build 48 sorted skewed miss queries across bucket 0x33 with high
+            // byte[1..3] values so interpolation lands near the end and overshoots.
+            let mut queries = Vec::with_capacity(48);
+            for q in 0..48u16 {
+                let mut raw = [0u8; 20];
+                raw[0] = 0x33;
+                raw[1] = 0x20 + (q as u8) * 2;
+                raw[2] = 0x80;
+                raw[19] = 0xee;
+                queries.push(Oid::from_bytes(hash, &raw).map_err(Error::from)?);
+            }
+            let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+            let mut budget = MAX_POSITIONAL_INDEX_BYTES;
+            let mut midx = PointMidx::open(
+                &anchor,
+                b"multi-pack-index",
+                hash,
+                crate::store::odb::PACK_LIMIT,
+                None,
+                &mut budget,
+            )?;
+            crate::store::odb::reset_odb_perf_counters();
+            let hits = midx.find_sorted(&queries)?;
+            assert!(hits.iter().all(Option::is_none));
+            let bytes = crate::store::odb::odb_perf_counters().point_index_bytes;
+            assert!(bytes > 0);
+            bytes_at_scale.push(bytes);
+        }
+        // Moving 4x in skewed bucket size (16k -> 65k) must scale logarithmically,
+        // NOT 4x linearly!
+        assert!(
+            bytes_at_scale[2] <= bytes_at_scale[0].saturating_mul(2),
+            "skewed batch bytes grew super-logarithmically: {bytes_at_scale:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn point_midx_sparse_coverage_above_16384_scales_with_table_size()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let hash = HashKind::Sha256;
+        let width = hash.byte_len();
+        let p0 = format!("pack-{}.idx", "aa".repeat(width));
+        let count = 20_000_000usize; // 640 MiB OIDL table!
+        let path = dir.path().join("multi-pack-index");
+        write_sparse_midx(&path, hash, &[p0.as_bytes()], count, &[], false)?;
+        let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+        let mut budget = MAX_POSITIONAL_INDEX_BYTES;
+        let mut midx = PointMidx::open(
+            &anchor,
+            b"multi-pack-index",
+            hash,
+            crate::store::odb::PACK_LIMIT,
+            None,
+            &mut budget,
+        )?;
+        // 17,000 pending positions (> old 16,384 cap): must take windowed probes
+        // (and propagate parallel worker byte counters!), reading far less than
+        // the 640 MiB OIDL table.
+        let mut queries = Vec::with_capacity(17_000);
+        for i in 0..17_000u32 {
+            let mut raw = [0u8; 32];
+            raw[0] = (i % 256) as u8;
+            raw[1] = ((i / 256) as u8).saturating_add(1);
+            raw[31] = 0x77;
+            queries.push(Oid::from_bytes(hash, &raw).map_err(Error::from)?);
+        }
+        queries.sort_unstable();
+        let mut pending: Vec<u32> = (0..queries.len() as u32).collect();
+        crate::store::odb::reset_odb_perf_counters();
+        let res = midx.mark_present(&mut pending, |pos| queries[pos as usize])?;
+        assert!(res.is_some()); // 0 matches -> empty touched set
+        let bytes = crate::store::odb::odb_perf_counters().point_index_bytes;
+        assert!(
+            bytes > 0,
+            "parallel coverage reads must be reported in ODB counters"
+        );
+        assert!(
+            bytes < 160 * 1024 * 1024,
+            "sparse >16k coverage streamed too many bytes: {bytes} (OIDL = 640 MiB)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn point_midx_empty_loff_rejected_before_and_after_promotion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let hash = HashKind::Sha1;
+        let width = hash.byte_len();
+        let p0 = format!("pack-{}.idx", "44".repeat(width));
+        let mut raw_oid = [0u8; 20];
+        raw_oid[0] = 0x10;
+        raw_oid[19] = 0x01;
+        let oid = Oid::from_bytes(hash, &raw_oid).map_err(Error::from)?;
+
+        // Build a valid MIDX with an explicit 0-byte LOFF chunk and a row whose
+        // OOFF has the LARGE bit set (index 0 into a 0-row LOFF -> malformed).
+        let path = dir.path().join("multi-pack-index");
+        let mut pnam = p0.as_bytes().to_vec();
+        pnam.push(0);
+        while pnam.len() % 4 != 0 {
+            pnam.push(0);
+        }
+        let table_end = 12u64 + 6 * 12;
+        let pnam_start = table_end;
+        let oidf_start = pnam_start + pnam.len() as u64;
+        let oidl_start = oidf_start + FANOUT_SIZE as u64;
+        let ooff_start = oidl_start + width as u64;
+        let loff_start = ooff_start + 8;
+        let body_len = loff_start; // 0-byte LOFF chunk!
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"MIDX");
+        raw.extend_from_slice(&[1, 1, 5, 0]);
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        for (tag, off) in [
+            (b"PNAM", pnam_start),
+            (b"OIDF", oidf_start),
+            (b"OIDL", oidl_start),
+            (b"OOFF", ooff_start),
+            (b"LOFF", loff_start),
+            (b"\0\0\0\0", body_len),
+        ] {
+            raw.extend_from_slice(tag);
+            raw.extend_from_slice(&off.to_be_bytes());
+        }
+        raw.extend_from_slice(&pnam);
+        for b in 0..256usize {
+            let cum = if b < 0x10 { 0u32 } else { 1u32 };
+            raw.extend_from_slice(&cum.to_be_bytes());
+        }
+        raw.extend_from_slice(oid.as_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&LARGE.to_be_bytes());
+        raw.resize(raw.len() + width, 0);
+        std::fs::write(&path, &raw)?;
+
+        let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+        let mut budget = MAX_POSITIONAL_INDEX_BYTES;
+        let mut midx = PointMidx::open(&anchor, b"multi-pack-index", hash, 16, None, &mut budget)?;
+        assert!(matches!(
+            midx.find(oid),
+            Err(Error::Malformed("multi-pack-index large offset index"))
+        ));
+        assert!(matches!(
+            midx.find_sorted(&[oid]),
+            Err(Error::Malformed("multi-pack-index large offset index"))
+        ));
+        // Promote and verify the resident path STILL rejects the empty LOFF ref!
+        let mut pbudget = 1024 * 1024;
+        midx.allow_resident(&mut pbudget);
+        midx.promote()?;
+        assert!(midx.resident.is_some());
+        assert!(matches!(
+            midx.find_sorted(&[oid]),
+            Err(Error::Malformed("multi-pack-index large offset index"))
+        ));
+
+        // Verify close_handle + ensure_open identity check on reopen.
+        midx.close_handle();
+        assert!(!midx.is_handle_open());
+        midx.ensure_open()?;
+        assert!(midx.is_handle_open());
+        midx.close_handle();
+        let mut tampered = std::fs::read(&path)?;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        std::fs::write(&path, &tampered)?;
+        assert!(matches!(
+            midx.ensure_open(),
+            Err(Error::Checksum("multi-pack-index chain"))
         ));
         Ok(())
     }
