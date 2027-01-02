@@ -2271,10 +2271,12 @@ impl Checkout {
             Ok(verified)
         };
         std::thread::scope(|scope| {
-            let mut workers = Vec::with_capacity(lanes.saturating_sub(1));
+            let mut workers = Vec::with_capacity(lanes);
             // Keep nearby versions in one reader, but distribute long delta
             // chains dynamically so no reader owns the entire slow tail.
-            for _ in 1..lanes {
+            // Spawn all `lanes` workers so preflight reads stay evenly balanced
+            // and separate from main-thread journal/write-phase ODB counters.
+            for _ in 0..lanes {
                 let io = io.clone();
                 let run_worker = &run_worker;
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -2283,7 +2285,6 @@ impl Checkout {
                 })?);
             }
             let mut sizes = BTreeMap::new();
-            sizes.extend(run_worker()?);
             for worker in workers {
                 sizes.extend(
                     worker.join().map_err(|_| {
