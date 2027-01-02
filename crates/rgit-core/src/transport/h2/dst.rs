@@ -7,6 +7,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -643,6 +644,7 @@ fn dst_large_post_enforces_both_flow_control_windows_and_tls_buffer_flush() {
     let conn = start_sim_conn(io);
     let payload: Vec<u8> = (0..180_000).map(|i| ((i * 7 + 13) & 0xff) as u8).collect();
     let expected = payload.clone();
+    let (settings_synced_tx, settings_synced_rx) = mpsc::channel();
 
     let srv = thread::spawn(move || {
         let mut preface = [0u8; 24];
@@ -659,12 +661,21 @@ fn dst_large_post_enforces_both_flow_control_windows_and_tls_buffer_flush() {
         );
         server.send_bytes(&init);
 
-        // Wait for client's SETTINGS ACK before opening the flow-control gate.
-        let mut saw_settings_ack = false;
+        // Wait deterministically for client's SETTINGS ACK before signaling the client to POST.
+        loop {
+            let Some((hdr, _)) = server.read_frame(Duration::from_secs(5)) else {
+                panic!("server EOF before SETTINGS ACK");
+            };
+            if hdr.kind == frame::FRAME_SETTINGS && (hdr.flags & frame::FLAG_ACK) != 0 {
+                break;
+            }
+        }
+        let _ = settings_synced_tx.send(());
+
         let mut received = Vec::new();
         let mut sid = 0u32;
         let mut conn_win: i64 = i64::from(frame::DEFAULT_INITIAL_WINDOW_SIZE);
-        let mut stream_win: i64 = i64::from(frame::DEFAULT_INITIAL_WINDOW_SIZE);
+        let mut stream_win: i64 = 20_000;
         let mut checked_stream_stall = false;
         let mut checked_conn_stall = false;
 
@@ -673,11 +684,6 @@ fn dst_large_post_enforces_both_flow_control_windows_and_tls_buffer_flush() {
                 panic!("server EOF before POST END_STREAM");
             };
             match hdr.kind {
-                frame::FRAME_SETTINGS if (hdr.flags & frame::FLAG_ACK) != 0 => {
-                    saw_settings_ack = true;
-                    // Peer's SETTINGS(INITIAL_WINDOW_SIZE=20_000) took effect.
-                    stream_win += 20_000 - i64::from(frame::DEFAULT_INITIAL_WINDOW_SIZE);
-                }
                 frame::FRAME_HEADERS => {
                     sid = hdr.stream_id;
                 }
@@ -702,7 +708,7 @@ fn dst_large_post_enforces_both_flow_control_windows_and_tls_buffer_flush() {
                     }
                     // Exercise stream-window stall: when stream_win hits 0 while conn_win > 0,
                     // replenish ONLY conn_win first and verify the client stays stalled!
-                    if saw_settings_ack && stream_win <= 0 && !checked_stream_stall {
+                    if stream_win <= 0 && !checked_stream_stall {
                         checked_stream_stall = true;
                         let mut wu = Vec::new();
                         frame::write_window_update(&mut wu, 0, 16_384);
@@ -773,6 +779,12 @@ fn dst_large_post_enforces_both_flow_control_windows_and_tls_buffer_flush() {
         server.send_bytes(&resp);
     });
 
+    assert!(
+        settings_synced_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok(),
+        "timed out waiting for SETTINGS ACK"
+    );
     let cancel = Cancellation::default();
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -1198,22 +1210,27 @@ fn dst_goaway_rst_stream_settings_and_idle_stream_boundaries() {
     {
         let (io, server) = sim_pair(1024);
         let conn = start_sim_conn(io);
+        let (acked_tx, acked_rx) = mpsc::channel();
         let srv = thread::spawn(move || {
             let mut preface = [0u8; 24];
             assert!(server.read_exact_timeout(&mut preface, Duration::from_secs(5)));
             let mut init = Vec::new();
             frame::write_settings(&mut init, &[(frame::SETTINGS_HEADER_TABLE_SIZE, 256)]);
             server.send_bytes(&init);
-            // Wait for SETTINGS ACK, then send an immediate request and inspect its HEADERS payload.
-            let mut saw_ack = false;
-            while let Some((hdr, payload)) = server.read_frame(Duration::from_secs(5)) {
+            // Wait deterministically for SETTINGS ACK before the client sends HEADERS.
+            loop {
+                let Some((hdr, _)) = server.read_frame(Duration::from_secs(5)) else {
+                    panic!("server EOF before SETTINGS ACK");
+                };
                 if hdr.kind == frame::FRAME_SETTINGS && (hdr.flags & frame::FLAG_ACK) != 0 {
-                    saw_ack = true;
-                } else if hdr.kind == frame::FRAME_HEADERS {
-                    if saw_ack {
-                        // First byte must be Dynamic Table Size Update (001xxxxx -> 0x3f for 256).
-                        assert_eq!(payload[0] & 0xe0, 0x20, "missing HPACK table size update");
-                    }
+                    break;
+                }
+            }
+            let _ = acked_tx.send(());
+            while let Some((hdr, payload)) = server.read_frame(Duration::from_secs(5)) {
+                if hdr.kind == frame::FRAME_HEADERS {
+                    // First byte must be Dynamic Table Size Update (001xxxxx -> 0x3f for 256).
+                    assert_eq!(payload[0] & 0xe0, 0x20, "missing HPACK table size update");
                     let mut out = Vec::new();
                     let h = encode_simple_response_headers(200, &[("content-length", "0")]);
                     frame::write_frame(
@@ -1224,14 +1241,11 @@ fn dst_goaway_rst_stream_settings_and_idle_stream_boundaries() {
                         &h,
                     );
                     server.send_bytes(&out);
-                    if saw_ack {
-                        break;
-                    }
+                    break;
                 }
             }
         });
-        // Give the actor a brief moment to ingest server SETTINGS(HEADER_TABLE_SIZE=256).
-        thread::sleep(Duration::from_millis(20));
+        assert!(acked_rx.recv_timeout(Duration::from_secs(5)).is_ok());
         let resp = conn.request(
             "GET",
             "https",
@@ -1252,12 +1266,22 @@ fn dst_goaway_rst_stream_settings_and_idle_stream_boundaries() {
     {
         let (io, server) = sim_pair(1024);
         let conn = start_sim_conn(io);
+        let (acked_tx, acked_rx) = mpsc::channel();
         let srv = thread::spawn(move || {
             let mut preface = [0u8; 24];
             assert!(server.read_exact_timeout(&mut preface, Duration::from_secs(5)));
             let mut init = Vec::new();
             frame::write_settings(&mut init, &[(frame::SETTINGS_MAX_CONCURRENT_STREAMS, 1)]);
             server.send_bytes(&init);
+            loop {
+                let Some((hdr, _)) = server.read_frame(Duration::from_secs(5)) else {
+                    panic!("server EOF before SETTINGS ACK");
+                };
+                if hdr.kind == frame::FRAME_SETTINGS && (hdr.flags & frame::FLAG_ACK) != 0 {
+                    break;
+                }
+            }
+            let _ = acked_tx.send(());
             let mut opened = 0usize;
             while opened < 2 {
                 let Some((hdr, _)) = server.read_frame(Duration::from_secs(5)) else {
@@ -1286,7 +1310,7 @@ fn dst_goaway_rst_stream_settings_and_idle_stream_boundaries() {
             }
             assert_eq!(opened, 2);
         });
-        thread::sleep(Duration::from_millis(20));
+        assert!(acked_rx.recv_timeout(Duration::from_secs(5)).is_ok());
         thread::scope(|scope| {
             let t1 = scope.spawn(|| {
                 conn.request(
