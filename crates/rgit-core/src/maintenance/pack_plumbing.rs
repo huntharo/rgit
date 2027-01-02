@@ -2588,7 +2588,7 @@ impl Repository {
         if new_packs.is_empty() {
             return Ok(false);
         }
-        if indexed_packs.len() + new_packs.len() > 96 {
+        if indexed_packs.len() + new_packs.len() > store::odb::PACK_LIMIT {
             return Err(store::Error::Limit("pack count").into());
         }
         let preferred = match &options.preferred_pack {
@@ -3190,7 +3190,11 @@ fn parse_layer_oid(hash: HashKind, hex: &[u8]) -> Result<Oid, Error> {
 }
 
 fn read_chain_hexes(midx_dir: &Anchor, hash: HashKind) -> Result<Vec<Vec<u8>>, Error> {
-    let Some(chain) = store::read_optional(midx_dir, MIDX_CHAIN, 96 * (hash.byte_len() * 2 + 1))?
+    let Some(chain) = store::read_optional(
+        midx_dir,
+        MIDX_CHAIN,
+        store::odb::PACK_LIMIT * (hash.byte_len() * 2 + 1),
+    )?
     else {
         return Ok(Vec::new());
     };
@@ -3219,7 +3223,7 @@ fn read_existing_chain(midx_dir: &Anchor, hash: HashKind) -> Result<ChainSnapsho
     }
     let hexes = read_chain_hexes(midx_dir, hash)?;
     let mut remaining = store::odb::PACK_INDEX_LIMIT;
-    let mut packs_left = 96usize;
+    let mut packs_left = store::odb::PACK_LIMIT;
     let mut layers = Vec::with_capacity(hexes.len());
     for hex in &hexes {
         let expected = parse_layer_oid(hash, hex)?;
@@ -3454,7 +3458,7 @@ fn try_reuse_existing_midx(
     if raw.get(4) != Some(&1) {
         return Ok(None);
     }
-    let Ok(existing) = midx::Midx::parse(storage.hash, raw, 96) else {
+    let Ok(existing) = midx::Midx::parse(storage.hash, raw, store::odb::PACK_LIMIT) else {
         return Ok(None);
     };
     let mut midx_packs = existing.pack_names().to_vec();

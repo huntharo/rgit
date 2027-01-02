@@ -60,7 +60,7 @@ pub(super) fn transfer(
             }
             let pair = pairs.entry(id).or_insert_with(|| [Vec::new(), Vec::new()]);
             pair[usize::from(index)] = name;
-            if pairs.len() > 96 {
+            if pairs.len() > crate::store::odb::PACK_LIMIT {
                 return Err(Error::Protocol("local pack count exceeds limit"));
             }
         }

@@ -9,7 +9,7 @@ use crate::fsx::{Anchor, Kind};
 use super::{
     Error, HashKind, ObjectKind, Oid, loose,
     midx::Midx,
-    odb::{ObjectDatabase, PACK_INDEX_LIMIT, ReadSession},
+    odb::{ObjectDatabase, PACK_INDEX_LIMIT, PACK_LIMIT, ReadSession},
     pack::{Index, check_pack_trailer, verify_index, wide, word},
 };
 use ewah::{Bits, Ewah};
@@ -1124,7 +1124,7 @@ pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Erro
             let id = Oid::from_bytes(kind, &midx[trailer..])?;
             let name = format!("multi-pack-index-{}.bitmap", crate::ObjectId::from(id));
             if let Some(bytes) = read(&pack, name.as_bytes())? {
-                let midx = Midx::parse(kind, midx, 96)?;
+                let midx = Midx::parse(kind, midx, PACK_LIMIT)?;
                 let layout = midx
                     .bitmap_layout(kind, &pack, id)?
                     .ok_or(Error::Malformed("MIDX bitmap without a reverse index"))?;
@@ -1264,7 +1264,7 @@ impl BitmapFiles {
             let id = Oid::from_bytes(kind, &midx[trailer..])?;
             let name = format!("multi-pack-index-{}.bitmap", crate::ObjectId::from(id));
             if let Some(bytes) = read(&pack, name.as_bytes())? {
-                let midx = Midx::parse(kind, midx, 96)?;
+                let midx = Midx::parse(kind, midx, PACK_LIMIT)?;
                 {
                     let order = midx
                         .bitmap_order(kind, &pack, id)?

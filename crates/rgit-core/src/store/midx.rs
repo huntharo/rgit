@@ -1,4 +1,7 @@
 //! Chunk-based multi-pack indexes, versions 1 and 2 (gitformat-pack).
+pub(crate) mod point;
+pub(crate) use point::PointMidx;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -151,7 +154,7 @@ impl Midx {
             || header[5] != hash_version(hash)
             || header[7] != 0
             || &header[12..16] != b"PNAM"
-            || meta.len > super::odb::PACK_INDEX_LIMIT as u64
+            || meta.len > super::pack::MAX_POSITIONAL_INDEX_BYTES
         {
             return Ok(false);
         }
@@ -639,11 +642,11 @@ impl Midx {
         hash: HashKind,
         packs: &PackInventory,
     ) -> Result<(), Error> {
-        Self::validate_layers(std::slice::from_ref(self), hash, packs)
+        Self::validate_layers(&[self], hash, packs)
     }
 
     pub(super) fn validate_layers(
-        layers: &[Self],
+        layers: &[&Self],
         hash: HashKind,
         packs: &PackInventory,
     ) -> Result<(), Error> {

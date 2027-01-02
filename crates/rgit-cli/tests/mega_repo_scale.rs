@@ -168,9 +168,11 @@ fn corrupted_pack_index_and_midx_are_fatal() -> Result {
 
 #[test]
 fn index_limits_reject_sparse_oversize_inputs() -> Result {
-    // The widest MIDX has 2^24 SHA-256 names, offset pairs, wide
-    // offsets and reverse rows, plus 1 MiB for names and chunk tables.
-    const INDEX_LIMIT: u64 = (1 << 24) * (32 + 8 + 8 + 4) + (1 << 20);
+    // Full in-memory index ceiling (2^24 SHA-256 objects + 1 MiB) vs the
+    // bounded positional reader ceiling (32 GiB for `PointIndex` / `PointMidx`).
+    const FULL_INDEX_LIMIT: u64 = (1 << 24) * (32 + 8 + 8 + 4) + (1 << 20);
+    #[cfg(unix)]
+    const POSITIONAL_INDEX_LIMIT: u64 = 32_u64 << 30;
     let args = &["rev-list", "--count", "HEAD"];
     for midx in [true, false] {
         let dir = packed("sha1")?;
@@ -184,19 +186,33 @@ fn index_limits_reject_sparse_oversize_inputs() -> Result {
             fs::rename(&path, path.with_extension("saved"))?;
         }
         let file = fs::File::create(path)?;
-        // Above the old 512 MiB limit the zero header must still fail,
-        // even at the largest permitted file size.
+        // Above the old 512 MiB and 833 MiB full-index limits, positional
+        // readers still validate headers cleanly without materializing sparse
+        // extents, up to the 32 GiB positional ceiling.
         let invalid_header = if midx {
             "malformed multi-pack-index header"
         } else {
             "pack index format other than v2"
         };
-        for len in [(512 << 20) + 1, INDEX_LIMIT] {
+        for len in [(512 << 20) + 1, FULL_INDEX_LIMIT, FULL_INDEX_LIMIT + 1] {
             file.set_len(len)?;
             rejected(root, args, invalid_header)?;
         }
-        file.set_len(INDEX_LIMIT + 1)?;
-        rejected(root, args, "repository file size")?;
+        // Full in-memory verification still enforces the 833 MiB full-index cap.
+        let fsck = rgit(root, &["fsck", "--strict"])?;
+        let fsck_stderr = String::from_utf8_lossy(&fsck.stderr);
+        assert!(!fsck.status.success(), "fsck unexpectedly succeeded");
+        assert!(
+            fsck_stderr.contains("repository file size"),
+            "fsck stderr: {fsck_stderr}"
+        );
+        #[cfg(unix)]
+        {
+            file.set_len(POSITIONAL_INDEX_LIMIT)?;
+            rejected(root, args, invalid_header)?;
+            file.set_len(POSITIONAL_INDEX_LIMIT + 1)?;
+            rejected(root, args, "repository file size")?;
+        }
     }
     Ok(())
 }

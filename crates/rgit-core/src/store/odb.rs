@@ -13,7 +13,7 @@ mod pack_batches;
 
 use super::{
     Error, HashKind, ObjectKind, Oid, Repository, alternates, loose,
-    midx::{Midx, idx_oid, valid_idx, valid_midx_idx},
+    midx::{Midx, PointMidx, idx_oid, valid_idx, valid_midx_idx},
     oid_from_hex,
     pack::{self, CompressedRecord, Entry, Index, Pack},
     read_optional,
@@ -67,7 +67,14 @@ pub(crate) struct VerifiedRawBase {
 pub(crate) const PACK_INDEX_LIMIT: usize = pack::MAX_PACK_OBJECTS * (32 + 8 + 8 + 4) + 1024 * 1024;
 const INDEX_BUDGET: usize = 2048 * 1024 * 1024;
 const DELTA_BUDGET: usize = 64 * 1024 * 1024;
-pub(super) const PACK_LIMIT: usize = 96;
+/// Maximum number of packs in one object store. Partial clones routinely
+/// accumulate hundreds to thousands of small promisor packs; open file
+/// descriptors stay independently capped by `OPEN_PACK_LIMIT`.
+pub(crate) const PACK_LIMIT: usize = 4_096;
+/// Maximum concurrently open `.pack` or `PointIndex` handles per catalog.
+const OPEN_PACK_LIMIT: usize = 96;
+const INDEX_POINT_THRESHOLD: u64 = 64 * 1024;
+const MIDX_POINT_THRESHOLD: u64 = 1024 * 1024;
 enum CopyChecks<'a, E> {
     Inventory,
     Outgoing(&'a mut dyn FnMut(Oid, &Object) -> Result<(), E>),
@@ -610,32 +617,92 @@ impl ObjectDatabase {
             };
             graph.sort_by_id(&mut pending);
             pending.dedup();
-            let mut budget = INDEX_BUDGET;
-            let mut has_midx_only = false;
-            for slot in &mut catalog.slots {
-                if !slot.has_index {
-                    has_midx_only = true;
-                    continue;
+            // First check MIDX layers (bounded O(log n) positional or in-memory),
+            // verifying pack trailers for every pack that satisfied a pending ID.
+            if !catalog.midx.is_empty() {
+                let mut base = 0usize;
+                for layer_idx in 0..catalog.midx.len() {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    catalog.ensure_midx_open(layer_idx)?;
+                    let layer_packs = catalog.midx[layer_idx].pack_names().len();
+                    let touched =
+                        catalog.midx[layer_idx].mark_present(&mut pending, |pos| graph.id(pos))?;
+                    match touched {
+                        Some(local_slots) => {
+                            for local_slot in local_slots {
+                                let global_slot = base + local_slot;
+                                if let Some(slot_info) = catalog.slots.get(global_slot) {
+                                    let name = pack_name(&slot_info.idx_name)?;
+                                    let expected = idx_oid(&slot_info.idx_name, self.kind)?;
+                                    pack::check_pack_trailer(&catalog.pack_dir, &name, expected)?;
+                                }
+                            }
+                        }
+                        None => {
+                            for global_slot in base..base + layer_packs {
+                                if let Some(slot_info) = catalog.slots.get(global_slot) {
+                                    let name = pack_name(&slot_info.idx_name)?;
+                                    let expected = idx_oid(&slot_info.idx_name, self.kind)?;
+                                    pack::check_pack_trailer(&catalog.pack_dir, &name, expected)?;
+                                }
+                            }
+                        }
+                    }
+                    pending.retain(|&pos| pos != u32::MAX);
+                    base += layer_packs;
                 }
+            }
+            // Check any remaining positions against uncovered physical indexes.
+            let mut budget = INDEX_BUDGET;
+            for slot_idx in catalog.probe_order.clone() {
                 if pending.is_empty() {
                     break;
                 }
-                if let Some(point) = &mut slot.point {
+                if !catalog.slots[slot_idx].has_index {
+                    continue;
+                }
+                if catalog.positional {
+                    catalog.open_slot_index_positional(slot_idx)?;
+                }
+                let before = pending.len();
+                if let Some(point) = &mut catalog.slots[slot_idx].point {
                     // Small walks need only a handful of index pages. For
                     // large walks merge the sorted names in bounded blocks.
                     point.mark_present(&mut pending, |pos| graph.id(pos))?;
-                    pack::check_pack_trailer(
-                        &catalog.pack_dir,
-                        &pack_name(&slot.idx_name)?,
-                        point.pack_hash,
-                    )?;
+                    let pack_hash = point.pack_hash;
                     pending.retain(|&pos| pos != u32::MAX);
+                    if pending.len() < before || !catalog.positional {
+                        pack::check_pack_trailer(
+                            &catalog.pack_dir,
+                            &pack_name(&catalog.slots[slot_idx].idx_name)?,
+                            pack_hash,
+                        )?;
+                    }
+                    continue;
+                }
+                if let Some(index) = &catalog.slots[slot_idx].index {
+                    let pack_hash = index.pack_hash();
+                    for pos in &mut pending {
+                        if index.find(graph.id(*pos))?.is_some() {
+                            *pos = u32::MAX;
+                        }
+                    }
+                    pending.retain(|&pos| pos != u32::MAX);
+                    if pending.len() < before || !catalog.positional {
+                        pack::check_pack_trailer(
+                            &catalog.pack_dir,
+                            &pack_name(&catalog.slots[slot_idx].idx_name)?,
+                            pack_hash,
+                        )?;
+                    }
                     continue;
                 }
                 let mut cursor = 0;
                 let hash = Index::visit_ids(
                     &catalog.pack_dir,
-                    &slot.idx_name,
+                    &catalog.slots[slot_idx].idx_name,
                     self.kind,
                     &mut budget,
                     |id| {
@@ -652,32 +719,11 @@ impl ObjectDatabase {
                         }
                     },
                 )?;
-                pack::check_pack_trailer(&catalog.pack_dir, &pack_name(&slot.idx_name)?, hash)?;
-                pending.retain(|&pos| pos != u32::MAX);
-            }
-            if has_midx_only && !pending.is_empty() && !catalog.midx.is_empty() {
-                // Verify pack trailers for MIDX-only packs that satisfy pending IDs.
-                let mut checked_slots = BTreeSet::new();
-                for slot in &mut pending {
-                    let id = graph.id(*slot);
-                    let mut base = 0;
-                    for midx in &catalog.midx {
-                        if let Some((local_slot, _)) = midx.find(id)? {
-                            let global_slot = base + local_slot;
-                            if checked_slots.insert(global_slot)
-                                && let Some(slot_info) = catalog.slots.get(global_slot)
-                                && !slot_info.has_index
-                            {
-                                let name = pack_name(&slot_info.idx_name)?;
-                                let expected = idx_oid(&slot_info.idx_name, self.kind)?;
-                                pack::check_pack_trailer(&catalog.pack_dir, &name, expected)?;
-                            }
-                            *slot = u32::MAX;
-                            break;
-                        }
-                        base += midx.names.len();
-                    }
-                }
+                pack::check_pack_trailer(
+                    &catalog.pack_dir,
+                    &pack_name(&catalog.slots[slot_idx].idx_name)?,
+                    hash,
+                )?;
                 pending.retain(|&pos| pos != u32::MAX);
             }
             Ok(())
@@ -808,8 +854,15 @@ impl ObjectDatabase {
     /// A physical pack with no loose object overlay or MIDX-only entries.
     /// The caller must verify the copied pack against the returned index.
     pub(crate) fn single_pack(&self, max_bytes: u64) -> Result<Option<(File, Vec<u8>)>, Error> {
-        if !self.alternates.is_empty() {
-            // The local pack alone may omit objects borrowed from alternates.
+        if !self.alternates.is_empty()
+            || self.objects.lstat(b"pack/multi-pack-index")?.is_some()
+            || self
+                .objects
+                .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")?
+                .is_some()
+        {
+            // The local pack alone may omit objects borrowed from alternates
+            // or indexed by a MIDX.
             return Ok(None);
         }
         let Some(catalog) = Catalog::open(&self.objects, self.kind)? else {
@@ -1350,6 +1403,9 @@ impl ReadSession<ObjectDatabase> {
     pub(crate) fn prepare_parallel_reads(&mut self, expected_lookups: usize) {
         self.expect_long_walk();
         if let Some(Some(catalog)) = &mut self.catalog {
+            for layer in &mut catalog.midx {
+                let _ = layer.promote_if_beneficial(expected_lookups);
+            }
             for slot in &mut catalog.slots {
                 if let Some(point) = slot.point.as_deref_mut() {
                     let _ = point.promote_if_beneficial(expected_lookups);
@@ -1381,7 +1437,7 @@ impl ReadSession<&ObjectDatabase> {
     /// ordinary reader. Selections of 128 trees retain at most 4 MiB.
     #[cfg(unix)]
     pub(crate) fn tree_reader(&self) -> Option<Self> {
-        let mut catalog = self.fork_catalog(PACK_LIMIT)?;
+        let mut catalog = self.fork_catalog(OPEN_PACK_LIMIT)?;
         catalog.connectivity = true;
         catalog.delta_cache.max_bytes = 512 * 1024;
         let mut reader = Self::bounded(self.db, 32 * 1024);
@@ -1409,7 +1465,7 @@ impl ReadSession<&ObjectDatabase> {
         let mut reader = Self::new(self.db);
         reader.connectivity = true;
         #[cfg(unix)]
-        if let Some(mut catalog) = self.fork_catalog(PACK_LIMIT) {
+        if let Some(mut catalog) = self.fork_catalog(OPEN_PACK_LIMIT) {
             catalog.connectivity = true;
             catalog.long_walk = false;
             // Only forks of this catalog generation share physical keys.
@@ -1428,7 +1484,7 @@ impl ReadSession<&ObjectDatabase> {
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     fn fork_catalog(&self, max_slots: usize) -> Option<Catalog> {
         let c = self.catalog.as_ref()?.as_ref()?;
-        if !c.slots.iter().any(|slot| slot.point.is_some()) {
+        if c.midx.is_empty() && !c.slots.iter().any(|slot| slot.point.is_some()) {
             return None;
         }
         self.fork_catalog_any(max_slots)
@@ -1436,43 +1492,67 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
     fn fork_catalog_any(&self, max_slots: usize) -> Option<Catalog> {
         let c = self.catalog.as_ref()?.as_ref()?;
+        let uncovered = c.slots.len().saturating_sub(c.midx_covered_slots);
         if !self.long_walk
             || self.verify_packs
-            || !c.midx.is_empty()
             || self.db.borrow().promisor.is_some()
             || !self.db.borrow().alternates.is_empty()
             || !self.db.borrow().replacements.is_empty()
-            || c.slots.len() > max_slots
+            || uncovered > max_slots
+            || c.midx.len() > 8
             || c.slots.is_empty()
         {
             return None;
         }
-        let mut slots = Vec::new();
-        for slot in &c.slots {
+        let midx = c
+            .midx
+            .iter()
+            .map(MidxLayer::history_reader)
+            .collect::<Option<Vec<_>>>()?;
+        let mut slots = Vec::with_capacity(c.slots.len());
+        let mut recent_points = VecDeque::new();
+        for (i, slot) in c.slots.iter().enumerate() {
+            let point = match &slot.point {
+                Some(point) => {
+                    recent_points.push_back(i);
+                    Some(Box::new(point.history_reader().ok()?))
+                }
+                None => None,
+            };
             slots.push(Slot {
                 idx_name: slot.idx_name.clone(),
                 has_index: slot.has_index,
                 index: slot.index.clone(),
-                point: match &slot.point {
-                    Some(point) => Some(Box::new(point.history_reader().ok()?)),
-                    None => None,
-                },
+                point,
+                point_charged: slot.point_charged,
                 bloom: PackBloom::Unbuilt,
                 evicted: false,
                 pack: None,
             });
         }
+        let mut recent_midx = VecDeque::new();
+        for (i, layer) in midx.iter().enumerate() {
+            if layer.is_handle_open() {
+                recent_midx.push_back(i);
+            }
+        }
         Some(Catalog {
             open_limit: c.open_limit,
             recent: Default::default(),
+            recent_points,
+            recent_midx,
             pack_dir: c.pack_dir.clone(),
             hash: c.hash,
-            midx: Vec::new(),
+            midx,
+            midx_covered_slots: c.midx_covered_slots,
             slots,
             probe_order: c.probe_order.clone(),
             #[cfg(test)]
             probes: 0,
             index_budget: c.index_budget,
+            point_budget: c.point_budget,
+            promote_budget: 0,
+            positional: c.positional,
             verified: false,
             decode: None,
             headers: HashMap::with_hasher(OdbKeyBuildHasher),
@@ -1920,25 +2000,44 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             // Phase 1: Batch index lookup in OID order (zero CRC reads).
             // Keep compact `(slot, offset, u_idx)` tuples (16 bytes vs 64 bytes for `Entry`).
             let mut located: Vec<(u32, u64, u32)> = Vec::with_capacity(sorted_oids.len());
+            let mut remaining: Vec<(Oid, u32)> = sorted_oids
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(u_idx, oid)| (oid, u_idx as u32))
+                .collect();
             if !catalog.midx.is_empty() {
-                for (u_idx, &oid) in sorted_oids.iter().enumerate() {
-                    if let Some((slot, entry)) = catalog.lookup_entry(oid, false)? {
-                        located.push((slot as u32, entry.offset, u_idx as u32));
+                let mut base = 0usize;
+                for layer_idx in 0..catalog.midx.len() {
+                    if remaining.is_empty() {
+                        break;
                     }
+                    catalog.ensure_midx_open(layer_idx)?;
+                    let layer_packs = catalog.midx[layer_idx].pack_names().len();
+                    let ids_only: Vec<Oid> = remaining.iter().map(|&(id, _)| id).collect();
+                    for _ in 0..ids_only.len() {
+                        bump_pack_idx_search();
+                    }
+                    let hits = catalog.midx[layer_idx].find_sorted(&ids_only)?;
+                    let mut next = Vec::new();
+                    for ((oid, u_idx), hit) in remaining.into_iter().zip(hits) {
+                        if let Some((local_slot, offset)) = hit {
+                            located.push(((base + local_slot) as u32, offset, u_idx));
+                        } else {
+                            next.push((oid, u_idx));
+                        }
+                    }
+                    remaining = next;
+                    base += layer_packs;
                 }
-            } else {
-                let mut remaining: Vec<(Oid, u32)> = sorted_oids
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(|(u_idx, oid)| (oid, u_idx as u32))
-                    .collect();
-                let use_bloom = catalog.slots.len() >= 2;
+            }
+            if !remaining.is_empty() {
+                let use_bloom = catalog.probe_order.len() >= 2;
                 for slot in catalog.probe_order.clone() {
                     if remaining.is_empty() {
                         break;
                     }
-                    let mut next = Vec::new();
+                    let mut bloom_skips = Vec::new();
                     let mut to_search = Vec::with_capacity(remaining.len());
                     if use_bloom && let PackBloom::Filter(bloom) = &catalog.slots[slot].bloom {
                         for (oid, u_idx) in remaining {
@@ -1946,16 +2045,20 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                                 to_search.push((oid, u_idx));
                             } else {
                                 bump_pack_bloom_skip();
-                                next.push((oid, u_idx));
+                                bloom_skips.push((oid, u_idx));
                             }
                         }
                     } else {
                         to_search = remaining;
                     }
                     if to_search.is_empty() {
-                        remaining = next;
+                        remaining = bloom_skips;
                         continue;
                     }
+                    if catalog.positional {
+                        catalog.open_slot_index_positional(slot)?;
+                    }
+                    let mut search_misses = Vec::new();
                     if let Some(point) = &mut catalog.slots[slot].point {
                         let ids_only: Vec<Oid> = to_search.iter().map(|&(id, _)| id).collect();
                         for _ in 0..ids_only.len() {
@@ -1966,7 +2069,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                             if let Some(entry) = hit {
                                 located.push((slot as u32, entry.offset, u_idx));
                             } else {
-                                next.push((oid, u_idx));
+                                search_misses.push((oid, u_idx));
                             }
                         }
                     } else {
@@ -1980,7 +2083,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                             if let Some(entry) = found {
                                 located.push((slot as u32, entry.offset, u_idx));
                             } else {
-                                next.push((oid, u_idx));
+                                search_misses.push((oid, u_idx));
                             }
                         }
                         if use_bloom
@@ -1994,7 +2097,29 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                                 };
                         }
                     }
-                    remaining = next;
+                    // Preserve strict ascending OID order across Bloom skips and
+                    // index misses so the next slot's `find_sorted` stays valid.
+                    if bloom_skips.is_empty() {
+                        remaining = search_misses;
+                    } else if search_misses.is_empty() {
+                        remaining = bloom_skips;
+                    } else {
+                        let mut merged =
+                            Vec::with_capacity(bloom_skips.len() + search_misses.len());
+                        let (mut a, mut b) = (0usize, 0usize);
+                        while a < bloom_skips.len() && b < search_misses.len() {
+                            if bloom_skips[a].0 <= search_misses[b].0 {
+                                merged.push(bloom_skips[a]);
+                                a += 1;
+                            } else {
+                                merged.push(search_misses[b]);
+                                b += 1;
+                            }
+                        }
+                        merged.extend_from_slice(&bloom_skips[a..]);
+                        merged.extend_from_slice(&search_misses[b..]);
+                        remaining = merged;
+                    }
                 }
             }
 
@@ -2201,23 +2326,42 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let Some(catalog) = catalog else {
                 return Ok(hits_out);
             };
-            if !catalog.midx.is_empty() {
-                for (u_idx, &oid) in unique_oids.iter().enumerate() {
-                    if let Some(hit) = catalog.lookup(oid)? {
-                        hits_out[u_idx] = Some(hit);
-                    }
-                }
-                return Ok(hits_out);
-            }
             let mut remaining: Vec<(Oid, usize)> = unique_oids
                 .iter()
                 .copied()
                 .enumerate()
                 .map(|(u_idx, oid)| (oid, u_idx))
                 .collect();
+            if !catalog.midx.is_empty() {
+                let mut base = 0usize;
+                for layer_idx in 0..catalog.midx.len() {
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    catalog.ensure_midx_open(layer_idx)?;
+                    let layer_packs = catalog.midx[layer_idx].pack_names().len();
+                    let ids_only: Vec<Oid> = remaining.iter().map(|&(id, _)| id).collect();
+                    let hits = catalog.midx[layer_idx].find_sorted(&ids_only)?;
+                    let mut next = Vec::new();
+                    for ((oid, u_idx), hit) in remaining.into_iter().zip(hits) {
+                        if let Some((local_slot, offset)) = hit {
+                            let slot = base + local_slot;
+                            let entry = catalog.at(slot, offset, Some(oid))?;
+                            hits_out[u_idx] = Some((slot, entry));
+                        } else {
+                            next.push((oid, u_idx));
+                        }
+                    }
+                    remaining = next;
+                    base += layer_packs;
+                }
+            }
             for slot in catalog.probe_order.clone() {
                 if remaining.is_empty() {
                     break;
+                }
+                if catalog.positional {
+                    catalog.open_slot_index_positional(slot)?;
                 }
                 let mut next = Vec::new();
                 if let Some(point) = &mut catalog.slots[slot].point {
@@ -2652,9 +2796,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let Some(catalog) = catalog else {
                 return Ok(false);
             };
-            Ok(catalog
-                .lookup(oid)?
-                .is_some_and(|(slot, _)| catalog.slots[slot].point.is_some()))
+            Ok(catalog.lookup(oid)?.is_some_and(|(slot, entry)| {
+                catalog.slots[slot].point.is_some() && entry.has_crc()
+            }))
         })
     }
 
@@ -2679,6 +2823,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let Some((slot, entry)) = catalog.lookup(oid)? else {
                 return Ok(None);
             };
+            if catalog.positional
+                && catalog.slots[slot].point.is_none()
+                && catalog.slots[slot].index.is_none()
+            {
+                catalog.open_slot_index_positional(slot)?;
+            }
             if catalog.slots[slot].point.is_some() {
                 // The sorted forward index has no record lengths. Use the
                 // optional reverse table or measure just this zlib stream.
@@ -2737,7 +2887,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         {
             return Ok(None);
         }
-        let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)? else {
+        let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false, false)? else {
             return Ok(None);
         };
         let Some((name, offset)) = Midx::stream_find(&catalog.pack_dir, oid, PACK_LIMIT)? else {
@@ -2878,16 +3028,28 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     fn local_packed_count(&mut self) -> Result<usize, Error> {
         self.with_points(|_, catalog| {
             let Some(c) = catalog else { return Ok(0usize) };
-            let mut count = 0usize;
-            for i in 0..c.slots.len() {
+            let midx_count: usize = c
+                .midx
+                .iter()
+                .map(MidxLayer::object_count)
+                .fold(0usize, usize::saturating_add);
+            if !c.midx.is_empty() && c.probe_order.is_empty() {
+                return Ok(midx_count);
+            }
+            let mut uncovered = 0usize;
+            for &i in &c.probe_order {
                 let n = if let Some(point) = &c.slots[i].point {
                     point.count()
+                } else if let Some(index) = &c.slots[i].index {
+                    index.object_count()
+                } else if c.slots[i].has_index {
+                    pack::idx_object_count(&c.pack_dir, &c.slots[i].idx_name, c.hash)?
                 } else {
-                    c.index(i)?.map_or(0, Index::object_count)
+                    0
                 };
-                count = count.saturating_add(n);
+                uncovered = uncovered.saturating_add(n);
             }
-            Ok(count.max(c.midx.iter().map(Midx::object_count).sum()))
+            Ok(midx_count.saturating_add(uncovered))
         })
     }
 
@@ -2928,7 +3090,11 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             .catalog
             .as_ref()
             .and_then(Option::as_ref)
-            .is_some_and(|c| c.slots.iter().any(|s| s.point.is_some()))
+            .is_some_and(|c| {
+                c.positional
+                    || c.midx.iter().any(MidxLayer::is_point)
+                    || c.slots.iter().any(|s| s.point.is_some())
+            })
         {
             self.catalog = None;
         }
@@ -3213,6 +3379,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         has_index: slot.has_index,
                         index: slot.index.clone(),
                         point: None,
+                        point_charged: false,
                         bloom: PackBloom::Unbuilt,
                         evicted: false,
                         pack,
@@ -3226,14 +3393,20 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 session.catalog = Some(Some(Catalog {
                     open_limit: c.open_limit,
                     recent: c.recent.clone(),
+                    recent_points: VecDeque::new(),
+                    recent_midx: VecDeque::new(),
                     pack_dir: c.pack_dir.clone(),
                     hash: c.hash,
                     midx: Vec::new(),
+                    midx_covered_slots: 0,
                     slots,
-                    probe_order: c.probe_order.clone(),
+                    probe_order: (0..c.slots.len()).collect(),
                     #[cfg(test)]
                     probes: 0,
                     index_budget: c.index_budget,
+                    point_budget: pack::MAX_POSITIONAL_INDEX_BYTES,
+                    promote_budget: 0,
+                    positional: false,
                     verified: c.verified,
                     decode: None,
                     headers: HashMap::with_hasher(OdbKeyBuildHasher),
@@ -3955,7 +4128,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     ) -> Result<Option<DisjointPacks>, Error> {
         let db = self.db.borrow();
         if let [name] = midx.pack_names()
-            && let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)?
+            && let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false, false)?
             && catalog.slots.len() == 1
             && catalog.slots[0].idx_name == *name
         {
@@ -3969,7 +4142,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             return Ok(None);
         }
         if midx.pack_names().len() > 1
-            && let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)?
+            && let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false, false)?
             && catalog.slots.len() == midx.pack_names().len()
             && catalog
                 .slots
@@ -4064,7 +4237,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         bitmap: Option<&mut super::bitmap::Inventory>,
     ) -> Result<PackInventory, Error> {
         let db = self.db.borrow();
-        let mut catalog = Catalog::open_with_midx(&db.objects, db.kind, false)?;
+        let mut catalog = Catalog::open_with_midx(&db.objects, db.kind, false, false)?;
         let inventory = Self::inventory(
             db,
             catalog.as_mut(),
@@ -4144,7 +4317,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
             if !unindexed.is_empty() {
                 let mut base = 0;
-                for midx in &catalog.midx {
+                for layer in &catalog.midx {
+                    let midx = layer
+                        .as_full()
+                        .ok_or(Error::Malformed("positional MIDX in full catalog"))?;
                     for oid in midx.with_prefix(db.kind, b"", 0) {
                         let oid = oid?;
                         if midx
@@ -4165,7 +4341,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         self.with_catalog(|db, catalog| {
             let mut ids = BTreeSet::new();
             if let Some(catalog) = catalog {
-                for midx in &catalog.midx {
+                for layer in &catalog.midx {
+                    let midx = layer
+                        .as_full()
+                        .ok_or(Error::Malformed("positional MIDX in full catalog"))?;
                     for id in midx.with_prefix(db.kind, b"", 0) {
                         ids.insert(id?);
                     }
@@ -4233,7 +4412,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 result.insert(name, rows);
             }
         }
-        Midx::validate_layers(&catalog.midx, db.kind, &result)?;
+        let full_layers: Vec<&Midx> = catalog
+            .midx
+            .iter()
+            .map(|layer| {
+                layer
+                    .as_full()
+                    .ok_or(Error::Malformed("positional MIDX in full catalog"))
+            })
+            .collect::<Result<_, _>>()?;
+        Midx::validate_layers(&full_layers, db.kind, &result)?;
         if mode == ScanMode::Fsck {
             // The registry reuses the catalog indexes after validation.
             result.clear();
@@ -4515,14 +4703,29 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let Some(catalog) = catalog else {
                 return Ok(None);
             };
-            if !catalog.slots.iter().any(|slot| slot.point.is_some()) {
+            if !catalog.slots.iter().any(|slot| slot.point.is_some())
+                && !catalog.midx.iter().any(MidxLayer::is_point)
+            {
                 return Ok(None);
             }
-            let mut stored = 0usize;
-            for slot in 0..catalog.slots.len() {
-                let count = match &catalog.slots[slot].point {
-                    Some(point) => point.count(),
-                    None => catalog.index(slot)?.map_or(0, Index::object_count),
+            let mut stored: usize = catalog
+                .midx
+                .iter()
+                .map(MidxLayer::object_count)
+                .fold(0usize, usize::saturating_add);
+            for &slot in &catalog.probe_order {
+                let count = if let Some(point) = &catalog.slots[slot].point {
+                    point.count()
+                } else if let Some(index) = &catalog.slots[slot].index {
+                    index.object_count()
+                } else if catalog.slots[slot].has_index {
+                    pack::idx_object_count(
+                        &catalog.pack_dir,
+                        &catalog.slots[slot].idx_name,
+                        catalog.hash,
+                    )?
+                } else {
+                    0
                 };
                 stored = stored.saturating_add(count);
             }
@@ -4554,6 +4757,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     if remaining.is_empty() {
                         break;
                     }
+                    if catalog.positional {
+                        catalog.open_slot_index_positional(slot)?;
+                    }
                     let mut next_remaining = Vec::new();
                     if let Some(point) = &mut catalog.slots[slot].point {
                         let ids_only: Vec<Oid> = remaining.iter().map(|&(id, _)| id).collect();
@@ -4580,7 +4786,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
             } else {
                 for (id, row) in candidates {
-                    if let Some((slot, entry)) = catalog.lookup(id)? {
+                    if let Some((slot, entry)) = catalog.lookup(id)?
+                        && entry.has_crc()
+                    {
                         plan.push((slot, entry, row));
                     }
                 }
@@ -4730,24 +4938,50 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
             let mut touched_slots = BTreeSet::new();
             if !catalog.midx.is_empty() {
-                for (id, idx) in remaining {
-                    if let Some((slot, entry)) = catalog.lookup(id)? {
-                        out[idx] = Some((slot, entry));
-                        touched_slots.insert(slot);
-                    }
-                }
-            } else {
-                for slot in catalog.probe_order.clone() {
+                let mut base = 0usize;
+                for layer_idx in 0..catalog.midx.len() {
                     if remaining.is_empty() {
                         break;
                     }
+                    catalog.ensure_midx_open(layer_idx)?;
+                    let layer_packs = catalog.midx[layer_idx].pack_names().len();
+                    let ids_only: Vec<Oid> = remaining.iter().map(|&(id, _)| id).collect();
+                    let hits = catalog.midx[layer_idx].find_sorted(&ids_only)?;
                     let mut next = Vec::new();
-                    if let Some(point) = &mut catalog.slots[slot].point {
-                        let ids_only: Vec<Oid> = remaining.iter().map(|&(id, _)| id).collect();
-                        #[cfg(unix)]
-                        let hits = if !point.is_resident()
-                            && ids_only.len() >= 256
-                            && point.count() >= 16_384
+                    for ((id, idx), hit) in remaining.into_iter().zip(hits) {
+                        if let Some((local_slot, offset)) = hit {
+                            let slot = base + local_slot;
+                            let entry = if !need_crc
+                                && !catalog.verified
+                                && catalog.slots[slot].index.is_none()
+                            {
+                                Entry::from_offset(offset, Some(id))
+                            } else {
+                                catalog.at(slot, offset, Some(id))?
+                            };
+                            out[idx] = Some((slot, entry));
+                            touched_slots.insert(slot);
+                        } else {
+                            next.push((id, idx));
+                        }
+                    }
+                    remaining = next;
+                    base += layer_packs;
+                }
+            }
+            for slot in catalog.probe_order.clone() {
+                if remaining.is_empty() {
+                    break;
+                }
+                if catalog.positional {
+                    catalog.open_slot_index_positional(slot)?;
+                }
+                let mut next = Vec::new();
+                if let Some(point) = &mut catalog.slots[slot].point {
+                    let ids_only: Vec<Oid> = remaining.iter().map(|&(id, _)| id).collect();
+                    #[cfg(unix)]
+                    let hits =
+                        if !point.is_resident() && ids_only.len() >= 256 && point.count() >= 16_384
                         {
                             let workers = std::thread::available_parallelism()
                                 .map_or(1, |n| n.get().min(8))
@@ -4810,30 +5044,29 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         } else {
                             point.find_sorted(&ids_only, need_crc)?
                         };
-                        #[cfg(not(unix))]
-                        let hits = point.find_sorted(&ids_only, need_crc)?;
-                        for ((id, idx), hit) in remaining.into_iter().zip(hits) {
-                            if let Some(entry) = hit {
-                                out[idx] = Some((slot, entry));
-                                touched_slots.insert(slot);
-                            } else {
-                                next.push((id, idx));
-                            }
-                        }
-                    } else {
-                        for (id, idx) in remaining {
-                            if let Some(index) = catalog.index(slot)?
-                                && let Some(entry) = index.find(id)?
-                            {
-                                out[idx] = Some((slot, entry));
-                                touched_slots.insert(slot);
-                            } else {
-                                next.push((id, idx));
-                            }
+                    #[cfg(not(unix))]
+                    let hits = point.find_sorted(&ids_only, need_crc)?;
+                    for ((id, idx), hit) in remaining.into_iter().zip(hits) {
+                        if let Some(entry) = hit {
+                            out[idx] = Some((slot, entry));
+                            touched_slots.insert(slot);
+                        } else {
+                            next.push((id, idx));
                         }
                     }
-                    remaining = next;
+                } else {
+                    for (id, idx) in remaining {
+                        if let Some(index) = catalog.index(slot)?
+                            && let Some(entry) = index.find(id)?
+                        {
+                            out[idx] = Some((slot, entry));
+                            touched_slots.insert(slot);
+                        } else {
+                            next.push((id, idx));
+                        }
+                    }
                 }
+                remaining = next;
             }
             for slot in touched_slots {
                 catalog.open_pack(slot)?;
@@ -5722,12 +5955,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
         }
         if let Some(catalog) = catalog {
-            for midx in &catalog.midx {
-                for oid in midx.with_prefix(db.kind, prefix, hex.len()) {
-                    record(oid?)?;
-                }
+            for layer_idx in 0..catalog.midx.len() {
+                catalog.ensure_midx_open(layer_idx)?;
+                catalog.midx[layer_idx].prefix(db.kind, lower, prefix, hex.len(), &mut record)?;
             }
-            for slot in 0..catalog.slots.len() {
+            for slot in catalog.probe_order.clone() {
+                if catalog.positional {
+                    catalog.open_slot_index_positional(slot)?;
+                }
                 if let Some(point) = &mut catalog.slots[slot].point {
                     point.prefix(lower, hex.len(), &mut record)?;
                 } else if let Some(index) = catalog.index(slot)? {
@@ -5905,11 +6140,145 @@ enum PackBloom {
     Bypass,
 }
 
+enum MidxLayer {
+    Full(Arc<Midx>),
+    Point(Box<PointMidx>),
+}
+
+impl MidxLayer {
+    fn pack_names(&self) -> &[Vec<u8>] {
+        match self {
+            Self::Full(midx) => midx.pack_names(),
+            Self::Point(midx) => midx.pack_names(),
+        }
+    }
+
+    fn object_count(&self) -> usize {
+        match self {
+            Self::Full(midx) => midx.object_count(),
+            Self::Point(midx) => midx.count(),
+        }
+    }
+
+    fn is_point(&self) -> bool {
+        matches!(self, Self::Point(_))
+    }
+
+    fn close_handle(&mut self) {
+        if let Self::Point(midx) = self {
+            midx.close_handle();
+        }
+    }
+
+    fn is_handle_open(&self) -> bool {
+        match self {
+            Self::Full(_) => false,
+            Self::Point(midx) => midx.is_handle_open(),
+        }
+    }
+
+    fn ensure_open(&mut self) -> Result<(), Error> {
+        match self {
+            Self::Full(_) => Ok(()),
+            Self::Point(midx) => midx.ensure_open(),
+        }
+    }
+
+    fn as_full(&self) -> Option<&Midx> {
+        match self {
+            Self::Full(midx) => Some(midx),
+            Self::Point(_) => None,
+        }
+    }
+
+    fn find(&mut self, oid: Oid) -> Result<Option<(usize, u64)>, Error> {
+        match self {
+            Self::Full(midx) => midx.find(oid),
+            Self::Point(midx) => midx.find(oid),
+        }
+    }
+
+    fn contains(&mut self, oid: Oid) -> Result<bool, Error> {
+        match self {
+            Self::Full(midx) => Ok(midx.find(oid)?.is_some()),
+            Self::Point(midx) => midx.contains(oid),
+        }
+    }
+
+    fn find_sorted(&mut self, sorted_ids: &[Oid]) -> Result<Vec<Option<(usize, u64)>>, Error> {
+        match self {
+            Self::Full(midx) => sorted_ids.iter().map(|&id| midx.find(id)).collect(),
+            Self::Point(midx) => midx.find_sorted(sorted_ids),
+        }
+    }
+
+    fn prefix(
+        &mut self,
+        hash: HashKind,
+        lower: Oid,
+        prefix: &[u8],
+        digits: usize,
+        visit: &mut dyn FnMut(Oid) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Full(midx) => {
+                for oid in midx.with_prefix(hash, prefix, digits) {
+                    visit(oid?)?;
+                }
+                Ok(())
+            }
+            Self::Point(midx) => midx.prefix(lower, digits, visit),
+        }
+    }
+
+    fn mark_present(
+        &mut self,
+        pending: &mut [u32],
+        id_at: impl Fn(u32) -> Oid + Sync,
+    ) -> Result<Option<BTreeSet<usize>>, Error> {
+        match self {
+            Self::Full(midx) => {
+                let mut touched = BTreeSet::new();
+                for pos in pending {
+                    if let Some((slot, _)) = midx.find(id_at(*pos))? {
+                        touched.insert(slot);
+                        *pos = u32::MAX;
+                    }
+                }
+                Ok(Some(touched))
+            }
+            Self::Point(midx) => midx.mark_present(pending, id_at),
+        }
+    }
+
+    fn allow_resident(&mut self, budget: &mut usize) {
+        if let Self::Point(midx) = self {
+            midx.allow_resident(budget);
+        }
+    }
+
+    fn promote_if_beneficial(&mut self, lookups: usize) -> Result<(), Error> {
+        match self {
+            Self::Full(_) => Ok(()),
+            Self::Point(midx) => midx.promote_if_beneficial(lookups),
+        }
+    }
+
+    #[cfg(unix)]
+    fn history_reader(&self) -> Option<Self> {
+        match self {
+            Self::Full(midx) => Some(Self::Full(Arc::clone(midx))),
+            Self::Point(midx) => Some(Self::Point(Box::new(midx.history_reader().ok()?))),
+        }
+    }
+}
+
 struct Slot {
     idx_name: Vec<u8>,
     has_index: bool,
     index: Option<Arc<Index>>,
     point: Option<Box<pack::point::PointIndex>>,
+    point_charged: bool,
     bloom: PackBloom,
     // A batch can still owe a checksum after its handle leaves the LRU.
     evicted: bool,
@@ -5954,7 +6323,7 @@ fn reader_budget(limit: usize, slots: usize) -> usize {
 // Allow multiple simultaneous catalogs, positional indexes, workers and
 // transient file/ref locks even at a low RLIMIT_NOFILE.
 fn open_pack_budget() -> usize {
-    (crate::fsx::descriptor_limit() / 8).clamp(1, PACK_LIMIT)
+    (crate::fsx::descriptor_limit() / 8).clamp(1, OPEN_PACK_LIMIT)
 }
 
 /// Every MIDX name and offset matches these physical indexes exactly once.
@@ -5983,19 +6352,26 @@ impl DisjointPacks {
 struct Catalog {
     open_limit: usize,
     recent: std::collections::VecDeque<usize>,
+    recent_points: std::collections::VecDeque<usize>,
+    recent_midx: std::collections::VecDeque<usize>,
     // Physical offsets are valid only for this catalog generation.
     headers: HashMap<(usize, u64), ResolvedHeader, OdbKeyBuildHasher>,
     header_chain: Vec<HeaderChainLink>,
     header_stream: Option<zlib_rs::Inflate>,
     pack_dir: Anchor,
     hash: HashKind,
-    midx: Vec<Midx>,
+    midx: Vec<MidxLayer>,
+    midx_covered_slots: usize,
     slots: Vec<Slot>,
     // Keep physical slot numbers stable for MIDX, delta keys and inventory.
+    // When `midx` is non-empty, `probe_order` contains only uncovered slots.
     probe_order: Vec<usize>,
     #[cfg(test)]
     probes: usize,
     index_budget: usize,
+    point_budget: u64,
+    promote_budget: usize,
+    positional: bool,
     verified: bool,
     decode: Option<pack::DecodeBuffers>,
     delta_cache: DeltaBaseCache,
@@ -6052,14 +6428,18 @@ impl Catalog {
         Self {
             open_limit: 1,
             recent: Default::default(),
+            recent_points: Default::default(),
+            recent_midx: Default::default(),
             pack_dir: anchor.clone(),
             hash,
             midx: Vec::new(),
+            midx_covered_slots: 0,
             slots: vec![Slot {
                 idx_name: Vec::new(),
                 has_index: true,
                 index: Some(index),
                 point: None,
+                point_charged: false,
                 bloom: PackBloom::Unbuilt,
                 evicted: false,
                 pack: Some(pack),
@@ -6068,6 +6448,9 @@ impl Catalog {
             #[cfg(test)]
             probes: 0,
             index_budget: 0,
+            point_budget: pack::MAX_POSITIONAL_INDEX_BYTES,
+            promote_budget: 0,
+            positional: false,
             verified: false,
             decode: None,
             headers: HashMap::with_hasher(OdbKeyBuildHasher),
@@ -6084,7 +6467,7 @@ impl Catalog {
     }
 
     fn open(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
-        Self::open_with_midx(objects, hash, true)
+        Self::open_with_midx(objects, hash, true, false)
     }
 
     fn open_pack_dir(objects: &Anchor) -> Result<Option<PackDirListing>, Error> {
@@ -6099,12 +6482,12 @@ impl Catalog {
         Ok(Some((pack_dir, entries)))
     }
 
-    // For a large standalone MIDX with a complete set of physical
-    // indexes, point queries can search the latter directly. MIDX-only
-    // packs, incremental chains and full verification retain the normal
-    // catalog. A missing index never silently drops a pack.
+    // For a large standalone MIDX covering <= 4 physical indexes, point queries
+    // search the physical `PointIndex` files directly (preserving direct CRC32
+    // and sparse reuse). For multi-pack repositories (> 4 packs) or MIDX chains
+    // with large layers (>= 1 MiB), `PointMidx` serves O(log n) positional reads
+    // in bounded memory without loading full MIDX or `.idx` tables into RAM.
     fn open_points(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
-        const THRESHOLD: u64 = 1024 * 1024;
         let Some((pack_dir, entries)) = Self::open_pack_dir(objects)? else {
             return Ok(None);
         };
@@ -6112,51 +6495,128 @@ impl Catalog {
         let has_midx_dir = entries
             .iter()
             .any(|(name, _)| name == b"multi-pack-index.d");
+        let no_chain = !has_midx_dir
+            || pack_dir
+                .lstat(b"multi-pack-index.d/multi-pack-index-chain")?
+                .is_none();
         let large_midx = has_midx
-            && !has_midx_dir
+            && no_chain
             && pack_dir
                 .lstat(b"multi-pack-index")?
-                .is_some_and(|m| m.len >= THRESHOLD);
+                .is_some_and(|m| m.len >= MIDX_POINT_THRESHOLD);
+        let mut priority_stems: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut promisor_stems: BTreeSet<Vec<u8>> = BTreeSet::new();
+        if entries.len() > 16 {
+            for (name, _) in &entries {
+                if let Some(stem) = name
+                    .strip_suffix(b".bitmap")
+                    .or_else(|| name.strip_suffix(b".rev"))
+                {
+                    priority_stems.insert(stem.to_vec());
+                } else if let Some(stem) = name.strip_suffix(b".promisor") {
+                    promisor_stems.insert(stem.to_vec());
+                }
+            }
+        }
         let mut catalog = if large_midx {
             let Some(c) =
-                Self::open_with_midx_entries(pack_dir.clone(), entries.clone(), hash, false)?
+                Self::open_with_midx_entries(pack_dir.clone(), entries.clone(), hash, false, true)?
             else {
                 return Ok(None);
             };
-            if !Midx::covered_by_indexes(
-                &c.pack_dir,
-                hash,
-                &c.slots.iter().map(|s| s.idx_name.as_slice()).collect(),
-            )? {
-                return Self::open_with_midx_entries(pack_dir, entries, hash, true);
+            if c.slots.len() <= 4
+                && Midx::covered_by_indexes(
+                    &c.pack_dir,
+                    hash,
+                    &c.slots.iter().map(|s| s.idx_name.as_slice()).collect(),
+                )?
+            {
+                c
+            } else {
+                let Some(c) = Self::open_with_midx_entries(pack_dir, entries, hash, true, true)?
+                else {
+                    return Ok(None);
+                };
+                c
             }
-            c
         } else {
-            let Some(c) = Self::open_with_midx_entries(pack_dir, entries, hash, true)? else {
+            let Some(c) = Self::open_with_midx_entries(pack_dir, entries, hash, true, true)? else {
                 return Ok(None);
             };
-            if !c.midx.is_empty() {
-                return Ok(Some(c));
-            }
             c
         };
-        // Any medium or large `.idx` (>= 64 KiB) uses bounded positional access
-        // so short read commands (rev-list, log, show, merge-base, describe)
-        // never checksum and sort hundreds of KiB of index tables on open.
-        let index_threshold = 64 * 1024;
-        for slot in catalog.slots.iter_mut().take(catalog.open_limit) {
-            if catalog
+        if catalog.probe_order.is_empty() {
+            return Ok(Some(catalog));
+        }
+        // Avoid O(P) cold `lstat` storms on repositories with hundreds or
+        // thousands of uncovered promisor packs:
+        // - For > 16 uncovered packs, prioritize using zero-syscall `readdir`
+        //   sidecars (`.bitmap`/`.rev` first, then non-`.promisor` base packs,
+        //   then `.promisor` packs) and cap eager `lstat`+open at 16 slots.
+        // - For <= 16 uncovered packs, `lstat` all <= 16 and sort largest-first.
+        const EAGER_STAT_CAP: usize = 16;
+        if catalog.probe_order.len() > EAGER_STAT_CAP {
+            let tier = |slot: usize| -> u8 {
+                let stem = catalog.slots[slot]
+                    .idx_name
+                    .strip_suffix(b".idx")
+                    .unwrap_or(&catalog.slots[slot].idx_name);
+                if priority_stems.contains(stem) {
+                    0
+                } else if !promisor_stems.contains(stem) {
+                    1
+                } else {
+                    2
+                }
+            };
+            catalog
+                .probe_order
+                .sort_unstable_by(|&a, &b| tier(a).cmp(&tier(b)).then_with(|| a.cmp(&b)));
+            for slot in catalog.probe_order.iter().copied().take(EAGER_STAT_CAP) {
+                if catalog.recent_points.len() >= catalog.open_limit {
+                    break;
+                }
+                if catalog
+                    .pack_dir
+                    .lstat(&catalog.slots[slot].idx_name)?
+                    .is_some_and(|m| m.len >= INDEX_POINT_THRESHOLD)
+                {
+                    let point = pack::point::PointIndex::open(
+                        &catalog.pack_dir,
+                        &catalog.slots[slot].idx_name,
+                        hash,
+                        &mut catalog.point_budget,
+                    )?;
+                    catalog.slots[slot].point = Some(Box::new(point));
+                    catalog.slots[slot].point_charged = true;
+                    catalog.recent_points.push_back(slot);
+                }
+            }
+            return Ok(Some(catalog));
+        }
+        let mut sizes: Vec<(usize, u64)> = Vec::with_capacity(catalog.probe_order.len());
+        for &slot in &catalog.probe_order {
+            let len = catalog
                 .pack_dir
-                .lstat(&slot.idx_name)?
-                .is_some_and(|m| m.len >= index_threshold)
-            {
+                .lstat(&catalog.slots[slot].idx_name)?
+                .map_or(0, |m| m.len);
+            sizes.push((slot, len));
+        }
+        if sizes.len() > 4 {
+            sizes.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            catalog.probe_order = sizes.iter().map(|&(slot, _)| slot).collect();
+        }
+        for (slot, len) in sizes {
+            if len >= INDEX_POINT_THRESHOLD && catalog.recent_points.len() < catalog.open_limit {
                 let point = pack::point::PointIndex::open(
                     &catalog.pack_dir,
-                    &slot.idx_name,
+                    &catalog.slots[slot].idx_name,
                     hash,
-                    &mut catalog.index_budget,
+                    &mut catalog.point_budget,
                 )?;
-                slot.point = Some(Box::new(point));
+                catalog.slots[slot].point = Some(Box::new(point));
+                catalog.slots[slot].point_charged = true;
+                catalog.recent_points.push_back(slot);
             }
         }
         Ok(Some(catalog))
@@ -6166,11 +6626,12 @@ impl Catalog {
         objects: &Anchor,
         hash: HashKind,
         use_midx: bool,
+        positional: bool,
     ) -> Result<Option<Self>, Error> {
         let Some((pack_dir, entries)) = Self::open_pack_dir(objects)? else {
             return Ok(None);
         };
-        Self::open_with_midx_entries(pack_dir, entries, hash, use_midx)
+        Self::open_with_midx_entries(pack_dir, entries, hash, use_midx, positional)
     }
 
     fn open_with_midx_entries(
@@ -6178,6 +6639,7 @@ impl Catalog {
         dir_entries: Vec<(Vec<u8>, Kind)>,
         hash: HashKind,
         use_midx: bool,
+        positional: bool,
     ) -> Result<Option<Self>, Error> {
         super::bump_pack_catalog_opens();
         let has_midx = dir_entries
@@ -6186,7 +6648,10 @@ impl Catalog {
         let has_midx_dir = dir_entries
             .iter()
             .any(|(name, _)| name == b"multi-pack-index.d");
-        let mut midx = Vec::new();
+        let open_limit = open_pack_budget();
+        let mut midx: Vec<MidxLayer> = Vec::new();
+        let mut recent_midx: std::collections::VecDeque<usize> = Default::default();
+        let mut point_budget = pack::MAX_POSITIONAL_INDEX_BYTES;
         if use_midx
             && has_midx_dir
             && let Some(chain) = read_optional(
@@ -6210,6 +6675,34 @@ impl Catalog {
                     b".midx",
                 ]
                 .concat();
+                if positional {
+                    let Some(meta) = pack_dir.lstat(&name)? else {
+                        return Err(Error::Malformed("missing multi-pack-index layer"));
+                    };
+                    if !matches!(meta.kind, Kind::File { .. }) {
+                        return Err(Error::Malformed("non-regular multi-pack-index"));
+                    }
+                    if meta.len >= MIDX_POINT_THRESHOLD {
+                        while recent_midx.len() >= open_limit {
+                            if let Some(old) = recent_midx.pop_front() {
+                                midx[old].close_handle();
+                            }
+                        }
+                        let layer = PointMidx::open(
+                            &pack_dir,
+                            &name,
+                            hash,
+                            packs,
+                            Some(expected),
+                            &mut point_budget,
+                        )?;
+                        packs -= layer.pack_names().len();
+                        let layer_idx = midx.len();
+                        midx.push(MidxLayer::Point(Box::new(layer)));
+                        recent_midx.push_back(layer_idx);
+                        continue;
+                    }
+                }
                 let data = super::midx::read(&pack_dir, &name, hash, remaining)?
                     .ok_or(Error::Malformed("missing multi-pack-index layer"))?;
                 if !data.ends_with(expected.as_bytes()) {
@@ -6218,20 +6711,46 @@ impl Catalog {
                 remaining -= data.len();
                 let layer = Midx::parse(hash, data, packs)?;
                 packs -= layer.names.len();
-                midx.push(layer);
+                midx.push(MidxLayer::Full(Arc::new(layer)));
             }
-        } else if use_midx
-            && has_midx
-            && let Some(bytes) =
+        } else if use_midx && has_midx {
+            let open_point = if positional {
+                match pack_dir.lstat(b"multi-pack-index")? {
+                    Some(meta) if !matches!(meta.kind, Kind::File { .. }) => {
+                        return Err(Error::Malformed("non-regular multi-pack-index"));
+                    }
+                    Some(meta) if meta.len >= MIDX_POINT_THRESHOLD => true,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if open_point {
+                let layer = PointMidx::open(
+                    &pack_dir,
+                    b"multi-pack-index",
+                    hash,
+                    PACK_LIMIT,
+                    None,
+                    &mut point_budget,
+                )?;
+                let layer_idx = midx.len();
+                midx.push(MidxLayer::Point(Box::new(layer)));
+                recent_midx.push_back(layer_idx);
+            } else if let Some(bytes) =
                 super::midx::read(&pack_dir, b"multi-pack-index", hash, PACK_INDEX_LIMIT)?
-        {
-            midx.push(Midx::parse(hash, bytes, PACK_LIMIT)?);
+            {
+                midx.push(MidxLayer::Full(Arc::new(Midx::parse(
+                    hash, bytes, PACK_LIMIT,
+                )?)));
+            }
         }
         let mut names = midx
             .iter()
-            .flat_map(|layer| &layer.names)
+            .flat_map(MidxLayer::pack_names)
             .cloned()
             .collect::<Vec<_>>();
+        let midx_covered_slots = names.len();
         let referenced = names.iter().cloned().collect::<BTreeSet<_>>();
         if referenced.len() != names.len() {
             return Err(Error::Malformed("duplicate multi-pack-index pack"));
@@ -6261,6 +6780,7 @@ impl Catalog {
                 has_index,
                 index: None,
                 point: None,
+                point_charged: false,
                 bloom: PackBloom::Unbuilt,
                 evicted: false,
                 pack: None,
@@ -6271,6 +6791,7 @@ impl Catalog {
             has_index: true,
             index: None,
             point: None,
+            point_charged: false,
             bloom: PackBloom::Unbuilt,
             evicted: false,
             pack: None,
@@ -6278,17 +6799,28 @@ impl Catalog {
         if slots.len() > PACK_LIMIT {
             return Err(Error::Limit("pack count"));
         }
+        let probe_order = if midx.is_empty() {
+            (0..slots.len()).collect()
+        } else {
+            (midx_covered_slots..slots.len()).collect()
+        };
         Ok(Some(Self {
-            open_limit: open_pack_budget(),
+            open_limit,
             recent: Default::default(),
+            recent_points: Default::default(),
+            recent_midx,
             pack_dir,
             hash,
             midx,
-            probe_order: (0..slots.len()).collect(),
+            midx_covered_slots,
+            probe_order,
             #[cfg(test)]
             probes: 0,
             slots,
             index_budget: INDEX_BUDGET,
+            point_budget,
+            promote_budget: 0,
+            positional,
             verified: false,
             decode: None,
             headers: HashMap::with_hasher(OdbKeyBuildHasher),
@@ -6304,11 +6836,115 @@ impl Catalog {
         }))
     }
 
+    fn touch_point(&mut self, slot: usize) {
+        if self.recent_points.back() == Some(&slot) {
+            return;
+        }
+        if let Some(pos) = self.recent_points.iter().position(|&i| i == slot) {
+            self.recent_points.remove(pos);
+        }
+        self.recent_points.push_back(slot);
+    }
+
+    fn ensure_midx_open(&mut self, layer_idx: usize) -> Result<(), CatalogError> {
+        let Some(layer) = self.midx.get(layer_idx) else {
+            return Err(Error::Malformed("multi-pack-index layer").into());
+        };
+        if !layer.is_point() {
+            return Ok(());
+        }
+        if layer.is_handle_open() {
+            if self.recent_midx.back() != Some(&layer_idx) {
+                if let Some(pos) = self.recent_midx.iter().position(|&i| i == layer_idx) {
+                    self.recent_midx.remove(pos);
+                }
+                self.recent_midx.push_back(layer_idx);
+            }
+            return Ok(());
+        }
+        while self.recent_midx.len() >= self.open_limit {
+            if let Some(old) = self.recent_midx.pop_front() {
+                self.midx[old].close_handle();
+            }
+        }
+        match self.midx[layer_idx].ensure_open() {
+            Ok(()) => {
+                self.recent_midx.push_back(layer_idx);
+                Ok(())
+            }
+            Err(Error::Filesystem(crate::Error::Io(err)))
+                if err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Err(CatalogError::Unavailable("disappearing multi-pack-index"))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Lazily open a bounded `PointIndex` for a large `.idx` (`>= 64 KiB`)
+    /// under `recent_points` FD LRU control. Small `.idx` files (`< 64 KiB`)
+    /// stay `point: None` so `self.index(slot)` caches them in RAM with zero
+    /// persistent file descriptors.
+    fn open_slot_index_positional(&mut self, slot: usize) -> Result<(), CatalogError> {
+        let Some(entry) = self.slots.get(slot) else {
+            return Err(Error::Malformed("pack index slot").into());
+        };
+        if entry.point.is_some() {
+            self.touch_point(slot);
+            return Ok(());
+        }
+        if entry.index.is_some() || !entry.has_index {
+            return Ok(());
+        }
+        let Some(meta) = self.pack_dir.lstat(&entry.idx_name).map_err(Error::from)? else {
+            return Err(CatalogError::Unavailable("disappearing pack index"));
+        };
+        if meta.len < INDEX_POINT_THRESHOLD {
+            return Ok(());
+        }
+        while self.recent_points.len() >= self.open_limit {
+            if let Some(old) = self.recent_points.pop_front() {
+                self.slots[old].point = None;
+            }
+        }
+        let already_charged = self.slots[slot].point_charged;
+        let mut scratch_budget = pack::MAX_POSITIONAL_INDEX_BYTES;
+        let budget = if already_charged {
+            &mut scratch_budget
+        } else {
+            &mut self.point_budget
+        };
+        let mut point = match pack::point::PointIndex::open(
+            &self.pack_dir,
+            &self.slots[slot].idx_name,
+            self.hash,
+            budget,
+        ) {
+            Ok(point) => point,
+            Err(Error::Filesystem(crate::Error::Io(err)))
+                if err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Err(CatalogError::Unavailable("disappearing pack index"));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        self.slots[slot].point_charged = true;
+        if self.long_walk {
+            point.allow_resident(&mut self.promote_budget);
+        }
+        self.slots[slot].point = Some(Box::new(point));
+        self.recent_points.push_back(slot);
+        Ok(())
+    }
+
     fn enable_long_walk(&mut self) {
         self.long_walk = true;
         self.delta_cache.max_bytes = LONG_WALK_DELTA_CACHE_MAX_BYTES;
         self.delta_cache.max_entries = LONG_WALK_DELTA_CACHE_MAX_ENTRIES;
         let mut budget = LONG_WALK_INDEX_PROMOTE_BUDGET;
+        for layer in &mut self.midx {
+            layer.allow_resident(&mut budget);
+        }
         for slot in &mut self.slots {
             if let Some(point) = slot.point.as_mut() {
                 point.allow_resident(&mut budget);
@@ -6317,6 +6953,7 @@ impl Catalog {
                 pack.history_reads();
             }
         }
+        self.promote_budget = budget;
     }
 
     fn index(&mut self, slot: usize) -> Result<Option<&Index>, CatalogError> {
@@ -6347,8 +6984,38 @@ impl Catalog {
     }
 
     fn at(&mut self, slot: usize, offset: u64, oid: Option<Oid>) -> Result<Entry, CatalogError> {
-        if self.slots[slot].point.is_some() {
-            return Ok(Entry::from_offset(offset, oid));
+        if self.slots[slot].index.is_none() {
+            if let Some(id) = oid {
+                if !self.slots[slot].has_index {
+                    return Ok(Entry::from_offset(offset, Some(id)));
+                }
+                if self.positional {
+                    self.open_slot_index_positional(slot)?;
+                }
+                if let Some(point) = &mut self.slots[slot].point {
+                    let Some(entry) = point.find(id)? else {
+                        return Err(
+                            Error::Malformed("multi-pack-index does not match pack index").into(),
+                        );
+                    };
+                    if entry.offset != offset {
+                        return Err(
+                            Error::Malformed("multi-pack-index does not match pack index").into(),
+                        );
+                    }
+                    return Ok(entry);
+                }
+            } else {
+                if self.slots[slot].point.is_some() || self.slots[slot].point_charged {
+                    return Ok(Entry::from_offset(offset, None));
+                }
+                if self.positional && self.slots[slot].has_index {
+                    self.open_slot_index_positional(slot)?;
+                    if self.slots[slot].point.is_some() {
+                        return Ok(Entry::from_offset(offset, None));
+                    }
+                }
+            }
         }
         let entry = if let Some((active, positions)) = &self.reuse_positions
             && *active == slot
@@ -6450,8 +7117,10 @@ impl Catalog {
         with_crc: bool,
     ) -> Result<Option<(usize, Entry)>, CatalogError> {
         let mut base = 0;
-        for midx in &self.midx {
-            if let Some((slot, offset)) = midx.find(oid)? {
+        for layer_idx in 0..self.midx.len() {
+            self.ensure_midx_open(layer_idx)?;
+            let layer_packs = self.midx[layer_idx].pack_names().len();
+            if let Some((slot, offset)) = self.midx[layer_idx].find(oid)? {
                 let slot = base + slot;
                 let entry = if !with_crc && !self.verified && self.slots[slot].index.is_none() {
                     Entry::from_offset(offset, Some(oid))
@@ -6460,9 +7129,9 @@ impl Catalog {
                 };
                 return Ok(Some((slot, entry)));
             }
-            base += midx.names.len();
+            base += layer_packs;
         }
-        let use_bloom = self.midx.is_empty() && self.slots.len() >= 2;
+        let use_bloom = self.probe_order.len() >= 2;
         for i in 0..self.probe_order.len() {
             let slot = self.probe_order[i];
             #[cfg(test)]
@@ -6476,6 +7145,9 @@ impl Catalog {
                 bump_pack_bloom_skip();
                 continue;
             }
+            if self.positional {
+                self.open_slot_index_positional(slot)?;
+            }
             let found = if let Some(point) = &mut self.slots[slot].point {
                 bump_pack_idx_search();
                 point.find_entry(oid, with_crc)?
@@ -6486,7 +7158,7 @@ impl Catalog {
                 None
             };
             if let Some(entry) = found {
-                if i != 0 && self.midx.is_empty() {
+                if i != 0 {
                     self.probe_order[..=i].rotate_right(1);
                 }
                 return Ok(Some((slot, entry)));
@@ -6504,9 +7176,14 @@ impl Catalog {
         Ok(None)
     }
 
-    /// [`Self::lookup`] for membership only. A single positional index then
-    /// answers from its name table, without a page of each parallel table.
+    /// [`Self::lookup`] for membership only. A single positional index or
+    /// complete MIDX answers from its OID table without touching offset tables.
     fn contains(&mut self, oid: Oid) -> Result<bool, CatalogError> {
+        if self.probe_order.is_empty() && self.midx.len() == 1 {
+            self.ensure_midx_open(0)?;
+            bump_pack_idx_search();
+            return Ok(self.midx[0].contains(oid)?);
+        }
         if self.midx.is_empty()
             && let [slot] = self.slots.as_mut_slice()
             && let Some(point) = &mut slot.point
@@ -6518,6 +7195,9 @@ impl Catalog {
     }
 
     fn local_base(&mut self, slot: usize, base: Oid) -> Result<Option<Entry>, CatalogError> {
+        if self.positional {
+            self.open_slot_index_positional(slot)?;
+        }
         if let Some(point) = &mut self.slots[slot].point {
             Ok(point.find(base)?)
         } else {
@@ -6666,25 +7346,33 @@ impl Catalog {
     }
 
     fn open_pack(&mut self, slot: usize) -> Result<&mut Pack, CatalogError> {
-        if self.slots.len() > self.open_limit && self.recent.back() != Some(&slot) {
+        if self.slots.len() > 1 && self.recent.back() != Some(&slot) {
             if let Some(pos) = self.recent.iter().position(|&i| i == slot) {
                 self.recent.remove(pos);
-            } else if self.recent.len() == self.open_limit
-                && let Some(old) = self.recent.pop_front()
-            {
-                self.slots[old].evicted = true;
-                self.slots[old].pack = None;
+            } else {
+                while self.recent.len() >= self.open_limit {
+                    if let Some(old) = self.recent.pop_front() {
+                        self.slots[old].evicted = true;
+                        self.slots[old].pack = None;
+                    }
+                }
             }
             self.recent.push_back(slot);
         }
         // A MIDX header-only lookup (`with_crc = false`) leaves `slot.index`
-        // unloaded until the first full read. Load the pack's `.idx` when one
-        // exists so `Pack::open_indexed` checks the `.idx` trailer instead of
-        // scanning and hashing the entire packfile on a routine header preflight.
+        // and `slot.point` unloaded until the first read. Open a bounded
+        // `PointIndex` for large `.idx` files when positional, or load small
+        // `.idx` files so `Pack::open_indexed` checks the `.idx` trailer
+        // instead of scanning and hashing the entire packfile.
         if self.slots.get(slot).is_some_and(|s| {
             s.pack.is_none() && s.has_index && s.index.is_none() && s.point.is_none()
         }) {
-            let _ = self.index(slot)?;
+            if self.positional {
+                self.open_slot_index_positional(slot)?;
+            }
+            if self.slots[slot].point.is_none() {
+                let _ = self.index(slot)?;
+            }
         }
         let slot = self
             .slots
@@ -8284,7 +8972,7 @@ mod tests {
             let db = header_fixture(root.path(), hash, &rows)?;
             // Force the positional path even on this tiny pack.
             let mut catalog = Catalog::open_points(&db.objects, hash)?.ok_or("no catalog")?;
-            let mut budget = INDEX_BUDGET;
+            let mut budget = INDEX_BUDGET as u64;
             let point = pack::point::PointIndex::open(
                 &catalog.pack_dir,
                 &catalog.slots[0].idx_name,
@@ -8535,7 +9223,7 @@ mod tests {
             let db = Repository::discover(dir.path())?.object_database()?;
             let oid = Oid::from_hex(commit.as_bytes()).map_err(Error::from)?;
             let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("catalog")?;
-            let mut budget = INDEX_BUDGET;
+            let mut budget = INDEX_BUDGET as u64;
             let mut point = pack::point::PointIndex::open(
                 &catalog.pack_dir,
                 &catalog.slots[0].idx_name,
@@ -8597,7 +9285,7 @@ mod tests {
             bytes[start + count * width + 4 * row] ^= 1;
             std::fs::rename(&path, path.with_extension("original"))?;
             std::fs::write(&path, bytes)?;
-            let mut budget = INDEX_BUDGET;
+            let mut budget = INDEX_BUDGET as u64;
             let mut point =
                 pack::point::PointIndex::open(&catalog.pack_dir, name, db.kind, &mut budget)?;
             let offset = point.find(id)?.ok_or("point miss")?.offset;
@@ -8785,7 +9473,7 @@ mod tests {
                     |objects, hash| {
                         opens += 1;
                         if opens == 1 {
-                            let mut budget = INDEX_BUDGET;
+                            let mut budget = INDEX_BUDGET as u64;
                             pack::point::PointIndex::open(&packs, &name, hash, &mut budget)?;
                         }
                         Catalog::open_points(objects, hash)
@@ -8842,7 +9530,7 @@ mod tests {
             let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("missing catalog")?;
             assert_eq!(catalog.slots.len(), 1);
             let name = catalog.slots[0].idx_name.clone();
-            let mut budget = INDEX_BUDGET;
+            let mut budget = INDEX_BUDGET as u64;
             let point =
                 pack::point::PointIndex::open(&catalog.pack_dir, &name, db.kind, &mut budget)?;
             assert!(point.count() >= SPARSE_REUSE_RATIO, "{hash}");
@@ -8945,8 +9633,8 @@ mod tests {
             git(root, &["multi-pack-index", "write"])?;
 
             let db = Repository::discover(root)?.object_database()?;
-            let catalog = Catalog::open(&db.objects, db.kind)?.ok_or("missing catalog")?;
-            let midx = catalog.midx.first().ok_or("missing MIDX")?;
+            let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("missing catalog")?;
+            let midx = catalog.midx.first_mut().ok_or("missing MIDX")?;
             let (slot, _) = midx.find(oid)?.ok_or("commit absent from MIDX")?;
             let name = pack_name(&catalog.slots[slot].idx_name)?;
             let pack = root
@@ -9511,6 +10199,922 @@ mod tests {
             let mut unbounded = ReadSession::new(&db);
             assert_eq!(unbounded.read_packed(blob_id)?.data.len(), 2048);
             assert_eq!(unbounded.read_packed_arc(blob_id)?.data.len(), 2048);
+        }
+        Ok(())
+    }
+
+    /// Helper: write a valid minimal pack + `.idx` containing `blobs` into
+    /// `pack_dir`, optionally with a `.promisor` sidecar. Returns `(idx_name, oids)`.
+    fn write_fixture_pack(
+        pack_dir: &std::path::Path,
+        hash: HashKind,
+        blobs: &[Vec<u8>],
+        promisor: bool,
+    ) -> Result<(Vec<u8>, Vec<Oid>), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        let mut raw = Vec::new();
+        let mut stream = pack::PackStream::start(&mut raw, hash, blobs.len())?;
+        let mut entries = BTreeMap::new();
+        let mut oids = Vec::with_capacity(blobs.len());
+        let mut offset = pack::PACK_HEADER;
+        for body in blobs {
+            let oid = loose::object_id(hash, ObjectKind::Blob, body)?;
+            let mut hdr = Vec::new();
+            let mut len = body.len();
+            let mut first = (3u8 << 4) | (len & 0x0f) as u8;
+            len >>= 4;
+            while len > 0 {
+                hdr.push(first | 0x80);
+                first = (len & 0x7f) as u8;
+                len >>= 7;
+            }
+            hdr.push(first);
+            let rec = record(hdr, body)?;
+            entries.insert(oid, (offset, crc32fast::hash(&rec)));
+            stream.write_all(&rec)?;
+            offset += rec.len() as u64;
+            oids.push(oid);
+        }
+        let pack_hash = stream.finish()?;
+        let idx_bytes = pack::transfer::encode_index(pack_hash, &entries)?;
+        let hex = std::str::from_utf8(&pack_hash.to_hex().map_err(Error::from)?)?.to_string();
+        let pack_name = format!("pack-{hex}.pack");
+        let idx_name = format!("pack-{hex}.idx");
+        std::fs::write(pack_dir.join(&pack_name), &raw)?;
+        std::fs::write(pack_dir.join(&idx_name), &idx_bytes)?;
+        if promisor {
+            std::fs::write(pack_dir.join(format!("pack-{hex}.promisor")), b"")?;
+        }
+        Ok((idx_name.into_bytes(), oids))
+    }
+
+    #[test]
+    fn over_96_packs_reads_without_and_with_midx_and_matches_c_git()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(
+                root,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+            let pack_dir = root.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+
+            // 1 larger base pack (60 blobs) + 111 tiny promisor packs (1 blob each) = 112 packs (> 96!).
+            let base_blobs: Vec<Vec<u8>> = (0..60u32)
+                .map(|i| format!("base-pack-blob-{i:04}-payload").into_bytes())
+                .collect();
+            let (base_idx, base_oids) = write_fixture_pack(&pack_dir, hash, &base_blobs, false)?;
+            let mut promisor_oids = Vec::with_capacity(111);
+            for p in 0..111u32 {
+                let body = format!("promisor-pack-{p:04}-blob").into_bytes();
+                let (_, oids) = write_fixture_pack(&pack_dir, hash, &[body], true)?;
+                promisor_oids.push(oids[0]);
+            }
+
+            let db = Repository::discover(root)?.object_database()?;
+            // 1. Without MIDX: >96 packs open cleanly, largest base pack is probed first.
+            let mut catalog = Catalog::open_points(&db.objects, db.kind)?.ok_or("catalog")?;
+            assert_eq!(catalog.slots.len(), 112);
+            assert!(catalog.midx.is_empty());
+            assert_eq!(catalog.slots[catalog.probe_order[0]].idx_name, base_idx);
+
+            let before = catalog.probes;
+            assert!(catalog.lookup(base_oids[0]).map_err(Error::from)?.is_some());
+            assert_eq!(catalog.probes - before, 1, "base pack must hit on probe #1");
+
+            // Reading every promisor pack and base pack succeeds with bounded open FDs.
+            let mut session = ReadSession::new(&db);
+            for (i, &oid) in base_oids.iter().take(5).enumerate() {
+                let obj = session.read(oid)?;
+                assert_eq!(obj.data, base_blobs[i]);
+            }
+            for (p, &oid) in promisor_oids.iter().enumerate() {
+                let obj = session.read(oid)?;
+                assert_eq!(obj.data, format!("promisor-pack-{p:04}-blob").into_bytes());
+                // Spot-check black-box C Git parity.
+                if p % 25 == 0 {
+                    let hex = std::str::from_utf8(&oid.to_hex().map_err(Error::from)?)?.to_string();
+                    let expected = git(root, &["cat-file", "blob", &hex])?;
+                    assert_eq!(obj.data, expected);
+                }
+            }
+            let open_packs = session
+                .catalog
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|c| c.slots.iter().filter(|s| s.pack.is_some()).count())
+                .unwrap_or(0);
+            assert!(
+                open_packs <= OPEN_PACK_LIMIT,
+                "open pack handles exceeded cap: {open_packs}"
+            );
+            assert_eq!(session.local_packed_count()?, 60 + 111);
+            assert!(session.disk_size(promisor_oids[110])?.is_some());
+            let sample_hex = promisor_oids[55].to_hex().map_err(Error::from)?;
+            assert_eq!(
+                session.resolve_prefix(&sample_hex[..10])?,
+                Some(promisor_oids[55])
+            );
+
+            // 2. With MIDX covering all 112 packs: probe_order is empty (0 uncovered probes!).
+            git(root, &["multi-pack-index", "write"])?;
+            let mut midx_cat = Catalog::open_points(&db.objects, db.kind)?.ok_or("midx catalog")?;
+            assert_eq!(midx_cat.slots.len(), 112);
+            assert_eq!(midx_cat.midx.len(), 1);
+            assert!(midx_cat.probe_order.is_empty());
+            let before = midx_cat.probes;
+            assert!(
+                midx_cat
+                    .lookup(promisor_oids[110])
+                    .map_err(Error::from)?
+                    .is_some()
+            );
+            let absent = loose::object_id(hash, ObjectKind::Blob, b"absent-object")?;
+            assert!(midx_cat.lookup(absent).map_err(Error::from)?.is_none());
+            assert_eq!(
+                midx_cat.probes - before,
+                0,
+                "MIDX misses must not re-probe covered slots"
+            );
+
+            // 3. Add 2 uncovered packs on top of the MIDX: probe_order holds ONLY the 2 new packs.
+            let mut extra_oids = Vec::new();
+            for e in 0..2u32 {
+                let body = format!("uncovered-extra-{e}").into_bytes();
+                let (_, oids) = write_fixture_pack(&pack_dir, hash, &[body], true)?;
+                extra_oids.push(oids[0]);
+            }
+            let mixed_cat = Catalog::open_points(&db.objects, db.kind)?.ok_or("mixed catalog")?;
+            assert_eq!(mixed_cat.slots.len(), 114);
+            assert_eq!(mixed_cat.midx_covered_slots, 112);
+            assert_eq!(mixed_cat.probe_order.len(), 2);
+            let mut mixed_session = ReadSession::new(&db);
+            assert_eq!(
+                mixed_session.read(extra_oids[1])?.data,
+                b"uncovered-extra-1"
+            );
+            assert_eq!(mixed_session.read(base_oids[10])?.data, base_blobs[10]);
+            assert_eq!(mixed_session.local_packed_count()?, 60 + 111 + 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_pack_scaling_n_2n_4n_with_midx_and_base_pack_first()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut base_probes = Vec::new();
+        let mut cold_eager_points = Vec::new();
+        let mut midx_hit_probes = Vec::new();
+        let mut midx_miss_probes = Vec::new();
+        for &n_small in &[32usize, 64, 128] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(root, &["init", "-q", "-b", "main"])?;
+            let pack_dir = root.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let base_blobs: Vec<Vec<u8>> = (0..40usize)
+                .map(|i| format!("scale-base-{n_small}-{i:04}").into_bytes())
+                .collect();
+            let (base_idx, base_oids) =
+                write_fixture_pack(&pack_dir, HashKind::Sha1, &base_blobs, false)?;
+            let mut last_small_oid = base_oids[0];
+            for p in 0..n_small {
+                let body = format!("scale-small-{n_small}-{p:04}").into_bytes();
+                let (_, oids) = write_fixture_pack(&pack_dir, HashKind::Sha1, &[body], true)?;
+                last_small_oid = oids[0];
+            }
+            let db = Repository::discover(root)?.object_database()?;
+            // Cold open without MIDX: non-promisor base pack is prioritized via
+            // zero-syscall `readdir` sidecars and eager stat+open is capped at 16.
+            let mut cat = Catalog::open_points(&db.objects, db.kind)?.ok_or("cat")?;
+            assert_eq!(cat.slots[cat.probe_order[0]].idx_name, base_idx);
+            cold_eager_points.push(cat.recent_points.len());
+            let b0 = cat.probes;
+            assert!(cat.lookup(base_oids[7]).map_err(Error::from)?.is_some());
+            base_probes.push(cat.probes - b0);
+
+            git(root, &["multi-pack-index", "write"])?;
+            let mut mcat = Catalog::open_points(&db.objects, db.kind)?.ok_or("mcat")?;
+            assert!(mcat.probe_order.is_empty());
+            let m0 = mcat.probes;
+            assert!(mcat.lookup(last_small_oid).map_err(Error::from)?.is_some());
+            midx_hit_probes.push(mcat.probes - m0);
+            let absent = loose::object_id(HashKind::Sha1, ObjectKind::Blob, b"miss-scale")?;
+            let m1 = mcat.probes;
+            assert!(mcat.lookup(absent).map_err(Error::from)?.is_none());
+            midx_miss_probes.push(mcat.probes - m1);
+        }
+        // Strictly O(1) across n=32, 2n=64, 4n=128 packs!
+        assert_eq!(base_probes, [1, 1, 1]);
+        assert!(cold_eager_points.iter().all(|&n| n <= 16));
+        assert_eq!(midx_hit_probes, [0, 0, 0]);
+        assert_eq!(midx_miss_probes, [0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn point_midx_catalog_handles_large_multi_pack_midx_and_lru_caps_fds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 6 packs × 7,000 tiny blobs = 42,000 objects -> ~1.18 MiB standalone MIDX (> 1 MiB)
+        // AND each `.idx` is ~196 KiB (> 64 KiB INDEX_POINT_THRESHOLD)!
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        let pack_dir = root.join(".git/objects/pack");
+        std::fs::create_dir_all(&pack_dir)?;
+        let mut pack_samples = Vec::new();
+        for p in 0..6u32 {
+            let blobs: Vec<Vec<u8>> = (0..7_000u32)
+                .map(|i| format!("p{p}-i{i}").into_bytes())
+                .collect();
+            let (_, oids) = write_fixture_pack(&pack_dir, HashKind::Sha1, &blobs, false)?;
+            pack_samples.push((oids[0], blobs[0].clone(), oids[3500], blobs[3500].clone()));
+        }
+        git(root, &["multi-pack-index", "write"])?;
+        let midx_len = std::fs::metadata(pack_dir.join("multi-pack-index"))?.len();
+        assert!(
+            midx_len >= MIDX_POINT_THRESHOLD,
+            "expected >= 1 MiB MIDX, got {midx_len}"
+        );
+
+        let db = Repository::discover(root)?.object_database()?;
+        let mut session = ReadSession::new(&db);
+        // Trigger Catalog::open_points via a point read.
+        assert_eq!(session.read(pack_samples[0].0)?.data, pack_samples[0].1);
+        {
+            let cat = session
+                .catalog
+                .as_ref()
+                .and_then(Option::as_ref)
+                .ok_or("missing catalog")?;
+            assert_eq!(cat.midx.len(), 1);
+            assert!(
+                cat.midx[0].is_point(),
+                "expected PointMidx for >=1 MiB 6-pack MIDX"
+            );
+            assert!(cat.probe_order.is_empty());
+            // Large `.idx` files must NEVER be loaded into full RAM `Index` on point reads.
+            assert!(cat.slots.iter().all(|s| s.index.is_none()));
+        }
+        // Tighten open_limit to 2 and read across all 6 packs in round-robin order:
+        // both `.pack` LRU and `PointIndex` LRU must stay strictly <= 2 and never
+        // double-charge `point_budget` across evictions.
+        let initial_budget = {
+            let cat = session
+                .catalog
+                .as_mut()
+                .and_then(Option::as_mut)
+                .ok_or("missing catalog")?;
+            cat.open_limit = 2;
+            cat.point_budget
+        };
+        for _round in 0..3 {
+            for (oid_a, body_a, oid_b, body_b) in &pack_samples {
+                assert_eq!(session.read(*oid_a)?.data, *body_a);
+                assert_eq!(session.read(*oid_b)?.data, *body_b);
+                let cat = session
+                    .catalog
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .ok_or("missing catalog")?;
+                let open_points = cat.slots.iter().filter(|s| s.point.is_some()).count();
+                let open_packs = cat.slots.iter().filter(|s| s.pack.is_some()).count();
+                assert!(open_points <= 2, "open_points={open_points}");
+                assert!(open_packs <= 2, "open_packs={open_packs}");
+                assert!(cat.recent_points.len() <= 2);
+                assert!(cat.slots.iter().all(|s| s.index.is_none()));
+            }
+        }
+        let budget_after_round3 = session
+            .catalog
+            .as_ref()
+            .and_then(Option::as_ref)
+            .ok_or("missing catalog")?
+            .point_budget;
+        // One extra round must charge zero additional `point_budget` (all 6 slots already charged).
+        for (oid_a, body_a, _, _) in &pack_samples {
+            assert_eq!(session.read(*oid_a)?.data, *body_a);
+        }
+        let budget_after_round4 = session
+            .catalog
+            .as_ref()
+            .and_then(Option::as_ref)
+            .ok_or("missing catalog")?
+            .point_budget;
+        assert!(budget_after_round3 < initial_budget);
+        assert_eq!(budget_after_round4, budget_after_round3);
+
+        // Verify auto_abbrev, prefix, header, contains, disk_size, and batch_locate on PointMidx!
+        assert_eq!(session.local_packed_count()?, 42_000);
+        let sample_oid = pack_samples[4].2;
+        assert!(session.contains_local(sample_oid)?);
+        assert_eq!(
+            session.read_header(sample_oid)?,
+            (ObjectKind::Blob, pack_samples[4].3.len() as u64)
+        );
+        assert!(session.disk_size(sample_oid)?.is_some());
+        let hex = sample_oid.to_hex().map_err(Error::from)?;
+        assert_eq!(session.resolve_prefix(&hex[..12])?, Some(sample_oid));
+
+        let batch_ids: Vec<Oid> = pack_samples.iter().map(|s| s.2).collect();
+        let located = session.batch_locate_packed_for_read(&batch_ids)?;
+        assert!(located.iter().all(Option::is_some));
+
+        #[cfg(unix)]
+        {
+            session.expect_long_walk();
+            let mut forked = session.connectivity_reader();
+            for (oid_a, body_a, _, _) in &pack_samples {
+                assert_eq!(forked.read(*oid_a)?.data, *body_a);
+            }
+        }
+        Ok(())
+    }
+
+    /// Audit 1 (model-based-bug-hunt): seeded SplitMix64 randomized scenarios
+    /// across SHA-1/SHA-256, 1..=110 packs, v1/v2 MIDX, incremental MIDX
+    /// chains, uncovered packs on top of MIDX, duplicate OIDs across packs,
+    /// tight FD LRU limits, and mixed point/batch/prefix/header/disk-size
+    /// queries compared against an independent BTreeMap oracle + black-box C Git.
+    #[test]
+    fn mbt_point_midx_and_multi_pack_catalog_oracle() -> Result<(), Box<dyn std::error::Error>> {
+        fn splitmix64(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        let runs: usize = std::env::var("RGIT_MBT_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12);
+        for seed in 0..runs {
+            let mut rng = 0xc0de_5eed_0000_0001u64 ^ (seed as u64).wrapping_mul(0x9e37_79b9);
+            let hash = if splitmix64(&mut rng).is_multiple_of(2) {
+                HashKind::Sha1
+            } else {
+                HashKind::Sha256
+            };
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(
+                root,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+            let pack_dir = root.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+
+            // Mix small pack counts (2..8), mid pack counts (12..25), and >96 pack counts.
+            let n_packs = match seed % 4 {
+                0 => 2 + (splitmix64(&mut rng) as usize % 5),
+                1 => 10 + (splitmix64(&mut rng) as usize % 12),
+                2 => 98 + (splitmix64(&mut rng) as usize % 10),
+                _ => 5 + (splitmix64(&mut rng) as usize % 8),
+            };
+            let midx_mode = seed % 4; // 0: none, 1: v1 MIDX, 2: v2 MIDX + uncovered, 3: 2-layer chain
+            let mut oracle: BTreeMap<Oid, Vec<u8>> = BTreeMap::new();
+            let mut all_oids: Vec<Oid> = Vec::new();
+            let mut pack_inventories: Vec<(Vec<u8>, BTreeMap<Oid, u64>)> = Vec::new();
+            let shared_body = format!("shared-dup-seed-{seed}").into_bytes();
+
+            for p in 0..n_packs {
+                let n_blobs = if p == 0 {
+                    8 + (splitmix64(&mut rng) as usize % 8)
+                } else {
+                    1 + (splitmix64(&mut rng) as usize % 3)
+                };
+                let mut blobs = Vec::with_capacity(n_blobs + 1);
+                for b in 0..n_blobs {
+                    let payload =
+                        format!("mbt-s{seed}-p{p}-b{b}-{:016x}", splitmix64(&mut rng)).into_bytes();
+                    blobs.push(payload);
+                }
+                if p == 0 || (p == n_packs - 1 && splitmix64(&mut rng).is_multiple_of(2)) {
+                    blobs.push(shared_body.clone());
+                }
+                let (idx_name, oids) = write_fixture_pack(&pack_dir, hash, &blobs, p > 0)?;
+                let mut inv_rows = BTreeMap::new();
+                for (oid, body) in oids.into_iter().zip(blobs) {
+                    oracle.insert(oid, body);
+                    all_oids.push(oid);
+                    inv_rows.insert(oid, pack::PACK_HEADER);
+                }
+                // Read exact offsets from parsed index for synthetic chain encoding.
+                let anchor = Anchor::open(&pack_dir, crate::fsx::Root::CommonDir)?;
+                let raw_idx =
+                    pack::read_index(&anchor, &idx_name, hash, PACK_INDEX_LIMIT)?.ok_or("idx")?;
+                let parsed = Index::parse(hash, raw_idx)?;
+                inv_rows.clear();
+                for row in parsed.rows() {
+                    let (id, off) = row?;
+                    inv_rows.insert(id, off);
+                }
+                pack_inventories.push((idx_name, inv_rows));
+            }
+            all_oids.sort_unstable();
+            all_oids.dedup();
+
+            match midx_mode {
+                0 => {}
+                1 => {
+                    git(root, &["multi-pack-index", "write"])?;
+                }
+                2 => {
+                    // Encode v2 MIDX covering all but last 2 packs.
+                    let cover = n_packs.saturating_sub(2).max(1);
+                    let mut inv = BTreeMap::new();
+                    for (name, rows) in &pack_inventories[..cover] {
+                        inv.insert(name.clone(), rows.clone());
+                    }
+                    let raw = crate::store::midx::encode_v2(hash, &inv)?;
+                    std::fs::write(pack_dir.join("multi-pack-index"), raw)?;
+                }
+                _ => {
+                    // 2-layer incremental MIDX chain + 1 uncovered pack when n_packs >= 3.
+                    let mid = (n_packs / 2).max(1);
+                    let cover2 = n_packs.saturating_sub(1).max(mid);
+                    let mut inv1 = BTreeMap::new();
+                    for (name, rows) in &pack_inventories[..mid] {
+                        inv1.insert(name.clone(), rows.clone());
+                    }
+                    let layer1 = crate::store::midx::encode_v2(hash, &inv1)?;
+                    let c1 = Oid::from_bytes(hash, &layer1[layer1.len() - hash.byte_len()..])
+                        .map_err(Error::from)?;
+                    let mut inv2 = BTreeMap::new();
+                    for (name, rows) in &pack_inventories[mid..cover2] {
+                        inv2.insert(name.clone(), rows.clone());
+                    }
+                    let midx_dir = pack_dir.join("multi-pack-index.d");
+                    std::fs::create_dir_all(&midx_dir)?;
+                    let h1 = String::from_utf8(c1.to_hex().map_err(Error::from)?)?;
+                    std::fs::write(
+                        midx_dir.join(format!("multi-pack-index-{h1}.midx")),
+                        &layer1,
+                    )?;
+                    let mut chain = format!("{h1}\n");
+                    if !inv2.is_empty() {
+                        let layer2 = crate::store::midx::encode_v2(hash, &inv2)?;
+                        let c2 = Oid::from_bytes(hash, &layer2[layer2.len() - hash.byte_len()..])
+                            .map_err(Error::from)?;
+                        let h2 = String::from_utf8(c2.to_hex().map_err(Error::from)?)?;
+                        std::fs::write(
+                            midx_dir.join(format!("multi-pack-index-{h2}.midx")),
+                            &layer2,
+                        )?;
+                        chain.push_str(&format!("{h2}\n"));
+                    }
+                    std::fs::write(midx_dir.join("multi-pack-index-chain"), chain)?;
+                }
+            }
+
+            let db = Repository::discover(root)?.object_database()?;
+            let mut session = ReadSession::new(&db);
+            // Force tight FD LRU on half the seeds to stress eviction/reopen.
+            let _ = session.read(all_oids[0])?;
+            if seed % 2 == 1
+                && let Some(Some(cat)) = session.catalog.as_mut()
+            {
+                cat.open_limit = 2;
+            }
+
+            // Sample queries against oracle: hits, misses, headers, contains, disk_size, prefix, batch.
+            let sample_count = all_oids.len().min(32);
+            let mut batch_ids = Vec::with_capacity(sample_count + 2);
+            for _ in 0..sample_count {
+                let idx = (splitmix64(&mut rng) as usize) % all_oids.len();
+                let oid = all_oids[idx];
+                let expected = &oracle[&oid];
+                assert_eq!(
+                    session.read(oid)?.data,
+                    *expected,
+                    "seed={seed} hash={hash_name} midx_mode={midx_mode} oid={oid:?}"
+                );
+                assert_eq!(
+                    session.read_header(oid)?,
+                    (ObjectKind::Blob, expected.len() as u64),
+                    "seed={seed}"
+                );
+                assert!(session.contains_local(oid)?, "seed={seed}");
+                assert!(session.disk_size(oid)?.is_some(), "seed={seed}");
+                batch_ids.push(oid);
+            }
+            let absent = loose::object_id(hash, ObjectKind::Blob, b"mbt-absent-sentinel")?;
+            assert!(!session.contains_local(absent)?, "seed={seed}");
+            assert!(matches!(session.read(absent), Err(Error::MissingObject(_))));
+            assert_eq!(session.disk_size(absent)?, None);
+            batch_ids.push(absent);
+
+            let located = session.batch_locate_packed_for_read(&batch_ids)?;
+            for (oid, loc) in batch_ids.iter().zip(located) {
+                assert_eq!(
+                    loc.is_some(),
+                    oracle.contains_key(oid),
+                    "seed={seed} batch_locate mismatch for {oid:?}"
+                );
+            }
+
+            // Prefix lookup matches unique OID.
+            let pref_oid = all_oids[all_oids.len() / 2];
+            let hex = pref_oid.to_hex().map_err(Error::from)?;
+            assert_eq!(session.resolve_prefix(&hex[..12])?, Some(pref_oid));
+
+            // Spot-check black-box C Git parity on non-chain or valid-MIDX seeds.
+            if midx_mode <= 1 {
+                let hex_str = std::str::from_utf8(&hex)?;
+                assert_eq!(
+                    git(root, &["cat-file", "blob", hex_str])?,
+                    oracle[&pref_oid],
+                    "seed={seed} C Git parity"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Audit 3 (DST): replayable concurrent pack/MIDX retirement schedules
+    /// exercising real `>= 1 MiB` `PointMidx` retirement, covered `.pack`
+    /// retirement after `PointMidx` lookup + `PointIndex` LRU eviction, and
+    /// persistent missing pack fail-closed behavior.
+    #[test]
+    fn dst_point_midx_and_lru_concurrent_retirement_schedules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            // 6 packs × 7,000 blobs = 42,000 rows -> >= 1 MiB MIDX for both SHA-1 & SHA-256
+            // AND each `.idx` is >= 196 KiB (>= 64 KiB INDEX_POINT_THRESHOLD)!
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(
+                root,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+            let pack_dir = root.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let mut pack_oids = Vec::new();
+            let mut pack_idx_names = Vec::new();
+            for p in 0..6u32 {
+                let blobs: Vec<Vec<u8>> = (0..7_000u32)
+                    .map(|i| format!("dst-{hash_name}-p{p}-i{i:04}").into_bytes())
+                    .collect();
+                let (idx_name, oids) = write_fixture_pack(&pack_dir, hash, &blobs, false)?;
+                let idx_len =
+                    std::fs::metadata(pack_dir.join(std::str::from_utf8(&idx_name)?))?.len();
+                assert!(
+                    idx_len >= INDEX_POINT_THRESHOLD,
+                    "expected >=64 KiB idx, got {idx_len}"
+                );
+                pack_idx_names.push(idx_name);
+                pack_oids.push((oids[0], blobs[0].clone()));
+            }
+            git(root, &["multi-pack-index", "write"])?;
+            let midx_len = std::fs::metadata(pack_dir.join("multi-pack-index"))?.len();
+            assert!(
+                midx_len >= MIDX_POINT_THRESHOLD,
+                "{hash_name}: expected >=1 MiB MIDX, got {midx_len}"
+            );
+
+            let db = Repository::discover(root)?.object_database()?;
+
+            // Schedule 1: Real `multi-pack-index` disappears between `lstat` and
+            // `PointMidx::open` while a replacement pack/MIDX is published.
+            {
+                let mut opens = 0usize;
+                let mut session = ReadSession::new(&db);
+                session.catalog_read(
+                    |objects, h| {
+                        opens += 1;
+                        if opens == 1 {
+                            let packs = objects.sub(b"pack")?;
+                            // Remove the real `multi-pack-index` just before `PointMidx::open`.
+                            let midx_path = pack_dir.join("multi-pack-index");
+                            let backup = root.join("midx-backup");
+                            std::fs::rename(&midx_path, &backup)?;
+                            let mut b = pack::MAX_POSITIONAL_INDEX_BYTES;
+                            let res = crate::store::midx::PointMidx::open(
+                                &packs,
+                                b"multi-pack-index",
+                                h,
+                                PACK_LIMIT,
+                                None,
+                                &mut b,
+                            );
+                            // Restore the published replacement before retry.
+                            std::fs::rename(&backup, &midx_path)?;
+                            let _ = res?;
+                        }
+                        Catalog::open_points(objects, h)
+                    },
+                    |_, cat| {
+                        let cat = cat.ok_or(Error::Malformed("cat"))?;
+                        assert!(cat.midx[0].is_point(), "{hash_name}: expected PointMidx");
+                        assert!(cat.lookup(pack_oids[0].0)?.is_some());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(
+                    opens, 2,
+                    "{hash_name}: Schedule 1 must reload cleanly when PointMidx disappears"
+                );
+            }
+
+            // Schedule 2: Active `PointMidx` + `PointIndex` LRU evicts slot 0 (`open_limit = 1`),
+            // then a concurrent repack replaces all 6 packs with 1 combined pack + fresh MIDX!
+            {
+                let mut session = ReadSession::new(&db);
+                assert_eq!(session.read(pack_oids[0].0)?.data, pack_oids[0].1);
+                {
+                    let cat = session
+                        .catalog
+                        .as_mut()
+                        .and_then(Option::as_mut)
+                        .ok_or("cat")?;
+                    assert!(cat.midx[0].is_point(), "{hash_name}: expected PointMidx");
+                    cat.open_limit = 1;
+                }
+                assert_eq!(session.read(pack_oids[1].0)?.data, pack_oids[1].1);
+                {
+                    let cat = session
+                        .catalog
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .ok_or("cat")?;
+                    assert!(cat.slots.iter().filter(|s| s.point.is_some()).count() <= 1);
+                    assert!(cat.slots.iter().filter(|s| s.pack.is_some()).count() <= 1);
+                }
+
+                let mut all_blobs = Vec::new();
+                for p in 0..6u32 {
+                    for i in 0..7_000u32 {
+                        all_blobs.push(format!("dst-{hash_name}-p{p}-i{i:04}").into_bytes());
+                    }
+                }
+                let (merged_idx, _) = write_fixture_pack(&pack_dir, hash, &all_blobs, false)?;
+                for old_idx in &pack_idx_names {
+                    let old_idx_s = std::str::from_utf8(old_idx)?;
+                    let old_pack_s = String::from_utf8(pack_name(old_idx)?)?;
+                    std::fs::remove_file(pack_dir.join(old_idx_s))?;
+                    std::fs::remove_file(pack_dir.join(old_pack_s))?;
+                }
+                let _ = std::fs::remove_file(pack_dir.join("multi-pack-index"));
+                git(root, &["multi-pack-index", "write"])?;
+
+                assert_eq!(
+                    session.read(pack_oids[0].0)?.data,
+                    pack_oids[0].1,
+                    "{hash_name}: Schedule 2 PointMidx + LRU eviction + repack must reload"
+                );
+                assert_eq!(session.read(pack_oids[5].0)?.data, pack_oids[5].1);
+
+                // Schedule 3: Persistently remove the covered `.pack` -> must fail closed!
+                let merged_pack = String::from_utf8(pack_name(&merged_idx)?)?;
+                std::fs::remove_file(pack_dir.join(&merged_pack))?;
+                let mut missing_session = ReadSession::new(&db);
+                assert!(matches!(
+                    missing_session.read(pack_oids[0].0),
+                    Err(Error::Malformed("missing indexed pack"))
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Review regressions covering Findings #2, #6, #8, #9, and #10:
+    /// - MIDX hits on >=64 KiB `.idx` preserve CRC for `reuse_sparse` & `positional_record` (#2)
+    /// - MIDX-only packs (no physical `.idx`) are cleanly excluded from `reuse_sparse` (#9)
+    /// - MIDX-published `.tmp-<digits>-pack-<hash>.idx` works through `PointIndex` & `Pack::open_indexed` (#8)
+    /// - Bloom-skip + miss merge in `resolve_packed_headers_sorted` preserves OID sort order (#10)
+    /// - Multi-layer `PointMidx` chains bound open FDs under `open_limit` (#6)
+    #[test]
+    fn review_regressions_crc_reuse_tmp_name_bloom_order_and_midx_chain_lru()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Findings #2 & #9: >=1 MiB PointMidx with >=64 KiB `.idx` preserves CRC for reuse_sparse,
+        //    and removing one pack's `.idx` (MIDX-only) skips it cleanly without `missing pack entry CRC`.
+        {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(root, &["init", "-q", "-b", "main"])?;
+            let pack_dir = root.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let mut pack_info = Vec::new();
+            for p in 0..6u32 {
+                let blobs: Vec<Vec<u8>> = (0..7_000u32)
+                    .map(|i| format!("crc-p{p}-i{i:04}").into_bytes())
+                    .collect();
+                let (idx_name, oids) =
+                    write_fixture_pack(&pack_dir, HashKind::Sha1, &blobs, false)?;
+                pack_info.push((idx_name, oids[0], oids[10]));
+            }
+            git(root, &["multi-pack-index", "write"])?;
+            let db = Repository::discover(root)?.object_database()?;
+            let mut session = ReadSession::new(&db);
+            assert!(session.positional_record(pack_info[0].1)?);
+            let mut writer = pack::write::PackWriter::new(Vec::new(), u64::MAX);
+            let reused = session.reuse_selected(
+                &BTreeSet::from([pack_info[0].1, pack_info[3].1]),
+                &mut writer,
+                true,
+                |_, _| Ok::<_, crate::Error>(()),
+            )?;
+            assert_eq!(reused, BTreeSet::from([pack_info[0].1, pack_info[3].1]));
+            assert!(!writer.finish()?.0.is_empty());
+
+            // Now remove pack 0's physical `.idx` so it becomes MIDX-only (#9):
+            // `reuse_sparse` must cleanly skip pack 0's object (leaving it for normal emission)
+            // while still reusing pack 3's object that HAS a physical `.idx` CRC!
+            let p0_idx = std::str::from_utf8(&pack_info[0].0)?;
+            std::fs::remove_file(pack_dir.join(p0_idx))?;
+            let mut midx_only_session = ReadSession::new(&db);
+            let mut writer2 = pack::write::PackWriter::new(Vec::new(), u64::MAX);
+            let reused2 = midx_only_session.reuse_selected(
+                &BTreeSet::from([pack_info[0].1, pack_info[3].1]),
+                &mut writer2,
+                true,
+                |_, _| Ok::<_, crate::Error>(()),
+            )?;
+            assert_eq!(reused2, BTreeSet::from([pack_info[3].1]));
+            assert_eq!(
+                midx_only_session.read(pack_info[0].1)?.data,
+                b"crc-p0-i0000"
+            );
+        }
+
+        // 2. Finding #8: MIDX-published `.tmp-<digits>-pack-<hash>.idx` (>= 64 KiB) opens cleanly
+        //    through `PointIndex::open` + `Pack::open_indexed`, while unpublished `.tmp-*` is ignored.
+        {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(root, &["init", "-q", "-b", "main"])?;
+            let pack_dir = root.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let blobs: Vec<Vec<u8>> = (0..2_600u32)
+                .map(|i| format!("tmp-pack-blob-{i:04}").into_bytes())
+                .collect();
+            let (orig_idx, oids) = write_fixture_pack(&pack_dir, HashKind::Sha1, &blobs, false)?;
+            let orig_idx_s = std::str::from_utf8(&orig_idx)?;
+            let orig_pack_s = String::from_utf8(pack_name(&orig_idx)?)?;
+            let tmp_idx_s = format!(".tmp-12345-{orig_idx_s}");
+            let tmp_pack_s = format!(".tmp-12345-{orig_pack_s}");
+            std::fs::rename(pack_dir.join(orig_idx_s), pack_dir.join(&tmp_idx_s))?;
+            std::fs::rename(pack_dir.join(&orig_pack_s), pack_dir.join(&tmp_pack_s))?;
+            // Also plant an unrelated unpublished `.tmp-*` file that must stay ignored.
+            std::fs::write(
+                pack_dir.join(".tmp-99999-pack-0000000000000000000000000000000000000000.idx"),
+                b"junk",
+            )?;
+
+            // Build a MIDX publishing `.tmp-12345-pack-<hash>.idx`.
+            let anchor = Anchor::open(&pack_dir, crate::fsx::Root::CommonDir)?;
+            let raw_idx = pack::read_index(
+                &anchor,
+                tmp_idx_s.as_bytes(),
+                HashKind::Sha1,
+                PACK_INDEX_LIMIT,
+            )?
+            .ok_or("tmp idx")?;
+            let parsed = Index::parse(HashKind::Sha1, raw_idx)?;
+            let rows: BTreeMap<Oid, u64> = parsed.rows().collect::<Result<_, _>>()?;
+            let inv = BTreeMap::from([(tmp_idx_s.as_bytes().to_vec(), rows)]);
+            let midx_bytes = crate::store::midx::encode(HashKind::Sha1, &inv)?;
+            std::fs::write(pack_dir.join("multi-pack-index"), midx_bytes)?;
+
+            let db = Repository::discover(root)?.object_database()?;
+            let mut session = ReadSession::new(&db);
+            assert_eq!(session.read(oids[42])?.data, blobs[42]);
+        }
+
+        // 3. Finding #10: Warmed Bloom filter on uncovered pack 0 + >=64 KiB positional pack 1
+        //    must preserve sorted OID order across `bloom_skips` + `search_misses` so
+        //    `resolve_packed_headers_sorted` finds all >=32 objects in pack 1.
+        {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(root, &["init", "-q", "-b", "main"])?;
+            let pack_dir = root.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            // Pack A covered by MIDX.
+            let (_, _) =
+                write_fixture_pack(&pack_dir, HashKind::Sha1, &[b"midx-base".to_vec()], false)?;
+            git(root, &["multi-pack-index", "write"])?;
+            // Uncovered pack B (small, will build an OidBloom).
+            let small_blobs: Vec<Vec<u8>> = (0..120u32)
+                .map(|i| format!("uncovered-small-{i:04}").into_bytes())
+                .collect();
+            let (_, small_oids) =
+                write_fixture_pack(&pack_dir, HashKind::Sha1, &small_blobs, false)?;
+            // Uncovered pack C (>= 64 KiB PointIndex, >= 2600 blobs).
+            let big_blobs: Vec<Vec<u8>> = (0..2_600u32)
+                .map(|i| format!("uncovered-big-{i:04}").into_bytes())
+                .collect();
+            let (_, big_oids) = write_fixture_pack(&pack_dir, HashKind::Sha1, &big_blobs, false)?;
+
+            let db = Repository::discover(root)?.object_database()?;
+            let mut session = ReadSession::new(&db);
+            // Warm pack B's Bloom filter via a miss lookup (or header batch).
+            let _ = session.read_header(big_oids[0])?;
+            // Put pack B ahead of pack C in `probe_order` so pack B filters with its
+            // Bloom filter and hands remaining misses to pack C's `PointIndex::find_sorted`.
+            if let Some(Some(cat)) = session.catalog.as_mut() {
+                // Force small pack B (slot with index.is_some() / point.is_none()) first!
+                cat.probe_order
+                    .sort_by_key(|&s| usize::from(cat.slots[s].point.is_some()));
+                // Ensure pack B's Bloom filter is built.
+                let first_slot = cat.probe_order[0];
+                let idx_ref = cat.index(first_slot).map_err(Error::from)?.ok_or("idx")?;
+                let bloom = OidBloom::from_pack_index(idx_ref, HashKind::Sha1)
+                    .ok_or("expected OidBloom")?;
+                cat.slots[first_slot].bloom = PackBloom::Filter(bloom);
+            }
+            // Query 200 objects from pack C (+ 1 from pack B): with 200 queries against a
+            // ~1.4% FP Bloom filter, several OIDs are false positives in pack B and must
+            // merge cleanly in sorted order with Bloom-skipped OIDs for pack C's `find_sorted`!
+            let mut query = big_oids[..200].to_vec();
+            query.push(small_oids[0]);
+            let headers = session.read_headers_batch(&query)?;
+            for (i, hdr) in headers.iter().enumerate() {
+                assert!(
+                    hdr.is_some(),
+                    "missing header at index {i} after Bloom merge"
+                );
+            }
+        }
+
+        // 4. Finding #6: Multi-layer incremental `PointMidx` chain bounds open handles under `open_limit`.
+        {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(root, &["init", "-q", "-b", "main"])?;
+            let pack_dir = root.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let midx_dir = pack_dir.join("multi-pack-index.d");
+            std::fs::create_dir_all(&midx_dir)?;
+            let anchor = Anchor::open(&pack_dir, crate::fsx::Root::CommonDir)?;
+            let mut chain_text = String::new();
+            let mut layer_samples = Vec::new();
+            // Build 2 incremental MIDX layers, each >= 1 MiB (37,500 objects each)!
+            for layer_i in 0..2u32 {
+                let blobs: Vec<Vec<u8>> = (0..37_500u32)
+                    .map(|j| format!("chain-l{layer_i}-j{j:05}").into_bytes())
+                    .collect();
+                let (idx_name, oids) =
+                    write_fixture_pack(&pack_dir, HashKind::Sha1, &blobs, false)?;
+                let raw_idx =
+                    pack::read_index(&anchor, &idx_name, HashKind::Sha1, PACK_INDEX_LIMIT)?
+                        .ok_or("idx")?;
+                let parsed = Index::parse(HashKind::Sha1, raw_idx)?;
+                let rows: BTreeMap<Oid, u64> = parsed.rows().collect::<Result<_, _>>()?;
+                let inv = BTreeMap::from([(idx_name, rows)]);
+                let raw_midx = crate::store::midx::encode_v2(HashKind::Sha1, &inv)?;
+                assert!(raw_midx.len() as u64 >= MIDX_POINT_THRESHOLD);
+                let csum = Oid::from_bytes(HashKind::Sha1, &raw_midx[raw_midx.len() - 20..])
+                    .map_err(Error::from)?;
+                let hex = String::from_utf8(csum.to_hex().map_err(Error::from)?)?;
+                std::fs::write(
+                    midx_dir.join(format!("multi-pack-index-{hex}.midx")),
+                    &raw_midx,
+                )?;
+                chain_text.push_str(&format!("{hex}\n"));
+                layer_samples.push((oids[0], blobs[0].clone()));
+            }
+            std::fs::write(midx_dir.join("multi-pack-index-chain"), chain_text)?;
+
+            let db = Repository::discover(root)?.object_database()?;
+            let mut session = ReadSession::new(&db);
+            assert_eq!(session.read(layer_samples[0].0)?.data, layer_samples[0].1);
+            if let Some(Some(cat)) = session.catalog.as_mut() {
+                assert_eq!(cat.midx.len(), 2);
+                assert!(cat.midx.iter().all(MidxLayer::is_point));
+                cat.open_limit = 1;
+                // Evict excess handle to simulate open_limit = 1 during chain open.
+                cat.midx[1].close_handle();
+                cat.recent_midx.retain(|&i| i != 1);
+            }
+            // Alternate reads across both layers: at most 1 `PointMidx` FD open at any instant!
+            for _ in 0..3 {
+                for (oid, body) in &layer_samples {
+                    assert_eq!(session.read(*oid)?.data, *body);
+                    let cat = session
+                        .catalog
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .ok_or("cat")?;
+                    let open_midx = cat.midx.iter().filter(|m| m.is_handle_open()).count();
+                    assert!(open_midx <= 1, "open_midx={open_midx}");
+                }
+            }
         }
         Ok(())
     }
