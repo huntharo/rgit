@@ -754,38 +754,28 @@ impl ObjectDatabase {
         Ok(true)
     }
 
-    // Keep speculative header batches local to simple pack layouts.
+    /// Whether batch header resolution (`read_headers_batch`) is beneficial
+    /// for multi-object metadata queries (`ls-tree -l`, `merge-tree`,
+    /// `checkout-index` / `archive` Bomb Guard, `history_filter`).
     pub(crate) fn parallel_headers(&self) -> bool {
-        if self.promisor.is_some() || !self.alternates.is_empty() {
+        if self.promisor.is_some() {
             return false;
         }
+        self.has_pack_dir() || self.alternates.iter().any(|alt| alt.has_pack_dir())
+    }
+
+    fn has_pack_dir(&self) -> bool {
         let Ok(dir) = self.objects.sub(b"pack") else {
             return false;
         };
         let Ok(files) = dir.read_dir_types(b"") else {
             return false;
         };
-        let indexes = files
-            .iter()
-            .filter(|(name, _)| super::midx::valid_idx(name, self.kind))
-            .map(|(name, _)| name.as_slice())
-            .collect::<BTreeSet<_>>();
-        if indexes.is_empty()
-            || indexes.len() > 4
-            || !matches!(
-                dir.lstat(b"multi-pack-index.d/multi-pack-index-chain"),
-                Ok(None)
-            )
-        {
-            return false;
-        }
-        match dir.lstat(b"multi-pack-index") {
-            Ok(None) => true,
-            Ok(Some(meta)) if meta.len >= 1024 * 1024 => {
-                Midx::covered_by_indexes(&dir, self.kind, &indexes).unwrap_or(false)
-            }
-            _ => false,
-        }
+        files.iter().any(|(name, _)| {
+            super::midx::valid_idx(name, self.kind)
+                || name.as_slice() == b"multi-pack-index"
+                || name.as_slice() == b"multi-pack-index.d"
+        })
     }
 
     /// Number of reachable alternate object directories.
