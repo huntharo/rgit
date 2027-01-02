@@ -112,6 +112,8 @@ mod wave23_shortlog_refs_pack_floor;
 mod wave24_pathlog_combined;
 #[path = "core_suite/wave24_status_checkout_diff.rs"]
 mod wave24_status_checkout_diff;
+#[path = "core_suite/wave24_unindexed_walk_pack_idx.rs"]
+mod wave24_unindexed_walk_pack_idx;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;
