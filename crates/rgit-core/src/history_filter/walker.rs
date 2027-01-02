@@ -1070,14 +1070,14 @@ impl<'a> Walker<'a> {
         if trees.len() < MIN_TREES {
             return;
         }
-        #[cfg(unix)]
-        self.changes.objects.prepare_parallel_reads(4096);
         let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get().min(WORKERS).min(trees.len() / 2));
+            .map_or(1, |n| n.get().min(WORKERS).min(trees.len() / 16));
         if workers < 2 {
             self.changes.prefetch_literal_trees_batch(&trees, path);
             return;
         }
+        #[cfg(unix)]
+        self.changes.objects.prepare_parallel_reads(4096);
         let hash = self.options.hash;
         let io = crate::fsx::current_io_scope();
         let results: Vec<Vec<(ObjectId, usize, TreeSlot)>> = std::thread::scope(|scope| {
