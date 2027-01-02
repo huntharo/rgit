@@ -999,6 +999,19 @@ impl Repository {
 
         let limits = GraphLimits::default();
         let common = self.common_anchor()?;
+        if self.config_bool("core.commitgraph")? != Some(false)
+            && let Err(error) = crate::store::commit_graph::WalkGraph::open_query(
+                &common.sub(b"objects")?,
+                self.object_hash(),
+                &[],
+            )
+            && !matches!(
+                error,
+                crate::store::Error::Malformed("missing commit-graph chain layer")
+            )
+        {
+            return Err(error.into());
+        }
         let mut overrides = self.parent_overrides(&common, limits)?;
         let db = self.inner.object_database()?;
         if db.has_replacements() {

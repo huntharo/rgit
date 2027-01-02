@@ -1230,9 +1230,13 @@ fn rev_list(
         && !presentation.show_parents
         && !presentation.oneline
         && !presentation.abbrev_commit
+        && !filter_args.bisect_all
+        && !filter_args.bisect_vars
+        && !filter_args.filter_print_omitted
         && result.objects.is_empty()
         && result.edges.is_empty()
         && result.boundary.is_empty()
+        && result.missing.is_empty()
     {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let hex_len = repo.object_hash().byte_len() * 2;

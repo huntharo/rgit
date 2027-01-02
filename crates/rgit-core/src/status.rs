@@ -352,8 +352,7 @@ impl Repository {
             && matches!(options.untracked, UntrackedMode::None)
             && !crate::diff::failpoint_active()
             && self.config_bool("index.sparse")? != Some(true)
-            && self.config_bool("core.fsmonitor")? != Some(true)
-            && self.config_cow("core.fsmonitor").is_none()
+            && matches!(self.config_bool("core.fsmonitor"), Ok(None | Some(false)))
         {
             let git = self.git_dir_anchor()?;
             let hash = self.object_hash();

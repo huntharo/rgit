@@ -1718,9 +1718,13 @@ pub(crate) fn run_log_fast(
         || walk.no_merges
         || walk.min_parents.is_some()
         || walk.max_parents.is_some()
-        || walk.simplify_by_decoration
         || walk.no_walk
         || walk.maximal_only
+    {
+        return Ok(None);
+    }
+    if let Some(entry) = repo.effective_config_entry(external, b"core", None, b"commitgraph")
+        && !matches!(entry.boolean(), Ok(true))
     {
         return Ok(None);
     }

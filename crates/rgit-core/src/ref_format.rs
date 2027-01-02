@@ -1386,7 +1386,9 @@ impl Repository {
             for _ in 0..32 {
                 if let Some(next) = symrefs.get(cur) {
                     cur = next.as_slice();
-                } else if cur.starts_with(b"refs/heads/") || cur.starts_with(b"refs/remotes/") {
+                } else if (locals && cur.starts_with(b"refs/heads/"))
+                    || (remotes && cur.starts_with(b"refs/remotes/"))
+                {
                     return cur.to_vec();
                 } else {
                     return view.referent(cur);
@@ -2561,7 +2563,12 @@ impl Repository {
                 && ids.len() >= 64
                 && !refs.may_have_namespace(b"refs/replace/")
             {
+                let before = context.headers.len();
                 ids = self.resolve_packed_kinds_mmap(ids, &mut context.headers)?;
+                let resolved = context.headers.len().saturating_sub(before);
+                if resolved > 0 {
+                    crate::store::count_work(|w| w.header_lookups += resolved);
+                }
             }
             if !ids.is_empty() {
                 #[cfg(unix)]
