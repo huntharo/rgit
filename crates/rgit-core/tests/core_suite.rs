@@ -110,6 +110,8 @@ mod wave23_patch_requestpull_mergetree;
 mod wave23_shortlog_refs_pack_floor;
 #[path = "core_suite/wave24_pathlog_combined.rs"]
 mod wave24_pathlog_combined;
+#[path = "core_suite/wave24_status_checkout_diff.rs"]
+mod wave24_status_checkout_diff;
 mod wave26_28_mbt;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log;
