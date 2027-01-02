@@ -1,0 +1,44 @@
+{
+  "package_name": "rgit",
+  "binary_name": "rgit",
+  "display_name": "rgit",
+  "summary": "Clean-room, memory-safe, formally verified Rust implementation of Git",
+  "description": "Clean-room, memory-safe, formally verified Rust implementation of Git — drop-in compatible with standard Git repositories, faster than C Git on real-world clones, search, history, status, fsck, and gc, with default-on git-bomb protection.",
+  "repository": "huntharo/rgit",
+  "homepage": "https://github.com/huntharo/rgit",
+  "license": "MIT OR Apache-2.0",
+  "arch_licenses": ["MIT", "Apache-2.0"],
+  "maintainer": "Harold Hunt <huntharo@users.noreply.github.com>",
+  "vendor": "PwrDrvr LLC",
+  "publisher": "PwrDrvr LLC",
+  "apple": {
+    "team_id": "T44CNHC4UH",
+    "identity": "Developer ID Application: PwrDrvr LLC (T44CNHC4UH)",
+    "environment": "apple-signing",
+    "op_vault": "PwrDrvr LLC",
+    "op_item": "Apple Signing - PwrDrvr",
+    "p12_attachment": "PwrDrvr_DevID_Application.p12"
+  },
+  "windows": {
+    "environment": "windows-signing",
+    "trusted_signing_module_version": "0.5.8",
+    "winget_package_identifier": "PwrDrvr.rgit",
+    "winget_moniker": "rgit",
+    "winget_tags": ["git", "vcs", "version-control", "rust", "cli"]
+  },
+  "omarchy": {
+    "release_ring": "fast",
+    "auto_merge": true
+  },
+  "homebrew": {
+    "tap_repository": "pwrdrvr/homebrew-tap",
+    "formula_class": "Rgit"
+  },
+  "nfpm": {
+    "version": "2.49.2",
+    "sha256": {
+      "x86_64": "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15",
+      "aarch64": "c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde"
+    }
+  }
+}
