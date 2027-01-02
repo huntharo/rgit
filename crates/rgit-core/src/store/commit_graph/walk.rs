@@ -153,18 +153,20 @@ pub(crate) struct WalkGraph {
 
 const CDAT_CACHE_SLOTS: usize = 2048;
 
-/// Tiny 40 KiB direct-mapped cache of 16-byte `CDAT` suffixes `(parents +
-/// level + time)` used on large unpromoted paged graphs so consecutive parent
-/// validation, admission, and bloom-decision reads of the same commit issue
-/// one `pread64` instead of four.
+/// Tiny direct-mapped cache of 16-byte `CDAT` suffixes `(parents + level +
+/// time)` and 4-byte `GDA2` offsets used on large unpromoted paged graphs so
+/// consecutive parent validation, admission, and bloom-decision reads of the
+/// same commit issue one `pread64` instead of four.
 struct CdatRowCache {
     entries: Box<[(u32, [u8; 16]); CDAT_CACHE_SLOTS]>,
+    gda2: Box<[(u32, u32); CDAT_CACHE_SLOTS]>,
 }
 
 impl CdatRowCache {
     fn new() -> Self {
         Self {
             entries: Box::new([(u32::MAX, [0u8; 16]); CDAT_CACHE_SLOTS]),
+            gda2: Box::new([(u32::MAX, 0); CDAT_CACHE_SLOTS]),
         }
     }
 
@@ -177,6 +179,17 @@ impl CdatRowCache {
     #[inline]
     fn put(&mut self, row: u32, val: [u8; 16]) {
         self.entries[(row as usize) & (CDAT_CACHE_SLOTS - 1)] = (row, val);
+    }
+
+    #[inline]
+    fn get_gda2(&self, row: u32) -> Option<u32> {
+        let (key, val) = self.gda2[(row as usize) & (CDAT_CACHE_SLOTS - 1)];
+        (key == row).then_some(val)
+    }
+
+    #[inline]
+    fn put_gda2(&mut self, row: u32, val: u32) {
+        self.gda2[(row as usize) & (CDAT_CACHE_SLOTS - 1)] = (row, val);
     }
 }
 
@@ -523,7 +536,27 @@ impl WalkLayer {
     }
 
     fn corrected(&self, start: usize, row: usize, time: u64) -> Result<u64, Error> {
-        let value = self.raw.word(start + 4 * row)?;
+        let value = if let Storage::Paged(pages) = &self.raw
+            && pages
+                .get_promoted(start + 4 * row..start + 4 * row + 4)?
+                .is_none()
+            && let Some(cache) = &self.cdat_cache
+        {
+            let key = row as u32;
+            if let Ok(guard) = cache.lock()
+                && let Some(hit) = guard.get_gda2(key)
+            {
+                hit
+            } else {
+                let word = self.raw.word(start + 4 * row)?;
+                if let Ok(mut guard) = cache.lock() {
+                    guard.put_gda2(key, word);
+                }
+                word
+            }
+        } else {
+            self.raw.word(start + 4 * row)?
+        };
         let overflow = if value & EDGE != 0 {
             let pos = index(value);
             if pos >= self.wide.len() / 8 {
@@ -934,19 +967,34 @@ impl WalkGraph {
             .len()
             .checked_sub(width)
             .ok_or(Error::Malformed("truncated commit-graph"))?;
-        let checksum = Oid::from_bytes(hash, &raw.get(body..raw.len())?)?;
+        let mut trailer = [0u8; 32];
+        raw.read_small(body, &mut trailer[..width])?;
+        let checksum = Oid::from_bytes(hash, &trailer[..width])?;
         if expected.is_some_and(|id| id != checksum) {
             return Err(Error::Checksum("commit-graph chain layer"));
         }
-        let header = raw.get(0..8)?;
+        // Read header + chunk directory + OIDF in a single stack read when
+        // they fit in the initial 2 KiB prefix, avoiding 3-4 startup `pread64`s
+        // and sparse Group/Page allocations at offset 0.
+        let prefix_len = raw.len().min(2048);
+        let mut prefix = [0u8; 2048];
+        raw.read_small(0, &mut prefix[..prefix_len])?;
+        let header = prefix
+            .get(0..8)
+            .ok_or(Error::Malformed("commit-graph header"))?;
         let [b'C', b'G', b'P', b'H', 1, version, chunks, bases] = *header else {
             return Err(Error::Malformed("commit-graph header"));
         };
         if version != hash_version(hash) || bases as usize != self.layers.len() {
             return Err(Error::Malformed("commit-graph base count or hash version"));
         }
-        let table = raw.get(0..8 + 12 * (chunks as usize + 1))?;
-        let chunks = parse_table(&table, chunks.into(), body)?;
+        let table_end = 8 + 12 * (chunks as usize + 1);
+        let chunks = if table_end <= prefix_len {
+            parse_table(&prefix[..table_end], chunks.into(), body)?
+        } else {
+            let table = raw.get(0..table_end)?;
+            parse_table(&table, chunks.into(), body)?
+        };
         let get = |id: &[u8; 4]| {
             chunks
                 .iter()
@@ -954,13 +1002,20 @@ impl WalkGraph {
                 .map(|(_, r)| r.clone())
         };
         match get(b"BASE") {
-            Some(range)
-                if bases != 0
-                    && range.len() == width * bases as usize
-                    && raw
-                        .get(range.clone())?
+            Some(range) if bases != 0 && range.len() == width * bases as usize => {
+                let matches = if range.end <= prefix_len {
+                    prefix[range]
                         .iter()
-                        .eq(self.layers.iter().flat_map(|l| l.checksum.as_bytes())) => {}
+                        .eq(self.layers.iter().flat_map(|l| l.checksum.as_bytes()))
+                } else {
+                    raw.get(range)?
+                        .iter()
+                        .eq(self.layers.iter().flat_map(|l| l.checksum.as_bytes()))
+                };
+                if !matches {
+                    return Err(Error::Malformed("commit-graph base layers"));
+                }
+            }
             None if bases == 0 => {}
             _ => return Err(Error::Malformed("commit-graph base layers")),
         }
@@ -975,11 +1030,17 @@ impl WalkGraph {
             return Err(Error::Malformed("commit-graph fanout"));
         }
         let fan = fan.start;
-        let buckets = raw.get(fan..fan + 1024)?;
+        let mut fan_buf = [0u8; 1024];
+        let buckets: &[u8] = if fan + 1024 <= prefix_len {
+            &prefix[fan..fan + 1024]
+        } else {
+            raw.read_small(fan, &mut fan_buf)?;
+            &fan_buf
+        };
         let mut fanout_table = Box::new([0u32; 256]);
         let mut last = 0;
         for (i, at) in (0..1024).step_by(4).enumerate() {
-            let word = be(&buckets, at);
+            let word = be(buckets, at);
             let next = word as usize;
             if next < last || next > count {
                 return Err(Error::Malformed("commit-graph fanout"));
@@ -1014,7 +1075,7 @@ impl WalkGraph {
         let probe = match &bloom_ranges {
             (None, None) => None,
             (Some(i), Some(b)) if i.len() == count * 4 && b.len() >= 12 => {
-                let header = raw.get(b.start..b.start + 12)?;
+                let header = raw.read_fixed::<12>(b.start)?;
                 let version = be(&header, 0);
                 let hashes = be(&header, 4);
                 let payload = b.len() - 12;
@@ -1280,6 +1341,19 @@ impl WalkGraph {
         let (l, i) = self.local(pos);
         let width = l.hash.byte_len();
         let start = l.record(i) - width;
+        if let Storage::Paged(_) = &l.raw
+            && let Some(cache) = &l.cdat_cache
+        {
+            let mut full = [0u8; 48];
+            let slice = &mut full[..width + 16];
+            l.raw.read_small(start, slice)?;
+            let mut suffix = [0u8; 16];
+            suffix.copy_from_slice(&slice[width..width + 16]);
+            if let Ok(mut guard) = cache.lock() {
+                guard.put(i as u32, suffix);
+            }
+            return Ok(Oid::from_bytes(l.hash, &slice[..width])?);
+        }
         let mut buf = [0u8; 32];
         let slice = &mut buf[..width];
         l.raw.read_small(start, slice)?;

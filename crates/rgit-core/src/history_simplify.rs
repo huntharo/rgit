@@ -313,7 +313,7 @@ pub(crate) fn simplify_history(
             show = if paths.is_empty() {
                 !walk.simplify_by_decoration || !tree.is_empty_tree()
             } else {
-                !changes.between_with(None, tree, &specs)?.is_empty()
+                !changes.treesame_opt(None, tree, &specs)?
             };
         } else if rewrite {
             if edges.len() > 1 {
@@ -324,9 +324,7 @@ pub(crate) fn simplify_history(
             // relative to its sole remaining parent.
             show = match forward {
                 _ if edges.is_empty() => {
-                    important
-                        || (!paths.is_empty()
-                            && !changes.between_with(None, tree, &specs)?.is_empty())
+                    important || (!paths.is_empty() && !changes.treesame_opt(None, tree, &specs)?)
                 }
                 Some(parent) => !equal.contains(&parent),
                 None => true,

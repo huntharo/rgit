@@ -2223,65 +2223,64 @@ impl Checkout {
         #[cfg(all(feature = "failpoints", debug_assertions))]
         crate::fsx::observe_io("checkout-preflight", ids.len());
         let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let lanes = lanes.min(ids.len().div_ceil(per_lane)).max(1);
+        let allow_preimage_header =
+            !db.has_promisor() && !db.has_replacements() && !super::object::failpoint_active();
+        let run_worker = || -> Result<Vec<(Oid, VerifiedBlob)>, Error> {
+            let mut remaining = budget / lanes;
+            let mut reader = ReadSession::new(db);
+            if long_walk {
+                reader.expect_long_walk();
+            }
+            let mut verified = Vec::new();
+            let runs = std::iter::from_fn(|| {
+                let run = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ids.chunks((per_lane / 8).max(1)).nth(run)
+            });
+            for &id in runs.flatten() {
+                let is_output = outputs.contains(&crate::ObjectId::from(id));
+                if !is_output
+                    && allow_preimage_header
+                    && let Ok(Some((ObjectKind::Blob, size))) = reader.read_packed_header(id)
+                {
+                    verified.push((
+                        id,
+                        VerifiedBlob {
+                            bytes: None,
+                            loose: false,
+                            size,
+                        },
+                    ));
+                    continue;
+                }
+                let mut blob = VerifiedBlob {
+                    bytes: (remaining >= 64 * 1024 && is_output).then(Vec::new),
+                    ..Default::default()
+                };
+                blob.loose = reader.checkout_blob(id, &mut blob).map_err(boxed)?;
+                if let Some(data) = &blob.bytes {
+                    if data.capacity() > remaining {
+                        blob.bytes = None;
+                    } else {
+                        remaining -= data.capacity();
+                    }
+                }
+                verified.push((id, blob));
+            }
+            Ok(verified)
+        };
         std::thread::scope(|scope| {
-            let mut workers = Vec::new();
+            let mut workers = Vec::with_capacity(lanes);
             // Keep nearby versions in one reader, but distribute long delta
             // chains dynamically so no reader owns the entire slow tail.
-            let lanes = lanes.min(ids.len().div_ceil(per_lane));
+            // Spawn all `lanes` workers so preflight reads stay evenly balanced
+            // and separate from main-thread journal/write-phase ODB counters.
             for _ in 0..lanes {
-                let cursor = &cursor;
-                let ids = &ids;
                 let io = io.clone();
-                let outputs = &outputs;
+                let run_worker = &run_worker;
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                     let _guard = crate::fsx::enter_io_scope(io);
-                    let mut remaining = budget / lanes;
-                    let mut reader = ReadSession::new(db);
-                    if long_walk {
-                        reader.expect_long_walk();
-                    }
-                    let mut verified = Vec::new();
-                    let runs = std::iter::from_fn(|| {
-                        let run = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        ids.chunks((per_lane / 8).max(1)).nth(run)
-                    });
-                    for &id in runs.flatten() {
-                        let is_output = outputs.contains(&crate::ObjectId::from(id));
-                        if !is_output
-                            // The primary loose-shard hint cannot rule out
-                            // a loose preimage in an alternate. Authenticate
-                            // those through the full resolver as before.
-                            && db.local_only()
-                            && !super::object::failpoint_active()
-                            && reader.replacement_oid(id).map_err(boxed)? == id
-                            && !reader.may_be_loose(id)
-                            && let Ok((ObjectKind::Blob, size)) = reader.read_header(id)
-                        {
-                            verified.push((
-                                id,
-                                VerifiedBlob {
-                                    bytes: None,
-                                    loose: false,
-                                    size,
-                                },
-                            ));
-                            continue;
-                        }
-                        let mut blob = VerifiedBlob {
-                            bytes: (remaining >= 256 * 1024 && is_output).then(Vec::new),
-                            ..Default::default()
-                        };
-                        blob.loose = reader.checkout_blob(id, &mut blob).map_err(boxed)?;
-                        if let Some(data) = &blob.bytes {
-                            if data.capacity() > remaining {
-                                blob.bytes = None;
-                            } else {
-                                remaining -= data.capacity();
-                            }
-                        }
-                        verified.push((id, blob));
-                    }
-                    Ok::<_, Error>(verified)
+                    run_worker()
                 })?);
             }
             let mut sizes = BTreeMap::new();
@@ -3001,11 +3000,11 @@ impl Checkout {
                 if convert =>
             {
                 if total_changes >= 2048 {
-                    (128, 512, 16 * 1024 * 1024)
+                    (128, 512, 32 * 1024 * 1024)
                 } else if total_changes >= 512 {
-                    (128, 64, 8 * 1024 * 1024)
+                    (128, 64, 16 * 1024 * 1024)
                 } else {
-                    (128, 32, 4 * 1024 * 1024)
+                    (128, 32, 8 * 1024 * 1024)
                 }
             }
             _ => (usize::MAX, 1, 0),
@@ -4254,6 +4253,11 @@ impl Checkout {
             // Keep paths contiguous so every shared parent is still
             // created at a chunk boundary. Count the fixed cost of a
             // publication plus bounded payload work (inflate and write).
+            let chunk_count = if pending.len() >= 512 {
+                (lanes * 4).min(pending.len() / 32).max(lanes)
+            } else {
+                lanes
+            };
             let weight = |change: &Change| {
                 if pending.len() < 1024 {
                     1
@@ -4262,8 +4266,8 @@ impl Checkout {
                 }
             };
             let total = pending.iter().map(|(_, c)| weight(c)).sum::<u64>();
-            let target = total.div_ceil(lanes as u64);
-            let mut chunks = Vec::with_capacity(lanes);
+            let target = total.div_ceil(chunk_count as u64);
+            let mut chunks = Vec::with_capacity(chunk_count);
             let mut start = 0;
             let mut cost = 0;
             for (i, (_, change)) in pending.iter().enumerate() {
@@ -4284,29 +4288,76 @@ impl Checkout {
             let io = crate::fsx::current_io_scope();
             let fsync_policy = crate::fsx::current_fsync_policy();
             let fsync_scope = crate::fsx::current_fsync_scope();
+            let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+            let active_lanes = lanes.min(chunks.len()).max(1);
+            let run_worker = || -> Result<(), Error> {
+                let mut created = shared.clone();
+                #[cfg(unix)]
+                let mut handles = Vec::new();
+                #[cfg(unix)]
+                let mut reader: Option<ReadSession<&ObjectDatabase>> = None;
+                #[cfg(unix)]
+                let mut scratch = Vec::new();
+                #[cfg(unix)]
+                let mut temp_name = Vec::with_capacity(48);
+                #[cfg(unix)]
+                let mut local_installed: Vec<(Vec<u8>, Meta)> = Vec::new();
+                while let Some(chunk) = chunks
+                    .get(next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    .copied()
+                {
+                    #[cfg(unix)]
+                    if chunk.len() >= 16 {
+                        self.write_batches_into(
+                            wt,
+                            chunk,
+                            None,
+                            &mut created,
+                            &mut handles,
+                            &mut reader,
+                            &mut scratch,
+                            &mut temp_name,
+                            &mut local_installed,
+                            active_lanes,
+                        )?;
+                        continue;
+                    }
+                    self.write_files(wt, chunk.iter().copied(), None, created.clone())?;
+                }
+                #[cfg(unix)]
+                if !local_installed.is_empty() {
+                    self.record_installed_batch(local_installed);
+                }
+                Ok(())
+            };
             std::thread::scope(|scope| -> Result<(), Error> {
-                let mut workers = Vec::new();
-                for chunk in chunks {
-                    let created = shared.clone();
+                let mut workers = Vec::with_capacity(active_lanes.saturating_sub(1));
+                for _ in 1..active_lanes {
                     let io = io.clone();
                     let fsync_scope = fsync_scope.clone();
+                    let run_worker = &run_worker;
                     workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                         let _guard = crate::fsx::enter_io_scope(io);
                         let _policy = crate::fsx::enter_fsync_policy(fsync_policy);
                         let _fscope = crate::fsx::enter_fsync_scope(fsync_scope);
-                        #[cfg(unix)]
-                        if chunk.len() >= 16 {
-                            return self.write_batches(wt, chunk, None, created, lanes);
-                        }
-                        self.write_files(wt, chunk.iter().copied(), None, created)
+                        run_worker()
                     })?);
                 }
+                let mut first_err = run_worker().err();
                 for worker in workers {
-                    worker
+                    let res = worker
                         .join()
-                        .map_err(|_| Error::UnsupportedCapability("checkout worker panicked"))??;
+                        .map_err(|_| Error::UnsupportedCapability("checkout worker panicked"))?;
+                    if first_err.is_none()
+                        && let Err(err) = res
+                    {
+                        first_err = Some(err);
+                    }
                 }
-                Ok(())
+                match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
             })?;
         } else {
             self.write_files(wt, pending.iter().copied(), donors, BTreeMap::new())?;
@@ -4355,6 +4406,41 @@ impl Checkout {
             }
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn write_content_lazy<'db>(
+        &'db self,
+        file: &mut File,
+        change: &Change,
+        reader: &mut Option<ReadSession<&'db ObjectDatabase>>,
+        lanes: usize,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        if !change.deferred {
+            self.live_budget.charge(change.data.len() as u64)?;
+            file.write_all(&change.data)?;
+            return Ok(());
+        }
+        if let Some(id) = change.image_id(&self.images) {
+            if let Some(data) = self.images.cached(id) {
+                self.live_budget.charge(data.len() as u64)?;
+                file.write_all(data)?;
+            } else {
+                let data = self.images.read(id)?;
+                self.live_budget.charge(data.len() as u64)?;
+                file.write_all(&data)?;
+            }
+            return Ok(());
+        }
+        let reader = reader.get_or_insert_with(|| {
+            let mut r = ReadSession::new(&self.db);
+            if lanes <= 4 {
+                r.expect_long_walk();
+            }
+            r
+        });
+        self.write_content(file, change, reader, scratch)
     }
 
     fn write_content(
@@ -4582,15 +4668,61 @@ impl Checkout {
         mut created: BTreeMap<Vec<u8>, Meta>,
         lanes: usize,
     ) -> Result<(), Error> {
-        // Bound live temp files and parent descriptors across lanes.
         let mut handles = Vec::new();
-        let mut reader = ReadSession::new(&self.db);
-        if files.len() >= 32 && lanes <= 4 {
-            reader.expect_long_walk();
-        }
+        let mut reader: Option<ReadSession<&ObjectDatabase>> = None;
         let mut scratch = Vec::new();
-        let cloning = donors.filter(|donors| donors.has_donor());
+        let mut temp_name = Vec::with_capacity(48);
         let mut local_installed: Vec<(Vec<u8>, Meta)> = Vec::new();
+        self.write_batches_into(
+            wt,
+            files,
+            donors,
+            &mut created,
+            &mut handles,
+            &mut reader,
+            &mut scratch,
+            &mut temp_name,
+            &mut local_installed,
+            lanes,
+        )?;
+        if !local_installed.is_empty() {
+            self.record_installed_batch(local_installed);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_batches_into<'db>(
+        &'db self,
+        wt: &Anchor,
+        files: &[(&Vec<u8>, &Change)],
+        donors: Option<&Donors>,
+        created: &mut BTreeMap<Vec<u8>, Meta>,
+        handles: &mut Vec<(crate::fsx::FileId, Anchor)>,
+        reader: &mut Option<ReadSession<&'db ObjectDatabase>>,
+        scratch: &mut Vec<u8>,
+        temp_name: &mut Vec<u8>,
+        local_installed: &mut Vec<(Vec<u8>, Meta)>,
+        lanes: usize,
+    ) -> Result<(), Error> {
+        struct TempGuard<'a> {
+            parent: &'a Anchor,
+            name: &'a [u8],
+            id: Option<crate::fsx::FileId>,
+            published: bool,
+        }
+        impl Drop for TempGuard<'_> {
+            fn drop(&mut self) {
+                if !self.published
+                    && let Some(id) = self.id
+                    && matches!(self.parent.lstat(self.name), Ok(Some(m)) if m.id == id)
+                {
+                    let _ = self.parent.unlink(self.name);
+                }
+            }
+        }
+        let cloning = donors.filter(|donors| donors.has_donor());
         let need_worktree_sync =
             crate::fsx::current_fsync_policy().should_sync(crate::fsx::FsyncComponent::Worktree);
         // When worktree fsync is off (default Git policy) and no CoW donor or
@@ -4602,8 +4734,8 @@ impl Checkout {
                     wt,
                     path,
                     (&self.observed, &self.held),
-                    &mut created,
-                    &mut handles,
+                    created,
+                    handles,
                 )?;
                 let parent = parent.as_ref().unwrap_or(wt);
                 let expected = self
@@ -4667,44 +4799,50 @@ impl Checkout {
                     }
                     continue;
                 }
-                self.confirm_leaf_buf(path, parent, leaf, &mut scratch)?;
-                let name = checkout_temp_name();
+                self.confirm_leaf_buf(path, parent, leaf, scratch)?;
+                write_checkout_temp_name(temp_name);
                 let mode = if change.leaf.mode == 0o100755 {
                     0o777
                 } else {
                     0o666
                 };
-                let file = parent.create_new(&name, mode)?;
-                let mut temp = StagedLeaf {
-                    parent: parent.clone(),
-                    file,
-                    name,
+                let mut file = parent.create_new(temp_name, mode)?;
+                let id = crate::fsx::file_id(&file)?;
+                let mut guard = TempGuard {
+                    parent,
+                    name: temp_name.as_slice(),
+                    id: Some(id),
                     published: false,
                 };
-                self.write_content(&mut temp.file, change, &mut reader, &mut scratch)?;
+                self.write_content_lazy(&mut file, change, reader, lanes, scratch)?;
                 let before = if self.stamps {
-                    temp.owned_meta()?
+                    parent.lstat(guard.name)?.filter(|m| m.id == id)
                 } else {
                     None
                 };
+                drop(file);
                 require_identity(parent, leaf, expected)?;
                 if expected.is_some() {
-                    parent.replace_worktree(&temp.name, leaf)?;
+                    parent.replace_worktree(guard.name, leaf)?;
                 } else {
-                    parent.rename_noreplace(&temp.name, leaf)?;
+                    parent.rename_noreplace(guard.name, leaf)?;
                 }
-                temp.published = true;
+                guard.published = true;
                 if self.stamps
                     && let Some(meta) = installed_meta(before, parent.lstat(leaf)?)
                 {
                     local_installed.push((path.clone(), meta));
                 }
             }
-            if !local_installed.is_empty() {
-                self.record_installed_batch(local_installed);
-            }
             return Ok(());
         }
+        let reader = reader.get_or_insert_with(|| {
+            let mut r = ReadSession::new(&self.db);
+            if files.len() >= 32 && lanes <= 4 {
+                r.expect_long_walk();
+            }
+            r
+        });
         // A staged clone also keeps its donor open.
         let budget = lanes * if cloning.is_some() { 2 } else { 1 };
         for batch in files.chunks(checkout_batch(crate::fsx::descriptor_limit(), budget)) {
@@ -4714,8 +4852,8 @@ impl Checkout {
                     wt,
                     path,
                     (&self.observed, &self.held),
-                    &mut created,
-                    &mut handles,
+                    created,
+                    handles,
                 )?;
                 let parent = parent.unwrap_or_else(|| wt.clone());
                 let expected = self
@@ -4771,7 +4909,7 @@ impl Checkout {
                 let change = if change.deferred && cloning.is_some() {
                     buffered = Change {
                         emulate_link: change.emulate_link,
-                        ..Change::new(change.leaf, change.resolve(&mut reader, &self.images)?)
+                        ..Change::new(change.leaf, change.resolve(reader, &self.images)?)
                     };
                     &buffered
                 } else {
@@ -4812,7 +4950,7 @@ impl Checkout {
                     published: false,
                 };
                 // Only the staged handles survive until the batch sync.
-                self.write_content(&mut temp.file, change, &mut reader, &mut scratch)?;
+                self.write_content(&mut temp.file, change, reader, scratch)?;
                 staged.push((path, expected, temp, None));
             }
             crate::fsx::sync_files(
@@ -4826,8 +4964,8 @@ impl Checkout {
                     wt,
                     path,
                     (&self.observed, &self.held),
-                    &mut created,
-                    &mut handles,
+                    created,
+                    handles,
                 )?;
                 let parent = parent.as_ref().unwrap_or(wt);
                 let parent_id = parent.id()?;
@@ -5917,9 +6055,13 @@ fn checkout_workers<T: Sync>(
     let io = crate::fsx::current_io_scope();
     let fsync_policy = crate::fsx::current_fsync_policy();
     let fsync_scope = crate::fsx::current_fsync_scope();
+    let mut chunks = items.chunks(items.len().div_ceil(lanes).max(1));
+    let Some(first) = chunks.next() else {
+        return Ok(());
+    };
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
-        for chunk in items.chunks(items.len().div_ceil(lanes).max(1)) {
+        for chunk in chunks {
             let io = io.clone();
             let fsync_scope = fsync_scope.clone();
             let run = &run;
@@ -5930,12 +6072,21 @@ fn checkout_workers<T: Sync>(
                 run(chunk)
             })?);
         }
+        let mut first_err = run(first).err();
         for worker in workers {
-            worker
+            let res = worker
                 .join()
-                .map_err(|_| Error::UnsupportedCapability("checkout worker panicked"))??;
+                .map_err(|_| Error::UnsupportedCapability("checkout worker panicked"))?;
+            if first_err.is_none()
+                && let Err(err) = res
+            {
+                first_err = Some(err);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     })
 }
 
@@ -6032,7 +6183,7 @@ fn checkout_lanes() -> usize {
 }
 
 #[cfg(unix)]
-fn checkout_temp_name() -> Vec<u8> {
+fn write_checkout_temp_name(out: &mut Vec<u8>) {
     use std::sync::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -6041,7 +6192,15 @@ fn checkout_temp_name() -> Vec<u8> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = *PID.get_or_init(std::process::id);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!(".rgit-checkout-{pid}-{seq}").into_bytes()
+    out.clear();
+    let _ = write!(out, ".rgit-checkout-{pid}-{seq}");
+}
+
+#[cfg(unix)]
+fn checkout_temp_name() -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    write_checkout_temp_name(&mut out);
+    out
 }
 
 #[cfg(unix)]

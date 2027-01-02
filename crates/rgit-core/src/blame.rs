@@ -202,10 +202,54 @@ struct Source {
 
 struct Revision {
     tree: ObjectId,
-    parents: Vec<ObjectId>,
+    first_parent: Option<ObjectId>,
+    extra_parents: Option<Box<[ObjectId]>>,
     time: i64,
     graph_pos: Option<u32>,
-    data: Option<Vec<u8>>,
+}
+
+impl Revision {
+    fn from_parents(
+        tree: ObjectId,
+        parents: Vec<ObjectId>,
+        time: i64,
+        graph_pos: Option<u32>,
+    ) -> Self {
+        let mut iter = parents.into_iter();
+        let first_parent = iter.next();
+        let rest: Vec<ObjectId> = iter.collect();
+        let extra_parents = (!rest.is_empty()).then(|| rest.into_boxed_slice());
+        Self {
+            tree,
+            first_parent,
+            extra_parents,
+            time,
+            graph_pos,
+        }
+    }
+
+    fn single_parent(&self) -> Option<ObjectId> {
+        match (self.first_parent, &self.extra_parents) {
+            (Some(parent), None) => Some(parent),
+            _ => None,
+        }
+    }
+
+    fn parents_iter(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.first_parent.into_iter().chain(
+            self.extra_parents
+                .iter()
+                .flat_map(|rest| rest.iter().copied()),
+        )
+    }
+
+    fn parents_vec(&self, first_only: bool) -> Vec<ObjectId> {
+        if first_only {
+            self.first_parent.into_iter().collect()
+        } else {
+            self.parents_iter().collect()
+        }
+    }
 }
 
 /// One version of a blamed file, split into lines with interned keys.
@@ -661,8 +705,21 @@ impl Walk<'_> {
 
     /// Pass claims that a line diff can explain.
     fn pass(&mut self, previous: &File, file: &File, claims: &mut Vec<Claim>) -> Vec<Claim> {
+        self.pass_impl(previous, file, claims, false).0
+    }
+
+    /// Pass claims explained by a line diff, optionally returning the computed
+    /// diff ops so ignored-revision fuzzy matching reuses them without running
+    /// a second alignment.
+    fn pass_impl(
+        &mut self,
+        previous: &File,
+        file: &File,
+        claims: &mut Vec<Claim>,
+        keep_ops: bool,
+    ) -> (Vec<Claim>, Option<Vec<DiffOp>>) {
         if claims.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let fixed = fixed_tail(previous, file, 0..file.len());
         let (a, b) = (previous.len() - fixed, file.len() - fixed);
@@ -741,7 +798,7 @@ impl Walk<'_> {
                         };
                         passed.push(claim.at(parent_line));
                     }
-                    return passed;
+                    return (passed, None);
                 }
             }
         }
@@ -785,7 +842,8 @@ impl Walk<'_> {
                 true
             }
         });
-        passed
+        let saved = (keep_ops && !claims.is_empty()).then_some(ops);
+        (passed, saved)
     }
 
     /// Pass claims whose lines moved within the file. This comes after every
@@ -1560,19 +1618,37 @@ impl Walk<'_> {
         previous: &File,
         file: &File,
         claims: &mut Vec<Claim>,
+        cached_ops: Option<&[DiffOp]>,
     ) -> Result<Vec<Claim>, Error> {
-        let mapping = line_matches(
-            previous,
-            file,
-            &mut self.lines.counts,
-            self.options.diff_algorithm,
-        );
-        let guesses = guess_lines(previous, file, &mapping);
+        if claims.is_empty() {
+            return Ok(Vec::new());
+        }
+        let computed;
+        let ops: &[DiffOp] = if let Some(ops) = cached_ops {
+            ops
+        } else {
+            let fixed = fixed_tail(previous, file, 0..file.len());
+            let (a, b) = (previous.len() - fixed, file.len() - fixed);
+            let text = [previous.lines(a), file.lines(b)];
+            computed = align_ids(
+                &previous.keys[..a],
+                &file.keys[..b],
+                &mut self.lines.counts,
+                self.options.diff_algorithm,
+                &[],
+                Some([&text[0], &text[1]]),
+            );
+            &computed
+        };
+        let mut claim_lines: Vec<usize> = claims.iter().map(|c| c.line as usize).collect();
+        claim_lines.sort_unstable();
+        claim_lines.dedup();
+        let guesses = guess_hunks_for_claims(previous, file, ops, &claim_lines);
         let mut passed = Vec::new();
         let mut kept = Vec::new();
         for &claim in claims.iter() {
             let (line, destination) = (claim.line as usize, claim.destination as usize);
-            match guesses[line] {
+            match guesses.get(&line).copied() {
                 Some(parent_line) => {
                     self.mark(destination, IGNORED);
                     passed.push(claim.at(parent_line));
@@ -1585,95 +1661,744 @@ impl Walk<'_> {
     }
 }
 
-/// Map each line inside a changed hunk to the most similar parent line of
-/// the same hunk. Lines of a pure insertion may borrow an adjacent parent
-/// line that shares character pairs with them.
-fn guess_lines(previous: &File, file: &File, mapping: &[Option<usize>]) -> Vec<Option<usize>> {
-    let mut guesses = vec![None; mapping.len()];
-    let mut n0 = 0;
-    while n0 < mapping.len() {
-        if mapping[n0].is_some() {
-            n0 += 1;
-            continue;
-        }
-        let mut n1 = n0;
-        while n1 < mapping.len() && mapping[n1].is_none() {
-            n1 += 1;
-        }
-        let o0 = if n0 == 0 {
-            0
-        } else {
-            mapping[n0 - 1].map_or(0, |line| line + 1)
-        };
-        let o1 = mapping
-            .get(n1)
-            .copied()
-            .flatten()
-            .unwrap_or(previous.len())
-            .max(o0);
-        if o0 == o1 {
-            for (i, slot) in guesses.iter_mut().enumerate().take(n1).skip(n0) {
-                let line = file.line(i);
-                let mut best = None;
-                let mut best_score = 0;
-                for parent in [o0.checked_sub(1), (o0 < previous.len()).then_some(o0)]
-                    .into_iter()
-                    .flatten()
-                {
-                    let score = similarity(line, previous.line(parent));
-                    if score > best_score {
-                        best = Some(parent);
-                        best_score = score;
-                    }
-                }
-                *slot = best;
-            }
-        } else {
-            let (old, new) = (o1 - o0, n1 - n0);
-            let mut lower = o0;
-            for (i, slot) in guesses.iter_mut().enumerate().take(n1).skip(n0) {
-                let line = file.line(i);
-                let mut best = None;
-                let mut best_score = 0;
-                for parent in lower..o1 {
-                    let score = similarity(line, previous.line(parent));
-                    if score > best_score {
-                        best = Some(parent);
-                        best_score = score;
-                    }
-                }
-                let parent =
-                    best.unwrap_or_else(|| (o0 + (i - n0) * old / new).clamp(lower, o1 - 1));
-                lower = parent;
-                *slot = Some(parent);
-            }
-        }
-        n0 = n1;
-    }
-    guesses
+/// Radius (in parent lines around the original hunk's proportional center)
+/// searched during Pass 1 fuzzy line matching for ignored commits.
+const FUZZY_SEARCH_RADIUS: usize = 10;
+/// Minimum shared bigrams required for Pass 2 whole-file rescue of an
+/// unmatched or inserted line in an ignored commit.
+const FUZZY_WHOLE_FILE_MIN_SIM: usize = 10;
+
+#[inline]
+fn is_fuzzy_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
-/// Shared byte pairs, counted as a multiset, ignoring the line terminator.
-fn similarity(a: &[u8], b: &[u8]) -> usize {
-    let trim = |line: &[u8]| line.strip_suffix(b"\n").unwrap_or(line).to_vec();
-    let (a, b) = (trim(a), trim(b));
-    if a.len() < 2 || b.len() < 2 {
-        return 0;
+/// Build the sorted multiset of ASCII-lowercased, space-normalized 2-byte
+/// bigrams for `line` into `out`.
+fn line_fingerprint_into(line: &[u8], out: &mut Vec<u16>) {
+    out.clear();
+    let mut last_space = true;
+    let mut prev = b' ';
+    for &raw in line {
+        if is_fuzzy_space(raw) {
+            if !last_space {
+                out.push((u16::from(prev) << 8) | u16::from(b' '));
+                prev = b' ';
+                last_space = true;
+            }
+        } else {
+            let b = raw.to_ascii_lowercase();
+            out.push((u16::from(prev) << 8) | u16::from(b));
+            prev = b;
+            last_space = false;
+        }
     }
-    let mut pairs: HashMap<[u8; 2], usize> = HashMap::new();
-    for pair in a.windows(2) {
-        *pairs.entry([pair[0], pair[1]]).or_default() += 1;
+    if !last_space {
+        out.push((u16::from(prev) << 8) | u16::from(b' '));
     }
-    let mut shared = 0;
-    for pair in b.windows(2) {
-        if let Some(count) = pairs.get_mut(&[pair[0], pair[1]])
-            && *count > 0
-        {
-            *count -= 1;
+    out.sort_unstable();
+}
+
+fn line_fingerprint(line: &[u8]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(line.len().saturating_add(1));
+    line_fingerprint_into(line, &mut out);
+    out
+}
+
+/// Multiset intersection size of two sorted bigram slices.
+#[inline]
+fn fp_sim(a: &[u16], b: &[u16]) -> usize {
+    let (mut i, mut j, mut shared) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let av = a[i];
+        let bv = b[j];
+        if av == bv {
             shared += 1;
+            i += 1;
+            j += 1;
+        } else if av < bv {
+            i += 1;
+        } else {
+            j += 1;
         }
     }
     shared
+}
+
+/// Remove the multiset intersection of `matched` from sorted `target` in place.
+fn fp_subtract(target: &mut Vec<u16>, matched: &[u16]) {
+    let (mut i, mut j, mut write) = (0usize, 0usize, 0usize);
+    while i < target.len() && j < matched.len() {
+        let tv = target[i];
+        let mv = matched[j];
+        if tv == mv {
+            i += 1;
+            j += 1;
+        } else if tv < mv {
+            target[write] = tv;
+            write += 1;
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    while i < target.len() {
+        target[write] = target[i];
+        write += 1;
+        i += 1;
+    }
+    target.truncate(write);
+}
+
+/// Two-pass certainty-driven fuzzy line matcher for ignored commits, processed
+/// hunk-by-hunk in top-to-bottom file order against a shared parent-fingerprint
+/// table:
+/// 1. Within each changed hunk that contains live claims, iteratively match
+///    the most certain `(new_line, old_line)` pair (maximizing
+///    `2 * best - second`, tie-broken by earlier `new_line`) within `±10` lines
+///    of the original hunk's proportional center, subtract matched bigrams from
+///    the shared parent line fingerprint, and process left then right
+///    sub-ranges via an explicit DFS stack.
+/// 2. Immediately after Pass 1 for that hunk, any live claim left unmatched
+///    (including pure insertions) whose fingerprint has at least 10 bigrams
+///    searches the entire parent file (reflecting Pass 1 subtractions from this
+///    and earlier hunks, without further subtracting) for a line sharing at
+///    least 10 bigrams (tie-broken by `|old_line - new_line|`, then earlier
+///    `old_line`), accelerated by an L1-resident 8 KiB bigram union bitset.
+fn guess_hunks_for_claims(
+    previous: &File,
+    file: &File,
+    ops: &[DiffOp],
+    claim_lines: &[usize],
+) -> FxHashMap<usize, usize> {
+    let mut guesses = FxHashMap::default();
+    if claim_lines.is_empty() {
+        return guesses;
+    }
+    // Merge any adjacent non-Equal ops defensively into maximal changed hunks.
+    let mut hunks: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    for op in ops {
+        if matches!(op, DiffOp::Equal { .. }) {
+            continue;
+        }
+        let o = op.old_range();
+        let n = op.new_range();
+        if let Some((last_o, last_n)) = hunks.last_mut()
+            && last_o.end == o.start
+            && last_n.end == n.start
+        {
+            last_o.end = o.end;
+            last_n.end = n.end;
+        } else {
+            hunks.push((o, n));
+        }
+    }
+
+    struct RescueCandidate {
+        new_line: usize,
+        fp: Vec<u16>,
+        best_s: usize,
+        best_j: Option<usize>,
+        best_d: usize,
+    }
+
+    /// Reusable parent-file inverted bigram index for Pass 2 rescue with exact
+    /// `max_tf`-tightened prefix-filtering (rarest bigrams first) and
+    /// identical-fingerprint deduplication.
+    struct ParentBigramIndex {
+        unique_fps: Vec<(Vec<u16>, Vec<usize>)>,
+        /// Maps each bigram to `(max_tf_across_parent_lines, posting_uids)`.
+        postings: FxHashMap<u16, (usize, Vec<u32>)>,
+        is_dirty: Vec<bool>,
+        dirty_lines: Vec<usize>,
+        seen_gen: Vec<u32>,
+        acc: Vec<u32>,
+        touched: Vec<u32>,
+        stamp: u32,
+    }
+
+    impl ParentBigramIndex {
+        fn build(previous: &File, shared_old_fps: &mut [Option<Vec<u16>>]) -> Self {
+            let mut fp_to_uid: FxHashMap<Vec<u16>, u32> = FxHashMap::default();
+            let mut unique_fps: Vec<(Vec<u16>, Vec<usize>)> = Vec::new();
+            let mut postings: FxHashMap<u16, (usize, Vec<u32>)> = FxHashMap::default();
+            for (j, slot) in shared_old_fps.iter_mut().enumerate() {
+                let fp = slot.get_or_insert_with(|| line_fingerprint(previous.line(j)));
+                if fp.len() < FUZZY_WHOLE_FILE_MIN_SIM {
+                    continue;
+                }
+                if let Some(&uid) = fp_to_uid.get(fp.as_slice()) {
+                    unique_fps[uid as usize].1.push(j);
+                } else {
+                    let uid = unique_fps.len() as u32;
+                    let mut idx = 0usize;
+                    while idx < fp.len() {
+                        let bg = fp[idx];
+                        let start = idx;
+                        while idx < fp.len() && fp[idx] == bg {
+                            idx += 1;
+                        }
+                        let tf = idx - start;
+                        let entry = postings.entry(bg).or_insert_with(|| (0, Vec::new()));
+                        if tf > entry.0 {
+                            entry.0 = tf;
+                        }
+                        entry.1.push(uid);
+                    }
+                    fp_to_uid.insert(fp.clone(), uid);
+                    unique_fps.push((fp.clone(), vec![j]));
+                }
+            }
+            let seen_gen = vec![0u32; unique_fps.len()];
+            let acc = vec![0u32; unique_fps.len()];
+            Self {
+                unique_fps,
+                postings,
+                is_dirty: vec![false; previous.len()],
+                dirty_lines: Vec::new(),
+                seen_gen,
+                acc,
+                touched: Vec::new(),
+                stamp: 0,
+            }
+        }
+
+        fn mark_dirty(&mut self, j: usize) {
+            if !self.is_dirty[j] {
+                self.is_dirty[j] = true;
+                self.dirty_lines.push(j);
+            }
+        }
+
+        fn closest_clean(&self, lines: &[usize], target: usize) -> Option<(usize, usize)> {
+            let pos = lines.partition_point(|&j| j < target);
+            let mut best: Option<(usize, usize)> = None;
+            // Scan left from `pos` to first non-dirty line.
+            for &j in lines[..pos].iter().rev() {
+                if !self.is_dirty[j] {
+                    let d = target - j;
+                    best = Some((d, j));
+                    break;
+                }
+            }
+            // Scan right from `pos` to first non-dirty line.
+            for &j in &lines[pos..] {
+                if !self.is_dirty[j] {
+                    let d = j - target;
+                    if best.is_none_or(|(bd, bj)| d < bd || (d == bd && j < bj)) {
+                        best = Some((d, j));
+                    }
+                    break;
+                }
+            }
+            best
+        }
+
+        fn rescue_candidate(
+            &mut self,
+            cand: &mut RescueCandidate,
+            shared_old_fps: &[Option<Vec<u16>>],
+            terms: &mut Vec<(usize, u16, usize)>,
+            fuzzy_cmp: &mut usize,
+        ) {
+            let update = |cand: &mut RescueCandidate, s: usize, j: usize| {
+                let d = j.abs_diff(cand.new_line);
+                if s > cand.best_s
+                    || (s == cand.best_s
+                        && (d < cand.best_d
+                            || (d == cand.best_d && cand.best_j.is_none_or(|prev| j < prev))))
+                {
+                    cand.best_s = s;
+                    cand.best_j = Some(j);
+                    cand.best_d = d;
+                }
+            };
+
+            // 1. Check any lines mutated by Pass 1 after the index was built.
+            for &j in &self.dirty_lines {
+                if let Some(of) = shared_old_fps[j].as_deref()
+                    && of.len() >= FUZZY_WHOLE_FILE_MIN_SIM
+                {
+                    *fuzzy_cmp += 1;
+                    let s = fp_sim(&cand.fp, of);
+                    if s >= FUZZY_WHOLE_FILE_MIN_SIM {
+                        update(cand, s, j);
+                    }
+                }
+            }
+
+            // 2. Group `cand.fp` into distinct `(df, bg, capped_mult)` where
+            //    `capped_mult = min(tf_cand(bg), max_tf_parent(bg))` is the
+            //    exact maximum contribution `bg` can make to any parent line.
+            terms.clear();
+            let mut rem_mult = 0usize;
+            let mut idx = 0usize;
+            while idx < cand.fp.len() {
+                let bg = cand.fp[idx];
+                let start = idx;
+                while idx < cand.fp.len() && cand.fp[idx] == bg {
+                    idx += 1;
+                }
+                let mult = idx - start;
+                if let Some((max_tf, list)) = self.postings.get(&bg) {
+                    let eff = mult.min(*max_tf);
+                    if eff > 0 {
+                        rem_mult += eff;
+                        terms.push((list.len(), bg, eff));
+                    }
+                }
+            }
+            terms.sort_unstable_by_key(|&(df, bg, _)| (df, bg));
+
+            self.stamp = self.stamp.wrapping_add(1);
+            if self.stamp == 0 {
+                self.seen_gen.fill(0);
+                self.stamp = 1;
+            }
+            let stamp = self.stamp;
+
+            // Phase A: accumulate upper-bound hits across up to 8 cheap rare
+            // terms (`df <= 64`), then score touched candidates in descending
+            // hit order so the true match raises `best_s` first and prunes
+            // single-bigram collisions without calling `fp_sim`.
+            self.touched.clear();
+            let mut next_term = 0usize;
+            while next_term < terms.len()
+                && next_term < 8
+                && terms[next_term].0 <= 64
+                && rem_mult >= cand.best_s.max(FUZZY_WHOLE_FILE_MIN_SIM)
+            {
+                let (_, bg, eff) = terms[next_term];
+                if let Some((_, list)) = self.postings.get(&bg) {
+                    let add = eff.min(u32::MAX as usize) as u32;
+                    for &uid in list {
+                        let slot = uid as usize;
+                        if self.seen_gen[slot] != stamp {
+                            self.seen_gen[slot] = stamp;
+                            self.acc[slot] = add;
+                            self.touched.push(uid);
+                        } else {
+                            self.acc[slot] = self.acc[slot].saturating_add(add);
+                        }
+                    }
+                }
+                rem_mult -= eff;
+                next_term += 1;
+            }
+            let acc_slice = &self.acc;
+            self.touched
+                .sort_unstable_by(|&a, &b| acc_slice[b as usize].cmp(&acc_slice[a as usize]));
+            for i in 0..self.touched.len() {
+                let slot = self.touched[i] as usize;
+                let min_now = cand.best_s.max(FUZZY_WHOLE_FILE_MIN_SIM);
+                if (self.acc[slot] as usize).saturating_add(rem_mult) < min_now {
+                    break;
+                }
+                let (ref fp, ref lines) = self.unique_fps[slot];
+                if fp.len() < min_now {
+                    continue;
+                }
+                *fuzzy_cmp += 1;
+                let s = fp_sim(&cand.fp, fp);
+                if s >= min_now
+                    && let Some((_, j)) = self.closest_clean(lines, cand.new_line)
+                {
+                    update(cand, s, j);
+                }
+            }
+
+            // Phase B: continue exact prefix-filtering on remaining terms only
+            // if an unseen parent line could still reach `min_needed`.
+            for &(_, bg, eff) in &terms[next_term..] {
+                let min_needed = cand.best_s.max(FUZZY_WHOLE_FILE_MIN_SIM);
+                if rem_mult < min_needed {
+                    break;
+                }
+                if let Some((_, list)) = self.postings.get(&bg) {
+                    for &uid in list {
+                        let slot = uid as usize;
+                        if self.seen_gen[slot] == stamp {
+                            continue;
+                        }
+                        self.seen_gen[slot] = stamp;
+                        let (ref fp, ref lines) = self.unique_fps[slot];
+                        let min_now = cand.best_s.max(FUZZY_WHOLE_FILE_MIN_SIM);
+                        if fp.len() < min_now {
+                            continue;
+                        }
+                        *fuzzy_cmp += 1;
+                        let s = fp_sim(&cand.fp, fp);
+                        if s >= min_now
+                            && let Some((_, j)) = self.closest_clean(lines, cand.new_line)
+                        {
+                            update(cand, s, j);
+                        }
+                    }
+                }
+                rem_mult -= eff;
+            }
+        }
+    }
+
+    // Lazily populated parent fingerprints; Pass 1 subtracts in place as hunks
+    // are processed top-to-bottom so Pass 2 sees earlier/current subtractions.
+    let mut shared_old_fps: Vec<Option<Vec<u16>>> = vec![None; previous.len()];
+    let mut stack: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut rescue: Vec<RescueCandidate> = Vec::new();
+    let mut parent_index: Option<ParentBigramIndex> = None;
+    let mut rescue_terms: Vec<(usize, u16, usize)> = Vec::new();
+    let mut fuzzy_cmp = 0usize;
+    // Hunks without live claims only affect later Pass 2 rescues via Pass 1
+    // bigram subtraction; defer them and drain lazily only if Pass 2 triggers.
+    let mut pending_dead_hunks: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+
+    #[inline]
+    fn better_cand(a: (usize, usize, usize), b: (usize, usize, usize)) -> (usize, usize, usize) {
+        if b.0 > a.0 || (b.0 == a.0 && b.0 > 0 && b.1 < a.1) {
+            b
+        } else {
+            a
+        }
+    }
+
+    let run_pass1_hunk = |o_range: Range<usize>,
+                          n_range: Range<usize>,
+                          shared_old_fps: &mut [Option<Vec<u16>>],
+                          parent_index: &mut Option<ParentBigramIndex>,
+                          stack: &mut Vec<(usize, usize, usize, usize)>,
+                          fuzzy_cmp: &mut usize,
+                          want_result: bool|
+     -> (Vec<Vec<u16>>, Vec<Option<usize>>) {
+        let (o0, o1) = (o_range.start, o_range.end);
+        let (n0, n1) = (n_range.start, n_range.end);
+        let (m_orig, n_orig) = (o1 - o0, n1 - n0);
+        for (slot, j) in shared_old_fps[o0..o1].iter_mut().zip(o0..o1) {
+            if slot.is_none() {
+                *slot = Some(line_fingerprint(previous.line(j)));
+            }
+        }
+        let new_fps: Vec<Vec<u16>> = (n0..n1).map(|i| line_fingerprint(file.line(i))).collect();
+        let mut hunk_result: Vec<Option<usize>> = vec![None; n_orig];
+
+        let center_of = |i: usize| -> usize { ((2 * i + 1) * m_orig) / (2 * n_orig) };
+        let eval_line = |i: usize,
+                         ro0: usize,
+                         ro1: usize,
+                         hunk_result: &[Option<usize>],
+                         shared_old_fps: &[Option<Vec<u16>>],
+                         fuzzy_cmp: &mut usize|
+         -> (usize, usize, usize) {
+            if hunk_result[i].is_some() || new_fps[i].is_empty() {
+                return (0, i, 0);
+            }
+            let nf = &new_fps[i];
+            let center = center_of(i);
+            let lo = ro0.max(center.saturating_sub(FUZZY_SEARCH_RADIUS));
+            let hi = ro1.min(center + FUZZY_SEARCH_RADIUS + 1);
+            let mut b1_sim = 0usize;
+            let mut b1_j = 0usize;
+            let mut b1_dist = usize::MAX;
+            let mut b2_sim = 0usize;
+            for j in lo..hi {
+                let Some(of) = shared_old_fps[o0 + j].as_deref() else {
+                    continue;
+                };
+                if of.is_empty() {
+                    continue;
+                }
+                *fuzzy_cmp += 1;
+                let s = fp_sim(nf, of);
+                let d = j.abs_diff(center);
+                if s > b1_sim || (s == b1_sim && s > 0 && d < b1_dist) {
+                    if b1_sim > b2_sim {
+                        b2_sim = b1_sim;
+                    }
+                    b1_sim = s;
+                    b1_j = j;
+                    b1_dist = d;
+                } else if s > b2_sim {
+                    b2_sim = s;
+                }
+            }
+            if b1_sim > 0 {
+                (b1_sim * 2 - b2_sim, i, b1_j)
+            } else {
+                (0, i, 0)
+            }
+        };
+
+        // Use an exact max-segment-tree over `[0..n_orig)` for hunks large
+        // enough to hit O(N^2) equal-certainty rescoring: interior indices
+        // whose `±FUZZY_SEARCH_RADIUS` window is unaffected by `(ro0, ro1)`
+        // are queried in O(log N) and updated only around the subtracted `best_j`.
+        let use_segtree = n_orig > 32;
+        let seg_size = if use_segtree {
+            n_orig.next_power_of_two()
+        } else {
+            0
+        };
+        let mut seg: Vec<(usize, usize, usize)> = if use_segtree {
+            let mut tree = vec![(0, usize::MAX, 0); seg_size * 2];
+            for i in 0..n_orig {
+                tree[seg_size + i] =
+                    eval_line(i, 0, m_orig, &hunk_result, shared_old_fps, fuzzy_cmp);
+            }
+            for k in (1..seg_size).rev() {
+                tree[k] = better_cand(tree[k << 1], tree[(k << 1) | 1]);
+            }
+            tree
+        } else {
+            Vec::new()
+        };
+
+        let seg_update =
+            |seg: &mut [(usize, usize, usize)], idx: usize, val: (usize, usize, usize)| {
+                let mut p = seg_size + idx;
+                seg[p] = val;
+                p >>= 1;
+                while p > 0 {
+                    seg[p] = better_cand(seg[p << 1], seg[(p << 1) | 1]);
+                    p >>= 1;
+                }
+            };
+        let seg_query = |seg: &[(usize, usize, usize)], mut l: usize, mut r: usize| {
+            let mut acc = (0, usize::MAX, 0);
+            l += seg_size;
+            r += seg_size;
+            while l < r {
+                if l & 1 == 1 {
+                    acc = better_cand(acc, seg[l]);
+                    l += 1;
+                }
+                if r & 1 == 1 {
+                    r -= 1;
+                    acc = better_cand(acc, seg[r]);
+                }
+                l >>= 1;
+                r >>= 1;
+            }
+            acc
+        };
+
+        stack.clear();
+        stack.push((0, m_orig, 0, n_orig));
+        while let Some((ro0, ro1, rn0, rn1)) = stack.pop() {
+            if rn0 >= rn1 || ro0 >= ro1 {
+                continue;
+            }
+            let best = if !use_segtree {
+                let mut acc = (0, usize::MAX, 0);
+                for i in rn0..rn1 {
+                    let cand = eval_line(i, ro0, ro1, &hunk_result, shared_old_fps, fuzzy_cmp);
+                    acc = better_cand(acc, cand);
+                }
+                acc
+            } else {
+                // Find the contiguous interior `[int_lo, int_hi)` within
+                // `[rn0, rn1)` whose `±R` window is strictly inside `[ro0, ro1)`.
+                let int_lo = if ro0 == 0 {
+                    rn0
+                } else {
+                    let need = ro0 + FUZZY_SEARCH_RADIUS;
+                    let (mut l, mut r) = (rn0, rn1);
+                    while l < r {
+                        let mid = l + (r - l) / 2;
+                        if center_of(mid) < need {
+                            l = mid + 1;
+                        } else {
+                            r = mid;
+                        }
+                    }
+                    l
+                };
+                let int_hi = if ro1 == m_orig {
+                    rn1
+                } else {
+                    let (mut l, mut r) = (int_lo, rn1);
+                    while l < r {
+                        let mid = l + (r - l) / 2;
+                        if center_of(mid) + FUZZY_SEARCH_RADIUS < ro1 {
+                            l = mid + 1;
+                        } else {
+                            r = mid;
+                        }
+                    }
+                    l
+                };
+                let mut acc = if int_lo < int_hi {
+                    seg_query(&seg, int_lo, int_hi)
+                } else {
+                    (0, usize::MAX, 0)
+                };
+                for i in rn0..int_lo {
+                    let cand = eval_line(i, ro0, ro1, &hunk_result, shared_old_fps, fuzzy_cmp);
+                    acc = better_cand(acc, cand);
+                }
+                for i in int_hi..rn1 {
+                    let cand = eval_line(i, ro0, ro1, &hunk_result, shared_old_fps, fuzzy_cmp);
+                    acc = better_cand(acc, cand);
+                }
+                acc
+            };
+            if best.0 == 0 {
+                continue;
+            }
+            let (_, best_i, best_j) = best;
+            hunk_result[best_i] = Some(best_j);
+            let mut old_mutated = false;
+            if let Some(target_fp) = shared_old_fps[o0 + best_j].as_mut() {
+                let before_len = target_fp.len();
+                fp_subtract(target_fp, &new_fps[best_i]);
+                if target_fp.len() != before_len {
+                    old_mutated = true;
+                    if let Some(idx) = parent_index.as_mut() {
+                        idx.mark_dirty(o0 + best_j);
+                    }
+                }
+            }
+            if use_segtree {
+                seg_update(&mut seg, best_i, (0, best_i, 0));
+                if old_mutated {
+                    // Refresh only the contiguous slice of unmatched lines whose
+                    // `±FUZZY_SEARCH_RADIUS` window includes `best_j`.
+                    let min_c = best_j.saturating_sub(FUZZY_SEARCH_RADIUS);
+                    let max_c = best_j + FUZZY_SEARCH_RADIUS;
+                    let (mut aff_lo, mut r) = (0usize, n_orig);
+                    while aff_lo < r {
+                        let mid = aff_lo + (r - aff_lo) / 2;
+                        if center_of(mid) < min_c {
+                            aff_lo = mid + 1;
+                        } else {
+                            r = mid;
+                        }
+                    }
+                    let (mut aff_hi, mut r) = (aff_lo, n_orig);
+                    while aff_hi < r {
+                        let mid = aff_hi + (r - aff_hi) / 2;
+                        if center_of(mid) <= max_c {
+                            aff_hi = mid + 1;
+                        } else {
+                            r = mid;
+                        }
+                    }
+                    for i in aff_lo..aff_hi {
+                        if hunk_result[i].is_none() {
+                            let val =
+                                eval_line(i, 0, m_orig, &hunk_result, shared_old_fps, fuzzy_cmp);
+                            seg_update(&mut seg, i, val);
+                        }
+                    }
+                }
+            }
+            // Push right first so left pops first (exact left-before-right DFS).
+            if best_i + 1 < rn1 && best_j < ro1 {
+                stack.push((best_j, ro1, best_i + 1, rn1));
+            }
+            if rn0 < best_i && ro0 < best_j + 1 {
+                stack.push((ro0, best_j + 1, rn0, best_i));
+            }
+        }
+        if want_result {
+            (new_fps, hunk_result)
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    };
+
+    for (o_range, n_range) in hunks {
+        if n_range.is_empty() {
+            continue;
+        }
+        let start_idx = claim_lines.partition_point(|&line| line < n_range.start);
+        let has_live_claims = claim_lines
+            .get(start_idx)
+            .is_some_and(|&line| line < n_range.end);
+        let (o0, o1) = (o_range.start, o_range.end);
+        let (n0, n1) = (n_range.start, n_range.end);
+        if !has_live_claims {
+            if o0 < o1 {
+                pending_dead_hunks.push((o_range, n_range));
+            }
+            continue;
+        }
+
+        if o0 < o1 {
+            let (new_fps, hunk_result) = run_pass1_hunk(
+                o_range,
+                n_range,
+                &mut shared_old_fps,
+                &mut parent_index,
+                &mut stack,
+                &mut fuzzy_cmp,
+                true,
+            );
+            rescue.clear();
+            for &line in &claim_lines[start_idx..] {
+                if line >= n1 {
+                    break;
+                }
+                if let Some(rel_j) = hunk_result[line - n0] {
+                    guesses.insert(line, o0 + rel_j);
+                } else {
+                    let fp = &new_fps[line - n0];
+                    if fp.len() >= FUZZY_WHOLE_FILE_MIN_SIM {
+                        rescue.push(RescueCandidate {
+                            new_line: line,
+                            fp: fp.clone(),
+                            best_s: FUZZY_WHOLE_FILE_MIN_SIM - 1,
+                            best_j: None,
+                            best_d: usize::MAX,
+                        });
+                    }
+                }
+            }
+        } else {
+            rescue.clear();
+            for &line in &claim_lines[start_idx..] {
+                if line >= n1 {
+                    break;
+                }
+                let fp = line_fingerprint(file.line(line));
+                if fp.len() >= FUZZY_WHOLE_FILE_MIN_SIM {
+                    rescue.push(RescueCandidate {
+                        new_line: line,
+                        fp,
+                        best_s: FUZZY_WHOLE_FILE_MIN_SIM - 1,
+                        best_j: None,
+                        best_d: usize::MAX,
+                    });
+                }
+            }
+        }
+
+        // Pass 2: rescue unmatched live claims in this hunk against the parent
+        // file's reusable inverted bigram index (reflecting Pass 1 subtractions).
+        if !rescue.is_empty() && previous.len() > 0 {
+            for (dead_o, dead_n) in pending_dead_hunks.drain(..) {
+                let _ = run_pass1_hunk(
+                    dead_o,
+                    dead_n,
+                    &mut shared_old_fps,
+                    &mut parent_index,
+                    &mut stack,
+                    &mut fuzzy_cmp,
+                    false,
+                );
+            }
+            let index = parent_index
+                .get_or_insert_with(|| ParentBigramIndex::build(previous, &mut shared_old_fps));
+            for cand in &mut rescue {
+                index.rescue_candidate(cand, &shared_old_fps, &mut rescue_terms, &mut fuzzy_cmp);
+                if let Some(j) = cand.best_j {
+                    guesses.insert(cand.new_line, j);
+                }
+            }
+        }
+    }
+    if fuzzy_cmp > 0 {
+        crate::store::bump_blame_fuzzy_comparisons(fuzzy_cmp);
+    }
+    guesses
 }
 
 /// A single positive revision can be inspected before deciding whether
@@ -2036,7 +2761,7 @@ impl Repository {
             let (id, revision) = if name == b"HEAD" {
                 let head_oid = self.resolve_head_oid()?;
                 let (id, data) = objects.peel_commit(head_oid.into(), hash)?;
-                (id, parse_commit_revision(id, data, &shallow)?)
+                (id, parse_commit_revision(id, &data, &shallow)?)
             } else {
                 let id = self.commit_id(BStr::new(name))?;
                 let revision = read_commit(&mut objects, id, &shallow)?;
@@ -2064,9 +2789,9 @@ impl Repository {
             // before paying to open and verify a repository-wide graph.
             let new_link = if options.copies.is_none()
                 && let Some((TreeMode::Symlink, target)) = entry
-                && let [parent] = revision.parents.as_slice()
+                && let Some(parent) = revision.single_parent()
             {
-                let old = read_commit(&mut objects, *parent, &shallow)?;
+                let old = read_commit(&mut objects, parent, &shallow)?;
                 find_tree_entry_cached(&mut objects, &mut components, old.tree, path, hash)?
                     .is_none()
                     && rename_candidates(
@@ -2111,7 +2836,7 @@ impl Repository {
                 }
                 None => {
                     let (head_commit, head_data) = objects.peel_commit(head_oid.into(), hash)?;
-                    let head_rev = parse_commit_revision(head_commit, head_data, &shallow)?;
+                    let head_rev = parse_commit_revision(head_commit, &head_data, &shallow)?;
                     let mut components = TreeEntryCache::default();
                     let entry = find_tree_entry_cached(
                         &mut objects,
@@ -2327,7 +3052,7 @@ impl Repository {
                         ObjectId::from(ready.head_oid)
                     } else {
                         let (id, data) = objects.peel_commit(ready.head_oid.into(), hash)?;
-                        prepared_revision = Some(parse_commit_revision(id, data, shallow)?);
+                        prepared_revision = Some(parse_commit_revision(id, &data, shallow)?);
                         id
                     }
                 } else if revision.is_none() {
@@ -2336,13 +3061,13 @@ impl Repository {
                         ObjectId::from(head_oid)
                     } else {
                         let (id, data) = objects.peel_commit(head_oid.into(), hash)?;
-                        prepared_revision = Some(parse_commit_revision(id, data, shallow)?);
+                        prepared_revision = Some(parse_commit_revision(id, &data, shallow)?);
                         id
                     }
                 } else if name == b"HEAD" {
                     let head_oid = self.resolve_head_oid()?;
                     let (id, data) = objects.peel_commit(head_oid.into(), hash)?;
-                    prepared_revision = Some(parse_commit_revision(id, data, shallow)?);
+                    prepared_revision = Some(parse_commit_revision(id, &data, shallow)?);
                     id
                 } else {
                     self.commit_id(BStr::new(name))?
@@ -2367,6 +3092,10 @@ impl Repository {
             block_work: 0,
         };
         let mut revisions = IdMap::default();
+        let mut origin_commits: IdMap<Vec<u8>> = IdMap::default();
+        let mut leaf_cache = LeafTreeCache::default();
+        #[cfg(unix)]
+        let mut prefetched_revs: IdMap<Revision> = IdMap::default();
         let mut graph_seen = BitSet::with_bits(commit_graph.map_or(0, WalkGraph::len));
         let mut seen_commits = 0usize;
         let mut cached_files = IdMap::default();
@@ -2383,6 +3112,8 @@ impl Repository {
         let mut batch_ready = 32usize;
         #[cfg(unix)]
         let mut batch = 512usize;
+        #[cfg(unix)]
+        let mut unindexed_batch = 256usize;
         let mut byte_count = 0usize;
         let mut link_count = 0usize;
         let mut parents = vec![tip];
@@ -2544,16 +3275,12 @@ impl Repository {
                         .parents(pos)
                         .iter()
                         .map(|&p| graph.id(p))
-                        .eq(parent.parents.iter().map(|p| p.oid()));
+                        .eq(parent.parents_iter().map(|p| p.oid()));
                 if matches {
                     parent.graph_pos = Some(pos);
                 } else {
                     commit_graph = None;
                 }
-            }
-            byte_count = byte_count.saturating_add(parent.data.as_ref().map_or(0, Vec::len));
-            if byte_count > 512 * 1024 * 1024 {
-                return Err(store_corrupt("Blame history limit exceeded"));
             }
             if let Some(entry) =
                 find_tree_entry_cached(&mut objects, &mut tree_components, parent.tree, path, hash)?
@@ -2695,26 +3422,9 @@ impl Repository {
             let revision = &revisions[&source.commit];
             let tree = revision.tree;
             let graph_pos = revision.graph_pos;
+            let first_parent_id = revision.first_parent;
             let range_boundary = excluded.contains(&source.commit);
-            let parents = if options.reverse {
-                if let Some(index) = &indexed_children {
-                    let pos = index
-                        .graph
-                        .position(source.commit)
-                        .ok_or(Error::GraphCycle)?;
-                    index.children(pos).map(|p| index.graph.id(p)).collect()
-                } else {
-                    children.get(&source.commit).cloned().unwrap_or_default()
-                }
-            } else if range_boundary {
-                Vec::new()
-            } else {
-                if options.first_parent {
-                    revision.parents.first().copied().into_iter().collect()
-                } else {
-                    revision.parents.clone()
-                }
-            };
+            leaf_cache.sync_path(&source.path);
             // Stay on dense graph positions while the first parent owns
             // every claim. A filter miss proves this, and otherwise the
             // parent's tree entry decides. Git gives the whole file to the
@@ -2722,7 +3432,8 @@ impl Repository {
             // at its other parents. A changed path falls through to the
             // general case, which finds these lookups cached.
             if (!options.reverse || indexed_children.is_some())
-                && !parents.is_empty()
+                && !range_boundary
+                && (options.reverse || first_parent_id.is_some())
                 && let Some(pos) = graph_pos
                 && let Some(graph) = commit_graph
             {
@@ -2761,55 +3472,47 @@ impl Repository {
                         let next_tree: ObjectId = graph.tree(next)?.into();
                         if next_tree != cur_tree {
                             #[cfg(unix)]
-                            if seen_commits >= batch_ready && excluded.is_empty() {
-                                let root_comp = source
-                                    .path
-                                    .split(|&b| b == b'/')
-                                    .next()
-                                    .unwrap_or(&source.path);
-                                let cached = tree_components
-                                    .get(root_comp)
-                                    .is_some_and(|rows| rows.contains_key(&next_tree));
-                                if !cached {
-                                    let ran = batch_tree_entries(
-                                        &mut objects,
-                                        &mut tree_pool,
-                                        &mut tree_components,
+                            if seen_commits >= batch_ready
+                                && excluded.is_empty()
+                                && !leaf_cache.contains_key(&next_tree)
+                            {
+                                let ran = batch_tree_entries(
+                                    &mut objects,
+                                    &mut tree_pool,
+                                    &mut leaf_cache,
+                                    &mut upcoming_blobs,
+                                    graph,
+                                    cur_pos,
+                                    step,
+                                    &source.path,
+                                    // Filters describe the requested path only.
+                                    use_bloom && source.path.as_ref() == path,
+                                    batch,
+                                    hash,
+                                )?;
+                                if ran {
+                                    batch = (batch * 2).min(MAX_BATCH);
+                                    batch_ready = seen_commits + 1;
+                                    feed_blob_prefetcher(
+                                        &objects,
+                                        &mut blob_prefetcher,
                                         &mut upcoming_blobs,
-                                        graph,
-                                        cur_pos,
-                                        step,
-                                        &source.path,
-                                        // Filters describe the requested path only.
-                                        use_bloom && source.path.as_ref() == path,
-                                        batch,
-                                        hash,
-                                    )?;
-                                    if ran {
-                                        batch = (batch * 2).min(MAX_BATCH);
-                                        batch_ready = seen_commits + 1;
-                                        feed_blob_prefetcher(
-                                            &objects,
-                                            &mut blob_prefetcher,
-                                            &mut upcoming_blobs,
-                                            &cached_files,
-                                            &mut prefetched_blobs,
-                                            file.id,
-                                            file.data.len(),
-                                        );
-                                    } else {
-                                        // A short merge side-branch should not
-                                        // disable batching for `batch` (up to 16k)
-                                        // commits on the main line.
-                                        batch_ready = seen_commits + 64;
-                                    }
+                                        &cached_files,
+                                        &mut prefetched_blobs,
+                                        file.id,
+                                        file.data.len(),
+                                    );
+                                } else {
+                                    // A short merge side-branch should not
+                                    // disable batching for `batch` (up to 16k)
+                                    // commits on the main line.
+                                    batch_ready = seen_commits + 64;
                                 }
                             }
-                            let found = find_tree_entry_cached(
+                            let found = find_tree_entry_with_leaf(
                                 &mut objects,
-                                &mut tree_components,
+                                &mut leaf_cache,
                                 next_tree,
-                                &source.path,
                                 hash,
                             )?;
                             if found.and_then(blameable_entry) != Some((kind, file.id)) {
@@ -2856,7 +3559,181 @@ impl Repository {
                     pending.push(rank, source, kind, file, claims);
                     continue;
                 }
+            } else if !options.reverse
+                && commit_graph.is_none()
+                && !range_boundary
+                && !new_link
+                && let Some(mut next_id) = first_parent_id
+            {
+                // Unindexed first-parent fast loop: stay off `Pending` (avoiding
+                // O(claims) scans per unchanged commit), avoid retaining passed
+                // linear commits in `revisions` when no sibling branches exist,
+                // and batch tree lookups + blob prefetches in parallel on Unix.
+                let mut cur_commit = source.commit;
+                let mut cur_tree = tree;
+                let mut cur_rev: Option<Revision> = None;
+                let mut stepped_count = 0usize;
+                #[cfg(unix)]
+                let mut ran_batch = false;
+                loop {
+                    if stepped_count > 0 && !excluded.is_empty() && excluded.contains(&cur_commit) {
+                        break;
+                    }
+                    #[cfg(unix)]
+                    let next_rev_opt = prefetched_revs.remove(&next_id);
+                    #[cfg(not(unix))]
+                    let next_rev_opt: Option<Revision> = None;
+                    let (next_tree, next_first, next_time, loaded_next_rev, was_cached) =
+                        if let Some(existing) = revisions.get(&next_id) {
+                            (
+                                existing.tree,
+                                existing.first_parent,
+                                existing.time,
+                                None,
+                                true,
+                            )
+                        } else if let Some(rev) = next_rev_opt {
+                            (rev.tree, rev.first_parent, rev.time, Some(rev), false)
+                        } else {
+                            let rev = read_commit(&mut objects, next_id, shallow)?;
+                            (rev.tree, rev.first_parent, rev.time, Some(rev), false)
+                        };
+                    if next_tree != cur_tree {
+                        #[cfg(unix)]
+                        if seen_commits >= batch_ready
+                            && excluded.is_empty()
+                            && !leaf_cache.contains_key(&next_tree)
+                        {
+                            let ran = batch_unindexed_first_parent(
+                                &mut objects,
+                                &mut tree_pool,
+                                &mut leaf_cache,
+                                &mut upcoming_blobs,
+                                &revisions,
+                                &mut prefetched_revs,
+                                next_tree,
+                                next_first,
+                                &source.path,
+                                shallow,
+                                pending.next_rank(),
+                                unindexed_batch,
+                                hash,
+                            )?;
+                            if ran {
+                                ran_batch = true;
+                                batch_ready = seen_commits + 1;
+                                feed_blob_prefetcher(
+                                    &objects,
+                                    &mut blob_prefetcher,
+                                    &mut upcoming_blobs,
+                                    &cached_files,
+                                    &mut prefetched_blobs,
+                                    file.id,
+                                    file.data.len(),
+                                );
+                            } else {
+                                batch_ready = seen_commits + 64;
+                            }
+                        }
+                        let found = find_tree_entry_with_leaf(
+                            &mut objects,
+                            &mut leaf_cache,
+                            next_tree,
+                            hash,
+                        )?;
+                        if found.and_then(blameable_entry) != Some((kind, file.id)) {
+                            // Keep the just-read parent revision so the general
+                            // path below does not re-read it from ODB.
+                            if let Some(rev) = loaded_next_rev {
+                                #[cfg(unix)]
+                                {
+                                    prefetched_revs.insert(next_id, rev);
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    if !revisions.contains_key(&next_id) {
+                                        seen_commits += 1;
+                                        if seen_commits > limits.max_commits {
+                                            return Err(store_corrupt(
+                                                "Blame history limit exceeded",
+                                            ));
+                                        }
+                                        revisions.insert(next_id, rev);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    // Commit `next_id` owns the entire file unchanged!
+                    if !was_cached {
+                        seen_commits += 1;
+                        if seen_commits > limits.max_commits {
+                            return Err(store_corrupt("Blame history limit exceeded"));
+                        }
+                    }
+                    link_count += 1;
+                    if link_count > limits.max_parent_links {
+                        return Err(store_corrupt("Blame parent link limit exceeded"));
+                    }
+                    if let Some(rev) = loaded_next_rev {
+                        if pending.order.is_empty() {
+                            cur_rev = Some(rev);
+                        } else {
+                            revisions.insert(next_id, rev);
+                            cur_rev = None;
+                        }
+                    } else {
+                        cur_rev = None;
+                    }
+                    cur_commit = next_id;
+                    cur_tree = next_tree;
+                    stepped_count += 1;
+                    let next_rank = (u64::MAX, next_time);
+                    if pending.next_rank().is_some_and(|rank| rank >= next_rank) {
+                        break;
+                    }
+                    let Some(following) = next_first else {
+                        break;
+                    };
+                    next_id = following;
+                }
+                #[cfg(unix)]
+                if ran_batch {
+                    if stepped_count >= unindexed_batch {
+                        unindexed_batch = (unindexed_batch * 2).min(4096);
+                    } else if stepped_count < unindexed_batch / 2 {
+                        unindexed_batch = (unindexed_batch / 2).max(128);
+                    }
+                }
+                if stepped_count > 0 {
+                    if let Some(rev) = cur_rev {
+                        revisions.entry(cur_commit).or_insert(rev);
+                    }
+                    let source = Source {
+                        commit: cur_commit,
+                        path: source.path,
+                    };
+                    let rank = rank_of(&revisions[&cur_commit]);
+                    pending.push(rank, source, kind, file, claims);
+                    continue;
+                }
             }
+            let parents = if options.reverse {
+                if let Some(index) = &indexed_children {
+                    let pos = index
+                        .graph
+                        .position(source.commit)
+                        .ok_or(Error::GraphCycle)?;
+                    index.children(pos).map(|p| index.graph.id(p)).collect()
+                } else {
+                    children.get(&source.commit).cloned().unwrap_or_default()
+                }
+            } else if range_boundary {
+                Vec::new()
+            } else {
+                revisions[&source.commit].parents_vec(options.first_parent)
+            };
             let mut parent_trees = Vec::new();
             // A parent that keeps the path decides before any rename search:
             // the first one with the same content takes every line.
@@ -2868,13 +3745,13 @@ impl Repository {
                 let previous = match revisions.entry(*parent) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let revision = load_revision(
-                            &mut objects,
-                            commit_graph,
-                            *parent,
-                            shallow,
-                            &mut byte_count,
-                        )?;
+                        #[cfg(unix)]
+                        let revision = match prefetched_revs.remove(parent) {
+                            Some(rev) => rev,
+                            None => load_revision(&mut objects, commit_graph, *parent, shallow)?,
+                        };
+                        #[cfg(not(unix))]
+                        let revision = load_revision(&mut objects, commit_graph, *parent, shallow)?;
                         let newly_seen = match revision.graph_pos {
                             Some(pos) => graph_seen.insert(pos),
                             None => true,
@@ -2882,7 +3759,7 @@ impl Repository {
                         if newly_seen {
                             seen_commits += 1;
                         }
-                        if seen_commits > limits.max_commits || byte_count > 512 * 1024 * 1024 {
+                        if seen_commits > limits.max_commits {
                             return Err(store_corrupt("Blame history limit exceeded"));
                         }
                         entry.insert(revision)
@@ -2898,13 +3775,12 @@ impl Repository {
                 let entry = if parent_tree == tree {
                     ParentEntry::SameKind(file.id)
                 } else {
-                    // The component cache already memoizes this exact lookup,
-                    // including misses, for each root and subtree.
-                    match find_tree_entry_cached(
+                    // The leaf + component caches already memoize this exact
+                    // lookup, including misses, for each root and subtree.
+                    match find_tree_entry_with_leaf(
                         &mut objects,
-                        &mut tree_components,
+                        &mut leaf_cache,
                         parent_tree,
-                        &source.path,
                         hash,
                     )? {
                         None | Some((TreeMode::Tree, _)) => ParentEntry::Absent,
@@ -2977,8 +3853,10 @@ impl Repository {
                     file.data.len(),
                 );
             }
+            let is_ignored = options.ignore_revs.contains(&source.commit);
+            let mut first_ops = None;
             let mut loaded = Vec::new();
-            for (rank, parent, id) in &candidates {
+            for (idx, (rank, parent, id)) in candidates.iter().enumerate() {
                 if claims.is_empty() {
                     break;
                 }
@@ -2993,7 +3871,11 @@ impl Repository {
                     *id,
                     Some(&file),
                 )?;
-                let passed = walk.pass(&previous, &file, &mut claims);
+                let (passed, ops) =
+                    walk.pass_impl(&previous, &file, &mut claims, is_ignored && idx == 0);
+                if idx == 0 {
+                    first_ops = ops;
+                }
                 loaded.push(Arc::clone(&previous));
                 pending.push(*rank, parent.clone(), kind, previous, passed);
             }
@@ -3034,11 +3916,11 @@ impl Repository {
                     }
                 }
             }
-            if options.ignore_revs.contains(&source.commit) && !claims.is_empty() {
+            if is_ignored && !claims.is_empty() {
                 if let (Some((rank, parent, _)), Some(previous)) =
                     (candidates.first(), loaded.first())
                 {
-                    let passed = walk.guess(previous, &file, &mut claims)?;
+                    let passed = walk.guess(previous, &file, &mut claims, first_ops.as_deref())?;
                     pending.push(*rank, parent.clone(), kind, Arc::clone(previous), passed);
                 }
                 for claim in &claims {
@@ -3051,7 +3933,7 @@ impl Repository {
                     Entry::Vacant(entry) => {
                         let commit_data = load_commit_data(
                             &mut objects,
-                            &mut revisions,
+                            &mut origin_commits,
                             source.commit,
                             &mut byte_count,
                         )?;
@@ -3096,30 +3978,254 @@ impl Repository {
 // Own each component once, including when caching absent entries.
 type TreeEntryCache = FxHashMap<Vec<u8>, IdMap<Option<(TreeMode, ObjectId)>>>;
 
-/// Persistent worker pool for parallel blame tree look-ahead batches.
-/// Keeping each worker's warm `InspectionObjects` across batches preserves
-/// packfile delta-base caches and avoids respawning OS threads on every batch.
+/// Bounded per-path `root_tree -> leaf entry` cache for O(1) lookups without
+/// repeating path splitting or component-map hashes on every commit.
+const MAX_LEAF_CACHE_ENTRIES: usize = 131_072;
+const MAX_COMPONENT_CACHE_ENTRIES: usize = 131_072;
+
+/// Flat per-depth component cache for the active path, stashing component maps
+/// by name across path switches (e.g. `-C -C` alternating between files in the
+/// same directory) so hot lookups avoid string hashing while preserving shared
+/// directory entries across paths.
+#[derive(Default)]
+struct PathTreeCache {
+    path: Option<Arc<[u8]>>,
+    components: Vec<Vec<u8>>,
+    levels: Vec<IdMap<Option<(TreeMode, ObjectId)>>>,
+    stashed: TreeEntryCache,
+    stashed_entries: usize,
+}
+
+impl PathTreeCache {
+    fn sync_path(&mut self, path: &Arc<[u8]>) {
+        if self.path.as_deref() == Some(path.as_ref()) {
+            return;
+        }
+        for (name, rows) in self.components.drain(..).zip(self.levels.drain(..)) {
+            if !rows.is_empty() {
+                if let Some(existing) = self.stashed.get_mut(&name) {
+                    let before = existing.len();
+                    existing.extend(rows);
+                    self.stashed_entries = self
+                        .stashed_entries
+                        .saturating_add(existing.len().saturating_sub(before));
+                } else {
+                    self.stashed_entries = self.stashed_entries.saturating_add(rows.len());
+                    self.stashed.insert(name, rows);
+                }
+            }
+        }
+        self.components
+            .extend(path.split(|&b| b == b'/').map(|c| c.to_vec()));
+        self.levels.reserve(self.components.len());
+        for name in &self.components {
+            let rows = self.stashed.remove(name).unwrap_or_default();
+            self.stashed_entries = self.stashed_entries.saturating_sub(rows.len());
+            self.levels.push(rows);
+        }
+        self.path = Some(Arc::clone(path));
+    }
+
+    fn trim(&mut self) {
+        let active: usize = self.levels.iter().map(HashMap::len).sum();
+        if active.saturating_add(self.stashed_entries) >= MAX_COMPONENT_CACHE_ENTRIES {
+            self.stashed.clear();
+            self.stashed_entries = 0;
+            if active >= MAX_COMPONENT_CACHE_ENTRIES {
+                for rows in &mut self.levels {
+                    rows.clear();
+                }
+            }
+        }
+    }
+}
+
+const MAX_LEAF_CACHE_PATHS: usize = 64;
+
+type LeafEntries = IdMap<Option<(TreeMode, ObjectId)>>;
+
+#[derive(Default)]
+struct LeafTreeCache {
+    paths: Vec<(Arc<[u8]>, LeafEntries)>,
+    active: usize,
+    total_entries: usize,
+    components: PathTreeCache,
+}
+
+impl LeafTreeCache {
+    fn sync_path(&mut self, path: &Arc<[u8]>) {
+        if self
+            .paths
+            .get(self.active)
+            .is_some_and(|(p, _)| p.as_ref() == path.as_ref())
+        {
+            return;
+        }
+        if let Some(pos) = self
+            .paths
+            .iter()
+            .position(|(p, _)| p.as_ref() == path.as_ref())
+        {
+            self.active = pos;
+        } else {
+            if self.paths.len() >= MAX_LEAF_CACHE_PATHS {
+                let (_, evicted) = self.paths.remove(0);
+                self.total_entries = self.total_entries.saturating_sub(evicted.len());
+            }
+            self.active = self.paths.len();
+            self.paths.push((Arc::clone(path), IdMap::default()));
+        }
+        self.components.sync_path(path);
+    }
+
+    #[cfg(unix)]
+    fn contains_key(&self, tree: &ObjectId) -> bool {
+        self.paths
+            .get(self.active)
+            .is_some_and(|(_, entries)| entries.contains_key(tree))
+    }
+
+    fn get(&self, tree: &ObjectId) -> Option<Option<(TreeMode, ObjectId)>> {
+        self.paths
+            .get(self.active)
+            .and_then(|(_, entries)| entries.get(tree).copied())
+    }
+
+    fn insert(&mut self, tree: ObjectId, entry: Option<(TreeMode, ObjectId)>) {
+        if self.total_entries >= MAX_LEAF_CACHE_ENTRIES
+            && self
+                .paths
+                .get(self.active)
+                .is_none_or(|(_, entries)| !entries.contains_key(&tree))
+        {
+            self.evict_for(1);
+        }
+        if let Some((_, entries)) = self.paths.get_mut(self.active)
+            && entries.insert(tree, entry).is_none()
+        {
+            self.total_entries += 1;
+        }
+    }
+
+    #[cfg(unix)]
+    fn prepare_for_batch(&mut self, incoming: usize) {
+        if self.total_entries.saturating_add(incoming) > MAX_LEAF_CACHE_ENTRIES {
+            self.evict_for(incoming);
+        }
+        if let Some((_, entries)) = self.paths.get_mut(self.active) {
+            entries.reserve(incoming);
+        }
+    }
+
+    fn evict_for(&mut self, incoming: usize) {
+        // Evict inactive path maps first before clearing the active path.
+        for (idx, (_, entries)) in self.paths.iter_mut().enumerate() {
+            if idx != self.active && !entries.is_empty() {
+                self.total_entries = self.total_entries.saturating_sub(entries.len());
+                entries.clear();
+                if self.total_entries.saturating_add(incoming) <= MAX_LEAF_CACHE_ENTRIES {
+                    return;
+                }
+            }
+        }
+        if let Some((_, entries)) = self.paths.get_mut(self.active) {
+            self.total_entries = self.total_entries.saturating_sub(entries.len());
+            entries.clear();
+        }
+    }
+}
+
+/// Persistent work-stealing worker pool for parallel blame tree look-ahead
+/// batches. Refreshes workers once whenever the main thread promotes a pack
+/// index or MIDX into resident memory so workers share the `Arc` tables with
+/// zero unpromoted `.idx` `pread64` syscalls.
 #[cfg(unix)]
 struct TreeBatchPool {
     workers: Vec<TreeBatchWorker>,
+    resident_bytes: usize,
 }
 
 #[cfg(unix)]
-struct TreeBatchJob {
+const TREE_WORK_CHUNK: usize = 64;
+
+#[cfg(unix)]
+struct TreeWorkQueue {
     trees: Vec<ObjectId>,
+    next: AtomicUsize,
     path: Arc<[u8]>,
     hash: crate::store::HashKind,
 }
 
 #[cfg(unix)]
+type TreeChunkResult = (
+    usize,
+    Vec<(ObjectId, Option<(TreeMode, ObjectId)>)>,
+    Vec<ObjectId>,
+);
+
+#[cfg(unix)]
 struct TreeBatchWorker {
-    req_tx: Option<mpsc::Sender<TreeBatchJob>>,
-    res_rx: mpsc::Receiver<(TreeEntryCache, Vec<ObjectId>)>,
+    req_tx: Option<mpsc::Sender<Arc<TreeWorkQueue>>>,
+    res_rx: mpsc::Receiver<Vec<TreeChunkResult>>,
     handle: Option<std::thread::JoinHandle<crate::store::HotpathCounters>>,
 }
 
 #[cfg(unix)]
+fn process_tree_queue(
+    objects: &mut InspectionObjects,
+    cache: &mut PathTreeCache,
+    queue: &TreeWorkQueue,
+) -> Vec<TreeChunkResult> {
+    cache.sync_path(&queue.path);
+    cache.trim();
+    let mut chunks = Vec::new();
+    let total = queue.trees.len();
+    loop {
+        let start = queue.next.fetch_add(TREE_WORK_CHUNK, Relaxed);
+        if start >= total {
+            break;
+        }
+        let end = (start + TREE_WORK_CHUNK).min(total);
+        let mut leaves = Vec::with_capacity(end - start);
+        let mut blobs = Vec::with_capacity((end - start).min(64));
+        for &tree in &queue.trees[start..end] {
+            match find_tree_entry_path_cached(objects, cache, tree, queue.hash) {
+                Ok(found) => {
+                    leaves.push((tree, found));
+                    if let Some(entry) = found
+                        && let Some((_, id)) = blameable_entry(entry)
+                        && blobs.last() != Some(&id)
+                    {
+                        blobs.push(id);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        chunks.push((start, leaves, blobs));
+    }
+    chunks
+}
+
+#[cfg(unix)]
 impl TreeBatchPool {
+    fn ensure_fresh<'a>(
+        pool: &'a mut Option<Self>,
+        objects: &mut InspectionObjects,
+    ) -> Option<&'a mut Self> {
+        let resident_bytes = crate::store::odb::odb_perf_counters().point_resident_bytes;
+        if pool
+            .as_ref()
+            .is_some_and(|p| p.resident_bytes != resident_bytes)
+        {
+            *pool = None;
+        }
+        if pool.is_none() {
+            *pool = Self::start(objects);
+        }
+        pool.as_mut()
+    }
+
     fn start(objects: &mut InspectionObjects) -> Option<Self> {
         let total = std::thread::available_parallelism().map_or(1, |n| n.get().min(BATCH_WORKERS));
         let worker_count = total.saturating_sub(1);
@@ -3127,6 +4233,7 @@ impl TreeBatchPool {
             return None;
         }
         objects.prepare_parallel_reads(16_384);
+        let resident_bytes = crate::store::odb::odb_perf_counters().point_resident_bytes;
         let io = crate::fsx::current_io_scope();
         let mut workers = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
@@ -3135,36 +4242,17 @@ impl TreeBatchPool {
             };
             reader.expect_long_walk();
             reader.set_delta_cache_limit(16 * 1024 * 1024);
-            let (req_tx, req_rx) = mpsc::channel::<TreeBatchJob>();
-            let (res_tx, res_rx) = mpsc::channel::<(TreeEntryCache, Vec<ObjectId>)>();
+            let (req_tx, req_rx) = mpsc::channel::<Arc<TreeWorkQueue>>();
+            let (res_tx, res_rx) = mpsc::channel::<Vec<TreeChunkResult>>();
             let io = io.clone();
             let Ok(handle) = std::thread::Builder::new()
                 .name("rgit-blame-tree".into())
                 .spawn(move || {
                     let _guard = crate::fsx::enter_io_scope(io);
-                    while let Ok(job) = req_rx.recv() {
-                        let mut entries = TreeEntryCache::default();
-                        let mut blobs = Vec::with_capacity(job.trees.len());
-                        for &tree in &job.trees {
-                            match find_tree_entry_cached(
-                                &mut reader,
-                                &mut entries,
-                                tree,
-                                &job.path,
-                                job.hash,
-                            ) {
-                                Ok(Some(found)) => {
-                                    if let Some((_, id)) = blameable_entry(found)
-                                        && blobs.last() != Some(&id)
-                                    {
-                                        blobs.push(id);
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(_) => break,
-                            }
-                        }
-                        if res_tx.send((entries, blobs)).is_err() {
+                    let mut path_cache = PathTreeCache::default();
+                    while let Ok(queue) = req_rx.recv() {
+                        let chunks = process_tree_queue(&mut reader, &mut path_cache, &queue);
+                        if res_tx.send(chunks).is_err() {
                             break;
                         }
                     }
@@ -3182,7 +4270,63 @@ impl TreeBatchPool {
         if workers.is_empty() {
             return None;
         }
-        Some(Self { workers })
+        Some(Self {
+            workers,
+            resident_bytes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_batch_with_hook(
+        &mut self,
+        objects: &mut InspectionObjects,
+        leaf_cache: &mut LeafTreeCache,
+        upcoming_blobs: &mut VecDeque<ObjectId>,
+        trees: Vec<ObjectId>,
+        path: &Arc<[u8]>,
+        hash: crate::store::HashKind,
+        while_workers_run: impl FnOnce(&mut InspectionObjects, &AtomicUsize, usize),
+    ) -> Result<bool, Error> {
+        let total = trees.len();
+        let queue = Arc::new(TreeWorkQueue {
+            trees,
+            next: AtomicUsize::new(0),
+            path: Arc::clone(path),
+            hash,
+        });
+        let mut dispatched = 0usize;
+        for worker in &self.workers {
+            if let Some(tx) = &worker.req_tx
+                && tx.send(Arc::clone(&queue)).is_ok()
+            {
+                dispatched += 1;
+            }
+        }
+        if dispatched == 0 {
+            return Ok(false);
+        }
+        while_workers_run(objects, &queue.next, total);
+        let mut all_chunks = process_tree_queue(objects, &mut leaf_cache.components, &queue);
+        for worker in self.workers.iter().take(dispatched) {
+            let chunks = worker
+                .res_rx
+                .recv()
+                .map_err(|_| store_corrupt("blame tree worker failed"))?;
+            all_chunks.extend(chunks);
+        }
+        all_chunks.sort_unstable_by_key(|(start, _, _)| *start);
+        leaf_cache.prepare_for_batch(total);
+        for (_, leaves, blobs) in all_chunks {
+            for (tree, found) in leaves {
+                leaf_cache.insert(tree, found);
+            }
+            for id in blobs {
+                if upcoming_blobs.back() != Some(&id) {
+                    upcoming_blobs.push_back(id);
+                }
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -3210,26 +4354,23 @@ impl Drop for TreeBatchPool {
 
 // After a sustained walk, look ahead at most one batch along first parents.
 // A root or a negative Bloom filter ends the run. Workers only populate the
-// ordinary tree component cache. The serial walk still owns attribution,
-// limits and error ordering, retrying any uncached lookup in history order.
-// A nested path resolves one component per level. Each worker memoizes the
-// subtrees its own run shares, so only chunk boundaries repeat a read.
+// bounded leaf tree cache. The serial walk still owns attribution, limits and
+// error ordering, retrying any uncached lookup in history order.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn batch_tree_entries(
     objects: &mut InspectionObjects,
     pool: &mut Option<TreeBatchPool>,
-    cache: &mut TreeEntryCache,
+    leaf_cache: &mut LeafTreeCache,
     upcoming_blobs: &mut VecDeque<ObjectId>,
     graph: &WalkGraph,
     mut pos: u32,
     step: impl Fn(u32) -> Option<(u32, bool)>,
-    path: &[u8],
+    path: &Arc<[u8]>,
     filtered: bool,
     batch: usize,
     hash: crate::store::HashKind,
 ) -> Result<bool, Error> {
-    let root = path.split(|&b| b == b'/').next().unwrap_or(path);
     let mut trees = Vec::new();
     let max_steps = batch.saturating_mul(64);
     let mut steps = 0usize;
@@ -3243,8 +4384,7 @@ fn batch_tree_entries(
             continue;
         }
         let tree: ObjectId = graph.tree(parent)?.into();
-        // A root tree whose first component is known was already walked.
-        if cache.get(root).is_some_and(|rows| rows.contains_key(&tree)) {
+        if leaf_cache.contains_key(&tree) {
             break;
         }
         trees.push(tree);
@@ -3253,71 +4393,149 @@ fn batch_tree_entries(
     if trees.len() < 64 {
         return Ok(false);
     }
-    if pool.is_none() {
-        *pool = TreeBatchPool::start(objects);
-    }
-    let Some(pool) = pool.as_mut() else {
+    let Some(pool) = TreeBatchPool::ensure_fresh(pool, objects) else {
         return Ok(false);
     };
-    let lanes = (pool.workers.len() + 1).min(trees.len());
-    let chunk_len = trees.len().div_ceil(lanes);
-    let mut chunks = trees.chunks(chunk_len);
-    let first = chunks.next().unwrap_or_default();
-    let path_arc: Arc<[u8]> = Arc::from(path);
-    let mut dispatched = 0usize;
-    for (worker, chunk) in pool.workers.iter().zip(chunks) {
-        if let Some(tx) = &worker.req_tx
-            && tx
-                .send(TreeBatchJob {
-                    trees: chunk.to_vec(),
-                    path: Arc::clone(&path_arc),
-                    hash,
-                })
-                .is_ok()
-        {
-            dispatched += 1;
+    pool.run_batch_with_hook(
+        objects,
+        leaf_cache,
+        upcoming_blobs,
+        trees,
+        path,
+        hash,
+        |_, _, _| {},
+    )
+}
+
+/// Look ahead along unindexed first-parent commits, stashing compact parsed
+/// revisions in `prefetched_revs` and resolving their root trees in parallel
+/// via `TreeBatchPool` while overlapping the next batch's commit reads on the
+/// main thread. Stops cleanly on any read/parse error so the serial walk
+/// preserves exact error ordering and history limits.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn batch_unindexed_first_parent(
+    objects: &mut InspectionObjects,
+    pool: &mut Option<TreeBatchPool>,
+    leaf_cache: &mut LeafTreeCache,
+    upcoming_blobs: &mut VecDeque<ObjectId>,
+    revisions: &IdMap<Revision>,
+    prefetched_revs: &mut IdMap<Revision>,
+    first_tree: ObjectId,
+    mut next_commit: Option<ObjectId>,
+    path: &Arc<[u8]>,
+    shallow: &HashSet<ObjectId>,
+    pending_rank: Option<Rank>,
+    batch: usize,
+    hash: crate::store::HashKind,
+) -> Result<bool, Error> {
+    const MAX_PREFETCHED_REVS: usize = 8192;
+    const MAX_PREFETCHED_EXTRA_PARENTS: usize = 16_384;
+    let mut prefetched_extra_parents: usize = prefetched_revs
+        .values()
+        .map(|r| r.extra_parents.as_deref().map_or(0, <[ObjectId]>::len))
+        .sum();
+    let mut trees = Vec::with_capacity(batch.min(4096));
+    trees.push(first_tree);
+    let mut prev_tree = first_tree;
+    let mut steps = 0usize;
+    let max_steps = batch.saturating_mul(2);
+    while trees.len() < batch
+        && steps < max_steps
+        && prefetched_revs.len() < MAX_PREFETCHED_REVS
+        && prefetched_extra_parents < MAX_PREFETCHED_EXTRA_PARENTS
+    {
+        let Some(cid) = next_commit else {
+            break;
+        };
+        steps += 1;
+        let (ctree, cfirst, ctime) = if let Some(rev) = revisions.get(&cid) {
+            (rev.tree, rev.first_parent, rev.time)
+        } else if let Some(rev) = prefetched_revs.get(&cid) {
+            (rev.tree, rev.first_parent, rev.time)
+        } else {
+            let Ok(rev) = read_commit(objects, cid, shallow) else {
+                break;
+            };
+            let meta = (rev.tree, rev.first_parent, rev.time);
+            let extra = rev.extra_parents.as_deref().map_or(0, <[ObjectId]>::len);
+            if prefetched_extra_parents.saturating_add(extra) <= MAX_PREFETCHED_EXTRA_PARENTS {
+                prefetched_extra_parents += extra;
+                prefetched_revs.insert(cid, rev);
+            } else {
+                break;
+            }
+            meta
+        };
+        if ctree != prev_tree {
+            if leaf_cache.contains_key(&ctree) {
+                break;
+            }
+            trees.push(ctree);
+            prev_tree = ctree;
         }
+        if pending_rank.is_some_and(|rank| rank >= (u64::MAX, ctime)) {
+            next_commit = None;
+            break;
+        }
+        next_commit = cfirst;
     }
-    let mut first_blobs = Vec::with_capacity(first.len());
-    if dispatched > 0 {
-        for &tree in first {
-            match find_tree_entry_cached(objects, cache, tree, path, hash) {
-                Ok(Some(found)) => {
-                    if let Some((_, id)) = blameable_entry(found)
-                        && first_blobs.last() != Some(&id)
-                    {
-                        first_blobs.push(id);
-                    }
+    if trees.len() < 32 {
+        return Ok(false);
+    }
+    let Some(pool) = TreeBatchPool::ensure_fresh(pool, objects) else {
+        return Ok(false);
+    };
+    pool.run_batch_with_hook(
+        objects,
+        leaf_cache,
+        upcoming_blobs,
+        trees,
+        path,
+        hash,
+        |objects, next_idx, total| {
+            // Overlap reading the next batch's commits with worker tree
+            // resolution so neither commit reading nor tree resolution
+            // stalls the other core.
+            let mut lookahead = 0usize;
+            while lookahead < batch
+                && prefetched_revs.len() < MAX_PREFETCHED_REVS
+                && prefetched_extra_parents < MAX_PREFETCHED_EXTRA_PARENTS
+            {
+                if lookahead & 31 == 0 && next_idx.load(Relaxed) >= total {
+                    break;
                 }
-                Ok(None) => {}
-                Err(_) => break,
+                let Some(cid) = next_commit else {
+                    break;
+                };
+                lookahead += 1;
+                let (cfirst, ctime) = if let Some(rev) = revisions.get(&cid) {
+                    (rev.first_parent, rev.time)
+                } else if let Some(rev) = prefetched_revs.get(&cid) {
+                    (rev.first_parent, rev.time)
+                } else {
+                    let Ok(rev) = read_commit(objects, cid, shallow) else {
+                        break;
+                    };
+                    let meta = (rev.first_parent, rev.time);
+                    let extra = rev.extra_parents.as_deref().map_or(0, <[ObjectId]>::len);
+                    if prefetched_extra_parents.saturating_add(extra)
+                        <= MAX_PREFETCHED_EXTRA_PARENTS
+                    {
+                        prefetched_extra_parents += extra;
+                        prefetched_revs.insert(cid, rev);
+                    } else {
+                        break;
+                    }
+                    meta
+                };
+                if pending_rank.is_some_and(|rank| rank >= (u64::MAX, ctime)) {
+                    break;
+                }
+                next_commit = cfirst;
             }
-        }
-    }
-    for id in first_blobs {
-        if upcoming_blobs.back() != Some(&id) {
-            upcoming_blobs.push_back(id);
-        }
-    }
-    for worker in pool.workers.iter().take(dispatched) {
-        let (entries, blobs) = worker
-            .res_rx
-            .recv()
-            .map_err(|_| store_corrupt("blame tree worker failed"))?;
-        for (name, rows) in entries {
-            let dest = cache.entry(name).or_default();
-            dest.reserve(rows.len());
-            for (tree, found) in rows {
-                dest.entry(tree).or_insert(found);
-            }
-        }
-        for id in blobs {
-            if upcoming_blobs.back() != Some(&id) {
-                upcoming_blobs.push_back(id);
-            }
-        }
-    }
-    Ok(dispatched > 0)
+        },
+    )
 }
 
 /// Bounded FIFO map of prefetched raw blob payloads. Guarantees resident
@@ -3373,6 +4591,7 @@ struct BlobPrefetcher {
     res_rx: Option<mpsc::Receiver<(ObjectId, Option<Vec<u8>>)>>,
     in_flight: FxHashMap<ObjectId, ()>,
     max_in_flight: usize,
+    resident_bytes: usize,
     handle: Option<std::thread::JoinHandle<crate::store::HotpathCounters>>,
 }
 
@@ -3382,6 +4601,7 @@ impl BlobPrefetcher {
         let mut reader = objects.history_reader()?;
         reader.expect_long_walk();
         reader.set_delta_cache_limit(16 * 1024 * 1024);
+        let resident_bytes = crate::store::odb::odb_perf_counters().point_resident_bytes;
         let capacity = (MAX_PREFETCH_BYTES / approx_blob_len.max(4096)).clamp(16, 256);
         let (req_tx, req_rx) = mpsc::channel::<ObjectId>();
         let (res_tx, res_rx) = mpsc::sync_channel::<(ObjectId, Option<Vec<u8>>)>(capacity);
@@ -3407,6 +4627,7 @@ impl BlobPrefetcher {
             res_rx: Some(res_rx),
             in_flight: FxHashMap::default(),
             max_in_flight: capacity,
+            resident_bytes,
             handle: Some(handle),
         })
     }
@@ -3488,6 +4709,13 @@ fn feed_blob_prefetcher(
     current_id: ObjectId,
     approx_blob_len: usize,
 ) {
+    let resident_bytes = crate::store::odb::odb_perf_counters().point_resident_bytes;
+    if let Some(worker) = prefetcher.as_mut()
+        && worker.resident_bytes != resident_bytes
+    {
+        worker.drain_ready(prefetched);
+        *prefetcher = None;
+    }
     if prefetcher.is_none() {
         if upcoming_blobs.len() < 4 {
             return;
@@ -3511,6 +4739,59 @@ fn feed_blob_prefetcher(
         }
         worker.enqueue(id);
     }
+}
+
+fn find_tree_entry_with_leaf(
+    objects: &mut InspectionObjects,
+    leaf_cache: &mut LeafTreeCache,
+    tree: ObjectId,
+    hash: crate::store::HashKind,
+) -> Result<Option<(TreeMode, ObjectId)>, Error> {
+    if let Some(cached) = leaf_cache.get(&tree) {
+        return Ok(cached);
+    }
+    leaf_cache.components.trim();
+    let found = find_tree_entry_path_cached(objects, &mut leaf_cache.components, tree, hash)?;
+    leaf_cache.insert(tree, found);
+    Ok(found)
+}
+
+fn find_tree_entry_path_cached(
+    objects: &mut InspectionObjects,
+    cache: &mut PathTreeCache,
+    mut tree: ObjectId,
+    hash: crate::store::HashKind,
+) -> Result<Option<(TreeMode, ObjectId)>, Error> {
+    let last = cache.components.len().saturating_sub(1);
+    for (depth, name) in cache.components.iter().enumerate() {
+        let rows = &mut cache.levels[depth];
+        let found = if let Some(cached) = rows.get(&tree) {
+            *cached
+        } else {
+            let (actual, data) = objects.read(tree)?;
+            if actual != ObjectKind::Tree {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Tree,
+                    actual,
+                });
+            }
+            crate::store::bump_blame_tree_scans();
+            let entry = scan_tree_entry(&data, hash, name)?;
+            rows.insert(tree, entry);
+            entry
+        };
+        let Some((mode, id)) = found else {
+            return Ok(None);
+        };
+        if depth == last {
+            return Ok(Some((mode, id)));
+        }
+        if mode != TreeMode::Tree {
+            return Ok(None);
+        }
+        tree = id;
+    }
+    Ok(None)
 }
 
 fn find_tree_entry_cached(
@@ -3563,13 +4844,19 @@ fn scan_tree_entry(
     target: &[u8],
 ) -> Result<Option<(TreeMode, ObjectId)>, Error> {
     let width = hash.byte_len();
+    let target_first = target.first().copied();
     let mut rest = data;
     while !rest.is_empty() {
         let space = rest
             .iter()
             .position(|&b| b == b' ')
             .ok_or(rgit_kernel::KernelError::InvalidTreeMode)?;
-        let mode = read_tree_mode(&rest[..space])?;
+        let mode_raw = &rest[..space];
+        let is_dir = match mode_raw {
+            b"100644" | b"100755" | b"120000" | b"160000" => false,
+            b"40000" => true,
+            _ => read_tree_mode(mode_raw)? == TreeMode::Tree,
+        };
         let after_space = &rest[space + 1..];
         let nul = after_space
             .iter()
@@ -3581,11 +4868,21 @@ fn scan_tree_entry(
         let Some(oid_bytes) = after_space.get(oid_start..oid_end) else {
             return Err(rgit_kernel::KernelError::Truncated.into());
         };
+        if let (Some(&a0), Some(b0)) = (name.first(), target_first) {
+            if a0 < b0 {
+                rest = &after_space[oid_end..];
+                continue;
+            }
+            if a0 > b0 {
+                return Ok(None);
+            }
+        }
         if name == target {
+            let mode = read_tree_mode(mode_raw)?;
             let oid = rgit_kernel::oid::Oid::from_bytes(hash, oid_bytes)?;
             return Ok(Some((mode, oid.into())));
         }
-        if cmp_tree_key(name, mode == TreeMode::Tree, target, true) == std::cmp::Ordering::Greater {
+        if cmp_tree_key(name, is_dir, target, true) == std::cmp::Ordering::Greater {
             return Ok(None);
         }
         rest = &after_space[oid_end..];
@@ -3764,17 +5061,17 @@ fn collect_changed_parent_files(
 }
 
 fn graph_revision(graph: &WalkGraph, pos: u32) -> Result<Revision, Error> {
-    Ok(Revision {
-        tree: graph.tree(pos)?.into(),
-        parents: graph
-            .parents(pos)
-            .iter()
-            .map(|&p| graph.id(p).into())
-            .collect(),
-        time: graph.time(pos),
-        graph_pos: Some(pos),
-        data: None,
-    })
+    let parents = graph
+        .parents(pos)
+        .iter()
+        .map(|&p| graph.id(p).into())
+        .collect();
+    Ok(Revision::from_parents(
+        graph.tree(pos)?.into(),
+        parents,
+        graph.time(pos),
+        Some(pos),
+    ))
 }
 
 fn load_revision(
@@ -3782,27 +5079,22 @@ fn load_revision(
     commit_graph: Option<&WalkGraph>,
     id: ObjectId,
     shallow: &HashSet<ObjectId>,
-    byte_count: &mut usize,
 ) -> Result<Revision, Error> {
     if let Some(graph) = commit_graph
         && let Some(pos) = graph.position(id.oid())
     {
         return graph_revision(graph, pos);
     }
-    let rev = read_commit(objects, id, shallow)?;
-    *byte_count = byte_count.saturating_add(rev.data.as_ref().map_or(0, Vec::len));
-    Ok(rev)
+    read_commit(objects, id, shallow)
 }
 
 fn load_commit_data(
     objects: &mut InspectionObjects,
-    revisions: &mut IdMap<Revision>,
+    origin_commits: &mut IdMap<Vec<u8>>,
     id: ObjectId,
     byte_count: &mut usize,
 ) -> Result<Vec<u8>, Error> {
-    if let Some(rev) = revisions.get(&id)
-        && let Some(data) = &rev.data
-    {
+    if let Some(data) = origin_commits.get(&id) {
         return Ok(data.clone());
     }
     let (actual, data) = objects.read(id)?;
@@ -3816,30 +5108,122 @@ fn load_commit_data(
     if *byte_count > 512 * 1024 * 1024 {
         return Err(store_corrupt("Blame history limit exceeded"));
     }
-    if let Some(rev) = revisions.get_mut(&id) {
-        rev.data = Some(data.clone());
-    }
+    origin_commits.insert(id, data.clone());
     Ok(data)
+}
+
+/// Fast zero-allocation commit header parser extracting `tree`, `parents`, and
+/// `committer.seconds` without retaining the commit body or parsing author
+/// details. Falls back to `Commit::parse` for any unusual or malformed header
+/// so error reporting and edge-case parsing remain 100% identical.
+fn parse_commit_revision_fast(
+    id: ObjectId,
+    data: &[u8],
+    shallow: &HashSet<ObjectId>,
+) -> Option<Revision> {
+    let hash = id.kind();
+    let hex_len = hash.byte_len() * 2;
+    let mut rest = data;
+    let tree_line = rest.strip_prefix(b"tree ")?;
+    if tree_line.len() <= hex_len || tree_line[hex_len] != b'\n' {
+        return None;
+    }
+    let tree = ObjectId::from_hex(&tree_line[..hex_len]).ok()?;
+    if tree.kind() != hash {
+        return None;
+    }
+    rest = &tree_line[hex_len + 1..];
+    let is_shallow = shallow.contains(&id);
+    let mut first_parent = None;
+    let mut extra_parents: Option<Vec<ObjectId>> = None;
+    while let Some(after) = rest.strip_prefix(b"parent ") {
+        if after.len() <= hex_len || after[hex_len] != b'\n' {
+            return None;
+        }
+        let parent = ObjectId::from_hex(&after[..hex_len]).ok()?;
+        if parent.kind() != hash {
+            return None;
+        }
+        if !is_shallow {
+            if first_parent.is_none() {
+                first_parent = Some(parent);
+            } else {
+                extra_parents.get_or_insert_with(Vec::new).push(parent);
+            }
+        }
+        rest = &after[hex_len + 1..];
+    }
+    // Validate `author ` line contains `<...>` and an ASCII timestamp.
+    let author_after = rest.strip_prefix(b"author ")?;
+    let author_nl = author_after.iter().position(|&b| b == b'\n')?;
+    let author_line = &author_after[..author_nl];
+    let a_open = author_line.iter().position(|&b| b == b'<')?;
+    let a_close = author_line.iter().position(|&b| b == b'>')?;
+    if a_close <= a_open {
+        return None;
+    }
+    let a_date = author_line[a_close + 1..].strip_prefix(b" ")?;
+    let a_sp = a_date.iter().position(|&b| b == b' ')?;
+    if a_sp == 0 || !a_date[..a_sp].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let _author_time = std::str::from_utf8(&a_date[..a_sp])
+        .ok()?
+        .parse::<i64>()
+        .ok()?;
+    rest = &author_after[author_nl + 1..];
+    // Parse `committer ` timestamp.
+    let committer_after = rest.strip_prefix(b"committer ")?;
+    let committer_nl = committer_after.iter().position(|&b| b == b'\n')?;
+    let committer_line = &committer_after[..committer_nl];
+    let c_open = committer_line.iter().position(|&b| b == b'<')?;
+    let c_close = committer_line.iter().position(|&b| b == b'>')?;
+    if c_close <= c_open {
+        return None;
+    }
+    let c_date = committer_line[c_close + 1..].strip_prefix(b" ")?;
+    let c_sp = c_date.iter().position(|&b| b == b' ')?;
+    if c_sp == 0 || !c_date[..c_sp].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let time = std::str::from_utf8(&c_date[..c_sp])
+        .ok()?
+        .parse::<i64>()
+        .ok()?;
+    // Confirm the commit has a header/message separator (`\n\n`).
+    let tail = &committer_after[committer_nl..];
+    if !tail.starts_with(b"\n\n") && !tail.windows(2).any(|w| w == b"\n\n") {
+        return None;
+    }
+    Some(Revision {
+        tree,
+        first_parent,
+        extra_parents: extra_parents.map(Vec::into_boxed_slice),
+        time,
+        graph_pos: None,
+    })
 }
 
 fn parse_commit_revision(
     id: ObjectId,
-    data: Vec<u8>,
+    data: &[u8],
     shallow: &HashSet<ObjectId>,
 ) -> Result<Revision, Error> {
-    let commit = Commit::parse(&data, id.kind())?;
+    if let Some(rev) = parse_commit_revision_fast(id, data, shallow) {
+        return Ok(rev);
+    }
+    let commit = Commit::parse(data, id.kind())?;
     let parents = if shallow.contains(&id) {
         Vec::new()
     } else {
         commit.parents
     };
-    Ok(Revision {
-        tree: commit.tree,
+    Ok(Revision::from_parents(
+        commit.tree,
         parents,
-        time: commit.committer.seconds,
-        graph_pos: None,
-        data: Some(data),
-    })
+        commit.committer.seconds,
+        None,
+    ))
 }
 
 fn read_commit(
@@ -3854,7 +5238,7 @@ fn read_commit(
             actual,
         });
     }
-    parse_commit_revision(id, data, shallow)
+    parse_commit_revision(id, &data, shallow)
 }
 
 fn file_kind(mode: TreeMode) -> Option<FileKind> {
@@ -4062,6 +5446,7 @@ fn fixed_tail_bytes(old_data: &[u8], new: &File, lines: Range<usize>) -> usize {
 }
 
 /// The line of `old` that each line of `new` came from.
+#[cfg(test)]
 fn line_matches(
     old: &File,
     new: &File,

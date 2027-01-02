@@ -561,13 +561,43 @@ impl Repository {
             } else {
                 crate::fsmonitor::precise(self, &git, index.fsmonitor())
             };
-            let build_worktree = || -> Result<WorktreeRead<'_>, Error> {
+            let build_worktree = |dirty_hint: Option<&[usize]>| -> Result<WorktreeRead<'_>, Error> {
                 let indexed_attrs: Vec<IndexEntry> = if collect_attrs_eager {
                     index_attr_pos
                         .iter()
                         .filter_map(|&pos| index.get(pos))
                         .map(|entry| entry.to_index_entry())
                         .collect()
+                } else if let Some(dirty_positions) = dirty_hint
+                    && dirty_positions.len() < index.len() / 4
+                {
+                    let mut checked_dirs = std::collections::HashSet::<&[u8]>::new();
+                    let mut attr_buf = Vec::new();
+                    let mut out = Vec::new();
+                    let mut push_attr = |attr_path: &[u8]| {
+                        let mut pos = index.lower_bound(attr_path);
+                        while let Some(entry) = index.get(pos) {
+                            if entry.path != attr_path {
+                                break;
+                            }
+                            out.push(entry.to_index_entry());
+                            pos += 1;
+                        }
+                    };
+                    push_attr(b".gitattributes");
+                    for &pos in dirty_positions {
+                        let path = index.path(pos);
+                        for (idx, &byte) in path.iter().enumerate() {
+                            if byte == b'/' && checked_dirs.insert(&path[..idx]) {
+                                attr_buf.clear();
+                                attr_buf.extend_from_slice(&path[..idx]);
+                                attr_buf.extend_from_slice(b"/.gitattributes");
+                                push_attr(&attr_buf);
+                            }
+                        }
+                    }
+                    out.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+                    out
                 } else {
                     (0..index.len())
                         .filter(|&pos| {
@@ -610,7 +640,7 @@ impl Repository {
                 }
                 (BTreeSet::new(), BTreeSet::new())
             } else {
-                let worktree = worktree.insert(build_worktree()?);
+                let worktree = worktree.insert(build_worktree(None)?);
                 // The untracked cache records unfiltered collapsed directories,
                 // so a pathspec always walks.
                 let cached = if untracked_cache {
@@ -787,7 +817,14 @@ impl Repository {
             } else {
                 let worktree = match &mut worktree {
                     Some(wt_reader) => wt_reader,
-                    None => worktree.insert(build_worktree()?),
+                    None => {
+                        #[cfg(not(target_os = "macos"))]
+                        let dirty_hint = (monitor.is_none() && checks.covers_all_entries())
+                            .then(|| checks.dirty_positions());
+                        #[cfg(target_os = "macos")]
+                        let dirty_hint: Option<Vec<usize>> = None;
+                        worktree.insert(build_worktree(dirty_hint.as_deref())?)
+                    }
                 };
                 for position in 0..index.len() {
                     // Most rows of a monitored worktree need no more than this.
@@ -995,7 +1032,7 @@ impl Repository {
                 if let Some(entry) = stages.iter().flatten().next() {
                     let wt_reader = match &mut worktree {
                         Some(wt_reader) => wt_reader,
-                        None => worktree.insert(build_worktree()?),
+                        None => worktree.insert(build_worktree(None)?),
                     };
                     mode = wt_reader.version(entry)?.map_or(0, |version| version.mode);
                 }
@@ -1922,7 +1959,7 @@ fn walk_visible<'a>(
                 }
                 attributes = local.bytes(b".gitattributes").map(<[u8]>::to_vec);
             }
-            if status {
+            if status && (ignore.is_some() || attributes.is_some()) {
                 batch.metadata.push(Metadata {
                     idx,
                     ignore,
@@ -1990,21 +2027,87 @@ fn walk_visible<'a>(
             let scan = scan_listing(&held, &path, listing)?;
             admit(scan, &path, Some(idx), &rules, base, batch, jobs)
         };
-    let lanes = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(index.len().div_ceil(512).clamp(2, 8));
-    // Split unusually heavy roots (e.g. drivers/) before freezing the
-    // frontier. Bound retained handles even for a very deep single branch.
-    if lanes > 1 {
-        for _ in 0..16 {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let base_lanes = cpus.min(index.len().div_ceil(512).clamp(2, 8));
+    // Split unusually heavy roots (e.g. drivers/ or manifests/) before
+    // freezing the frontier, and time those initial directory visits on Linux
+    // large indexes so cold/evicted disk I/O scales up to 20 I/O workers while
+    // warm RAM-cached trees stay at `base_lanes` without oversubscription.
+    let probe_start = std::time::Instant::now();
+    let mut probed_dirs = 0usize;
+    if base_lanes > 1 {
+        let expand_limit = base_lanes.max(8);
+        let weight_cap = index.len().div_ceil(base_lanes * 2).max(256);
+        for _ in 0..expand_limit {
             let Some((i, largest)) = jobs.iter().enumerate().max_by_key(|(_, j)| j.weight) else {
                 break;
             };
-            if largest.weight <= index.len().div_ceil(lanes).max(256) && jobs.len() != 1 {
+            if largest.weight <= weight_cap && (jobs.len() >= base_lanes || largest.weight <= 256) {
                 break;
             }
             visit(jobs.swap_remove(i), 0, &mut prefix, &mut jobs)?;
+            probed_dirs += 1;
         }
+    }
+    #[cfg(target_os = "linux")]
+    let lanes = if index.len() >= 8192 {
+        // Probe until we have actually touched tracked files (not just empty
+        // intermediate fanout dirs like `aa/` in crates.io-index) or visited
+        // 6 directories, so cold-dentry `lstat` latency is accurately detected.
+        let probe_seen_start = seen.load(Ordering::Relaxed);
+        while probed_dirs < 2
+            || (probed_dirs < 6
+                && seen
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(probe_seen_start)
+                    < 64)
+        {
+            let Some(job) = (if probed_dirs == 0 {
+                let i = jobs
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, j)| j.weight)
+                    .map_or(0, |(i, _)| i);
+                (!jobs.is_empty()).then(|| jobs.swap_remove(i))
+            } else {
+                // Pop the most recently pushed child to descend straight to a leaf.
+                jobs.pop()
+            }) else {
+                break;
+            };
+            visit(job, 0, &mut prefix, &mut jobs)?;
+            probed_dirs += 1;
+        }
+        let elapsed = probe_start.elapsed();
+        let cold_threshold = std::time::Duration::from_micros(probed_dirs as u64 * 250)
+            .max(std::time::Duration::from_micros(800));
+        if probed_dirs > 0 && elapsed >= cold_threshold {
+            let io_lanes = (index.len() / 4096).clamp(base_lanes, 20);
+            let weight_cap = index.len().div_ceil(io_lanes * 2).max(256);
+            for _ in 0..io_lanes {
+                let Some((i, largest)) = jobs.iter().enumerate().max_by_key(|(_, j)| j.weight)
+                else {
+                    break;
+                };
+                if largest.weight <= weight_cap && (jobs.len() >= io_lanes || largest.weight <= 256)
+                {
+                    break;
+                }
+                visit(jobs.swap_remove(i), 0, &mut prefix, &mut jobs)?;
+            }
+            io_lanes
+        } else {
+            base_lanes
+        }
+    } else {
+        base_lanes
+    };
+    #[cfg(not(target_os = "linux"))]
+    let lanes = {
+        let _ = (probe_start, probed_dirs);
+        base_lanes
+    };
+    if lanes > 1 {
         jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.weight));
     }
     let base = prefix.entries.len();
@@ -2016,6 +2119,63 @@ fn walk_visible<'a>(
             stack.push(job.clone());
             while let Some(job) = stack.pop() {
                 visit(job, base, &mut batch, &mut stack)?;
+            }
+        }
+        // Prune empty tracked directories that have no observable children
+        // (untracked files, symlinks, nested repos, or metadata files) so
+        // huge clean trees do not retain hundreds of thousands of dead
+        // `WalkEntry` rows in RAM.
+        if !batch.entries.is_empty() {
+            let len = batch.entries.len();
+            let mut keep = vec![false; len];
+            for (i, entry) in batch.entries.iter().enumerate() {
+                if entry.kind != Kind::Dir {
+                    keep[i] = true;
+                }
+            }
+            for &idx in &batch.nested {
+                if idx >= base {
+                    keep[idx - base] = true;
+                }
+            }
+            for meta in &batch.metadata {
+                if meta.idx >= base {
+                    keep[meta.idx - base] = true;
+                }
+            }
+            for i in (0..len).rev() {
+                if keep[i]
+                    && let Some(parent) = batch.entries[i].parent
+                    && parent >= base
+                {
+                    keep[parent - base] = true;
+                }
+            }
+            if keep.iter().any(|&k| !k) {
+                let mut map = vec![usize::MAX; len];
+                let mut compacted = Vec::new();
+                for (i, mut entry) in batch.entries.into_iter().enumerate() {
+                    if !keep[i] {
+                        continue;
+                    }
+                    let new_idx = compacted.len();
+                    map[i] = new_idx;
+                    entry.parent = entry
+                        .parent
+                        .map(|p| if p < base { p } else { base + map[p - base] });
+                    compacted.push(entry);
+                }
+                batch.entries = compacted;
+                for idx in &mut batch.nested {
+                    if *idx >= base {
+                        *idx = base + map[*idx - base];
+                    }
+                }
+                for meta in &mut batch.metadata {
+                    if meta.idx >= base {
+                        meta.idx = base + map[meta.idx - base];
+                    }
+                }
             }
         }
         Ok(batch)

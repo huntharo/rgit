@@ -132,6 +132,10 @@ impl Filter {
         self.since.is_some_and(|since| time < since)
     }
 
+    pub(crate) fn has_date_filter(&self) -> bool {
+        self.since_as_filter.is_some() || self.until.is_some()
+    }
+
     pub(crate) fn within_date_filter(&self, time: i64) -> bool {
         self.since_as_filter.is_none_or(|since| time >= since)
             && self.until.is_none_or(|until| time <= until)
@@ -341,6 +345,13 @@ impl TreeChanges {
     pub(crate) fn new(repo: &Repository) -> Result<Self, Error> {
         let mut objects = InspectionObjects::new(repo, &repo.common_anchor()?)?;
         objects.expect_long_walk();
+        Self::with_reader_for_repo(repo, objects)
+    }
+
+    pub(crate) fn with_reader_for_repo(
+        repo: &Repository,
+        objects: InspectionObjects,
+    ) -> Result<Self, Error> {
         let mut changes = Self::with_reader(objects);
         changes.bomb_guard = crate::bomb_guard::BombGuardPolicy::for_repo(repo)?;
         Ok(changes)
@@ -2133,11 +2144,32 @@ impl Repository {
         mailmap: Option<&Mailmap>,
         separate: bool,
     ) -> Result<Vec<HistoryEntry>, Error> {
-        match self.history_filtered_from(revisions, options, mailmap, separate, true) {
+        self.history_filtered_for_log_with_combined(revisions, options, mailmap, separate, None)
+    }
+
+    pub(crate) fn history_filtered_for_log_with_combined(
+        &self,
+        revisions: &[&BStr],
+        options: &HistoryOptions<'_>,
+        mailmap: Option<&Mailmap>,
+        separate: bool,
+        mut combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
+    ) -> Result<Vec<HistoryEntry>, Error> {
+        match self.history_filtered_from(
+            revisions,
+            options,
+            mailmap,
+            separate,
+            true,
+            combined_ctx.as_deref_mut(),
+        ) {
             // The commits decide whenever a commit-graph row disagrees with
             // one of them, or cannot be read.
             Err(Error::Other(error)) if error.is::<crate::rev_list::StaleGraph>() => {
-                self.history_filtered_from(revisions, options, mailmap, separate, false)
+                if let Some(slot) = combined_ctx {
+                    *slot = None;
+                }
+                self.history_filtered_from(revisions, options, mailmap, separate, false, None)
             }
             result => result,
         }
@@ -2151,6 +2183,7 @@ impl Repository {
         mailmap: Option<&Mailmap>,
         separate: bool,
         rows: bool,
+        combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
     ) -> Result<Vec<HistoryEntry>, Error> {
         let paths = options.paths;
         // Like Git, line history implies topological order (PWR-504).
@@ -2216,8 +2249,7 @@ impl Repository {
             }
             return Ok(Vec::new());
         }
-        let mut objects = InspectionObjects::new(self, &common)?;
-        objects.expect_long_walk();
+        let replaced = !crate::replace::for_reads(&self.inner)?.is_empty();
         // First parents of several tips need the full order (see `ordered`).
         if !walk.boundary
             && !walk.uses_graph_selection()
@@ -2233,7 +2265,7 @@ impl Repository {
                 && !options.follow)
             && options.line_trace.is_none()
             && stored_edges
-            && !objects.has_replacements()
+            && !replaced
             && let Some(entries) = self.history_walk_graph_fast(
                 &common,
                 revisions,
@@ -2244,19 +2276,20 @@ impl Repository {
                 &mut pickaxe,
                 mailmap,
                 limits,
+                combined_ctx,
             )?
         {
             return Ok(entries);
         }
-        // All three readers inspect this same repository. Reuse the
-        // negative replacement snapshot for the auxiliary readers.
-        let replaced = objects.has_replacements();
-        let make_changes = || TreeChanges::new(self);
-        let mut changes = if replaced {
-            make_changes()?
+        let make_objects = || InspectionObjects::new(self, &common);
+        let mut objects = if replaced {
+            make_objects()?
         } else {
-            crate::replace::without_objects(make_changes)?
+            crate::replace::without_objects(make_objects)?
         };
+        objects.expect_long_walk();
+        // Reuse the already-opened object reader for the lazy walk so pack
+        // catalogs and delta-base caches are never duplicated.
         let (tips, exclude) = self.log_starts(revisions, walk, &mut objects)?;
         let selection = self.log_graph_selection(revisions, walk, options.filters.since)?;
         if options.line_trace.is_some()
@@ -2277,7 +2310,7 @@ impl Repository {
         for (index, (tip, _)) in tips.iter().enumerate() {
             sources.entry(*tip).or_insert(index);
         }
-        let abbreviate = || self.abbreviations(options.abbreviation);
+        let abbreviate = || self.abbreviations_for(options.abbreviation, walk.max_count);
         let mut abbreviations = if replaced {
             abbreviate()?
         } else {
@@ -2288,11 +2321,14 @@ impl Repository {
                 "--follow requires one starting commit",
             ));
         }
-        if paths.is_empty()
-            && exclude.is_empty()
+        if exclude.is_empty()
             && !topo
             && !require_children
             && !options.follow
+            && !walk.full_history
+            && !walk.rewrite_merges()
+            && !options.show_pulls
+            && !walk.include_parents
             && !(walk.reverse && pickaxe.is_some())
             && !options.graph
             && !walk.boundary
@@ -2300,12 +2336,12 @@ impl Repository {
             && options.line_trace.is_none()
             && walk.max_count.is_some()
         {
+            let mut changes = TreeChanges::with_reader_for_repo(self, objects)?;
             return self.history_lazy_odb_fast(
                 &tips,
                 overrides,
                 options,
                 &specs,
-                &mut objects,
                 &mut changes,
                 &mut filter,
                 &mut pickaxe,
@@ -2314,6 +2350,12 @@ impl Repository {
                 limits,
             );
         }
+        let make_changes = || TreeChanges::new(self);
+        let mut changes = if replaced {
+            make_changes()?
+        } else {
+            crate::replace::without_objects(make_changes)?
+        };
         // Stored edges are what a commit-graph row describes. An author-date
         // order needs every commit itself.
         let rows = if rows
@@ -2532,13 +2574,10 @@ impl Repository {
                 show = false;
             } else if !limiting.is_empty() {
                 if parents.is_empty() {
-                    show = !changes.between_with(None, tree, &specs)?.is_empty();
+                    show = !changes.treesame_opt(None, tree, &specs)?;
                 }
                 for parent in &parents {
-                    if changes
-                        .between_with(Some(nodes[parent].tree), tree, &specs)?
-                        .is_empty()
-                    {
+                    if changes.treesame(nodes[parent].tree, tree, &specs)? {
                         parents = vec![*parent];
                         show = false;
                         break;
@@ -3008,6 +3047,7 @@ impl Repository {
         pickaxe: &mut Option<HistoryPickaxe>,
         mailmap: Option<&Mailmap>,
         limits: GraphLimits,
+        combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
     ) -> Result<Option<Vec<HistoryEntry>>, Error> {
         let walk = &options.walk;
         let paths = options.paths;
@@ -3031,6 +3071,7 @@ impl Repository {
                 pickaxe,
                 mailmap,
                 limits,
+                None,
             )
         };
         if self.config_bool("core.commitgraph")? == Some(false) {
@@ -3087,6 +3128,7 @@ impl Repository {
                     pickaxe,
                     mailmap,
                     limits,
+                    combined_ctx,
                 )
             },
         ) {
@@ -3213,12 +3255,13 @@ impl Repository {
         pickaxe: &mut Option<HistoryPickaxe>,
         mailmap: Option<&Mailmap>,
         limits: GraphLimits,
+        combined_ctx: Option<&mut Option<crate::combined_diff::CombinedContext>>,
     ) -> Result<Option<Vec<HistoryEntry>>, Error> {
         let walk = &options.walk;
         let limit = walk.max_count.unwrap_or(usize::MAX);
         let waits = order != crate::rev_list::Order::Default;
         let limited = !options.paths.is_empty() && !options.follow;
-        let mut changes = TreeChanges::new(self)?;
+        let mut changes = crate::replace::without_objects(|| TreeChanges::new(self))?;
         let mut graph = LogGraph::new(rows);
         let (tips, excludes) = match self.graph_starts(rows, revisions, walk)? {
             Some(starts) => starts,
@@ -3253,10 +3296,15 @@ impl Repository {
         if walk.first_parent && waits && tips.len() > 1 {
             return Ok(None);
         }
-        // Promote pack windows only for unbounded or large walks; small
-        // bounded pages avoid eagerly loading full pack indexes.
-        if (options.follow || limited) && walk.max_count.is_none_or(|n| n > 64) {
+        if options.follow || limited {
             changes.objects.expect_long_walk();
+        }
+        // Promote compact 16B CDAT suffixes for medium non-path graphs on
+        // wider pages (`limit > 100`) so traversal avoids thousands of
+        // unbuffered 16-byte `pread64`s without paying a multi-MiB copy on
+        // short `-n 50` pages.
+        if !limited && rows.len() <= 250_000 && limit > 100 {
+            rows.promote_wide_non_path();
         }
         let positions: Vec<_> = tips.iter().map(|tip| tip.0).collect();
         let mut renamed = None;
@@ -3282,7 +3330,9 @@ impl Repository {
             return Ok(None);
         };
 
-        let mut abbreviations = self.abbreviations(options.abbreviation)?;
+        let mut abbreviations = crate::replace::without_objects(|| {
+            self.abbreviations_for(options.abbreviation, walk.max_count)
+        })?;
         let mut decorations = self.history_decorations(options.decorate)?;
         let simple_follow = options.follow
             && use_bloom
@@ -3333,28 +3383,41 @@ impl Repository {
             false
         };
         let mut replayed = preselected;
+        let batch_commits = !options.filters.requires_commit()
+            && options.diff == HistoryDiff::None
+            && !options.follow
+            && pickaxe.is_none()
+            && !options.graph
+            && !rewrite
+            && !hold
+            && !preselected;
+        let mut batched_rows: Vec<(u32, walker::WalkParents)> = Vec::new();
+        let mut batched_sources: Vec<usize> = Vec::new();
+        let has_date_filter = filter.has_date_filter();
 
-        while entries.len() < limit {
+        while entries.len() + batched_rows.len() < limit {
             let next = if replayed || held.len() == limit {
                 None
             } else {
-                walker.next()?
+                walker.next_with_parents()?
             };
-            let pos = if let Some(pos) = next {
-                pos
+            let (pos, raw_parents) = if let Some(pair) = next {
+                pair
             } else {
                 replayed = true;
                 match held.pop() {
-                    Some(pos) => pos,
+                    Some(pos) => {
+                        let ps = walker::WalkParents::from_parents(walker.graph.parents(pos));
+                        (pos, ps)
+                    }
                     None => break,
                 }
             };
             // No child counting or display-parent rewrite can revisit a
             // decision here. A negative first-parent comparison needs
             // neither a heap-allocated parent list nor a decision entry.
-            let raw_parents = walker.graph.parents(pos);
             if simple_follow
-                && let [parent] = *raw_parents
+                && let [parent] = *raw_parents.as_slice()
                 && let Some(track) = &mut follow
                 && track.path(pos).as_ref() == options.paths[0]
                 && (presence.unchanged(pos) || walker.graph.unchanged(pos))
@@ -3375,13 +3438,13 @@ impl Repository {
                 continue;
             }
             let bloom_hit = limited && use_bloom && !waits && !rewrite && !replayed;
-            let raw_parents = raw_parents.to_vec();
-            let (show, following) = walker.decide_with_bloom(pos, bloom_hit)?;
+            let (show, following) =
+                walker.decide_with_bloom_and_parents(pos, raw_parents.as_slice(), bloom_hit)?;
             let mut data = None;
             let mut selected = replayed
                 || show
                     && walk.selects_parent_count(raw_parents.len())
-                    && filter.within_date_filter(walker.graph.time(pos));
+                    && (!has_date_filter || filter.within_date_filter(walker.graph.time(pos)));
             if selected && !replayed {
                 if options.filters.requires_commit() {
                     let Some(bytes) = walker.commit(pos)? else {
@@ -3397,10 +3460,29 @@ impl Repository {
                     selected = false;
                 }
             }
+            if selected && batch_commits {
+                let source = walker.source(pos);
+                batched_rows.push((pos, raw_parents));
+                batched_sources.push(source);
+                if batched_rows.len() < limit {
+                    if order == crate::rev_list::Order::Date
+                        && walk.max_count.is_some()
+                        && tips.len() == 1
+                        && excludes.is_empty()
+                        && options.paths.is_empty()
+                    {
+                        walker.queue_dates(&following);
+                    } else {
+                        walker.advance(pos, &following)?;
+                    }
+                }
+                continue;
+            }
             if selected {
+                let raw_parents_slice = raw_parents.as_slice();
                 let untouched = if let Some(track) = &follow
                     && use_bloom
-                    && !raw_parents.is_empty()
+                    && !raw_parents_slice.is_empty()
                 {
                     let path = track.path(pos);
                     if path.as_ref() == options.paths[0] {
@@ -3411,7 +3493,7 @@ impl Repository {
                 } else {
                     false
                 };
-                let merge = raw_parents.len() > 1;
+                let merge = raw_parents_slice.len() > 1;
                 if let Some(track) = &mut follow
                     && (untouched && !merge
                         || merge
@@ -3423,7 +3505,7 @@ impl Repository {
                             && !presence.may_rename(
                                 &mut walker,
                                 pos,
-                                &raw_parents[usize::from(untouched)..],
+                                &raw_parents_slice[usize::from(untouched)..],
                                 &options.paths[0],
                                 if walk.max_count.is_some() {
                                     256
@@ -3432,27 +3514,35 @@ impl Repository {
                                 },
                             )?)
                 {
-                    track.carry(pos, &raw_parents);
+                    track.carry(pos, raw_parents_slice);
                     if !replayed {
                         walker.advance(pos, &following)?;
                     }
                     continue;
                 }
-                let tree = walker.graph.tree(pos)?;
-                let first_parent_tree = raw_parents
-                    .first()
-                    .map(|&parent| walker.graph.tree(parent))
-                    .transpose()?;
+                let need_trees =
+                    follow.is_some() || options.diff != HistoryDiff::None || pickaxe.is_some();
+                let (tree, first_parent_tree) = if need_trees {
+                    let tree = walker.tree_cached(pos)?;
+                    let first_parent_tree = raw_parents_slice
+                        .first()
+                        .map(|&parent| walker.tree_cached(parent))
+                        .transpose()?;
+                    (Some(tree), first_parent_tree)
+                } else {
+                    (None, None)
+                };
                 let step = match &mut follow {
                     Some(follow) => {
+                        let tree = tree.unwrap_or_else(|| ObjectId::null(self.object_hash()));
                         let lines = if walk.first_parent {
-                            raw_parents.len().min(1)
+                            raw_parents_slice.len().min(1)
                         } else {
-                            raw_parents.len()
+                            raw_parents_slice.len()
                         };
-                        let parents = raw_parents[..lines]
+                        let parents = raw_parents_slice[..lines]
                             .iter()
-                            .map(|&parent| Ok((parent, walker.graph.tree(parent)?)))
+                            .map(|&parent| Ok((parent, walker.tree_cached(parent)?)))
                             .collect::<Result<Vec<_>, Error>>()?;
                         Some(follow.step(
                             &mut walker.changes,
@@ -3469,6 +3559,7 @@ impl Repository {
                     && (!merge || walk.first_parent)
                     && (options.diff != HistoryDiff::None || pickaxe.is_some() || options.follow)
                 {
+                    let tree = tree.unwrap_or_else(|| ObjectId::null(self.object_hash()));
                     if let Some(step) = &step {
                         changes.between_step(first_parent_tree, tree, step)?
                     } else {
@@ -3512,14 +3603,17 @@ impl Repository {
                 }
                 let matched = match pickaxe.as_mut() {
                     _ if preselected => true,
-                    Some(pickaxe) => pickaxe.select(
-                        changes,
-                        &mut pair,
-                        raw_parents.iter().map(|&p| walker.graph.tree(p)),
-                        tree,
-                        specs,
-                        options,
-                    )?,
+                    Some(pickaxe) => {
+                        let tree = tree.unwrap_or_else(|| ObjectId::null(self.object_hash()));
+                        pickaxe.select(
+                            changes,
+                            &mut pair,
+                            raw_parents_slice.iter().map(|&p| walker.graph.tree(p)),
+                            tree,
+                            specs,
+                            options,
+                        )?
+                    }
                     None => !options.follow || !pair.is_empty(),
                 };
                 if matched {
@@ -3560,7 +3654,7 @@ impl Repository {
                     let display = if rewrite {
                         walker.rewritten_parents(&following)?
                     } else {
-                        raw_parents
+                        raw_parents.to_vec()
                     };
                     let mut graph_parents = None;
                     if options.graph {
@@ -3568,7 +3662,8 @@ impl Repository {
                         for &parent in if rewrite { &display } else { &following } {
                             if walker.leaves_range(parent)?
                                 || !walk.selects_parent_count(walker.graph.parents(parent).len())
-                                || !filter.within_date_filter(walker.graph.time(parent))
+                                || (has_date_filter
+                                    && !filter.within_date_filter(walker.graph.time(parent)))
                             {
                                 continue;
                             }
@@ -3620,6 +3715,44 @@ impl Repository {
                 }
             }
         }
+        let mut combined_pairs: Vec<(ObjectId, [ObjectId; 2], ObjectId, [u32; 2])> = Vec::new();
+        if !batched_rows.is_empty() {
+            const MAX_COMMIT_BYTES: usize = 512 * 1024 * 1024;
+            let Some(payloads) =
+                walker.batch_commits(&batched_rows, &mut commit_bytes, MAX_COMMIT_BYTES)?
+            else {
+                return Ok(None);
+            };
+            entries.reserve(payloads.len());
+            if combined_ctx.is_some() {
+                combined_pairs.reserve(batched_rows.len());
+            }
+            for (((_, raw_parents), source), (id, display_parents, tree, data)) in
+                batched_rows.into_iter().zip(batched_sources).zip(payloads)
+            {
+                if combined_ctx.is_some()
+                    && let [p0, p1] = *raw_parents.as_slice()
+                    && let [pid0, pid1] = *display_parents.as_slice()
+                {
+                    combined_pairs.push((id, [pid0, pid1], tree, [p0, p1]));
+                }
+                entries.push(HistoryEntry {
+                    id,
+                    shallow: false,
+                    abbreviation: abbreviations.abbreviate(id)?,
+                    source: tips[source].1.clone(),
+                    data,
+                    display_parents,
+                    graph_parents: None,
+                    skipped_graph_rows: Vec::new(),
+                    decorations: decorations.remove(&id).unwrap_or_default(),
+                    files: Vec::new(),
+                    name_status: false,
+                    diff: CommitDiff::default(),
+                    mark: None,
+                });
+            }
+        }
         // Every listed commit was read and compared with its row. The tips
         // can stay unlisted, so ask the object store about them. Rows the
         // frontier only settled are not looked up.
@@ -3640,9 +3773,57 @@ impl Repository {
                 return Ok(None);
             }
         } else if !starts.is_empty() {
-            let db = self.inner.object_database()?;
+            let db = crate::replace::without_objects(|| self.inner.object_database())?;
             if !rows.covered(&db, &starts)? {
                 return Ok(None);
+            }
+        }
+        if let Some(slot) = combined_ctx
+            && !combined_pairs.is_empty()
+            && rows.check_query().is_ok()
+        {
+            // Seed `known_trees` with the already-verified merge commit trees,
+            // and batch-read + verify every unique unlisted parent commit
+            // against its real commit object before trusting its tree OID
+            // (so a stale CDAT row can never hide a changed file).
+            let mut known_trees = IdMap::default();
+            known_trees.reserve(combined_pairs.len() * 3);
+            for &(id, _, tree, _) in &combined_pairs {
+                known_trees.insert(id, tree);
+            }
+            let mut verify_ids = Vec::new();
+            let mut verify_seen = IdSet::default();
+            for (_, [pid0, pid1], _, _) in combined_pairs {
+                for pid in [pid0, pid1] {
+                    if !known_trees.contains_key(&pid) && verify_seen.insert(pid) {
+                        verify_ids.push(pid);
+                    }
+                }
+            }
+            let mut covered = true;
+            if !verify_ids.is_empty() {
+                let hash = self.object_hash();
+                walker
+                    .changes
+                    .objects
+                    .batch_read_exact::<Error>(&verify_ids, |_, pid, obj| {
+                        if !covered {
+                            return Ok(());
+                        }
+                        let Some((ObjectKind::Commit, data)) = obj else {
+                            covered = false;
+                            return Ok(());
+                        };
+                        let commit = Commit::parse(&data, hash)?;
+                        known_trees.insert(pid, commit.tree);
+                        Ok(())
+                    })?;
+            }
+            if covered {
+                *slot = Some(crate::combined_diff::CombinedContext::new(
+                    walker.changes,
+                    known_trees,
+                ));
             }
         }
         if hold {
@@ -3656,6 +3837,9 @@ impl Repository {
 
     /// Lazy committer-date priority walk when no commit-graph is active and
     /// `max_count` is set, avoiding reading the entire reachable history.
+    /// Supports both unfiltered and default path-simplified walks with shallow
+    /// directory-entry OID comparison (`treesame_opt`) and TREESAME parent
+    /// pruning.
     #[allow(clippy::too_many_arguments)]
     fn history_lazy_odb_fast(
         &self,
@@ -3663,7 +3847,6 @@ impl Repository {
         mut overrides: crate::graph::ParentOverrides,
         options: &HistoryOptions<'_>,
         specs: &crate::pathspec::Pathspecs<'_>,
-        objects: &mut InspectionObjects,
         changes: &mut TreeChanges,
         filter: &mut Filter,
         pickaxe: &mut Option<HistoryPickaxe>,
@@ -3671,14 +3854,70 @@ impl Repository {
         mailmap: Option<&Mailmap>,
         limits: GraphLimits,
     ) -> Result<Vec<HistoryEntry>, Error> {
+        #[derive(Clone)]
+        enum LazyParents {
+            Zero,
+            One(ObjectId),
+            Two([ObjectId; 2]),
+            Many(Box<[ObjectId]>),
+        }
+        impl LazyParents {
+            fn from_vec(v: Vec<ObjectId>) -> Self {
+                match v.as_slice() {
+                    [] => Self::Zero,
+                    [a] => Self::One(*a),
+                    [a, b] => Self::Two([*a, *b]),
+                    _ => Self::Many(v.into_boxed_slice()),
+                }
+            }
+            fn from_slice(s: &[ObjectId]) -> Self {
+                match s {
+                    [] => Self::Zero,
+                    [a] => Self::One(*a),
+                    [a, b] => Self::Two([*a, *b]),
+                    _ => Self::Many(s.to_vec().into_boxed_slice()),
+                }
+            }
+            fn as_slice(&self) -> &[ObjectId] {
+                match self {
+                    Self::Zero => &[],
+                    Self::One(a) => std::slice::from_ref(a),
+                    Self::Two(pair) => pair.as_slice(),
+                    Self::Many(many) => many,
+                }
+            }
+            fn len(&self) -> usize {
+                self.as_slice().len()
+            }
+            fn to_vec(&self) -> Vec<ObjectId> {
+                self.as_slice().to_vec()
+            }
+        }
+        struct LazyNode {
+            shallow: bool,
+            data: Option<Vec<u8>>,
+            parents: LazyParents,
+            time: i64,
+            tree: ObjectId,
+        }
+        // Keep a bounded window of commit payloads so sparse path walks over
+        // tens of thousands of commits never accumulate commit bodies in RAM.
+        const RETAINED_BUDGET: usize = 4 * 1024 * 1024;
+
         let walk = &options.walk;
         let limit = walk.max_count.unwrap_or(usize::MAX);
-        let mut nodes: IdMap<Node> = IdMap::default();
+        let limited = !options.paths.is_empty();
+        let mut nodes: IdMap<LazyNode> = IdMap::default();
         let mut edges = 0usize;
-        // Commits read ahead of the walk, plus those kept for output.
-        let bytes = std::cell::Cell::new(0usize);
+        let mut retained = 0usize;
+        let mut emitted_bytes = 0usize;
         let hash = self.object_hash();
-        let mut load = |id: ObjectId, nodes: &mut IdMap<Node>| -> Result<(), Error> {
+        let mut load = |id: ObjectId,
+                        retain_data: bool,
+                        nodes: &mut IdMap<LazyNode>,
+                        objects: &mut InspectionObjects,
+                        retained: &mut usize|
+         -> Result<(), Error> {
             if nodes.contains_key(&id) {
                 return Ok(());
             }
@@ -3694,32 +3933,55 @@ impl Repository {
             let tree = commit.tree;
             let parents = overrides.take_parents(id, commit.parents);
             edges = edges.saturating_add(parents.len());
-            bytes.set(bytes.get().saturating_add(data.len()));
-            if nodes.len() >= limits.max_commits
-                || edges > limits.max_parent_links
-                || bytes.get() > 512 * 1024 * 1024
-            {
+            if nodes.len() >= limits.max_commits || edges > limits.max_parent_links {
                 return Err(store_corrupt("History query limit exceeded"));
             }
+            let keep = if retain_data && retained.saturating_add(data.len()) <= RETAINED_BUDGET {
+                *retained = retained.saturating_add(data.len());
+                Some(data)
+            } else {
+                None
+            };
             nodes.insert(
                 id,
-                Node {
+                LazyNode {
                     shallow: overrides.is_shallow(id),
-                    data,
-                    parents,
+                    data: keep,
+                    parents: LazyParents::from_vec(parents),
                     time,
                     tree,
                 },
             );
             Ok(())
         };
+        let take_or_read_commit = |id: ObjectId,
+                                   nodes: &mut IdMap<LazyNode>,
+                                   objects: &mut InspectionObjects,
+                                   retained: &mut usize|
+         -> Result<Vec<u8>, Error> {
+            if let Some(node) = nodes.get_mut(&id)
+                && let Some(data) = node.data.take()
+            {
+                *retained = retained.saturating_sub(data.len());
+                return Ok(data);
+            }
+            let (kind, data) = objects.read(id)?;
+            if kind != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual: kind,
+                });
+            }
+            Ok(data)
+        };
 
         let mut sources = IdMap::default();
         let mut ready = BinaryHeap::new();
         let mut queued = IdMap::default();
+        let mut promoted_idx = false;
         for (index, &(tip, _)) in tips.iter().enumerate() {
             sources.entry(tip).or_insert(index);
-            load(tip, &mut nodes)?;
+            load(tip, true, &mut nodes, &mut changes.objects, &mut retained)?;
             let time = nodes[&tip].time;
             if !filter.too_old(time) && queued.insert(tip, ()).is_none() {
                 ready.push((time, Reverse(queued.len()), tip));
@@ -3733,30 +3995,82 @@ impl Repository {
         let mut entries = Vec::new();
 
         while let Some((time, _, id)) = ready.pop() {
+            if limited && !promoted_idx && nodes.len() >= 64 {
+                promoted_idx = true;
+                changes.objects.expect_long_walk();
+                #[cfg(unix)]
+                changes.objects.prepare_parallel_reads(4096);
+            }
             if filter.too_old(time) {
+                if let Some(node) = nodes.get_mut(&id)
+                    && let Some(dropped) = node.data.take()
+                {
+                    retained = retained.saturating_sub(dropped.len());
+                }
                 continue;
             }
             let source = sources[&id];
-            let all_parents = nodes[&id].parents.clone();
+            let (all_parents, tree, shallow) = {
+                let node = &nodes[&id];
+                (node.parents.clone(), node.tree, node.shallow)
+            };
             let follow_len = if walk.first_parent {
                 all_parents.len().min(1)
             } else {
                 all_parents.len()
             };
-            let follow = &all_parents[..follow_len];
-            let merge = all_parents.len() > 1;
-            if walk.selects_parent_count(all_parents.len())
-                && filter.within_date_filter(time)
-                && (!options.filters.requires_commit()
-                    || filter
-                        .matches_with_mailmap(&Commit::parse(&nodes[&id].data, hash)?, mailmap)?)
-                && past_skip(&mut skip)
+            let follow_candidates = &all_parents.as_slice()[..follow_len];
+            let (show, follow) = if limited {
+                if follow_candidates.is_empty() {
+                    let changed = !changes.treesame_opt(None, tree, specs)?;
+                    (changed, LazyParents::Zero)
+                } else {
+                    let mut pruned = None;
+                    for &parent in follow_candidates {
+                        load(
+                            parent,
+                            true,
+                            &mut nodes,
+                            &mut changes.objects,
+                            &mut retained,
+                        )?;
+                        let parent_tree = nodes[&parent].tree;
+                        if changes.treesame(parent_tree, tree, specs)? {
+                            pruned = Some(parent);
+                            break;
+                        }
+                    }
+                    match pruned {
+                        Some(parent) => (false, LazyParents::One(parent)),
+                        None => (true, LazyParents::from_slice(follow_candidates)),
+                    }
+                }
+            } else {
+                (true, LazyParents::from_slice(follow_candidates))
+            };
+            if !show
+                && let Some(node) = nodes.get_mut(&id)
+                && let Some(dropped) = node.data.take()
             {
+                retained = retained.saturating_sub(dropped.len());
+            }
+            let merge = all_parents.len() > 1;
+            let mut commit_data = None;
+            let mut selected = show
+                && walk.selects_parent_count(all_parents.len())
+                && filter.within_date_filter(time);
+            if selected && options.filters.requires_commit() {
+                let data =
+                    take_or_read_commit(id, &mut nodes, &mut changes.objects, &mut retained)?;
+                selected = filter.matches_with_mailmap(&Commit::parse(&data, hash)?, mailmap)?;
+                commit_data = Some(data);
+            }
+            if selected && past_skip(&mut skip) {
                 let first_parent_tree = if (!merge || walk.first_parent)
                     && (options.diff != HistoryDiff::None || pickaxe.is_some())
                 {
-                    if let Some(&p) = all_parents.first() {
-                        load(p, &mut nodes)?;
+                    if let Some(&p) = all_parents.as_slice().first() {
+                        load(p, false, &mut nodes, &mut changes.objects, &mut retained)?;
                         Some(nodes[&p].tree)
                     } else {
                         None
@@ -3769,7 +4083,7 @@ impl Repository {
                 {
                     changes.between_listing(
                         first_parent_tree,
-                        nodes[&id].tree,
+                        tree,
                         specs,
                         options.show_trees || options.find_object.is_some(),
                     )?
@@ -3777,7 +4091,10 @@ impl Repository {
                     Changes::new()
                 };
                 let detected = if (!classified || pickaxe.is_some())
-                    && options.similarity.history_threshold().is_some()
+                    && options
+                        .similarity
+                        .history_renames
+                        .unwrap_or(options.paths.is_empty())
                     && (pickaxe.is_some()
                         || matches!(
                             options.diff,
@@ -3798,22 +4115,38 @@ impl Repository {
                         after.before = before;
                     }
                 }
-                let tree = nodes[&id].tree;
                 let matched = match pickaxe.as_mut() {
-                    Some(pickaxe) => pickaxe.select(
-                        changes,
-                        &mut pair,
-                        all_parents.iter().map(|&p| {
-                            load(p, &mut nodes)?;
-                            Ok(nodes[&p].tree)
-                        }),
-                        tree,
-                        specs,
-                        options,
-                    )?,
+                    Some(pickaxe) => {
+                        let mut parent_trees = Vec::with_capacity(all_parents.len());
+                        for &p in all_parents.as_slice() {
+                            load(p, false, &mut nodes, &mut changes.objects, &mut retained)?;
+                            parent_trees.push(Ok(nodes[&p].tree));
+                        }
+                        pickaxe.select(
+                            changes,
+                            &mut pair,
+                            parent_trees.into_iter(),
+                            tree,
+                            specs,
+                            options,
+                        )?
+                    }
                     None => true,
                 };
                 if matched {
+                    let data = match commit_data {
+                        Some(data) => data,
+                        None => take_or_read_commit(
+                            id,
+                            &mut nodes,
+                            &mut changes.objects,
+                            &mut retained,
+                        )?,
+                    };
+                    emitted_bytes = emitted_bytes.saturating_add(data.len());
+                    if emitted_bytes > 512 * 1024 * 1024 {
+                        return Err(store_corrupt("History query limit exceeded"));
+                    }
                     let (diff, files) =
                         if classified && options.diff != HistoryDiff::None && pickaxe.is_none() {
                             render_classified_history(
@@ -3835,16 +4168,11 @@ impl Repository {
                         };
                     entries.push(HistoryEntry {
                         id,
-                        shallow: nodes[&id].shallow,
+                        shallow,
                         abbreviation: abbreviations.abbreviate(id)?,
                         source: tips[source].1.clone(),
-                        data: std::mem::take(
-                            &mut nodes
-                                .get_mut(&id)
-                                .ok_or_else(|| store_corrupt("missing log node"))?
-                                .data,
-                        ),
-                        display_parents: all_parents.clone(),
+                        data,
+                        display_parents: all_parents.to_vec(),
                         graph_parents: None,
                         skipped_graph_rows: Vec::new(),
                         decorations: decorations.remove(&id).unwrap_or_default(),
@@ -3858,19 +4186,26 @@ impl Repository {
                     }
                 }
             }
-            for &parent in follow {
+            for &parent in follow.as_slice() {
                 sources.entry(parent).or_insert(source);
                 if queued.insert(parent, ()).is_none() {
-                    load(parent, &mut nodes)?;
+                    load(
+                        parent,
+                        true,
+                        &mut nodes,
+                        &mut changes.objects,
+                        &mut retained,
+                    )?;
                     let parent_time = nodes[&parent].time;
                     if !filter.too_old(parent_time) {
                         ready.push((parent_time, Reverse(queued.len()), parent));
                     }
                 }
             }
-            // An empty buffer here means that an entry took the commit.
-            if let Some(node) = nodes.get_mut(&id) {
-                bytes.set(bytes.get() - std::mem::take(&mut node.data).len());
+            if let Some(node) = nodes.get_mut(&id)
+                && let Some(dropped) = node.data.take()
+            {
+                retained = retained.saturating_sub(dropped.len());
             }
         }
         if walk.reverse {

@@ -1101,7 +1101,7 @@ impl LocalRepository {
             return Ok(None);
         }
 
-        let diff = match diff_res {
+        let mut diff = match diff_res {
             Err(Error::Other(error))
                 if allow_revision
                     && matches!(old, Head::Detached(_))
@@ -1130,50 +1130,51 @@ impl LocalRepository {
         let mut updates = BTreeSet::new();
         let mut source_sub = Tree::new();
         let mut target_sub = Tree::new();
-        let mut added_paths: Vec<&[u8]> = Vec::new();
-        let mut removed_paths: BTreeSet<&[u8]> = BTreeSet::new();
+        let mut added_paths: Vec<Vec<u8>> = Vec::new();
+        let mut removed_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut saw_staged_diff = false;
 
-        for (path, (old_leaf, new_leaf)) in &diff.changed {
-            let staged = view.stage_zero(path);
+        for (path, (old_leaf, new_leaf)) in std::mem::take(&mut diff.changed) {
+            let staged = view.stage_zero(&path);
             if staged.is_some_and(|row| row.intent_to_add) {
                 return Err(boxed(CheckoutConflict(
-                    WorkflowError::ChangedPath(path.clone()).into(),
+                    WorkflowError::ChangedPath(path).into(),
                 )));
             }
             let staged_leaf = staged.map(|row| Leaf {
                 mode: row.mode,
                 oid: row.id.oid(),
             });
-            if staged_leaf != *old_leaf {
+            if staged_leaf != old_leaf {
                 saw_staged_diff = true;
             }
-            if staged_leaf != *new_leaf && staged_leaf != *old_leaf {
+            if staged_leaf != new_leaf && staged_leaf != old_leaf {
                 return Err(boxed(CheckoutConflict(
-                    WorkflowError::ChangedPath(path.clone()).into(),
+                    WorkflowError::ChangedPath(path).into(),
                 )));
             }
-            if staged_leaf == *new_leaf {
+            if staged_leaf == new_leaf {
                 continue;
             }
             if let Some(leaf) = staged_leaf {
                 source_sub.insert(path.clone(), leaf);
             }
-            if let Some(leaf) = *new_leaf {
+            if let Some(leaf) = new_leaf {
                 target_sub.insert(path.clone(), leaf);
                 if staged_leaf.is_none() {
-                    added_paths.push(path.as_slice());
+                    added_paths.push(path.clone());
                 }
             } else if staged_leaf.is_some() {
-                removed_paths.insert(path.as_slice());
+                removed_paths.insert(path.clone());
             }
-            updates.insert(path.clone());
+            updates.insert(path);
         }
 
         if !added_paths.is_empty() && (self.store.settings().ignore_case || cfg!(windows)) {
             return Ok(None);
         }
-        for &path in &added_paths {
+        for path in &added_paths {
+            let path = path.as_slice();
             crate::inspection::validate_path(path)?;
             for parent in super::branch::parents(path) {
                 if view.stage_zero(parent).is_some() && !removed_paths.contains(parent) {
@@ -1185,6 +1186,8 @@ impl LocalRepository {
                 return Err(WorkflowError::ChangedPath(path.to_vec()).into());
             }
         }
+        drop(added_paths);
+        drop(removed_paths);
         let mut attr_dirs = BTreeSet::from([b"".as_slice()]);
         attr_dirs.extend(updates.iter().flat_map(|p| super::branch::parents(p)));
         for dir in attr_dirs {

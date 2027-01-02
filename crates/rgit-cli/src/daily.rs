@@ -484,16 +484,24 @@ impl Log {
         history: &mut [rgit_core::log_show::HistoryEntry],
         selection: &rgit_core::log_show::ShowDiff<'_>,
         first_parent: bool,
+        combined_ctx: Option<rgit_core::combined_diff::CombinedContext>,
     ) -> Result<()> {
         use rgit_core::{ObjectId, combined_diff::CombinedHistory};
-        let mut combined = CombinedHistory::new(repo);
-        let full_hex = self.pretty.abbrev() == Some(usize::MAX);
+        let mut combined = match combined_ctx {
+            Some(ctx) => CombinedHistory::with_context(repo, ctx),
+            None => CombinedHistory::new(repo),
+        };
+        let full_hex = self.order.no_abbrev
+            || self
+                .pretty
+                .abbrev()
+                .is_some_and(|n| n >= repo.object_hash().byte_len() * 2);
         let mut ids = (!full_hex)
             .then(|| repo.abbreviations(self.pretty.abbrev()))
             .transpose()?;
         let null = ObjectId::null(repo.object_hash());
         // Batch all two-parent merges across each 4,096-commit page in one
-        // parallel pass so interspersed octopus merges never split the worker
+        // batched pass so interspersed octopus merges never split the worker
         // pool or force repeated commit-graph / pack-catalog setup.
         let use_combined = self.search_display.cc || self.search_display.full_combined;
         for page in history.chunks_mut(4096) {
@@ -524,11 +532,22 @@ impl Log {
                         combined.rows(entry, selection)?
                     };
                     entry.diff.combined = Some(Vec::new());
+                    raw.reserve(rows.len() * 192);
                     for row in rows {
                         raw.extend(std::iter::repeat_n(b':', entry.display_parents.len()));
                         let versions = row.parents.iter().chain([&row.result]);
                         for version in versions.clone() {
-                            write!(raw, "{:06o} ", version.as_ref().map_or(0, |v| v.mode))?;
+                            let mode = version.as_ref().map_or(0, |v| v.mode);
+                            let buf = [
+                                b'0' + ((mode >> 15) & 7) as u8,
+                                b'0' + ((mode >> 12) & 7) as u8,
+                                b'0' + ((mode >> 9) & 7) as u8,
+                                b'0' + ((mode >> 6) & 7) as u8,
+                                b'0' + ((mode >> 3) & 7) as u8,
+                                b'0' + (mode & 7) as u8,
+                                b' ',
+                            ];
+                            raw.extend_from_slice(&buf);
                         }
                         for version in versions {
                             let id = version.as_ref().map_or(null, |v| v.id);
@@ -1860,59 +1879,73 @@ pub fn run(
                     return Ok(Some(0));
                 }
             }
-            let (mut history, needed) = repo.history_diff_report(
-                &revisions,
-                HistoryOptions {
-                    walk,
-                    filters: args.filters.options()?,
-                    paths: &paths,
-                    diff,
-                    similarity,
-                    graph: args.targets.graph,
-                    show_pulls: args.selection.show_pulls,
-                    find_object: search
-                        .find_object
-                        .as_deref()
-                        .map(|arg| -> Result<_> { Ok(repo.resolve(os_bytes(arg)?)?) })
-                        .transpose()?,
-                    show_trees: display.show_trees,
-                    pickaxe: search
-                        .pickaxe
-                        .as_deref()
-                        .map(os_bytes)
-                        .transpose()?
-                        .map(AsRef::as_ref),
-                    pickaxe_regex: search.pickaxe_regex,
-                    pickaxe_lines: search
-                        .pickaxe_lines
-                        .as_deref()
-                        .map(os_bytes)
-                        .transpose()?
-                        .map(AsRef::as_ref),
-                    line_trace: line_trace.as_ref(),
-                    pickaxe_all: search.pickaxe_all,
-                    follow: display.follow,
-                    decorate: if decoration_filter.is_empty() {
-                        decorate
-                    } else {
-                        Decorate::No
-                    },
-                    abbreviation: args.pretty.abbrev(),
-                },
-                Some(format.mailmap()),
-                filter.as_ref(),
-                if display.cc {
-                    MergeDiff::Combined
-                } else if display.full_combined {
-                    MergeDiff::FullCombined
-                } else if display.split_merges {
-                    MergeDiff::Separate
-                } else if args.mode.remerge_diff {
-                    MergeDiff::Remerge
+            let history_options = HistoryOptions {
+                walk,
+                filters: args.filters.options()?,
+                paths: &paths,
+                diff,
+                similarity,
+                graph: args.targets.graph,
+                show_pulls: args.selection.show_pulls,
+                find_object: search
+                    .find_object
+                    .as_deref()
+                    .map(|arg| -> Result<_> { Ok(repo.resolve(os_bytes(arg)?)?) })
+                    .transpose()?,
+                show_trees: display.show_trees,
+                pickaxe: search
+                    .pickaxe
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(AsRef::as_ref),
+                pickaxe_regex: search.pickaxe_regex,
+                pickaxe_lines: search
+                    .pickaxe_lines
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(AsRef::as_ref),
+                line_trace: line_trace.as_ref(),
+                pickaxe_all: search.pickaxe_all,
+                follow: display.follow,
+                decorate: if decoration_filter.is_empty() {
+                    decorate
                 } else {
-                    MergeDiff::Ordinary
+                    Decorate::No
                 },
-            )?;
+                abbreviation: args.pretty.abbrev(),
+            };
+            let merge_diff = if display.cc {
+                MergeDiff::Combined
+            } else if display.full_combined {
+                MergeDiff::FullCombined
+            } else if display.split_merges {
+                MergeDiff::Separate
+            } else if args.mode.remerge_diff {
+                MergeDiff::Remerge
+            } else {
+                MergeDiff::Ordinary
+            };
+            let (mut history, needed, combined_ctx) =
+                if args.order.raw && (display.cc || display.full_combined) {
+                    repo.history_diff_report_with_combined(
+                        &revisions,
+                        history_options,
+                        Some(format.mailmap()),
+                        filter.as_ref(),
+                        merge_diff,
+                    )?
+                } else {
+                    let (history, needed) = repo.history_diff_report(
+                        &revisions,
+                        history_options,
+                        Some(format.mailmap()),
+                        filter.as_ref(),
+                        merge_diff,
+                    )?;
+                    (history, needed, None)
+                };
             crate::diff_cli::warn_rename_limit(needed);
             if args.order.raw {
                 let selection = rgit_core::log_show::ShowDiff {
@@ -1921,7 +1954,7 @@ pub fn run(
                     similarity,
                     filter: filter.as_ref(),
                 };
-                args.raw_history(&repo, &mut history, &selection, first_parent)?;
+                args.raw_history(&repo, &mut history, &selection, first_parent, combined_ctx)?;
             }
             if !decoration_filter.is_empty() {
                 repo.decorate_filtered(&mut history, decorate, &decoration_filter)?;

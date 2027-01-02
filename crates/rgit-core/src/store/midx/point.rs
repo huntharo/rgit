@@ -22,10 +22,15 @@ fn file_read_exact_at(file: &mut File, buf: &mut [u8], offset: u64) -> std::io::
     Ok(())
 }
 
-// Match PointIndex's bounded 64 KiB per-file LRU cache so cold point reads
-// never allocate megabytes of memory even for multi-gigabyte MIDX files.
+// Match PointIndex's bounded 64 KiB cold LRU, scaling adaptively up to
+// 4 MiB (1024 pages) on sustained walks while keeping multi-hundred-MiB
+// Chromium MIDX files strictly memory-bounded.
 const PAGE_BYTES: usize = 4096;
 const MAX_PAGES: usize = 16;
+const ADAPTIVE_MAX_PAGES: usize = 1024;
+const WORKER_ADAPTIVE_MAX_PAGES: usize = 512;
+const CENTER_PROBE_BYTES: usize = 8192;
+const PROMOTE_BENEFICIAL_CAP: usize = 96 * 1024 * 1024;
 
 struct ResidentMidxTables {
     oidl: Snapshot,
@@ -46,6 +51,12 @@ pub(crate) struct PointMidx {
     ooff_start: u64,
     loff: Option<(u64, usize)>,
     pages: Vec<(u64, Vec<u8>)>,
+    page_index: std::collections::HashMap<u64, usize, super::super::odb::OdbKeyBuildHasher>,
+    page_used: Vec<bool>,
+    clock_hand: usize,
+    page_cap: usize,
+    probe_buf: Vec<u8>,
+    probe_range: Option<(usize, usize)>,
     page_reads: usize,
     prefix_hint: Option<(usize, usize)>,
     promote_len: usize,
@@ -214,6 +225,14 @@ impl PointMidx {
             ooff_start: ooff.0,
             loff,
             pages: Vec::new(),
+            page_index: std::collections::HashMap::with_hasher(
+                super::super::odb::OdbKeyBuildHasher,
+            ),
+            page_used: Vec::new(),
+            clock_hand: 0,
+            page_cap: MAX_PAGES,
+            probe_buf: Vec::new(),
+            probe_range: None,
             page_reads: 0,
             prefix_hint: None,
             promote_len: 0,
@@ -224,6 +243,11 @@ impl PointMidx {
     pub(in crate::store) fn close_handle(&mut self) {
         self.file = None;
         self.pages.clear();
+        self.page_index.clear();
+        self.page_used.clear();
+        self.clock_hand = 0;
+        self.probe_buf = Vec::new();
+        self.probe_range = None;
     }
 
     pub(in crate::store) fn is_handle_open(&self) -> bool {
@@ -254,6 +278,11 @@ impl PointMidx {
             Some(f) => Some(f.try_clone()?),
             None => None,
         };
+        let page_cap = if self.resident.is_none() && self.count() >= 65_536 {
+            WORKER_ADAPTIVE_MAX_PAGES
+        } else {
+            MAX_PAGES
+        };
         Ok(Self {
             file,
             pack_dir: self.pack_dir.clone(),
@@ -267,6 +296,14 @@ impl PointMidx {
             ooff_start: self.ooff_start,
             loff: self.loff,
             pages: Vec::new(),
+            page_index: std::collections::HashMap::with_hasher(
+                super::super::odb::OdbKeyBuildHasher,
+            ),
+            page_used: Vec::new(),
+            clock_hand: 0,
+            page_cap,
+            probe_buf: Vec::new(),
+            probe_range: None,
             page_reads: 0,
             prefix_hint: None,
             promote_len: 0,
@@ -283,6 +320,9 @@ impl PointMidx {
     }
 
     pub(in crate::store) fn allow_resident(&mut self, budget: &mut usize) {
+        if self.count() >= 131_072 {
+            self.page_cap = self.page_cap.max(ADAPTIVE_MAX_PAGES);
+        }
         let Some(len) = self
             .count()
             .checked_mul(self.hash.byte_len() + 8)
@@ -297,8 +337,12 @@ impl PointMidx {
     }
 
     fn batch_covers_tables(&self, lookups: usize) -> bool {
-        lookups >= self.promote_len.div_ceil(PAGE_BYTES).max(128)
-            && (lookups >= 2048 || self.promote_len <= 2 * 1024 * 1024)
+        if self.promote_len <= 8 * 1024 * 1024 {
+            lookups >= self.promote_len.div_ceil(PAGE_BYTES).max(128)
+                && (lookups >= 2048 || self.promote_len <= 2 * 1024 * 1024)
+        } else {
+            lookups >= self.promote_len.div_ceil(8 * PAGE_BYTES).max(2048)
+        }
     }
 
     pub(in crate::store) fn promote_if_beneficial(
@@ -307,12 +351,21 @@ impl PointMidx {
     ) -> Result<(), Error> {
         if self.resident.is_none()
             && self.promote_len != 0
-            && self.promote_len <= 8 * 1024 * 1024
+            && self.promote_len <= PROMOTE_BENEFICIAL_CAP
             && self.batch_covers_tables(expected_lookups)
         {
             self.promote()?;
         }
         Ok(())
+    }
+
+    #[inline]
+    fn promote_threshold(&self) -> usize {
+        if self.promote_len <= 8 * 1024 * 1024 || self.promote_len > PROMOTE_BENEFICIAL_CAP {
+            (self.promote_len / PAGE_BYTES).max(128)
+        } else {
+            2048
+        }
     }
 
     fn promote(&mut self) -> Result<(), Error> {
@@ -337,8 +390,75 @@ impl PointMidx {
         super::super::odb::count_bytes(|perf| perf.point_resident_bytes += self.promote_len);
         self.resident = Some(Arc::new(ResidentMidxTables { oidl, ooff, loff }));
         self.pages.clear();
+        self.page_index.clear();
+        self.page_used.clear();
+        self.clock_hand = 0;
+        self.probe_buf = Vec::new();
+        self.probe_range = None;
         self.promote_len = 0;
         Ok(())
+    }
+
+    fn load_page(
+        &mut self,
+        table: u64,
+        rows: usize,
+        width: usize,
+        row: usize,
+    ) -> Result<usize, Error> {
+        let per_page = PAGE_BYTES / width;
+        let first = row - row % per_page;
+        let at = table + first as u64 * width as u64;
+        if let Some(&slot) = self.page_index.get(&at) {
+            self.page_used[slot] = true;
+            return Ok(slot);
+        }
+        let byte_len = (rows - first).min(per_page) * width;
+        self.ensure_open()?;
+        if self.pages.len() < self.page_cap {
+            let mut data = vec![0u8; byte_len];
+            let file = self
+                .file
+                .as_mut()
+                .ok_or(Error::Malformed("multi-pack-index file handle"))?;
+            file_read_exact_at(file, &mut data, at)?;
+            self.page_reads += 1;
+            let slot = self.pages.len();
+            self.pages.push((at, data));
+            self.page_used.push(true);
+            self.page_index.insert(at, slot);
+            return Ok(slot);
+        }
+        let cap = self.pages.len();
+        let victim = loop {
+            let idx = self.clock_hand % cap;
+            self.clock_hand = (idx + 1) % cap;
+            if self.page_used[idx] {
+                self.page_used[idx] = false;
+            } else {
+                break idx;
+            }
+        };
+        let old_key = self.pages[victim].0;
+        self.page_index.remove(&old_key);
+        self.pages[victim].0 = u64::MAX;
+        self.page_used[victim] = false;
+        let mut data = std::mem::take(&mut self.pages[victim].1);
+        data.resize(byte_len, 0);
+        let file = self
+            .file
+            .as_mut()
+            .ok_or(Error::Malformed("multi-pack-index file handle"))?;
+        if let Err(err) = file_read_exact_at(file, &mut data, at) {
+            data.clear();
+            self.pages[victim].1 = data;
+            return Err(err.into());
+        }
+        self.pages[victim] = (at, data);
+        self.page_used[victim] = true;
+        self.page_index.insert(at, victim);
+        self.page_reads += 1;
+        Ok(victim)
     }
 
     fn record(
@@ -351,7 +471,7 @@ impl PointMidx {
         if row >= rows {
             return Err(Error::Malformed("multi-pack-index row"));
         }
-        if self.promote_len != 0 && self.page_reads >= (self.promote_len / PAGE_BYTES).max(128) {
+        if self.promote_len != 0 && self.page_reads >= self.promote_threshold() {
             self.promote()?;
         }
         if self.resident.is_some() {
@@ -378,27 +498,9 @@ impl PointMidx {
         }
         let per_page = PAGE_BYTES / width;
         let first = row - row % per_page;
-        let at = table + first as u64 * width as u64;
-        if let Some(pos) = self.pages.iter().position(|(key, _)| *key == at) {
-            self.pages[..=pos].rotate_right(1);
-        } else {
-            let mut data = if self.pages.len() == MAX_PAGES {
-                self.pages.pop().map(|(_, data)| data).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            data.resize((rows - first).min(per_page) * width, 0);
-            self.ensure_open()?;
-            let file = self
-                .file
-                .as_mut()
-                .ok_or(Error::Malformed("multi-pack-index file handle"))?;
-            file_read_exact_at(file, &mut data, at)?;
-            self.page_reads += 1;
-            self.pages.insert(0, (at, data));
-        }
+        let slot = self.load_page(table, rows, width, row)?;
         let start = (row - first) * width;
-        Ok(&self.pages[0].1[start..start + width])
+        Ok(&self.pages[slot].1[start..start + width])
     }
 
     fn id(&mut self, row: usize) -> Result<Oid, Error> {
@@ -413,8 +515,8 @@ impl PointMidx {
         hi: usize,
         hint: Option<(usize, usize)>,
     ) -> (usize, usize) {
-        let fraction = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]));
-        let rank = lo + (((hi - lo) as u64 * fraction) >> 16) as usize;
+        let fraction = u64::from(u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]));
+        let rank = lo + (((hi - lo) as u64 * fraction) >> 32) as usize;
         let adjusted = match hint {
             Some((last, row)) if last >= lo && last <= rank && rank - last < (hi - lo) / 4 => {
                 row + (rank - last)
@@ -425,19 +527,26 @@ impl PointMidx {
     }
 
     fn lower_bound(&mut self, id: Oid) -> Result<usize, Error> {
+        Ok(self.lower_bound_exact(id)?.0)
+    }
+
+    fn lower_bound_exact(&mut self, id: Oid) -> Result<(usize, Option<bool>), Error> {
         let first = id.as_bytes()[0] as usize;
         let (mut lo, mut hi) = (self.fanout[first], self.fanout[first + 1]);
+        let bucket_end = hi;
         if let Some(resident) = &self.resident {
             let width = self.hash.byte_len();
+            let bytes = id.as_bytes();
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if &resident.oidl[mid * width..][..width] < id.as_bytes() {
+                if &resident.oidl[mid * width..][..width] < bytes {
                     lo = mid + 1;
                 } else {
                     hi = mid;
                 }
             }
-            return Ok(lo);
+            let matched = lo < bucket_end && &resident.oidl[lo * width..][..width] == bytes;
+            return Ok((lo, Some(matched)));
         }
         if lo < hi {
             let bytes = id.as_bytes();
@@ -446,11 +555,165 @@ impl PointMidx {
             let width = self.hash.byte_len();
             let rows = PAGE_BYTES / width;
             let page = estimate - estimate % rows;
+            let page_at = self.oidl_start + page as u64 * width as u64;
+            if hi - lo >= 1024 && !self.page_index.contains_key(&page_at) {
+                if let Some((p_start, p_end)) = self.probe_range
+                    && p_start >= lo
+                    && p_end <= hi
+                    && p_end > p_start
+                {
+                    let p_len = (p_end - p_start) * width;
+                    if self.probe_buf.len() >= p_len {
+                        let first_k = &self.probe_buf[..width];
+                        let last_k = &self.probe_buf[p_len - width..p_len];
+                        if bytes >= first_k && bytes <= last_k {
+                            let (mut l, mut r) = (p_start, p_end);
+                            while l < r {
+                                let mid = l + (r - l) / 2;
+                                if &self.probe_buf[(mid - p_start) * width..][..width] < bytes {
+                                    l = mid + 1;
+                                } else {
+                                    r = mid;
+                                }
+                            }
+                            let matched = l < p_end
+                                && &self.probe_buf[(l - p_start) * width..][..width] == bytes;
+                            return Ok((l, Some(matched)));
+                        }
+                    }
+                }
+                if self.promote_len != 0 && self.page_reads >= self.promote_threshold() {
+                    self.promote()?;
+                    if let Some(resident) = &self.resident {
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            if &resident.oidl[mid * width..][..width] < bytes {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        let matched =
+                            lo < bucket_end && &resident.oidl[lo * width..][..width] == bytes;
+                        return Ok((lo, Some(matched)));
+                    }
+                }
+                self.ensure_open()?;
+                let probe_rows = (CENTER_PROBE_BYTES / width).max(1);
+                let win_rows = probe_rows.min(hi - lo);
+                let w_start = estimate
+                    .saturating_sub(win_rows / 2)
+                    .clamp(lo, hi - win_rows);
+                let byte_len = win_rows * width;
+                if self.probe_buf.len() < byte_len {
+                    self.probe_buf.resize(byte_len, 0);
+                }
+                let oidl_start = self.oidl_start;
+                let file = self
+                    .file
+                    .as_mut()
+                    .ok_or(Error::Malformed("multi-pack-index file handle"))?;
+                self.probe_range = None;
+                file_read_exact_at(
+                    file,
+                    &mut self.probe_buf[..byte_len],
+                    oidl_start + w_start as u64 * width as u64,
+                )?;
+                self.page_reads += 1;
+                let w_end = w_start + win_rows;
+                self.probe_range = Some((w_start, w_end));
+                let first_k = &self.probe_buf[..width];
+                let last_k = &self.probe_buf[(win_rows - 1) * width..byte_len];
+                if bytes <= first_k {
+                    if bytes == first_k {
+                        return Ok((w_start, Some(true)));
+                    }
+                    hi = w_start;
+                } else if bytes > last_k {
+                    lo = w_end;
+                } else {
+                    let (mut l, mut r) = (w_start + 1, w_end);
+                    while l < r {
+                        let mid = l + (r - l) / 2;
+                        if &self.probe_buf[(mid - w_start) * width..][..width] < bytes {
+                            l = mid + 1;
+                        } else {
+                            r = mid;
+                        }
+                    }
+                    let matched =
+                        l < w_end && &self.probe_buf[(l - w_start) * width..][..width] == bytes;
+                    return Ok((l, Some(matched)));
+                }
+                let mut step = probe_rows;
+                let mut went_left = hi == w_start;
+                let mut went_right = lo == w_end;
+                while lo < hi {
+                    let win_rows = probe_rows.min(hi - lo);
+                    let target = if went_left && went_right {
+                        (lo + (hi - lo) / 2).saturating_sub(win_rows / 2)
+                    } else if went_left {
+                        hi.saturating_sub(step)
+                    } else {
+                        (lo + step).saturating_sub(win_rows)
+                    };
+                    let ws = target.clamp(lo, hi - win_rows);
+                    let bl = win_rows * width;
+                    let file = self
+                        .file
+                        .as_mut()
+                        .ok_or(Error::Malformed("multi-pack-index file handle"))?;
+                    self.probe_range = None;
+                    file_read_exact_at(
+                        file,
+                        &mut self.probe_buf[..bl],
+                        oidl_start + ws as u64 * width as u64,
+                    )?;
+                    self.page_reads += 1;
+                    let we = ws + win_rows;
+                    self.probe_range = Some((ws, we));
+                    let fk = &self.probe_buf[..width];
+                    let lk = &self.probe_buf[(win_rows - 1) * width..bl];
+                    if bytes <= fk {
+                        if bytes == fk {
+                            return Ok((ws, Some(true)));
+                        }
+                        hi = ws;
+                        went_left = true;
+                        step = step.saturating_mul(2);
+                    } else if bytes > lk {
+                        lo = we;
+                        went_right = true;
+                        step = step.saturating_mul(2);
+                    } else {
+                        let (mut l, mut r) = (ws + 1, we);
+                        while l < r {
+                            let mid = l + (r - l) / 2;
+                            if &self.probe_buf[(mid - ws) * width..][..width] < bytes {
+                                l = mid + 1;
+                            } else {
+                                r = mid;
+                            }
+                        }
+                        let matched =
+                            l < we && &self.probe_buf[(l - ws) * width..][..width] == bytes;
+                        return Ok((l, Some(matched)));
+                    }
+                }
+                return Ok((lo, Some(false)));
+            }
             let start = page.max(lo);
             let end = (page + rows).min(hi);
-            self.record(self.oidl_start, self.count(), width, start)?;
+            if self.promote_len != 0 && self.page_reads >= self.promote_threshold() {
+                self.promote()?;
+            }
+            let slot = if self.resident.is_none() {
+                self.load_page(self.oidl_start, self.count(), width, start)?
+            } else {
+                0
+            };
             let data = match &self.resident {
-                None => self.pages[0].1.as_slice(),
+                None => self.pages[slot].1.as_slice(),
                 Some(resident) => &resident.oidl[page * width..],
             };
             let at = |row: usize| {
@@ -466,9 +729,16 @@ impl PointMidx {
                     let probe_page = probe_start - probe_start % rows;
                     let p_start = probe_page.max(lo);
                     let p_end = (probe_page + rows).min(probe_end);
-                    self.record(self.oidl_start, self.count(), width, p_start)?;
+                    if self.promote_len != 0 && self.page_reads >= self.promote_threshold() {
+                        self.promote()?;
+                    }
+                    let slot = if self.resident.is_none() {
+                        self.load_page(self.oidl_start, self.count(), width, p_start)?
+                    } else {
+                        0
+                    };
                     let data = match &self.resident {
-                        None => self.pages[0].1.as_slice(),
+                        None => self.pages[slot].1.as_slice(),
                         Some(resident) => &resident.oidl[probe_page * width..],
                     };
                     let at_p = |row: usize| {
@@ -491,7 +761,7 @@ impl PointMidx {
                                 r = mid;
                             }
                         }
-                        return Ok(l);
+                        return Ok((l, Some(l < p_end && at_p(l) == bytes)));
                     }
                 }
             } else if at(end - 1) < bytes {
@@ -502,9 +772,16 @@ impl PointMidx {
                     let probe_page = probe_row - probe_row % rows;
                     let p_start = probe_page.max(lo);
                     let p_end = (probe_page + rows).min(hi);
-                    self.record(self.oidl_start, self.count(), width, p_start)?;
+                    if self.promote_len != 0 && self.page_reads >= self.promote_threshold() {
+                        self.promote()?;
+                    }
+                    let slot = if self.resident.is_none() {
+                        self.load_page(self.oidl_start, self.count(), width, p_start)?
+                    } else {
+                        0
+                    };
                     let data = match &self.resident {
-                        None => self.pages[0].1.as_slice(),
+                        None => self.pages[slot].1.as_slice(),
                         Some(resident) => &resident.oidl[probe_page * width..],
                     };
                     let at_p = |row: usize| {
@@ -527,7 +804,7 @@ impl PointMidx {
                                 r = mid;
                             }
                         }
-                        return Ok(l);
+                        return Ok((l, Some(l < p_end && at_p(l) == bytes)));
                     }
                 }
             } else {
@@ -541,7 +818,7 @@ impl PointMidx {
                         hi = mid;
                     }
                 }
-                return Ok(lo);
+                return Ok((lo, Some(lo < end && at(lo) == bytes)));
             }
         }
         while lo < hi {
@@ -552,7 +829,7 @@ impl PointMidx {
                 hi = mid;
             }
         }
-        Ok(lo)
+        Ok((lo, None))
     }
 
     fn location(&mut self, row: usize) -> Result<(usize, u64), Error> {
@@ -580,13 +857,20 @@ impl PointMidx {
     }
 
     pub(in crate::store) fn contains(&mut self, id: Oid) -> Result<bool, Error> {
-        let row = self.lower_bound(id)?;
-        Ok(row < self.count() && self.id(row)? == id)
+        let (row, exact) = self.lower_bound_exact(id)?;
+        match exact {
+            Some(found) => Ok(found),
+            None => Ok(row < self.count() && self.id(row)? == id),
+        }
     }
 
     pub(in crate::store) fn find(&mut self, id: Oid) -> Result<Option<(usize, u64)>, Error> {
-        let row = self.lower_bound(id)?;
-        if row == self.count() || self.id(row)? != id {
+        let (row, exact) = self.lower_bound_exact(id)?;
+        let found = match exact {
+            Some(matched) => matched,
+            None => row < self.count() && self.id(row)? == id,
+        };
+        if !found {
             return Ok(None);
         }
         self.location(row).map(Some)
@@ -2175,6 +2459,103 @@ mod tests {
             midx.ensure_open(),
             Err(Error::Checksum("multi-pack-index chain"))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn point_midx_large_bucket_centered_probe_scaling_and_repeat_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hash = HashKind::Sha1;
+        let width = hash.byte_len();
+        let p0 = format!("pack-{}.idx", "55".repeat(width));
+        let mut pnam = p0.as_bytes().to_vec();
+        pnam.push(0);
+        while pnam.len() % 4 != 0 {
+            pnam.push(0);
+        }
+        let mut hit_reads = Vec::new();
+        let mut miss_reads = Vec::new();
+        for &n in &[1536usize, 3072, 6144] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("multi-pack-index");
+            let table_end = 12u64 + 5 * 12;
+            let pnam_start = table_end;
+            let oidf_start = pnam_start + pnam.len() as u64;
+            let oidl_start = oidf_start + FANOUT_SIZE as u64;
+            let ooff_start = oidl_start + (n * width) as u64;
+            let body_len = ooff_start + (n * 8) as u64;
+            let mut raw = Vec::with_capacity(body_len as usize + width);
+            raw.extend_from_slice(b"MIDX");
+            raw.extend_from_slice(&[1, 1, 4, 0]);
+            raw.extend_from_slice(&1u32.to_be_bytes());
+            for (tag, off) in [
+                (b"PNAM", pnam_start),
+                (b"OIDF", oidf_start),
+                (b"OIDL", oidl_start),
+                (b"OOFF", ooff_start),
+                (b"\0\0\0\0", body_len),
+            ] {
+                raw.extend_from_slice(tag);
+                raw.extend_from_slice(&off.to_be_bytes());
+            }
+            raw.extend_from_slice(&pnam);
+            for _ in 0..256 {
+                raw.extend_from_slice(&(n as u32).to_be_bytes());
+            }
+            let mut oids = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut oid_raw = [0u8; 20];
+                oid_raw[0] = 0x00;
+                let frac = ((i as u64) * (u32::MAX as u64)) / (n as u64);
+                oid_raw[1..5].copy_from_slice(&(frac as u32).to_be_bytes());
+                oid_raw[19] = 0x02;
+                let oid = Oid::from_bytes(hash, &oid_raw).map_err(Error::from)?;
+                raw.extend_from_slice(oid.as_bytes());
+                oids.push(oid);
+            }
+            for i in 0..n {
+                raw.extend_from_slice(&0u32.to_be_bytes());
+                raw.extend_from_slice(&((128 + i * 16) as u32).to_be_bytes());
+            }
+            raw.resize(raw.len() + width, 0);
+            std::fs::write(&path, &raw)?;
+
+            let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+            let mut budget = MAX_POSITIONAL_INDEX_BYTES;
+            let mut midx =
+                PointMidx::open(&anchor, b"multi-pack-index", hash, 16, None, &mut budget)?;
+            let target = oids[n / 2];
+            assert!(midx.contains(target)?);
+            let after_first_hit = midx.page_reads;
+            assert!(
+                after_first_hit <= 2,
+                "n={n}: PointMidx centered probe hit should take <=2 reads, got {after_first_hit}"
+            );
+            for _ in 0..16 {
+                assert!(midx.contains(target)?);
+            }
+            assert_eq!(
+                midx.page_reads, after_first_hit,
+                "n={n}: repeated PointMidx centered-probe lookup must not re-read from disk"
+            );
+            hit_reads.push(after_first_hit);
+
+            let mut miss_raw = oids[n / 3].as_bytes().to_vec();
+            miss_raw[19] = 0x03;
+            let miss_oid = Oid::from_bytes(hash, &miss_raw).map_err(Error::from)?;
+            let before_miss = midx.page_reads;
+            assert!(!midx.contains(miss_oid)?);
+            let delta = midx.page_reads - before_miss;
+            assert!(
+                delta <= 3,
+                "n={n}: PointMidx centered probe miss should take <=3 reads, got {delta}"
+            );
+            miss_reads.push(delta);
+        }
+        assert!(
+            hit_reads[2] <= hit_reads[0] + 2 && miss_reads[2] <= miss_reads[0] + 2,
+            "PointMidx large-bucket centered probes scaled super-logarithmically: hits={hit_reads:?} misses={miss_reads:?}"
+        );
         Ok(())
     }
 }

@@ -1288,15 +1288,18 @@ again. Runs that reached a version separately stay separate. `-C` also searches 
 including by mode alone (default 40), and takes the best block of any file. Given twice, it searches every parent file when the commit
 creates the blamed file. Given three times, it always searches every parent
 file. Copy detection does not apply to the uncommitted revision.
-Ignored revisions come from the default `.git-blame-ignore-revs` list,
-`blame.ignoreRevsFile`, `--ignore-revs-file` and
-`--ignore-rev`. Files list full object names with `#` comments. An empty
-file name forgets the files named before it. Lines that an ignored commit
-changed move to the most similar line of the same first-parent hunk, by
-shared byte pairs, falling back to the proportional position. Inserted lines
-move to an adjacent parent line only when they share byte pairs with it, and
-otherwise stay with the ignored commit. This heuristic can choose a
-different parent line than C Git. `blame.markIgnoredLines` and
+Ignored revisions come from `blame.ignoreRevsFile`, `--ignore-revs-file`,
+and `--ignore-rev`. Following `git 2.56.1`, `rgit` does not auto-load a
+root `.git-blame-ignore-revs` file when `blame.ignoreRevsFile` is unset
+(unlike `git 2.98.0`, which auto-loads `.git-blame-ignore-revs` from the
+worktree root or bare `HEAD` tree unless disabled via
+`blame.ignoreRevsFile=`, `--no-ignore-revs-file`, or
+`--ignore-revs-file=""`). Files list full object names with `#` comments.
+An empty file name or `--no-ignore-revs-file` forgets the files named
+before it. Lines changed by an ignored commit are remapped into the
+first-parent hunk with Git's two-pass fuzzy line matcher (using
+byte-fingerprint similarity and exact parent-hunk fallback), matching C Git
+attribution across SHA-1 and SHA-256. `blame.markIgnoredLines` and
 `blame.markUnblamableLines` add `?` and `*` markers and the porcelain
 `ignored` and `unblamable` lines. `blame.blankBoundary`, `blame.showRoot`,
 `blame.showEmail` and `blame.date` set the matching defaults. Human blame
@@ -6359,3 +6362,43 @@ estimated value, and the explicit override:
     caching, zero-ODB tag peeling, bounded `refname:short` disambiguation,
     windowed `mark_present`, gap-bounded clustered `.idx` reads, single-open
     pack directories, and lazy cold loose scans.
+
+## Wave 24 megarepo cliffs, storage, and blame notes (PWR-1328..PWR-1331)
+
+- **Unindexed path-limited `log` and combined diff (`PWR-1328`)**:
+  - Unindexed `log -n N -- <pathspec>` streams via lazy priority-queue
+    history simplification with shallow TREESAME checks, sorted-`.idx` path
+    prefetch, single-read `CDAT` commit-graph walks, and parallel
+    delta-cached tree scans while preserving exact Git revision ordering,
+    full-hex raw formatting, and ADR-0003/ADR-0004/ADR-0005/Bomb Guard
+    invariants.
+  - Combined diffs (`-c` / `--cc`) batch tree levels in sorted `.idx` order
+    and reuse walk context across commits with byte-identical output across
+    SHA-1 and SHA-256.
+- **Parallel `status` `lstat`, Linux `DirCache`, and distant `checkout` (`PWR-1329`)**:
+  - Cold-I/O `status` and worktree `diff` run parallel chunked `lstat` and
+    walk refreshes with a bounded Linux LRU `DirCache` and empty-directory
+    pruning while preserving anchored `fsx` traversal (ADR-0004), APFS
+    generation/unmap safety (ADR-0010, PWR-174), and Bomb Guard checks.
+  - Distant `checkout` hoists worker sessions, opens ODB readers lazily, and
+    retains post-confirm exact-metadata guards without weakening ADR-0003
+    lock-then-rename durability or journal crash recovery.
+- **Unindexed `rev-list`, bounded `.idx`/MIDX windowing, and graph walks (`PWR-1330`)**:
+  - Positional pack and MIDX point lookups (`PointIndex`/`PointMidx`) use an
+    adaptive bounded cache and 256 KiB pack windows, and unindexed
+    `rev-list --count` uses sequential packed-commit scanning while
+    preserving Chromium 18.87M-object / 604 MiB MIDX memory and FD bounds
+    and failing closed on corrupt pack/index records.
+  - `merge-base` and `merge-tree` eliminate redundant startup, seed-lookup,
+    and `GDA2` generation-data reads without relaxing commit-graph
+    validation.
+- **`blame --ignore-revs-file` parity and unindexed acceleration (`PWR-1331`)**:
+  - Preserves `git 2.56.1`'s explicit ignore-revs default (does not
+    auto-load `.git-blame-ignore-revs` when `blame.ignoreRevsFile` is
+    unset), while documenting black-box verified `git 2.98.0` auto-load
+    behavior (worktree root + bare `HEAD` tree, disabled via
+    `blame.ignoreRevsFile=`, `--no-ignore-revs-file`, or
+    `--ignore-revs-file=""`).
+  - Matches Git's two-pass fuzzy `--ignore-revs-file` hunk remapping across
+    SHA-1 and SHA-256 (verified 100% byte-identical on `NixOS/nixpkgs`
+    `all-packages.nix`) and accelerates unindexed `blame` history walks.

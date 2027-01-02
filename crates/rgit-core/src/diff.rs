@@ -969,7 +969,59 @@ impl Repository {
                     crate::status::record_clean_diff();
                     return Ok(DiffReport::default());
                 }
-                indexed_attributes = collect_attributes();
+                #[cfg(not(target_os = "macos"))]
+                let collect_attributes_for_dirty = |dirty_positions: &[usize]| -> Vec<IndexEntry> {
+                    if dirty_positions.len() >= view.len() / 4 {
+                        return collect_attributes();
+                    }
+                    let mut checked_dirs = std::collections::HashSet::<&[u8]>::new();
+                    let mut attr_buf = Vec::new();
+                    let mut out = Vec::new();
+                    let mut push_attr = |attr_path: &[u8]| {
+                        let mut pos = view.lower_bound(attr_path);
+                        while let Some(entry) = view.get(pos) {
+                            if entry.path != attr_path {
+                                break;
+                            }
+                            out.push(entry.to_index_entry());
+                            pos += 1;
+                        }
+                    };
+                    push_attr(b".gitattributes");
+                    for &pos in dirty_positions {
+                        let path = view.path(pos);
+                        for (idx, &byte) in path.iter().enumerate() {
+                            if byte == b'/' && checked_dirs.insert(&path[..idx]) {
+                                attr_buf.clear();
+                                attr_buf.extend_from_slice(&path[..idx]);
+                                attr_buf.extend_from_slice(b"/.gitattributes");
+                                push_attr(&attr_buf);
+                            }
+                        }
+                    }
+                    out.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+                    out
+                };
+                #[cfg(not(target_os = "macos"))]
+                let use_dirty_attrs = from_index
+                    && monitor.is_none()
+                    && checks.covers_all_entries()
+                    && checks.dirty_count() < view.len() / 4;
+                #[cfg(target_os = "macos")]
+                let use_dirty_attrs = false;
+                indexed_attributes = if use_dirty_attrs {
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let dirty = checks.dirty_positions();
+                        collect_attributes_for_dirty(&dirty)
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        unreachable!()
+                    }
+                } else {
+                    collect_attributes()
+                };
                 let mut worktree = WorktreeRead::new_lazy_with_snapshot(
                     self,
                     &anchor,
@@ -3117,13 +3169,21 @@ pub(crate) struct ContentChecks<'a> {
     stats: Vec<StatCheck>,
     #[cfg(not(target_os = "macos"))]
     all_match: bool,
+    #[cfg(not(target_os = "macos"))]
+    dirty_count: usize,
     trust: &'a crate::status::Trust,
 }
 
 impl<'a> ContentChecks<'a> {
     const WINDOW: usize = 8192;
+    /// Cover huge monorepos (e.g. 881k-file winget-pkgs, 435k crates.io-index)
+    /// in a single parallel stat pass (~1 byte/entry = 881 KiB for 881k files).
+    #[cfg(not(target_os = "macos"))]
+    const STAT_MAX_WINDOW: usize = 4 * 1024 * 1024;
     const PARALLEL_THRESHOLD: usize = 512;
     const MAX_WORKERS: usize = 12;
+    #[cfg(target_os = "linux")]
+    const IO_STAT_MAX_WORKERS: usize = 24;
 
     pub(crate) fn new(
         index: &'a IndexView,
@@ -3149,6 +3209,8 @@ impl<'a> ContentChecks<'a> {
             stats: Vec::new(),
             #[cfg(not(target_os = "macos"))]
             all_match: false,
+            #[cfg(not(target_os = "macos"))]
+            dirty_count: 0,
             trust,
         }
     }
@@ -3158,6 +3220,28 @@ impl<'a> ContentChecks<'a> {
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn all_entries_proven(&self) -> bool {
         self.all_match && self.stat_start == 0 && self.stats.len() == self.index.len()
+    }
+
+    /// True when `self.stats` covers every index entry `0..index.len()`.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn covers_all_entries(&self) -> bool {
+        self.stat_start == 0 && self.stats.len() == self.index.len()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn dirty_count(&self) -> usize {
+        self.dirty_count
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn dirty_positions(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.dirty_count);
+        for (idx, &state) in self.stats.iter().enumerate() {
+            if state != StatCheck::Match {
+                out.push(self.stat_start + idx);
+            }
+        }
+        out
     }
 
     // Plain regular files and supported symlinks can be proven by stat.
@@ -3199,6 +3283,13 @@ impl<'a> ContentChecks<'a> {
         entry: EntryRef<'_>,
     ) -> Result<Option<(u8, Option<Version>)>, Error> {
         if self.workers == 1 {
+            return reader.change_row(entry, None);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if self.covers_all_entries()
+            && self.dirty_count < Self::PARALLEL_THRESHOLD
+            && reader.monitor.paths().next().is_none()
+        {
             return reader.change_row(entry, None);
         }
         if position >= self.start + self.rows.len() {
@@ -3312,13 +3403,17 @@ impl<'a> ContentChecks<'a> {
                 }
             })
             .collect();
-        self.all_match = self.stats.len() == self.index.len()
-            && self.stats.iter().all(|&s| s == StatCheck::Match);
+        self.dirty_count = self
+            .stats
+            .iter()
+            .filter(|&&s| s != StatCheck::Match)
+            .count();
+        self.all_match = self.stats.len() == self.index.len() && self.dirty_count == 0;
     }
 
     #[cfg(not(target_os = "macos"))]
     fn prove_diff_clean(&mut self, anchor: &Anchor) -> bool {
-        if self.index.len() > Self::WINDOW * 16 {
+        if self.index.len() > Self::STAT_MAX_WINDOW {
             return false;
         }
         if !self.parallel_stat() {
@@ -3339,11 +3434,10 @@ impl<'a> ContentChecks<'a> {
     pub(crate) fn prefetch_stats_detached(&mut self, anchor: &Anchor, start: usize) -> bool {
         if self.workers > 1 && start >= self.stat_start + self.stats.len() {
             self.stat_start = start;
-            let count = (self.index.len() - start).min(Self::WINDOW * 16);
+            let count = (self.index.len() - start).min(Self::STAT_MAX_WINDOW);
             let (stats, parallel) = self.stat_candidates_at(anchor, start, count);
-            self.all_match = start == 0
-                && stats.len() == self.index.len()
-                && stats.iter().all(|&s| s == StatCheck::Match);
+            self.dirty_count = stats.iter().filter(|&&s| s != StatCheck::Match).count();
+            self.all_match = start == 0 && stats.len() == self.index.len() && self.dirty_count == 0;
             self.stats = stats;
             return parallel;
         }
@@ -3359,30 +3453,80 @@ impl<'a> ContentChecks<'a> {
     ) -> (Vec<StatCheck>, bool) {
         let trust = self.trust;
         let index = self.index;
-        // Avoid repeatedly opening upper-level parents on medium indexes.
-        // Retain finer balancing for larger or uneven trees.
-        let chunks = if count < Self::WINDOW { 2 } else { 8 };
-        let ranges = partition_index_by_dir(index, start, count, self.workers * chunks);
-        let parallel_batch = ranges.len() > 1;
         let mut result = vec![StatCheck::Read; count];
+        // Cold-dentry `lstat` is blocking disk I/O rather than CPU-bound, while
+        // warm RAM-cached `lstat` is hurt by spawning more threads than CPUs.
+        // Probe a tiny head+tail sample (64 entries, reused in `result`) on
+        // Linux large indexes to distinguish warm page cache (~0.2ms) from
+        // cold/evicted disk I/O (>=1.2ms) and scale up to 24 I/O workers only
+        // when disk I/O actually stalls.
+        #[cfg(target_os = "linux")]
+        let (target_workers, head_done, tail_done, caller_dirs) = if count >= 4096 {
+            const PROBE_SIDE: usize = 32;
+            let mut dirs = crate::status::DirCache::new(anchor);
+            let probe_start = std::time::Instant::now();
+            for (offset, slot) in result[..PROBE_SIDE].iter_mut().enumerate() {
+                let pos = start + offset;
+                if index.plain(pos)
+                    && let Some(entry) = index.get(pos)
+                    && matches!(entry.mode, 0o100644 | 0o100755 | 0o120000)
+                    && trust.unchanged(pos, &entry, &mut dirs)
+                {
+                    *slot = StatCheck::Match;
+                }
+            }
+            let tail_base = count - PROBE_SIDE;
+            for (offset, slot) in result[tail_base..].iter_mut().enumerate() {
+                let pos = start + tail_base + offset;
+                if index.plain(pos)
+                    && let Some(entry) = index.get(pos)
+                    && matches!(entry.mode, 0o100644 | 0o100755 | 0o120000)
+                    && trust.unchanged(pos, &entry, &mut dirs)
+                {
+                    *slot = StatCheck::Match;
+                }
+            }
+            let elapsed = probe_start.elapsed();
+            let workers = if elapsed >= std::time::Duration::from_micros(1_200) {
+                (count / 2048).clamp(self.workers, Self::IO_STAT_MAX_WORKERS)
+            } else {
+                self.workers
+            };
+            (workers, PROBE_SIDE, PROBE_SIDE, Some(dirs))
+        } else {
+            (self.workers.min(count.div_ceil(1024).max(2)), 0, 0, None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (target_workers, head_done, tail_done, caller_dirs): (
+            usize,
+            usize,
+            usize,
+            Option<crate::status::DirCache<'_>>,
+        ) = (self.workers, 0, 0, None);
+        let rem_start = start + head_done;
+        let rem_count = count - head_done - tail_done;
+        // Directory-aligned chunks avoid duplicate directory opens across
+        // workers; keep coarser chunks on warm/medium trees and finer
+        // balancing when scaled up for cold uneven trees.
+        let chunks = if target_workers > self.workers { 4 } else { 2 };
+        let ranges = partition_index_by_dir(index, rem_start, rem_count, target_workers * chunks);
+        let parallel_batch = ranges.len() > 1;
         let io_scope = crate::fsx::current_io_scope();
-        let mut tail = result.as_mut_slice();
+        let mut tail = &mut result[head_done..count - tail_done];
         type StatChunk<'b> = std::sync::Mutex<Option<(usize, &'b mut [StatCheck])>>;
         let mut work: Vec<StatChunk<'_>> = Vec::with_capacity(ranges.len());
         for (lo, hi) in ranges {
             let (chunk, rest) = tail.split_at_mut(hi - lo);
             tail = rest;
-            work.push(std::sync::Mutex::new(Some((start + lo, chunk))));
+            work.push(std::sync::Mutex::new(Some((rem_start + lo, chunk))));
         }
-        let workers = self.workers.min(work.len());
-        #[cfg(target_os = "linux")]
-        let workers = workers.min(count.div_ceil(512).max(2));
+        let workers = target_workers.min(work.len());
         let next_idx = &std::sync::atomic::AtomicUsize::new(0);
         let work = &work;
         std::thread::scope(|scope| {
-            let run = move |io_scope| {
+            let run = move |io_scope, initial_dirs: Option<crate::status::DirCache<'_>>| {
                 let _guard = crate::fsx::enter_io_scope(io_scope);
-                let mut dirs = crate::status::DirCache::new(anchor);
+                let mut dirs = initial_dirs.unwrap_or_else(|| crate::status::DirCache::new(anchor));
                 loop {
                     let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(slot) = work.get(idx) else { break };
@@ -3402,9 +3546,10 @@ impl<'a> ContentChecks<'a> {
             };
             for _ in 1..workers {
                 let io_scope = io_scope.clone();
-                let _ = std::thread::Builder::new().spawn_scoped(scope, move || run(io_scope));
+                let _ =
+                    std::thread::Builder::new().spawn_scoped(scope, move || run(io_scope, None));
             }
-            run(io_scope);
+            run(io_scope, caller_dirs);
         });
         (result, parallel_batch)
     }
@@ -3506,8 +3651,22 @@ impl<'a> ContentChecks<'a> {
         // and attribute decisions still use the smaller ordered window.
         if start >= self.stat_start + self.stats.len() {
             self.stat_start = start;
-            let count = (index.len() - start).min(Self::WINDOW * 16);
+            #[cfg(not(target_os = "macos"))]
+            let limit = Self::STAT_MAX_WINDOW;
+            #[cfg(target_os = "macos")]
+            let limit = Self::WINDOW * 16;
+            let count = (index.len() - start).min(limit);
             self.stats = self.stat_candidates(reader, start, count);
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.dirty_count = self
+                    .stats
+                    .iter()
+                    .filter(|&&s| s != StatCheck::Match)
+                    .count();
+                self.all_match =
+                    start == 0 && self.stats.len() == index.len() && self.dirty_count == 0;
+            }
         }
     }
 

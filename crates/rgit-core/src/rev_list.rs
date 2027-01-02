@@ -3,9 +3,12 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use crate::history_filter::{Filter, FilterOptions};
-use crate::inspection::{InspectionObjects, decode_tree, object_link, store_corrupt};
+use crate::inspection::{
+    InspectionObjects, decode_tree, object_link, object_link_line, store_corrupt,
+};
 use crate::log_show::Commit;
 use crate::store::commit_graph::{BitSet, WalkGraph, bloom_path_keys};
+use crate::store::odb::{OdbKeyBuildHasher, SmallParents};
 use crate::{BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository};
 use rgit_kernel::tree::TreeMode;
 
@@ -717,6 +720,136 @@ impl RangePaint {
     }
 }
 
+/// Validate commit identity syntax (`<email> <timestamp>`) and extract Unix
+/// seconds, matching `log_show::Person::parse_identity(..., true)` exactly.
+#[inline]
+fn parse_commit_identity_seconds(raw: &[u8]) -> Result<i64, Error> {
+    let malformed = || store_corrupt("Malformed object identity");
+    let open = raw
+        .iter()
+        .position(|&byte| byte == b'<')
+        .ok_or_else(malformed)?;
+    let close = raw
+        .iter()
+        .position(|&byte| byte == b'>')
+        .filter(|close| *close > open)
+        .ok_or_else(malformed)?;
+    let date = raw[close + 1..].trim_ascii();
+    let split = date
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(date.len());
+    let (seconds, _) = date.split_at(split);
+    std::str::from_utf8(seconds)
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(malformed)
+}
+
+#[inline]
+fn split_header_line(data: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match data.iter().position(|&b| b == b'\n') {
+        Some(nl) => (&data[..nl], Some(&data[nl + 1..])),
+        None => (data, None),
+    }
+}
+
+/// Single-pass header-only commit decode (`tree`, `parents`, `committer`
+/// timestamp) with exact validation parity against `Commit::parse` and zero
+/// body scanning when headers end immediately after `committer`.
+pub(crate) fn parse_commit_header(
+    data: &[u8],
+    hash: crate::store::HashKind,
+) -> Result<(ObjectId, Vec<ObjectId>, i64), Error> {
+    let (tree_line, rest) = split_header_line(data);
+    let tree = object_link_line(tree_line, b"tree ", hash)?;
+    let mut rest = rest.ok_or_else(|| store_corrupt("Malformed commit identity headers"))?;
+    let mut parents = Vec::new();
+    let author_line = loop {
+        let (line, next) = split_header_line(rest);
+        if line.starts_with(b"parent ") {
+            parents.push(object_link_line(line, b"parent ", hash)?);
+            rest = next.ok_or_else(|| store_corrupt("Malformed commit identity headers"))?;
+        } else {
+            rest = next.ok_or_else(|| store_corrupt("Malformed commit identity headers"))?;
+            break line;
+        }
+    };
+    let author = author_line
+        .strip_prefix(b"author ")
+        .ok_or_else(|| store_corrupt("Malformed commit identity headers"))?;
+    let (committer_line, after_committer) = split_header_line(rest);
+    let committer = committer_line
+        .strip_prefix(b"committer ")
+        .ok_or_else(|| store_corrupt("Malformed commit identity headers"))?;
+    let _ = parse_commit_identity_seconds(author)?;
+    let seconds = parse_commit_identity_seconds(committer)?;
+    let after = after_committer
+        .filter(|tail| tail.first() == Some(&b'\n') || tail.windows(2).any(|p| p == b"\n\n"))
+        .ok_or_else(|| store_corrupt("Missing object message separator"))?;
+    let _ = after;
+    Ok((tree, parents, seconds))
+}
+
+/// Zero-allocation header-only parent decoder for unindexed `rev-list --count`,
+/// validating `tree`, `parent*`, `author`, `committer`, and message separator
+/// with exact parity against `Commit::parse`.
+fn parse_commit_parents_fast(
+    data: &[u8],
+    hash: crate::store::HashKind,
+) -> Result<SmallParents, Error> {
+    let (tree_line, rest) = split_header_line(data);
+    let _ = object_link_line(tree_line, b"tree ", hash)?;
+    let mut rest = rest.ok_or_else(|| store_corrupt("Malformed commit identity headers"))?;
+    let mut parents = SmallParents::new();
+    let author_line = loop {
+        let (line, next) = split_header_line(rest);
+        if line.starts_with(b"parent ") {
+            parents.push(object_link_line(line, b"parent ", hash)?.oid());
+            rest = next.ok_or_else(|| store_corrupt("Malformed commit identity headers"))?;
+        } else {
+            rest = next.ok_or_else(|| store_corrupt("Malformed commit identity headers"))?;
+            break line;
+        }
+    };
+    let author = author_line
+        .strip_prefix(b"author ")
+        .ok_or_else(|| store_corrupt("Malformed commit identity headers"))?;
+    let (committer_line, after_committer) = split_header_line(rest);
+    let committer = committer_line
+        .strip_prefix(b"committer ")
+        .ok_or_else(|| store_corrupt("Malformed commit identity headers"))?;
+    let _ = parse_commit_identity_seconds(author)?;
+    let _ = parse_commit_identity_seconds(committer)?;
+    if !after_committer
+        .is_some_and(|tail| tail.first() == Some(&b'\n') || tail.windows(2).any(|p| p == b"\n\n"))
+    {
+        return Err(store_corrupt("Missing object message separator"));
+    }
+    Ok(parents)
+}
+
+/// Whether a graph row repeats the date, tree and parents of its commit,
+/// returning the validated committer timestamp on match.
+pub(crate) fn row_matches_committer_time(
+    graph: &WalkGraph,
+    hash: crate::store::HashKind,
+    pos: u32,
+    data: &[u8],
+) -> Result<Option<i64>, Error> {
+    let (tree, parents, seconds) = parse_commit_header(data, hash)?;
+    // Read `tree` first so paged graphs fetch the full `tree + 16B suffix`
+    // CDAT row in a single `pread64` and warm `CdatRowCache` for `time`/`parents`.
+    let matched = graph.tree(pos)? == tree.oid()
+        && graph.time(pos) == seconds
+        && graph
+            .parents(pos)
+            .iter()
+            .map(|&p| graph.id(p))
+            .eq(parents.iter().map(|id| id.oid()));
+    Ok(matched.then_some(seconds))
+}
+
 /// Whether a graph row repeats the date, tree and parents of its commit.
 pub(crate) fn row_matches(
     graph: &WalkGraph,
@@ -724,14 +857,7 @@ pub(crate) fn row_matches(
     pos: u32,
     data: &[u8],
 ) -> Result<bool, Error> {
-    let commit = Commit::parse(data, hash)?;
-    Ok(graph.time(pos) == commit.committer.seconds
-        && graph.tree(pos)? == commit.tree.oid()
-        && graph
-            .parents(pos)
-            .iter()
-            .map(|&p| graph.id(p))
-            .eq(commit.parents.iter().map(|id| id.oid())))
+    Ok(row_matches_committer_time(graph, hash, pos, data)?.is_some())
 }
 
 /// Scan raw commit headers for the `author ` Unix timestamp without allocating
@@ -816,9 +942,9 @@ pub(crate) struct QueryWalk {
     missing: MissingAction,
     missing_commits: Vec<ObjectId>,
     missing_info: HashMap<ObjectId, (ObjectKind, Vec<u8>)>,
-    omitted: HashSet<ObjectId>,
+    omitted: HashSet<ObjectId, OdbKeyBuildHasher>,
     object_ends: Vec<usize>,
-    pub(crate) nodes: HashMap<ObjectId, CommitNode>,
+    pub(crate) nodes: HashMap<ObjectId, CommitNode, OdbKeyBuildHasher>,
     graph: std::sync::Arc<WalkGraph>,
     bloom_active: bool,
     checked: BitSet,
@@ -848,9 +974,9 @@ impl QueryWalk {
             missing: MissingAction::Error,
             missing_commits: Vec::new(),
             missing_info: HashMap::new(),
-            omitted: HashSet::new(),
+            omitted: HashSet::with_hasher(OdbKeyBuildHasher),
             object_ends: Vec::new(),
-            nodes: HashMap::new(),
+            nodes: HashMap::with_hasher(OdbKeyBuildHasher),
             graph: Default::default(),
             bloom_active: false,
             checked: BitSet::default(),
@@ -890,8 +1016,8 @@ impl QueryWalk {
                         actual,
                     });
                 }
-                let commit = Commit::parse(&data, self.hash)?;
-                let parents = self.overrides.take_parents(id, commit.parents);
+                let (tree, commit_parents, time) = parse_commit_header(&data, self.hash)?;
+                let parents = self.overrides.take_parents(id, commit_parents);
                 self.edges += parents.len();
                 if self.edges > self.limits.max_parent_links {
                     return Err(Error::GraphLimit {
@@ -901,8 +1027,8 @@ impl QueryWalk {
                 }
                 entry.insert(CommitNode {
                     parents,
-                    time: commit.committer.seconds,
-                    tree: commit.tree,
+                    time,
+                    tree,
                 })
             }
         })
@@ -3597,12 +3723,13 @@ impl Repository {
         } else if !self.history_boundaries(&common, limits)?.is_empty() {
             return Ok(None);
         }
-        if self.config_bool("core.commitgraph")? == Some(false)
-            || !crate::replace::for_reads(&self.inner)?.is_empty()
-        {
+        if !crate::replace::for_reads(&self.inner)?.is_empty() {
             return Ok(None);
         }
         let revisions = count_roots(revisions, self.object_hash());
+        if self.config_bool("core.commitgraph")? == Some(false) {
+            return self.count_unindexed(revisions, options, limits);
+        }
         // Resolve both endpoints against one ref view. A miss (for example,
         // an exclusion on a merged side branch) needs full subtraction.
         if options.first_parent
@@ -3621,15 +3748,117 @@ impl Repository {
             |graph, _| self.count_graph_rows(graph, revisions, options, limits),
         ) {
             Ok(Some(counted)) => counted,
+            // No commit-graph file is present: use the sequential pack-run
+            // counter instead of building a CommitNode HashMap + BinaryHeap.
+            Ok(None) => self.count_unindexed(revisions, options, limits),
             // The ordinary listing reports the damaged optional graph.
-            Ok(None)
-            | Err(
+            Err(
                 crate::store::Error::Malformed(_)
                 | crate::store::Error::GenerationMismatch(_)
                 | crate::store::Error::Checksum(_),
             ) => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Fast unindexed positive commit reachability counter for repositories
+    /// without a commit-graph (or with `core.commitgraph = false`). Streams
+    /// consecutive packed commits directly out of pack windows with
+    /// header-only decoding and zero `CommitNode` retention.
+    fn count_unindexed(
+        &self,
+        revisions: &[&BStr],
+        options: &RevListOptions,
+        limits: GraphLimits,
+    ) -> Result<Option<usize>, Error> {
+        let hash = self.object_hash();
+        let refs = if revisions.iter().all(|r| *r == b"HEAD".as_slice()) {
+            self.inner.head_view()?
+        } else {
+            self.inner.lookup_view()?
+        };
+        let resolve_id = |raw: &[u8]| -> Result<Option<ObjectId>, Error> {
+            let name = if raw.is_empty() {
+                b"HEAD".as_slice()
+            } else {
+                raw
+            };
+            if let Ok(id) = ObjectId::from_hex(name)
+                && id.kind() == hash
+            {
+                return Ok(Some(id));
+            }
+            if name.contains(&b':')
+                || name.contains(&b'~')
+                || name.contains(&b'^')
+                || name.contains(&b'@')
+            {
+                return Ok(None);
+            }
+            Ok(self
+                .inner
+                .resolve_name_only(name, &refs)?
+                .map(ObjectId::from))
+        };
+
+        let mut raw_tips = Vec::new();
+        for &revision in revisions {
+            let raw: &[u8] = revision.as_ref();
+            if raw.starts_with(b"^")
+                || raw.contains(&b':')
+                || raw.windows(2).any(|p| p == b"..")
+                || raw.windows(3).any(|p| p == b"^{/")
+            {
+                return Ok(None);
+            }
+            let Some(id) = resolve_id(raw)? else {
+                return Ok(None);
+            };
+            raw_tips.push(id);
+        }
+        for (id, _) in self.selected_refs(options, true)? {
+            raw_tips.push(id);
+        }
+        if raw_tips.is_empty() {
+            return Ok(Some(0));
+        }
+
+        let db = self.inner.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        if raw_tips.len() >= 16 {
+            reader.expect_long_walk();
+        }
+        let mut seen_raw = HashSet::with_capacity_and_hasher(raw_tips.len(), OdbKeyBuildHasher);
+        let mut seed_commits = Vec::with_capacity(raw_tips.len());
+        for tip in raw_tips {
+            if !seen_raw.insert(tip) {
+                continue;
+            }
+            let (oid, object) = reader.peel(tip.oid(), None)?;
+            if object.kind == ObjectKind::Commit.kernel() {
+                let parents = parse_commit_parents_fast(&object.data, hash)?;
+                seed_commits.push((oid, parents));
+            }
+        }
+        if seed_commits.is_empty() {
+            return Ok(Some(0));
+        }
+
+        let parent_limit = if options.first_parent { 1 } else { usize::MAX };
+        let count = reader.walk_unindexed_positive_commits(
+            seed_commits,
+            parent_limit,
+            |n| options.selects_parent_count(n),
+            limits.max_commits,
+            limits.max_parent_links,
+            |_, data| parse_commit_parents_fast(data, hash),
+            |resource, limit| Error::GraphLimit { resource, limit },
+            |actual| Error::UnexpectedKind {
+                expected: ObjectKind::Commit,
+                actual: actual.into(),
+            },
+        )?;
+        Ok(Some(count))
     }
 
     fn count_graph_rows(
