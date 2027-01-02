@@ -276,6 +276,7 @@ impl crate::Repository {
             let mut check: HashSet<_> = graph.indexed_entries(&starts).collect();
             let bottoms = starts.split_off(tips.len());
             let Some(mut walker) = Walker::new(
+                self,
                 graph,
                 changes,
                 damaged,
