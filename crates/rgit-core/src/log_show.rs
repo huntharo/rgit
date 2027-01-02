@@ -633,6 +633,237 @@ pub struct ShowDiff<'a> {
     pub filter: Option<&'a DiffFilter>,
 }
 
+/// Compute exact minimum unique hex prefix lengths (`>= min_abbrev`) for a
+/// batch of OIDs in ONE sorted pass over local pack `.idx` files when there
+/// are zero loose object shards and no alternates.
+///
+/// Because every `.idx` OID table is strictly sorted, the longest common hex
+/// prefix between `target` and every other object in a pack is attained by
+/// `target`'s immediate sorted neighbors in its first-byte fanout bucket
+/// (since `min_abbrev >= 4` > 1 nibble, other first-byte buckets cannot extend
+/// the collision past 1 nibble). Returns `None` to fall back cleanly to
+/// `ReadSession::resolve_prefix_cached` whenever loose shards, alternates,
+/// >16 packs, or unexpected `.idx` headers are present.
+#[cfg(unix)]
+fn batch_unique_abbrev_packed(
+    common: &crate::fsx::Anchor,
+    hash: crate::store::HashKind,
+    ids: &[ObjectId],
+    min_abbrev: usize,
+) -> Option<Vec<usize>> {
+    use std::os::unix::fs::FileExt;
+
+    if ids.is_empty() || min_abbrev < 4 {
+        return None;
+    }
+    if common.lstat(b"objects/info/alternates").ok()?.is_some() {
+        return None;
+    }
+    let objects = common.sub(b"objects").ok()?;
+    for (name, _) in objects.read_dir_types(b"").ok()? {
+        if name.len() == 2 && name.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+    }
+    let pack_dir = objects.sub(b"pack").ok()?;
+    let mut idx_names: Vec<Vec<u8>> = pack_dir
+        .read_dir_types(b"")
+        .ok()?
+        .into_iter()
+        .filter_map(|(name, _)| name.ends_with(b".idx").then_some(name))
+        .collect();
+    if idx_names.is_empty() || idx_names.len() > 16 {
+        return None;
+    }
+    idx_names.sort();
+
+    let oid_len = hash.byte_len();
+    let hex_len = oid_len * 2;
+    let mut sorted: Vec<(ObjectId, usize)> =
+        ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    sorted.sort_unstable_by_key(|&(id, _)| id);
+
+    let mut lengths = vec![min_abbrev.min(hex_len); ids.len()];
+    const WINDOW: usize = 4096;
+    let max_per_win = (WINDOW / oid_len).max(1);
+    let mut win_buf = [0u8; WINDOW];
+    let mut idx_hdr = [0u8; 8 + 256 * 4];
+    let mut nbr_buf = [0u8; 32];
+
+    #[inline]
+    fn common_hex_nibbles(a: &[u8], b: &[u8]) -> usize {
+        let mut n = 0usize;
+        for (&x, &y) in a.iter().zip(b) {
+            if x == y {
+                n += 2;
+            } else {
+                if (x >> 4) == (y >> 4) {
+                    n += 1;
+                }
+                break;
+            }
+        }
+        n
+    }
+
+    for idx_name in &idx_names {
+        let (idx_file, idx_meta) = pack_dir.open_read(idx_name).ok()?;
+        let idx_len = idx_meta.len;
+        if idx_len < (idx_hdr.len() + 2 * oid_len) as u64 {
+            return None;
+        }
+        if idx_file.read_at(&mut idx_hdr, 0).ok()? != idx_hdr.len()
+            || &idx_hdr[..8] != b"\xfftOc\x00\x00\x00\x02"
+        {
+            return None;
+        }
+        let fanout = |b: usize| -> usize {
+            let at = 8 + b * 4;
+            u32::from_be_bytes([
+                idx_hdr[at],
+                idx_hdr[at + 1],
+                idx_hdr[at + 2],
+                idx_hdr[at + 3],
+            ]) as usize
+        };
+        let total = fanout(255);
+        if total == 0 {
+            continue;
+        }
+        let oids_start = idx_hdr.len() as u64;
+        let min_end = (total as u64)
+            .checked_mul((oid_len + 8) as u64)?
+            .checked_add(oids_start)?
+            .checked_add((2 * oid_len) as u64)?;
+        if min_end > idx_len {
+            return None;
+        }
+
+        let mut cached_lo = 0usize;
+        let mut cached_count = 0usize;
+
+        for &(id, orig_idx) in &sorted {
+            let target = id.as_bytes();
+            let b0 = usize::from(target[0]);
+            let bucket_lo = if b0 == 0 { 0 } else { fanout(b0 - 1) };
+            let bucket_hi = fanout(b0);
+            if bucket_lo > bucket_hi || bucket_hi > total {
+                return None;
+            }
+            if bucket_lo == bucket_hi {
+                continue;
+            }
+            let mut lo = bucket_lo;
+            let mut hi = bucket_hi;
+            let mut lower_bound = None;
+
+            if cached_count > 0 && cached_lo >= bucket_lo && cached_lo + cached_count <= bucket_hi {
+                let first_c = &win_buf[..oid_len];
+                let last_c = &win_buf[(cached_count - 1) * oid_len..cached_count * oid_len];
+                if target >= first_c && target <= last_c {
+                    let mut a = 0usize;
+                    let mut b = cached_count;
+                    while a < b {
+                        let mid = a + (b - a) / 2;
+                        let cand = &win_buf[mid * oid_len..(mid + 1) * oid_len];
+                        if cand < target {
+                            a = mid + 1;
+                        } else {
+                            b = mid;
+                        }
+                    }
+                    lower_bound = Some(cached_lo + a);
+                } else if target > last_c {
+                    lo = cached_lo + cached_count;
+                }
+            }
+
+            let mut first_probe = true;
+            while lower_bound.is_none() && lo < hi {
+                let count = hi - lo;
+                let (win_lo, win_count) = if count <= max_per_win {
+                    (lo, count)
+                } else if first_probe {
+                    first_probe = false;
+                    let key = u64::from(u16::from_be_bytes([target[1], target[2]]));
+                    let est = bucket_lo + (((bucket_hi - bucket_lo) as u64 * key) >> 16) as usize;
+                    let half = max_per_win / 2;
+                    let start = est.saturating_sub(half).max(lo).min(hi - max_per_win);
+                    (start, max_per_win)
+                } else {
+                    let mid = lo + count / 2;
+                    let half = max_per_win / 2;
+                    let start = mid.saturating_sub(half).max(lo).min(hi - max_per_win);
+                    (start, max_per_win)
+                };
+                let byte_len = win_count * oid_len;
+                let file_off = oids_start + (win_lo as u64) * (oid_len as u64);
+                if idx_file.read_at(&mut win_buf[..byte_len], file_off).ok()? != byte_len {
+                    return None;
+                }
+                cached_lo = win_lo;
+                cached_count = win_count;
+                let first_c = &win_buf[..oid_len];
+                let last_c = &win_buf[(win_count - 1) * oid_len..byte_len];
+                if target < first_c {
+                    hi = win_lo;
+                    continue;
+                }
+                if target > last_c {
+                    lo = win_lo + win_count;
+                    continue;
+                }
+                let mut a = 0usize;
+                let mut b = win_count;
+                while a < b {
+                    let mid = a + (b - a) / 2;
+                    let cand = &win_buf[mid * oid_len..(mid + 1) * oid_len];
+                    if cand < target {
+                        a = mid + 1;
+                    } else {
+                        b = mid;
+                    }
+                }
+                lower_bound = Some(win_lo + a);
+            }
+            let pos = lower_bound.unwrap_or(lo);
+
+            let mut check_row = |row: usize| -> Option<bool> {
+                let bytes: &[u8] =
+                    if cached_count > 0 && row >= cached_lo && row < cached_lo + cached_count {
+                        let rel = (row - cached_lo) * oid_len;
+                        &win_buf[rel..rel + oid_len]
+                    } else {
+                        let off = oids_start + (row as u64) * (oid_len as u64);
+                        if idx_file.read_at(&mut nbr_buf[..oid_len], off).ok()? != oid_len {
+                            return None;
+                        }
+                        &nbr_buf[..oid_len]
+                    };
+                if bytes == target {
+                    return Some(true);
+                }
+                let need = (common_hex_nibbles(target, bytes) + 1).min(hex_len);
+                if need > lengths[orig_idx] {
+                    lengths[orig_idx] = need;
+                }
+                Some(false)
+            };
+
+            if pos > bucket_lo {
+                check_row(pos - 1)?;
+            }
+            if pos < bucket_hi {
+                let exact = check_row(pos)?;
+                if exact && pos + 1 < bucket_hi {
+                    check_row(pos + 1)?;
+                }
+            }
+        }
+    }
+    Some(lengths)
+}
+
 impl Repository {
     pub fn discover_history(directory: &std::path::Path) -> Result<Self, Error> {
         Ok(Self {
@@ -649,8 +880,7 @@ impl Repository {
                     || entry.section.eq_ignore_ascii_case(b"includeif")
             })
         };
-        has_inc(self.inner.config())
-            || self.inner.worktree_config().is_some_and(has_inc)
+        has_inc(self.inner.config()) || self.inner.worktree_config().is_some_and(has_inc)
     }
 
     /// True when the repository has a partial-clone promisor remote configured.
@@ -775,6 +1005,9 @@ impl Repository {
             return Ok(false);
         }
         let mut session = crate::store::odb::ReadSession::new(db);
+        if limit >= 16 {
+            session.expect_long_walk();
+        }
         let tip: ObjectId = match target_rev {
             None => {
                 let refs = self.inner.head_view()?;
@@ -911,35 +1144,30 @@ impl Repository {
             BinaryHeap::with_capacity(limit.min(64) + 4);
         let mut edges = 0usize;
 
-        let load_into = |id: ObjectId,
-                         session: &mut crate::store::odb::ReadSession<
-            crate::store::odb::ObjectDatabase,
-        >,
-                         overrides: &mut crate::graph::ParentOverrides,
-                         nodes: &mut HashMap<
-            ObjectId,
-            ParsedOneline,
-            crate::store::odb::OdbKeyBuildHasher,
-        >,
-                         edges: &mut usize|
-         -> Result<Option<i64>, Error> {
-            let Ok(obj) = session.read(id.oid()) else {
-                return Ok(None);
+        let load_into =
+            |id: ObjectId,
+             session: &mut crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
+             overrides: &mut crate::graph::ParentOverrides,
+             nodes: &mut HashMap<ObjectId, ParsedOneline, crate::store::odb::OdbKeyBuildHasher>,
+             edges: &mut usize|
+             -> Result<Option<i64>, Error> {
+                let Ok(obj) = session.read(id.oid()) else {
+                    return Ok(None);
+                };
+                if obj.kind != crate::store::ObjectKind::Commit {
+                    return Ok(None);
+                }
+                let Some(parsed) = parse_commit(obj.data, id, overrides) else {
+                    return Ok(None);
+                };
+                *edges = edges.saturating_add(parsed.parents.len());
+                if nodes.len() >= limits.max_commits || *edges > limits.max_parent_links {
+                    return Err(store_corrupt("History query limit exceeded"));
+                }
+                let time = parsed.time;
+                nodes.insert(id, parsed);
+                Ok(Some(time))
             };
-            if obj.kind != crate::store::ObjectKind::Commit {
-                return Ok(None);
-            }
-            let Some(parsed) = parse_commit(obj.data, id, overrides) else {
-                return Ok(None);
-            };
-            *edges = edges.saturating_add(parsed.parents.len());
-            if nodes.len() >= limits.max_commits || *edges > limits.max_parent_links {
-                return Err(store_corrupt("History query limit exceeded"));
-            }
-            let time = parsed.time;
-            nodes.insert(id, parsed);
-            Ok(Some(time))
-        };
 
         let Some(tip_time) = load_into(tip, &mut session, &mut overrides, &mut nodes, &mut edges)?
         else {
@@ -948,21 +1176,15 @@ impl Repository {
         queued.insert(tip);
         ready.push((tip_time, Reverse(queued.len()), tip));
 
-        let mut loose = crate::store::odb::LoosePrefixes::default();
-        let mut hex_buf = [0u8; 64];
-        let mut emitted = 0usize;
-        out.reserve(limit.saturating_mul(80));
-
-        while emitted < limit
+        let mut emitted_commits: Vec<(ObjectId, ParsedOneline)> = Vec::with_capacity(limit);
+        while emitted_commits.len() < limit
             && let Some((_, _, id)) = ready.pop()
         {
             let Some(parsed) = nodes.remove(&id) else {
                 out.truncate(start_len);
                 return Ok(false);
             };
-            emitted += 1;
-
-            if emitted < limit {
+            if emitted_commits.len() + 1 < limit {
                 let follow_len = if first_parent {
                     parsed.parents.len().min(1)
                 } else {
@@ -985,17 +1207,36 @@ impl Repository {
                     }
                 }
             }
+            emitted_commits.push((id, parsed));
+        }
 
-            for (pair, &byte) in hex_buf
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(id.as_bytes())
+        // Batch-compute exact minimum unique abbreviation lengths in ONE sorted
+        // `.idx` neighbor pass when there are zero loose object shards and no
+        // alternates (eliminates N loose-shard `newfstatat`s + ~3N `.idx` reads).
+        let fast_abbrevs: Option<Vec<usize>> = if min_abbrev == hex_len {
+            Some(vec![hex_len; emitted_commits.len()])
+        } else {
+            #[cfg(unix)]
             {
+                let ids: Vec<ObjectId> = emitted_commits.iter().map(|(id, _)| *id).collect();
+                batch_unique_abbrev_packed(&common, hash, &ids, min_abbrev)
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        };
+
+        let mut loose = crate::store::odb::LoosePrefixes::default();
+        let mut hex_buf = [0u8; 64];
+        out.reserve(emitted_commits.len().saturating_mul(80));
+
+        for (idx, (id, parsed)) in emitted_commits.into_iter().enumerate() {
+            for (pair, &byte) in hex_buf.as_chunks_mut::<2>().0.iter_mut().zip(id.as_bytes()) {
                 *pair = rgit_kernel::oid::hex_byte(byte);
             }
-            let chosen = if min_abbrev == hex_len {
-                hex_len
+            let chosen = if let Some(lengths) = &fast_abbrevs {
+                lengths[idx]
             } else {
                 let mut len_ok = hex_len;
                 for len in min_abbrev..hex_len {
@@ -1005,7 +1246,8 @@ impl Repository {
                             break;
                         }
                         Ok(_)
-                        | Err(crate::store::Error::Malformed("ambiguous abbreviated object ID")) => {}
+                        | Err(crate::store::Error::Malformed("ambiguous abbreviated object ID")) => {
+                        }
                         Err(error) => {
                             out.truncate(start_len);
                             return Err(error.into());

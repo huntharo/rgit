@@ -101,6 +101,66 @@ impl Repository {
         Ok(())
     }
 
+    /// Fast direct read of `.git/HEAD` symbolic target for `files` ref
+    /// repositories without opening `packed-refs` or resolving the target ref.
+    /// Returns `Ok(None)` for detached HEAD, reftable repos, or unusual files.
+    pub(crate) fn fast_head_symbolic(&self) -> Result<Option<Vec<u8>>, Error> {
+        use std::io::Read;
+        if self.transport_reftable()?.is_some() {
+            return Ok(None);
+        }
+        let Ok((mut f, meta)) = self.git.open_read(b"HEAD") else {
+            return Ok(None);
+        };
+        if meta.len == 0 || meta.len > 4096 {
+            return Ok(None);
+        }
+        let mut raw = Vec::with_capacity(meta.len as usize);
+        if f.read_to_end(&mut raw).is_err() {
+            return Ok(None);
+        }
+        while raw.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+            raw.pop();
+        }
+        let Some(rest) = raw.strip_prefix(b"ref:") else {
+            return Ok(None);
+        };
+        let target = rest.trim_ascii_start();
+        if target.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(target.to_vec()))
+    }
+
+    /// Return the raw sorted `packed-refs` byte slice for `prefix` (e.g.
+    /// `b"refs/tags/"`) ONLY when the repository uses the `files` ref backend,
+    /// has zero loose files under `prefix`, and has a sorted `packed-refs`
+    /// file. Returns `Ok(None)` to fall back cleanly to `RefView`.
+    pub(crate) fn packed_only_prefix_bytes(&self, prefix: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        if self.transport_reftable()?.is_some() {
+            return Ok(None);
+        }
+        let dir = prefix.strip_suffix(b"/").unwrap_or(prefix);
+        match self.shared().read_dir_types(dir) {
+            Ok(entries) if !entries.is_empty() => return Ok(None),
+            Ok(_) => {}
+            Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(None),
+        }
+        let (file, meta) = match self.shared().open_read(b"packed-refs") {
+            Ok(pair) => pair,
+            Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(Vec::new()));
+            }
+            Err(err) => return Err(Error::Filesystem(err)),
+        };
+        if !matches!(meta.kind, Kind::File { .. }) {
+            return Ok(None);
+        }
+        let packed = PackedRefs::open_with_hint(file, meta.len, self.format().hash, 4096)?;
+        packed.raw_prefix_bytes(prefix)
+    }
+
     /// A negative probe avoids decoding and allocating every unrelated
     /// packed ref when opening an ODB without replacement objects.
     pub(crate) fn packed_may_have_prefix(&self, base: &[u8]) -> Result<bool, Error> {
@@ -1742,7 +1802,7 @@ fn qualified(name: &[u8]) -> Result<Option<Qualified<'_>>, Error> {
     Ok(Some((id, short)))
 }
 
-fn validate_name(name: &[u8]) -> Result<(), Error> {
+pub(crate) fn validate_name(name: &[u8]) -> Result<(), Error> {
     if qualified(name)?.is_some() {
         return Ok(());
     }

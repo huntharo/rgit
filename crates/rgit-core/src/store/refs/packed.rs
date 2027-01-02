@@ -670,6 +670,12 @@ impl PackedRefs {
             .map(move |row| (name(row), row.value))
     }
 
+    /// Raw sorted `packed-refs` bytes covering `prefix` when the file is
+    /// sorted. Returns `Ok(None)` when the file is unsorted.
+    pub(super) fn raw_prefix_bytes(&self, prefix: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.between(prefix, after_prefix(prefix).as_deref())
+    }
+
     /// Lines of names from `from` up to, but not including, `to`.
     fn between(&self, from: &[u8], to: Option<&[u8]>) -> Result<Option<Vec<u8>>, Error> {
         let Store::Sorted {
@@ -1060,11 +1066,7 @@ fn read_range(file: &mut File, range: Range<usize>) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn read_range_append(
-    file: &mut File,
-    range: Range<usize>,
-    out: &mut Vec<u8>,
-) -> Result<(), Error> {
+fn read_range_append(file: &mut File, range: Range<usize>, out: &mut Vec<u8>) -> Result<(), Error> {
     let add = range.len();
     crate::store::bump_packed_refs_read(add);
     let base = out.len();

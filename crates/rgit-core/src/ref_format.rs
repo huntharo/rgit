@@ -1360,27 +1360,50 @@ impl Repository {
             return Ok(true);
         }
         let view = RefView::open_for(&self.inner, Some(prefixes))?;
-        let (head, _) = self.inner.head_in(&view)?;
-        if locals && head.is_none() {
-            // Detached HEAD requires reflog inspection for its label.
-            return Ok(false);
-        }
+        let head = if locals {
+            if let Some(branch) = self.inner.fast_head_symbolic()? {
+                Some(branch)
+            } else if self.inner.transport_reftable()?.is_some() {
+                let (head, _) = self.inner.head_in(&view)?;
+                match head {
+                    Some(branch) => Some(branch),
+                    None => return Ok(false),
+                }
+            } else {
+                return Ok(false);
+            }
+        } else {
+            None
+        };
         if locals && self.inner.shared().lstat(b"worktrees")?.is_some() {
             // Linked worktrees may mark branches with `+ ` via worktree HEADs.
             return Ok(false);
         }
         let mut symrefs = BTreeMap::new();
         let listed = view.list_strict(false, Some(&mut symrefs))?;
+        let resolve_symref = |start: &[u8]| -> Vec<u8> {
+            let mut cur = start;
+            for _ in 0..32 {
+                if let Some(next) = symrefs.get(cur) {
+                    cur = next.as_slice();
+                } else if cur.starts_with(b"refs/heads/") || cur.starts_with(b"refs/remotes/") {
+                    return cur.to_vec();
+                } else {
+                    return view.referent(cur);
+                }
+            }
+            view.referent(start)
+        };
         let head = match head {
-            Some(branch) if symrefs.contains_key(&branch) => Some(view.referent(&branch)),
+            Some(branch) if symrefs.contains_key(&branch) => Some(resolve_symref(&branch)),
             other => other,
         };
-        let short_target = |full: &[u8]| -> &[u8] {
+        fn short_target(full: &[u8]) -> &[u8] {
             [b"refs/heads/".as_slice(), b"refs/remotes/", b"refs/tags/"]
                 .into_iter()
                 .find_map(|prefix| full.strip_prefix(prefix))
                 .unwrap_or(full)
-        };
+        }
         out.reserve(listed.len().saturating_mul(32));
         for row in listed {
             let full = row.name.as_ref();
@@ -1393,7 +1416,11 @@ impl Repository {
                 if !remotes {
                     continue;
                 }
-                if locals { &full[b"refs/".len()..] } else { short }
+                if locals {
+                    &full[b"refs/".len()..]
+                } else {
+                    short
+                }
             } else {
                 continue;
             };
@@ -1401,7 +1428,7 @@ impl Repository {
             out.extend_from_slice(if current { b"* " } else { b"  " });
             out.extend_from_slice(display);
             if let Some(target) = symrefs.get(full) {
-                let end = view.referent(target);
+                let end = resolve_symref(target);
                 out.extend_from_slice(b" -> ");
                 out.extend_from_slice(short_target(&end));
             }
@@ -1438,9 +1465,6 @@ impl Repository {
             _ => return Ok(false),
         };
         let (strip, version, descending) = direct;
-        let refs = RefView::open_for(&self.inner, Some(vec![b"refs/tags/".to_vec()]))?;
-        let mut listed = refs.list_strict(false, None)?;
-        listed.retain(|row| row.name.starts_with(b"refs/tags/"));
         let compare_text = |left: &[u8], right: &[u8]| {
             if ignore_case {
                 left.iter()
@@ -1450,17 +1474,104 @@ impl Repository {
                 left.cmp(right)
             }
         };
-        if !parsed.is_empty() || ignore_case {
-            #[inline]
-            fn slice_for(name: &[u8], strip: usize) -> &[u8] {
-                if strip == 0 {
-                    name
-                } else if strip == 2 && name.starts_with(b"refs/tags/") {
-                    &name[10..]
-                } else {
-                    lstrip_slice(name, strip)
-                }
+        #[inline]
+        fn slice_for(name: &[u8], strip: usize) -> &[u8] {
+            if strip == 0 {
+                name
+            } else if strip == 2 && name.starts_with(b"refs/tags/") {
+                &name[10..]
+            } else {
+                lstrip_slice(name, strip)
             }
+        }
+        // Zero-per-tag-allocation fast path when all tags live in sorted
+        // `packed-refs` and `refs/tags/` has no loose entries: slice tag names
+        // directly from the single `packed-refs` range buffer without building
+        // `Vec<Reference>` or decoding every 40/64-byte hex OID.
+        if let Some(raw) = self.inner.packed_only_prefix_bytes(b"refs/tags/")? {
+            use bstr::ByteSlice;
+            let digits = self.object_hash().byte_len() * 2;
+            let mut tags: Vec<&[u8]> = Vec::with_capacity(raw.len() / (digits + 24));
+            let mut valid = true;
+            let mut pos = 0usize;
+            while pos < raw.len() {
+                let end = raw[pos..].find_byte(b'\n').map_or(raw.len(), |n| pos + n);
+                let mut line = &raw[pos..end];
+                if let Some(stripped) = line.strip_suffix(b"\r") {
+                    line = stripped;
+                }
+                pos = (end + 1).min(raw.len());
+                if line.is_empty() || line[0] == b'#' || line[0] == b'^' {
+                    continue;
+                }
+                if line.len() <= digits + 1
+                    || line[digits] != b' '
+                    || !line[..digits].iter().all(u8::is_ascii_hexdigit)
+                {
+                    valid = false;
+                    break;
+                }
+                let full = &line[digits + 1..];
+                if !full.starts_with(b"refs/tags/")
+                    || crate::store::refs::validate_name(full).is_err()
+                {
+                    valid = false;
+                    break;
+                }
+                tags.push(full);
+            }
+            if valid {
+                if !parsed.is_empty() || ignore_case {
+                    // `packed-refs` is already sorted ascending; reversing
+                    // before descending sort exposes long natural runs so
+                    // adaptive merge sort (`sort_by`) finishes in ~O(N) compares.
+                    if descending {
+                        tags.reverse();
+                    }
+                    // Since every tag shares the 10-byte `refs/tags/` prefix
+                    // (ending in non-digit '/'), stripping it for `strip == 0`
+                    // or `strip == 2` preserves exact `version_compare` and
+                    // lexicographic order while skipping 10 bytes per compare.
+                    if strip == 0 || strip == 2 {
+                        tags.sort_by(|left, right| {
+                            let (a, b) = (&left[10..], &right[10..]);
+                            let order = if version {
+                                version_compare(a, b)
+                            } else {
+                                compare_text(a, b)
+                            };
+                            if order != Ordering::Equal {
+                                return if descending { order.reverse() } else { order };
+                            }
+                            compare_text(a, b).then_with(|| a.cmp(b))
+                        });
+                    } else {
+                        tags.sort_by(|left, right| {
+                            let (a, b) = (slice_for(left, strip), slice_for(right, strip));
+                            let order = if version {
+                                version_compare(a, b)
+                            } else {
+                                compare_text(a, b)
+                            };
+                            if order != Ordering::Equal {
+                                return if descending { order.reverse() } else { order };
+                            }
+                            compare_text(left, right).then_with(|| left.cmp(right))
+                        });
+                    }
+                }
+                out.reserve(tags.len().saturating_mul(24));
+                for full in tags {
+                    out.extend_from_slice(&full[b"refs/tags/".len()..]);
+                    out.push(b'\n');
+                }
+                return Ok(true);
+            }
+        }
+        let refs = RefView::open_for(&self.inner, Some(vec![b"refs/tags/".to_vec()]))?;
+        let mut listed = refs.list_strict(false, None)?;
+        listed.retain(|row| row.name.starts_with(b"refs/tags/"));
+        if !parsed.is_empty() || ignore_case {
             listed.sort_unstable_by(|left, right| {
                 let (a, b) = (slice_for(&left.name, strip), slice_for(&right.name, strip));
                 let order = if version {
@@ -1480,6 +1591,443 @@ impl Repository {
             out.push(b'\n');
         }
         Ok(true)
+    }
+
+    /// Resolve `ObjectKind` for a sorted, deduplicated slice of OIDs using
+    /// targeted `pread64` interpolation search over pack `.idx` files,
+    /// coalesced 4 KiB `off32` reads, and coalesced 4 KiB `.pack` 1-byte
+    /// header reads (zero multi-megabyte `.idx` copies, zero zlib inflation,
+    /// zero thread spawn). Returns any unresolved OIDs so the caller falls
+    /// back cleanly to `batch_headers`.
+    #[cfg(unix)]
+    fn resolve_packed_kinds_mmap(
+        &self,
+        ids: Vec<ObjectId>,
+        headers: &mut IdMap<(ObjectKind, u64)>,
+    ) -> Result<Vec<ObjectId>, Error> {
+        use std::os::unix::fs::FileExt;
+
+        let common = self.common_anchor()?;
+        if common.lstat(b"objects/info/alternates")?.is_some() {
+            return Ok(ids);
+        }
+        let Ok(objects) = common.sub(b"objects") else {
+            return Ok(ids);
+        };
+        let mut loose_shards = [0u64; 4];
+        if let Ok(entries) = objects.read_dir_types(b"") {
+            for (name, _) in entries {
+                if name.len() == 2
+                    && name.iter().all(u8::is_ascii_hexdigit)
+                    && let Ok(hex) = std::str::from_utf8(&name)
+                    && let Ok(idx) = u8::from_str_radix(hex, 16)
+                {
+                    loose_shards[usize::from(idx / 64)] |= 1u64 << (idx % 64);
+                }
+            }
+        } else {
+            return Ok(ids);
+        }
+        let Ok(pack_dir) = objects.sub(b"pack") else {
+            return Ok(ids);
+        };
+        let Ok(pack_entries) = pack_dir.read_dir_types(b"") else {
+            return Ok(ids);
+        };
+        let mut idx_names: Vec<Vec<u8>> = pack_entries
+            .into_iter()
+            .filter_map(|(name, _)| name.ends_with(b".idx").then_some(name))
+            .collect();
+        if idx_names.is_empty() || idx_names.len() > 16 {
+            return Ok(ids);
+        }
+        idx_names.sort();
+
+        let hash = self.object_hash();
+        let oid_len = hash.byte_len();
+        let mut remaining = Vec::new();
+        let mut candidates = Vec::with_capacity(ids.len());
+        for id in ids {
+            if id.is_empty_tree() {
+                headers.insert(id, (ObjectKind::Tree, 0));
+                continue;
+            }
+            let first = id.as_bytes()[0];
+            if (loose_shards[usize::from(first / 64)] & (1u64 << (first % 64))) != 0 {
+                remaining.push(id);
+            } else {
+                candidates.push(id);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(remaining);
+        }
+
+        const BUCKET_BUF_CAP: usize = 64 * 1024;
+        const PROBE_WIN: usize = 2048;
+        const OFF32_WIN: usize = 16 * 1024;
+        const PACK_WIN: usize = 8 * 1024;
+        let max_oids_probe = (PROBE_WIN / oid_len).max(1);
+        let max_off32_win = OFF32_WIN / 4;
+        let mut win_buf = vec![0u8; BUCKET_BUF_CAP];
+        let mut idx_hdr = [0u8; 8 + 256 * 4];
+
+        for idx_name in idx_names {
+            if candidates.is_empty() {
+                break;
+            }
+            let Ok((idx_file, idx_meta)) = pack_dir.open_read(&idx_name) else {
+                continue;
+            };
+            let idx_len = idx_meta.len;
+            if idx_len < (idx_hdr.len() + 2 * oid_len) as u64 {
+                continue;
+            }
+            if idx_file.read_at(&mut idx_hdr, 0).ok() != Some(idx_hdr.len())
+                || &idx_hdr[..8] != b"\xfftOc\x00\x00\x00\x02"
+            {
+                continue;
+            }
+            let fanout = |b: usize| -> usize {
+                let at = 8 + b * 4;
+                u32::from_be_bytes([
+                    idx_hdr[at],
+                    idx_hdr[at + 1],
+                    idx_hdr[at + 2],
+                    idx_hdr[at + 3],
+                ]) as usize
+            };
+            let total = fanout(255);
+            if total == 0 {
+                continue;
+            }
+            let oids_start = idx_hdr.len() as u64;
+            let Some(crc_start) = (total as u64)
+                .checked_mul(oid_len as u64)
+                .and_then(|n| oids_start.checked_add(n))
+            else {
+                continue;
+            };
+            let Some(off32_start) = (total as u64)
+                .checked_mul(4)
+                .and_then(|n| crc_start.checked_add(n))
+            else {
+                continue;
+            };
+            let Some(off64_start) = (total as u64)
+                .checked_mul(4)
+                .and_then(|n| off32_start.checked_add(n))
+            else {
+                continue;
+            };
+            let Some(trailer_start) = idx_len.checked_sub((2 * oid_len) as u64) else {
+                continue;
+            };
+            if off64_start > trailer_start {
+                continue;
+            }
+
+            // Phase 1: Locate sorted OIDs in `OIDL` grouped by first-byte
+            // fanout bucket. When a bucket has >= 2 queries and fits in 64 KiB,
+            // read the entire bucket in ONE `pread64`; otherwise use a cached
+            // 4 KiB interpolation window.
+            let mut located_pos: Vec<(usize, ObjectId)> = Vec::new();
+            let mut next_candidates: Vec<ObjectId> = Vec::new();
+            let mut ci = 0usize;
+            while ci < candidates.len() {
+                let b0 = usize::from(candidates[ci].as_bytes()[0]);
+                let mut cj = ci + 1;
+                while cj < candidates.len() && usize::from(candidates[cj].as_bytes()[0]) == b0 {
+                    cj += 1;
+                }
+                let group = &candidates[ci..cj];
+                ci = cj;
+                let bucket_lo = if b0 == 0 { 0 } else { fanout(b0 - 1) };
+                let bucket_hi = fanout(b0);
+                if bucket_lo >= bucket_hi || bucket_hi > total {
+                    next_candidates.extend_from_slice(group);
+                    continue;
+                }
+                let bucket_count = bucket_hi - bucket_lo;
+                let bucket_bytes = bucket_count.saturating_mul(oid_len);
+                // Read the whole fanout bucket only when it copies no more
+                // bytes than individual 2 KiB probes (dense repos like
+                // `gitoxide`); on sparse repos (`git`, `linux`) use 2 KiB
+                // interpolation probes to avoid copying megabytes of `OIDL`.
+                if (group.len() >= 2
+                    && bucket_bytes <= BUCKET_BUF_CAP
+                    && bucket_bytes <= group.len().saturating_mul(2048))
+                    || bucket_bytes <= PROBE_WIN
+                {
+                    let file_off = oids_start + (bucket_lo as u64) * (oid_len as u64);
+                    if idx_file
+                        .read_at(&mut win_buf[..bucket_bytes], file_off)
+                        .ok()
+                        != Some(bucket_bytes)
+                    {
+                        next_candidates.extend_from_slice(group);
+                        continue;
+                    }
+                    let mut search_lo = 0usize;
+                    for &id in group {
+                        let target = id.as_bytes();
+                        let mut a = search_lo;
+                        let mut b = bucket_count;
+                        let mut hit = None;
+                        while a < b {
+                            let mid = a + (b - a) / 2;
+                            let cand = &win_buf[mid * oid_len..(mid + 1) * oid_len];
+                            match cand.cmp(target) {
+                                Ordering::Less => a = mid + 1,
+                                Ordering::Greater => b = mid,
+                                Ordering::Equal => {
+                                    hit = Some(mid);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(rel) = hit {
+                            located_pos.push((bucket_lo + rel, id));
+                            search_lo = rel + 1;
+                        } else {
+                            next_candidates.push(id);
+                            search_lo = a;
+                        }
+                    }
+                    continue;
+                }
+                let mut cached_lo = 0usize;
+                let mut cached_count = 0usize;
+                for &id in group {
+                    let target = id.as_bytes();
+                    let mut lo = bucket_lo;
+                    let mut hi = bucket_hi;
+                    let mut hit = None;
+                    if cached_count > 0 && cached_lo >= lo && cached_lo + cached_count <= hi {
+                        let first_c = &win_buf[..oid_len];
+                        let last_c = &win_buf[(cached_count - 1) * oid_len..cached_count * oid_len];
+                        if target >= first_c && target <= last_c {
+                            let mut a = 0usize;
+                            let mut b = cached_count;
+                            while a < b {
+                                let mid = a + (b - a) / 2;
+                                let cand = &win_buf[mid * oid_len..(mid + 1) * oid_len];
+                                match cand.cmp(target) {
+                                    Ordering::Less => a = mid + 1,
+                                    Ordering::Greater => b = mid,
+                                    Ordering::Equal => {
+                                        hit = Some(cached_lo + mid);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(pos) = hit {
+                                located_pos.push((pos, id));
+                            } else {
+                                next_candidates.push(id);
+                            }
+                            continue;
+                        } else if target > last_c {
+                            lo = cached_lo + cached_count;
+                        }
+                    }
+                    let mut first_probe = true;
+                    while lo < hi {
+                        let count = hi - lo;
+                        let (win_lo, win_count) = if count <= max_oids_probe {
+                            (lo, count)
+                        } else if first_probe {
+                            first_probe = false;
+                            let key = u64::from(u16::from_be_bytes([target[1], target[2]]));
+                            let est =
+                                bucket_lo + (((bucket_hi - bucket_lo) as u64 * key) >> 16) as usize;
+                            let half = max_oids_probe / 2;
+                            let start = est.saturating_sub(half).max(lo).min(hi - max_oids_probe);
+                            (start, max_oids_probe)
+                        } else {
+                            let mid = lo + count / 2;
+                            let half = max_oids_probe / 2;
+                            let start = mid.saturating_sub(half).max(lo).min(hi - max_oids_probe);
+                            (start, max_oids_probe)
+                        };
+                        let byte_len = win_count * oid_len;
+                        let file_off = oids_start + (win_lo as u64) * (oid_len as u64);
+                        if idx_file.read_at(&mut win_buf[..byte_len], file_off).ok()
+                            != Some(byte_len)
+                        {
+                            cached_count = 0;
+                            break;
+                        }
+                        cached_lo = win_lo;
+                        cached_count = win_count;
+                        let first_c = &win_buf[..oid_len];
+                        let last_c = &win_buf[(win_count - 1) * oid_len..byte_len];
+                        if target < first_c {
+                            hi = win_lo;
+                            continue;
+                        }
+                        if target > last_c {
+                            lo = win_lo + win_count;
+                            continue;
+                        }
+                        let mut a = 0usize;
+                        let mut b = win_count;
+                        while a < b {
+                            let mid = a + (b - a) / 2;
+                            let cand = &win_buf[mid * oid_len..(mid + 1) * oid_len];
+                            match cand.cmp(target) {
+                                Ordering::Less => a = mid + 1,
+                                Ordering::Greater => b = mid,
+                                Ordering::Equal => {
+                                    hit = Some(win_lo + mid);
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if let Some(pos) = hit {
+                        located_pos.push((pos, id));
+                    } else {
+                        next_candidates.push(id);
+                    }
+                }
+            }
+            candidates = next_candidates;
+            if located_pos.is_empty() {
+                continue;
+            }
+
+            // Phase 2: Coalesced 32 KiB reads of the 32-bit offset table in
+            // ascending `pos` order (already sorted since `ids` is sorted!).
+            let mut found: Vec<(u64, ObjectId)> = Vec::with_capacity(located_pos.len());
+            let mut i = 0usize;
+            while i < located_pos.len() {
+                let start_pos = located_pos[i].0;
+                let mut end_i = i + 1;
+                while end_i < located_pos.len()
+                    && (located_pos[end_i].0 - start_pos + 1) <= max_off32_win
+                {
+                    end_i += 1;
+                }
+                let span_entries = located_pos[end_i - 1].0 - start_pos + 1;
+                let span_bytes = span_entries * 4;
+                let file_off = off32_start + (start_pos as u64) * 4;
+                if idx_file.read_at(&mut win_buf[..span_bytes], file_off).ok() != Some(span_bytes) {
+                    remaining.extend(located_pos[i..end_i].iter().map(|&(_, id)| id));
+                    i = end_i;
+                    continue;
+                }
+                for &(pos, id) in &located_pos[i..end_i] {
+                    let rel = (pos - start_pos) * 4;
+                    let raw_off = u32::from_be_bytes([
+                        win_buf[rel],
+                        win_buf[rel + 1],
+                        win_buf[rel + 2],
+                        win_buf[rel + 3],
+                    ]);
+                    if (raw_off & 0x8000_0000) == 0 {
+                        found.push((u64::from(raw_off), id));
+                    } else {
+                        let l_idx = u64::from(raw_off & 0x7fff_ffff);
+                        let Some(l_off) = l_idx
+                            .checked_mul(8)
+                            .and_then(|o| off64_start.checked_add(o))
+                        else {
+                            remaining.push(id);
+                            continue;
+                        };
+                        if l_off.saturating_add(8) > trailer_start {
+                            remaining.push(id);
+                            continue;
+                        }
+                        let mut b8 = [0u8; 8];
+                        if idx_file.read_at(&mut b8, l_off).ok() == Some(8) {
+                            found.push((u64::from_be_bytes(b8), id));
+                        } else {
+                            remaining.push(id);
+                        }
+                    }
+                }
+                i = end_i;
+            }
+            if found.is_empty() {
+                continue;
+            }
+
+            // Phase 3: Coalesced 8 KiB reads of 1-byte pack object headers in
+            // ascending pack-offset order.
+            let mut pack_name = idx_name[..idx_name.len() - 4].to_vec();
+            pack_name.extend_from_slice(b".pack");
+            let Ok((pack_file, pack_meta)) = pack_dir.open_read(&pack_name) else {
+                remaining.extend(found.into_iter().map(|(_, id)| id));
+                continue;
+            };
+            if pack_meta.len < 12 + oid_len as u64 {
+                remaining.extend(found.into_iter().map(|(_, id)| id));
+                continue;
+            }
+            let mut hdr = [0u8; 12];
+            if pack_file.read_at(&mut hdr, 0).ok() != Some(12)
+                || &hdr[..4] != b"PACK"
+                || !matches!(u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]), 2 | 3)
+            {
+                remaining.extend(found.into_iter().map(|(_, id)| id));
+                continue;
+            }
+            let pack_end = pack_meta.len - oid_len as u64;
+            found.sort_unstable_by_key(|&(off, _)| off);
+            let mut j = 0usize;
+            while j < found.len() {
+                let start = found[j].0;
+                if start < 12 || start >= pack_end {
+                    remaining.push(found[j].1);
+                    j += 1;
+                    continue;
+                }
+                let mut end_j = j + 1;
+                while end_j < found.len()
+                    && found[end_j].0 < pack_end
+                    && found[end_j].0.saturating_sub(start) < PACK_WIN as u64
+                {
+                    end_j += 1;
+                }
+                let span = (found[end_j - 1].0 - start + 1) as usize;
+                let Ok(read_n) = pack_file.read_at(&mut win_buf[..span], start) else {
+                    for &(_, id) in &found[j..end_j] {
+                        remaining.push(id);
+                    }
+                    j = end_j;
+                    continue;
+                };
+                for &(off, id) in &found[j..end_j] {
+                    let rel = (off - start) as usize;
+                    if rel >= read_n {
+                        remaining.push(id);
+                        continue;
+                    }
+                    match (win_buf[rel] >> 4) & 7 {
+                        1 => {
+                            headers.insert(id, (ObjectKind::Commit, 0));
+                        }
+                        2 => {
+                            headers.insert(id, (ObjectKind::Tree, 0));
+                        }
+                        3 => {
+                            headers.insert(id, (ObjectKind::Blob, 0));
+                        }
+                        4 => {
+                            headers.insert(id, (ObjectKind::Tag, 0));
+                        }
+                        _ => remaining.push(id),
+                    }
+                }
+                j = end_j;
+            }
+        }
+        remaining.extend(candidates);
+        remaining.sort_unstable();
+        Ok(remaining)
     }
 
     /// Select, filter, sort and render references. Each returned row is the
@@ -1967,6 +2515,26 @@ impl Repository {
             candidates = rows.into_iter().map(|row| row.candidate).collect();
         }
         let limit = query.count.filter(|&n| n != 0).unwrap_or(usize::MAX);
+        let is_default_for_each_ref = query.quote.is_none()
+            && matches!(
+                query.format.nodes.as_slice(),
+                [
+                    Node::Atom(Atom {
+                        deref: false,
+                        field: Field::ObjectName(Abbrev::Full),
+                    }),
+                    Node::Literal(sp),
+                    Node::Atom(Atom {
+                        deref: false,
+                        field: Field::ObjectType,
+                    }),
+                    Node::Literal(tab),
+                    Node::Atom(Atom {
+                        deref: false,
+                        field: Field::RefName(Name::Full),
+                    }),
+                ] if sp.as_slice() == b" " && tab.as_slice() == b"\t"
+            );
         // Batch unconditional metadata in OID order so neighboring lookups
         // reuse positional index pages. Never look past --count or speculate
         // on conditional atoms.
@@ -1989,10 +2557,19 @@ impl Repository {
                 .reserve(ids.len().saturating_sub(context.headers.len()));
             ids.retain(|id| !context.headers.contains_key(id));
             #[cfg(unix)]
-            if ids.len() >= 128 {
-                context.objects()?.prepare_parallel_reads(ids.len());
+            if is_default_for_each_ref
+                && ids.len() >= 64
+                && !refs.may_have_namespace(b"refs/replace/")
+            {
+                ids = self.resolve_packed_kinds_mmap(ids, &mut context.headers)?;
             }
-            context.batch_headers(&ids)?;
+            if !ids.is_empty() {
+                #[cfg(unix)]
+                if ids.len() >= 128 {
+                    context.objects()?.prepare_parallel_reads(ids.len());
+                }
+                context.batch_headers(&ids)?;
+            }
         }
         let count = candidates.len().min(limit);
         if !sort_counts {
@@ -2002,26 +2579,6 @@ impl Repository {
             bytes: Vec::with_capacity(count.saturating_mul(96)),
             ends: Vec::with_capacity(count),
         };
-        let is_default_for_each_ref = query.quote.is_none()
-            && matches!(
-                query.format.nodes.as_slice(),
-                [
-                    Node::Atom(Atom {
-                        deref: false,
-                        field: Field::ObjectName(Abbrev::Full),
-                    }),
-                    Node::Literal(sp),
-                    Node::Atom(Atom {
-                        deref: false,
-                        field: Field::ObjectType,
-                    }),
-                    Node::Literal(tab),
-                    Node::Atom(Atom {
-                        deref: false,
-                        field: Field::RefName(Name::Full),
-                    }),
-                ] if sp.as_slice() == b" " && tab.as_slice() == b"\t"
-            );
         let is_strip2_refname = query.quote.is_none()
             && matches!(
                 query.format.nodes.as_slice(),
