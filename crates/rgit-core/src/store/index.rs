@@ -1102,7 +1102,10 @@ impl IndexView {
 
     /// The first row whose path is not less than `path`.
     pub(crate) fn lower_bound(&self, path: &[u8]) -> usize {
-        self.rows.partition_point(|&row| self.path_of(row) < path)
+        self.rows.partition_point(|&row| {
+            crate::store::bump_index_lookup_probe();
+            self.path_of(row) < path
+        })
     }
 
     pub(crate) fn lower_bound_in(&self, lo: usize, hi: usize, path: &[u8]) -> usize {

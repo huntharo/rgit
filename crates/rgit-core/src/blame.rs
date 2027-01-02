@@ -1683,11 +1683,22 @@ struct Tip {
     revision: Revision,
     components: TreeEntryCache,
     new_link: bool,
+    use_worktree: bool,
+}
+
+/// Worktree index lookup prepared before opening a commit-graph so missing
+/// paths fail fast without reading history indexes.
+struct PreparedWorktree {
+    head_oid: rgit_kernel::oid::Oid,
+    index: crate::store::index::IndexView,
+    entry: crate::IndexEntry,
 }
 
 /// What [`Repository::blame_with_work`] prepares for the walk.
 struct BlameWalk<'a> {
     prepared: Option<Tip>,
+    prepared_worktree: Option<PreparedWorktree>,
+    trailing_slash: bool,
     revision: Option<&'a BStr>,
     path: &'a [u8],
     options: &'a BlameOptions,
@@ -1699,6 +1710,44 @@ struct BlameWalk<'a> {
     use_bloom: bool,
     /// Set when the check beside the walk refuses the commit-graph.
     damaged: &'a AtomicBool,
+}
+
+fn find_index_entry(
+    index: &crate::store::index::IndexView,
+    path: &[u8],
+) -> Option<crate::IndexEntry> {
+    let start = index.lower_bound(path);
+    (start..start + 4)
+        .filter_map(|pos| index.get(pos))
+        .take_while(|row| row.path == path)
+        .min_by_key(|row| match row.stage {
+            0 | 2 => 0,
+            3 => 1,
+            _ => 2,
+        })
+        .map(|row| row.to_index_entry())
+}
+
+fn tree_entry_to_index_entry(
+    path: &[u8],
+    mode: TreeMode,
+    id: ObjectId,
+) -> Option<crate::IndexEntry> {
+    let mode = match mode {
+        TreeMode::File => 0o100644,
+        TreeMode::Executable => 0o100755,
+        TreeMode::Symlink => 0o120000,
+        TreeMode::Tree | TreeMode::Gitlink => return None,
+    };
+    Some(crate::IndexEntry {
+        path: path.to_vec(),
+        mode,
+        id,
+        stage: 0,
+        assume_unchanged: false,
+        skip_worktree: false,
+        intent_to_add: false,
+    })
 }
 
 /// Invert edges in the same date/arrival order as the object walk.
@@ -1903,13 +1952,44 @@ impl Repository {
         Ok(ids)
     }
 
+    fn resolve_head_oid(&self) -> Result<rgit_kernel::oid::Oid, Error> {
+        match self.inner.head_id()? {
+            Some(oid) => Ok(oid),
+            None => {
+                self.commit_id(BStr::new(b"HEAD"))?;
+                Err(Error::Other("no such ref: HEAD".into()))
+            }
+        }
+    }
+
+    fn append_merge_heads(&self, parents: &mut Vec<ObjectId>) -> Result<(), Error> {
+        if let Some(heads) =
+            crate::store::read_optional(&self.git_dir_anchor()?, b"MERGE_HEAD", 64 * 1024)?
+        {
+            for line in heads.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+                let id = ObjectId::from_hex(line)?;
+                if id.kind() != self.object_hash() || parents.len() >= 128 {
+                    return Err(store_corrupt("Invalid blame merge parents"));
+                }
+                if !parents.contains(&id) {
+                    parents.push(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn blame_with_work(
         &self,
         revision: Option<&BStr>,
         path: &[u8],
         options: &BlameOptions,
     ) -> Result<(Blame, usize), Error> {
-        validate_path(path)?;
+        let trailing_slash = path.ends_with(b"/");
+        let checked_path = path.strip_suffix(b"/").unwrap_or(path);
+        if validate_path(checked_path).is_err() {
+            return Err(Error::InvalidPath(path.to_vec()));
+        }
         self.inspection_execution_policy()?;
         for config in std::iter::once(self.inner.config())
             .chain(self.inner.worktree_config())
@@ -1942,26 +2022,48 @@ impl Repository {
         let use_graph = shallow.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
             && !objects.has_replacements();
-        let prepared = if use_graph
-            && !options.reverse
-            && options.contents.is_none()
-            && options.copies.is_none()
-            && let Some(name) = revision
-            && !name.windows(2).any(|pair| pair == b"..")
-        {
-            let id = if name == b"HEAD" {
-                objects.head_commit(self)?
+        let single_rev: Option<&[u8]> =
+            if !trailing_slash && !options.reverse && options.contents.is_none() {
+                match revision {
+                    Some(name) if !name.windows(2).any(|pair| pair == b"..") => Some(name.as_ref()),
+                    None if self.work_dir().is_none() => Some(b"HEAD".as_slice()),
+                    _ => None,
+                }
             } else {
-                self.commit_id(name)?
+                None
             };
-            let revision = read_commit(&mut objects, id, &shallow)?;
+        let mut prepared = if use_graph && let Some(name) = single_rev {
+            let (id, revision) = if name == b"HEAD" {
+                let head_oid = self.resolve_head_oid()?;
+                let (id, data) = objects.peel_commit(head_oid.into(), hash)?;
+                (id, parse_commit_revision(id, data, &shallow)?)
+            } else {
+                let id = self.commit_id(BStr::new(name))?;
+                let revision = read_commit(&mut objects, id, &shallow)?;
+                (id, revision)
+            };
             let mut components = TreeEntryCache::default();
             let entry =
                 find_tree_entry_cached(&mut objects, &mut components, revision.tree, path, hash)?;
+            match entry {
+                None => {
+                    return Err(Error::MissingPath {
+                        path: path.to_vec(),
+                        revision: name.to_vec(),
+                    });
+                }
+                Some(entry) if blameable_entry(entry).is_none() => {
+                    return Err(Error::UnsupportedCapability(
+                        "blame requires a regular file or symlink",
+                    ));
+                }
+                _ => {}
+            }
             // A link introduced by this commit has no history to walk.
             // Prove it against the actual trees, including exact renames,
             // before paying to open and verify a repository-wide graph.
-            let new_link = if let Some((TreeMode::Symlink, target)) = entry
+            let new_link = if options.copies.is_none()
+                && let Some((TreeMode::Symlink, target)) = entry
                 && let [parent] = revision.parents.as_slice()
             {
                 let old = read_commit(&mut objects, *parent, &shallow)?;
@@ -1985,23 +2087,78 @@ impl Repository {
                 revision,
                 components,
                 new_link,
+                use_worktree: false,
             })
         } else {
             None
         };
-        let commit_graph = if use_graph && !prepared.as_ref().is_some_and(|tip| tip.new_link) {
-            // Only the requested path has filter keys. Each row it answers
-            // for skips reading that commit's trees.
-            let keys = if use_bloom { &[path][..] } else { &[] };
-            WalkGraph::load_deferred_for_paths(&common.sub(b"objects")?, hash, keys)?
+        let prepared_worktree = if !trailing_slash
+            && !options.reverse
+            && options.contents.is_none()
+            && revision.is_none()
+            && self.work_dir().is_some()
+        {
+            let head_oid = self.resolve_head_oid()?;
+            let index = self.read_index_view(&self.git_dir_anchor()?)?;
+            let entry = match find_index_entry(&index, path) {
+                Some(entry) => {
+                    if entry.mode == 0o160000 {
+                        return Err(Error::UnsupportedCapability(
+                            "blame requires a regular file or symlink",
+                        ));
+                    }
+                    entry
+                }
+                None => {
+                    let (head_commit, head_data) = objects.peel_commit(head_oid.into(), hash)?;
+                    let head_rev = parse_commit_revision(head_commit, head_data, &shallow)?;
+                    let mut components = TreeEntryCache::default();
+                    let entry = find_tree_entry_cached(
+                        &mut objects,
+                        &mut components,
+                        head_rev.tree,
+                        path,
+                        hash,
+                    )?
+                    .and_then(|(mode, oid)| tree_entry_to_index_entry(path, mode, oid))
+                    .ok_or_else(|| Error::MissingPath {
+                        path: path.to_vec(),
+                        revision: b"HEAD".to_vec(),
+                    })?;
+                    prepared = Some(Tip {
+                        id: head_commit,
+                        revision: head_rev,
+                        components,
+                        new_link: false,
+                        use_worktree: true,
+                    });
+                    entry
+                }
+            };
+            Some(PreparedWorktree {
+                head_oid,
+                index,
+                entry,
+            })
         } else {
             None
         };
+        let commit_graph =
+            if use_graph && !trailing_slash && !prepared.as_ref().is_some_and(|tip| tip.new_link) {
+                // Only the requested path has filter keys. Each row it answers
+                // for skips reading that commit's trees.
+                let keys = if use_bloom { &[path][..] } else { &[] };
+                WalkGraph::load_deferred_for_paths(&common.sub(b"objects")?, hash, keys)?
+            } else {
+                None
+            };
         // Checksums and generation data are checked beside a long walk, and
         // nothing is returned unless they pass.
         let walk = |damaged: &AtomicBool| {
             self.blame_walk(BlameWalk {
                 prepared,
+                prepared_worktree,
+                trailing_slash,
                 revision,
                 path,
                 options,
@@ -2025,6 +2182,8 @@ impl Repository {
 
         let BlameWalk {
             prepared,
+            prepared_worktree,
+            trailing_slash,
             revision,
             path,
             options,
@@ -2041,114 +2200,161 @@ impl Repository {
         let name: &[u8] = revision.map_or(b"HEAD".as_slice(), AsRef::as_ref);
         let mut children = HashMap::<ObjectId, Vec<ObjectId>>::new();
         let mut indexed_children = None;
-        let (tip, excluded, use_worktree) = if let Some(tip) = &prepared {
-            (tip.id, HashSet::new(), false)
-        } else if options.reverse {
-            if revision.is_none() || options.contents.is_some() {
-                return Err(Error::UnsupportedCapability(
-                    "reverse blame requires a starting revision",
-                ));
-            }
-            let (start, end) = name
-                .windows(2)
-                .position(|w| w == b"..")
-                .map_or((name, b"HEAD".as_slice()), |i| (&name[..i], &name[i + 2..]));
-            let end_ref = if end.is_empty() {
-                b"HEAD".as_slice()
-            } else {
-                end
-            };
-            let endpoints = self.commit_ids(&[BStr::new(start), BStr::new(end_ref)])?;
-            let (start, end) = (endpoints[0], endpoints[1]);
-            if let Some(rows) = commit_graph
-                && !self.has_history_overrides(common, limits)?
-            {
-                indexed_children = ReverseChildren::build(
-                    self,
-                    rows,
-                    &mut objects,
-                    start,
-                    end,
-                    options.first_parent,
-                    damaged,
-                )?;
-            }
-            if indexed_children.is_none() {
-                commit_graph = None;
-                // Reverse only edges reachable from the requested end. The
-                // normal claim walk then starts at A and can only visit A's
-                // descendants. Stop building the graph at A, even on merges.
-                let mut graph = crate::rev_list::QueryWalk::new(self, limits)?;
-                let mut seen = HashSet::from([end]);
-                let mut pending = BinaryHeap::from([(graph.node(end)?.time, Reverse(0), end)]);
-                while let Some((_, _, child)) = pending.pop() {
-                    if child == start {
-                        continue;
-                    }
-                    let mut parents = graph.node(child)?.parents.clone();
-                    if options.first_parent {
-                        parents.truncate(1);
-                    }
-                    for parent in parents {
-                        children.entry(parent).or_default().push(child);
-                        if seen.insert(parent) {
-                            let time = graph.node(parent)?.time;
-                            pending.push((time, Reverse(seen.len()), parent));
-                        }
-                    }
-                }
-                // The oldest child comes first.
-                children.values_mut().for_each(|ids| ids.reverse());
-                if !seen.contains(&start) {
-                    return Err(Error::UnsupportedHistory(
-                        "reverse blame start is not an ancestor",
+        let (mut prepared_revision, mut tree_components, new_link, prepared_tip) = match prepared {
+            Some(tip) => (
+                Some(tip.revision),
+                tip.components,
+                tip.new_link,
+                Some((tip.id, tip.use_worktree)),
+            ),
+            None => (None, TreeEntryCache::default(), false, None),
+        };
+        let (tip, excluded, use_worktree, rev_label): (ObjectId, HashSet<ObjectId>, bool, &[u8]) =
+            if let Some((tip_id, use_wt)) = prepared_tip {
+                (tip_id, HashSet::new(), use_wt, name)
+            } else if options.reverse {
+                if revision.is_none() || options.contents.is_some() {
+                    return Err(Error::UnsupportedCapability(
+                        "reverse blame requires a starting revision",
                     ));
                 }
-            }
-            (start, HashSet::new(), false)
-        } else if let Some(at) = name.windows(2).position(|pair| pair == b"..") {
-            let left = if name[..at].is_empty() {
-                b"HEAD".as_slice()
-            } else {
-                &name[..at]
-            };
-            let right = if name[at + 2..].is_empty() {
-                b"HEAD".as_slice()
-            } else {
-                &name[at + 2..]
-            };
-            let endpoints = self.commit_ids(&[BStr::new(left), BStr::new(right)])?;
-            let (start, tip) = (endpoints[0], endpoints[1]);
-            // Stop on every edge entering A's ancestry, including a side
-            // branch that forked from an ancestor of A.
-            let excluded = crate::rev_list::QueryWalk::new(self, limits)?.reachable([start])?;
-            // When both ends resolve to the same commit there is no
-            // positive revision left. Git uses the normal worktree tip.
-            if start == tip {
-                (self.commit_id(BStr::new(b"HEAD"))?, excluded, true)
-            } else {
-                (tip, excluded, false)
-            }
-        } else {
-            let tip = if revision.is_none() {
-                if let Some(head) = self.inner.head_id()? {
-                    let head_id = ObjectId::from(head);
-                    // Only peel through commit_id if HEAD is not directly a commit.
-                    if commit_graph.is_some_and(|g| g.position(head).is_some()) {
-                        head_id
-                    } else {
-                        self.commit_id(BStr::new(b"HEAD"))?
-                    }
+                let (start_name, end) = name
+                    .windows(2)
+                    .position(|w| w == b"..")
+                    .map_or((name, b"HEAD".as_slice()), |i| (&name[..i], &name[i + 2..]));
+                let end_ref = if end.is_empty() {
+                    b"HEAD".as_slice()
                 } else {
-                    self.commit_id(BStr::new(b"HEAD"))?
+                    end
+                };
+                let endpoints = self.commit_ids(&[BStr::new(start_name), BStr::new(end_ref)])?;
+                if trailing_slash {
+                    return Err(Error::MissingPath {
+                        path: path.to_vec(),
+                        revision: start_name.to_vec(),
+                    });
                 }
-            } else if name == b"HEAD" {
-                objects.head_commit(self)?
+                let (start, end) = (endpoints[0], endpoints[1]);
+                if let Some(rows) = commit_graph
+                    && !self.has_history_overrides(common, limits)?
+                {
+                    indexed_children = ReverseChildren::build(
+                        self,
+                        rows,
+                        &mut objects,
+                        start,
+                        end,
+                        options.first_parent,
+                        damaged,
+                    )?;
+                }
+                if indexed_children.is_none() {
+                    commit_graph = None;
+                    // Reverse only edges reachable from the requested end. The
+                    // normal claim walk then starts at A and can only visit A's
+                    // descendants. Stop building the graph at A, even on merges.
+                    let mut graph = crate::rev_list::QueryWalk::new(self, limits)?;
+                    let mut seen = HashSet::from([end]);
+                    let mut pending = BinaryHeap::from([(graph.node(end)?.time, Reverse(0), end)]);
+                    while let Some((_, _, child)) = pending.pop() {
+                        if child == start {
+                            continue;
+                        }
+                        let mut parents = graph.node(child)?.parents.clone();
+                        if options.first_parent {
+                            parents.truncate(1);
+                        }
+                        for parent in parents {
+                            children.entry(parent).or_default().push(child);
+                            if seen.insert(parent) {
+                                let time = graph.node(parent)?.time;
+                                pending.push((time, Reverse(seen.len()), parent));
+                            }
+                        }
+                    }
+                    // The oldest child comes first.
+                    children.values_mut().for_each(|ids| ids.reverse());
+                    if !seen.contains(&start) {
+                        return Err(Error::UnsupportedHistory(
+                            "reverse blame start is not an ancestor",
+                        ));
+                    }
+                }
+                (start, HashSet::new(), false, start_name)
+            } else if let Some(at) = name.windows(2).position(|pair| pair == b"..") {
+                let left = if name[..at].is_empty() {
+                    b"HEAD".as_slice()
+                } else {
+                    &name[..at]
+                };
+                let right = if name[at + 2..].is_empty() {
+                    b"HEAD".as_slice()
+                } else {
+                    &name[at + 2..]
+                };
+                let endpoints = self.commit_ids(&[BStr::new(left), BStr::new(right)])?;
+                let (start, tip) = (endpoints[0], endpoints[1]);
+                if trailing_slash {
+                    let rev = if start == tip {
+                        self.commit_id(BStr::new(b"HEAD"))?;
+                        b"HEAD".as_slice()
+                    } else {
+                        right
+                    };
+                    return Err(Error::MissingPath {
+                        path: path.to_vec(),
+                        revision: rev.to_vec(),
+                    });
+                }
+                // Stop on every edge entering A's ancestry, including a side
+                // branch that forked from an ancestor of A.
+                let excluded = crate::rev_list::QueryWalk::new(self, limits)?.reachable([start])?;
+                // When both ends resolve to the same commit there is no
+                // positive revision left. Git uses the normal worktree tip.
+                if start == tip {
+                    (
+                        self.commit_id(BStr::new(b"HEAD"))?,
+                        excluded,
+                        true,
+                        b"HEAD".as_slice(),
+                    )
+                } else {
+                    (tip, excluded, false, right)
+                }
             } else {
-                self.commit_id(BStr::new(name))?
+                let tip = if let Some(ready) = &prepared_worktree {
+                    if commit_graph.is_some_and(|g| g.position(ready.head_oid).is_some()) {
+                        ObjectId::from(ready.head_oid)
+                    } else {
+                        let (id, data) = objects.peel_commit(ready.head_oid.into(), hash)?;
+                        prepared_revision = Some(parse_commit_revision(id, data, shallow)?);
+                        id
+                    }
+                } else if revision.is_none() {
+                    let head_oid = self.resolve_head_oid()?;
+                    if commit_graph.is_some_and(|g| g.position(head_oid).is_some()) {
+                        ObjectId::from(head_oid)
+                    } else {
+                        let (id, data) = objects.peel_commit(head_oid.into(), hash)?;
+                        prepared_revision = Some(parse_commit_revision(id, data, shallow)?);
+                        id
+                    }
+                } else if name == b"HEAD" {
+                    let head_oid = self.resolve_head_oid()?;
+                    let (id, data) = objects.peel_commit(head_oid.into(), hash)?;
+                    prepared_revision = Some(parse_commit_revision(id, data, shallow)?);
+                    id
+                } else {
+                    self.commit_id(BStr::new(name))?
+                };
+                (tip, HashSet::new(), revision.is_none(), name)
             };
-            (tip, HashSet::new(), revision.is_none())
-        };
+        if trailing_slash {
+            return Err(Error::MissingPath {
+                path: path.to_vec(),
+                revision: rev_label.to_vec(),
+            });
+        }
         let mut blame = Blame {
             origins: Vec::new(),
             lines: Vec::new(),
@@ -2173,10 +2379,6 @@ impl Repository {
         let mut blob_prefetcher: Option<BlobPrefetcher> = None;
         #[cfg(unix)]
         let mut tree_pool: Option<TreeBatchPool> = None;
-        let (mut prepared_revision, mut tree_components, new_link) = match prepared {
-            Some(tip) => (Some(tip.revision), tip.components, tip.new_link),
-            None => (None, TreeEntryCache::default(), false),
-        };
         #[cfg(unix)]
         let mut batch_ready = 32usize;
         #[cfg(unix)]
@@ -2184,6 +2386,7 @@ impl Repository {
         let mut byte_count = 0usize;
         let mut link_count = 0usize;
         let mut parents = vec![tip];
+        let mut in_index = false;
         let working = if let Some(contents) = &options.contents {
             let id =
                 crate::write::hash_object(self.object_hash(), ObjectKind::Blob, &contents.data)?;
@@ -2192,17 +2395,12 @@ impl Repository {
             // otherwise (including bare repositories).
             let kind = if self.work_dir().is_some() {
                 let index = self.read_index_view(&self.git_dir_anchor()?)?;
-                let start = index.lower_bound(path);
-                let indexed_symlink = (start..start + 4)
-                    .filter_map(|pos| index.get(pos))
-                    .take_while(|row| row.path == path)
-                    .min_by_key(|row| match row.stage {
-                        0 | 2 => 0,
-                        3 => 1,
-                        _ => 2,
-                    })
-                    .is_some_and(|row| row.mode == 0o120000);
-                if indexed_symlink {
+                let entry = find_index_entry(&index, path);
+                in_index = entry.as_ref().is_some_and(|row| row.mode != 0o160000);
+                if use_worktree && entry.as_ref().is_some_and(|row| row.stage != 0) {
+                    self.append_merge_heads(&mut parents)?;
+                }
+                if entry.is_some_and(|row| row.mode == 0o120000) {
                     FileKind::Symlink
                 } else {
                     FileKind::Regular
@@ -2215,38 +2413,52 @@ impl Repository {
                 Some(kind),
             ))
         } else if use_worktree && self.work_dir().is_some() {
-            let index = self.read_index_view(&self.git_dir_anchor()?)?;
-            let start = index.lower_bound(path);
-            let entry = (start..start + 4)
-                .filter_map(|pos| index.get(pos))
-                .take_while(|row| row.path == path)
-                .min_by_key(|row| match row.stage {
-                    0 | 2 => 0,
-                    3 => 1,
-                    _ => 2,
-                })
-                .map(|row| row.to_index_entry())
-                .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+            let (index, entry) = match prepared_worktree {
+                Some(ready) => (ready.index, ready.entry),
+                None => {
+                    let index = self.read_index_view(&self.git_dir_anchor()?)?;
+                    let entry = match find_index_entry(&index, path) {
+                        Some(entry) => {
+                            if entry.mode == 0o160000 {
+                                return Err(Error::UnsupportedCapability(
+                                    "blame requires a regular file or symlink",
+                                ));
+                            }
+                            entry
+                        }
+                        None => {
+                            let head_rev = match prepared_revision.take() {
+                                Some(rev) => rev,
+                                None => read_commit(&mut objects, tip, shallow)?,
+                            };
+                            let entry = find_tree_entry_cached(
+                                &mut objects,
+                                &mut tree_components,
+                                head_rev.tree,
+                                path,
+                                hash,
+                            )?
+                            .and_then(|(mode, oid)| tree_entry_to_index_entry(path, mode, oid))
+                            .ok_or_else(|| Error::MissingPath {
+                                path: path.to_vec(),
+                                revision: rev_label.to_vec(),
+                            })?;
+                            prepared_revision = Some(head_rev);
+                            entry
+                        }
+                    };
+                    (index, entry)
+                }
+            };
             // A conflict stage supplies mode and path for the anchored
             // worktree read. Only actual commits can supply blame origins.
-            if entry.stage != 0
-                && let Some(heads) =
-                    crate::store::read_optional(&self.git_dir_anchor()?, b"MERGE_HEAD", 64 * 1024)?
-            {
-                for line in heads.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
-                    let id = ObjectId::from_hex(line)?;
-                    if id.kind() != self.object_hash() || parents.len() >= 128 {
-                        return Err(store_corrupt("Invalid blame merge parents"));
-                    }
-                    if !parents.contains(&id) {
-                        parents.push(id);
-                    }
-                }
+            if entry.stage != 0 {
+                self.append_merge_heads(&mut parents)?;
             }
             let anchor = self.worktree_anchor()?;
             let disk_meta = anchor
                 .lstat(&entry.path)?
-                .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+                .ok_or_else(|| Error::MissingWorktreePath(path.to_vec()))?;
             let (file, kind) = match disk_meta.kind {
                 crate::fsx::Kind::Symlink => {
                     // Never follow the symlink target on disk; blame the raw
@@ -2265,7 +2477,11 @@ impl Repository {
                         FileKind::Symlink,
                     )
                 }
-                crate::fsx::Kind::Dir => return Err(Error::InvalidPath(path.to_vec())),
+                crate::fsx::Kind::Dir => {
+                    return Err(Error::UnsupportedCapability(
+                        "blame requires a regular file or symlink",
+                    ));
+                }
                 crate::fsx::Kind::Other => {
                     return Err(Error::UnsupportedCapability(
                         "special tracked worktree file",
@@ -2302,7 +2518,7 @@ impl Repository {
                     } else {
                         reader.blame_version(&entry)?
                     }
-                    .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+                    .ok_or_else(|| Error::MissingWorktreePath(path.to_vec()))?;
                     (
                         Arc::new(walk.lines.file(version.id, version.data, None)?),
                         FileKind::Regular,
@@ -2392,13 +2608,19 @@ impl Repository {
                 revisions.insert(commit, parent);
             }
         }
-        if !found_in_parents && options.contents.is_some() {
-            return Err(Error::InvalidPath(path.to_vec()));
+        if !found_in_parents && options.contents.is_some() && !in_index {
+            return Err(Error::MissingPath {
+                path: path.to_vec(),
+                revision: rev_label.to_vec(),
+            });
         }
         let tip_file = working
             .map(|(file, _)| file)
             .or_else(|| sources.first().map(|(_, _, file)| Arc::clone(file)))
-            .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+            .ok_or_else(|| Error::MissingPath {
+                path: path.to_vec(),
+                revision: rev_label.to_vec(),
+            })?;
         let slice = if let Some(range) = options.range.clone() {
             let (first, last) = range.into_inner();
             if first < 1 || first > last || first > tip_file.len() {
@@ -3600,18 +3822,11 @@ fn load_commit_data(
     Ok(data)
 }
 
-fn read_commit(
-    objects: &mut InspectionObjects,
+fn parse_commit_revision(
     id: ObjectId,
+    data: Vec<u8>,
     shallow: &HashSet<ObjectId>,
 ) -> Result<Revision, Error> {
-    let (actual, data) = objects.read(id)?;
-    if actual != ObjectKind::Commit {
-        return Err(Error::UnexpectedKind {
-            expected: ObjectKind::Commit,
-            actual,
-        });
-    }
     let commit = Commit::parse(&data, id.kind())?;
     let parents = if shallow.contains(&id) {
         Vec::new()
@@ -3625,6 +3840,21 @@ fn read_commit(
         graph_pos: None,
         data: Some(data),
     })
+}
+
+fn read_commit(
+    objects: &mut InspectionObjects,
+    id: ObjectId,
+    shallow: &HashSet<ObjectId>,
+) -> Result<Revision, Error> {
+    let (actual, data) = objects.read(id)?;
+    if actual != ObjectKind::Commit {
+        return Err(Error::UnexpectedKind {
+            expected: ObjectKind::Commit,
+            actual,
+        });
+    }
+    parse_commit_revision(id, data, shallow)
 }
 
 fn file_kind(mode: TreeMode) -> Option<FileKind> {

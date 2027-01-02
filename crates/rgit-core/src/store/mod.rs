@@ -81,6 +81,10 @@ pub struct HotpathCounters {
     pub packed_refs_reads: usize,
     pub packed_refs_bytes: usize,
     pub blame_tree_scans: usize,
+    pub index_lookup_probes: usize,
+    pub inspection_commit_reads: usize,
+    pub inspection_tree_reads: usize,
+    pub inspection_blob_reads: usize,
     pub fsync_file_calls: usize,
     pub fsync_dir_calls: usize,
     pub fsync_full_barriers: usize,
@@ -133,6 +137,10 @@ std::thread_local! {
             packed_refs_reads: 0,
             packed_refs_bytes: 0,
             blame_tree_scans: 0,
+            index_lookup_probes: 0,
+            inspection_commit_reads: 0,
+            inspection_tree_reads: 0,
+            inspection_blob_reads: 0,
             fsync_file_calls: 0,
             fsync_dir_calls: 0,
             fsync_full_barriers: 0,
@@ -181,6 +189,33 @@ pub(crate) fn bump_pack_catalog_opens() {
     HOTPATH_COUNTERS.with(|c| {
         let mut v = c.get();
         v.pack_catalog_opens = v.pack_catalog_opens.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_index_lookup_probe() {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.index_lookup_probes = v.index_lookup_probes.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_inspection_object_read(kind: ObjectKind) {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        match kind {
+            ObjectKind::Commit => {
+                v.inspection_commit_reads = v.inspection_commit_reads.saturating_add(1);
+            }
+            ObjectKind::Tree => {
+                v.inspection_tree_reads = v.inspection_tree_reads.saturating_add(1);
+            }
+            ObjectKind::Blob => {
+                v.inspection_blob_reads = v.inspection_blob_reads.saturating_add(1);
+            }
+            ObjectKind::Tag => {}
+        }
         c.set(v);
     });
 }

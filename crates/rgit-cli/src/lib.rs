@@ -2048,6 +2048,30 @@ fn execute(cwd: &Path, args: impl IntoIterator<Item = OsString>, out: &mut impl 
                 diagnostic!("error: {reason}");
                 return 1;
             }
+            if let Some(rgit_core::Error::MissingPath { path, revision }) =
+                error.downcast_ref::<rgit_core::Error>()
+            {
+                if !crate::QUIET_CHECKOUT.get() {
+                    let mut err = crate::runner::Stderr;
+                    let _ = err.write_all(b"fatal: no such path '");
+                    let _ = err.write_all(path);
+                    let _ = err.write_all(b"' in ");
+                    let _ = err.write_all(revision);
+                    let _ = err.write_all(b"\n");
+                }
+                return 128;
+            }
+            if let Some(rgit_core::Error::MissingWorktreePath(path)) =
+                error.downcast_ref::<rgit_core::Error>()
+            {
+                if !crate::QUIET_CHECKOUT.get() {
+                    let mut err = crate::runner::Stderr;
+                    let _ = err.write_all(b"fatal: Cannot lstat '");
+                    let _ = err.write_all(path);
+                    let _ = err.write_all(b"': No such file or directory\n");
+                }
+                return 128;
+            }
             diagnostic!("fatal: {error}");
             128
         }
