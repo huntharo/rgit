@@ -189,7 +189,7 @@ impl PointIndex {
     #[inline]
     fn promote_threshold(&self) -> usize {
         if self.promote_len <= 8 * 1024 * 1024 || self.promote_len > PROMOTE_BENEFICIAL_CAP {
-            (self.promote_len / PAGE_BYTES).max(128)
+            self.promote_len / PAGE_BYTES
         } else {
             // Medium-large `.idx` (8..=96 MiB, e.g. perl5 18 MiB, vscode 76 MiB):
             // once scattered probes hit ~2048 physical reads (~8-16 MiB of syscalls),
@@ -323,15 +323,50 @@ impl PointIndex {
         if let Some(resident) = &self.resident {
             let width = self.pack_hash.kind().byte_len();
             let bytes = id.as_bytes();
+            let table: &[u8] = resident.as_ref();
+            if hi - lo >= 64 {
+                let est = Self::estimate(bytes, lo, hi, None).0.clamp(lo, hi - 1);
+                match table[est * width..][..width].cmp(bytes) {
+                    std::cmp::Ordering::Equal => return Ok((est, Some(true))),
+                    std::cmp::Ordering::Less => {
+                        lo = est + 1;
+                        let mut step = 16usize;
+                        while lo < hi {
+                            let probe = (lo + step - 1).min(hi - 1);
+                            if &table[probe * width..][..width] < bytes {
+                                lo = probe + 1;
+                                step = step.saturating_mul(2);
+                            } else {
+                                hi = probe + 1;
+                                break;
+                            }
+                        }
+                    }
+                    std::cmp::Ordering::Greater => {
+                        hi = est;
+                        let mut step = 16usize;
+                        while lo < hi {
+                            let probe = hi.saturating_sub(step).max(lo);
+                            if &table[probe * width..][..width] >= bytes {
+                                hi = probe;
+                                step = step.saturating_mul(2);
+                            } else {
+                                lo = probe + 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if &resident[mid * width..][..width] < bytes {
+                if &table[mid * width..][..width] < bytes {
                     lo = mid + 1;
                 } else {
                     hi = mid;
                 }
             }
-            let matched = lo < bucket_end && &resident[lo * width..][..width] == bytes;
+            let matched = lo < bucket_end && &table[lo * width..][..width] == bytes;
             return Ok((lo, Some(matched)));
         }
         // Hashes are usually close to uniformly distributed within the
