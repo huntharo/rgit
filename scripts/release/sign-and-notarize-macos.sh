@@ -102,7 +102,7 @@ fi
 
 # Decode and import the Developer ID Application certificate into an ephemeral keychain.
 cert_b64="${CSC_LINK#data:application/x-pkcs12;base64,}"
-printf '%s' "$cert_b64" | tr -d '[:space:]' | base64 -D > "$certificate"
+printf '%s' "$cert_b64" | tr -d '[:space:]' | base64 --decode > "$certificate"
 chmod 600 "$certificate"
 
 security create-keychain -p "$keychain_password" "$keychain"
@@ -140,7 +140,7 @@ grep -q "Timestamp=" "$codesign_info"
 # Notarize the signed binary with Apple's notary service using the App Store Connect .p8 key.
 # Mach-O CLI executables cannot hold a stapled ticket, but submitting a zip registers
 # the binary's CDHash with Apple so Gatekeeper trusts it when downloaded via browser/Homebrew.
-printf '%s' "$APPLE_API_KEY_BASE64" | tr -d '[:space:]' | base64 -D > "$api_key"
+printf '%s' "$APPLE_API_KEY_BASE64" | tr -d '[:space:]' | base64 --decode > "$api_key"
 chmod 600 "$api_key"
 
 notary_zip="${workdir}/${PACKAGE_NAME}-${VERSION}-${TARGET}-notary.zip"
