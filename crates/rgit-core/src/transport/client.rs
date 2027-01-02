@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     fmt,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
@@ -31,6 +32,24 @@ use super::{
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONGESTION_NAME_LEN: usize = 64;
+const SUPPORTS_PER_SOCKET_CONGESTION: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "illumos"
+));
+
+fn effective_congestion(policy: HttpCongestionControl) -> HttpCongestionControl {
+    if SUPPORTS_PER_SOCKET_CONGESTION {
+        policy
+    } else {
+        // Platforms without per-socket TCP_CONGESTION (macOS, Windows) always
+        // leave sockets on the OS/template default, so normalize every policy
+        // to Auto to keep sharing the single lazy platform HTTPS agent.
+        HttpCongestionControl::Auto
+    }
+}
 
 /// Best-effort client-socket TCP congestion control preference for Smart HTTP(S).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -129,6 +148,82 @@ pub fn http_transport_work_counters() -> HttpTransportWorkCounters {
     }
 }
 
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HttpTransportWork {
+    pub tcp_connects: usize,
+    pub attempted_algorithms: Vec<String>,
+    pub applied_algorithms: Vec<String>,
+}
+
+thread_local! {
+    static THREAD_TRANSPORT_WORK: RefCell<Option<HttpTransportWork>> = const { RefCell::new(None) };
+}
+
+/// Measure TCP connects and congestion-control attempts performed on the
+/// current thread during `f`, isolated from concurrent tests in the process.
+#[doc(hidden)]
+pub fn measure_http_transport_work<T>(f: impl FnOnce() -> T) -> (T, HttpTransportWork) {
+    struct Restore(Option<HttpTransportWork>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_TRANSPORT_WORK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    let previous =
+        THREAD_TRANSPORT_WORK.with(|slot| slot.replace(Some(HttpTransportWork::default())));
+    let _restore = Restore(previous);
+    let value = f();
+    let recorded = THREAD_TRANSPORT_WORK
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    (value, recorded)
+}
+
+fn record_tcp_connect() {
+    TCP_CONNECTS.fetch_add(1, Ordering::Relaxed);
+    THREAD_TRANSPORT_WORK.with(|slot| {
+        if let Some(work) = slot.borrow_mut().as_mut() {
+            work.tcp_connects += 1;
+        }
+    });
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "illumos"
+))]
+fn record_congestion_attempt(algorithm: &str) {
+    CONGESTION_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    THREAD_TRANSPORT_WORK.with(|slot| {
+        if let Some(work) = slot.borrow_mut().as_mut() {
+            work.attempted_algorithms.push(algorithm.to_owned());
+        }
+    });
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "illumos"
+))]
+fn record_congestion_applied(algorithm: &str) {
+    CONGESTION_APPLIED.fetch_add(1, Ordering::Relaxed);
+    THREAD_TRANSPORT_WORK.with(|slot| {
+        if let Some(work) = slot.borrow_mut().as_mut() {
+            work.applied_algorithms.push(algorithm.to_owned());
+        }
+    });
+}
+
 /// Apply the requested TCP congestion control algorithm to a connected socket
 /// on a best-effort basis, returning the accepted algorithm name if one was set.
 ///
@@ -151,9 +246,9 @@ pub fn apply_tcp_congestion<'a>(
             HttpCongestionControl::OsDefault => None,
             HttpCongestionControl::Auto => {
                 for &algorithm in HttpCongestionControl::AUTO_PREFERENCE {
-                    CONGESTION_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                    record_congestion_attempt(algorithm);
                     if rustix::net::sockopt::set_tcp_congestion(stream, algorithm).is_ok() {
-                        CONGESTION_APPLIED.fetch_add(1, Ordering::Relaxed);
+                        record_congestion_applied(algorithm);
                         return Some(algorithm);
                     }
                 }
@@ -163,9 +258,9 @@ pub fn apply_tcp_congestion<'a>(
                 if !is_valid_congestion_token(name.as_bytes()) {
                     return None;
                 }
-                CONGESTION_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                record_congestion_attempt(name.as_str());
                 if rustix::net::sockopt::set_tcp_congestion(stream, name.as_str()).is_ok() {
-                    CONGESTION_APPLIED.fetch_add(1, Ordering::Relaxed);
+                    record_congestion_applied(name.as_str());
                     return Some(name.as_str());
                 }
                 None
@@ -355,11 +450,22 @@ fn extra_headers(
 }
 
 impl<'a> Connection<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         url: &[u8],
         executable: Option<Vec<u8>>,
         options: &'a Options,
         repo: Option<&Repository>,
+    ) -> Result<Self, Error> {
+        Self::new_with_congestion(url, executable, options, repo, None)
+    }
+
+    pub(super) fn new_with_congestion(
+        url: &[u8],
+        executable: Option<Vec<u8>>,
+        options: &'a Options,
+        repo: Option<&Repository>,
+        congestion_override: Option<&HttpCongestionControl>,
     ) -> Result<Self, Error> {
         options.cancellation.check()?;
         if super::ssh::is_ssh(url) {
@@ -375,7 +481,10 @@ impl<'a> Connection<'a> {
             Scheme::Http | Scheme::Https => {
                 let uri = http_uri(url)?;
                 let config = super::config_stack(repo, options)?;
-                let congestion = super::http_congestion_control(repo, options, config.as_deref())?;
+                let congestion = match congestion_override {
+                    Some(policy) => policy.clone(),
+                    None => super::http_congestion_control(repo, options, config.as_deref())?,
+                };
                 let mut http = Http::new(uri.clone(), options, mode, congestion)?;
                 http.protocol = super::protocol_parameter_from_stack(repo, config.as_deref())?;
                 let config = config.unwrap_or_default();
@@ -667,38 +776,50 @@ impl<'a> Http<'a> {
 }
 
 pub(super) enum HttpAgent {
-    Platform,
+    PlatformAuto,
+    PlatformOsDefault,
     Specific(ureq::Agent),
 }
 
 static PLATFORM_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+static PLATFORM_OS_DEFAULT_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 impl HttpAgent {
     pub(super) fn new(options: &Options, mode: Scheme, congestion: HttpCongestionControl) -> Self {
+        let effective = effective_congestion(congestion);
         if mode == Scheme::Http {
-            HttpAgent::Specific(plain_http_agent(congestion))
-        } else if options.https_roots.is_empty() && congestion == HttpCongestionControl::Auto {
-            HttpAgent::Platform
+            HttpAgent::Specific(plain_http_agent(effective))
+        } else if options.https_roots.is_empty() {
+            match effective {
+                HttpCongestionControl::Auto => HttpAgent::PlatformAuto,
+                HttpCongestionControl::OsDefault => HttpAgent::PlatformOsDefault,
+                HttpCongestionControl::Algorithm(_) => {
+                    HttpAgent::Specific(https_agent(RootCerts::PlatformVerifier, effective, false))
+                }
+            }
         } else {
-            let roots = if options.https_roots.is_empty() {
-                RootCerts::PlatformVerifier
-            } else {
-                options
-                    .https_roots
-                    .iter()
-                    .map(|der| Certificate::from_der(der).to_owned())
-                    .into()
-            };
-            HttpAgent::Specific(https_agent(roots, congestion, false))
+            let roots = options
+                .https_roots
+                .iter()
+                .map(|der| Certificate::from_der(der).to_owned())
+                .into();
+            HttpAgent::Specific(https_agent(roots, effective, false))
         }
     }
 
     pub(super) fn get(&self) -> &ureq::Agent {
         match self {
-            Self::Platform => PLATFORM_AGENT.get_or_init(|| {
+            Self::PlatformAuto => PLATFORM_AGENT.get_or_init(|| {
                 https_agent(
                     RootCerts::PlatformVerifier,
                     HttpCongestionControl::Auto,
+                    true,
+                )
+            }),
+            Self::PlatformOsDefault => PLATFORM_OS_DEFAULT_AGENT.get_or_init(|| {
+                https_agent(
+                    RootCerts::PlatformVerifier,
+                    HttpCongestionControl::OsDefault,
                     true,
                 )
             }),
@@ -979,7 +1100,7 @@ fn try_connect_single(
         Err(error) => return Err(map_timeout_err(error, Timeout::Connect)),
     };
 
-    TCP_CONNECTS.fetch_add(1, Ordering::Relaxed);
+    record_tcp_connect();
     if config.no_delay() {
         stream.set_nodelay(true)?;
     }
@@ -1412,11 +1533,63 @@ mod tests {
             }
         });
         assert_eq!(platform_work(), (1, 1));
+
+        // Opt-out (OsDefault) also reuses a lazy platform verifier process-wide
+        // and keeps its connection pool isolated on platforms with per-socket CC,
+        // while no-op platforms share the single platform agent directly.
+        let auto_agent = HttpAgent::new(&default, Scheme::Https, HttpCongestionControl::Auto);
+        let opt_out_agent =
+            HttpAgent::new(&default, Scheme::Https, HttpCongestionControl::OsDefault);
+        if SUPPORTS_PER_SOCKET_CONGESTION {
+            assert!(!std::ptr::eq(auto_agent.get(), opt_out_agent.get()));
+        } else {
+            assert!(std::ptr::eq(auto_agent.get(), opt_out_agent.get()));
+        }
+        let opt_out_request = || -> Result<(), Error> {
+            let mut client = Http::new(
+                https_uri.clone(),
+                &default,
+                Scheme::Https,
+                HttpCongestionControl::OsDefault,
+            )?;
+            assert!(matches!(
+                client.request(Service::Upload, None),
+                Err(Error::Http(_))
+            ));
+            Ok(())
+        };
+        let opt_out_barrier = Barrier::new(5);
+        thread::scope(|scope| -> Result<(), Error> {
+            let clients: Vec<_> = (0..5)
+                .map(|_| {
+                    scope.spawn(|| {
+                        opt_out_barrier.wait();
+                        opt_out_request()
+                    })
+                })
+                .collect();
+            for client in clients {
+                client
+                    .join()
+                    .map_err(|_| io::Error::other("HTTPS opt-out client panicked"))??;
+            }
+            Ok(())
+        })?;
+        for _ in 0..10 {
+            opt_out_request()?;
+        }
+        let expected_work = if SUPPORTS_PER_SOCKET_CONGESTION {
+            (2, 2)
+        } else {
+            (1, 1)
+        };
+        assert_eq!(platform_work(), expected_work);
+
         drop(done);
         assert_eq!(
             peer.join()
                 .map_err(|_| io::Error::other("loopback peer panicked"))??,
-            107
+            122
         );
         Ok(())
     }
@@ -1508,14 +1681,33 @@ mod tests {
     fn apply_tcp_congestion_selects_and_falls_back_silently() -> io::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_accept = Arc::clone(&stop);
+        listener.set_nonblocking(true)?;
         let accept = thread::spawn(move || -> io::Result<Vec<TcpStream>> {
             let mut accepted = Vec::new();
-            for _ in 0..5 {
-                let (stream, _) = listener.accept()?;
-                accepted.push(stream);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => accepted.push(stream),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if stop_accept.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             Ok(accepted)
         });
+
+        // Probe actual kernel/socket capability under this process's permissions
+        // on a dedicated control socket rather than relying on /proc sysctl files.
+        #[cfg(target_os = "linux")]
+        let probe_socket_supports = |name: &str| -> io::Result<bool> {
+            let probe = TcpStream::connect(addr)?;
+            Ok(rustix::net::sockopt::set_tcp_congestion(&probe, name).is_ok())
+        };
 
         // 1. OsDefault leaves the socket untouched.
         let s_default = TcpStream::connect(addr)?;
@@ -1526,20 +1718,19 @@ mod tests {
         );
         assert_eq!(current_tcp_congestion(&s_default), baseline);
 
-        // 2. Auto selects first allowed algorithm from bbr3 -> bbr2 -> bbr,
-        // or silently stays on OS default when none is allowed.
+        // 2. Auto selects first socket-supported algorithm from ["bbr3", "bbr2", "bbr"],
+        // or silently stays on OS default when none is accepted by this process.
         let s_auto = TcpStream::connect(addr)?;
         let applied_auto = apply_tcp_congestion(&s_auto, &HttpCongestionControl::Auto);
         #[cfg(target_os = "linux")]
         {
-            let allowed =
-                std::fs::read_to_string("/proc/sys/net/ipv4/tcp_allowed_congestion_control")
-                    .unwrap_or_default();
-            let allowed_list: Vec<&str> = allowed.split_whitespace().collect();
-            let expected = HttpCongestionControl::AUTO_PREFERENCE
-                .iter()
-                .copied()
-                .find(|cand| allowed_list.contains(cand));
+            let mut expected = None;
+            for cand in ["bbr3", "bbr2", "bbr"] {
+                if probe_socket_supports(cand)? {
+                    expected = Some(cand);
+                    break;
+                }
+            }
             assert_eq!(applied_auto, expected);
             if let Some(expected_algo) = expected {
                 assert_eq!(
@@ -1561,21 +1752,38 @@ mod tests {
         assert_eq!(apply_tcp_congestion(&s_unknown, &unknown), None);
         assert_eq!(current_tcp_congestion(&s_unknown), baseline);
 
-        // 4. Explicit valid algorithm (e.g. cubic or first allowed on Linux) is applied.
+        // 4. Explicit algorithm verified against actual socket capability oracle.
         let s_explicit = TcpStream::connect(addr)?;
         #[cfg(target_os = "linux")]
         {
-            let allowed =
-                std::fs::read_to_string("/proc/sys/net/ipv4/tcp_allowed_congestion_control")
-                    .unwrap_or_default();
-            let target = allowed
-                .split_whitespace()
-                .find(|&name| name == "cubic")
-                .or_else(|| allowed.split_whitespace().next())
-                .unwrap_or("cubic");
-            let explicit = HttpCongestionControl::Algorithm(target.to_owned());
-            assert_eq!(apply_tcp_congestion(&s_explicit, &explicit), Some(target));
-            assert_eq!(current_tcp_congestion(&s_explicit).as_deref(), Some(target));
+            let mut candidates = vec!["cubic".to_owned(), "reno".to_owned(), "bbr".to_owned()];
+            if let Some(base) = baseline.clone()
+                && !candidates.contains(&base)
+            {
+                candidates.push(base);
+            }
+            let mut supported_target = None;
+            for cand in &candidates {
+                if probe_socket_supports(cand)? {
+                    supported_target = Some(cand.clone());
+                    break;
+                }
+            }
+            if let Some(target) = supported_target {
+                let explicit = HttpCongestionControl::Algorithm(target.clone());
+                assert_eq!(
+                    apply_tcp_congestion(&s_explicit, &explicit),
+                    Some(target.as_str())
+                );
+                assert_eq!(
+                    current_tcp_congestion(&s_explicit).as_deref(),
+                    Some(target.as_str())
+                );
+            } else {
+                let explicit = HttpCongestionControl::Algorithm("cubic".to_owned());
+                assert_eq!(apply_tcp_congestion(&s_explicit, &explicit), None);
+                assert_eq!(current_tcp_congestion(&s_explicit), baseline);
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1596,10 +1804,12 @@ mod tests {
         assert_eq!(current_tcp_congestion(&s_guard), baseline);
 
         drop((s_default, s_auto, s_unknown, s_explicit, s_guard));
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
         let accepted = accept
             .join()
             .map_err(|_| io::Error::other("accept thread panicked"))??;
-        assert_eq!(accepted.len(), 5);
+        assert!(accepted.len() >= 5);
         Ok(())
     }
 

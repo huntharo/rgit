@@ -10,8 +10,9 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -20,9 +21,9 @@ use std::{
 use rgit_core::{
     BStr, ObjectId, Repository,
     transport::{
-        self, FetchOptions, HttpCongestionControl, Options, PushOptions, PushRef,
-        TransportRepository, apply_tcp_congestion, clone, current_tcp_congestion, fetch_with,
-        http_transport_work_counters, ls_remote, push_with,
+        self, CloneMode, CloneOptions, FetchOptions, HttpCongestionControl, Options, PushOptions,
+        PushRef, TransportRepository, apply_tcp_congestion, clone, clone_with_mode,
+        current_tcp_congestion, fetch_with, ls_remote, measure_http_transport_work, push_with,
         server::{HttpBackendEnv, ReceiveHook, ReceiveHookCall, ReceiveHooks, http_backend},
     },
     write::{self, CommitRequest, InitOptions, ObjectFormat, RefFormat, Signature},
@@ -30,8 +31,16 @@ use rgit_core::{
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Serialize tests in this module that observe process-global transport work counters.
-static COUNTER_LOCK: Mutex<()> = Mutex::new(());
+const SUPPORTS_PER_SOCKET_CONGESTION: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "illumos"
+));
+
+/// Independent documented preference order (kept separate from the production constant).
+const DOCUMENTED_AUTO_ORDER: &[&str] = &["bbr3", "bbr2", "bbr"];
 
 struct NoHooks;
 impl ReceiveHooks for NoHooks {
@@ -53,6 +62,84 @@ fn sig(seconds: i64) -> Signature {
         email: b"cc@example.invalid".to_vec(),
         seconds,
         offset_minutes: 0,
+    }
+}
+
+/// Assert that every TCP connect in `work` attempted the exact sequence required
+/// by the documented contract for `expected_mode`.
+fn assert_recorded_attempts(
+    work: &transport::HttpTransportWork,
+    expected_mode: &HttpCongestionControl,
+    context: &str,
+) {
+    assert!(
+        work.tcp_connects >= 1,
+        "{context}: expected at least one TCP connect, got {work:?}"
+    );
+    if !SUPPORTS_PER_SOCKET_CONGESTION {
+        assert!(
+            work.attempted_algorithms.is_empty(),
+            "{context}: no-op platform should not issue TCP_CONGESTION attempts: {work:?}"
+        );
+        return;
+    }
+    match expected_mode {
+        HttpCongestionControl::OsDefault => {
+            assert!(
+                work.attempted_algorithms.is_empty(),
+                "{context}: OsDefault must make zero TCP_CONGESTION attempts, got {work:?}"
+            );
+            assert!(
+                work.applied_algorithms.is_empty(),
+                "{context}: OsDefault must apply zero algorithms, got {work:?}"
+            );
+        }
+        HttpCongestionControl::Auto => {
+            assert!(
+                !work.attempted_algorithms.is_empty(),
+                "{context}: Auto must attempt at least one candidate from {DOCUMENTED_AUTO_ORDER:?}"
+            );
+            assert!(
+                work.attempted_algorithms.len() <= work.tcp_connects * DOCUMENTED_AUTO_ORDER.len(),
+                "{context}: Auto attempts exceeded 3 * tcp_connects: {work:?}"
+            );
+            // Partition into per-connect prefixes of ["bbr3", "bbr2", "bbr"].
+            let mut idx = 0usize;
+            let mut connects_seen = 0usize;
+            while idx < work.attempted_algorithms.len() {
+                assert_eq!(
+                    work.attempted_algorithms[idx], DOCUMENTED_AUTO_ORDER[0],
+                    "{context}: each Auto connect must start probing at {:?}, got {:?}",
+                    DOCUMENTED_AUTO_ORDER[0], work.attempted_algorithms
+                );
+                let mut pos = 1usize;
+                idx += 1;
+                while idx < work.attempted_algorithms.len()
+                    && pos < DOCUMENTED_AUTO_ORDER.len()
+                    && work.attempted_algorithms[idx] == DOCUMENTED_AUTO_ORDER[pos]
+                {
+                    idx += 1;
+                    pos += 1;
+                }
+                connects_seen += 1;
+            }
+            assert_eq!(
+                connects_seen, work.tcp_connects,
+                "{context}: expected one Auto probe prefix per TCP connect: {work:?}"
+            );
+        }
+        HttpCongestionControl::Algorithm(name) => {
+            let expected: Vec<&str> = vec![name.as_str(); work.tcp_connects];
+            let actual: Vec<&str> = work
+                .attempted_algorithms
+                .iter()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "{context}: explicit mode must attempt {name:?} exactly once per connect"
+            );
+        }
     }
 }
 
@@ -341,15 +428,32 @@ fn smart_http_clone_fetch_push_honors_congestion_modes_across_formats() -> Resul
     for (repo_name, expected_tip) in [("repo-sha1.git", sha1_tip), ("repo-sha256.git", sha256_tip)]
     {
         let url = server.url(repo_name);
-        for (label, cfg_override) in [
-            ("auto", None),
-            ("explicit-auto", Some("rgit.httpCongestionControl=auto")),
-            ("default", Some("rgit.httpCongestionControl=default")),
-            ("off", Some("rgit.httpCongestionControl=off")),
-            ("cubic", Some("rgit.httpCongestionControl=cubic")),
+        for (label, cfg_override, expected_policy) in [
+            ("auto", None, HttpCongestionControl::Auto),
+            (
+                "explicit-auto",
+                Some("rgit.httpCongestionControl=auto"),
+                HttpCongestionControl::Auto,
+            ),
+            (
+                "default",
+                Some("rgit.httpCongestionControl=default"),
+                HttpCongestionControl::OsDefault,
+            ),
+            (
+                "off",
+                Some("rgit.httpCongestionControl=off"),
+                HttpCongestionControl::OsDefault,
+            ),
+            (
+                "cubic",
+                Some("rgit.httpCongestionControl=cubic"),
+                HttpCongestionControl::Algorithm("cubic".to_owned()),
+            ),
             (
                 "unknown-fallback",
                 Some("rgit.httpCongestionControl=nonexistent_cc_algo"),
+                HttpCongestionControl::Algorithm("nonexistent_cc_algo".to_owned()),
             ),
         ] {
             let dest = tmp.path().join(format!("{repo_name}-{label}"));
@@ -357,7 +461,15 @@ fn smart_http_clone_fetch_push_honors_congestion_modes_across_formats() -> Resul
                 config_overrides: Some(cfg_override.into_iter().map(OsString::from).collect()),
                 ..Options::default()
             };
-            clone(url.as_bytes(), &dest, false, true, &opts)?;
+            let (clone_res, clone_work) =
+                measure_http_transport_work(|| clone(url.as_bytes(), &dest, false, true, &opts));
+            clone_res?;
+            assert_recorded_attempts(
+                &clone_work,
+                &expected_policy,
+                &format!("http clone {repo_name} ({label})"),
+            );
+
             let cloned = Repository::discover(&dest)?;
             assert_eq!(
                 cloned.resolve(BStr::new(b"HEAD"))?,
@@ -378,29 +490,46 @@ fn smart_http_clone_fetch_push_honors_congestion_modes_across_formats() -> Resul
             let target_ref = format!("refs/heads/test-{label}");
             let tr = TransportRepository::discover(&dest)?;
             opts.directory = Some(dest.clone());
-            push_with(
-                &tr,
-                Some(b"origin"),
-                &[PushRef {
-                    source: b"HEAD",
-                    destination: target_ref.as_bytes(),
-                    force: false,
-                }],
-                PushOptions::default(),
-                &opts,
-            )?;
+            let (push_res, push_work) = measure_http_transport_work(|| {
+                push_with(
+                    &tr,
+                    Some(b"origin"),
+                    &[PushRef {
+                        source: b"HEAD",
+                        destination: target_ref.as_bytes(),
+                        force: false,
+                    }],
+                    PushOptions::default(),
+                    &opts,
+                )
+            });
+            push_res?;
+            assert_recorded_attempts(
+                &push_work,
+                &expected_policy,
+                &format!("http push {repo_name} ({label})"),
+            );
+
             // Fetch back and verify tip parity.
             let fetch_spec = format!("+{target_ref}:refs/remotes/origin/test-{label}");
             let fetch_specs = [fetch_spec.as_bytes()];
-            fetch_with(
-                &tr,
-                b"origin",
-                FetchOptions {
-                    refspecs: &fetch_specs,
-                    ..FetchOptions::default()
-                },
-                &opts,
-            )?;
+            let (fetch_res, fetch_work) = measure_http_transport_work(|| {
+                fetch_with(
+                    &tr,
+                    b"origin",
+                    FetchOptions {
+                        refspecs: &fetch_specs,
+                        ..FetchOptions::default()
+                    },
+                    &opts,
+                )
+            });
+            fetch_res?;
+            assert_recorded_attempts(
+                &fetch_work,
+                &expected_policy,
+                &format!("http fetch {repo_name} ({label})"),
+            );
             let fetched = cloned.resolve(BStr::new(
                 format!("refs/remotes/origin/test-{label}").as_bytes(),
             ))?;
@@ -411,14 +540,23 @@ fn smart_http_clone_fetch_push_honors_congestion_modes_across_formats() -> Resul
         }
     }
 
-    // Invalid syntax must fail cleanly before connecting.
+    // Invalid syntax must fail cleanly BEFORE opening any TCP connection.
+    let quiet_listener = TcpListener::bind("127.0.0.1:0")?;
+    let quiet_addr = quiet_listener.local_addr()?;
+    quiet_listener.set_nonblocking(true)?;
     let bad_opts = Options {
         config_overrides: Some(vec![OsString::from(
             "rgit.httpCongestionControl=bad value with spaces",
         )]),
         ..Options::default()
     };
-    let err = ls_remote(None, server.url("repo-sha1.git").as_bytes(), &bad_opts);
+    let (err, work) = measure_http_transport_work(|| {
+        ls_remote(
+            None,
+            format!("http://{quiet_addr}/repo.git").as_bytes(),
+            &bad_opts,
+        )
+    });
     assert!(
         matches!(
             err,
@@ -428,11 +566,312 @@ fn smart_http_clone_fetch_push_honors_congestion_modes_across_formats() -> Resul
         ),
         "expected invalid config error, got {err:?}"
     );
+    assert_eq!(work.tcp_connects, 0);
+    assert!(
+        matches!(quiet_listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
+        "malformed rgit.httpCongestionControl must not open a TCP connection"
+    );
+    Ok(())
+}
+
+/// Verify that BOTH HTTP and HTTPS connectors actually execute the configured
+/// congestion-control attempts on every connect (catching removal of
+/// `apply_tcp_congestion` from `try_connect_single`).
+#[test]
+fn http_and_https_connectors_attempt_selected_algorithms() -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_accept = Arc::clone(&stop);
+    let peer = thread::spawn(move || {
+        while !stop_accept.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => drop(stream),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    for scheme in ["http", "https"] {
+        let url = format!("{scheme}://{addr}/repo.git");
+        for (label, policy) in [
+            ("auto", HttpCongestionControl::Auto),
+            ("off", HttpCongestionControl::OsDefault),
+            (
+                "cubic",
+                HttpCongestionControl::Algorithm("cubic".to_owned()),
+            ),
+            (
+                "unknown",
+                HttpCongestionControl::Algorithm("rgit_no_such_cc_probe".to_owned()),
+            ),
+        ] {
+            let opts = Options {
+                http_congestion_control: Some(policy.clone()),
+                ..Options::default()
+            };
+            let (res, work) =
+                measure_http_transport_work(|| ls_remote(None, url.as_bytes(), &opts));
+            // The loopback peer closes before HTTP/TLS completion, after TCP connect.
+            assert!(
+                matches!(
+                    res,
+                    Err(transport::Error::Http(_) | transport::Error::Io(_))
+                ),
+                "{scheme} ({label}): unexpected result {res:?}"
+            );
+            assert_recorded_attempts(&work, &policy, &format!("{scheme} connector ({label})"));
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = peer.join();
+    Ok(())
+}
+
+/// Multi-URL push with a local destination followed by an HTTP destination must
+/// reject malformed `rgit.httpCongestionControl` during destination approval
+/// BEFORE the first destination publishes any ref and BEFORE any TCP connect.
+#[test]
+fn multi_url_push_validates_congestion_before_first_destination_writes() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let bare_first = tmp.path().join("first.git");
+    write::init(
+        &bare_first,
+        &InitOptions {
+            bare: true,
+            object_format: ObjectFormat::Sha1,
+            initial_branch: b"main".to_vec(),
+        },
+    )?;
+
+    let work_dir = tmp.path().join("work");
+    let work = write::init(
+        &work_dir,
+        &InitOptions {
+            bare: false,
+            object_format: ObjectFormat::Sha1,
+            initial_branch: b"main".to_vec(),
+        },
+    )?;
+    fs::write(work_dir.join("a.txt"), b"hello\n")?;
+    work.add(&[BStr::new(b"a.txt")])?;
+    work.commit(&CommitRequest {
+        message: b"commit\n".to_vec(),
+        author: sig(1_700_000_200),
+        committer: sig(1_700_000_200),
+        allow_empty: false,
+    })?;
+
+    let quiet_listener = TcpListener::bind("127.0.0.1:0")?;
+    let quiet_addr = quiet_listener.local_addr()?;
+    quiet_listener.set_nonblocking(true)?;
+
+    let cfg_path = work_dir.join(".git/config");
+    let mut cfg = fs::read_to_string(&cfg_path)?;
+    cfg.push_str(&format!(
+        "\n[remote \"multi\"]\n\turl = {}\n\tpushurl = {}\n\tpushurl = http://{}/second.git\n",
+        bare_first.display(),
+        bare_first.display(),
+        quiet_addr
+    ));
+    fs::write(&cfg_path, cfg)?;
+
+    let tr = TransportRepository::discover(&work_dir)?;
+    let opts = Options {
+        directory: Some(work_dir.clone()),
+        config_overrides: Some(vec![OsString::from(
+            "rgit.httpCongestionControl=invalid value",
+        )]),
+        ..Options::default()
+    };
+    let (res, work_stats) = measure_http_transport_work(|| {
+        push_with(
+            &tr,
+            Some(b"multi"),
+            &[PushRef {
+                source: b"refs/heads/main",
+                destination: b"refs/heads/main",
+                force: false,
+            }],
+            PushOptions::default(),
+            &opts,
+        )
+    });
+    assert!(
+        matches!(
+            res,
+            Err(transport::Error::Protocol(
+                "invalid rgit.httpCongestionControl"
+            ))
+        ),
+        "expected malformed congestion error before push starts, got {res:?}"
+    );
+    assert_eq!(work_stats.tcp_connects, 0);
+    assert!(
+        matches!(quiet_listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
+        "second HTTP pushurl must not be contacted"
+    );
+
+    // First local bare destination must remain completely untouched (unborn main).
+    let first_repo = Repository::discover(&bare_first)?;
+    assert!(
+        first_repo.resolve(BStr::new(b"refs/heads/main")).is_err(),
+        "first push destination must not publish refs when a later HTTP URL has invalid congestion config"
+    );
+    Ok(())
+}
+
+/// Clone-local `-c` (`CloneMode::config`) must govern the initial peer
+/// connection and validate malformed settings before opening any TCP socket.
+#[test]
+fn clone_local_config_governs_initial_connection_and_validates_before_connect() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("srv");
+    fs::create_dir_all(&root)?;
+    let tip = seed_remote_repo(
+        &root,
+        "clone-local.git",
+        ObjectFormat::Sha1,
+        RefFormat::Files,
+        16 * 1024,
+    )?;
+    let server = LocalSmartHttpServer::start(root)?;
+    let url = server.url("clone-local.git");
+
+    // 1. Clone-local `-c rgit.httpCongestionControl=off` without global config_overrides.
+    let off_cfg = [OsString::from("rgit.httpCongestionControl=off")];
+    let dest_off = tmp.path().join("cloned-off");
+    let (res, work_off) = measure_http_transport_work(|| {
+        clone_with_mode(
+            url.as_bytes(),
+            &dest_off,
+            CloneOptions {
+                bare: false,
+                checkout: true,
+                no_hardlinks: false,
+                depth: None,
+                cut: transport::ShallowCut::default(),
+                single_branch: false,
+                branch: None,
+                filter: None,
+                bundle_uri: None,
+                ref_format: RefFormat::Files,
+                references: &[],
+                dissociate: false,
+            },
+            CloneMode {
+                config: &off_cfg,
+                ..CloneMode::default()
+            },
+            &Options::default(),
+        )
+    });
+    let repo_off = res?;
+    assert_eq!(repo_off.resolve(BStr::new(b"HEAD"))?, tip);
+    assert_recorded_attempts(
+        &work_off,
+        &HttpCongestionControl::OsDefault,
+        "clone -c rgit.httpCongestionControl=off",
+    );
+
+    // 2. Clone-local `-c rgit.httpCongestionControl=cubic` overrides default Auto.
+    let cubic_cfg = [OsString::from("rgit.httpCongestionControl=cubic")];
+    let dest_cubic = tmp.path().join("cloned-cubic");
+    let (res, work_cubic) = measure_http_transport_work(|| {
+        clone_with_mode(
+            url.as_bytes(),
+            &dest_cubic,
+            CloneOptions {
+                bare: false,
+                checkout: true,
+                no_hardlinks: false,
+                depth: None,
+                cut: transport::ShallowCut::default(),
+                single_branch: false,
+                branch: None,
+                filter: None,
+                bundle_uri: None,
+                ref_format: RefFormat::Files,
+                references: &[],
+                dissociate: false,
+            },
+            CloneMode {
+                config: &cubic_cfg,
+                ..CloneMode::default()
+            },
+            &Options::default(),
+        )
+    });
+    let repo_cubic = res?;
+    assert_eq!(repo_cubic.resolve(BStr::new(b"HEAD"))?, tip);
+    assert_recorded_attempts(
+        &work_cubic,
+        &HttpCongestionControl::Algorithm("cubic".to_owned()),
+        "clone -c rgit.httpCongestionControl=cubic",
+    );
+
+    // 3. Malformed clone-local `-c` must fail BEFORE connecting or creating destination.
+    let quiet_listener = TcpListener::bind("127.0.0.1:0")?;
+    let quiet_addr = quiet_listener.local_addr()?;
+    quiet_listener.set_nonblocking(true)?;
+    let bad_cfg = [OsString::from("rgit.httpCongestionControl=bad value")];
+    let dest_bad = tmp.path().join("cloned-bad");
+    let (err, work_bad) = measure_http_transport_work(|| {
+        clone_with_mode(
+            format!("http://{quiet_addr}/repo.git").as_bytes(),
+            &dest_bad,
+            CloneOptions {
+                bare: false,
+                checkout: true,
+                no_hardlinks: false,
+                depth: None,
+                cut: transport::ShallowCut::default(),
+                single_branch: false,
+                branch: None,
+                filter: None,
+                bundle_uri: None,
+                ref_format: RefFormat::Files,
+                references: &[],
+                dissociate: false,
+            },
+            CloneMode {
+                config: &bad_cfg,
+                ..CloneMode::default()
+            },
+            &Options::default(),
+        )
+    });
+    assert!(
+        matches!(
+            err,
+            Err(transport::Error::Protocol(
+                "invalid rgit.httpCongestionControl"
+            ))
+        ),
+        "expected malformed clone-local config error, got {:?}",
+        err.err()
+    );
+    assert_eq!(work_bad.tcp_connects, 0);
+    assert!(
+        !dest_bad.exists(),
+        "destination directory must not be created"
+    );
+    assert!(
+        matches!(quiet_listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
+        "malformed clone -c config must not open a TCP connection"
+    );
     Ok(())
 }
 
 /// Seeded Model-Based Test (MBT) comparing config resolution and real socket
-/// congestion-control transitions against an independent reference model.
+/// congestion-control transitions against an independent reference model using
+/// actual socket capabilities as the Linux oracle.
 #[test]
 fn mbt_seeded_congestion_config_and_socket_transitions() -> Result {
     struct SplitMix64(u64);
@@ -513,26 +952,65 @@ fn mbt_seeded_congestion_config_and_socket_transitions() -> Result {
         }
     }
 
-    // Real socket state-machine MBT: apply random transition sequences and verify
-    // the active kernel CC matches the independent state model on Linux.
+    // Real socket state-machine MBT: probe actual socket capabilities under this
+    // process's permissions on control sockets, then compare random transition
+    // sequences against the independent state model.
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
-    let accept = thread::spawn(move || listener.accept());
+    listener.set_nonblocking(true)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_accept = Arc::clone(&stop);
+    let accept = thread::spawn(move || -> io::Result<Vec<TcpStream>> {
+        let mut accepted = Vec::new();
+        while !stop_accept.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => accepted.push(stream),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(accepted)
+    });
+
     let stream = TcpStream::connect(addr)?;
-    let _peer = accept
-        .join()
-        .map_err(|_| io::Error::other("accept panicked"))??;
 
     #[cfg(target_os = "linux")]
     {
-        let allowed_raw = fs::read_to_string("/proc/sys/net/ipv4/tcp_allowed_congestion_control")
-            .unwrap_or_default();
-        let allowed: Vec<String> = allowed_raw
-            .split_whitespace()
-            .map(ToOwned::to_owned)
-            .collect();
         let mut model_active = current_tcp_congestion(&stream)
             .ok_or("Linux TCP_CONGESTION getsockopt must succeed on connected socket")?;
+
+        // Build candidate universe from known CCs + baseline + any readable /proc entries,
+        // then determine ground-truth kernel acceptability by probing a control socket.
+        let mut universe = vec![
+            "bbr3".to_owned(),
+            "bbr2".to_owned(),
+            "bbr".to_owned(),
+            "cubic".to_owned(),
+            "reno".to_owned(),
+            model_active.clone(),
+        ];
+        if let Ok(raw) = fs::read_to_string("/proc/sys/net/ipv4/tcp_allowed_congestion_control") {
+            for name in raw.split_whitespace() {
+                if !universe.iter().any(|existing| existing == name) {
+                    universe.push(name.to_owned());
+                }
+            }
+        }
+        universe.sort();
+        universe.dedup();
+
+        let mut supported = Vec::new();
+        for name in &universe {
+            let probe = TcpStream::connect(addr)?;
+            let policy = HttpCongestionControl::Algorithm(name.clone());
+            if apply_tcp_congestion(&probe, &policy).is_some()
+                && current_tcp_congestion(&probe).as_deref() == Some(name.as_str())
+            {
+                supported.push(name.clone());
+            }
+        }
 
         let mut actions: Vec<HttpCongestionControl> = vec![
             HttpCongestionControl::Auto,
@@ -540,7 +1018,7 @@ fn mbt_seeded_congestion_config_and_socket_transitions() -> Result {
             HttpCongestionControl::Algorithm("rgit_invalid_cc_1".to_owned()),
             HttpCongestionControl::Algorithm("rgit_invalid_cc_2".to_owned()),
         ];
-        for name in &allowed {
+        for name in &universe {
             actions.push(HttpCongestionControl::Algorithm(name.clone()));
         }
 
@@ -552,23 +1030,27 @@ fn mbt_seeded_congestion_config_and_socket_transitions() -> Result {
                     assert_eq!(applied, None, "step {step}: OsDefault must not apply");
                 }
                 HttpCongestionControl::Auto => {
-                    let expected = HttpCongestionControl::AUTO_PREFERENCE
+                    let expected = DOCUMENTED_AUTO_ORDER
                         .iter()
                         .copied()
-                        .find(|cand| allowed.iter().any(|a| a == cand));
+                        .find(|cand| supported.iter().any(|s| s == cand));
                     assert_eq!(applied, expected, "step {step}: Auto selection mismatch");
                     if let Some(next) = expected {
                         model_active = next.to_owned();
                     }
                 }
                 HttpCongestionControl::Algorithm(name) => {
-                    if allowed.iter().any(|a| a == name) {
-                        assert_eq!(applied, Some(name.as_str()), "step {step}: allowed {name}");
+                    if supported.iter().any(|s| s == name) {
+                        assert_eq!(
+                            applied,
+                            Some(name.as_str()),
+                            "step {step}: supported {name}"
+                        );
                         model_active = name.clone();
                     } else {
                         assert_eq!(
                             applied, None,
-                            "step {step}: disallowed {name} must fall back"
+                            "step {step}: unsupported {name} must fall back"
                         );
                     }
                 }
@@ -592,23 +1074,25 @@ fn mbt_seeded_congestion_config_and_socket_transitions() -> Result {
         }
     }
 
+    drop(stream);
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = accept
+        .join()
+        .map_err(|_| io::Error::other("accept panicked"))??;
     Ok(())
 }
 
-/// Deterministic `n / 2n / 4n` scaling audit proving per-connection TCP congestion
-/// setup is strictly `O(1)` per TCP connect (0 attempts for `OsDefault`, <= 3 for
-/// `Auto`, 1 for explicit `Algorithm`), independent of transfer payload size and
-/// independent of request count over a pooled keep-alive connection.
+/// Deterministic `n / 2n / 4n` scaling audit using thread-isolated transport
+/// work counters (safe under parallel `core_suite` execution), proving
+/// per-connection TCP congestion setup is strictly `O(1)` per TCP connect across
+/// payload sizes and pooled keep-alive requests.
 #[test]
 fn scaling_audit_congestion_setup_is_o1_across_n_2n_4n_payloads_and_requests() -> Result {
-    let _guard = COUNTER_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("srv");
     fs::create_dir_all(&root)?;
 
-    // Measure across n = 32 KiB, 2n = 64 KiB, 4n = 128 KiB Smart HTTP clones.
     let mut auto_attempts = Vec::new();
     let mut default_attempts = Vec::new();
     for (idx, payload_bytes) in [32 * 1024usize, 64 * 1024, 128 * 1024]
@@ -626,26 +1110,23 @@ fn scaling_audit_congestion_setup_is_o1_across_n_2n_4n_payloads_and_requests() -
         let server = LocalSmartHttpServer::start(root.clone())?;
         let url = server.url(&name);
 
-        let before = http_transport_work_counters();
-        clone(
-            url.as_bytes(),
-            &tmp.path().join(format!("auto-{idx}")),
-            false,
-            true,
-            &Options {
-                http_congestion_control: Some(HttpCongestionControl::Auto),
-                ..Options::default()
-            },
-        )?;
-        let after = http_transport_work_counters();
-        let connects = after.tcp_connects.saturating_sub(before.tcp_connects);
-        let attempts = after
-            .congestion_attempts
-            .saturating_sub(before.congestion_attempts);
-        assert!(connects >= 1, "expected at least one TCP connect");
-        assert!(
-            attempts <= connects * HttpCongestionControl::AUTO_PREFERENCE.len(),
-            "Auto attempts ({attempts}) exceeded 3 * connects ({connects})"
+        let (auto_res, auto_work) = measure_http_transport_work(|| {
+            clone(
+                url.as_bytes(),
+                &tmp.path().join(format!("auto-{idx}")),
+                false,
+                true,
+                &Options {
+                    http_congestion_control: Some(HttpCongestionControl::Auto),
+                    ..Options::default()
+                },
+            )
+        });
+        auto_res?;
+        assert_recorded_attempts(
+            &auto_work,
+            &HttpCongestionControl::Auto,
+            &format!("scaling Auto n={payload_bytes}"),
         );
         // Keep-alive pools the discovery GET and upload-pack POST onto one TCP socket.
         assert_eq!(
@@ -654,42 +1135,37 @@ fn scaling_audit_congestion_setup_is_o1_across_n_2n_4n_payloads_and_requests() -
             "Smart HTTP clone should reuse keep-alive TCP connection (requests={})",
             server.request_count()
         );
-        auto_attempts.push((connects, attempts));
+        auto_attempts.push((auto_work.tcp_connects, auto_work.attempted_algorithms.len()));
 
-        let before_def = http_transport_work_counters();
-        clone(
-            url.as_bytes(),
-            &tmp.path().join(format!("def-{idx}")),
-            false,
-            true,
-            &Options {
-                http_congestion_control: Some(HttpCongestionControl::OsDefault),
-                ..Options::default()
-            },
-        )?;
-        let after_def = http_transport_work_counters();
-        let def_connects = after_def
-            .tcp_connects
-            .saturating_sub(before_def.tcp_connects);
-        let def_attempts = after_def
-            .congestion_attempts
-            .saturating_sub(before_def.congestion_attempts);
-        assert!(def_connects >= 1);
-        assert_eq!(
-            def_attempts, 0,
-            "OsDefault must perform zero TCP_CONGESTION syscalls"
+        let (def_res, def_work) = measure_http_transport_work(|| {
+            clone(
+                url.as_bytes(),
+                &tmp.path().join(format!("def-{idx}")),
+                false,
+                true,
+                &Options {
+                    http_congestion_control: Some(HttpCongestionControl::OsDefault),
+                    ..Options::default()
+                },
+            )
+        });
+        def_res?;
+        assert_recorded_attempts(
+            &def_work,
+            &HttpCongestionControl::OsDefault,
+            &format!("scaling OsDefault n={payload_bytes}"),
         );
-        default_attempts.push((def_connects, def_attempts));
+        default_attempts.push((def_work.tcp_connects, def_work.attempted_algorithms.len()));
     }
 
-    // Scaling invariant across n, 2n, 4n payload sizes: congestion attempts stay constant!
+    // Scaling invariant across n, 2n, 4n payload sizes: congestion attempts stay constant.
     assert_eq!(
-        auto_attempts[0].1, auto_attempts[1].1,
-        "Auto attempts grew from n to 2n: {auto_attempts:?}"
+        auto_attempts[0], auto_attempts[1],
+        "Auto work grew from n to 2n: {auto_attempts:?}"
     );
     assert_eq!(
-        auto_attempts[1].1, auto_attempts[2].1,
-        "Auto attempts grew from 2n to 4n: {auto_attempts:?}"
+        auto_attempts[1], auto_attempts[2],
+        "Auto work grew from 2n to 4n: {auto_attempts:?}"
     );
     assert!(
         default_attempts.iter().all(|&(_, a)| a == 0),
@@ -698,12 +1174,112 @@ fn scaling_audit_congestion_setup_is_o1_across_n_2n_4n_payloads_and_requests() -
     Ok(())
 }
 
-/// Deterministic fault / interleaving test (DST) exercising concurrent client
-/// connections, premature server resets, and mid-flight cancellation without
-/// deadlocks or panics under all congestion policies.
+/// Deterministic fault / interleaving test (DST) exercising:
+/// 1. Pre-cancelled requests opening zero TCP connections,
+/// 2. True mid-flight cancellation after the server has read an active HTTP request,
+/// 3. Concurrent peer resets across every congestion policy without deadlocks or panics.
 #[test]
 fn dst_fault_resilience_concurrent_resets_and_cancellation() -> Result {
-    // 1. Server that accepts connections and immediately resets/closes them.
+    // 1. Pre-cancelled request must never connect to the peer.
+    let quiet_listener = TcpListener::bind("127.0.0.1:0")?;
+    let quiet_addr = quiet_listener.local_addr()?;
+    quiet_listener.set_nonblocking(true)?;
+    for policy in [
+        HttpCongestionControl::Auto,
+        HttpCongestionControl::OsDefault,
+        HttpCongestionControl::Algorithm("cubic".to_owned()),
+        HttpCongestionControl::Algorithm("nonexistent_dst_cc".to_owned()),
+    ] {
+        let cancelled = Options {
+            http_congestion_control: Some(policy),
+            ..Options::default()
+        };
+        cancelled.cancellation.cancel();
+        let (res, work) = measure_http_transport_work(|| {
+            ls_remote(
+                None,
+                format!("http://{quiet_addr}/repo.git").as_bytes(),
+                &cancelled,
+            )
+        });
+        assert!(matches!(res, Err(transport::Error::Cancelled)));
+        assert_eq!(work.tcp_connects, 0);
+    }
+    assert!(
+        matches!(quiet_listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
+        "pre-cancelled requests must not open any TCP connection"
+    );
+
+    // 2. True mid-flight cancellation: synchronize with server AFTER it reads
+    // the active HTTP discovery request, cancel in flight, then let the server
+    // send a valid discovery response so the client hits the in-flight cancellation check.
+    let inflight_listener = TcpListener::bind("127.0.0.1:0")?;
+    let inflight_addr = inflight_listener.local_addr()?;
+    let (req_tx, req_rx) = mpsc::channel::<()>();
+    let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+    let inflight_server = thread::spawn(move || -> io::Result<usize> {
+        let (mut stream, _) = inflight_listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader = BufReader::new(stream.try_clone()?);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let _ = req_tx.send(());
+        let _ = cancel_rx.recv_timeout(Duration::from_secs(5));
+        let body = b"001e# service=git-upload-pack\n0000000eversion 2\n0000";
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+        Ok(1)
+    });
+
+    let inflight_opts = Options {
+        http_congestion_control: Some(HttpCongestionControl::Auto),
+        ..Options::default()
+    };
+    let cancel_handle = inflight_opts.cancellation.clone();
+    let cancel_trigger = thread::spawn(move || {
+        if req_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+            cancel_handle.cancel();
+            let _ = cancel_tx.send(());
+        }
+    });
+    let (inflight_res, inflight_work) = measure_http_transport_work(|| {
+        ls_remote(
+            None,
+            format!("http://{inflight_addr}/repo.git").as_bytes(),
+            &inflight_opts,
+        )
+    });
+    assert!(cancel_trigger.join().is_ok());
+    let handled = inflight_server
+        .join()
+        .map_err(|_| io::Error::other("in-flight server panicked"))??;
+    assert_eq!(
+        handled, 1,
+        "server must have received the in-flight request"
+    );
+    assert_recorded_attempts(
+        &inflight_work,
+        &HttpCongestionControl::Auto,
+        "mid-flight cancelled request",
+    );
+    assert!(
+        matches!(inflight_res, Err(transport::Error::Cancelled)),
+        "expected Cancelled after mid-flight cancel, got {inflight_res:?}"
+    );
+
+    // 3. Server that accepts connections and immediately closes them concurrently.
     let reset_listener = TcpListener::bind("127.0.0.1:0")?;
     let reset_addr = reset_listener.local_addr()?;
     reset_listener.set_nonblocking(true)?;
@@ -735,24 +1311,13 @@ fn dst_fault_resilience_concurrent_resets_and_cancellation() -> Result {
             let url = url.clone();
             let policy = policy.clone();
             handles.push(scope.spawn(move || {
-                // Pre-cancelled request must abort before opening a socket.
-                let cancelled = Options {
+                let live = Options {
                     http_congestion_control: Some(policy.clone()),
                     ..Options::default()
                 };
-                cancelled.cancellation.cancel();
-                assert!(matches!(
-                    ls_remote(None, url.as_bytes(), &cancelled),
-                    Err(transport::Error::Cancelled)
-                ));
-
-                // Live request to a resetting peer must return an HTTP/IO error cleanly.
-                let live = Options {
-                    http_congestion_control: Some(policy),
-                    ..Options::default()
-                };
                 for _ in 0..3 {
-                    let result = ls_remote(None, url.as_bytes(), &live);
+                    let (result, work) =
+                        measure_http_transport_work(|| ls_remote(None, url.as_bytes(), &live));
                     assert!(
                         matches!(
                             result,
@@ -760,6 +1325,7 @@ fn dst_fault_resilience_concurrent_resets_and_cancellation() -> Result {
                         ),
                         "worker {idx}: unexpected result on peer reset: {result:?}"
                     );
+                    assert_recorded_attempts(&work, &policy, &format!("reset worker {idx}"));
                 }
             }));
         }

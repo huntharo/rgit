@@ -5,8 +5,9 @@ mod boundary_policy_matrix_audit;
 mod bundle_uri;
 mod client;
 pub use client::{
-    HttpCongestionControl, HttpTransportWorkCounters, apply_tcp_congestion, current_tcp_congestion,
-    http_transport_work_counters, reset_http_transport_work_counters, tls_initializations,
+    HttpCongestionControl, HttpTransportWork, HttpTransportWorkCounters, apply_tcp_congestion,
+    current_tcp_congestion, http_transport_work_counters, measure_http_transport_work,
+    reset_http_transport_work_counters, tls_initializations,
 };
 mod credential;
 mod daemon;
@@ -813,6 +814,9 @@ fn approve_all_with(
             let class = protocol_class(endpoint)?;
             let external_ssh = check_environment(class, options)?;
             check_protocol(&entries, endpoint, class, push)?;
+            if matches!(class, Some(policy::Scheme::Http | policy::Scheme::Https)) {
+                http_congestion_control(repo, options, stack.as_deref())?;
+            }
             let named = named.then(|| remote.to_vec());
             let (explicit, key): (_, &[u8]) = match service {
                 SshService::Upload => (options.upload_pack.as_ref(), b"uploadpack"),

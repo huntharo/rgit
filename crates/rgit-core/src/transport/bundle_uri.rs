@@ -313,6 +313,7 @@ pub(super) fn seed(
     plan: Plan,
     options: &Options,
     promisor_remote: Option<&[u8]>,
+    congestion_override: Option<&super::HttpCongestionControl>,
 ) -> Result<BTreeSet<Oid>, Error> {
     if plan.is_empty() {
         return Ok(BTreeSet::new());
@@ -322,8 +323,13 @@ pub(super) fn seed(
     let budget = options
         .bundle_max_bytes
         .map_or(MAX_DOWNLOAD, |limit| limit.get().min(MAX_DOWNLOAD));
-    let config = super::config_stack(Some(repo), options)?;
-    let congestion = super::http_congestion_control(Some(repo), options, config.as_deref())?;
+    let congestion = match congestion_override {
+        Some(policy) => policy.clone(),
+        None => {
+            let config = super::config_stack(Some(repo), options)?;
+            super::http_congestion_control(Some(repo), options, config.as_deref())?
+        }
+    };
     let http = HttpAgent::new(options, Scheme::Https, congestion);
     let db = repo.inner.local_object_database()?;
     let ready = |file: &mut File| prerequisites_present(&BundleHeader::read(file)?, &db);
