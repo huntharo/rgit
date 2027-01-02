@@ -622,6 +622,12 @@ pub(crate) struct NotesArgs {
     no_notes: bool,
 }
 
+impl NotesArgs {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
+}
+
 struct NotesDisplay<'a> {
     maps: Vec<(Vec<u8>, BTreeMap<ObjectId, ObjectId>)>,
     objects: RefCell<ObjectReader<'a>>,

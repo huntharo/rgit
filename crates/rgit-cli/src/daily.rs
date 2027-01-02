@@ -1591,6 +1591,207 @@ pub(crate) enum RemoteCommand {
     },
 }
 
+fn effective_color_is_always_or_invalid(
+    repo: &Repository,
+    external: &[rgit_core::store::config_stack::Setting],
+    command: &[u8],
+) -> bool {
+    let entry = repo
+        .effective_config_entry(external, b"color", None, command)
+        .or_else(|| repo.effective_config_entry(external, b"color", None, b"ui"));
+    let Some(entry) = entry else {
+        return false;
+    };
+    match entry
+        .value
+        .as_deref()
+        .map(<[u8]>::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some(b"auto" | b"never") => false,
+        Some(b"always") => true,
+        _ => entry.boolean().is_err(),
+    }
+}
+
+pub(crate) fn is_fast_tag_candidate(args: &Tag) -> bool {
+    !(args.signing.verify
+        || args.signing.delete
+        || args.signing.annotate
+        || args.signing.sign
+        || args.signing.local_user.is_some()
+        || !args.output.message.is_empty()
+        || args.output.force
+        || !args.output.names.is_empty()
+        || args.output.lines.is_some()
+        || args.output.format.is_some()
+        || args.filters_list())
+}
+
+/// Fast path for patternless `tag` / `tag -l` / `tag --sort=<key>` when called
+/// with an already-opened repository and cached external config.
+pub(crate) fn run_tag_fast(
+    repo: &Repository,
+    args: &Tag,
+    external: &[rgit_core::store::config_stack::Setting],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
+    if !is_fast_tag_candidate(args) {
+        return Ok(None);
+    }
+    if args
+        .output
+        .color
+        .mode_from_settings(b"tag", &[])?
+        .enabled()
+        || effective_color_is_always_or_invalid(repo, external, b"tag")
+    {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    if repo.fast_tag_list_sorted(&args.filters.sort, args.output.ignore_case, &mut buf)? {
+        out.write_all(&buf)?;
+        out.flush()?;
+        return Ok(Some(0));
+    }
+    Ok(None)
+}
+
+pub(crate) fn is_fast_log_candidate(args: &Log) -> bool {
+    args.pretty.is_oneline()
+        && !args.pretty.has_explicit_format()
+        && !args.mode.walk_reflogs
+        && !args.targets.graph
+        && !args.search_display.follow
+        && !args.search_display.show_parents
+        && !args.search_display.children
+        && !args.search_display.show_trees
+        && !args.mode.show_signature
+        && !args.mode.remerge_diff
+        && args.mode.dirstat.is_none()
+        && !args.mode.stat
+        && !args.order.raw
+        && !args.order.numstat
+        && !args.mode.patch
+        && !args.mode.name_only
+        && !args.mode.name_status
+        && !args.mode.no_patch
+        && !args.mode.quiet.is_quiet()
+        && !args.selection.show_pulls
+        && !args.filters.active()
+        && args.search.pickaxe.is_none()
+        && args.search.pickaxe_lines.is_none()
+        && args.search.find_object.is_none()
+        && args.search.line_trace.is_none()
+        && args.targets.paths.is_empty()
+        && args.decoration.decorate.is_none()
+        && args.decoration.decorate_refs.is_empty()
+        && args.decoration.decorate_refs_exclude.is_empty()
+        && args.notes.is_empty()
+        && !args.order.date_order
+        && !args.order.author_date_order
+        && !args.order.topo_order
+        && !args.order.ignore_missing
+        && args.targets.revisions.len() <= 1
+}
+
+/// Fast single-session streaming path for plain `log -n N --oneline` when
+/// called with an already-opened repository and cached external config.
+pub(crate) fn run_log_fast(
+    repo: &Repository,
+    directory: &Path,
+    args: &Log,
+    external: &[rgit_core::store::config_stack::Setting],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
+    if !is_fast_log_candidate(args) || args.targets.filter.parse()?.is_some() {
+        return Ok(None);
+    }
+    let walk = args.walk.options(&args.selection, &args.parents)?;
+    let Some(limit) = walk.max_count.filter(|&n| n <= 256) else {
+        return Ok(None);
+    };
+    if walk.skip != 0
+        || walk.reverse
+        || walk.has_ref_selectors()
+        || walk.uses_graph_selection()
+        || walk.left_right
+        || walk.full_history
+        || walk.rewrite_merges()
+        || walk.merges
+        || walk.no_merges
+        || walk.min_parents.is_some()
+        || walk.max_parents.is_some()
+        || walk.simplify_by_decoration
+        || walk.no_walk
+        || walk.maximal_only
+    {
+        return Ok(None);
+    }
+    if args
+        .pretty
+        .explicit_color()
+        .mode_from_settings(b"ui", &[])?
+        .enabled()
+        || effective_color_is_always_or_invalid(repo, external, b"ui")
+    {
+        return Ok(None);
+    }
+    if let Some(entry) = repo.effective_config_entry(external, b"log", None, b"decorate")
+        && let Some(val) = entry.value.as_deref()
+        && !val.eq_ignore_ascii_case(b"no")
+        && !val.eq_ignore_ascii_case(b"false")
+        && !val.eq_ignore_ascii_case(b"off")
+        && val != b"0"
+        && !val.eq_ignore_ascii_case(b"auto")
+    {
+        return Ok(None);
+    }
+    if !args.pretty.no_mailmap() && repo.worktree_mailmap_is_symlink()? {
+        return Ok(None);
+    }
+    let enc_cfg = repo
+        .effective_config_entry(external, b"i18n", None, b"logoutputencoding")
+        .or_else(|| repo.effective_config_entry(external, b"i18n", None, b"commitencoding"));
+    let enc_bytes = args
+        .pretty
+        .encoding_arg()
+        .map(str::as_bytes)
+        .or_else(|| enc_cfg.as_ref().and_then(|e| e.value.as_deref()))
+        .unwrap_or(b"UTF-8");
+    let Ok(encoding) = rgit_core::log_show::Encoding::parse(enc_bytes) else {
+        return Ok(None);
+    };
+    let core_abbrev = repo
+        .effective_config_entry(external, b"core", None, b"abbrev")
+        .and_then(|e| e.value);
+    let revisions: Vec<&rgit_core::BStr> = if let [rev] = args.targets.revisions.as_slice() {
+        let name = os_bytes(rev)?;
+        if !args.path_separator && repo.revision_path_exists(directory, name)? {
+            return Ok(None);
+        }
+        vec![name]
+    } else {
+        Vec::new()
+    };
+    let mut buf = Vec::new();
+    if repo.try_stream_oneline_log(
+        &revisions,
+        walk.first_parent,
+        limit,
+        args.pretty.abbrev(),
+        args.pretty.no_abbrev_commit(),
+        encoding,
+        core_abbrev.as_deref(),
+        &mut buf,
+    )? {
+        out.write_all(&buf)?;
+        out.flush()?;
+        return Ok(Some(0));
+    }
+    Ok(None)
+}
+
 pub fn run(
     command: &Command,
     directory: &Path,

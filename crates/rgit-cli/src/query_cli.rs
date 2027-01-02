@@ -888,6 +888,37 @@ pub(crate) fn revision_count(
     Ok(args.len())
 }
 
+pub(crate) fn run_rev_list_with_repo(
+    repo: &Repository,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    args: &crate::history_cli::RevList,
+) -> Result<u8> {
+    if args.inputs.iter().any(|arg| arg == b"--alternate-refs")
+        && let Some(paths) = rgit_core::environment::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+    {
+        let repo = Repository::discover_history(directory)?
+            .with_read_alternates(directory, &paths)?;
+        return rev_list(
+            &repo,
+            directory,
+            overrides,
+            out,
+            args,
+            args.filters()?.as_ref(),
+        );
+    }
+    rev_list(
+        repo,
+        directory,
+        overrides,
+        out,
+        args,
+        args.filters()?.as_ref(),
+    )
+}
+
 fn rev_list(
     repo: &Repository,
     directory: &Path,
@@ -1191,6 +1222,35 @@ fn rev_list(
     }
     if scope.missing_only {
         return write_missing(out, &result, walk);
+    }
+    if !display.timestamp
+        && !traversal.left_right
+        && !cherry_mark
+        && pretty.is_none()
+        && !presentation.show_parents
+        && !presentation.oneline
+        && !presentation.abbrev_commit
+        && result.objects.is_empty()
+        && result.edges.is_empty()
+        && result.boundary.is_empty()
+    {
+        let hex_len = repo.object_hash().byte_len() * 2;
+        let mut buf = Vec::with_capacity(result.commits.len().saturating_mul(hex_len + end.len()));
+        let mut hex = [0u8; 64];
+        for entry in &result.commits {
+            for (pair, &byte) in hex
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(entry.id.as_bytes())
+            {
+                *pair = rgit_kernel::oid::hex_byte(byte);
+            }
+            buf.extend_from_slice(&hex[..hex_len]);
+            buf.extend_from_slice(end);
+        }
+        out.write_all(&buf)?;
+        return Ok(0);
     }
     for edge in &result.edges {
         writeln!(out, "-{edge}")?;
