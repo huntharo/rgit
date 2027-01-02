@@ -649,6 +649,18 @@ impl Repository {
         known_ids: &[(u32, crate::store::Oid)],
         objects: &mut crate::inspection::InspectionObjects,
     ) -> Result<bool, Error> {
+        self.entries_match_with_meta(graph, seeds, known_ids, objects, None, None)
+    }
+
+    fn entries_match_with_meta(
+        &self,
+        graph: &WalkGraph,
+        seeds: &[(u32, u8)],
+        known_ids: &[(u32, crate::store::Oid)],
+        objects: &mut crate::inspection::InspectionObjects,
+        mut trees_out: Option<&mut crate::inspection::IdMap<ObjectId>>,
+        mut parents_out: Option<&mut Vec<(u32, Vec<crate::store::Oid>)>>,
+    ) -> Result<bool, Error> {
         let mut pairs: Vec<(crate::store::Oid, u32)> = Vec::with_capacity(seeds.len());
         if known_ids.len() <= 8 {
             for &(pos, _) in seeds {
@@ -677,11 +689,28 @@ impl Repository {
         pairs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         pairs.dedup_by_key(|pair| pair.1);
         let ids: Vec<_> = pairs.iter().map(|&(oid, _)| oid).collect();
+        let hash = self.object_hash();
         objects.visit_commits(&ids, |id, data| {
             let Ok(at) = ids.binary_search_by(|entry| entry.as_bytes().cmp(id.as_bytes())) else {
                 return Ok(false);
             };
-            crate::rev_list::row_matches(graph, self.object_hash(), pairs[at].1, data)
+            let pos = pairs[at].1;
+            if !crate::rev_list::row_matches(graph, hash, pos, data)? {
+                return Ok(false);
+            }
+            if let Some(trees) = trees_out.as_deref_mut()
+                && let Ok(tree) = crate::inspection::object_link(data, b"tree ", hash)
+            {
+                trees.insert(ObjectId::from(id), tree);
+            }
+            if let Some(parents) = parents_out.as_deref_mut() {
+                let ps = commit_parents(data, hash)?
+                    .into_iter()
+                    .map(|p| p.oid())
+                    .collect();
+                parents.push((pos, ps));
+            }
+            Ok(true)
         })
     }
 
@@ -724,7 +753,7 @@ impl Repository {
             return Ok(None);
         };
         if a_parent.is_none() && b_parent.is_none() {
-            return self.try_paint_with(&[a, b], limits, order, true, None);
+            return self.try_paint_with(&[a, b], limits, order, true, None, None);
         }
         let common = self.common_anchor()?;
         if self.has_history_overrides(&common, limits)?
@@ -745,9 +774,16 @@ impl Repository {
             self.object_hash(),
             &[],
             |graph, _| {
-                let (Some(pos_a), Some(pos_b)) = (graph.position(a.oid()), graph.position(b.oid()))
-                else {
+                let Some(pos_a) = graph.position(a.oid()) else {
                     return Ok(None);
+                };
+                let pos_b = if b == a {
+                    pos_a
+                } else {
+                    let Some(pos_b) = graph.position(b.oid()) else {
+                        return Ok(None);
+                    };
+                    pos_b
                 };
                 let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
                 if objects.has_replacements() {
@@ -764,8 +800,16 @@ impl Repository {
                     check.push((pos_b, 2));
                     known_ids.push((pos_b, b.oid()));
                 }
+                let mut verified_parents = Vec::with_capacity(2);
                 if !check.is_empty()
-                    && !self.entries_match(graph, &check, &known_ids, &mut objects)?
+                    && !self.entries_match_with_meta(
+                        graph,
+                        &check,
+                        &known_ids,
+                        &mut objects,
+                        None,
+                        Some(&mut verified_parents),
+                    )?
                 {
                     return Ok(None);
                 }
@@ -779,12 +823,28 @@ impl Repository {
                 else {
                     return Ok(None);
                 };
-                let mut seed_known = Vec::new();
-                if a_parent.is_none() {
-                    seed_known.push((seed_a, a.oid()));
+                let mut seed_known = Vec::with_capacity(2);
+                let parent_oid = |base_pos: u32, idx: usize| -> Option<crate::store::Oid> {
+                    verified_parents
+                        .iter()
+                        .find_map(|(p, ps)| (*p == base_pos).then(|| ps.get(idx - 1).copied()))
+                        .flatten()
+                };
+                match a_parent {
+                    None => seed_known.push((seed_a, a.oid())),
+                    Some(n) => {
+                        if let Some(oid) = parent_oid(pos_a, n) {
+                            seed_known.push((seed_a, oid));
+                        }
+                    }
                 }
-                if b_parent.is_none() {
-                    seed_known.push((seed_b, b.oid()));
+                match b_parent {
+                    None => seed_known.push((seed_b, b.oid())),
+                    Some(n) => {
+                        if let Some(oid) = parent_oid(pos_b, n) {
+                            seed_known.push((seed_b, oid));
+                        }
+                    }
                 }
                 self.paint_graph_seeds(
                     graph,
@@ -795,6 +855,7 @@ impl Repository {
                     limits,
                     &mut objects,
                     order,
+                    None,
                 )
             },
         ) {
@@ -811,7 +872,7 @@ impl Repository {
         limits: GraphLimits,
         order: BaseOrder,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
-        self.try_paint_with(roots, limits, order, false, None)
+        self.try_paint_with(roots, limits, order, false, None, None)
     }
 
     fn try_paint_with(
@@ -821,6 +882,7 @@ impl Repository {
         order: BaseOrder,
         indexed_only: bool,
         mut shared_objects: Option<&mut crate::inspection::InspectionObjects>,
+        known_trees: Option<&mut crate::inspection::IdMap<ObjectId>>,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         let common = self.common_anchor()?;
         if roots.len() < 2 || self.has_history_overrides(&common, limits)? {
@@ -863,15 +925,29 @@ impl Repository {
                     return Ok(None);
                 }
                 match shared_objects.as_deref_mut() {
-                    Some(objects) => {
-                        self.paint_graph(graph, roots, &positions, limits, objects, order)
-                    }
+                    Some(objects) => self.paint_graph(
+                        graph,
+                        roots,
+                        &positions,
+                        limits,
+                        objects,
+                        order,
+                        known_trees,
+                    ),
                     None => {
                         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
                         if objects.has_replacements() {
                             return Ok(None);
                         }
-                        self.paint_graph(graph, roots, &positions, limits, &mut objects, order)
+                        self.paint_graph(
+                            graph,
+                            roots,
+                            &positions,
+                            limits,
+                            &mut objects,
+                            order,
+                            known_trees,
+                        )
                     }
                 }
             },
@@ -896,6 +972,7 @@ impl Repository {
     /// its parents, and each base is read before it is reported. Rows the
     /// walk only passes over are not inflated. The caller discards the
     /// result on any row or generation error.
+    #[allow(clippy::too_many_arguments)]
     fn paint_graph(
         &self,
         graph: &WalkGraph,
@@ -904,6 +981,7 @@ impl Repository {
         limits: GraphLimits,
         objects: &mut crate::inspection::InspectionObjects,
         order: BaseOrder,
+        known_trees: Option<&mut crate::inspection::IdMap<ObjectId>>,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         // Both phases draw on the same budgets.
         let mut paint = Paint::default();
@@ -913,7 +991,15 @@ impl Repository {
             return Ok(None);
         };
         self.paint_graph_seeds(
-            graph, found, &seeds, &known_ids, paint, limits, objects, order,
+            graph,
+            found,
+            &seeds,
+            &known_ids,
+            paint,
+            limits,
+            objects,
+            order,
+            known_trees,
         )
     }
 
@@ -928,6 +1014,7 @@ impl Repository {
         limits: GraphLimits,
         objects: &mut crate::inspection::InspectionObjects,
         order: BaseOrder,
+        mut known_trees: Option<&mut crate::inspection::IdMap<ObjectId>>,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
         if !graph.uses_v2()
             && seeds.iter().any(|&(p, _)| {
@@ -938,7 +1025,14 @@ impl Repository {
         }
         // An internally consistent cache can still describe other commits
         // than the object store holds. A stale entry row discards the graph.
-        if !self.entries_match(graph, seeds, known_ids, objects)? {
+        if !self.entries_match_with_meta(
+            graph,
+            seeds,
+            known_ids,
+            objects,
+            known_trees.as_deref_mut(),
+            None,
+        )? {
             return Ok(None);
         }
         let fully_indexed = paint.rows == 0;
@@ -949,13 +1043,17 @@ impl Repository {
             if a == b {
                 Some(vec![a])
             } else {
+                // Short speculative first-parent probe catches nearby linear
+                // ancestors (e.g. `HEAD~10` vs `HEAD`) in O(d), while capping
+                // at 16 steps avoids wasting hundreds of CDAT/GDA2 reads on
+                // real diverged merges (`M^1` vs `M^2`) before `paint.bases`.
                 let (la, lb) = (graph.level(a), graph.level(b));
                 let (lo, lo_level, hi) = if la <= lb { (a, la, b) } else { (b, lb, a) };
                 let mut cur = hi;
                 let mut fp_rows = 0usize;
                 let mut fp_links = 0usize;
                 let mut reached = false;
-                for _ in 0..4096 {
+                for _ in 0..16 {
                     if cur == lo {
                         reached = true;
                         break;
@@ -1003,6 +1101,7 @@ impl Repository {
         // row describes other parents than the commit has. A retired pack,
         // a pruned object or a stale row leaves the answer to the object walk.
         let has_promisor = crate::transport::promisor::configured(&self.inner);
+        let hash = self.object_hash();
         let mut dated = Vec::with_capacity(found_with_pos.len());
         for (known_pos, id) in found_with_pos {
             if has_promisor && !objects.contains_local(id)? {
@@ -1017,19 +1116,20 @@ impl Repository {
                 return Ok(None);
             }
             let seconds = if let Some(pos) = known_pos {
-                let Some(sec) = crate::rev_list::row_matches_committer_time(
-                    graph,
-                    self.object_hash(),
-                    pos,
-                    &data,
-                )?
+                let Some(sec) =
+                    crate::rev_list::row_matches_committer_time(graph, hash, pos, &data)?
                 else {
                     return Ok(None);
                 };
                 sec
             } else {
-                crate::rev_list::parse_commit_header(&data, self.object_hash())?.2
+                crate::rev_list::parse_commit_header(&data, hash)?.2
             };
+            if let Some(trees) = known_trees.as_deref_mut()
+                && let Ok(tree) = crate::inspection::object_link(&data, b"tree ", hash)
+            {
+                trees.insert(id, tree);
+            }
             dated.push((Reverse(seconds), id));
         }
         // For a single answer Git 2.56 prefers the first intersection
@@ -1886,23 +1986,25 @@ impl Repository {
         self.order_bases(&graph, graph.merge_bases()?)
     }
 
-    pub(crate) fn integration_bases_with(
+    pub(crate) fn integration_bases_and_trees_with(
         &self,
         left: ObjectId,
         right: ObjectId,
         objects: &mut crate::inspection::InspectionObjects,
-    ) -> Result<Vec<ObjectId>, Error> {
+    ) -> Result<(Vec<ObjectId>, crate::inspection::IdMap<ObjectId>), Error> {
+        let mut known_trees = crate::inspection::IdMap::default();
         if let Some(bases) = self.try_paint_with(
             &[left, right],
             GraphLimits::default(),
             BaseOrder::ByDate,
             false,
             Some(objects),
+            Some(&mut known_trees),
         )? {
-            return Ok(bases);
+            return Ok((bases, known_trees));
         }
         let graph = self.commit_graph(&[left, right], GraphLimits::default())?;
-        self.order_bases(&graph, graph.merge_bases()?)
+        Ok((self.order_bases(&graph, graph.merge_bases()?)?, known_trees))
     }
 
     /// Resolve full hex OIDs with optional `^<n>` parent selectors using an
@@ -2325,8 +2427,14 @@ impl Repository {
             let mut step = Vec::with_capacity(1 + bases.len());
             step.push(next);
             step.extend_from_slice(&bases);
-            let Some(next_bases) =
-                self.try_paint_with(&step, limits, BaseOrder::ByDate, false, Some(&mut objects))?
+            let Some(next_bases) = self.try_paint_with(
+                &step,
+                limits,
+                BaseOrder::ByDate,
+                false,
+                Some(&mut objects),
+                None,
+            )?
             else {
                 return Ok(None);
             };
