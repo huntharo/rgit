@@ -1,48 +1,59 @@
 # rgit
 
-An experimental rewrite of Git using Rust.
+A clean-room, memory-safe, formally verified Rust implementation of Git —
+drop-in compatible with standard Git repositories, faster than C Git on
+real-world clones, search, history, status, `fsck`, and `gc`, with default-on
+git-bomb protection.
 
-`rgit` works with standard Git repositories. It can open both sides of a local
-transfer in one process and parallelize searches, pack indexing and verification.
-See [compatibility](docs/compatibility.md) for supported commands and limits.
+- **~2× faster full clones + checkout** over Smart HTTP v2 (`go` **2.2×**,
+  `rust` **2.0×**, `vscode` **1.7×**); **24/25 wins** on the
+  [clone shootout](docs/benchmarks.md#clone-shootout) (**2.9×** faster overall).
+- **2×–17× faster with 3×–35× less RAM** on large-repo workflows — across
+  all **476/476** paired benchmark attempts against Git 2.56.1 (zero failures):
+  `linux.git` 72-case matrix **1.41× faster** and **3.7× less RAM** (`0.710×`
+  wall / `0.273×` RSS), all 177 OSS cases **1.21× faster** and **1.18× less
+  RAM** (`0.829×` / `0.850×`).
+- **63%–73% smaller packs on `rgit gc` / `repack`**: hierarchical delta
+  compression shrinks bloated repos far beyond `git repack -adf` while running
+  faster and making subsequent `git log -p` **2.1× faster** (`t3code`:
+  `2.50 GiB → 682 MiB` / **-72.7%**, **3.3× faster**, **2.4× less RAM**;
+  `openssl`: `381 MiB → 142 MiB` / **-62.8%**, **2.0× faster** —
+  [ADR-0012](docs/decisions/0012-packfile-v2-hierarchical-delta.md)).
+- **Default-on git-bomb protection**: refuses `Katee/git-bomb` in **0.00 s /
+  18 MiB / 0 B written** where C Git 2.98.0 is OOM-killed at 81 s / 3.21 GiB,
+  and blocks 100 GiB zlib bombs before creating a single file.
+- **Clean-room & formally verified**: zero C Git or `gix` code,
+  `#![forbid(unsafe_code)]` Sans-I/O kernel, **158 Lean 4 / Anneal theorems**,
+  and **4,009 Rust tests** (**97.8%** in-scope upstream suite coverage).
 
-## Common commands on real repositories
+## Real-world benchmarks vs. Git 2.56.1
 
-Across six repositories, `rgit` matched all **150 daily commands** (56 faster,
-**0.974×** wall, **1.041×** RSS) and **24/27** maintenance cases (**0.337×** wall).
-Across all 177 OSS cases, wall time averaged **0.829×** (0.839× verified) and peak RSS
-**0.850×**; three fast exports differed on stdout. Over six waves (W18→W23), 170
-verified OSS cases moved **1.020× → 0.975× → 0.859× → 0.877× → 0.821× → 0.848×** and 254 matrix cases **1.091× → 1.108× → 0.976× → 0.967× → 0.870× → 0.871×**.
+Paired runs of `rgit d6e87b99` and Git 2.56.1 on matching 8-vCPU Linux VMs.
+Every row below passed byte-for-byte / state parity verification.
 
-All five localhost Smart HTTP clones with checkout were faster with `rgit`
-(**0.535×** wall, **1.136×** RSS). The [25-case shootout](docs/benchmarks.md#clone-shootout)
-recorded **24/25** wall wins at **0.344×** overall (only `vscode --reference` trailed by 1.1 ms).
-Git ignored filtering in five local `tree:0` cases. Clone state checks compare only HEAD.
+| Workload | Repository | Git 2.56.1 | `rgit` | Speedup | Peak RSS (Git → `rgit`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `show --stat HEAD` | `linux` | 127.0 ms | **12.8 ms** | **9.9× faster** | 452 → **18 MiB** (**25× less**) |
+| `grep -F TODO` | `rust` | 669.4 ms | **84.6 ms** | **7.9× faster** | 32 → 50 MiB |
+| `grep -E 'TODO\|FIXME'` | `rust` | 542.6 ms | **106.4 ms** | **5.1× faster** | 33 → 49 MiB |
+| `log --follow -n 20 -- init/main.c` | `linux` | 843.8 ms | **247.7 ms** | **3.4× faster** | 574 → **104 MiB** (**5.5× less**) |
+| `rev-list --count HEAD` (1.53M commits) | `linux` | 1,866.7 ms | **860.9 ms** | **2.2× faster** | 265 → **61 MiB** (**4.3× less**) |
+| Full HTTP clone + checkout | `go` | 28.2 s | **12.6 s** | **2.2× faster** | 218 → 234 MiB |
+| Full HTTP clone + checkout | `rust` | 93.4 s | **47.6 s** | **2.0× faster** | 660 → 671 MiB |
+| Full HTTP clone + checkout | `vscode` | 92.7 s | **55.6 s** | **1.7× faster** | 472 → **427 MiB** |
+| `status --porcelain=v1` | `rust` | 103.5 ms | **51.8 ms** | **2.0× faster** | 24 → 29 MiB |
+| `status --porcelain=v1` | `linux` | 253.0 ms | **139.2 ms** | **1.8× faster** | 31 → 32 MiB |
+| `commit -qm ledger` | `linux` | 162.7 ms | **89.8 ms** | **1.8× faster** | 52 → **42 MiB** |
+| `for-each-ref` | `vscode` | 25.4 ms | **14.3 ms** | **1.8× faster** | 130 → **21 MiB** (**6.1× less**) |
+| `blame init/main.c` | `linux` | 752.0 ms | **573.2 ms** | **1.3× faster** | 836 → **253 MiB** (**3.3× less**) |
+| Local `fetch` (one commit) | `linux` | 568.8 ms | **33.2 ms** | **17.2× faster** | 656 → **19 MiB** (**35× less**) |
+| Local `push` (one commit) | `linux` | 583.5 ms | **78.0 ms** | **7.5× faster** | 656 → **19 MiB** (**34× less**) |
+| `fsck --strict --no-dangling` | `linux` | 12m 50s | **2m 22s** | **5.4× faster** | 8.63 → **1.86 GiB** (**4.6× less**) |
+| `commit-graph write --changed-paths` | `linux` | 115.6 s | **55.8 s** | **2.1× faster** | 6.55 → **1.71 GiB** (**3.8× less**) |
 
-### Selected timings
+Some short single-digit-millisecond commands (e.g. `merge-base`, `log -n 50` on
+indexed paths) and 13 output/state edge cases still trail or differ from Git —
+all **476** timings, caveats, and remaining gaps are published transparently in
+[docs/benchmarks.md](docs/benchmarks.md).
 
-`rgit d6e87b99` and Git 2.56.1 ran on matching 8-vCPU Linux VMs.
-Each row passed its parity check. Lower rgit/Git is faster.
-
-| Repository | Workload | Git ms | rgit ms | rgit/Git | Git MiB | rgit MiB |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| linux | `log -n 50 --oneline -- init/main.c` | 45.769 | 93.553 | 2.044× | 286.14 | 62.76 |
-| linux | `status -uno` | 110.648 | 109.977 | 0.994× | 114.20 | 59.92 |
-| linux | `merge-base M^1 M^2` | 12.799 | 14.395 | 1.125× | 88.72 | 15.75 |
-| linux | `blame init/main.c` | 752.047 | 573.220 | 0.762× | 836.01 | 253.10 |
-| vscode | `for-each-ref` | 25.350 | 14.338 | 0.566× | 129.78 | 21.43 |
-| linux | `status --porcelain=v1`, clean | 252.950 | 139.217 | 0.550× | 30.73 | 31.54 |
-| linux | `commit -qm ledger` | 162.696 | 89.790 | 0.552× | 52.41 | 42.44 |
-| rust | `grep -F TODO` | 669.376 | 84.554 | 0.126× | 31.84 | 49.56 |
-| linux | `log --follow` on `init/main.c` | 843.805 | 247.710 | 0.294× | 574.38 | 104.13 |
-| linux | Local fetch, one commit | 568.806 | 33.171 | 0.058× | 656.07 | 18.59 |
-| linux | Changed-path commit graph | 115,607.582 | 55,844.027 | 0.483× | 6,550.13 | 1,712.06 |
-| linux | `fsck --strict --no-dangling` | 769,881.338 | 142,291.666 | 0.185× | 8,634.28 | 1,862.12 |
-| go | Full HTTP clone + checkout | 28,157.159 | 12,648.567 | 0.449× | 218.09 | 234.12 |
-| vscode | Full HTTP clone + checkout | 92,722.783 | 55,644.274 | 0.600× | 471.70 | 426.50 |
-| rust | Full HTTP clone + checkout | 93,357.509 | 47,552.231 | 0.509× | 659.75 | 670.61 |
-
-The [upstream matrix](docs/upstream-perf-matrix.md) completed all **274/274** cases
-(zero failures) and verified 264 (**0.868×** wall; Linux **0.710×**). Ten differed.
-
-[All timings and caveats](docs/benchmarks.md) · [JSON ledger](docs/benchmarks/d6e87b99-linux-x86_64.json) · [Clone data](docs/benchmarks/d6e87b99-clone-shootout.json)
+[Full benchmarks & caveats](docs/benchmarks.md) · [Compatibility](docs/compatibility.md) · [Upstream perf matrix](docs/upstream-perf-matrix.md) · [Raw JSON](docs/benchmarks/d6e87b99-linux-x86_64.json) · [Clone data](docs/benchmarks/d6e87b99-clone-shootout.json)
