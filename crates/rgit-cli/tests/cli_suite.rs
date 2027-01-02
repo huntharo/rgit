@@ -300,6 +300,8 @@ mod wave24_pathlog_combined;
 mod wave24_status_checkout_diff;
 #[path = "cli_suite/wave24_unindexed_walk_pack_idx.rs"]
 mod wave24_unindexed_walk_pack_idx;
+#[path = "cli_suite/wave25_startup_short_cmds.rs"]
+mod wave25_startup_short_cmds;
 mod wave26_28_dst_scaling_audit;
 mod wave3_attr_source_worktree;
 mod wave3_dag_log_cli;
