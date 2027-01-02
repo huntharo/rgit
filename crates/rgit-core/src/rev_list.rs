@@ -59,6 +59,7 @@ fn count_roots<'a>(revisions: &'a [&'a BStr], hash: crate::store::HashKind) -> &
 /// Returns `Ok(None)` to fall back cleanly on split chains, malformed/stale
 /// headers, octopus merges, or tips absent from the graph.
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn fast_first_parent_from_single_graph(
     file: &std::fs::File,
     file_len: u64,
@@ -67,11 +68,13 @@ fn fast_first_parent_from_single_graph(
     n: usize,
     options: &RevListOptions,
     limits: GraphLimits,
+    objects: &mut InspectionObjects,
 ) -> Result<Option<RevList>, Error> {
     use std::os::unix::fs::FileExt;
 
     const PARENT_NONE: u32 = 0x7000_0000;
     const EDGE_MASK: u32 = 0x8000_0000;
+    const MAX_LEVEL: u64 = crate::store::commit_graph::MAX_LEVEL;
 
     let oid_len = hash.byte_len();
     let expected_hash_ver: u8 = match hash {
@@ -238,49 +241,109 @@ fn fast_first_parent_from_single_graph(
     let Some(mut pos) = pos else {
         return Ok(None);
     };
+    let tip_pos = pos;
+
+    // Validate `HEAD` against the real object store so a stale or tampered
+    // single-file commit-graph cannot silently steer the walk onto wrong
+    // parents or missing ancestors.
+    let Ok((ObjectKind::Commit, head_data)) = objects.read(tip) else {
+        return Ok(None);
+    };
+    let Ok(head_commit) = Commit::parse(&head_data, hash) else {
+        return Ok(None);
+    };
+
+    let read_oid = |row: usize| -> Option<ObjectId> {
+        let mut raw = [0u8; 32];
+        let off = oidl_s + (row as u64) * (oid_len as u64);
+        if file.read_at(&mut raw[..oid_len], off).ok() != Some(oid_len) {
+            return None;
+        }
+        crate::store::Oid::from_bytes(hash, &raw[..oid_len])
+            .ok()
+            .map(ObjectId::from)
+    };
+    let read_cdat_tail = |row: usize| -> Option<(u32, u32, u64, i64)> {
+        let mut tail = [0u8; 16];
+        let off = cdat_s + (row as u64) * (cdat_stride as u64) + (oid_len as u64);
+        if file.read_at(&mut tail, off).ok() != Some(16) {
+            return None;
+        }
+        let p1 = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
+        let p2 = u32::from_be_bytes([tail[4], tail[5], tail[6], tail[7]]);
+        let gen_time = u64::from_be_bytes([
+            tail[8], tail[9], tail[10], tail[11], tail[12], tail[13], tail[14], tail[15],
+        ]);
+        let level = gen_time >> 34;
+        let time = (gen_time & 0x0000_0003_ffff_ffff) as i64;
+        Some((p1, p2, level, time))
+    };
 
     // Walk `n` first-parent hops reading ONLY the 16-byte parent/time suffix of
-    // each `CDAT` row (`n` tiny 16-byte `pread64`s), recording the emitted row
-    // positions so `OIDL` fetches can be coalesced in ascending order.
-    let mut emitted_rows: Vec<(usize, i64, usize)> = Vec::with_capacity(n);
+    // each `CDAT` row, checking ADR-0002 generation-level recurrence on every
+    // expanded edge and recording every visited row (including the excluded
+    // endpoint at `depth == n`) for coalesced `OIDL` reads and object-store
+    // coverage verification.
+    let mut visited: Vec<(usize, Option<(usize, i64)>)> = Vec::with_capacity(n + 1);
+    let mut step_checks: Vec<(u64, usize, Option<u64>)> = Vec::with_capacity(n);
+    let mut emitted_count = 0usize;
     let mut skip = options.skip;
     let limit = options.max_count.unwrap_or(usize::MAX);
     let mut edges = 0usize;
     let mut reached = false;
-    let mut cdat_tail = [0u8; 16];
+    let mut endpoint_level = 0u64;
     for depth in 0..=n {
+        let Some((p1, p2, level, time)) = read_cdat_tail(pos) else {
+            return Ok(None);
+        };
+        if level == 0 || level >= MAX_LEVEL {
+            return Ok(None);
+        }
         if depth == n {
+            endpoint_level = level;
+            visited.push((pos, None));
             reached = true;
             break;
         }
-        let tail_off = cdat_s + (pos as u64) * (cdat_stride as u64) + (oid_len as u64);
-        if file.read_at(&mut cdat_tail, tail_off).ok() != Some(16) {
-            return Ok(None);
-        }
-        let p1 = u32::from_be_bytes([cdat_tail[0], cdat_tail[1], cdat_tail[2], cdat_tail[3]]);
-        let p2 = u32::from_be_bytes([cdat_tail[4], cdat_tail[5], cdat_tail[6], cdat_tail[7]]);
-        let gen_time = u64::from_be_bytes([
-            cdat_tail[8],
-            cdat_tail[9],
-            cdat_tail[10],
-            cdat_tail[11],
-            cdat_tail[12],
-            cdat_tail[13],
-            cdat_tail[14],
-            cdat_tail[15],
-        ]);
-        let time = (gen_time & 0x0000_0003_ffff_ffff) as i64;
-        let (first, parent_count) = if p1 == PARENT_NONE {
-            (None, 0usize)
+        let (first, second, parent_count) = if p1 == PARENT_NONE {
+            (None, None, 0usize)
         } else if (p1 as usize) >= num_commits {
             return Ok(None);
         } else if p2 == PARENT_NONE {
-            (Some(p1 as usize), 1usize)
+            (Some(p1 as usize), None, 1usize)
         } else if (p2 & EDGE_MASK) != 0 || (p2 as usize) >= num_commits {
             return Ok(None);
         } else {
-            (Some(p1 as usize), 2usize)
+            (Some(p1 as usize), Some(p2 as usize), 2usize)
         };
+        if depth == 0 {
+            if time != head_commit.committer.seconds || parent_count != head_commit.parents.len() {
+                return Ok(None);
+            }
+            if let Some(p1_row) = first
+                && read_oid(p1_row) != Some(head_commit.parents[0])
+            {
+                return Ok(None);
+            }
+            if let Some(p2_row) = second
+                && read_oid(p2_row) != Some(head_commit.parents[1])
+            {
+                return Ok(None);
+            }
+        }
+        let p2_level = match second {
+            Some(p2_row) => {
+                let Some((_, _, l2, _)) = read_cdat_tail(p2_row) else {
+                    return Ok(None);
+                };
+                if l2 == 0 || l2 >= MAX_LEVEL {
+                    return Ok(None);
+                }
+                Some(l2)
+            }
+            None => None,
+        };
+        step_checks.push((level, parent_count, p2_level));
         edges = edges.saturating_add(parent_count);
         if edges > limits.max_parent_links {
             return Err(Error::GraphLimit {
@@ -289,14 +352,19 @@ fn fast_first_parent_from_single_graph(
             });
         }
         crate::store::bump_graph_visited_nodes();
-        if options.selects_parent_count(parent_count) && emitted_rows.len() < limit {
+        let emitted = if options.selects_parent_count(parent_count) && emitted_count < limit {
             if skip > 0 {
                 skip -= 1;
+                None
             } else {
-                let out_idx = emitted_rows.len();
-                emitted_rows.push((pos, time, out_idx));
+                let out_idx = emitted_count;
+                emitted_count += 1;
+                Some((out_idx, time))
             }
-        }
+        } else {
+            None
+        };
+        visited.push((pos, emitted));
         let Some(next) = first else {
             break;
         };
@@ -305,10 +373,31 @@ fn fast_first_parent_from_single_graph(
     if !reached {
         return Ok(None);
     }
+    // Verify ADR-0002 generation-number recurrence across every traversed edge.
+    for (idx, &(level, parent_count, p2_level)) in step_checks.iter().enumerate() {
+        let p1_level = if idx + 1 < step_checks.len() {
+            step_checks[idx + 1].0
+        } else {
+            endpoint_level
+        };
+        let expected = match parent_count {
+            0 => 1,
+            1 => rgit_kernel::commit_graph::clamp_level(p1_level + 1, MAX_LEVEL),
+            2 => rgit_kernel::commit_graph::clamp_level(
+                p1_level.max(p2_level.unwrap_or(0)) + 1,
+                MAX_LEVEL,
+            ),
+            _ => return Ok(None),
+        };
+        if level != expected {
+            return Ok(None);
+        }
+    }
 
-    // Fetch emitted OIDs from `OIDL` in ascending row order with 16 KiB
-    // coalesced windows (skipping `tip` itself when present).
-    let mut commits: Vec<ListedCommit> = (0..emitted_rows.len())
+    // Fetch OIDs for every visited row (emitted + skipped + excluded endpoint)
+    // from `OIDL` in ascending row order with 16 KiB coalesced windows,
+    // eliding `OIDL` only for `tip_pos` itself.
+    let mut commits: Vec<ListedCommit> = (0..emitted_count)
         .map(|_| ListedCommit {
             time: 0,
             id: tip,
@@ -316,43 +405,65 @@ fn fast_first_parent_from_single_graph(
             equivalent: false,
         })
         .collect();
-    let tip_row = emitted_rows.first().and_then(|&(row, time, out_idx)| {
-        (out_idx == 0 && options.skip == 0).then_some((row, time))
-    });
-    if let Some((row, time)) = tip_row {
-        commits[0].time = time;
-        emitted_rows.retain(|&(r, _, out_idx)| !(out_idx == 0 && r == row));
+    let mut fetch_rows: Vec<(usize, Option<(usize, i64)>)> = Vec::with_capacity(visited.len());
+    for (row, emitted) in visited {
+        if row == tip_pos {
+            if let Some((out_idx, time)) = emitted {
+                commits[out_idx] = ListedCommit {
+                    time,
+                    id: tip,
+                    side: Side::Right,
+                    equivalent: false,
+                };
+            }
+        } else {
+            fetch_rows.push((row, emitted));
+        }
     }
+    let mut verify_oids: Vec<ObjectId> = Vec::with_capacity(fetch_rows.len());
     let mut oidl_buf = [0u8; 16 * 1024];
     let max_oidl_win = (oidl_buf.len() / oid_len).max(1);
-    emitted_rows.sort_unstable_by_key(|&(row, _, _)| row);
+    fetch_rows.sort_unstable_by_key(|&(row, _)| row);
     let mut i = 0usize;
-    while i < emitted_rows.len() {
-        let start_row = emitted_rows[i].0;
+    while i < fetch_rows.len() {
+        let start_row = fetch_rows[i].0;
         let mut end_i = i + 1;
-        while end_i < emitted_rows.len() && (emitted_rows[end_i].0 - start_row + 1) <= max_oidl_win
-        {
+        while end_i < fetch_rows.len() && (fetch_rows[end_i].0 - start_row + 1) <= max_oidl_win {
             end_i += 1;
         }
-        let span_rows = emitted_rows[end_i - 1].0 - start_row + 1;
+        let span_rows = fetch_rows[end_i - 1].0 - start_row + 1;
         let span_bytes = span_rows * oid_len;
         let off = oidl_s + (start_row as u64) * (oid_len as u64);
         if file.read_at(&mut oidl_buf[..span_bytes], off).ok() != Some(span_bytes) {
             return Ok(None);
         }
-        for &(row, time, out_idx) in &emitted_rows[i..end_i] {
+        for &(row, emitted) in &fetch_rows[i..end_i] {
             let rel = (row - start_row) * oid_len;
             let Ok(oid) = crate::store::Oid::from_bytes(hash, &oidl_buf[rel..rel + oid_len]) else {
                 return Ok(None);
             };
-            commits[out_idx] = ListedCommit {
-                time,
-                id: oid.into(),
-                side: Side::Right,
-                equivalent: false,
-            };
+            let id = ObjectId::from(oid);
+            verify_oids.push(id);
+            if let Some((out_idx, time)) = emitted {
+                commits[out_idx] = ListedCommit {
+                    time,
+                    id,
+                    side: Side::Right,
+                    equivalent: false,
+                };
+            }
         }
         i = end_i;
+    }
+    // Verify object-store commit coverage through the excluded endpoint.
+    if !verify_oids.is_empty() {
+        let headers = objects.batch_headers_optional(&verify_oids)?;
+        if headers
+            .iter()
+            .any(|h| !matches!(h, Some((ObjectKind::Commit, _))))
+        {
+            return Ok(None);
+        }
     }
     if options.reverse {
         commits.reverse();
@@ -364,62 +475,17 @@ fn fast_first_parent_from_single_graph(
 }
 
 /// Extract `(first_parent, parent_count, committer_seconds)` from raw commit
-/// bytes without allocating a `Vec<ObjectId>` or parsing author/message fields.
+/// bytes using the strict `Commit::parse` header and separator validator.
 fn first_parent_header_info(
     data: &[u8],
     hash: crate::store::HashKind,
 ) -> Option<(Option<ObjectId>, usize, i64)> {
-    let hex_len = hash.byte_len() * 2;
-    let mut first_parent = None;
-    let mut parent_count = 0usize;
-    let mut committer_time = None;
-    let mut saw_tree = false;
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let end = data[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(data.len(), |n| pos + n);
-        let line = &data[pos..end];
-        if line.is_empty() {
-            break;
-        }
-        if let Some(rest) = line.strip_prefix(b"tree ") {
-            if rest.len() != hex_len {
-                return None;
-            }
-            saw_tree = true;
-        } else if let Some(rest) = line.strip_prefix(b"parent ") {
-            if rest.len() != hex_len {
-                return None;
-            }
-            if first_parent.is_none() {
-                let oid = crate::store::Oid::from_hex(rest).ok()?;
-                first_parent = Some(oid.into());
-            }
-            parent_count += 1;
-        } else if let Some(rest) = line.strip_prefix(b"committer ") {
-            let close = rest.iter().rposition(|&b| b == b'>')?;
-            let after = rest[close + 1..].trim_ascii_start();
-            let digits_end = after
-                .iter()
-                .position(u8::is_ascii_whitespace)
-                .unwrap_or(after.len());
-            let seconds = std::str::from_utf8(&after[..digits_end])
-                .ok()?
-                .parse::<i64>()
-                .ok()?;
-            committer_time = Some(seconds);
-        }
-        if end == data.len() {
-            break;
-        }
-        pos = end + 1;
-    }
-    if !saw_tree {
-        return None;
-    }
-    Some((first_parent, parent_count, committer_time?))
+    let parsed = Commit::parse(data, hash).ok()?;
+    Some((
+        parsed.parents.first().copied(),
+        parsed.parents.len(),
+        parsed.committer.seconds,
+    ))
 }
 
 fn head_distance(range: &[u8]) -> Option<usize> {
@@ -4675,7 +4741,6 @@ impl Repository {
                 && common.lstat(b"objects/info/alternates")?.is_none()
                 && let Ok((cg_file, cg_meta)) = common.open_read(b"objects/info/commit-graph")
                 && let Some(head_oid) = self.inner.head_id()?
-                && walk.objects.contains_local(head_oid.into())?
                 && let Some(result) = fast_first_parent_from_single_graph(
                     &cg_file,
                     cg_meta.len,
@@ -4684,6 +4749,7 @@ impl Repository {
                     n,
                     options,
                     limits,
+                    &mut walk.objects,
                 )?
             {
                 return Ok(result);

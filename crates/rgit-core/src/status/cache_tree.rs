@@ -882,13 +882,15 @@ impl<'a> BorrowedV2Index<'a> {
 
     /// Parallel anchored stat pass directly over raw v2 index bytes, avoiding
     /// `IndexView` decoding, `ObjectId` copies, and full-index status arrays.
-    /// Returns `(sorted_dirty_positions, saw_gitlink, parallel_batch)`.
+    /// Returns `Some((sorted_dirty_positions, saw_gitlink, parallel_batch))`,
+    /// or `None` if a worker thread failed so the caller falls back to a full
+    /// verified scan.
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn parallel_stat_dirty(
         &self,
         anchor: &crate::fsx::Anchor,
         policy: &crate::status::StatPolicy,
-    ) -> (Vec<usize>, bool, bool) {
+    ) -> Option<(Vec<usize>, bool, bool)> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let count = self.rows.len();
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
@@ -916,7 +918,7 @@ impl<'a> BorrowedV2Index<'a> {
                     dirty.push(pos);
                 }
             }
-            return (dirty, saw_gitlink, false);
+            return Some((dirty, saw_gitlink, false));
         }
         let ranges = self.partition_by_dir(target_workers * 4);
         let parallel_batch = ranges.len() > 1;
@@ -955,7 +957,7 @@ impl<'a> BorrowedV2Index<'a> {
             }
             local_dirty
         };
-        let mut per_worker: Vec<Vec<usize>> = std::thread::scope(|scope| {
+        let mut per_worker: Option<Vec<Vec<usize>>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers.saturating_sub(1));
             for _ in 1..workers {
                 let run = &run;
@@ -963,11 +965,16 @@ impl<'a> BorrowedV2Index<'a> {
             }
             let mut out = Vec::with_capacity(workers);
             out.push(run());
+            let mut failed = false;
             for handle in handles.into_iter().flatten() {
-                out.push(handle.join().unwrap_or_default());
+                match handle.join() {
+                    Ok(chunk) => out.push(chunk),
+                    Err(_) => failed = true,
+                }
             }
-            out
+            (!failed).then_some(out)
         });
+        let per_worker = per_worker.as_mut()?;
         let total: usize = per_worker.iter().map(Vec::len).sum();
         let mut dirty = Vec::with_capacity(total);
         for chunk in per_worker.drain(..) {
@@ -976,7 +983,7 @@ impl<'a> BorrowedV2Index<'a> {
         if dirty.len() > 1 {
             dirty.sort_unstable();
         }
-        (dirty, saw_gitlink.load(Ordering::Relaxed), parallel_batch)
+        Some((dirty, saw_gitlink.load(Ordering::Relaxed), parallel_batch))
     }
 
     pub(crate) fn lower_bound(&self, target: &[u8]) -> usize {
@@ -1028,33 +1035,15 @@ impl<'a> BorrowedV2Index<'a> {
             .and_then(|data| CacheTree::parse(data, self.hash))
     }
 
-    /// O(1) check of whether the root `TREE` cache-tree entry is valid, covers
-    /// every index entry, and matches `root`, without parsing child tree nodes.
+    /// Check whether the structurally validated `TREE` cache-tree root entry
+    /// covers every index entry and matches `root`.
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn root_cache_tree_matches(&self, root: ObjectId) -> bool {
-        let Some(data) = self.extension(b"TREE") else {
-            return false;
-        };
-        // Root node always starts with empty name `\0`, followed by
-        // `<entry_count> <subtree_count>\n<oid_bytes>`.
-        let Some(rest) = data.strip_prefix(b"\0") else {
-            return false;
-        };
-        let Some(space) = rest.iter().position(|&b| b == b' ') else {
-            return false;
-        };
-        let Some(count) = parse_count(&rest[..space]) else {
-            return false;
-        };
-        if count < 0 || usize::try_from(count).ok() != Some(self.rows.len()) {
-            return false;
-        }
-        let rest = &rest[space + 1..];
-        let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
-            return false;
-        };
-        let width = self.hash.byte_len();
-        rest.get(nl + 1..nl + 1 + width) == Some(root.as_bytes())
+        self.cache_tree().is_some_and(|tree| {
+            tree.nodes
+                .first()
+                .is_some_and(|node| node.valid == Some((self.rows.len(), root)))
+        })
     }
 }
 
@@ -1249,6 +1238,7 @@ pub(crate) fn head_view_v2(
     cache: Option<&CacheTree<'_>>,
     policy: crate::bomb_guard::BombGuardPolicy,
 ) -> Result<HeadView, Error> {
+    let cache = (!objects.has_replacements()).then_some(cache).flatten();
     let shared_range_v2 = |cache: &CacheTree<'_>,
                            node: usize,
                            directory: &[u8],

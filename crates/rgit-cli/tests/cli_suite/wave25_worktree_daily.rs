@@ -294,9 +294,6 @@ fn failpoints_checkout_v4_delta_journal_recovery_and_tamper_rejection() -> Resul
     for hash in ["sha1", "sha256"] {
         let origin = fixture(hash)?;
         populate_daily_matrix(origin.path())?;
-        let head = String::from_utf8(git(origin.path(), &["rev-parse", "HEAD"])?.stdout)?
-            .trim()
-            .to_string();
         let target = String::from_utf8(git(origin.path(), &["rev-parse", "HEAD~1"])?.stdout)?
             .trim()
             .to_string();
@@ -374,9 +371,21 @@ fn failpoints_checkout_v4_delta_journal_recovery_and_tamper_rejection() -> Resul
             let after_head = String::from_utf8(git(&root, &["rev-parse", "HEAD"])?.stdout)?
                 .trim()
                 .to_string();
-            assert!(
-                after_head == target || after_head == head,
-                "hash={hash} cut={cut}: unexpected HEAD {after_head}"
+            assert_eq!(
+                after_head, target,
+                "hash={hash} cut={cut}: expected exact planned target {target}, got {after_head}"
+            );
+            let recovered_tree = String::from_utf8(git(&root, &["write-tree"])?.stdout)?
+                .trim()
+                .to_string();
+            let target_tree = String::from_utf8(
+                git(&root, &["rev-parse", &format!("{target}^{{tree}}")])?.stdout,
+            )?
+            .trim()
+            .to_string();
+            assert_eq!(
+                recovered_tree, target_tree,
+                "hash={hash} cut={cut}: recovered index tree must match target tree"
             );
             assert!(git(&root, &["status", "--porcelain"])?.stdout.is_empty());
             assert!(

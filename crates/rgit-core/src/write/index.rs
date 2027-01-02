@@ -4760,43 +4760,54 @@ impl MetadataSnapshot {
                 };
                 let mut seed_dirs: LocalDirs = Vec::new();
                 let mut seed_meta: MetaFiles = Vec::new();
-                let mut top_dirs: Vec<(usize, Vec<u8>, Option<Anchor>)> = Vec::new();
+                let mut top_dirs: Vec<(usize, Vec<u8>)> = Vec::new();
                 let root_entries = scan_handle(wt, b"", &mut seed_meta)?;
                 if let Some(entries) = &root_entries {
                     for (name, kind) in entries {
                         if *kind == Kind::Dir && name != b".git" {
                             let w = dir_weight(name);
-                            let h = match wt.sub(name) {
-                                Ok(h) => Some(h),
-                                Err(Error::Io(e)) if e.raw_os_error() == Some(24) => None,
-                                Err(err) => return Err(err),
-                            };
-                            top_dirs.push((w, name.clone(), h));
+                            top_dirs.push((w, name.clone()));
                         }
                     }
                 }
                 seed_dirs.push((Vec::new(), root_entries));
                 // Sort ascending so `Vec::pop()` hands out heaviest subtrees first.
-                top_dirs.sort_unstable_by_key(|(w, _, _)| *w);
+                top_dirs.sort_unstable_by_key(|(w, _)| *w);
+                // Keep the shared queue path-only and bound total pre-opened
+                // child directory handles across all workers so wide trees
+                // never exhaust file descriptors (`EMFILE`).
+                const MAX_OPEN_PRESCAN_HANDLES: usize = 32;
+                let open_handles = std::sync::atomic::AtomicUsize::new(0);
+                struct BoundedHandle<'a> {
+                    anchor: Anchor,
+                    counter: &'a std::sync::atomic::AtomicUsize,
+                }
+                impl Drop for BoundedHandle<'_> {
+                    fn drop(&mut self) {
+                        self.counter.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
                 struct StealState {
-                    queue: Vec<(Vec<u8>, Option<Anchor>)>,
+                    queue: Vec<Vec<u8>>,
                     waiting: usize,
                     done: bool,
                 }
                 let active_workers = workers.min(top_dirs.len().max(1));
                 let steal = std::sync::Mutex::new(StealState {
-                    queue: top_dirs.into_iter().map(|(_, p, h)| (p, h)).collect(),
+                    queue: top_dirs.into_iter().map(|(_, p)| p).collect(),
                     waiting: 0,
                     done: false,
                 });
                 let ready = std::sync::Condvar::new();
                 let has_waiters = std::sync::atomic::AtomicBool::new(false);
                 let aborted = std::sync::atomic::AtomicBool::new(false);
+                let open_handles_ref = &open_handles;
                 let run_worker = || -> Result<(LocalDirs, MetaFiles), Error> {
                     let _guard = crate::fsx::enter_io_scope(io.clone());
                     let mut local_dirs = Vec::new();
                     let mut local_meta = Vec::new();
-                    let mut stack: Vec<(Vec<u8>, Option<Anchor>)> = Vec::with_capacity(32);
+                    let mut stack: Vec<(Vec<u8>, Option<BoundedHandle<'_>>)> =
+                        Vec::with_capacity(32);
                     loop {
                         if aborted.load(Ordering::Relaxed) {
                             return Ok((local_dirs, local_meta));
@@ -4825,10 +4836,10 @@ impl MetadataSnapshot {
                                 }
                             }
                         };
-                        let Some(root_item) = root_item else {
+                        let Some(root_path) = root_item else {
                             break;
                         };
-                        stack.push(root_item);
+                        stack.push((root_path, None));
                         while let Some((directory, handle)) = stack.pop() {
                             if aborted.load(Ordering::Relaxed) {
                                 return Ok((local_dirs, local_meta));
@@ -4836,15 +4847,21 @@ impl MetadataSnapshot {
                             if stack.len() >= 2 && has_waiters.load(Ordering::Acquire) {
                                 let mid = stack.len() / 2;
                                 let mut guard = steal.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.queue.extend(stack.drain(mid..));
+                                guard
+                                    .queue
+                                    .extend(stack.drain(mid..).map(|(path, _held)| path));
                                 if guard.waiting > 0 {
                                     ready.notify_all();
                                 }
                             }
-                            let handle = match handle {
-                                Some(h) => h,
+                            let handle_owned: Anchor;
+                            let handle_ref: &Anchor = match &handle {
+                                Some(h) => &h.anchor,
                                 None => match wt.sub(&directory) {
-                                    Ok(h) => h,
+                                    Ok(h) => {
+                                        handle_owned = h;
+                                        &handle_owned
+                                    }
                                     Err(err) => {
                                         aborted.store(true, Ordering::Relaxed);
                                         let mut guard =
@@ -4855,7 +4872,8 @@ impl MetadataSnapshot {
                                     }
                                 },
                             };
-                            let entries = match scan_handle(&handle, &directory, &mut local_meta) {
+                            let entries = match scan_handle(handle_ref, &directory, &mut local_meta)
+                            {
                                 Ok(entries) => entries,
                                 Err(err) => {
                                     aborted.store(true, Ordering::Relaxed);
@@ -4871,17 +4889,25 @@ impl MetadataSnapshot {
                                         && !(directory.is_empty() && name == b".git")
                                     {
                                         let child_path = join(&directory, name);
-                                        // Cap held descriptors per worker to avoid EMFILE
-                                        // on pathologically deep trees.
-                                        let child_handle = if stack.len() < 48 {
-                                            match handle.sub(name) {
-                                                Ok(h) => Some(h),
+                                        let child_handle = if open_handles_ref
+                                            .fetch_add(1, Ordering::Relaxed)
+                                            < MAX_OPEN_PRESCAN_HANDLES
+                                        {
+                                            match handle_ref.sub(name) {
+                                                Ok(h) => Some(BoundedHandle {
+                                                    anchor: h,
+                                                    counter: open_handles_ref,
+                                                }),
                                                 Err(Error::Io(e))
                                                     if e.raw_os_error() == Some(24) =>
                                                 {
+                                                    open_handles_ref
+                                                        .fetch_sub(1, Ordering::Relaxed);
                                                     None
                                                 }
                                                 Err(err) => {
+                                                    open_handles_ref
+                                                        .fetch_sub(1, Ordering::Relaxed);
                                                     aborted.store(true, Ordering::Relaxed);
                                                     let mut guard = steal
                                                         .lock()
@@ -4892,6 +4918,7 @@ impl MetadataSnapshot {
                                                 }
                                             }
                                         } else {
+                                            open_handles_ref.fetch_sub(1, Ordering::Relaxed);
                                             None
                                         };
                                         stack.push((child_path, child_handle));

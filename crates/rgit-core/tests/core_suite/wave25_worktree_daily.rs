@@ -130,8 +130,66 @@ fn diff_cached_stat_scales_o_changed_across_n_2n_4n_and_rejects_corrupt_index() 
         );
 
         // Corrupt the last byte of `.git/index` checksum and verify every v2
-        // fast path rejects the damaged index (checksum always outranks work).
+        // fast path returns the concrete checksum error even when a competing
+        // failure (such as an unresolved baseline revision or invalid diff
+        // config) would otherwise trigger on an intact index.
         if files == 800 {
+            // Intact-index control: unresolved baseline returns a non-checksum error.
+            let missing_rev = BStr::new(b"refs/heads/does-not-exist-w25");
+            let control_diff = repo
+                .diff_with_options(
+                    DiffSource::TreeToIndex(missing_rev),
+                    &[],
+                    HistoryDiff::Stat,
+                    None,
+                )
+                .err()
+                .ok_or("control TreeToIndex must fail on missing rev")?;
+            assert!(
+                !control_diff.to_string().to_lowercase().contains("checksum"),
+                "intact control should fail on missing rev, not checksum: {control_diff}"
+            );
+            let control_plumbing = repo
+                .diff_index_files(Some(missing_rev), &[], true, false)
+                .err()
+                .ok_or("control diff-index must fail on missing rev")?;
+            assert!(
+                !control_plumbing
+                    .to_string()
+                    .to_lowercase()
+                    .contains("checksum"),
+                "intact control should fail on missing rev, not checksum: {control_plumbing}"
+            );
+
+            // One-dirty-file worktree stat reuse check (#15): modifying 1 file
+            // must not trigger a second full stat pass across all 800 entries.
+            #[cfg(not(target_os = "macos"))]
+            {
+                let dirty_path = root.join("README.md");
+                let orig = fs::read(&dirty_path)?;
+                fs::write(&dirty_path, b"one-dirty-stat-reuse-check\n")?;
+                let (st_report, st_io) = measure_worktree_io(|| {
+                    repo.status_report(StatusOptions {
+                        untracked: UntrackedMode::None,
+                        ..Default::default()
+                    })
+                });
+                let st_report = st_report?;
+                assert!(st_report.tracked.iter().any(|t| t.entry.worktree == b'M'));
+                assert!(
+                    st_io.lstats <= files + 64,
+                    "status -uno with 1 dirty file repeated full stat pass: {st_io:?}"
+                );
+                let (df_rows, df_io) = measure_worktree_io(|| repo.diff_files(&[]));
+                assert_eq!(df_rows?.len(), 1);
+                assert!(
+                    df_io.lstats <= files + 64,
+                    "diff-files with 1 dirty file repeated full stat pass: {df_io:?}"
+                );
+                fs::write(&dirty_path, orig)?;
+                settle_index_future(root)?;
+            }
+
             let idx_path = root.join(".git/index");
             let mut raw = fs::read(&idx_path)?;
             let last = raw.len() - 1;
@@ -139,36 +197,55 @@ fn diff_cached_stat_scales_o_changed_across_n_2n_4n_and_rejects_corrupt_index() 
             fs::write(&idx_path, &raw)?;
 
             let repo_bad = Repository::discover(root)?;
-            assert!(
+            let assert_checksum_err = |label: &str, err: rgit_core::Error| {
+                let msg = err.to_string().to_lowercase();
+                assert!(
+                    msg.contains("checksum"),
+                    "{label}: expected concrete checksum error to outrank competing failure, got: {err}"
+                );
+            };
+            assert_checksum_err(
+                "diff --cached (competing missing rev)",
                 repo_bad
-                    .diff_with_options(DiffSource::HeadToIndex, &[], HistoryDiff::Stat, None)
-                    .is_err(),
-                "diff --cached must reject corrupt index checksum"
+                    .diff_with_options(
+                        DiffSource::TreeToIndex(missing_rev),
+                        &[],
+                        HistoryDiff::Stat,
+                        None,
+                    )
+                    .err()
+                    .ok_or("diff --cached must reject corrupt index checksum")?,
             );
-            assert!(
+            assert_checksum_err(
+                "diff-index --cached (competing missing rev)",
                 repo_bad
-                    .diff_index_files(Some(BStr::new(b"HEAD")), &[], true, false)
-                    .is_err(),
-                "diff-index --cached must reject corrupt index checksum"
+                    .diff_index_files(Some(missing_rev), &[], true, false)
+                    .err()
+                    .ok_or("diff-index --cached must reject corrupt index checksum")?,
             );
-            assert!(
+            assert_checksum_err(
+                "diff --stat",
                 repo_bad
                     .diff_with_options(DiffSource::IndexToWorktree, &[], HistoryDiff::Stat, None)
-                    .is_err(),
-                "diff --stat must reject corrupt index checksum"
+                    .err()
+                    .ok_or("diff --stat must reject corrupt index checksum")?,
             );
-            assert!(
-                repo_bad.diff_files(&[]).is_err(),
-                "diff-files must reject corrupt index checksum"
+            assert_checksum_err(
+                "diff-files",
+                repo_bad
+                    .diff_files(&[])
+                    .err()
+                    .ok_or("diff-files must reject corrupt index checksum")?,
             );
-            assert!(
+            assert_checksum_err(
+                "status -uno",
                 repo_bad
                     .status_report(StatusOptions {
                         untracked: UntrackedMode::None,
                         ..Default::default()
                     })
-                    .is_err(),
-                "status -uno must reject corrupt index checksum"
+                    .err()
+                    .ok_or("status -uno must reject corrupt index checksum")?,
             );
         }
     }

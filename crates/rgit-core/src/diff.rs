@@ -782,6 +782,26 @@ impl Repository {
         report
     }
 
+    fn resolve_diff_options<'a>(
+        &self,
+        request: &DiffRequest<'a>,
+    ) -> Result<DiffRequest<'a>, Error> {
+        let mut options = *request;
+        options.similarity.configure_limit(self)?;
+        if options.content.indent_heuristic.is_none() {
+            options.content.indent_heuristic = self.config_bool("diff.indentheuristic")?;
+        }
+        options.content.big_file_threshold = self.big_file_threshold()?;
+        if options.content.algorithm.is_none() {
+            options.content.algorithm = self
+                .config_cow("diff.algorithm")
+                .as_deref()
+                .map(crate::diff_options::DiffAlgorithm::parse)
+                .transpose()?;
+        }
+        Ok(options)
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[allow(clippy::too_many_arguments)]
     fn diff_report_v2_worktree(
@@ -795,18 +815,23 @@ impl Repository {
         v2: &crate::status::cache_tree::BorrowedV2Index<'_>,
         modified: std::time::SystemTime,
     ) -> Result<Option<DiffReport>, Error> {
+        let options = self.resolve_diff_options(request)?;
         let anchor = self.worktree_anchor()?;
         let common = self.common_anchor()?;
         let policy = crate::status::StatPolicy::read(self, modified)?;
-        let (dirty_list, saw_gitlink, parallel_batch) = v2.parallel_stat_dirty(&anchor, &policy);
+        let Some((dirty_list, saw_gitlink, parallel_batch)) =
+            v2.parallel_stat_dirty(&anchor, &policy)
+        else {
+            return Ok(None);
+        };
         if parallel_batch {
             crate::status::record_parallel_stat_batch();
         }
         if dirty_list.is_empty()
             && !saw_gitlink
-            && request.order.start.is_none()
+            && options.order.start.is_none()
             && self.config_value("core.attributesfile").is_none()
-            && !request.content.config_settings.is_some_and(|settings| {
+            && !options.content.config_settings.is_some_and(|settings| {
                 settings.iter().any(|s| {
                     s.entry.section.as_ref() == b"core"
                         && s.entry.name.as_slice() == b"attributesfile"
@@ -837,7 +862,7 @@ impl Repository {
         self.diff_report_unverified_with_dirty(
             source,
             paths,
-            request,
+            &options,
             interactive,
             prefix,
             pending,
@@ -896,19 +921,7 @@ impl Repository {
         use DiffSource::{
             HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees, TreesById,
         };
-        let mut options = *request;
-        options.similarity.configure_limit(self)?;
-        if options.content.indent_heuristic.is_none() {
-            options.content.indent_heuristic = self.config_bool("diff.indentheuristic")?;
-        }
-        options.content.big_file_threshold = self.big_file_threshold()?;
-        if options.content.algorithm.is_none() {
-            options.content.algorithm = self
-                .config_cow("diff.algorithm")
-                .as_deref()
-                .map(crate::diff_options::DiffAlgorithm::parse)
-                .transpose()?;
-        }
+        let options = self.resolve_diff_options(request)?;
         let request = &options;
         let DiffRequest { style, renames, .. } = *request;
         let count_files = matches!(

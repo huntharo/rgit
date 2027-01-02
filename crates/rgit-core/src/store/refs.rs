@@ -126,7 +126,7 @@ impl Repository {
             return Ok(None);
         };
         let target = rest.trim_ascii_start();
-        if target.is_empty() {
+        if !target.starts_with(b"refs/heads/") || validate_name(target).is_err() {
             return Ok(None);
         }
         Ok(Some(target.to_vec()))

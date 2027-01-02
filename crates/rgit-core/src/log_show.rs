@@ -1077,58 +1077,21 @@ impl Repository {
                             id: ObjectId,
                             overrides: &mut crate::graph::ParentOverrides|
          -> Option<ParsedOneline> {
-            let mut parents = Vec::new();
-            let mut committer_time = None;
-            let mut encoding_range = None;
-            let mut saw_tree = false;
-            let mut pos = 0usize;
-            let mut message_start = None;
-            while pos < data.len() {
-                let end = data[pos..]
-                    .iter()
-                    .position(|&b| b == b'\n')
-                    .map_or(data.len(), |n| pos + n);
-                let line = &data[pos..end];
-                if line.is_empty() {
-                    message_start = Some((end + 1).min(data.len()));
-                    break;
-                }
-                if let Some(rest) = line.strip_prefix(b"tree ") {
-                    if rest.len() != hex_len {
-                        return None;
-                    }
-                    saw_tree = true;
-                } else if let Some(rest) = line.strip_prefix(b"parent ") {
-                    if rest.len() != hex_len {
-                        return None;
-                    }
-                    let oid = crate::store::Oid::from_hex(rest).ok()?;
-                    parents.push(oid.into());
-                } else if let Some(rest) = line.strip_prefix(b"committer ") {
-                    let close = rest.iter().rposition(|&b| b == b'>')?;
-                    let after = rest[close + 1..].trim_ascii_start();
-                    let digits_end = after
-                        .iter()
-                        .position(u8::is_ascii_whitespace)
-                        .unwrap_or(after.len());
-                    let seconds = std::str::from_utf8(&after[..digits_end])
-                        .ok()?
-                        .parse::<i64>()
-                        .ok()?;
-                    committer_time = Some(seconds);
-                } else if line.starts_with(b"encoding ") {
-                    encoding_range = Some((pos + b"encoding ".len())..end);
-                }
-                if end == data.len() {
-                    break;
-                }
-                pos = end + 1;
-            }
-            if !saw_tree {
-                return None;
-            }
-            let message_start = message_start?;
-            let time = committer_time?;
+            let (parents, time, encoding_range, message_start) = {
+                let parsed = Commit::parse(&data, hash).ok()?;
+                let base = data.as_ptr() as usize;
+                let encoding_range = parsed.encoding.map(|enc| {
+                    let start = (enc.as_ptr() as usize) - base;
+                    start..start + enc.len()
+                });
+                let message_start = (parsed.message.as_ptr() as usize) - base;
+                (
+                    parsed.parents,
+                    parsed.committer.seconds,
+                    encoding_range,
+                    message_start,
+                )
+            };
             let parents = overrides.take_parents(id, parents);
             Some(ParsedOneline {
                 data,

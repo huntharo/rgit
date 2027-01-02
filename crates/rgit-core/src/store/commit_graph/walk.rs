@@ -1672,12 +1672,17 @@ impl WalkGraph {
                         layer.data..layer.data + layer.end * (layer.hash.byte_len() + 16),
                         layer.hash.byte_len(),
                     );
-                    let mut chunks = Vec::with_capacity(2);
+                    let mut chunks = Vec::with_capacity(3);
                     if let Some(at) = layer.offsets {
                         chunks.push((0, at..at + layer.end * 4));
                     }
                     if let Some(bidx) = &layer.bloom.0 {
                         chunks.push((1, bidx.clone()));
+                    }
+                    if seen == bdat_at
+                        && let Some(bdat) = &layer.bloom.1
+                    {
+                        chunks.push((2, bdat.clone()));
                     }
                     pages.promote_hot(Some(cdat), &chunks)?;
                 } else if seen == bdat_at

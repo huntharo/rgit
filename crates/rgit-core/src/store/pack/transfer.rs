@@ -92,12 +92,8 @@ pub(crate) fn verify_pair_checksums(
     let idx = [stem, b".idx"].concat();
     let raw = super::read_index(dir, &idx, kind, super::super::odb::PACK_INDEX_LIMIT)?
         .ok_or(Error::Malformed("missing pack index"))?;
-    let body = super::verify_index(kind, &raw)?;
-    let pack_hash_start = body
-        .len()
-        .checked_sub(width)
-        .ok_or(Error::Malformed("object index trailer"))?;
-    if &body[pack_hash_start..] != expected.as_bytes() {
+    let index = super::Index::parse(kind, raw)?;
+    if index.pack_hash != expected {
         return Err(Error::Checksum("pack index name"));
     }
     let (mut file, meta) = dir.open_read(name)?;
@@ -109,12 +105,15 @@ pub(crate) fn verify_pair_checksums(
         .checked_sub(width as u64)
         .filter(|&n| n >= PACK_HEADER)
         .ok_or(Error::Malformed("pack trailer"))?;
-    let fanout_off = if raw.starts_with(b"\xfftOc") {
-        8 + 255 * 4
-    } else {
-        255 * 4
-    };
-    let idx_count = super::word(&raw, fanout_off)? as usize;
+    let idx_count = index.offsets.len();
+    if (idx_count as u64) > end - PACK_HEADER
+        || (idx_count == 0) != (end == PACK_HEADER)
+        || index.by_offset.last().map_or(end != PACK_HEADER, |&row| {
+            index.offsets[row as usize] >= end
+        })
+    {
+        return Err(Error::Malformed("pack count or bounds"));
+    }
     if meta.len <= 1024 * 1024 {
         // Single-syscall read + growth check for packs <= 1 MiB.
         let len_usize = meta.len as usize;

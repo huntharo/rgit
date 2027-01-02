@@ -239,6 +239,117 @@ fn midx_and_pack_point_cold_open_and_interpolated_resident_scaling_n_2n_4n() -> 
             pack_cold_bytes[2] <= pack_cold_bytes[0] * 2 + 4096,
             "{hash}: .idx cold open bytes grew super-linearly: {pack_cold_bytes:?}"
         );
+
+        // 4. Dense fanout bucket (>= 64 OIDs in one first-byte bucket) to drive
+        //    resident table promotion + interpolated lookup hits and misses on
+        //    both sides of the interpolation estimate in BOTH MIDX and `.idx`.
+        let dense_dir = tempfile::tempdir()?;
+        let dense_root = dense_dir.path();
+        git_ok(
+            dense_root,
+            &["init", "--bare", "-q", "--object-format", hash],
+        )?;
+        let mut stream = String::with_capacity(20_000 * 64);
+        stream.push_str(
+            "commit refs/heads/main\ncommitter D <d@e.test> 1700000000 +0000\ndata 6\ndense\n",
+        );
+        for i in 0..18_500usize {
+            let body = format!("dense-blob-{hash}-{i:05}\n");
+            stream.push_str(&format!(
+                "M 100644 inline d{:02}/f{i:05}\ndata {}\n{body}",
+                i / 500,
+                body.len()
+            ));
+        }
+        fast_import(dense_root, &stream)?;
+        git_ok(dense_root, &["repack", "-adq"])?;
+        git_ok(dense_root, &["multi-pack-index", "write"])?;
+        let dense_ids = all_oids_from_git(dense_root)?;
+        let mut buckets: [Vec<Oid>; 256] = std::array::from_fn(|_| Vec::new());
+        for &oid in &dense_ids {
+            buckets[usize::from(oid.as_bytes()[0])].push(oid);
+        }
+        let dense_bucket = buckets
+            .iter_mut()
+            .find(|b| b.len() >= 64)
+            .ok_or("expected a fanout bucket with >= 64 OIDs")?;
+        dense_bucket.sort();
+        let make_miss = |near: Oid, delta: i8| -> Result<Oid> {
+            let mut bytes = near.as_bytes().to_vec();
+            let last = bytes.len() - 1;
+            bytes[last] = bytes[last].wrapping_add_signed(delta);
+            Ok(Oid::from_bytes(near.kind(), &bytes).map_err(rgit_core::store::Error::from)?)
+        };
+        let probes: Vec<Oid> = dense_bucket.to_vec();
+        let last_probe = *probes.last().ok_or("empty dense bucket")?;
+        let misses: Vec<Oid> = [
+            make_miss(probes[0], -1)?,
+            make_miss(probes[probes.len() / 4], 1)?,
+            make_miss(probes[probes.len() / 2], -1)?,
+            make_miss(probes[(probes.len() * 3) / 4], 1)?,
+            make_miss(last_probe, 1)?,
+        ]
+        .into_iter()
+        .filter(|m| dense_bucket.binary_search(m).is_err())
+        .collect();
+        assert!(!misses.is_empty());
+
+        // Drive resident promotion via long-walk scattered page lookups + interpolated hits/misses on MIDX.
+        reset_odb_perf_counters();
+        {
+            let db = rgit_core::store::Repository::discover(dense_root)?.object_database()?;
+            let mut session = db.open_session();
+            session.expect_long_walk();
+            for i in 0..2_048usize {
+                let oid = dense_ids[(i * 193) % dense_ids.len()];
+                assert!(
+                    session.contains_local(oid)?,
+                    "{hash}: dense MIDX warmup miss"
+                );
+            }
+            assert!(
+                odb_perf_counters().point_resident_bytes > 0,
+                "{hash}: expected MIDX resident table promotion"
+            );
+            for &oid in &probes {
+                assert!(session.contains_local(oid)?, "{hash}: dense MIDX miss");
+            }
+            for &miss in &misses {
+                assert!(
+                    !session.contains_local(miss)?,
+                    "{hash}: dense MIDX false hit"
+                );
+            }
+        }
+
+        // Remove MIDX and drive resident promotion via long-walk scattered page lookups + interpolated hits/misses on `.idx`.
+        fs::remove_file(dense_root.join("objects/pack/multi-pack-index"))?;
+        reset_odb_perf_counters();
+        {
+            let db = rgit_core::store::Repository::discover(dense_root)?.object_database()?;
+            let mut session = db.open_session();
+            session.expect_long_walk();
+            for i in 0..2_048usize {
+                let oid = dense_ids[(i * 193) % dense_ids.len()];
+                assert!(
+                    session.contains_local(oid)?,
+                    "{hash}: dense .idx warmup miss"
+                );
+            }
+            assert!(
+                odb_perf_counters().point_resident_bytes > 0,
+                "{hash}: expected .idx resident table promotion"
+            );
+            for &oid in &probes {
+                assert!(session.contains_local(oid)?, "{hash}: dense .idx miss");
+            }
+            for &miss in &misses {
+                assert!(
+                    !session.contains_local(miss)?,
+                    "{hash}: dense .idx false hit"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -307,6 +418,41 @@ fn count_objects_scaling_n_2n_4n_and_dual_hash_parity() -> Result {
                 "{hash} packs={packs}"
             );
         }
+
+        // Parallel `count_packs` path requires >= 16 packs and zero loose objects;
+        // verify 16/32/64-pack parity and linear read work across n/2n/4n.
+        let mut pack_reads = Vec::new();
+        for &packs in &[16usize, 32, 64] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            build_multi_pack_repo(root, hash, packs, 2)?;
+            let git_out = String::from_utf8(git_ok(root, &["count-objects", "-v"])?)?;
+            let parse_field = |key: &str| -> Result<u64> {
+                for line in git_out.lines() {
+                    if let Some(rest) = line.strip_prefix(key) {
+                        return Ok(rest.trim().parse()?);
+                    }
+                }
+                Err(format!("missing {key} in {git_out}").into())
+            };
+            let repo = Repository::discover(root)?;
+            let (counts, io) =
+                rgit_core::diff_plumbing::measure_worktree_io(|| repo.count_objects(true));
+            let counts = counts?;
+            assert_eq!(counts.loose, 0, "{hash} packs={packs}");
+            assert_eq!(counts.packs as u64, parse_field("packs:")?);
+            assert_eq!(counts.packed as u64, parse_field("in-pack:")?);
+            assert_eq!(
+                counts.prune_packable as u64,
+                parse_field("prune-packable:")?
+            );
+            assert_eq!(counts.garbage as u64, parse_field("garbage:")?);
+            pack_reads.push(io.file_opens);
+        }
+        assert!(
+            pack_reads[2] <= pack_reads[0].saturating_mul(6) + 32,
+            "{hash}: parallel count_packs opens scaled super-linearly: {pack_reads:?}"
+        );
     }
     Ok(())
 }
@@ -578,6 +724,43 @@ fn midx_bitmap_reuse_verify_pair_checksums_and_single_pack_corrupt_rejection() -
             "{hash}: MIDX write must reject corrupted pack via verify_pair_checksums"
         );
         write_writable(&first_pack, &orig)?;
+
+        // Structural index check (#07): a validly checksummed `.idx` with an
+        // offset outside its `.pack` must be rejected by MIDX write.
+        let first_idx = first_pack.with_extension("idx");
+        let orig_idx = fs::read(&first_idx)?;
+        let mut bad_idx = orig_idx.clone();
+        let width = if hash == "sha1" { 20usize } else { 32usize };
+        let fanout_total = u32::from_be_bytes([
+            bad_idx[8 + 255 * 4],
+            bad_idx[8 + 255 * 4 + 1],
+            bad_idx[8 + 255 * 4 + 2],
+            bad_idx[8 + 255 * 4 + 3],
+        ]) as usize;
+        let off32_pos = 8 + 256 * 4 + fanout_total * (width + 4);
+        // Set first object offset to 0x7fff_0000 (well beyond pack end) and recompute `.idx` trailer checksum.
+        bad_idx[off32_pos..off32_pos + 4].copy_from_slice(&0x7fff_0000u32.to_be_bytes());
+        let body_len = bad_idx.len() - width;
+        let digest: Vec<u8> = if hash == "sha1" {
+            sha1dc::digest(&bad_idx[..body_len])
+                .map_err(|_| "sha1dc collision")?
+                .as_bytes()
+                .to_vec()
+        } else {
+            use sha2::Digest;
+            sha2::Sha256::digest(&bad_idx[..body_len]).to_vec()
+        };
+        bad_idx[body_len..].copy_from_slice(&digest);
+        write_writable(&first_idx, &bad_idx)?;
+        assert!(
+            repo.write_multi_pack_index_with(&MidxWriteOptions {
+                bitmap: true,
+                preferred_pack: None,
+            })
+            .is_err(),
+            "{hash}: MIDX write must reject checksummed .idx with out-of-bounds pack offset"
+        );
+        write_writable(&first_idx, &orig_idx)?;
 
         // Single-pack bitmap pack-objects (REF_DELTA, OFS_DELTA, blob:none) + zero-leak corruption.
         git_ok(root, &["repack", "-adbq"])?;

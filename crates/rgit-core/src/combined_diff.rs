@@ -503,13 +503,7 @@ fn validate_tree_once(data: &[u8], hash: crate::store::HashKind) -> Result<(), c
             return Err(crate::store::Error::from(rgit_kernel::KernelError::InvalidPath).into());
         };
         let name = &after_space[..nul];
-        if name.is_empty()
-            || name == b"."
-            || name == b".."
-            || bstr::ByteSlice::find_byte(name, b'/').is_some()
-        {
-            return Err(crate::store::Error::from(rgit_kernel::KernelError::InvalidPath).into());
-        }
+        rgit_kernel::path::validate_component(name).map_err(crate::store::Error::from)?;
         let oid_end = nul + 1 + width;
         if oid_end > after_space.len() {
             return Err(crate::store::Error::from(rgit_kernel::KernelError::Truncated).into());
@@ -903,9 +897,69 @@ fn run_triplet_chunk(
     let mut missing_trees = Vec::new();
     let mut seen_trees = crate::history_filter::IdSet::default();
     const LEVEL_BATCH: usize = 512;
+    const MAX_BATCH_TREE_BYTES: usize = 16 * 1024 * 1024;
     while !pending.is_empty() {
         let mut next_pending: Vec<PendingTriplet> = Vec::new();
-        for batch in pending.chunks(LEVEL_BATCH) {
+        let mut cursor = 0usize;
+        while cursor < pending.len() {
+            let window_end = (cursor + LEVEL_BATCH).min(pending.len());
+            let mut batch_end = cursor + 1;
+            if window_end > batch_end {
+                let mut probe_seen = crate::history_filter::IdSet::default();
+                let mut probe_ids = Vec::new();
+                for (_, _, ids) in &pending[cursor..window_end] {
+                    for id in ids.iter().flatten() {
+                        if !id.is_empty_tree() && !local.contains_key(id) && probe_seen.insert(*id)
+                        {
+                            probe_ids.push(*id);
+                        }
+                    }
+                }
+                let mut uncached_sizes: crate::inspection::IdMap<usize> = Default::default();
+                if !probe_ids.is_empty() {
+                    if let Ok(guard) = shared.cache.read() {
+                        probe_ids.retain(|id| {
+                            if let Some(hit) = guard.0.get(id) {
+                                uncached_sizes.insert(*id, hit.len());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    if !probe_ids.is_empty() {
+                        let headers = reader.batch_headers_optional(&probe_ids)?;
+                        for (id, hdr) in probe_ids.into_iter().zip(headers) {
+                            let sz = hdr
+                                .map(|(_, s)| usize::try_from(s).unwrap_or(usize::MAX))
+                                .unwrap_or(0);
+                            uncached_sizes.insert(id, sz);
+                        }
+                    }
+                }
+                let mut counted = crate::history_filter::IdSet::default();
+                let mut batch_bytes = 0usize;
+                for (offset, (_, _, ids)) in pending[cursor..window_end].iter().enumerate() {
+                    let mut delta = 0usize;
+                    for id in ids.iter().flatten() {
+                        if !id.is_empty_tree() && counted.insert(*id) {
+                            let sz = local
+                                .get(id)
+                                .map(|arc| arc.len())
+                                .or_else(|| uncached_sizes.get(id).copied())
+                                .unwrap_or(0);
+                            delta = delta.saturating_add(sz);
+                        }
+                    }
+                    if offset > 0 && batch_bytes.saturating_add(delta) > MAX_BATCH_TREE_BYTES {
+                        break;
+                    }
+                    batch_bytes = batch_bytes.saturating_add(delta);
+                    batch_end = cursor + offset + 1;
+                }
+            }
+            let batch = &pending[cursor..batch_end];
+            cursor = batch_end;
             missing_trees.clear();
             seen_trees.clear();
             let mut batch_trees: crate::inspection::IdMap<std::sync::Arc<Vec<u8>>> =
@@ -1284,10 +1338,61 @@ impl<'a> CombinedHistory<'a> {
         let mut missing_trees = Vec::new();
         let mut seen_trees = crate::history_filter::IdSet::default();
         const LEVEL_BATCH: usize = 512;
+        const MAX_BATCH_TREE_BYTES: usize = 16 * 1024 * 1024;
         const MAX_CACHEABLE_SERIAL: usize = 2 * 1024 * 1024;
         while !pending.is_empty() {
             let mut next_pending: Vec<PendingTriplet> = Vec::new();
-            for chunk in pending.chunks(LEVEL_BATCH) {
+            let mut cursor = 0usize;
+            while cursor < pending.len() {
+                let window_end = (cursor + LEVEL_BATCH).min(pending.len());
+                let mut batch_end = cursor + 1;
+                if window_end > batch_end {
+                    let mut probe_seen = crate::history_filter::IdSet::default();
+                    let mut probe_ids = Vec::new();
+                    for (_, _, ids) in &pending[cursor..window_end] {
+                        for id in ids.iter().flatten() {
+                            if !id.is_empty_tree()
+                                && !self.tree_cache.contains_key(id)
+                                && probe_seen.insert(*id)
+                            {
+                                probe_ids.push(*id);
+                            }
+                        }
+                    }
+                    let mut uncached_sizes: crate::inspection::IdMap<usize> = Default::default();
+                    if !probe_ids.is_empty() {
+                        let headers = walk.objects.batch_headers_optional(&probe_ids)?;
+                        for (id, hdr) in probe_ids.into_iter().zip(headers) {
+                            let sz = hdr
+                                .map(|(_, s)| usize::try_from(s).unwrap_or(usize::MAX))
+                                .unwrap_or(0);
+                            uncached_sizes.insert(id, sz);
+                        }
+                    }
+                    let mut counted = crate::history_filter::IdSet::default();
+                    let mut batch_bytes = 0usize;
+                    for (offset, (_, _, ids)) in pending[cursor..window_end].iter().enumerate() {
+                        let mut delta = 0usize;
+                        for id in ids.iter().flatten() {
+                            if !id.is_empty_tree() && counted.insert(*id) {
+                                let sz = self
+                                    .tree_cache
+                                    .get(id)
+                                    .map(|arc| arc.len())
+                                    .or_else(|| uncached_sizes.get(id).copied())
+                                    .unwrap_or(0);
+                                delta = delta.saturating_add(sz);
+                            }
+                        }
+                        if offset > 0 && batch_bytes.saturating_add(delta) > MAX_BATCH_TREE_BYTES {
+                            break;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(delta);
+                        batch_end = cursor + offset + 1;
+                    }
+                }
+                let chunk = &pending[cursor..batch_end];
+                cursor = batch_end;
                 missing_trees.clear();
                 seen_trees.clear();
                 let mut chunk_trees: crate::inspection::IdMap<std::sync::Arc<Vec<u8>>> =

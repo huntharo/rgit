@@ -479,6 +479,119 @@ fn wave25_combined_diff_prefix_skip_and_parallel_workers_n_2n_4n_dual_hash() -> 
     Ok(())
 }
 
+#[test]
+fn wave25_combined_diff_rejects_malformed_and_dotgit_entries_in_shared_prefix() -> Result {
+    use std::process::Stdio;
+    let hash_raw_object = |root: &Path, kind: &str, body: &[u8]| -> Result<String> {
+        let mut child = git_command(root)
+            .args(["hash-object", "-t", kind, "-w", "--stdin", "--literally"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.as_mut().ok_or("stdin")?.write_all(body)?;
+        let out = child.wait_with_output()?;
+        assert!(
+            out.status.success(),
+            "hash-object failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    let hex_to_bytes = |hex: &str| -> Result<Vec<u8>> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| Ok(u8::from_str_radix(&hex[i..i + 2], 16)?))
+            .collect()
+    };
+
+    for (case, bad_prefix_entries) in [
+        ("unsorted-prefix", vec![("b_first", "a_second")]),
+        ("dotgit-prefix", vec![(".git", "a_ok")]),
+    ] {
+        for merges in [1usize, 16usize] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(root, &["init", "-qb", "main"])?;
+            let b0 = hex_to_bytes(&hash_raw_object(root, "blob", b"v0\n")?)?;
+            let b1 = hex_to_bytes(&hash_raw_object(root, "blob", b"v1\n")?)?;
+            let b2 = hex_to_bytes(&hash_raw_object(root, "blob", b"v2\n")?)?;
+            let b3 = hex_to_bytes(&hash_raw_object(root, "blob", b"v3\n")?)?;
+
+            let make_tree = |suffix_blob: &[u8]| -> Result<String> {
+                let mut raw = Vec::new();
+                for &(n1, n2) in &bad_prefix_entries {
+                    raw.extend_from_slice(format!("100644 {n1}\0").as_bytes());
+                    raw.extend_from_slice(&b0);
+                    raw.extend_from_slice(format!("100644 {n2}\0").as_bytes());
+                    raw.extend_from_slice(&b0);
+                }
+                raw.extend_from_slice(b"100644 z_tail.txt\0");
+                raw.extend_from_slice(suffix_blob);
+                hash_raw_object(root, "tree", &raw)
+            };
+            let t_base = make_tree(&b0)?;
+            let t_left = make_tree(&b1)?;
+            let t_side = make_tree(&b2)?;
+            let t_res = make_tree(&b3)?;
+
+            let make_commit = |tree: &str, parents: &[&str], ts: usize| -> Result<String> {
+                let mut body = format!("tree {tree}\n");
+                for p in parents {
+                    body.push_str(&format!("parent {p}\n"));
+                }
+                body.push_str(&format!(
+                    "author A <a@b.test> {ts} +0000\ncommitter A <a@b.test> {ts} +0000\n\nc\n"
+                ));
+                hash_raw_object(root, "commit", body.as_bytes())
+            };
+
+            let mut tip = make_commit(&t_base, &[], 1_700_000_000)?;
+            for i in 1..=merges {
+                let side = make_commit(&t_side, &[&tip], 1_700_000_000 + i * 3)?;
+                let left = make_commit(&t_left, &[&tip], 1_700_000_001 + i * 3)?;
+                tip = make_commit(&t_res, &[&left, &side], 1_700_000_002 + i * 3)?;
+            }
+            git(root, &["update-ref", "refs/heads/main", &tip])?;
+
+            let repo = Repository::discover_history(root)?;
+            let opts = history_opts(
+                RevListOptions {
+                    merges: true,
+                    max_count: Some(merges),
+                    ..Default::default()
+                },
+                &[],
+            );
+            let (entries, _, ctx) = repo.history_diff_report_with_combined(
+                &[BStr::new(b"HEAD")],
+                opts,
+                None,
+                None,
+                MergeDiff::FullCombined,
+            )?;
+            let selection = ShowDiff {
+                style: HistoryDiff::None,
+                paths: &[],
+                similarity: rgit_core::SimilarityOptions {
+                    history_renames: Some(false),
+                    ..Default::default()
+                },
+                filter: None,
+            };
+            let mut combined = match ctx {
+                Some(ctx) => CombinedHistory::with_context(&repo, ctx),
+                None => CombinedHistory::new(&repo),
+            };
+            assert!(
+                combined.pairs(&entries, &selection).is_err(),
+                "case={case} merges={merges}: combined diff must reject invalid tree prefix"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "failpoints", debug_assertions))]
 #[test]
 fn wave25_merge_tree_failpoint_recovery_leaves_no_corrupt_objects() -> Result {

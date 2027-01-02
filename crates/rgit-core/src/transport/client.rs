@@ -672,11 +672,23 @@ mod linux_tcp {
                 return Ok(Some(Either::A(prev)));
             }
             let config = details.config;
-            let per_addr = details.timeout.not_zero().map(|d| *d);
+            let deadline = details
+                .timeout
+                .not_zero()
+                .map(|d| std::time::Instant::now() + *d);
             let mut last_err = None;
             let mut connected = None;
             for &addr in details.addrs.iter() {
-                match connect_single(addr, per_addr, config.no_delay()) {
+                let remaining = match deadline {
+                    Some(dl) => match dl.checked_duration_since(std::time::Instant::now()) {
+                        Some(rem) if !rem.is_zero() => Some(rem),
+                        _ => {
+                            return Err(last_err.unwrap_or(Error::Timeout(Timeout::Connect)));
+                        }
+                    },
+                    None => None,
+                };
+                match connect_single(addr, remaining, config.no_delay()) {
                     Ok(stream) => {
                         connected = Some(stream);
                         break;
@@ -686,6 +698,9 @@ mod linux_tcp {
                     }
                     Err(e @ Error::Timeout(_)) => {
                         last_err = Some(e);
+                        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                            break;
+                        }
                     }
                     Err(e) => return Err(e),
                 }

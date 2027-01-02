@@ -1980,15 +1980,15 @@ pub fn initialize_umask() {
 static REAL_BINARY_PROCESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn apply_memory_backstop_for_repo(repo: &Repository) -> Result<()> {
+fn apply_memory_backstop_for_repo(repo: &Repository, bounded_pure_read: bool) -> Result<()> {
     if !REAL_BINARY_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
     }
     let policy = rgit_core::BombGuardPolicy::for_repo(repo)?;
-    // Validate and honor any explicit `rgit.bombGuardMemoryLimit` config, but
-    // skip Linux cgroup/meminfo probing on bounded pure-read fast paths that
-    // never expand trees or inflate blobs.
-    if policy.memory_limit.is_some() {
+    // Validate and honor any explicit `rgit.bombGuardMemoryLimit` config; skip
+    // Linux cgroup/meminfo probing only on proven bounded pure-read fast paths
+    // that never expand trees or inflate blobs (never unbounded `rev-list`).
+    if policy.memory_limit.is_some() || !bounded_pure_read {
         let _ = rgit_core::apply_process_memory_backstop(policy.memory_limit)?;
     }
     Ok(())
@@ -3108,7 +3108,8 @@ fn try_run_fast_read(
     let _restore = Restore(previous, QUOTE_HIGH.replace(true));
 
     rgit_core::with_external_bomb_guard_config(bg_pre_repo, bg_env_command, || {
-        apply_memory_backstop_for_repo(&repo)?;
+        let bounded_pure_read = !matches!(&cli.command, Command::Core(CoreCommand::RevList(_)));
+        apply_memory_backstop_for_repo(&repo, bounded_pure_read)?;
         match &cli.command {
             Command::Core(CoreCommand::Branch(_)) => {
                 let Some((locals, remotes)) = branch_flags else {

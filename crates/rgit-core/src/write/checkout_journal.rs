@@ -156,6 +156,11 @@ pub(super) fn save_with_delta(
     }
     let plan_head = plan.encode()?;
     drop(plan);
+    if let Some((old_idx, new_idx)) = index_pair
+        && (old_idx.len() > INDEX_LIMIT || new_idx.len() > INDEX_LIMIT)
+    {
+        return Err(WorkflowError::Limit("checkout recovery journal").into());
+    }
     let compact_delta = if !private_images
         && let Some((old_idx, new_idx)) = index_pair
         && let Some(spans) = delta_spans
@@ -375,7 +380,11 @@ fn encode_compact_delta(
     hash: crate::store::HashKind,
 ) -> Option<Vec<u8>> {
     let width = hash.byte_len();
-    if old_idx.len() < 12 + width || new_idx.len() < 12 + width {
+    if old_idx.len() < 12 + width
+        || new_idx.len() < 12 + width
+        || old_idx.len() > INDEX_LIMIT
+        || new_idx.len() > INDEX_LIMIT
+    {
         return None;
     }
     let old_digest = &old_idx[old_idx.len() - width..];

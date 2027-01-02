@@ -1239,10 +1239,22 @@ fn rev_list(
         && result.missing.is_empty()
     {
         const HEX: &[u8; 16] = b"0123456789abcdef";
+        const CHUNK_BYTES: usize = 64 * 1024;
         let hex_len = repo.object_hash().byte_len() * 2;
-        let mut buf = Vec::with_capacity(result.commits.len().saturating_mul(hex_len + end.len()));
+        let row_len = hex_len + end.len();
+        let mut buf = Vec::with_capacity(
+            result
+                .commits
+                .len()
+                .saturating_mul(row_len)
+                .min(CHUNK_BYTES),
+        );
         let mut hex = [0u8; 64];
         for entry in &result.commits {
+            if buf.len() + row_len > CHUNK_BYTES && !buf.is_empty() {
+                out.write_all(&buf)?;
+                buf.clear();
+            }
             for (pair, &byte) in hex
                 .as_chunks_mut::<2>()
                 .0
@@ -1255,7 +1267,9 @@ fn rev_list(
             buf.extend_from_slice(&hex[..hex_len]);
             buf.extend_from_slice(end);
         }
-        out.write_all(&buf)?;
+        if !buf.is_empty() {
+            out.write_all(&buf)?;
+        }
         return Ok(0);
     }
     for edge in &result.edges {

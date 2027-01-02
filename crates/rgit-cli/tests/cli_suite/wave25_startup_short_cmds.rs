@@ -255,7 +255,30 @@ fn cli_fast_read_edge_cases_and_config_security_boundaries() -> Result {
     assert_exact_parity(root, &["branch", "-a"], "detached branch -a")?;
     git(root, &["checkout", "-q", "main"])?;
 
-    // 5. Symlink .mailmap still emits warning on `log -n 3 --oneline`.
+    // 5. Combined patch modes (`--cc`, `-c`) on a merge with a combined hunk
+    //    must not be swallowed by plain oneline fast dispatch (#04).
+    git(root, &["checkout", "-qb", "side-cc"])?;
+    fs::write(root.join("f.txt"), "side line\n")?;
+    git(root, &["add", "f.txt"])?;
+    git(root, &["commit", "-qm", "side edit"])?;
+    git(root, &["checkout", "-q", "main"])?;
+    fs::write(root.join("f.txt"), "main line\n")?;
+    git(root, &["add", "f.txt"])?;
+    git(root, &["commit", "-qm", "main edit"])?;
+    let _ = git_command(root)
+        .args(["merge", "--no-commit", "side-cc"])
+        .output()?;
+    fs::write(root.join("f.txt"), "resolved combined line\n")?;
+    git(root, &["add", "f.txt"])?;
+    git(root, &["commit", "-qm", "merge combined"])?;
+    assert_exact_parity(
+        root,
+        &["log", "-1", "--oneline", "--cc"],
+        "log oneline --cc",
+    )?;
+    assert_exact_parity(root, &["log", "-1", "--oneline", "-c"], "log oneline -c")?;
+
+    // 6. Symlink .mailmap still emits warning on `log -n 3 --oneline`.
     #[cfg(unix)]
     {
         fs::write(root.join("real-mailmap"), "A <a@b.c>\n")?;

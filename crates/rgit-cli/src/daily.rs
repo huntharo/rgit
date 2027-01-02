@@ -1663,6 +1663,8 @@ pub(crate) fn is_fast_log_candidate(args: &Log) -> bool {
         && !args.search_display.show_trees
         && !args.mode.show_signature
         && !args.mode.remerge_diff
+        && !args.search_display.cc
+        && !args.search_display.full_combined
         && args.mode.dirstat.is_none()
         && !args.mode.stat
         && !args.order.raw

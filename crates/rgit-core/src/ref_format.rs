@@ -1970,9 +1970,24 @@ impl Repository {
                 continue;
             }
             let mut hdr = [0u8; 12];
+            let mut idx_pack_checksum = [0u8; 32];
+            let mut pack_checksum = [0u8; 32];
             if pack_file.read_at(&mut hdr, 0).ok() != Some(12)
                 || &hdr[..4] != b"PACK"
-                || !matches!(u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]), 2 | 3)
+                || u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) != 2
+                || u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize != total
+                || idx_file
+                    .read_at(&mut idx_pack_checksum[..oid_len], trailer_start)
+                    .ok()
+                    != Some(oid_len)
+                || pack_file
+                    .read_at(
+                        &mut pack_checksum[..oid_len],
+                        pack_meta.len - oid_len as u64,
+                    )
+                    .ok()
+                    != Some(oid_len)
+                || idx_pack_checksum[..oid_len] != pack_checksum[..oid_len]
             {
                 remaining.extend(found.into_iter().map(|(_, id)| id));
                 continue;

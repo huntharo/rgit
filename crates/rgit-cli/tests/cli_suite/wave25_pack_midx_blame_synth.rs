@@ -426,7 +426,7 @@ fn cli_smart_http_v2_clone_checkout_and_no_checkout_dual_hash_parity() -> Result
     Ok(())
 }
 
-#[cfg(feature = "failpoints")]
+#[cfg(all(feature = "failpoints", debug_assertions))]
 #[test]
 fn cli_wave25_midx_bitmap_and_blame_failpoints_recover_cleanly() -> Result {
     let dir = tempfile::tempdir()?;

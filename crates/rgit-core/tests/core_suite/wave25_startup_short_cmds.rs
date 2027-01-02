@@ -105,7 +105,10 @@ fn rev_list_first_parent_range_scales_o1_with_history_n_2n_4n() -> Result {
             );
             if with_graph {
                 assert_eq!(work.graph_visited_nodes, 25, "n={n} {work:?}");
-                assert_eq!(work.odb_commit_reads, 0, "n={n} {work:?}");
+                assert!(
+                    work.odb_commit_reads <= 1,
+                    "n={n}: expected bounded HEAD validation (<=1 commit read), got {work:?}"
+                );
                 assert_eq!(work.pack_catalog_opens, 1, "n={n} {work:?}");
                 graph_visits.push(work.graph_visited_nodes);
             } else {
@@ -354,19 +357,62 @@ fn dual_hash_and_backend_parity_for_all_five_short_command_core_paths() -> Resul
 fn for_each_ref_still_errors_on_missing_object_even_with_peeled_packed_ref() -> Result {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    build_linear_history(root, "sha1", "files", 5)?;
-    let head = String::from_utf8(git(root, &["rev-parse", "HEAD"])?.stdout)?
+    // Build 70 distinct commits (plus trees & blobs) so default `for-each-ref`
+    // has >= 64 distinct packed OIDs and actually drives `resolve_packed_kinds_mmap`.
+    build_linear_history(root, "sha1", "files", 70)?;
+    let commits_raw = String::from_utf8(git(root, &["rev-list", "HEAD"])?.stdout)?;
+    let commits: Vec<&str> = commits_raw.lines().collect();
+    assert!(commits.len() >= 70);
+    let head = commits[0];
+    let head_tree = String::from_utf8(git(root, &["rev-parse", "HEAD^{tree}"])?.stdout)?
+        .trim()
+        .to_owned();
+    let head_blob = String::from_utf8(git(root, &["rev-parse", "HEAD:file.txt"])?.stdout)?
         .trim()
         .to_owned();
     let mut updates = String::new();
-    for i in 0..70usize {
-        updates.push_str(&format!("create refs/tags/t{i:03} {head}\n"));
+    for (i, cid) in commits.iter().enumerate() {
+        updates.push_str(&format!("create refs/tags/c{i:03} {cid}\n"));
     }
+    updates.push_str(&format!("create refs/tags/kind-tree {head_tree}\n"));
+    updates.push_str(&format!("create refs/tags/kind-blob {head_blob}\n"));
     bulk_refs(root, &updates)?;
+    git(root, &["tag", "-a", "-m", "annotated", "kind-tag", head])?;
     git(root, &["pack-refs", "--all"])?;
     git(root, &["repack", "-adq"])?;
 
-    // Append a tag entry with a `^peeled` line pointing at a missing OID;
+    let fmt = Format::parse("%(objectname) %(objecttype)\t%(refname)")?;
+    // First verify mixed-kind (commit, tree, blob, tag) output matches C Git
+    // byte-for-byte across >= 64 distinct packed targets.
+    let expected_ok = git(root, &["for-each-ref"])?.stdout;
+    let repo_ok = Repository::discover_history(root)?;
+    let mut ok_warnings = Vec::new();
+    let rows_ok = repo_ok.ref_rows_with_warnings(
+        &RefQuery {
+            source: RefSource::All,
+            patterns: &[],
+            include_root: false,
+            exclude: &[],
+            start_after: None,
+            quote: None,
+            merged: &[],
+            no_merged: &[],
+            contains: &[],
+            no_contains: &[],
+            points_at: &[],
+            ignore_case: false,
+            sort: &[],
+            count: None,
+            format: &fmt,
+            config_directory: Some(root),
+            config_overrides: &[],
+        },
+        &mut ok_warnings,
+    )?;
+    assert!(ok_warnings.is_empty());
+    assert_eq!(rows_ok.as_lines(), expected_ok.as_slice());
+
+    // Now append a tag entry with a `^peeled` line pointing at a missing OID;
     // both C Git and rgit must fail on default `for-each-ref` (`%(objecttype)`).
     let packed_path = root.join(".git/packed-refs");
     let mut packed = fs::read(&packed_path)?;
@@ -378,7 +424,6 @@ fn for_each_ref_still_errors_on_missing_object_even_with_peeled_packed_ref() -> 
     assert!(!git_out.status.success(), "git must fail on missing object");
 
     let repo = Repository::discover_history(root)?;
-    let fmt = Format::parse("%(objectname) %(objecttype)\t%(refname)")?;
     let mut warnings = Vec::new();
     let res = repo.ref_rows_with_warnings(
         &RefQuery {
@@ -406,5 +451,40 @@ fn for_each_ref_still_errors_on_missing_object_even_with_peeled_packed_ref() -> 
         res.is_err(),
         "rgit for-each-ref must fail on missing tag OID even with ^peeled"
     );
+    Ok(())
+}
+
+#[test]
+fn rev_list_first_parent_merges_with_single_parent_tip_matches_git() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    let stream = "\
+commit refs/heads/main\nmark :1\ncommitter A <a@b.test> 1700000001 +0000\ndata 2\nc1\nM 100644 inline f.txt\ndata 2\n1\n\
+commit refs/heads/side\nmark :2\ncommitter A <a@b.test> 1700000002 +0000\ndata 2\nc2\nfrom :1\nM 100644 inline g.txt\ndata 2\n2\n\
+commit refs/heads/main\nmark :3\ncommitter A <a@b.test> 1700000003 +0000\ndata 2\nc3\nfrom :1\nM 100644 inline f.txt\ndata 2\n3\n\
+commit refs/heads/main\nmark :4\ncommitter A <a@b.test> 1700000004 +0000\ndata 2\nm1\nfrom :3\nmerge :2\nM 100644 inline f.txt\ndata 2\n4\n\
+commit refs/heads/main\nmark :5\ncommitter A <a@b.test> 1700000005 +0000\ndata 2\nc5\nfrom :4\nM 100644 inline f.txt\ndata 2\n5\n";
+    fast_import(root, stream)?;
+    git(root, &["repack", "-adq"])?;
+    git(root, &["commit-graph", "write", "--reachable"])?;
+
+    let expected = git(
+        root,
+        &["rev-list", "--first-parent", "--merges", "HEAD~3..HEAD"],
+    )?
+    .stdout;
+    let repo = Repository::discover_history(root)?;
+    let list = repo.rev_list(
+        &[BStr::new(b"HEAD~3..HEAD")],
+        &RevListOptions {
+            first_parent: true,
+            merges: true,
+            ..Default::default()
+        },
+        GraphLimits::default(),
+    )?;
+    let actual: String = list.commits.iter().map(|c| format!("{}\n", c.id)).collect();
+    assert_eq!(actual.as_bytes(), expected.as_slice());
     Ok(())
 }

@@ -367,54 +367,166 @@ impl Repository {
                     let wt = self.worktree_anchor()?;
                     let common = self.common_anchor()?;
                     let policy = StatPolicy::read(self, modified)?;
-                    let (dirty_list, saw_gitlink, parallel_batch) =
-                        v2.parallel_stat_dirty(&wt, &policy);
+                    let Some((dirty_list, saw_gitlink, parallel_batch)) =
+                        v2.parallel_stat_dirty(&wt, &policy)
+                    else {
+                        return Ok(None);
+                    };
                     if parallel_batch {
                         record_parallel_stat_batch();
                     }
-                    if !dirty_list.is_empty() || saw_gitlink {
+                    if saw_gitlink || dirty_list.len() > 256 {
                         return Ok(None);
                     }
                     let (head_name, head_oid) = self.inner.head_reference()?;
                     let id = head_oid.map(ObjectId::from);
-                    let root_clean = match id {
-                        Some(head_id) => {
-                            let mut objects =
-                                crate::inspection::InspectionObjects::new(self, &common)?;
-                            let root = objects.tree_id(head_id, hash)?;
-                            if v2.root_cache_tree_matches(root) && !objects.is_replaced(root)? {
-                                true
-                            } else {
-                                let cache = v2.cache_tree();
-                                let head = cache_tree::head_view_v2(
-                                    &mut objects,
-                                    root,
-                                    hash,
-                                    v2,
-                                    cache.as_ref(),
-                                    crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
-                                )?;
-                                cache_tree::staged_against_v2(
-                                    &head.entries,
-                                    v2,
-                                    head.outside_shared(v2.len()),
-                                )
-                                .is_empty()
-                            }
-                        }
-                        None => false,
+                    let Some(head_id) = id else {
+                        return Ok(None);
                     };
-                    if !root_clean {
+                    let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+                    if objects.has_replacements() {
                         return Ok(None);
                     }
-                    crate::diff::verify_clean_status_metadata(self, &wt, &common)?;
+                    let root = objects.tree_id(head_id, hash)?;
+                    let (head_entries, staged) = if v2.root_cache_tree_matches(root) {
+                        (Vec::new(), Vec::new())
+                    } else {
+                        let cache = v2.cache_tree();
+                        let head = cache_tree::head_view_v2(
+                            &mut objects,
+                            root,
+                            hash,
+                            v2,
+                            cache.as_ref(),
+                            crate::bomb_guard::BombGuardPolicy::for_repo(self)?,
+                        )?;
+                        let staged = cache_tree::staged_against_v2(
+                            &head.entries,
+                            v2,
+                            head.outside_shared(v2.len()),
+                        );
+                        (head.entries, staged)
+                    };
+                    if !staged.is_empty() && options.rename_threshold.is_some() {
+                        return Ok(None);
+                    }
+                    let mut tracked = Vec::new();
+                    if dirty_list.is_empty() && staged.is_empty() {
+                        crate::diff::verify_clean_status_metadata(self, &wt, &common)?;
+                    } else {
+                        // Reuse the verified v2 index and parallel stat pass for
+                        // small dirty/staged sets instead of re-reading/re-hashing
+                        // the index and re-statting clean entries.
+                        let absent = StatusVersion {
+                            mode: 0,
+                            id: ObjectId::null(hash),
+                        };
+                        let head_by_path: BTreeMap<&[u8], StatusVersion> = head_entries
+                            .iter()
+                            .filter(|e| e.stage == 0)
+                            .map(|e| (e.path.as_slice(), StatusVersion::from(e)))
+                            .collect();
+                        let mut unstaged_by_path: BTreeMap<Vec<u8>, (u8, u32)> = BTreeMap::new();
+                        if dirty_list.is_empty() {
+                            crate::diff::verify_clean_status_metadata(self, &wt, &common)?;
+                        } else {
+                            let ignorecase = self.config_bool("core.ignorecase")?.unwrap_or(false);
+                            let mut indexed_attrs = Vec::new();
+                            let mut checked_dirs = std::collections::HashSet::<&[u8]>::new();
+                            let mut attr_buf = Vec::new();
+                            let mut push_attr = |attr_path: &[u8]| {
+                                let mut pos = v2.lower_bound(attr_path);
+                                while pos < v2.len() && v2.path(pos) == attr_path {
+                                    if let Some(entry) = v2.entry(pos) {
+                                        indexed_attrs.push(entry);
+                                    }
+                                    pos += 1;
+                                }
+                            };
+                            push_attr(b".gitattributes");
+                            for &pos in &dirty_list {
+                                let path = v2.path(pos);
+                                for (idx, &byte) in path.iter().enumerate() {
+                                    if byte == b'/' && checked_dirs.insert(&path[..idx]) {
+                                        attr_buf.clear();
+                                        attr_buf.extend_from_slice(&path[..idx]);
+                                        attr_buf.extend_from_slice(b"/.gitattributes");
+                                        push_attr(&attr_buf);
+                                    }
+                                }
+                            }
+                            indexed_attrs.sort_unstable_by(|a, b| {
+                                (&a.path, a.stage).cmp(&(&b.path, b.stage))
+                            });
+                            let mut worktree = WorktreeRead::new_lazy_with_case(
+                                self,
+                                &wt,
+                                &common,
+                                ignorecase,
+                                indexed_attrs,
+                            )?;
+                            for pos in dirty_list {
+                                let Some(entry) = v2.entry_ref(pos) else {
+                                    return Ok(None);
+                                };
+                                if entry.stage != 0 {
+                                    return Ok(None);
+                                }
+                                if let Some((code, version)) = worktree.change_row(entry, None)? {
+                                    if options.rename_threshold.is_some() && code == b'A' {
+                                        return Ok(None);
+                                    }
+                                    unstaged_by_path.insert(
+                                        entry.path.to_vec(),
+                                        (code, version.as_ref().map_or(0, |v| v.mode)),
+                                    );
+                                }
+                            }
+                        }
+                        let mut pairs: BTreeMap<Vec<u8>, (u8, u8)> = BTreeMap::new();
+                        for (path, x) in staged {
+                            pairs.insert(path, (x, b' '));
+                        }
+                        for (path, &(y, _)) in &unstaged_by_path {
+                            let slot = pairs.entry(path.clone()).or_insert((b' ', b' '));
+                            slot.1 = y;
+                        }
+                        for (path, (x, y)) in pairs {
+                            let index_entry = v2.stage_zero(&path);
+                            let index_ver = index_entry
+                                .as_ref()
+                                .filter(|e| !e.intent_to_add)
+                                .map_or(absent, StatusVersion::from);
+                            let index_mode = index_entry.as_ref().map_or(0, |e| e.mode);
+                            let head_ver = if x == b' ' {
+                                index_entry.as_ref().map_or(absent, StatusVersion::from)
+                            } else {
+                                head_by_path.get(path.as_slice()).copied().unwrap_or(absent)
+                            };
+                            let worktree_mode =
+                                unstaged_by_path.get(&path).map_or(index_mode, |&(_, m)| m);
+                            tracked.push(TrackedStatus {
+                                head: head_ver,
+                                index: index_ver,
+                                worktree_mode,
+                                submodule: None,
+                                entry: StatusEntry {
+                                    path,
+                                    index: x,
+                                    worktree: y,
+                                },
+                                stages: None,
+                                rename: None,
+                            });
+                        }
+                    }
                     let branch = options
                         .branch
                         .then(|| self.status_branch(head_name, id, !options.no_ahead_behind))
                         .transpose()?;
                     Ok(Some(StatusReport {
                         branch,
-                        tracked: Vec::new(),
+                        tracked,
                         untracked: Vec::new(),
                         ignored: Vec::new(),
                     }))
