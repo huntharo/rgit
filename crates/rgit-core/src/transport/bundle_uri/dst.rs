@@ -588,7 +588,11 @@ impl Fixture {
         let temp = tempfile::tempdir()?;
         let scratch = Anchor::open(temp.path(), Root::Worktree)?;
         let options = Options::default();
-        let http = HttpAgent::new(&options, Scheme::Http);
+        let http = HttpAgent::new(
+            &options,
+            Scheme::Http,
+            crate::transport::HttpCongestionControl::Auto,
+        );
         let uris = (0..self.site.bodies.len())
             .map(|index| parse_url(&format!("{}/{index}", self.url), true))
             .collect::<std::result::Result<Vec<_>, _>>()?;

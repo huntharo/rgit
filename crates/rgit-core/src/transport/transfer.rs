@@ -802,7 +802,7 @@ fn fetch_with_heads(
     {
         return Err(Error::Protocol("bundle seeding requires complete history"));
     }
-    let mut haves = bundle_uri::seed(repo, &root, bundles, options, remote_name.as_deref())?;
+    let mut haves = bundle_uri::seed(repo, &root, bundles, options, remote_name.as_deref(), None)?;
     // An unfiltered peer can omit the entire closure of a have. A partial
     // clone cannot promise that closure, even for a readable local commit.
     if filter.is_none() && promisor::configured(&repo.inner) && matches!(peer, Peer::Network(..)) {
@@ -2291,6 +2291,20 @@ pub fn clone_with_mode(
         .collect::<Result<Vec<_>, _>>()?;
     let mut config_append = clone_config(&extra)?;
     let entries = settings.iter().map(|s| &s.entry).chain(&extra);
+    let clone_congestion = if options.http_congestion_control.is_none() {
+        extra
+            .iter()
+            .rev()
+            .find(|e| {
+                e.section.as_ref() == b"rgit"
+                    && e.subsection.is_none()
+                    && e.name == b"httpcongestioncontrol"
+            })
+            .map(super::HttpCongestionControl::parse_entry)
+            .transpose()?
+    } else {
+        None
+    };
     let fsck = IncomingFsck::resolve(entries.clone())?;
     let _fsync =
         crate::fsx::enter_fsync_policy(crate::fsx::FsyncPolicy::resolve_entries(entries.clone())?);
@@ -2364,7 +2378,8 @@ pub fn clone_with_mode(
         return Err(crate::Error::AlreadyExists(destination).into());
     }
 
-    let mut peer = Peer::open(&url, executable, options, None)?;
+    let mut peer =
+        Peer::open_with_congestion(&url, executable, options, None, clone_congestion.as_ref())?;
     let announced = match &peer {
         Peer::Local(source, cancel) => {
             super::local::list_with_peels(source, cancel, super::local::Peels::CloneHints)?
@@ -2646,7 +2661,14 @@ pub fn clone_with_mode(
     let borrows = !borrowed.is_empty();
     let reference_haves = install_references(&repo, borrowed)?;
     let root = preflight(&repo)?;
-    let mut haves = bundle_uri::seed(&repo, &root, bundles, options, Some(origin))?;
+    let mut haves = bundle_uri::seed(
+        &repo,
+        &root,
+        bundles,
+        options,
+        Some(origin),
+        clone_congestion.as_ref(),
+    )?;
     haves.extend(reference_haves);
     let mut refs = Vec::new();
     let mut optional_tags = Vec::new();
