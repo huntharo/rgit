@@ -64,6 +64,26 @@ impl PrettyArgs {
     pub(crate) fn fast_parse_color(&mut self, flag: &str) -> bool {
         self.color.fast_parse_flag(flag)
     }
+
+    pub(crate) fn has_explicit_format(&self) -> bool {
+        !self.format.format.is_empty()
+    }
+
+    pub(crate) fn encoding_arg(&self) -> Option<&str> {
+        self.format.encoding.as_deref()
+    }
+
+    pub(crate) fn no_abbrev_commit(&self) -> bool {
+        self.display.no_abbrev_commit
+    }
+
+    pub(crate) fn explicit_color(&self) -> &ColorArgs {
+        &self.color
+    }
+
+    pub(crate) fn no_mailmap(&self) -> bool {
+        self.display.no_mailmap
+    }
 }
 
 #[derive(Args, Default)]

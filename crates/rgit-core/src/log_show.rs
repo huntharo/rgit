@@ -640,6 +640,403 @@ impl Repository {
         })
     }
 
+    /// True when repository-local or worktree config contains `[include]` or
+    /// `[includeIf]` directives that require full `config_stack` expansion.
+    pub fn has_local_config_includes(&self) -> bool {
+        let has_inc = |cfg: &crate::store::config::Config| {
+            cfg.entries().iter().any(|entry| {
+                entry.section.eq_ignore_ascii_case(b"include")
+                    || entry.section.eq_ignore_ascii_case(b"includeif")
+            })
+        };
+        has_inc(self.inner.config())
+            || self.inner.worktree_config().is_some_and(has_inc)
+    }
+
+    /// True when the repository has a partial-clone promisor remote configured.
+    pub fn has_promisor_remote(&self) -> bool {
+        crate::transport::promisor::configured(&self.inner)
+    }
+
+    /// Look up the effective last-wins config entry across already-loaded
+    /// external settings (system/global/command) and this repository's local +
+    /// worktree config without re-reading any config files from disk.
+    ///
+    /// Callers must only use this when `overrides` are empty and neither
+    /// `external` nor this repository has conditional/local includes.
+    pub fn effective_config_entry(
+        &self,
+        external: &[crate::store::config_stack::Setting],
+        section: &[u8],
+        subsection: Option<&[u8]>,
+        name: &[u8],
+    ) -> Option<crate::store::config::Entry> {
+        use crate::store::config_stack::Scope;
+        let matches = |entry: &crate::store::config::Entry| {
+            entry.section.as_ref() == section
+                && entry.subsection.as_deref() == subsection
+                && entry.name.as_slice() == name
+        };
+        if let Some(found) = external
+            .iter()
+            .rev()
+            .find(|s| s.scope == Scope::Command && matches(&s.entry))
+        {
+            return Some(found.entry.clone());
+        }
+        if let Some(worktree) = self.inner.worktree_config()
+            && let Some(found) = worktree.entries().iter().rev().find(|e| matches(e))
+        {
+            return Some(found.clone());
+        }
+        if let Some(found) = self
+            .inner
+            .config()
+            .entries()
+            .iter()
+            .rev()
+            .find(|e| matches(e))
+        {
+            return Some(found.clone());
+        }
+        external
+            .iter()
+            .rev()
+            .find(|s| matches!(s.scope, Scope::System | Scope::Global) && matches(&s.entry))
+            .map(|s| s.entry.clone())
+    }
+
+    /// True if a worktree `.mailmap` entry exists as a symlink.
+    pub fn worktree_mailmap_is_symlink(&self) -> Result<bool, Error> {
+        Ok(self
+            .inner
+            .worktree_anchor()
+            .map(|root| root.lstat(b".mailmap"))
+            .transpose()?
+            .flatten()
+            .is_some_and(|meta| meta.kind == crate::fsx::Kind::Symlink))
+    }
+
+    /// Single-session streaming fast path for plain `log -n N --oneline`
+    /// (`1 <= N <= 256`, default committer-date order, no diffs, paths, filters,
+    /// decorations, notes, color, or graph).
+    ///
+    /// Opens ONE `ObjectDatabase` / `ReadSession` shared between commit reads,
+    /// `auto_abbrev`, and prefix disambiguation, avoiding a second `.idx` open,
+    /// commit-graph load, and intermediate `Vec<HistoryEntry>` allocations.
+    /// Returns `Ok(true)` when formatted into `out`, or `Ok(false)` (leaving
+    /// `out` untouched) when any edge case requires the general history path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_stream_oneline_log(
+        &self,
+        revisions: &[&BStr],
+        first_parent: bool,
+        limit: usize,
+        abbrev_override: Option<usize>,
+        no_abbrev_commit: bool,
+        encoding: Encoding,
+        effective_core_abbrev: Option<&[u8]>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
+        use std::cmp::Reverse;
+        use std::collections::{BinaryHeap, HashSet};
+        use std::ops::Range;
+
+        if limit == 0 {
+            return Ok(true);
+        }
+        if limit > 256 || revisions.len() > 1 {
+            return Ok(false);
+        }
+        let target_rev = match revisions {
+            [] => None,
+            [rev] => {
+                let bytes: &[u8] = rev.as_ref();
+                if bytes == b"HEAD" {
+                    None
+                } else if bytes.is_empty()
+                    || bytes.starts_with(b"^")
+                    || bytes.contains(&b'.')
+                    || bytes.contains(&b':')
+                {
+                    return Ok(false);
+                } else {
+                    Some(*rev)
+                }
+            }
+            _ => return Ok(false),
+        };
+
+        let limits = GraphLimits::default();
+        let common = self.common_anchor()?;
+        let mut overrides = self.parent_overrides(&common, limits)?;
+        let db = self.inner.object_database()?;
+        if db.has_replacements() {
+            return Ok(false);
+        }
+        let mut session = crate::store::odb::ReadSession::new(db);
+        let tip: ObjectId = match target_rev {
+            None => {
+                let refs = self.inner.head_view()?;
+                match self.resolve_commit_with_refs(BStr::new(b"HEAD"), &refs, &mut session) {
+                    Ok(oid) => oid.into(),
+                    Err(_) => return Ok(false),
+                }
+            }
+            Some(rev) => {
+                let refs = self.inner.lookup_view()?;
+                match self.resolve_commit_with_refs(rev, &refs, &mut session) {
+                    Ok(oid) => oid.into(),
+                    Err(_) => return Ok(false),
+                }
+            }
+        };
+
+        let hash = self.object_hash();
+        let hex_len = hash.byte_len() * 2;
+        let min_abbrev = if no_abbrev_commit {
+            hex_len
+        } else if let Some(n) = abbrev_override {
+            n.clamp(4, hex_len)
+        } else {
+            let configured = effective_core_abbrev
+                .map(std::borrow::Cow::Borrowed)
+                .or_else(|| self.config_cow("core.abbrev"));
+            let explicit = configured
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|value| match value {
+                    v if ["no", "false", "off"]
+                        .iter()
+                        .any(|word| v.eq_ignore_ascii_case(word)) =>
+                    {
+                        Some(hex_len)
+                    }
+                    number => crate::store::config_query::parse_integer(number.as_bytes())
+                        .ok()
+                        .and_then(|n| usize::try_from(n).ok()),
+                });
+            match explicit {
+                Some(n) => n.clamp(4, hex_len),
+                None => session.auto_abbrev()?.clamp(4, hex_len),
+            }
+        };
+
+        struct ParsedOneline {
+            data: Vec<u8>,
+            parents: Vec<ObjectId>,
+            time: i64,
+            encoding: Option<Range<usize>>,
+            message_start: usize,
+        }
+
+        let parse_commit = |data: Vec<u8>,
+                            id: ObjectId,
+                            overrides: &mut crate::graph::ParentOverrides|
+         -> Option<ParsedOneline> {
+            let mut parents = Vec::new();
+            let mut committer_time = None;
+            let mut encoding_range = None;
+            let mut saw_tree = false;
+            let mut pos = 0usize;
+            let mut message_start = None;
+            while pos < data.len() {
+                let end = data[pos..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(data.len(), |n| pos + n);
+                let line = &data[pos..end];
+                if line.is_empty() {
+                    message_start = Some((end + 1).min(data.len()));
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix(b"tree ") {
+                    if rest.len() != hex_len {
+                        return None;
+                    }
+                    saw_tree = true;
+                } else if let Some(rest) = line.strip_prefix(b"parent ") {
+                    if rest.len() != hex_len {
+                        return None;
+                    }
+                    let oid = crate::store::Oid::from_hex(rest).ok()?;
+                    parents.push(oid.into());
+                } else if let Some(rest) = line.strip_prefix(b"committer ") {
+                    let close = rest.iter().rposition(|&b| b == b'>')?;
+                    let after = rest[close + 1..].trim_ascii_start();
+                    let digits_end = after
+                        .iter()
+                        .position(u8::is_ascii_whitespace)
+                        .unwrap_or(after.len());
+                    let seconds = std::str::from_utf8(&after[..digits_end])
+                        .ok()?
+                        .parse::<i64>()
+                        .ok()?;
+                    committer_time = Some(seconds);
+                } else if line.starts_with(b"encoding ") {
+                    encoding_range = Some((pos + b"encoding ".len())..end);
+                }
+                if end == data.len() {
+                    break;
+                }
+                pos = end + 1;
+            }
+            if !saw_tree {
+                return None;
+            }
+            let message_start = message_start?;
+            let time = committer_time?;
+            let parents = overrides.take_parents(id, parents);
+            Some(ParsedOneline {
+                data,
+                parents,
+                time,
+                encoding: encoding_range,
+                message_start,
+            })
+        };
+
+        let start_len = out.len();
+        let mut nodes: HashMap<ObjectId, ParsedOneline, crate::store::odb::OdbKeyBuildHasher> =
+            HashMap::with_capacity_and_hasher(
+                limit.saturating_mul(2),
+                crate::store::odb::OdbKeyBuildHasher,
+            );
+        let mut queued: HashSet<ObjectId, crate::store::odb::OdbKeyBuildHasher> =
+            HashSet::with_capacity_and_hasher(
+                limit.saturating_mul(2),
+                crate::store::odb::OdbKeyBuildHasher,
+            );
+        let mut ready: BinaryHeap<(i64, Reverse<usize>, ObjectId)> =
+            BinaryHeap::with_capacity(limit.min(64) + 4);
+        let mut edges = 0usize;
+
+        let load_into = |id: ObjectId,
+                         session: &mut crate::store::odb::ReadSession<
+            crate::store::odb::ObjectDatabase,
+        >,
+                         overrides: &mut crate::graph::ParentOverrides,
+                         nodes: &mut HashMap<
+            ObjectId,
+            ParsedOneline,
+            crate::store::odb::OdbKeyBuildHasher,
+        >,
+                         edges: &mut usize|
+         -> Result<Option<i64>, Error> {
+            let Ok(obj) = session.read(id.oid()) else {
+                return Ok(None);
+            };
+            if obj.kind != crate::store::ObjectKind::Commit {
+                return Ok(None);
+            }
+            let Some(parsed) = parse_commit(obj.data, id, overrides) else {
+                return Ok(None);
+            };
+            *edges = edges.saturating_add(parsed.parents.len());
+            if nodes.len() >= limits.max_commits || *edges > limits.max_parent_links {
+                return Err(store_corrupt("History query limit exceeded"));
+            }
+            let time = parsed.time;
+            nodes.insert(id, parsed);
+            Ok(Some(time))
+        };
+
+        let Some(tip_time) = load_into(tip, &mut session, &mut overrides, &mut nodes, &mut edges)?
+        else {
+            return Ok(false);
+        };
+        queued.insert(tip);
+        ready.push((tip_time, Reverse(queued.len()), tip));
+
+        let mut loose = crate::store::odb::LoosePrefixes::default();
+        let mut hex_buf = [0u8; 64];
+        let mut emitted = 0usize;
+        out.reserve(limit.saturating_mul(80));
+
+        while emitted < limit
+            && let Some((_, _, id)) = ready.pop()
+        {
+            let Some(parsed) = nodes.remove(&id) else {
+                out.truncate(start_len);
+                return Ok(false);
+            };
+            emitted += 1;
+
+            if emitted < limit {
+                let follow_len = if first_parent {
+                    parsed.parents.len().min(1)
+                } else {
+                    parsed.parents.len()
+                };
+                for &parent in &parsed.parents[..follow_len] {
+                    if queued.insert(parent) {
+                        let Some(ptime) = load_into(
+                            parent,
+                            &mut session,
+                            &mut overrides,
+                            &mut nodes,
+                            &mut edges,
+                        )?
+                        else {
+                            out.truncate(start_len);
+                            return Ok(false);
+                        };
+                        ready.push((ptime, Reverse(queued.len()), parent));
+                    }
+                }
+            }
+
+            for (pair, &byte) in hex_buf
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(id.as_bytes())
+            {
+                *pair = rgit_kernel::oid::hex_byte(byte);
+            }
+            let chosen = if min_abbrev == hex_len {
+                hex_len
+            } else {
+                let mut len_ok = hex_len;
+                for len in min_abbrev..hex_len {
+                    match session.resolve_prefix_cached(&hex_buf[..len], &mut loose) {
+                        Ok(Some(found)) if found == id.oid() => {
+                            len_ok = len;
+                            break;
+                        }
+                        Ok(_)
+                        | Err(crate::store::Error::Malformed("ambiguous abbreviated object ID")) => {}
+                        Err(error) => {
+                            out.truncate(start_len);
+                            return Err(error.into());
+                        }
+                    }
+                }
+                len_ok
+            };
+            out.extend_from_slice(&hex_buf[..chosen]);
+            out.push(b' ');
+
+            let commit_enc = parsed.encoding.as_ref().map(|r| &parsed.data[r.clone()]);
+            let raw_msg = &parsed.data[parsed.message_start..];
+            let msg = if commit_enc.is_some() || encoding != Encoding::Utf8 {
+                encoding.convert(commit_enc, raw_msg)
+            } else {
+                std::borrow::Cow::Borrowed(raw_msg)
+            };
+            let mut first_line = true;
+            for line in subject_lines(&msg) {
+                if !first_line {
+                    out.push(b' ');
+                }
+                first_line = false;
+                out.extend_from_slice(line);
+            }
+            out.push(b'\n');
+        }
+        Ok(true)
+    }
+
     pub fn history_diff(
         &self,
         old: ObjectId,
