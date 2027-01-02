@@ -593,7 +593,8 @@ impl Fixture {
             .map(|index| parse_url(&format!("{}/{index}", self.url), true))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let count = Downloads {
-            agent: http.get(),
+            agent: &http,
+            version_entries: &[],
             scratch: &scratch,
             cancel,
             threshold: THRESHOLD,

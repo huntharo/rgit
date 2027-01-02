@@ -4,7 +4,9 @@
 mod boundary_policy_matrix_audit;
 mod bundle_uri;
 mod client;
+mod h2;
 pub use client::tls_initializations;
+pub use h2::{http1_alpn_fallbacks, http2_connections_opened, http2_streams_opened};
 mod credential;
 mod daemon;
 mod fetch_pack;

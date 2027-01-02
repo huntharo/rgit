@@ -186,6 +186,7 @@ mod t_matrix_batch2;
 mod t_matrix_batch3;
 mod transport_external_ssh;
 mod transport_http;
+mod transport_http2;
 mod transport_local;
 mod transport_p1_batch1;
 mod transport_p1_batch2;

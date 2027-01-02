@@ -20,7 +20,11 @@ use ureq::http::{
 use crate::{Repository, bundle::BundleHeader, fsx::Anchor, write::failpoint};
 
 use super::{
-    Cancellation, Error, Options, client::HttpAgent, local::Peer, promisor::Filter,
+    Cancellation, Error, Options,
+    client::{HttpAgent, resolve_http_version},
+    h2::HttpVersion,
+    local::Peer,
+    promisor::Filter,
     quarantine::PrivateDir,
 };
 
@@ -323,10 +327,23 @@ pub(super) fn seed(
         .bundle_max_bytes
         .map_or(MAX_DOWNLOAD, |limit| limit.get().min(MAX_DOWNLOAD));
     let http = HttpAgent::new(options, Scheme::Https);
+    let config = super::config_stack(Some(repo), options)?;
+    let version_entries: Vec<crate::store::config::Entry> = match &config {
+        Some(stack) => stack
+            .iter()
+            .filter(|s| super::client::is_http_version(&s.entry))
+            .map(|s| s.entry.clone())
+            .collect(),
+        None => super::configuration(repo)
+            .filter(|e| super::client::is_http_version(e))
+            .cloned()
+            .collect(),
+    };
     let db = repo.inner.local_object_database()?;
     let ready = |file: &mut File| prerequisites_present(&BundleHeader::read(file)?, &db);
     let count = Downloads {
-        agent: http.get(),
+        agent: &http,
+        version_entries: &version_entries,
         scratch: &scratch,
         cancel: &options.cancellation,
         threshold: RANGE_MIN,
@@ -523,6 +540,7 @@ type Ready<'a> = &'a (dyn Fn(&mut File) -> Result<bool, Error> + Sync);
 /// One private scratch file and the identity its range requests must match.
 struct Target {
     url: String,
+    version: HttpVersion,
     file: Mutex<File>,
     validator: OnceLock<Validator>,
 }
@@ -531,7 +549,8 @@ struct Target {
 /// private to this operation, so they need no durability barrier. Quarantine
 /// verifies and syncs the pack before it becomes visible.
 struct Downloads<'a> {
-    agent: &'a ureq::Agent,
+    agent: &'a HttpAgent,
+    version_entries: &'a [crate::store::config::Entry],
     scratch: &'a Anchor,
     cancel: &'a Cancellation,
     threshold: u64,
@@ -571,6 +590,7 @@ impl Downloads<'_> {
             .map(|(index, uri)| {
                 Ok(Target {
                     url: uri.to_string(),
+                    version: resolve_http_version(uri, self.version_entries.iter()),
                     file: Mutex::new(self.scratch.create_new(&scratch_name(index), 0o600)?),
                     validator: OnceLock::new(),
                 })
@@ -690,19 +710,26 @@ impl Workers<'_> {
 
     fn probe(&self, job: usize) -> Result<Outcome, Error> {
         let target = &self.targets[job];
-        let probe = self
-            .downloads
-            .agent
-            .head(&target.url)
-            .header(header::ACCEPT_ENCODING, "identity")
-            .call()?;
-        if probe.status().is_redirection() {
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        let probe = self.downloads.agent.send(
+            "HEAD",
+            &target.url,
+            &req_headers,
+            None,
+            target.version,
+            self.downloads.cancel,
+        )?;
+        if (300..400).contains(&probe.status) {
             return Err(Error::InvalidBundleUri);
         }
-        let headers = probe.headers();
+        let headers = &probe.headers;
         // An empty bundle is invalid. Some servers report zero for a body
         // they did not measure, so ask again with GET.
-        let len = length(headers).filter(|&len| probe.status() == 200 && len != 0);
+        let len = length(headers).filter(|&len| probe.status == 200 && len != 0);
         let ranges = identity(headers)
             && unique(headers, header::ACCEPT_RANGES)
                 .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"bytes"))
@@ -716,20 +743,28 @@ impl Workers<'_> {
             file.set_len(0)?;
             file.rewind()?;
         }
-        let response = self
-            .downloads
-            .agent
-            .get(&self.targets[task.job].url)
-            .header(header::ACCEPT_ENCODING, "identity")
-            .call()?;
-        if response.status().is_redirection() {
+        let target = &self.targets[task.job];
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        let response = self.downloads.agent.send(
+            "GET",
+            &target.url,
+            &req_headers,
+            None,
+            target.version,
+            self.downloads.cancel,
+        )?;
+        if (300..400).contains(&response.status) {
             return Err(Error::InvalidBundleUri);
         }
-        if response.status() != 200 {
-            return Err(Error::HttpStatus(response.status().as_u16()));
+        if response.status != 200 {
+            return Err(Error::HttpStatus(response.status));
         }
-        let exact = length(response.headers());
-        if !identity(response.headers())
+        let exact = length(&response.headers);
+        if !identity(&response.headers)
             || exact.is_some_and(|len| !self.shared().plan.resize(task.job, len))
         {
             return Err(Error::Protocol("unsupported bundle encoding or size"));
@@ -738,8 +773,7 @@ impl Workers<'_> {
             // Later bundles can start once this length is admitted.
             self.wake.notify_all();
         }
-        let body = response.into_body().into_reader();
-        let Some(len) = self.copy(task, body, 0, exact.unwrap_or(limit))? else {
+        let Some(len) = self.copy(task, response.body, 0, exact.unwrap_or(limit))? else {
             return Ok(Outcome::Abandoned);
         };
         if exact.is_some_and(|expected| expected != len) {
@@ -754,21 +788,32 @@ impl Workers<'_> {
         let Span { start, end, total } = span;
         let target = &self.targets[task.job];
         let validator = target.validator.get().ok_or(Error::BundleChanged)?;
-        let response = self
-            .downloads
-            .agent
-            .get(&target.url)
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::RANGE, format!("bytes={start}-{end}"))
-            .header(header::IF_RANGE, validator.value.clone())
-            .call()?;
-        if response.status().is_redirection() {
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        req_headers.insert(
+            header::RANGE,
+            HeaderValue::from_str(&format!("bytes={start}-{end}"))
+                .map_err(|_| Error::Protocol("invalid Range header"))?,
+        );
+        req_headers.insert(header::IF_RANGE, validator.value.clone());
+        let response = self.downloads.agent.send(
+            "GET",
+            &target.url,
+            &req_headers,
+            None,
+            target.version,
+            self.downloads.cancel,
+        )?;
+        if (300..400).contains(&response.status) {
             return Err(Error::InvalidBundleUri);
         }
-        if response.status() != 206 {
+        if response.status != 206 {
             return Ok(Outcome::Refused);
         }
-        let headers = response.headers();
+        let headers = &response.headers;
         let expected = format!("bytes {start}-{end}/{total}");
         let size = end + 1 - start;
         if !identity(headers)
@@ -779,8 +824,7 @@ impl Workers<'_> {
         {
             return Err(Error::BundleChanged);
         }
-        let body = response.into_body().into_reader();
-        match self.copy(task, body, start, size)? {
+        match self.copy(task, response.body, start, size)? {
             None => Ok(Outcome::Abandoned),
             Some(len) if len == size => Ok(Outcome::Part),
             Some(_) => Err(Error::BundleChanged),
