@@ -75,9 +75,20 @@ fn deep_winget_status_uno_and_uall_scale_linearly_without_intermediate_dir_opens
             io.dir_opens >= leaf_dirs && io.dir_opens <= leaf_dirs + 32,
             "leaf_dirs={leaf_dirs}: expected ~1 open per leaf dir, got {io:?}"
         );
+        // On Linux/Windows, `status -uno` issues one `lstat` per tracked file;
+        // on macOS, APFS `getattrlistbulk` preloads directory metadata in bulk
+        // without per-file `lstat`s.
+        #[cfg(not(target_os = "macos"))]
         assert!(
             io.lstats >= leaf_dirs * 3 && io.lstats <= leaf_dirs * 3 + 64,
             "leaf_dirs={leaf_dirs}: expected ~3 lstats per leaf dir, got {io:?}"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            io.dir_opens >= leaf_dirs
+                && io.dir_opens <= leaf_dirs * 4 + 64
+                && io.lstats <= leaf_dirs * 3 + 64,
+            "leaf_dirs={leaf_dirs}: expected linear APFS bulk dir opens and bounded lstats, got {io:?}"
         );
         uno_opens.push(io.dir_opens);
         uno_lstats.push(io.lstats);
@@ -122,9 +133,15 @@ fn deep_winget_status_uno_and_uall_scale_linearly_without_intermediate_dir_opens
         uno_opens[1] <= uno_opens[0] * 3 && uno_opens[2] <= uno_opens[1] * 3,
         "non-linear dir_opens scaling: {uno_opens:?}"
     );
+    #[cfg(not(target_os = "macos"))]
     assert!(
         uno_lstats[1] <= uno_lstats[0] * 3 && uno_lstats[2] <= uno_lstats[1] * 3,
         "non-linear lstats scaling: {uno_lstats:?}"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        uno_lstats[1] <= uno_lstats[0] * 3 + 32 && uno_lstats[2] <= uno_lstats[1] * 3 + 32,
+        "non-linear lstats scaling on macOS: {uno_lstats:?}"
     );
     if cfg!(target_os = "linux") && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
     {
