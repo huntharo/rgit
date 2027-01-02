@@ -193,6 +193,19 @@ def render_omarchy_package_json(config: dict, *, repo: str) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
+def render_homebrew_license(license_expr: str) -> str:
+    """Render SPDX expression using Homebrew's Ruby license DSL."""
+    if " OR " in license_expr:
+        parts = [part.strip() for part in license_expr.split(" OR ") if part.strip()]
+        quoted = ", ".join(json.dumps(part) for part in parts)
+        return f"any_of: [{quoted}]"
+    if " AND " in license_expr:
+        parts = [part.strip() for part in license_expr.split(" AND ") if part.strip()]
+        quoted = ", ".join(json.dumps(part) for part in parts)
+        return f"all_of: [{quoted}]"
+    return json.dumps(license_expr.strip())
+
+
 def render_homebrew_formula(
     config: dict,
     *,
@@ -205,6 +218,7 @@ def render_homebrew_formula(
     binary = config["binary_name"]
     formula_class = config["homebrew"]["formula_class"]
     dl = f"https://github.com/{repo}/releases/download/{tag}"
+    license_dsl = render_homebrew_license(config["license"])
 
     mac_arm = f"{pkg}-{version}-aarch64-apple-darwin.tar.gz"
     mac_x64 = f"{pkg}-{version}-x86_64-apple-darwin.tar.gz"
@@ -219,7 +233,7 @@ def render_homebrew_formula(
   desc "{config["summary"]}"
   homepage "{config["homepage"]}"
   version "{version}"
-  license "{config["license"]}"
+  license {license_dsl}
 
   on_macos do
     on_arm do

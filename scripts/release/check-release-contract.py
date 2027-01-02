@@ -48,6 +48,7 @@ def check_workspace(root: Path = ROOT) -> None:
     win_wf_path = root / ".github/workflows/windows-signing.yml"
     mac_sign_script_path = root / "scripts/release/sign-and-notarize-macos.sh"
     op_upload_script_path = root / "scripts/release/upload-csc-link-from-1password.sh"
+    pkg_linux_script_path = root / "scripts/release/package-linux.py"
     win_prepare_script_path = root / "scripts/release/prepare-trusted-signing.ps1"
     win_verify_script_path = root / "scripts/release/verify-trusted-signing-tools.ps1"
     win_sign_script_path = root / "scripts/release/sign-windows-binaries.ps1"
@@ -87,15 +88,18 @@ def check_workspace(root: Path = ROOT) -> None:
     win_wf = win_wf_path.read_text(encoding="utf-8")
     mac_sign_script = mac_sign_script_path.read_text(encoding="utf-8")
     op_upload_script = op_upload_script_path.read_text(encoding="utf-8")
+    pkg_linux_script = pkg_linux_script_path.read_text(encoding="utf-8")
     win_prepare_script = win_prepare_script_path.read_text(encoding="utf-8")
     win_verify_script = win_verify_script_path.read_text(encoding="utf-8")
     win_sign_script = win_sign_script_path.read_text(encoding="utf-8")
 
-    # 1. Release workflow: no-secret build jobs
+    # 1. Release workflow: no-secret build jobs and tag vs Cargo version guard
     for no_secret_job in ("policy", "build-linux", "build-macos", "build-windows", "verification"):
         section = extract_job(release_wf, no_secret_job)
         if "environment:" in section or "secrets." in section:
             fail(f"release.yml job {no_secret_job!r} must not access environments or secrets")
+    policy_job = extract_job(release_wf, "policy")
+    require(policy_job, 'if [[ "$version" != "$base_version" ]]; then', "release.yml policy")
 
     # 2. Release workflow: Linux multi-format packaging + container install checks
     build_linux = extract_job(release_wf, "build-linux")
@@ -151,6 +155,8 @@ def check_workspace(root: Path = ROOT) -> None:
     for fragment in (
         "set +x",
         "shasum -a 256 --check",
+        "existing_keychains=()",
+        'security list-keychains -d user -s "${existing_keychains[@]}"',
         "--options runtime",
         "--timestamp",
         "codesign --verify --all-architectures --strict",
@@ -169,9 +175,17 @@ def check_workspace(root: Path = ROOT) -> None:
         "APPLE_API_KEY_BASE64",
         "APPLE_API_KEY_ID",
         "APPLE_API_ISSUER",
-        "environments/${environment}",
+        'expected_p8="AuthKey_${apple_api_key_id}.p8"',
+        "protection_rules",
+        "deployment_branch_policy",
     ):
         require(op_upload_script, fragment, "upload-csc-link-from-1password.sh")
+    if "--method PUT" in op_upload_script:
+        fail("upload-csc-link-from-1password.sh must not auto-create unprotected environments via PUT")
+
+    # 7b. Linux packager uses pinned nFPM by default (never silently falling back to PATH)
+    if 'shutil.which("nfpm")' in pkg_linux_script:
+        fail("package-linux.py must not silently fall back to an unpinned nfpm on PATH")
 
     # 8. Separate Windows signing workflow invariants
     win_prepare = extract_job(win_wf, "windows-prepare")

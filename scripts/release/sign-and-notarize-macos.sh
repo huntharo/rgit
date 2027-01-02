@@ -60,8 +60,24 @@ keychain="${workdir}/release-signing.keychain-db"
 certificate="${workdir}/developer-id.p12"
 api_key="${workdir}/AuthKey_${APPLE_API_KEY_ID}.p8"
 keychain_password="$(openssl rand -hex 32)"
+existing_keychains=()
+keychain_list_modified=false
+
+while IFS= read -r kc_line; do
+  kc_trimmed="$(printf '%s' "$kc_line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+  if [[ -n "$kc_trimmed" ]]; then
+    existing_keychains+=("$kc_trimmed")
+  fi
+done < <(security list-keychains -d user)
 
 cleanup() {
+  if [[ "$keychain_list_modified" == true ]]; then
+    if [[ ${#existing_keychains[@]} -gt 0 ]]; then
+      security list-keychains -d user -s "${existing_keychains[@]}" >/dev/null 2>&1 || true
+    else
+      security list-keychains -d user -s >/dev/null 2>&1 || true
+    fi
+  fi
   security delete-keychain "$keychain" >/dev/null 2>&1 || true
   rm -rf "$workdir"
 }
@@ -92,7 +108,8 @@ chmod 600 "$certificate"
 security create-keychain -p "$keychain_password" "$keychain"
 security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
-security list-keychains -d user -s "$keychain"
+security list-keychains -d user -s "$keychain" "${existing_keychains[@]}"
+keychain_list_modified=true
 security import "$certificate" \
   -k "$keychain" \
   -P "$CSC_KEY_PASSWORD" \

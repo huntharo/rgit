@@ -31,6 +31,7 @@ jobs:
       id-token: none
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      cargo_version: ${{ steps.meta.outputs.cargo_version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
       package_name: ${{ steps.meta.outputs.package_name }}
       binary_name: ${{ steps.meta.outputs.binary_name }}
@@ -62,12 +63,17 @@ jobs:
           apple_team_id="$(jq -r '.apple.team_id' packaging/release-config.json)"
           apple_identity="$(jq -r '.apple.identity' packaging/release-config.json)"
 
+          base_version="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
+
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             release_tag="$GITHUB_REF_NAME"
             version="${release_tag#v}"
+            if [[ "$version" != "$base_version" ]]; then
+              echo "::error::Release tag ${release_tag} (${version}) disagrees with Cargo.toml workspace.package.version (${base_version})." >&2
+              exit 1
+            fi
             sign_macos="true"
           else
-            base_version="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
             version="${base_version}-dev.${GITHUB_RUN_NUMBER}"
             release_tag="v${version}"
             if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_SIGN_MACOS" == "true" ]]; then
@@ -86,6 +92,7 @@ jobs:
 
           {
             echo "version=$version"
+            echo "cargo_version=$base_version"
             echo "release_tag=$release_tag"
             echo "package_name=$pkg_name"
             echo "binary_name=$bin_name"
@@ -115,6 +122,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.policy.outputs.version }}
+      CARGO_VERSION: ${{ needs.policy.outputs.cargo_version }}
       PACKAGE_NAME: ${{ needs.policy.outputs.package_name }}
       BINARY_NAME: ${{ needs.policy.outputs.binary_name }}
     steps:
@@ -135,7 +143,9 @@ jobs:
           rustup target add "$TARGET"
           cargo build --release --locked -p rgit-cli --target "$TARGET"
           executable="target/$TARGET/release/$BINARY_NAME"
-          "$executable" --version
+          reported_version="$("$executable" --version)"
+          echo "$reported_version"
+          grep -Fq "$CARGO_VERSION" <<<"$reported_version"
       - name: Package .tar.gz, .deb, .rpm, and .pkg.tar.zst
         shell: bash
         run: |
@@ -231,6 +241,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       EXPECTED_ARCH: ${{ matrix.expected_arch }}
       VERSION: ${{ needs.policy.outputs.version }}
+      CARGO_VERSION: ${{ needs.policy.outputs.cargo_version }}
       PACKAGE_NAME: ${{ needs.policy.outputs.package_name }}
       BINARY_NAME: ${{ needs.policy.outputs.binary_name }}
     steps:
@@ -251,7 +262,9 @@ jobs:
           rustup target add "$TARGET"
           cargo build --release --locked -p rgit-cli --target "$TARGET"
           executable="target/$TARGET/release/$BINARY_NAME"
-          "$executable" --version
+          reported_version="$("$executable" --version)"
+          echo "$reported_version"
+          grep -Fq "$CARGO_VERSION" <<<"$reported_version"
           test "$(lipo -archs "$executable")" = "$EXPECTED_ARCH"
       - name: Archive macOS signing input
         shell: bash
@@ -344,6 +357,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.policy.outputs.version }}
+      CARGO_VERSION: ${{ needs.policy.outputs.cargo_version }}
       PACKAGE_NAME: ${{ needs.policy.outputs.package_name }}
       BINARY_NAME: ${{ needs.policy.outputs.binary_name }}
     steps:
@@ -363,7 +377,9 @@ jobs:
           set -euo pipefail
           rustup target add "$TARGET"
           cargo build --release --locked -p rgit-cli --target "$TARGET"
-          "target/$TARGET/release/${BINARY_NAME}.exe" --version
+          reported_version="$("target/$TARGET/release/${BINARY_NAME}.exe" --version)"
+          echo "$reported_version"
+          grep -Fq "$CARGO_VERSION" <<<"$reported_version"
       - name: Archive portable Windows zip (WinGet layout)
         shell: pwsh
         run: |

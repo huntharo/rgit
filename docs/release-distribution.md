@@ -15,14 +15,20 @@ checksums live in one file:
 macOS signing and notarization run exclusively inside the protected GitHub
 Actions `apple-signing` environment (never inside build jobs).
 
-Upload all five secrets from 1Password (`PwrDrvr LLC` vault,
+First, create the `apple-signing` environment in **GitHub Settings →
+Environments** with protection rules enabled (for example, required reviewers
+and/or a deployment branch/tag policy restricting deployments to release tags
+and trusted branches). The upload script verifies that the environment exists
+and is protected before writing any secret.
+
+Then upload all five secrets from 1Password (`PwrDrvr LLC` vault,
 `Apple Signing - PwrDrvr` item) to GitHub:
 
 ```bash
 # 1. List configured 1Password accounts and pick the USER ID for the PwrDrvr vault:
 scripts/release/upload-csc-link-from-1password.sh --list-accounts
 
-# 2. Create/ensure the `apple-signing` GitHub environment and upload all 5 secrets:
+# 2. Verify protections on `apple-signing` and upload all 5 secrets:
 OP_ACCOUNT=<USER_ID> scripts/release/upload-csc-link-from-1password.sh
 ```
 

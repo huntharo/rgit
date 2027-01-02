@@ -111,7 +111,7 @@ def render_nfpm_config(
             f"vendor: {yaml_quote(vendor)}",
             f"homepage: {yaml_quote(homepage)}",
             f"license: {yaml_quote(license_expr)}",
-            f"description: {yaml_quote(summary + chr(10) + description)}",
+            f"description: {yaml_quote(description)}",
             "contents:",
             f"  - src: {yaml_quote(str(binary_path.resolve()))}",
             f"    dst: {yaml_quote(f'/usr/bin/{binary}')}",
@@ -143,13 +143,16 @@ def render_nfpm_config(
             "      mode: 0644",
             '      owner: "root"',
             '      group: "root"',
+            "rpm:",
+            f"  summary: {yaml_quote(summary)}",
+            '  group: "Development/Tools"',
+            "archlinux:",
+            f"  packager: {yaml_quote(maintainer)}",
             "overrides:",
             "  deb:",
             "    depends:",
             "      - libc6 (>= 2.35)",
             "  rpm:",
-            f"    summary: {yaml_quote(summary)}",
-            '    group: "Development/Tools"',
             "    depends:",
             "      - glibc",
             "  archlinux:",
@@ -168,6 +171,31 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def extract_verified_nfpm_from_tarball(
+    tarball_path: Path, expected_tarball_sha256: str, nfpm_bin: Path
+) -> Path:
+    actual_sha256 = sha256_file(tarball_path)
+    if actual_sha256 != expected_tarball_sha256:
+        raise RuntimeError(
+            f"nFPM SHA-256 mismatch for {tarball_path.name}: expected {expected_tarball_sha256}, got {actual_sha256}"
+        )
+    with tarfile.open(tarball_path, "r:gz") as archive:
+        member = archive.getmember("nfpm")
+        extracted = archive.extractfile(member)
+        if extracted is None:
+            raise RuntimeError(f"{tarball_path.name} does not contain an executable nfpm entry")
+        expected_bytes = extracted.read()
+    expected_bin_sha256 = hashlib.sha256(expected_bytes).hexdigest()
+    if nfpm_bin.is_file() and sha256_file(nfpm_bin) == expected_bin_sha256:
+        return nfpm_bin
+    nfpm_bin.parent.mkdir(parents=True, exist_ok=True)
+    tmp_bin = nfpm_bin.with_suffix(".tmp")
+    tmp_bin.write_bytes(expected_bytes)
+    tmp_bin.chmod(0o755)
+    tmp_bin.replace(nfpm_bin)
+    return nfpm_bin
+
+
 def ensure_pinned_nfpm(config: dict, cache_dir: Path) -> Path:
     """Download and SHA-256 verify the pinned Linux nFPM release binary."""
     if platform.system() != "Linux":
@@ -184,31 +212,25 @@ def ensure_pinned_nfpm(config: dict, cache_dir: Path) -> Path:
     expected_sha256 = nfpm_cfg["sha256"][config_arch_key].lower()
 
     install_dir = cache_dir / f"nfpm-{version}-{release_arch}"
-    nfpm_bin = install_dir / "nfpm"
-    marker = install_dir / ".verified-sha256"
-    if nfpm_bin.is_file() and marker.is_file() and marker.read_text(encoding="utf-8").strip() == expected_sha256:
-        return nfpm_bin
-
     tarball_name = f"nfpm_{version}_Linux_{release_arch}.tar.gz"
+    cached_tarball = install_dir / tarball_name
+    nfpm_bin = install_dir / "nfpm"
+
+    if cached_tarball.is_file():
+        return extract_verified_nfpm_from_tarball(cached_tarball, expected_sha256, nfpm_bin)
+
     url = f"https://github.com/goreleaser/nfpm/releases/download/v{version}/{tarball_name}"
     install_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nfpm-dl-") as tmp:
-        tarball_path = Path(tmp) / tarball_name
-        urllib.request.urlretrieve(url, tarball_path)
-        actual_sha256 = sha256_file(tarball_path)
+        downloaded = Path(tmp) / tarball_name
+        urllib.request.urlretrieve(url, downloaded)
+        actual_sha256 = sha256_file(downloaded)
         if actual_sha256 != expected_sha256:
             raise RuntimeError(
                 f"nFPM SHA-256 mismatch for {tarball_name}: expected {expected_sha256}, got {actual_sha256}"
             )
-        with tarfile.open(tarball_path, "r:gz") as archive:
-            member = archive.getmember("nfpm")
-            extracted = archive.extractfile(member)
-            if extracted is None:
-                raise RuntimeError(f"{tarball_name} does not contain an executable nfpm entry")
-            nfpm_bin.write_bytes(extracted.read())
-    nfpm_bin.chmod(0o755)
-    marker.write_text(expected_sha256 + "\n", encoding="utf-8")
-    return nfpm_bin
+        shutil.copy2(downloaded, cached_tarball)
+    return extract_verified_nfpm_from_tarball(cached_tarball, expected_sha256, nfpm_bin)
 
 
 def build_tarball(
@@ -366,13 +388,7 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     if not args.skip_nfpm:
-        nfpm_bin = args.nfpm_bin
-        if nfpm_bin is None:
-            resolved = shutil.which("nfpm")
-            if resolved:
-                nfpm_bin = Path(resolved)
-            else:
-                nfpm_bin = ensure_pinned_nfpm(config, args.nfpm_cache_dir)
+        nfpm_bin = args.nfpm_bin if args.nfpm_bin is not None else ensure_pinned_nfpm(config, args.nfpm_cache_dir)
         outputs.extend(
             build_native_packages(
                 config,

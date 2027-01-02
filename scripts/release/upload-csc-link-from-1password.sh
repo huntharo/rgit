@@ -160,25 +160,6 @@ if ! jq -e --arg name "$p12_attachment_name" '.files[]? | select(.name == $name)
   exit 1
 fi
 
-if [[ -z "$p8_attachment_name" ]]; then
-  p8_attachment_name="$(
-    jq -r 'first(.files[]?.name | select(test("^AuthKey_[A-Za-z0-9]+\\.p8$"))) // empty' <<<"$item_json"
-  )"
-fi
-if [[ -z "$p8_attachment_name" ]]; then
-  echo "Could not find an AuthKey_*.p8 attachment on item '$item_title'." >&2
-  echo "Set OP_P8_ATTACHMENT_NAME if the attachment has a different name." >&2
-  exit 1
-fi
-if ! jq -e --arg name "$p8_attachment_name" '.files[]? | select(.name == $name)' <<<"$item_json" >/dev/null; then
-  echo "Could not find attachment '$p8_attachment_name' on item '$item_title'." >&2
-  exit 1
-fi
-
-# Ensure the target GitHub Actions environment exists before setting secrets.
-gh api --method PUT "repos/${repo}/environments/${environment}" >/dev/null
-echo "Ensured GitHub environment '${environment}' exists on ${repo}."
-
 tmpdir="$(mktemp -d)"
 cleanup() {
   rm -rf "$tmpdir"
@@ -198,6 +179,48 @@ read_field() {
   fi
   printf "%s" "$value"
 }
+
+if ! csc_key_password="$(read_field CSC_KEY_PASSWORD)"; then
+  exit 1
+fi
+if ! apple_api_key_id="$(read_field APPLE_API_KEY_ID)"; then
+  exit 1
+fi
+if ! apple_api_issuer="$(read_field APPLE_API_ISSUER)"; then
+  exit 1
+fi
+
+if [[ -z "$p8_attachment_name" ]]; then
+  expected_p8="AuthKey_${apple_api_key_id}.p8"
+  if jq -e --arg name "$expected_p8" '.files[]? | select(.name == $name)' <<<"$item_json" >/dev/null; then
+    p8_attachment_name="$expected_p8"
+  else
+    matching_p8s="$(jq -r '[.files[]?.name | select(test("^AuthKey_[A-Za-z0-9]+\\.p8$"))] | join(", ")' <<<"$item_json")"
+    echo "Could not find attachment '${expected_p8}' matching APPLE_API_KEY_ID='${apple_api_key_id}' on item '${item_title}'." >&2
+    if [[ -n "$matching_p8s" ]]; then
+      echo "Found AuthKey attachment(s): ${matching_p8s}" >&2
+    fi
+    echo "Verify APPLE_API_KEY_ID or set OP_P8_ATTACHMENT_NAME explicitly." >&2
+    exit 1
+  fi
+fi
+if ! jq -e --arg name "$p8_attachment_name" '.files[]? | select(.name == $name)' <<<"$item_json" >/dev/null; then
+  echo "Could not find attachment '$p8_attachment_name' on item '$item_title'." >&2
+  exit 1
+fi
+
+# Require the target GitHub Actions environment to exist AND carry protection
+# rules or a deployment branch/tag policy before uploading signing secrets.
+if ! env_json="$(gh api "repos/${repo}/environments/${environment}" 2>/dev/null)"; then
+  echo "GitHub environment '${environment}' does not exist on ${repo}." >&2
+  echo "Create it in GitHub Settings -> Environments with protection rules (required reviewers and/or tag/branch deployment policy) first." >&2
+  exit 1
+fi
+if ! jq -e '((.protection_rules // []) | length > 0) or (.deployment_branch_policy != null)' <<<"$env_json" >/dev/null; then
+  echo "Refusing to upload signing secrets to unprotected GitHub environment '${environment}' on ${repo}." >&2
+  echo "Configure protection rules (required reviewers and/or deployment branch/tag policy) in GitHub Settings -> Environments first." >&2
+  exit 1
+fi
 
 set_secret_from_value() {
   local secret_name="$1"
@@ -222,16 +245,6 @@ set_secret_from_attachment_base64() {
   base64 < "$output_path" | tr -d '\n' | gh secret set "$secret_name" --repo "$repo" --env "$environment"
   echo "Uploaded $secret_name from $attachment_name to $repo environment '$environment'."
 }
-
-if ! csc_key_password="$(read_field CSC_KEY_PASSWORD)"; then
-  exit 1
-fi
-if ! apple_api_key_id="$(read_field APPLE_API_KEY_ID)"; then
-  exit 1
-fi
-if ! apple_api_issuer="$(read_field APPLE_API_ISSUER)"; then
-  exit 1
-fi
 
 set_secret_from_attachment_base64 CSC_LINK "$p12_attachment_name"
 set_secret_from_value CSC_KEY_PASSWORD "$csc_key_password"
