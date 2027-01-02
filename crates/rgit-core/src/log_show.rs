@@ -1005,9 +1005,6 @@ impl Repository {
             return Ok(false);
         }
         let mut session = crate::store::odb::ReadSession::new(db);
-        if limit >= 16 {
-            session.expect_long_walk();
-        }
         let tip: ObjectId = match target_rev {
             None => {
                 let refs = self.inner.head_view()?;
