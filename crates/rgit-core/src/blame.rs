@@ -3111,7 +3111,7 @@ impl Repository {
         #[cfg(unix)]
         let mut batch_ready = 32usize;
         #[cfg(unix)]
-        let mut batch = 512usize;
+        let mut batch = 128usize;
         #[cfg(unix)]
         let mut unindexed_batch = 256usize;
         let mut byte_count = 0usize;
