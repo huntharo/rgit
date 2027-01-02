@@ -382,6 +382,13 @@ impl Read for H2BodyReader {
             return Ok(0);
         }
         loop {
+            if self.cancel.is_cancelled() {
+                self.cancel_stream();
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "HTTP/2 stream cancelled",
+                ));
+            }
             if self.pos < self.current.len() {
                 let avail = self.current.len() - self.pos;
                 let take = avail.min(out.len());
@@ -403,13 +410,6 @@ impl Read for H2BodyReader {
                 return Ok(take);
             }
 
-            if self.cancel.is_cancelled() {
-                self.cancel_stream();
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "HTTP/2 stream cancelled",
-                ));
-            }
             let now = Instant::now();
             if now >= self.deadline {
                 self.cancel_stream();
@@ -444,7 +444,7 @@ impl Read for H2BodyReader {
                     drop(st);
                     self.cancel_stream();
                     return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
+                        io::ErrorKind::ConnectionAborted,
                         "HTTP/2 stream cancelled",
                     ));
                 }
@@ -491,7 +491,7 @@ impl Drop for H2BodyReader {
 fn h2_err_to_io(err: H2Error) -> io::Error {
     match err {
         H2Error::Io(io_err) => io_err,
-        H2Error::Cancelled => io::Error::new(io::ErrorKind::Interrupted, "HTTP/2 cancelled"),
+        H2Error::Cancelled => io::Error::new(io::ErrorKind::ConnectionAborted, "HTTP/2 cancelled"),
         H2Error::Protocol(msg) | H2Error::Retryable(msg) => {
             io::Error::new(io::ErrorKind::InvalidData, msg)
         }
