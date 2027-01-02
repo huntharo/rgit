@@ -901,9 +901,10 @@ fn open_pack_dir_sources(
     Ok(())
 }
 
-fn scan_sorted_with_limit(
+fn scan_sorted_with_limits(
     db: &ObjectDatabase,
     open_limit: usize,
+    mut budget: u64,
     visit: &mut impl FnMut(&[u8]) -> Result<(), crate::Error>,
 ) -> Result<usize, crate::Error> {
     let hash = db.kind;
@@ -912,7 +913,6 @@ fn scan_sorted_with_limit(
     let mut loose = Vec::new();
     let mut sources = Vec::new();
     let mut open_queue = VecDeque::new();
-    let mut budget = pack::MAX_POSITIONAL_INDEX_BYTES;
     let mut max_open = 0usize;
 
     for store in std::iter::once(db).chain(db.alternates.iter().map(Arc::as_ref)) {
@@ -994,7 +994,12 @@ fn scan_sorted(
     db: &ObjectDatabase,
     visit: &mut impl FnMut(&[u8]) -> Result<(), crate::Error>,
 ) -> Result<(), crate::Error> {
-    let _ = scan_sorted_with_limit(db, open_pack_budget(), visit)?;
+    let _ = scan_sorted_with_limits(
+        db,
+        open_pack_budget(),
+        pack::MAX_POSITIONAL_INDEX_BYTES,
+        visit,
+    )?;
     Ok(())
 }
 
@@ -1292,47 +1297,81 @@ mod tests {
         let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
         let db = ObjectDatabase::open(&anchor, HashKind::Sha1)?;
         let mut got = Vec::new();
-        let max_open = scan_sorted_with_limit(&db, 4, &mut |block| {
-            for chunk in block.as_chunks::<20>().0 {
-                got.push(Oid::from_bytes(HashKind::Sha1, chunk).map_err(Error::from)?);
-            }
-            Ok(())
-        })?;
+        let max_open =
+            scan_sorted_with_limits(&db, 4, pack::MAX_POSITIONAL_INDEX_BYTES, &mut |block| {
+                for chunk in block.as_chunks::<20>().0 {
+                    got.push(Oid::from_bytes(HashKind::Sha1, chunk).map_err(Error::from)?);
+                }
+                Ok(())
+            })?;
         assert!(max_open <= 4, "max_open={max_open} exceeded limit 4");
         let expected_vec: Vec<Oid> = expected.into_iter().collect();
         assert_eq!(got, expected_vec);
 
-        // 2. Cumulative 32 GiB streaming budget rejects two 18 GiB sparse SHA-256 indexes.
-        let big_dir = tempfile::tempdir()?;
-        let big_pack = big_dir.path().join("objects/pack");
-        std::fs::create_dir_all(&big_pack)?;
-        let width = HashKind::Sha256.byte_len();
-        let count = 450_000_000u64; // 450M * (32+8) = ~18 GiB each (< 32 GiB single, > 32 GiB pair!)
-        let size = 8 + pack::FANOUT_SIZE as u64 + count * (width as u64 + 8) + 2 * width as u64;
-        assert!(size <= pack::MAX_POSITIONAL_INDEX_BYTES);
-        assert!(size * 2 > pack::MAX_POSITIONAL_INDEX_BYTES);
-        for tag in ["00", "11"] {
-            let name = format!("pack-{}.idx", tag.repeat(width));
-            let mut file = File::create(big_pack.join(&name))?;
-            file.write_all(b"\xfftOc\0\0\0\x02")?;
-            file.write_all(&[0; pack::FANOUT_SIZE - 4])?;
-            file.write_all(&(count as u32).to_be_bytes())?;
-            // Populate the first streaming chunk with strictly increasing OIDs
-            // so index #1 opens cleanly and index #2 triggers the cumulative budget cap.
-            let mut chunk = vec![0u8; STREAM_OIDS_PER_CHUNK * width];
-            for (i, slot) in chunk.chunks_exact_mut(width).enumerate() {
-                slot[width - 8..].copy_from_slice(&(i as u64 + 1).to_be_bytes());
-            }
-            file.write_all(&chunk)?;
-            file.set_len(size)?;
-        }
-        let big_anchor = Anchor::open(big_dir.path(), crate::fsx::Root::CommonDir)?;
-        let big_db = ObjectDatabase::open(&big_anchor, HashKind::Sha256)?;
-        let res = scan_sorted(&big_db, &mut |_| Ok(()));
+        // 2a. Cumulative streaming budget rejects a pair of real indexes whose
+        //     individual sizes fit under the budget but whose sum exceeds it
+        //     (runs on all platforms without requiring sparse 36 GiB NTFS files).
+        let cap_dir = tempfile::tempdir()?;
+        let cap_pack = cap_dir.path().join("objects/pack");
+        std::fs::create_dir_all(&cap_pack)?;
+        let (idx_a, _) = write_test_idx(
+            &cap_pack,
+            HashKind::Sha1,
+            &[b"budget-a1".to_vec(), b"budget-a2".to_vec()],
+        )?;
+        let (idx_b, _) = write_test_idx(
+            &cap_pack,
+            HashKind::Sha1,
+            &[b"budget-b1".to_vec(), b"budget-b2".to_vec()],
+        )?;
+        let len_a = std::fs::metadata(cap_pack.join(std::str::from_utf8(&idx_a)?))?.len();
+        let len_b = std::fs::metadata(cap_pack.join(std::str::from_utf8(&idx_b)?))?.len();
+        let tight_budget = len_a.max(len_b) + len_a.min(len_b) / 2;
+        assert!(len_a <= tight_budget && len_b <= tight_budget);
+        assert!(len_a + len_b > tight_budget);
+        let cap_anchor = Anchor::open(cap_dir.path(), crate::fsx::Root::CommonDir)?;
+        let cap_db = ObjectDatabase::open(&cap_anchor, HashKind::Sha1)?;
+        let cap_res = scan_sorted_with_limits(&cap_db, 4, tight_budget, &mut |_| Ok(()));
         assert!(
-            matches!(res, Err(crate::Error::Store(ref e)) if matches!(**e, Error::Limit("repository file size"))),
-            "expected cumulative streaming budget refusal, got {res:?}"
+            matches!(cap_res, Err(crate::Error::Store(ref e)) if matches!(**e, Error::Limit("repository file size"))),
+            "expected cumulative streaming budget refusal, got {cap_res:?}"
         );
+
+        // 2b. On Unix (zero-block sparse files), also verify the literal 32 GiB
+        //     default `scan_sorted` ceiling rejects two 18 GiB SHA-256 indexes.
+        #[cfg(unix)]
+        {
+            let big_dir = tempfile::tempdir()?;
+            let big_pack = big_dir.path().join("objects/pack");
+            std::fs::create_dir_all(&big_pack)?;
+            let width = HashKind::Sha256.byte_len();
+            let count = 450_000_000u64; // 450M * (32+8) = ~18 GiB each (< 32 GiB single, > 32 GiB pair!)
+            let size = 8 + pack::FANOUT_SIZE as u64 + count * (width as u64 + 8) + 2 * width as u64;
+            assert!(size <= pack::MAX_POSITIONAL_INDEX_BYTES);
+            assert!(size * 2 > pack::MAX_POSITIONAL_INDEX_BYTES);
+            for tag in ["00", "11"] {
+                let name = format!("pack-{}.idx", tag.repeat(width));
+                let mut file = File::create(big_pack.join(&name))?;
+                file.write_all(b"\xfftOc\0\0\0\x02")?;
+                file.write_all(&[0; pack::FANOUT_SIZE - 4])?;
+                file.write_all(&(count as u32).to_be_bytes())?;
+                // Populate the first streaming chunk with strictly increasing OIDs
+                // so index #1 opens cleanly and index #2 triggers the cumulative budget cap.
+                let mut chunk = vec![0u8; STREAM_OIDS_PER_CHUNK * width];
+                for (i, slot) in chunk.chunks_exact_mut(width).enumerate() {
+                    slot[width - 8..].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                }
+                file.write_all(&chunk)?;
+                file.set_len(size)?;
+            }
+            let big_anchor = Anchor::open(big_dir.path(), crate::fsx::Root::CommonDir)?;
+            let big_db = ObjectDatabase::open(&big_anchor, HashKind::Sha256)?;
+            let res = scan_sorted(&big_db, &mut |_| Ok(()));
+            assert!(
+                matches!(res, Err(crate::Error::Store(ref e)) if matches!(**e, Error::Limit("repository file size"))),
+                "expected cumulative streaming budget refusal, got {res:?}"
+            );
+        }
         Ok(())
     }
 

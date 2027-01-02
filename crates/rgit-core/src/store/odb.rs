@@ -6984,34 +6984,36 @@ impl Catalog {
     }
 
     fn at(&mut self, slot: usize, offset: u64, oid: Option<Oid>) -> Result<Entry, CatalogError> {
-        if let Some(id) = oid {
-            if !self.slots[slot].has_index {
-                return Ok(Entry::from_offset(offset, Some(id)));
-            }
-            if self.slots[slot].index.is_none() && self.positional {
-                self.open_slot_index_positional(slot)?;
-            }
-            if let Some(point) = &mut self.slots[slot].point {
-                let Some(entry) = point.find(id)? else {
-                    return Err(
-                        Error::Malformed("multi-pack-index does not match pack index").into(),
-                    );
-                };
-                if entry.offset != offset {
-                    return Err(
-                        Error::Malformed("multi-pack-index does not match pack index").into(),
-                    );
+        if self.slots[slot].index.is_none() {
+            if let Some(id) = oid {
+                if !self.slots[slot].has_index {
+                    return Ok(Entry::from_offset(offset, Some(id)));
                 }
-                return Ok(entry);
-            }
-        } else {
-            if self.slots[slot].point.is_some() || self.slots[slot].point_charged {
-                return Ok(Entry::from_offset(offset, None));
-            }
-            if self.positional && self.slots[slot].index.is_none() && self.slots[slot].has_index {
-                self.open_slot_index_positional(slot)?;
-                if self.slots[slot].point.is_some() {
+                if self.positional {
+                    self.open_slot_index_positional(slot)?;
+                }
+                if let Some(point) = &mut self.slots[slot].point {
+                    let Some(entry) = point.find(id)? else {
+                        return Err(
+                            Error::Malformed("multi-pack-index does not match pack index").into(),
+                        );
+                    };
+                    if entry.offset != offset {
+                        return Err(
+                            Error::Malformed("multi-pack-index does not match pack index").into(),
+                        );
+                    }
+                    return Ok(entry);
+                }
+            } else {
+                if self.slots[slot].point.is_some() || self.slots[slot].point_charged {
                     return Ok(Entry::from_offset(offset, None));
+                }
+                if self.positional && self.slots[slot].has_index {
+                    self.open_slot_index_positional(slot)?;
+                    if self.slots[slot].point.is_some() {
+                        return Ok(Entry::from_offset(offset, None));
+                    }
                 }
             }
         }
