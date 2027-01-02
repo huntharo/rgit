@@ -300,6 +300,8 @@ mod wave24_pathlog_combined;
 mod wave24_status_checkout_diff;
 #[path = "cli_suite/wave24_unindexed_walk_pack_idx.rs"]
 mod wave24_unindexed_walk_pack_idx;
+#[path = "cli_suite/wave25_pack_midx_blame_synth.rs"]
+mod wave25_pack_midx_blame_synth;
 #[path = "cli_suite/wave25_pathlog_merge_show.rs"]
 mod wave25_pathlog_merge_show;
 #[path = "cli_suite/wave25_startup_short_cmds.rs"]
