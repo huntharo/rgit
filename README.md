@@ -13,11 +13,15 @@ git-bomb protection.
   `linux.git` 72-case matrix **1.41× faster** and **3.7× less RAM** (`0.710×`
   wall / `0.273×` RSS), all 177 OSS cases **1.21× faster** and **1.18× less
   RAM** (`0.829×` / `0.850×`).
-- **63%–73% smaller packs on `rgit gc` / `repack`**: hierarchical delta
-  compression shrinks bloated repos far beyond `git repack -adf` while running
-  faster and making subsequent `git log -p` **2.1× faster** (`t3code`:
-  `2.50 GiB → 682 MiB` / **-72.7%**, **3.3× faster**, **2.4× less RAM**;
-  `openssl`: `381 MiB → 142 MiB` / **-62.8%**, **2.0× faster** —
+- **Up to 93% smaller packs on `rgit gc` / `repack`**: hierarchical delta
+  compression shrinks bloated repos far beyond `git gc` and `git repack -adf`
+  while running **2×–3.3× faster** with **2.4×–2.9× less RAM** and faster
+  subsequent `git log -p` (`openclaw/openclaw`: `22.74 GiB → 1.52 GiB` /
+  **-93.3%**, **-33.4%** vs `git repack -adf`, **2.1× faster**, **2.9× less
+  RAM**; `t3code`: `2.50 GiB → 682 MiB` / **-72.7%**, **3.3× faster**,
+  **2.4× less RAM**; `openssl`: `381 MiB → 142 MiB` / **-62.8%**,
+  **2.0× faster** —
+  [disk-savings benchmarks](docs/benchmarks.md#pack-compression--gc-disk-savings),
   [ADR-0012](docs/decisions/0012-packfile-v2-hierarchical-delta.md)).
 - **Default-on git-bomb protection**: refuses `Katee/git-bomb` in **0.00 s /
   18 MiB / 0 B written** where C Git 2.98.0 is OOM-killed at 81 s / 3.21 GiB,
@@ -50,6 +54,7 @@ Every row below passed byte-for-byte / state parity verification.
 | Local `push` (one commit) | `linux` | 583.5 ms | **78.0 ms** | **7.5× faster** | 656 → **19 MiB** (**34× less**) |
 | `fsck --strict --no-dangling` | `linux` | 12m 50s | **2m 22s** | **5.4× faster** | 8.63 → **1.86 GiB** (**4.6× less**) |
 | `commit-graph write --changed-paths` | `linux` | 115.6 s | **55.8 s** | **2.1× faster** | 6.55 → **1.71 GiB** (**3.8× less**) |
+| `repack -a -d -f` (`22.74 GiB` pack) | `openclaw` | 26m 50s (`2.28 GiB`) | **12m 51s (`1.52 GiB`)** | **2.1× faster, -33.4% smaller** | 6.32 → **2.19 GiB** (**2.9× less**) |
 
 Some short single-digit-millisecond commands (e.g. `merge-base`, `log -n 50` on
 indexed paths) and 13 output/state edge cases still trail or differ from Git —
