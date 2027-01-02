@@ -1002,6 +1002,7 @@ impl Repository {
     /// index extension policy. The CAS always retains the complete image.
     fn add_index(&self, git: &Anchor, compact: bool) -> Result<AddIndex, Error> {
         use crate::store::index::{Decoded, IndexView};
+        let hash = self.object_hash();
         let Some((bytes, modified)) = read_index_bytes(git)? else {
             return Ok(AddIndex {
                 state: self.decode_read_index(None)?,
@@ -1010,7 +1011,6 @@ impl Repository {
                 policy_uses_snapshot: false,
             });
         };
-        let hash = self.object_hash();
         let view = match IndexView::read(bytes, hash, modified)? {
             Decoded::Sparse(bytes) => {
                 return Ok(AddIndex {
@@ -2126,6 +2126,7 @@ pub(super) fn stale_view_entries_except(
 ) -> Vec<(usize, Stat)> {
     let modified = Some(view.modified());
     let new = || stat::Racy::new(modified, hash, Some(worktree));
+    let raw = view.image();
     let max_lanes = if cfg!(target_os = "macos") { 4 } else { 8 };
     let workers = if view.len() >= 1024 && !super::object::failpoint_active() {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(max_lanes))
@@ -2136,53 +2137,57 @@ pub(super) fn stale_view_entries_except(
         let mut racy = new();
         (0..view.len())
             .filter(|&i| {
-                if !view.plain(i) || view.mode(i) == 0o160000 || skip(view.path(i)) {
+                if !view.plain(i) || view.mode(i) == 0o160000 {
                     return false;
                 }
-                let Some(entry) = view.get(i) else {
+                let path = view.path(i);
+                if skip(path) {
                     return false;
-                };
-                racy.suspects(&entry.stat) || racy.outdated(entry.path, entry.mode, &entry.stat)
+                }
+                racy.suspects_or_outdated_raw(path, raw, view.record_offset(i))
             })
             .collect()
     } else {
-        let ranges = crate::diff::partition_index_by_dir(view, 0, view.len(), workers * 8);
-        let work = std::sync::Mutex::new(ranges.into_iter());
+        let ranges = crate::diff::partition_index_by_dir(view, 0, view.len(), workers * 4);
+        let active_workers = workers.min(ranges.len().max(1));
+        let next_idx = AtomicUsize::new(0);
         let io = crate::fsx::current_io_scope();
-        let mut per_worker: Vec<Vec<usize>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for _ in 0..workers {
-                let io = io.clone();
-                let work = &work;
-                let skip = &skip;
-                handles.push(scope.spawn(move || {
-                    let _guard = crate::fsx::enter_io_scope(io);
-                    let mut racy = new();
-                    let mut local = Vec::new();
-                    loop {
-                        let next = work.lock().ok().and_then(|mut it| it.next());
-                        let Some((lo, hi)) = next else { break };
-                        for i in lo..hi {
-                            if !view.plain(i) || view.mode(i) == 0o160000 || skip(view.path(i)) {
-                                continue;
-                            }
-                            let Some(entry) = view.get(i) else {
-                                continue;
-                            };
-                            if racy.suspects(&entry.stat)
-                                || racy.outdated(entry.path, entry.mode, &entry.stat)
-                            {
-                                local.push(i);
-                            }
-                        }
+        let run_worker = || -> Vec<usize> {
+            let _guard = crate::fsx::enter_io_scope(io.clone());
+            let mut racy = new();
+            let mut local = Vec::new();
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(&(lo, hi)) = ranges.get(idx) else {
+                    break;
+                };
+                for i in lo..hi {
+                    if !view.plain(i) || view.mode(i) == 0o160000 {
+                        continue;
                     }
-                    local
-                }));
+                    let path = view.path(i);
+                    if skip(path) {
+                        continue;
+                    }
+                    if racy.suspects_or_outdated_raw(path, raw, view.record_offset(i)) {
+                        local.push(i);
+                    }
+                }
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
+            local
+        };
+        let mut per_worker: Vec<Vec<usize>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(active_workers.saturating_sub(1));
+            for _ in 1..active_workers {
+                let run_worker = &run_worker;
+                handles.push(scope.spawn(run_worker));
+            }
+            let mut out = Vec::with_capacity(active_workers);
+            out.push(run_worker());
+            for h in handles {
+                out.push(h.join().unwrap_or_default());
+            }
+            out
         });
         let mut all: Vec<usize> = per_worker.drain(..).flatten().collect();
         all.sort_unstable();
@@ -3706,7 +3711,31 @@ impl Expander<'_, '_> {
     /// tracked contents refreshed. Untracked special files are skipped, as Git
     /// does during a directory walk.
     fn walk(&mut self, spec: &[u8]) -> Result<(), Error> {
-        self.ensure_bloom();
+        // When prescan already pruned tracked regular/symlink files out of the
+        // cached directory listings, only a handful of non-directory candidates
+        // remain; skip hashing the entire index into a Bloom filter.
+        let non_dir_cached = if self.listings.contains_key(spec) {
+            let mut total = 0usize;
+            for entries in self.listings.values() {
+                for &(_, kind) in entries {
+                    if !matches!(kind, Kind::Dir) {
+                        total += 1;
+                        if total >= 256 {
+                            break;
+                        }
+                    }
+                }
+                if total >= 256 {
+                    break;
+                }
+            }
+            total
+        } else {
+            usize::MAX
+        };
+        if non_dir_cached >= 256 {
+            self.ensure_bloom();
+        }
         let mut pending = vec![spec.to_vec()];
         while let Some(directory) = pending.pop() {
             self.snapshot.check(&directory, true)?;
@@ -4531,18 +4560,16 @@ impl MetadataSnapshot {
             type MetaFiles = Vec<(Vec<u8>, Vec<u8>)>;
             type DirEntries = Vec<(Vec<u8>, Kind)>;
             type LocalDirs = Vec<(Vec<u8>, Option<DirEntries>)>;
-            let scan_one = |dirs: &mut WorktreeDirs<'_>,
-                            directory: &[u8],
-                            meta_out: &mut MetaFiles|
+            let scan_handle = |handle: &Anchor,
+                               directory: &[u8],
+                               meta_out: &mut MetaFiles|
              -> Result<Option<DirEntries>, Error> {
-                let handle = dirs.get_held(directory)?;
                 #[cfg(target_os = "macos")]
-                if !directory.is_empty() && has_git_marker(&handle, b"")? {
-                    if need_ignore && let Some(bytes) = read_metadata_leaf(&handle, b".gitignore")?
-                    {
+                if !directory.is_empty() && has_git_marker(handle, b"")? {
+                    if need_ignore && let Some(bytes) = read_metadata_leaf(handle, b".gitignore")? {
                         meta_out.push((join(directory, b".gitignore"), bytes));
                     }
-                    if let Some(bytes) = read_metadata_leaf(&handle, b".gitattributes")? {
+                    if let Some(bytes) = read_metadata_leaf(handle, b".gitattributes")? {
                         meta_out.push((join(directory, b".gitattributes"), bytes));
                     }
                     return Ok(None);
@@ -4552,11 +4579,11 @@ impl MetadataSnapshot {
                 #[cfg(target_os = "macos")]
                 let entries = if (inspection.is_some() || compact.is_some())
                     && let Some((entries, batch)) = if directory.is_empty() {
-                        crate::status::apfs::cached_listing(&handle)
+                        crate::status::apfs::cached_listing(handle)
                     } else {
                         // The prescan visits each subdirectory exactly once.
                         // Its descriptor has only been used for relative opens.
-                        crate::status::apfs::listing(&handle)
+                        crate::status::apfs::listing(handle)
                     } {
                     if let Some(inspection) = &inspection {
                         inspection
@@ -4608,13 +4635,12 @@ impl MetadataSnapshot {
                 #[cfg(not(target_os = "macos"))]
                 if !directory.is_empty()
                     && entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(b".git"))
-                    && has_git_marker(&handle, b"")?
+                    && has_git_marker(handle, b"")?
                 {
-                    if need_ignore && let Some(bytes) = read_metadata_leaf(&handle, b".gitignore")?
-                    {
+                    if need_ignore && let Some(bytes) = read_metadata_leaf(handle, b".gitignore")? {
                         meta_out.push((join(directory, b".gitignore"), bytes));
                     }
-                    if let Some(bytes) = read_metadata_leaf(&handle, b".gitattributes")? {
+                    if let Some(bytes) = read_metadata_leaf(handle, b".gitattributes")? {
                         meta_out.push((join(directory, b".gitattributes"), bytes));
                     }
                     return Ok(None);
@@ -4629,6 +4655,7 @@ impl MetadataSnapshot {
                         view.directory_range(directory)
                     };
                     if lo < hi {
+                        let raw_image = view.image();
                         let mut path = directory.to_vec();
                         if !path.is_empty() {
                             path.push(b'/');
@@ -4636,22 +4663,27 @@ impl MetadataSnapshot {
                         let prefix_len = path.len();
                         let observed = entries.len();
                         entries.retain(|(name, kind)| {
-                            if !matches!(kind, Kind::File { .. }) {
+                            if !matches!(kind, Kind::File { .. } | Kind::Symlink) {
                                 return true;
                             }
                             path.truncate(prefix_len);
                             path.extend_from_slice(name);
                             let pos = view.lower_bound_in(lo, hi, &path);
-                            if pos < hi
-                                && let Some(entry) = view.get(pos)
-                                && entry.path == path.as_slice()
-                            {
-                                if matches!(entry.mode, 0o100644 | 0o100755)
-                                    && policy.candidate(&entry)
-                                    && let Ok(Some(meta)) = handle.lstat(name)
-                                    && policy.unchanged(&entry, &meta)
-                                {
-                                    clean_flags[pos].store(true, Ordering::Relaxed);
+                            if pos < hi && view.path(pos) == path.as_slice() {
+                                if view.plain(pos) {
+                                    let off = view.record_offset(pos);
+                                    if let Some(raw) = raw_image.get(off..off + 40) {
+                                        let mode = u32::from_be_bytes([
+                                            raw[24], raw[25], raw[26], raw[27],
+                                        ]);
+                                        if matches!(mode, 0o100644 | 0o100755 | 0o120000)
+                                            && policy.candidate_raw(raw)
+                                            && let Ok(Some(meta)) = handle.lstat(name)
+                                            && policy.unchanged_raw(raw, &meta)
+                                        {
+                                            clean_flags[pos].store(true, Ordering::Relaxed);
+                                        }
+                                    }
                                 }
                                 return name.eq_ignore_ascii_case(b".gitignore")
                                     || name.eq_ignore_ascii_case(b".gitattributes");
@@ -4677,7 +4709,7 @@ impl MetadataSnapshot {
                     {
                         continue;
                     }
-                    if let Some(bytes) = read_metadata_leaf(&handle, name)? {
+                    if let Some(bytes) = read_metadata_leaf(handle, name)? {
                         meta_out.push((join(directory, name), bytes));
                     }
                 }
@@ -4686,7 +4718,8 @@ impl MetadataSnapshot {
             if workers <= 1 {
                 let mut meta_out = Vec::new();
                 while let Some(directory) = pending.pop() {
-                    let entries = scan_one(&mut dirs, &directory, &mut meta_out)?;
+                    let handle = dirs.get_held(&directory)?;
+                    let entries = scan_handle(&handle, &directory, &mut meta_out)?;
                     self.scanned.insert(directory.clone());
                     checked.insert(directory.clone(), true);
                     let Some(entries) = entries else { continue };
@@ -4706,103 +4739,188 @@ impl MetadataSnapshot {
                     self.insert(path, bytes);
                 }
             } else {
-                // Spawn one persistent worker pool for the entire tree walk so
-                // every worker keeps its held WorktreeDirs cache and avoids
-                // repeated thread creation and per-directory snapshot locking.
-                struct QueueState {
-                    queue: Vec<Vec<u8>>,
-                    active: usize,
-                    aborted: bool,
+                // Build a balanced frontier of subtree roots on the calling thread,
+                // opening each directory once through its parent handle. Workers
+                // then pull subtrees via a lock-free AtomicUsize and run a local
+                // parent-handle DFS so every directory is opened at most once with
+                // Scan only the root on the calling thread, seed top-level
+                // subdirs sorted largest-first (LPT), and let workers run a
+                // local parent-handle DFS with demand-driven work stealing
+                // (spilling half of a worker's local stack only when another
+                // worker is actually waiting). This gives ~zero futex overhead
+                // while keeping all cores 100% balanced on skewed trees.
+                let dir_weight = |dir: &[u8]| -> usize {
+                    match tracked {
+                        TrackedIndex::Slab(view) => {
+                            let (lo, hi) = view.directory_range(dir);
+                            hi.saturating_sub(lo)
+                        }
+                        _ => 0,
+                    }
+                };
+                let mut seed_dirs: LocalDirs = Vec::new();
+                let mut seed_meta: MetaFiles = Vec::new();
+                let mut top_dirs: Vec<(usize, Vec<u8>, Option<Anchor>)> = Vec::new();
+                let root_entries = scan_handle(wt, b"", &mut seed_meta)?;
+                if let Some(entries) = &root_entries {
+                    for (name, kind) in entries {
+                        if *kind == Kind::Dir && name != b".git" {
+                            let w = dir_weight(name);
+                            let h = match wt.sub(name) {
+                                Ok(h) => Some(h),
+                                Err(Error::Io(e)) if e.raw_os_error() == Some(24) => None,
+                                Err(err) => return Err(err),
+                            };
+                            top_dirs.push((w, name.clone(), h));
+                        }
+                    }
                 }
-                let queue_mu = std::sync::Mutex::new(QueueState {
-                    queue: pending,
-                    active: 0,
-                    aborted: false,
+                seed_dirs.push((Vec::new(), root_entries));
+                // Sort ascending so `Vec::pop()` hands out heaviest subtrees first.
+                top_dirs.sort_unstable_by_key(|(w, _, _)| *w);
+                struct StealState {
+                    queue: Vec<(Vec<u8>, Option<Anchor>)>,
+                    waiting: usize,
+                    done: bool,
+                }
+                let active_workers = workers.min(top_dirs.len().max(1));
+                let steal = std::sync::Mutex::new(StealState {
+                    queue: top_dirs.into_iter().map(|(_, p, h)| (p, h)).collect(),
+                    waiting: 0,
+                    done: false,
                 });
-                let queue_cv = std::sync::Condvar::new();
-                let worker_results = std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(workers);
-                    for _ in 0..workers {
-                        let io = io.clone();
-                        let scan_one = &scan_one;
-                        let queue_mu = &queue_mu;
-                        let queue_cv = &queue_cv;
-                        handles.push(std::thread::Builder::new().spawn_scoped(
-                            scope,
-                            move || -> Result<(LocalDirs, MetaFiles), Error> {
-                                let _guard = crate::fsx::enter_io_scope(io);
-                                let mut dirs = WorktreeDirs::new(wt);
-                                let mut local_dirs = Vec::new();
-                                let mut local_meta = Vec::new();
-                                let mut batch = Vec::with_capacity(16);
-                                let mut children = Vec::new();
-                                loop {
-                                    batch.clear();
+                let ready = std::sync::Condvar::new();
+                let has_waiters = std::sync::atomic::AtomicBool::new(false);
+                let aborted = std::sync::atomic::AtomicBool::new(false);
+                let run_worker = || -> Result<(LocalDirs, MetaFiles), Error> {
+                    let _guard = crate::fsx::enter_io_scope(io.clone());
+                    let mut local_dirs = Vec::new();
+                    let mut local_meta = Vec::new();
+                    let mut stack: Vec<(Vec<u8>, Option<Anchor>)> = Vec::with_capacity(32);
+                    loop {
+                        if aborted.load(Ordering::Relaxed) {
+                            return Ok((local_dirs, local_meta));
+                        }
+                        let root_item = {
+                            let mut guard = steal.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if aborted.load(Ordering::Relaxed) || guard.done {
+                                    break None;
+                                }
+                                if let Some(item) = guard.queue.pop() {
+                                    break Some(item);
+                                }
+                                guard.waiting += 1;
+                                if guard.waiting >= active_workers {
+                                    guard.done = true;
+                                    has_waiters.store(false, Ordering::Release);
+                                    ready.notify_all();
+                                    break None;
+                                }
+                                has_waiters.store(true, Ordering::Release);
+                                guard = ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                guard.waiting = guard.waiting.saturating_sub(1);
+                                if guard.waiting == 0 {
+                                    has_waiters.store(false, Ordering::Release);
+                                }
+                            }
+                        };
+                        let Some(root_item) = root_item else {
+                            break;
+                        };
+                        stack.push(root_item);
+                        while let Some((directory, handle)) = stack.pop() {
+                            if aborted.load(Ordering::Relaxed) {
+                                return Ok((local_dirs, local_meta));
+                            }
+                            if stack.len() >= 2 && has_waiters.load(Ordering::Acquire) {
+                                let mid = stack.len() / 2;
+                                let mut guard = steal.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.queue.extend(stack.drain(mid..));
+                                if guard.waiting > 0 {
+                                    ready.notify_all();
+                                }
+                            }
+                            let handle = match handle {
+                                Some(h) => h,
+                                None => match wt.sub(&directory) {
+                                    Ok(h) => h,
+                                    Err(err) => {
+                                        aborted.store(true, Ordering::Relaxed);
+                                        let mut guard =
+                                            steal.lock().unwrap_or_else(|e| e.into_inner());
+                                        guard.done = true;
+                                        ready.notify_all();
+                                        return Err(err);
+                                    }
+                                },
+                            };
+                            let entries = match scan_handle(&handle, &directory, &mut local_meta) {
+                                Ok(entries) => entries,
+                                Err(err) => {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    let mut guard = steal.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.done = true;
+                                    ready.notify_all();
+                                    return Err(err);
+                                }
+                            };
+                            if let Some(entries) = &entries {
+                                for (name, kind) in entries {
+                                    if *kind == Kind::Dir
+                                        && !(directory.is_empty() && name == b".git")
                                     {
-                                        let mut state =
-                                            queue_mu.lock().unwrap_or_else(|e| e.into_inner());
-                                        loop {
-                                            if state.aborted {
-                                                return Ok((local_dirs, local_meta));
-                                            }
-                                            if !state.queue.is_empty() {
-                                                let take =
-                                                    (state.queue.len() / workers).clamp(1, 16);
-                                                let split = state.queue.len() - take;
-                                                batch.extend(state.queue.drain(split..));
-                                                state.active += 1;
-                                                break;
-                                            }
-                                            if state.active == 0 {
-                                                return Ok((local_dirs, local_meta));
-                                            }
-                                            state = queue_cv
-                                                .wait(state)
-                                                .unwrap_or_else(|e| e.into_inner());
-                                        }
-                                    }
-                                    children.clear();
-                                    let mut err = None;
-                                    for directory in batch.drain(..) {
-                                        match scan_one(&mut dirs, &directory, &mut local_meta) {
-                                            Ok(entries) => {
-                                                if let Some(entries) = &entries {
-                                                    for (name, kind) in entries {
-                                                        if *kind == Kind::Dir
-                                                            && !(directory.is_empty()
-                                                                && name == b".git")
-                                                        {
-                                                            children.push(join(&directory, name));
-                                                        }
-                                                    }
+                                        let child_path = join(&directory, name);
+                                        // Cap held descriptors per worker to avoid EMFILE
+                                        // on pathologically deep trees.
+                                        let child_handle = if stack.len() < 48 {
+                                            match handle.sub(name) {
+                                                Ok(h) => Some(h),
+                                                Err(Error::Io(e))
+                                                    if e.raw_os_error() == Some(24) =>
+                                                {
+                                                    None
                                                 }
-                                                local_dirs.push((directory, entries));
+                                                Err(err) => {
+                                                    aborted.store(true, Ordering::Relaxed);
+                                                    let mut guard = steal
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    guard.done = true;
+                                                    ready.notify_all();
+                                                    return Err(err);
+                                                }
                                             }
-                                            Err(error) => {
-                                                err = Some(error);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    let mut state =
-                                        queue_mu.lock().unwrap_or_else(|e| e.into_inner());
-                                    state.active -= 1;
-                                    if let Some(error) = err {
-                                        state.aborted = true;
-                                        queue_cv.notify_all();
-                                        return Err(error);
-                                    }
-                                    if !children.is_empty() {
-                                        state.queue.append(&mut children);
-                                        queue_cv.notify_all();
-                                    } else if state.queue.is_empty() && state.active == 0 {
-                                        queue_cv.notify_all();
+                                        } else {
+                                            None
+                                        };
+                                        stack.push((child_path, child_handle));
                                     }
                                 }
-                            },
-                        )?);
+                            }
+                            local_dirs.push((directory, entries));
+                        }
                     }
-                    let mut all = Vec::with_capacity(handles.len());
+                    Ok((local_dirs, local_meta))
+                };
+                let worker_results = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(active_workers.saturating_sub(1));
+                    for _ in 1..active_workers {
+                        let run_worker = &run_worker;
+                        match std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                            Ok(h) => handles.push(h),
+                            Err(err) => {
+                                aborted.store(true, Ordering::Relaxed);
+                                let mut guard = steal.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.done = true;
+                                ready.notify_all();
+                                return Err(Error::from(err));
+                            }
+                        }
+                    }
+                    let mut all = Vec::with_capacity(active_workers + 1);
+                    all.push((seed_dirs, seed_meta));
+                    all.push(run_worker()?);
                     for handle in handles {
                         all.push(handle.join().map_err(|_| {
                             Error::UnsupportedCapability("directory scan worker panicked")

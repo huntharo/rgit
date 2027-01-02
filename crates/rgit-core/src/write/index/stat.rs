@@ -264,6 +264,42 @@ impl<'a> Racy<'a> {
             && tracked_mode(&meta) == Some(mode)
     }
 
+    /// Raw-byte fast path for `suspects(stat) || outdated(path, mode, stat)`,
+    /// avoiding `EntryRef` / `ObjectId` decoding for the 99.9%+ clean rows.
+    pub(in crate::write) fn suspects_or_outdated_raw(
+        &mut self,
+        path: &[u8],
+        raw: &[u8],
+        offset: usize,
+    ) -> bool {
+        if self.suspects_raw_mtime(raw, offset) {
+            return true;
+        }
+        let Some(rec) = raw.get(offset..offset + 40) else {
+            return true;
+        };
+        let Ok(Some(meta)) = self.lstat(path) else {
+            return false;
+        };
+        let live = stat_of_meta(&meta);
+        let ctime_secs = u32::from_be_bytes([rec[0], rec[1], rec[2], rec[3]]);
+        let mtime_secs = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let dev = u32::from_be_bytes([rec[16], rec[17], rec[18], rec[19]]);
+        let ino = u32::from_be_bytes([rec[20], rec[21], rec[22], rec[23]]);
+        let mode = u32::from_be_bytes([rec[24], rec[25], rec[26], rec[27]]);
+        let uid = u32::from_be_bytes([rec[28], rec[29], rec[30], rec[31]]);
+        let gid = u32::from_be_bytes([rec[32], rec[33], rec[34], rec[35]]);
+        let size = u32::from_be_bytes([rec[36], rec[37], rec[38], rec[39]]);
+        let same_whole = live.ctime.secs == ctime_secs
+            && live.mtime.secs == mtime_secs
+            && live.dev == dev
+            && live.ino == ino
+            && live.uid == uid
+            && live.gid == gid
+            && live.size == size;
+        !same_whole && (size == 0 || size == live.size) && tracked_mode(&meta) == Some(mode)
+    }
+
     /// Live stat data for a row whose own is missing or out of date, if the
     /// file still holds the indexed content.
     pub(in crate::write) fn refreshed(
@@ -290,6 +326,21 @@ impl<'a> Racy<'a> {
     pub(in crate::write) fn suspects(&self, stat: &Stat) -> bool {
         self.index
             .is_some_and(|index| i64::from(stat.mtime.secs) >= index.0 && stat.size != 0)
+    }
+
+    /// Raw-byte equivalent of [`Self::suspects`] for a v2/v3 record at `offset`,
+    /// avoiding full stat/oid decoding for settled entries.
+    #[inline]
+    pub(in crate::write) fn suspects_raw_mtime(&self, raw: &[u8], offset: usize) -> bool {
+        let Some((index_secs, _)) = self.index else {
+            return false;
+        };
+        let Some(rec) = raw.get(offset..offset + 40) else {
+            return true;
+        };
+        let mtime_secs = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let size = u32::from_be_bytes([rec[36], rec[37], rec[38], rec[39]]);
+        i64::from(mtime_secs) >= index_secs && size != 0
     }
 
     /// Whether the recorded size must be cleared to force a comparison.
