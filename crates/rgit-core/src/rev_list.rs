@@ -51,6 +51,65 @@ fn count_roots<'a>(revisions: &'a [&'a BStr], hash: crate::store::HashKind) -> &
     }
 }
 
+/// Extract `(first_parent, parent_count, committer_seconds)` from raw commit
+/// bytes without allocating a `Vec<ObjectId>` or parsing author/message fields.
+fn first_parent_header_info(
+    data: &[u8],
+    hash: crate::store::HashKind,
+) -> Option<(Option<ObjectId>, usize, i64)> {
+    let hex_len = hash.byte_len() * 2;
+    let mut first_parent = None;
+    let mut parent_count = 0usize;
+    let mut committer_time = None;
+    let mut saw_tree = false;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let end = data[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(data.len(), |n| pos + n);
+        let line = &data[pos..end];
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"tree ") {
+            if rest.len() != hex_len {
+                return None;
+            }
+            saw_tree = true;
+        } else if let Some(rest) = line.strip_prefix(b"parent ") {
+            if rest.len() != hex_len {
+                return None;
+            }
+            if first_parent.is_none() {
+                let oid = crate::store::Oid::from_hex(rest).ok()?;
+                first_parent = Some(oid.into());
+            }
+            parent_count += 1;
+        } else if let Some(rest) = line.strip_prefix(b"committer ") {
+            let close = rest.iter().rposition(|&b| b == b'>')?;
+            let after = rest[close + 1..].trim_ascii_start();
+            let digits_end = after
+                .iter()
+                .position(u8::is_ascii_whitespace)
+                .unwrap_or(after.len());
+            let seconds = std::str::from_utf8(&after[..digits_end])
+                .ok()?
+                .parse::<i64>()
+                .ok()?;
+            committer_time = Some(seconds);
+        }
+        if end == data.len() {
+            break;
+        }
+        pos = end + 1;
+    }
+    if !saw_tree {
+        return None;
+    }
+    Some((first_parent, parent_count, committer_time?))
+}
+
 fn head_distance(range: &[u8]) -> Option<usize> {
     let left = range
         .strip_suffix(b"..HEAD")
@@ -4280,6 +4339,75 @@ impl Repository {
         };
         let mut filter = filter;
         let mut walk = QueryWalk::open(self, limits, options.read_grafts)?;
+        // Short `rev-list --first-parent HEAD~N..HEAD` ranges (N <= 128) are
+        // faster when walking the N+1 commits directly from the packfile in a
+        // single pass than opening the commit-graph (hundreds of tiny pread64s)
+        // and still probing N+1 `.idx` entries for physical ODB coverage.
+        if filter.is_none()
+            && options.missing == MissingAction::Error
+            && options.first_parent_listing()
+            && !options.include_parents
+            && walk.overrides.is_empty()
+            && !walk.objects.has_replacements()
+            && let [range] = revisions
+            && let Some(n) = head_distance(range).filter(|&n| n <= limits.max_commits.min(128))
+            && let Ok(tip) = walk.objects.head_commit(self)
+        {
+            let hash = self.object_hash();
+            let mut pos = tip;
+            let mut commits = Vec::with_capacity(n);
+            let mut skip = options.skip;
+            let limit = options.max_count.unwrap_or(usize::MAX);
+            let mut edges = 0usize;
+            let mut reached = false;
+            for depth in 0..=n {
+                crate::store::bump_odb_frontier_visits();
+                let Ok((ObjectKind::Commit, data)) = walk.objects.read(pos) else {
+                    break;
+                };
+                if depth == n {
+                    reached = true;
+                    break;
+                }
+                let Some((first_parent, parent_count, time)) =
+                    first_parent_header_info(&data, hash)
+                else {
+                    break;
+                };
+                edges = edges.saturating_add(parent_count);
+                if edges > limits.max_parent_links {
+                    return Err(Error::GraphLimit {
+                        resource: "parent links",
+                        limit: limits.max_parent_links,
+                    });
+                }
+                if options.selects_parent_count(parent_count) && commits.len() < limit {
+                    if skip > 0 {
+                        skip -= 1;
+                    } else {
+                        commits.push(ListedCommit {
+                            time,
+                            id: pos,
+                            side: Side::Right,
+                            equivalent: false,
+                        });
+                    }
+                }
+                let Some(next) = first_parent else {
+                    break;
+                };
+                pos = next;
+            }
+            if reached {
+                if options.reverse {
+                    commits.reverse();
+                }
+                return Ok(RevList {
+                    commits,
+                    ..Default::default()
+                });
+            }
+        }
         if options.missing == MissingAction::Error
             && filter
                 .as_ref()
