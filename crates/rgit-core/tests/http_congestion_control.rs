@@ -672,13 +672,14 @@ fn multi_url_push_validates_congestion_before_first_destination_writes() -> Resu
     let quiet_addr = quiet_listener.local_addr()?;
     quiet_listener.set_nonblocking(true)?;
 
+    let bare_first_cfg = bare_first
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let cfg_path = work_dir.join(".git/config");
     let mut cfg = fs::read_to_string(&cfg_path)?;
     cfg.push_str(&format!(
-        "\n[remote \"multi\"]\n\turl = {}\n\tpushurl = {}\n\tpushurl = http://{}/second.git\n",
-        bare_first.display(),
-        bare_first.display(),
-        quiet_addr
+        "\n[remote \"multi\"]\n\turl = \"{bare_first_cfg}\"\n\tpushurl = \"{bare_first_cfg}\"\n\tpushurl = http://{quiet_addr}/second.git\n"
     ));
     fs::write(&cfg_path, cfg)?;
 
