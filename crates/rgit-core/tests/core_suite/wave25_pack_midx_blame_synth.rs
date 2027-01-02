@@ -528,7 +528,10 @@ fn handle_http_conn(
 ) -> std::io::Result<()> {
     // Keep Nagle enabled on the server (default) and write headers and body in
     // two separate `write_all` calls to exercise QuickAckTcpConnector on Linux.
+    // Accepted sockets inherit non-blocking mode from the listener on macOS/Windows.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     loop {

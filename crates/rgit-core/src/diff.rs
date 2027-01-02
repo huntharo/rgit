@@ -1482,6 +1482,7 @@ impl Repository {
                     true,
                 )?;
                 worktree.enable_diff_warnings();
+                #[cfg(not(target_os = "macos"))]
                 let no_monitor = monitor.is_none();
                 worktree.set_monitor(monitor.unwrap_or_default());
                 // Merge sorted baseline paths with borrowed index rows.

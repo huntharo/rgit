@@ -100,9 +100,9 @@ fn cli_blame_count_objects_and_bitmap_pack_objects_dual_hash_parity() -> Result 
                         body.len()
                     ));
                 } else {
-                    let body = format!("aux-{i}\n");
+                    let body = format!("side-{i}\n");
                     stream.push_str(&format!(
-                        "M 100644 inline aux.txt\ndata {}\n{body}",
+                        "M 100644 inline side.txt\ndata {}\n{body}",
                         body.len()
                     ));
                 }
@@ -263,7 +263,10 @@ fn serve_cli_http(
     repo: &Path,
     gets: &AtomicUsize,
 ) -> std::io::Result<()> {
+    // Accepted sockets inherit non-blocking mode from the listener on macOS/Windows.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     loop {
