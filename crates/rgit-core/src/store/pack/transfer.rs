@@ -79,6 +79,115 @@ impl<R: Read> BufRead for PackInput<R> {
     }
 }
 
+pub(crate) fn verify_pair_checksums(
+    dir: &crate::fsx::Anchor,
+    name: &[u8],
+    expected: Oid,
+) -> Result<(), Error> {
+    let kind = expected.kind();
+    let width = kind.byte_len();
+    let stem = name
+        .strip_suffix(b".pack")
+        .ok_or(Error::Malformed("pack name"))?;
+    let idx = [stem, b".idx"].concat();
+    let raw = super::read_index(dir, &idx, kind, super::super::odb::PACK_INDEX_LIMIT)?
+        .ok_or(Error::Malformed("missing pack index"))?;
+    let body = super::verify_index(kind, &raw)?;
+    let pack_hash_start = body
+        .len()
+        .checked_sub(width)
+        .ok_or(Error::Malformed("object index trailer"))?;
+    if &body[pack_hash_start..] != expected.as_bytes() {
+        return Err(Error::Checksum("pack index name"));
+    }
+    let (mut file, meta) = dir.open_read(name)?;
+    if meta.len > super::MAX_STREAM_PACK {
+        return Err(Error::Limit("pack size"));
+    }
+    let end = meta
+        .len
+        .checked_sub(width as u64)
+        .filter(|&n| n >= PACK_HEADER)
+        .ok_or(Error::Malformed("pack trailer"))?;
+    let fanout_off = if raw.starts_with(b"\xfftOc") {
+        8 + 255 * 4
+    } else {
+        255 * 4
+    };
+    let idx_count = super::word(&raw, fanout_off)? as usize;
+    if meta.len <= 1024 * 1024 {
+        // Single-syscall read + growth check for packs <= 1 MiB.
+        let len_usize = meta.len as usize;
+        let mut buf = vec![0u8; len_usize + 1];
+        let mut got = 0usize;
+        while got <= len_usize {
+            let n = super::read_at_file(&mut file, &mut buf[got..], got as u64)?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        if got != len_usize {
+            return Err(if got > len_usize {
+                Error::Malformed("pack grew during read")
+            } else {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while verifying pack",
+                )
+                .into()
+            });
+        }
+        if &buf[..8] != super::write::HEADER {
+            return Err(Error::Malformed("pack header"));
+        }
+        let count = super::word(&buf, 8)? as usize;
+        if count != idx_count {
+            return Err(Error::Malformed("pack count"));
+        }
+        let end_usize = end as usize;
+        let actual = checksum(kind, &buf[..end_usize])?;
+        if &buf[end_usize..len_usize] != actual.as_bytes() || actual != expected {
+            return Err(Error::Checksum("pack"));
+        }
+    } else {
+        let count = super::read_pack_header(&mut file)?;
+        if count != idx_count {
+            return Err(Error::Malformed("pack count"));
+        }
+        let mut digest = Checksum::new(kind);
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut pos = 0u64;
+        while pos < end {
+            let want = usize::try_from((end - pos).min(buf.len() as u64)).unwrap_or(buf.len());
+            let n = super::read_at_file(&mut file, &mut buf[..want], pos)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF while verifying pack",
+                )
+                .into());
+            }
+            digest.update(&buf[..n]);
+            pos += n as u64;
+        }
+        let actual = digest.finish()?;
+        let mut trailer = [0u8; 32];
+        super::file_read_exact_at(&mut file, &mut trailer[..width], end)?;
+        if &trailer[..width] != actual.as_bytes() || actual != expected {
+            return Err(Error::Checksum("pack"));
+        }
+        if super::read_at_file(&mut file, &mut [0], meta.len)? != 0 {
+            return Err(Error::Malformed("pack grew during read"));
+        }
+    }
+    crate::store::count_work(|w| {
+        w.pack_verifies += 1;
+        w.pack_verify_bytes += end;
+    });
+    Ok(())
+}
+
 pub(crate) fn index_pack(
     file: File,
     hash: HashKind,
@@ -394,6 +503,7 @@ struct LocalRow {
     kind: Option<ObjectKind>,
     depth: u8,
     is_base: bool,
+    header_len: u8,
 }
 
 impl LocalPack {
@@ -428,9 +538,10 @@ impl LocalPack {
         // When `verify_pack` is requested on a non-tiny pack, overlap the
         // independent disk-read SHA verification of the packfile with
         // `Index::parse` + physical header discovery on another core.
+        const MAX_WHOLE_PACK: u64 = 16 * 1024 * 1024;
         let (index, pre_verified, whole_bytes) = if cfg!(unix)
             && verify_pack
-            && len >= 256 * 1024
+            && len >= 128 * 1024
             && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
         {
             let mut verify_file = file.try_clone()?;
@@ -438,7 +549,7 @@ impl LocalPack {
                 type VerifiedWholePack = (Oid, Option<std::sync::Arc<Vec<u8>>>);
                 let handle = scope.spawn(move || {
                     let res = (|| -> Result<VerifiedWholePack, Error> {
-                        if len <= 8 * 1024 * 1024 {
+                        if len <= MAX_WHOLE_PACK {
                             let mut bytes = vec![0u8; len as usize];
                             super::file_read_exact_at(&mut verify_file, &mut bytes, 0)?;
                             if super::read_at_file(&mut verify_file, &mut [0], len)? != 0 {
@@ -514,7 +625,7 @@ impl LocalPack {
             }
             (index, true, whole)
         } else if cfg!(unix)
-            && (256 * 1024..=8 * 1024 * 1024).contains(&len)
+            && (128 * 1024..=MAX_WHOLE_PACK).contains(&len)
             && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
         {
             let mut read_file = file.try_clone()?;
@@ -536,7 +647,7 @@ impl LocalPack {
             (index, false, Some(std::sync::Arc::new(bytes)))
         } else {
             let index = super::Index::parse(hash, raw)?;
-            let whole = if len <= 8 * 1024 * 1024 {
+            let whole = if len <= MAX_WHOLE_PACK {
                 let mut bytes = vec![0; len as usize];
                 super::file_read_exact_at(&mut file, &mut bytes, 0)?;
                 super::super::odb::bump_pack_window_fill(bytes.len());
@@ -580,10 +691,13 @@ impl LocalPack {
             for pos in 0..count {
                 let offset = index.offset_at_order(pos);
                 let rec_end = index.offset_at_order_end(pos, end);
-                let mut rest = bytes
+                let slice = bytes
                     .get(offset as usize..rec_end as usize)
                     .ok_or(Error::Malformed("pack record bounds"))?;
+                let mut rest = slice;
                 let (kind, size) = read_header(&mut rest, offset, hash)?;
+                let header_len = u8::try_from(slice.len() - rest.len())
+                    .map_err(|_| Error::Malformed("pack record header"))?;
                 let (base, kind) = match kind {
                     Kind::Object(kind) => (FULL, Some(kind)),
                     Kind::Offset(base_off) => (positions.order_of(&index, base_off)? as u32, None),
@@ -600,6 +714,7 @@ impl LocalPack {
                     kind,
                     depth: 0,
                     is_base: false,
+                    header_len,
                 });
             }
         } else {
@@ -622,6 +737,7 @@ impl LocalPack {
                     kind,
                     depth: 0,
                     is_base: false,
+                    header_len: 0,
                 });
             }
         }
@@ -816,17 +932,8 @@ impl LocalPack {
                 if start < at {
                     packet.extend_from_slice(&bytes[start..at]);
                 }
-                // Skip the OFS_DELTA size varint + negative-offset varint directly.
-                let mut cur = at;
-                while cur < bytes.len() && (bytes[cur] & 0x80) != 0 {
-                    cur += 1;
-                }
-                cur += 1;
-                while cur < bytes.len() && (bytes[cur] & 0x80) != 0 {
-                    cur += 1;
-                }
-                cur += 1;
-                if cur > bytes.len() {
+                let cur = at + usize::from(row.header_len);
+                if row.header_len == 0 || cur > bytes.len() {
                     return Err(Error::Malformed("pack delta header"));
                 }
                 start = cur;
@@ -1124,34 +1231,49 @@ impl LocalPack {
         for (pos, row) in self.rows.iter().enumerate() {
             if selected(pos, row) {
                 selected_count += 1;
-                let mut cur = pos;
-                while !need[cur] {
-                    need[cur] = true;
-                    let parent = self.rows[cur].base;
-                    if parent == FULL {
-                        break;
-                    }
-                    cur = parent as usize;
-                }
+                need[pos] = true;
             }
         }
         if selected_count == 0 {
             return Ok(0);
         }
+        if selected_count < count {
+            for pos in 0..count {
+                if need[pos] {
+                    let mut cur = self.rows[pos].base;
+                    while cur != FULL && !need[cur as usize] {
+                        need[cur as usize] = true;
+                        cur = self.rows[cur as usize].base;
+                    }
+                }
+            }
+        }
         let mut children = vec![FULL; count];
         let mut siblings = vec![FULL; count];
         let mut sub_size = vec![1u32; count];
         let mut roots = Vec::new();
-        for (pos, row) in self.rows.iter().enumerate().rev() {
-            if !need[pos] {
-                continue;
+        if selected_count == count {
+            for (pos, row) in self.rows.iter().enumerate().rev() {
+                if row.base == FULL {
+                    roots.push(pos as u32);
+                } else {
+                    let b = row.base as usize;
+                    siblings[pos] = std::mem::replace(&mut children[b], pos as u32);
+                    sub_size[b] = sub_size[b].saturating_add(sub_size[pos]);
+                }
             }
-            if row.base == FULL {
-                roots.push(pos as u32);
-            } else {
-                let b = row.base as usize;
-                siblings[pos] = std::mem::replace(&mut children[b], pos as u32);
-                sub_size[b] = sub_size[b].saturating_add(sub_size[pos]);
+        } else {
+            for (pos, row) in self.rows.iter().enumerate().rev() {
+                if !need[pos] {
+                    continue;
+                }
+                if row.base == FULL {
+                    roots.push(pos as u32);
+                } else {
+                    let b = row.base as usize;
+                    siblings[pos] = std::mem::replace(&mut children[b], pos as u32);
+                    sub_size[b] = sub_size[b].saturating_add(sub_size[pos]);
+                }
             }
         }
         drop(need);
@@ -1169,7 +1291,7 @@ impl LocalPack {
         let failed = AtomicBool::new(false);
         let light_batch = 64usize;
         let total_units = heavy_end + (roots.len() - heavy_end).div_ceil(light_batch);
-        let workers = if cfg!(unix) && selected_count >= 512 && total_units >= 2 {
+        let workers = if cfg!(unix) && selected_count >= 256 && total_units >= 2 {
             std::thread::available_parallelism().map_or(1, |n| n.get().min(12).min(total_units))
         } else {
             1
@@ -1202,7 +1324,7 @@ impl LocalPack {
                 }
                 return Ok(());
             }
-            let (id, header) = if let Some(bytes) = whole_pack {
+            let id = if let Some(bytes) = whole_pack {
                 let offset = self.index.offset_at_order(root);
                 let rec_end = self.index.offset_at_order_end(root, pack_end);
                 let slice = bytes
@@ -1213,18 +1335,15 @@ impl LocalPack {
                 if crc32fast::hash(slice) != crc {
                     return Err(Error::Checksum("pack entry"));
                 }
-                let mut rest = slice;
-                let (header, size) = read_header(&mut rest, offset, hash)?;
-                if !matches!(header, Kind::Object(actual) if actual == kind)
-                    || size != row.size as usize
-                {
-                    return Err(Error::Malformed("pack record changed"));
-                }
+                let size = row.size as usize;
                 if size > object_limit_for_kind(kind) {
                     return Err(Error::Limit("object size"));
                 }
+                let rest = slice
+                    .get(usize::from(row.header_len)..)
+                    .ok_or(Error::Malformed("pack record header"))?;
                 decode.inflate_bytes_into(rest, size, scratch)?;
-                (self.index.oid_at_order(root)?, header)
+                self.index.oid_at_order(root)?
             } else {
                 let entry = self.index.entry_at(root)?;
                 let id = entry.oid.ok_or(Error::Malformed("missing indexed id"))?;
@@ -1233,13 +1352,13 @@ impl LocalPack {
                     None => pack.insert(self.pack.concurrent_reader()?),
                 };
                 let header = p.read_into(entry, decode, None, scratch)?;
-                (id, header)
+                if !matches!(header, Kind::Object(actual) if actual == kind)
+                    || scratch.len() != row.size as usize
+                {
+                    return Err(Error::Malformed("pack record changed"));
+                }
+                id
             };
-            if !matches!(header, Kind::Object(actual) if actual == kind)
-                || scratch.len() != row.size as usize
-            {
-                return Err(Error::Malformed("pack record changed"));
-            }
             if object_id(hash, kind, scratch)? != id {
                 return Err(Error::HashMismatch(id));
             }
@@ -1269,7 +1388,7 @@ impl LocalPack {
                     top.2 = siblings[child];
                     let parent_pos = top.0;
                     let child_row = self.rows[child];
-                    let (child_id, header) = if let Some(bytes) = whole_pack {
+                    let child_id = if let Some(bytes) = whole_pack {
                         let offset = self.index.offset_at_order(child);
                         let rec_end = self.index.offset_at_order_end(child, pack_end);
                         let slice = bytes
@@ -1280,13 +1399,11 @@ impl LocalPack {
                         if crc32fast::hash(slice) != crc {
                             return Err(Error::Checksum("pack entry"));
                         }
-                        let mut rest = slice;
-                        let (header, size) = read_header(&mut rest, offset, hash)?;
-                        if size != child_row.size as usize {
-                            return Err(Error::Malformed("pack record changed"));
-                        }
-                        decode.inflate_bytes_into(rest, size, delta_buf)?;
-                        (self.index.oid_at_order(child)?, header)
+                        let rest = slice
+                            .get(usize::from(child_row.header_len)..)
+                            .ok_or(Error::Malformed("pack record header"))?;
+                        decode.inflate_bytes_into(rest, child_row.size as usize, delta_buf)?;
+                        self.index.oid_at_order(child)?
                     } else {
                         let child_entry = self.index.entry_at(child)?;
                         let child_id = child_entry
@@ -1297,16 +1414,18 @@ impl LocalPack {
                             None => pack.insert(self.pack.concurrent_reader()?),
                         };
                         let header = p.read_into(child_entry, decode, None, delta_buf)?;
-                        (child_id, header)
+                        let valid = match header {
+                            Kind::Offset(offset) => {
+                                self.index.offset_at_order(parent_pos) == offset
+                            }
+                            Kind::Reference(oid) => self.index.oid_at_order(parent_pos)? == oid,
+                            Kind::Object(_) => false,
+                        };
+                        if !valid || delta_buf.len() != child_row.size as usize {
+                            return Err(Error::Malformed("pack record changed"));
+                        }
+                        child_id
                     };
-                    let valid = match header {
-                        Kind::Offset(offset) => self.index.offset_at_order(parent_pos) == offset,
-                        Kind::Reference(oid) => self.index.oid_at_order(parent_pos)? == oid,
-                        Kind::Object(_) => false,
-                    };
-                    if !valid || delta_buf.len() != child_row.size as usize {
-                        return Err(Error::Malformed("pack record changed"));
-                    }
                     let grand = children[child];
                     if grand == FULL {
                         apply_delta_bounded_into(
