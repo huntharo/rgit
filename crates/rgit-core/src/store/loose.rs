@@ -133,10 +133,13 @@ pub(super) fn stream_blob(
 ) -> Result<bool, Error> {
     let mut path = oid.to_hex()?;
     path.insert(2, b'/');
-    if objects.lstat(&path)?.is_none() {
-        return Ok(false);
-    }
-    let (file, meta) = objects.open_read(&path)?;
+    let (file, meta) = match objects.open_read(&path) {
+        Ok(opened) => opened,
+        Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(err) => return Err(err.into()),
+    };
     if meta.len > BLOB_COMPRESSED_LIMIT as u64 {
         return Err(Error::Limit("compressed object size"));
     }

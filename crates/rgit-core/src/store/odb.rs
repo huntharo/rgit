@@ -754,38 +754,28 @@ impl ObjectDatabase {
         Ok(true)
     }
 
-    // Keep speculative header batches local to simple pack layouts.
+    /// Whether batch header resolution (`read_headers_batch`) is beneficial
+    /// for multi-object metadata queries (`ls-tree -l`, `merge-tree`,
+    /// `checkout-index` / `archive` Bomb Guard, `history_filter`).
     pub(crate) fn parallel_headers(&self) -> bool {
-        if self.promisor.is_some() || !self.alternates.is_empty() {
+        if self.promisor.is_some() {
             return false;
         }
+        self.has_pack_dir() || self.alternates.iter().any(|alt| alt.has_pack_dir())
+    }
+
+    fn has_pack_dir(&self) -> bool {
         let Ok(dir) = self.objects.sub(b"pack") else {
             return false;
         };
         let Ok(files) = dir.read_dir_types(b"") else {
             return false;
         };
-        let indexes = files
-            .iter()
-            .filter(|(name, _)| super::midx::valid_idx(name, self.kind))
-            .map(|(name, _)| name.as_slice())
-            .collect::<BTreeSet<_>>();
-        if indexes.is_empty()
-            || indexes.len() > 4
-            || !matches!(
-                dir.lstat(b"multi-pack-index.d/multi-pack-index-chain"),
-                Ok(None)
-            )
-        {
-            return false;
-        }
-        match dir.lstat(b"multi-pack-index") {
-            Ok(None) => true,
-            Ok(Some(meta)) if meta.len >= 1024 * 1024 => {
-                Midx::covered_by_indexes(&dir, self.kind, &indexes).unwrap_or(false)
-            }
-            _ => false,
-        }
+        files.iter().any(|(name, _)| {
+            super::midx::valid_idx(name, self.kind)
+                || name.as_slice() == b"multi-pack-index"
+                || name.as_slice() == b"multi-pack-index.d"
+        })
     }
 
     /// Number of reachable alternate object directories.
@@ -805,6 +795,10 @@ impl ObjectDatabase {
 
     pub(crate) fn local_only(&self) -> bool {
         self.promisor.is_none() && self.alternates.is_empty() && self.replacements.is_empty()
+    }
+
+    pub(crate) fn can_order_by_pack(&self) -> bool {
+        self.promisor.is_none() && self.replacements.is_empty()
     }
 
     pub(crate) fn has_replacements(&self) -> bool {
@@ -994,9 +988,72 @@ impl OdbSession<'_> {
     }
 
     #[doc(hidden)]
+    pub fn read_headers_batch(
+        &mut self,
+        oids: &[Oid],
+    ) -> Result<Vec<Option<(ObjectKind, u64)>>, Error> {
+        self.0.read_headers_batch(oids)
+    }
+
+    #[doc(hidden)]
     pub fn contains_local(&mut self, oid: Oid) -> Result<bool, Error> {
         self.0.contains_local(oid)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    id: crate::fsx::FileId,
+    len: u64,
+    mtime: (i64, u32),
+    ctime: (i64, u32),
+}
+
+impl FileStamp {
+    fn from_meta(meta: crate::fsx::Meta) -> Self {
+        Self {
+            id: meta.id,
+            len: meta.len,
+            mtime: meta.mtime,
+            ctime: meta.ctime,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PackDirStamp {
+    pack_dir: Option<FileStamp>,
+    midx: Option<FileStamp>,
+    has_midx_dir: bool,
+    midx_chain: Option<FileStamp>,
+}
+
+fn observe_pack_dir_stamp(objects: &Anchor) -> Result<PackDirStamp, Error> {
+    let Some(pack_meta) = objects.lstat(b"pack")? else {
+        return Ok(PackDirStamp::default());
+    };
+    if pack_meta.kind != Kind::Dir {
+        return Ok(PackDirStamp::default());
+    }
+    let midx = objects
+        .lstat(b"pack/multi-pack-index")?
+        .map(FileStamp::from_meta);
+    let has_midx_dir = objects
+        .lstat(b"pack/multi-pack-index.d")?
+        .is_some_and(|meta| meta.kind == Kind::Dir);
+    let midx_chain = if has_midx_dir {
+        objects
+            .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")?
+            .map(FileStamp::from_meta)
+    } else {
+        None
+    };
+    Ok(PackDirStamp {
+        pack_dir: Some(FileStamp::from_meta(pack_meta)),
+        midx,
+        has_midx_dir,
+        midx_chain,
+    })
 }
 
 pub(crate) struct ReadSession<D> {
@@ -1014,6 +1071,8 @@ pub(crate) struct ReadSession<D> {
     disable_loose_bloom: bool,
     db: D,
     catalog: Option<Option<Catalog>>,
+    pack_dir_stamp: Option<PackDirStamp>,
+    racy_pack_dir_checked: bool,
     alternates: Vec<ReadSession<Arc<ObjectDatabase>>>,
     object_limit: Option<usize>,
 }
@@ -1652,6 +1711,18 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 }
 
+struct LocalReadFast {
+    found: Option<(Arc<Object>, bool)>,
+    shard_present: bool,
+    checked_loose: bool,
+}
+
+enum StreamPackedBlob {
+    Streamed,
+    NotFound,
+    NeedsFallback,
+}
+
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn new(db: D) -> Self {
         Self::with_limit(db, None)
@@ -1707,6 +1778,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Self {
             db,
             catalog: None,
+            pack_dir_stamp: None,
+            racy_pack_dir_checked: false,
             verify_packs: false,
             pinned: false,
             long_walk: false,
@@ -1730,16 +1803,120 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             .get_or_insert_with(|| LooseShards::scan(&self.db.borrow().objects))
     }
 
-    /// Read `oid` from the first alternate object directory holding it.
-    fn read_alternate(&mut self, oid: Oid) -> Result<Option<Object>, Error> {
-        for alternate in &mut self.alternates {
-            match alternate.read(oid) {
-                Ok(object) => return Ok(Some(object)),
-                Err(Error::MissingObject(missing)) if missing == oid => {}
-                Err(error) => return Err(error),
+    /// Fast local object read: checks pre-existing loose shard+Bloom and local
+    /// packs only, without post-miss loose fallback or alternates/promisor.
+    fn read_local_fast_arc(&mut self, oid: Oid) -> Result<LocalReadFast, Error> {
+        let shard_present = self.shards().contains(oid);
+        let check_loose = shard_present
+            && (self.disable_loose_bloom
+                || self
+                    .loose_blooms
+                    .as_ref()
+                    .is_none_or(|blooms| blooms.may_contain(oid)));
+        if check_loose {
+            bump_loose_probe();
+            if let Some(object) =
+                loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
+            {
+                return Ok(LocalReadFast {
+                    found: Some((Arc::new(object), true)),
+                    shard_present,
+                    checked_loose: true,
+                });
+            }
+            if !self.disable_loose_bloom {
+                let objects = &self.db.borrow().objects;
+                self.loose_blooms
+                    .get_or_insert_with(LooseShardBloomCache::new)
+                    .populate_on_miss(objects, oid);
+            }
+        }
+        match self.read_packed_local_arc(oid) {
+            Ok(object) => Ok(LocalReadFast {
+                found: Some((object, false)),
+                shard_present,
+                checked_loose: check_loose,
+            }),
+            Err(Error::MissingObject(missing)) if missing == oid => Ok(LocalReadFast {
+                found: None,
+                shard_present,
+                checked_loose: check_loose,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Deferred loose object read executed only on a true miss across local
+    /// packs and all alternates, preserving visibility of concurrently written
+    /// loose objects or newly materialized fanout shards.
+    fn retry_loose_read_on_miss(
+        &mut self,
+        oid: Oid,
+        shard_present: bool,
+    ) -> Result<Option<Object>, Error> {
+        let first = oid.as_bytes()[0];
+        let objects = &self.db.borrow().objects;
+        let should_probe = if !shard_present {
+            if objects.lstat(&rgit_kernel::oid::hex_byte(first))?.is_some() {
+                if let Some(shards) = &mut self.loose_shards {
+                    shards.mark(first);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if !should_probe {
+            return Ok(None);
+        }
+        bump_loose_probe();
+        if let Some(object) = loose::read_bounded(objects, oid, self.object_limit)? {
+            if let Some(blooms) = &mut self.loose_blooms {
+                blooms.record_present(oid);
+            }
+            return Ok(Some(object));
+        }
+        Ok(None)
+    }
+
+    /// Read `oid` from the first alternate object directory holding it,
+    /// deferring post-miss loose rechecks across alternates until every
+    /// alternate's fast loose+packed pass has missed.
+    fn read_alternate_arc(&mut self, oid: Oid) -> Result<Option<Arc<Object>>, Error> {
+        let mut alt_shard = [0u64; 4];
+        let mut alt_checked = [0u64; 4];
+        for (idx, alternate) in self.alternates.iter_mut().enumerate() {
+            let fast = alternate.read_local_fast_arc(oid)?;
+            if idx < 256 {
+                if fast.shard_present {
+                    alt_shard[idx / 64] |= 1u64 << (idx % 64);
+                }
+                if fast.checked_loose {
+                    alt_checked[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+            if let Some((object, _)) = fast.found {
+                return Ok(Some(object));
+            }
+        }
+        for (idx, alternate) in self.alternates.iter_mut().enumerate() {
+            let checked = idx < 256 && (alt_checked[idx / 64] & (1u64 << (idx % 64))) != 0;
+            if !checked {
+                let shard_present = idx < 256 && (alt_shard[idx / 64] & (1u64 << (idx % 64))) != 0;
+                if let Some(object) = alternate.retry_loose_read_on_miss(oid, shard_present)? {
+                    return Ok(Some(Arc::new(object)));
+                }
             }
         }
         Ok(None)
+    }
+
+    /// Read `oid` from the first alternate object directory holding it.
+    fn read_alternate(&mut self, oid: Oid) -> Result<Option<Object>, Error> {
+        self.read_alternate_arc(oid)
+            .map(|opt| opt.map(Arc::unwrap_or_clone))
     }
 
     pub(crate) fn replacement_oid(&self, oid: Oid) -> Result<Oid, Error> {
@@ -1753,83 +1930,100 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// Zero-copy object read returning an `Arc<Object>` directly from the
     /// session's delta base cache when packed, avoiding redundant payload clones.
     pub(crate) fn read_arc(&mut self, oid: Oid) -> Result<Arc<Object>, Error> {
-        let oid = self.replacement_oid(oid)?;
-        let db = self.db.borrow();
-        if oid.kind() != db.kind {
-            return Err(Error::Malformed("object ID for this repository"));
-        }
-        let shard_present = self.shards().contains(oid);
-        let check_loose = shard_present
-            && (self.disable_loose_bloom
-                || self
-                    .loose_blooms
-                    .as_ref()
-                    .is_none_or(|blooms| blooms.may_contain(oid)));
-        if check_loose {
-            bump_loose_probe();
-            if let Some(object) =
-                loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
-            {
-                super::bump_odb_object_read(object.kind);
-                return Ok(Arc::new(object));
-            }
-            if !self.disable_loose_bloom {
-                let objects = &self.db.borrow().objects;
-                self.loose_blooms
-                    .get_or_insert_with(LooseShardBloomCache::new)
-                    .populate_on_miss(objects, oid);
-            }
-        }
-        let result = self.read_packed_arc(oid);
-        if !check_loose && matches!(&result, Err(Error::MissingObject(id)) if *id == oid) {
-            let first = oid.as_bytes()[0];
-            let objects = &self.db.borrow().objects;
-            let should_probe = if !shard_present {
-                if objects.lstat(&rgit_kernel::oid::hex_byte(first))?.is_some() {
-                    self.loose_shards.get_or_insert_default().mark(first);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            };
-            if should_probe {
-                bump_loose_probe();
-                if let Some(object) = loose::read_bounded(objects, oid, self.object_limit)? {
-                    if let Some(blooms) = &mut self.loose_blooms {
-                        blooms.record_present(oid);
-                    }
-                    super::bump_odb_object_read(object.kind);
-                    return Ok(Arc::new(object));
-                }
-            }
-        }
-        if let Ok(object) = &result {
-            super::bump_odb_object_read(object.kind);
-        }
-        result
+        self.read_arc_with_origin(oid).map(|(object, _)| object)
     }
 
-    fn read_packed_arc(&mut self, oid: Oid) -> Result<Arc<Object>, Error> {
-        match self.read_packed_local_arc(oid) {
-            Err(Error::MissingObject(missing)) if missing == oid => {
-                if let Some(object) = self.read_alternate(oid)? {
-                    return Ok(Arc::new(object));
-                }
-                if self.db.borrow().promisor.is_none() {
-                    return Err(Error::MissingObject(oid));
-                }
-                self.prefetch([oid])?;
-                if let Some(object) =
-                    loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
-                {
-                    return Ok(Arc::new(object));
-                }
-                self.read_packed_local_arc(oid)
-            }
-            result => result,
+    /// Shared implementation for `read_arc` and `read_with_origin`.
+    /// Returns `(object, is_local_loose)`.
+    fn read_arc_with_origin(&mut self, oid: Oid) -> Result<(Arc<Object>, bool), Error> {
+        let oid = self.replacement_oid(oid)?;
+        if oid.kind() != self.db.borrow().kind {
+            return Err(Error::Malformed("object ID for this repository"));
         }
+        let local = self.read_local_fast_arc(oid)?;
+        if let Some((object, is_loose)) = local.found {
+            super::bump_odb_object_read(object.kind);
+            return Ok((object, is_loose));
+        }
+        let mut alt_shard = [0u64; 4];
+        let mut alt_checked = [0u64; 4];
+        for (idx, alternate) in self.alternates.iter_mut().enumerate() {
+            let alt = alternate.read_local_fast_arc(oid)?;
+            if idx < 256 {
+                if alt.shard_present {
+                    alt_shard[idx / 64] |= 1u64 << (idx % 64);
+                }
+                if alt.checked_loose {
+                    alt_checked[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+            if let Some((object, _)) = alt.found {
+                super::bump_odb_object_read(object.kind);
+                return Ok((object, false));
+            }
+        }
+        // A fetch or concurrent loose writer can materialize a new loose
+        // object or shard during a session. On a true miss across local packs
+        // and all alternates, recheck loose storage in precedence order (local
+        // first, then alternates) before any promisor prefetch.
+        if !local.checked_loose
+            && let Some(object) = self.retry_loose_read_on_miss(oid, local.shard_present)?
+        {
+            super::bump_odb_object_read(object.kind);
+            return Ok((Arc::new(object), true));
+        }
+        for (idx, alternate) in self.alternates.iter_mut().enumerate() {
+            let checked = idx < 256 && (alt_checked[idx / 64] & (1u64 << (idx % 64))) != 0;
+            if !checked {
+                let alt_shard_present =
+                    idx < 256 && (alt_shard[idx / 64] & (1u64 << (idx % 64))) != 0;
+                if let Some(object) = alternate.retry_loose_read_on_miss(oid, alt_shard_present)? {
+                    super::bump_odb_object_read(object.kind);
+                    return Ok((Arc::new(object), false));
+                }
+            }
+        }
+        // A concurrent repack or fetch can also publish a brand-new packfile
+        // after this session opened its catalog. Refresh only stores whose
+        // `objects/pack/` index list actually changed before giving up.
+        if self.refresh_catalog_if_changed()? {
+            match self.read_packed_local_arc(oid) {
+                Ok(object) => {
+                    super::bump_odb_object_read(object.kind);
+                    return Ok((object, false));
+                }
+                Err(Error::MissingObject(missing)) if missing == oid => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for alternate in &mut self.alternates {
+            if alternate.refresh_catalog_if_changed()? {
+                match alternate.read_packed_local_arc(oid) {
+                    Ok(object) => {
+                        super::bump_odb_object_read(object.kind);
+                        return Ok((object, false));
+                    }
+                    Err(Error::MissingObject(missing)) if missing == oid => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if self.db.borrow().promisor.is_none() {
+            return Err(Error::MissingObject(oid));
+        }
+        let object = self.read_after_promisor_prefetch_arc(oid)?;
+        super::bump_odb_object_read(object.kind);
+        Ok((object, false))
+    }
+
+    fn read_after_promisor_prefetch_arc(&mut self, oid: Oid) -> Result<Arc<Object>, Error> {
+        self.prefetch([oid])?;
+        if let Some(object) =
+            loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
+        {
+            return Ok(Arc::new(object));
+        }
+        self.read_packed_local_arc(oid)
     }
 
     fn read_packed_local_arc(&mut self, oid: Oid) -> Result<Arc<Object>, Error> {
@@ -1937,16 +2131,63 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             return Err(Error::Malformed("object ID for this repository"));
         }
         super::count_work(|w| w.header_lookups += 1);
-        let mut header = self.local_header(oid)?;
-        for alternate in &mut self.alternates {
-            if header.is_some() {
-                break;
+        let (mut header, local_probed) = self.local_header_fast(oid)?;
+        // Alternates are bounded by `alternates::MAX_STORES` (256), so a
+        // 256-bit stack mask avoids heap allocation on every lookup.
+        let mut alt_probed = [0u64; 4];
+        if header.is_none() {
+            for (idx, alternate) in self.alternates.iter_mut().enumerate() {
+                let (alt_header, probed) = alternate.local_header_fast(oid)?;
+                if probed && idx < 256 {
+                    alt_probed[idx / 64] |= 1u64 << (idx % 64);
+                }
+                if alt_header.is_some() {
+                    header = alt_header;
+                    break;
+                }
             }
-            header = alternate.local_header(oid)?;
+        }
+        // Only after local packs and every alternate's fast loose+packed pass
+        // have missed do we recheck loose storage for concurrently created
+        // loose objects or newly materialized fanout shards.
+        if header.is_none() {
+            if !local_probed {
+                header = self.retry_loose_header_on_miss(oid)?;
+            }
+            if header.is_none() {
+                for (idx, alternate) in self.alternates.iter_mut().enumerate() {
+                    let already_probed =
+                        idx < 256 && (alt_probed[idx / 64] & (1u64 << (idx % 64))) != 0;
+                    if !already_probed {
+                        header = alternate.retry_loose_header_on_miss(oid)?;
+                        if header.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if header.is_none() && self.refresh_catalog_if_changed()? {
+                header = self.local_packed_header(oid)?;
+            }
+            if header.is_none() {
+                for alternate in &mut self.alternates {
+                    if alternate.refresh_catalog_if_changed()? {
+                        header = alternate.local_packed_header(oid)?;
+                        if header.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if header.is_none() && self.db.borrow().promisor.is_some() {
             self.prefetch([oid])?;
-            header = self.local_header(oid)?;
+            let (fetched, probed) = self.local_header_fast(oid)?;
+            header = match fetched {
+                Some(h) => Some(h),
+                None if !probed => self.retry_loose_header_on_miss(oid)?,
+                None => None,
+            };
         }
         let (kind, size) = header.ok_or(Error::MissingObject(oid))?;
         // The default limit bounds pack reconstruction. A staged loose
@@ -1959,7 +2200,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok((kind, size))
     }
 
-    fn local_header(&mut self, oid: Oid) -> Result<Option<(ObjectKind, u64)>, Error> {
+    /// Fast local header lookup: checks pre-existing loose shards (or the
+    /// cold 1-2 probe shortcut) and local packs, without performing a post-miss
+    /// loose fallback. Returns `(header, probed_loose)`.
+    fn local_header_fast(&mut self, oid: Oid) -> Result<(Option<(ObjectKind, u64)>, bool), Error> {
         // On the first 1-2 header lookups of a cold session (e.g. `rev-parse`,
         // `for-each-ref --count=100` where all refs share a few commits), avoid
         // paying 4 syscalls (`openat(".")` + 2x `getdents64` + `close`) to scan
@@ -1971,21 +2215,212 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             self.may_be_loose(oid)
         };
         if probe && let Some(header) = self.db.borrow().loose_header(oid)? {
-            return Ok(Some(header));
+            return Ok((Some(header), true));
         }
-        let packed = self.with_points(|db, catalog| {
-            let Some(catalog) = catalog else {
-                return Ok(None);
-            };
-            let Some((slot, entry)) = catalog.lookup_entry(oid, false)? else {
-                return Ok(None);
-            };
-            catalog.resolve_header(db, slot, entry).map(Some)
-        })?;
-        if !probe && packed.is_none() {
-            return self.db.borrow().loose_header(oid);
+        let packed = self.local_packed_header(oid)?;
+        Ok((packed, probe))
+    }
+
+    /// Deferred loose-header recheck executed only on a true miss across local
+    /// packs and all alternates, preserving visibility of concurrently written
+    /// loose objects and updating cached shard/Bloom state on hit.
+    fn retry_loose_header_on_miss(&mut self, oid: Oid) -> Result<Option<(ObjectKind, u64)>, Error> {
+        let header = self.db.borrow().loose_header(oid)?;
+        if header.is_some() {
+            if let Some(shards) = &mut self.loose_shards {
+                shards.mark(oid.as_bytes()[0]);
+            }
+            if let Some(blooms) = &mut self.loose_blooms {
+                blooms.record_present(oid);
+            }
         }
-        Ok(packed)
+        Ok(header)
+    }
+
+    fn has_local_packs(&mut self) -> Result<bool, Error> {
+        self.with_points(|_, catalog| Ok(catalog.is_some()))
+    }
+
+    fn invalidate_catalog(&mut self) {
+        self.catalog = None;
+        self.pack_dir_stamp = None;
+        self.racy_pack_dir_checked = false;
+    }
+
+    /// Check whether `objects/pack` or its MIDX publication files changed since
+    /// the cached catalog was discovered (for example from a concurrent repack,
+    /// fetch, or MIDX replacement/chain growth). Uses O(1) metadata stamps so
+    /// repeated misses against an unchanged store never enumerate `objects/pack`
+    /// in O(N × P), and skips MIDX probes when `objects/pack` is unchanged and
+    /// held no MIDX / `multi-pack-index.d` at discovery (with a one-shot
+    /// per-stamp directory check guarding same-tick coarse-mtime additions).
+    fn refresh_catalog_if_changed(&mut self) -> Result<bool, Error> {
+        if self.pinned || self.catalog.is_none() {
+            return Ok(false);
+        }
+        let pack_dir = {
+            let db = self.db.borrow();
+            db.objects
+                .lstat(b"pack")?
+                .filter(|meta| meta.kind == Kind::Dir)
+                .map(FileStamp::from_meta)
+        };
+        if let Some(prev) = self.pack_dir_stamp
+            && pack_dir == prev.pack_dir
+            && self.racy_pack_dir_checked
+        {
+            if prev.midx.is_some() {
+                let midx = self
+                    .db
+                    .borrow()
+                    .objects
+                    .lstat(b"pack/multi-pack-index")?
+                    .map(FileStamp::from_meta);
+                if midx != prev.midx {
+                    self.invalidate_catalog();
+                    return Ok(true);
+                }
+            }
+            if prev.has_midx_dir || prev.midx_chain.is_some() {
+                let midx_chain = self
+                    .db
+                    .borrow()
+                    .objects
+                    .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")?
+                    .map(FileStamp::from_meta);
+                if midx_chain != prev.midx_chain {
+                    self.invalidate_catalog();
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let Some(pack_stamp) = pack_dir else {
+            self.pack_dir_stamp = Some(PackDirStamp::default());
+            self.racy_pack_dir_checked = true;
+            return Ok(false);
+        };
+        let (changed, next_stamp) = {
+            let db = self.db.borrow();
+            let pack_anchor = match db.objects.sub(b"pack") {
+                Ok(dir) => dir,
+                Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.pack_dir_stamp = Some(PackDirStamp::default());
+                    self.racy_pack_dir_checked = true;
+                    return Ok(false);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let entries = pack_anchor.read_dir_types(b"")?;
+            let has_midx_entry = entries
+                .iter()
+                .any(|(name, _)| name.as_slice() == b"multi-pack-index");
+            let has_midx_dir = entries
+                .iter()
+                .any(|(name, _)| name.as_slice() == b"multi-pack-index.d")
+                && pack_anchor
+                    .lstat(b"multi-pack-index.d")?
+                    .is_some_and(|meta| meta.kind == Kind::Dir);
+            let midx = if has_midx_entry {
+                pack_anchor
+                    .lstat(b"multi-pack-index")?
+                    .map(FileStamp::from_meta)
+            } else {
+                None
+            };
+            let midx_chain = if has_midx_dir {
+                pack_anchor
+                    .lstat(b"multi-pack-index.d/multi-pack-index-chain")?
+                    .map(FileStamp::from_meta)
+            } else {
+                None
+            };
+            let next_stamp = PackDirStamp {
+                pack_dir: Some(pack_stamp),
+                midx,
+                has_midx_dir,
+                midx_chain,
+            };
+            let midx_changed = self
+                .pack_dir_stamp
+                .is_some_and(|prev| prev.midx != midx || prev.midx_chain != midx_chain);
+            let hash = db.kind;
+            let catalog_changed = midx_changed
+                || match &self.catalog {
+                    None => false,
+                    Some(None) => entries.iter().any(|(name, _)| {
+                        valid_idx(name, hash)
+                            || name.as_slice() == b"multi-pack-index"
+                            || name.as_slice() == b"multi-pack-index.d"
+                    }),
+                    Some(Some(cat)) => {
+                        let known_set: Option<HashSet<&[u8]>> = (cat.slots.len() > 16)
+                            .then(|| cat.slots.iter().map(|s| s.idx_name.as_slice()).collect());
+                        let mut any_new_idx = false;
+                        for (name, _) in &entries {
+                            if valid_idx(name, hash) {
+                                let known = match &known_set {
+                                    Some(set) => set.contains(name.as_slice()),
+                                    None => cat.slots.iter().any(|slot| slot.idx_name == *name),
+                                };
+                                if !known {
+                                    any_new_idx = true;
+                                    break;
+                                }
+                            }
+                        }
+                        any_new_idx
+                    }
+                };
+            (catalog_changed, next_stamp)
+        };
+        if changed {
+            self.invalidate_catalog();
+            return Ok(true);
+        }
+        self.pack_dir_stamp = Some(next_stamp);
+        self.racy_pack_dir_checked = true;
+        Ok(false)
+    }
+
+    /// Resolve a batch of `(oid, result_slot)` candidates against this store's
+    /// local packs only, writing hits into `results[result_slot]` and returning
+    /// the number of resolved entries.
+    fn resolve_local_packed_candidates(
+        &mut self,
+        candidates: &mut [(Oid, usize)],
+        results: &mut [Option<(ObjectKind, u64)>],
+    ) -> Result<usize, Error> {
+        if candidates.is_empty() || !self.has_local_packs()? {
+            return Ok(0);
+        }
+        candidates.sort_unstable_by_key(|&(oid, _)| oid);
+        let mut unique_oids: Vec<Oid> = Vec::with_capacity(candidates.len());
+        let mut unique_groups: Vec<(usize, usize)> = Vec::with_capacity(candidates.len());
+        {
+            let mut start = 0usize;
+            while start < candidates.len() {
+                let oid = candidates[start].0;
+                let mut end = start + 1;
+                while end < candidates.len() && candidates[end].0 == oid {
+                    end += 1;
+                }
+                unique_oids.push(oid);
+                unique_groups.push((start, end));
+                start = end;
+            }
+        }
+        let unique_headers = self.resolve_packed_headers_sorted(&unique_oids)?;
+        let mut resolved = 0usize;
+        for ((start, end), header) in unique_groups.into_iter().zip(unique_headers) {
+            if let Some(hdr) = header {
+                resolved += end - start;
+                for &(_, orig_idx) in &candidates[start..end] {
+                    results[orig_idx] = Some(hdr);
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     /// Resolve headers `(ObjectKind, uncompressed_size)` for a batch of exact OIDs
@@ -2047,70 +2482,152 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
 
         let mut unresolved = packed_candidates.len();
-        if !packed_candidates.is_empty() {
-            // Sort and deduplicate candidate OIDs for sorted/parallel .idx lookups.
-            packed_candidates.sort_unstable_by_key(|&(oid, _)| oid);
-            let mut unique_oids: Vec<Oid> = Vec::with_capacity(packed_candidates.len());
-            let mut unique_groups: Vec<(usize, usize)> =
-                Vec::with_capacity(packed_candidates.len());
-            {
-                let mut start = 0usize;
-                while start < packed_candidates.len() {
-                    let oid = packed_candidates[start].0;
-                    let mut end = start + 1;
-                    while end < packed_candidates.len() && packed_candidates[end].0 == oid {
-                        end += 1;
-                    }
-                    unique_oids.push(oid);
-                    unique_groups.push((start, end));
-                    start = end;
-                }
-            }
-            let unique_headers = self.resolve_packed_headers_sorted(&unique_oids)?;
-            for ((start, end), header) in unique_groups.into_iter().zip(unique_headers) {
-                if let Some(hdr) = header {
-                    unresolved -= end - start;
-                    for &(_, orig_idx) in &packed_candidates[start..end] {
-                        results[orig_idx] = Some(hdr);
-                    }
-                }
-            }
-        }
+        unresolved -= self.resolve_local_packed_candidates(&mut packed_candidates, &mut results)?;
 
         if unresolved == 0 && self.object_limit.is_none() {
             return Ok(results);
         }
 
-        // Fallbacks for any unresolved OIDs: concurrent loose writes, alternates, promisor.
         let check_oids = if no_replacements {
             oids
         } else {
             &resolved_oids
         };
-        for (i, &oid) in check_oids.iter().enumerate() {
-            if results[i].is_none() {
+
+        // Fast-path batch resolution across alternates (pre-existing loose
+        // shards + sorted/batched alternate pack lookups) BEFORE any post-miss
+        // local loose recheck, so alternate-backed objects pay zero redundant
+        // local ENOENT loose probes.
+        //
+        // Track per-alternate loose probes with a lazily allocated, compacted
+        // 256-bit mask parallel to `remaining` (`MAX_STORES == 256`): 0 bytes
+        // when alternates have no loose misses, and strictly O(|remaining|)
+        // independent of alternate count otherwise (dropping resolved rows).
+        let mut remaining: Vec<usize> = if unresolved > 0 {
+            (0..check_oids.len())
+                .filter(|&i| results[i].is_none())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut alt_probed: Vec<[u64; 4]> = Vec::new();
+        if unresolved > 0 && !self.alternates.is_empty() {
+            let mut alt_candidates: Vec<(Oid, usize)> = Vec::with_capacity(remaining.len());
+            for (alt_idx, alternate) in self.alternates.iter_mut().enumerate() {
+                if remaining.is_empty() {
+                    break;
+                }
+                let alt_no_loose = alternate.shards().is_empty();
+                alt_candidates.clear();
+                for (pos, &i) in remaining.iter().enumerate() {
+                    let oid = check_oids[i];
+                    if !alt_no_loose && alternate.may_be_loose(oid) {
+                        if let Some(header) = alternate.db.loose_header(oid)? {
+                            results[i] = Some(header);
+                            unresolved -= 1;
+                            continue;
+                        }
+                        if alt_idx < 256 {
+                            if alt_probed.is_empty() {
+                                alt_probed.resize(remaining.len(), [0u64; 4]);
+                            }
+                            alt_probed[pos][alt_idx / 64] |= 1u64 << (alt_idx % 64);
+                        }
+                    }
+                    alt_candidates.push((oid, i));
+                }
+                unresolved -=
+                    alternate.resolve_local_packed_candidates(&mut alt_candidates, &mut results)?;
+                if unresolved == 0 {
+                    remaining.clear();
+                    alt_probed.clear();
+                    break;
+                }
+                // Compact `remaining` and `alt_probed` together so resolved rows
+                // drop their probe masks immediately.
+                let mut write = 0usize;
+                for read in 0..remaining.len() {
+                    let orig_idx = remaining[read];
+                    if results[orig_idx].is_none() {
+                        remaining[write] = orig_idx;
+                        if !alt_probed.is_empty() {
+                            alt_probed[write] = alt_probed[read];
+                        }
+                        write += 1;
+                    }
+                }
+                remaining.truncate(write);
+                if !alt_probed.is_empty() {
+                    alt_probed.truncate(write);
+                }
+            }
+        }
+
+        // Deferred fallbacks ONLY for true misses after local + all alternates'
+        // fast paths: concurrent loose writes (local first, then alternates),
+        // at-most-once catalog refresh per changed store, and promisor prefetch.
+        if !remaining.is_empty() {
+            let mut still_missing: Vec<(Oid, usize)> = Vec::new();
+            for (pos, &i) in remaining.iter().enumerate() {
+                let oid = check_oids[i];
                 let mut header = if no_loose_shards || !loose_probed[i] {
-                    self.db.borrow().loose_header(oid)?
+                    self.retry_loose_header_on_miss(oid)?
                 } else {
                     None
                 };
+                if header.is_none() {
+                    let mask = alt_probed.get(pos).copied().unwrap_or([0u64; 4]);
+                    for (alt_idx, alternate) in self.alternates.iter_mut().enumerate() {
+                        let already_probed =
+                            alt_idx < 256 && (mask[alt_idx / 64] & (1u64 << (alt_idx % 64))) != 0;
+                        if !already_probed {
+                            header = alternate.retry_loose_header_on_miss(oid)?;
+                            if header.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(hdr) = header {
+                    results[i] = Some(hdr);
+                } else {
+                    still_missing.push((oid, i));
+                }
+            }
+            if !still_missing.is_empty() {
+                if self.refresh_catalog_if_changed()? {
+                    self.resolve_local_packed_candidates(&mut still_missing, &mut results)?;
+                    still_missing.retain(|&(_, i)| results[i].is_none());
+                }
                 for alternate in &mut self.alternates {
-                    if header.is_some() {
+                    if still_missing.is_empty() {
                         break;
                     }
-                    header = alternate.local_header(oid)?;
+                    if alternate.refresh_catalog_if_changed()? {
+                        alternate
+                            .resolve_local_packed_candidates(&mut still_missing, &mut results)?;
+                        still_missing.retain(|&(_, i)| results[i].is_none());
+                    }
                 }
-                if header.is_none() && self.db.borrow().promisor.is_some() {
-                    self.prefetch([oid])?;
-                    header = self.local_header(oid)?;
-                }
-                results[i] = header;
             }
-            if let Some((_, size)) = results[i]
-                && let Some(cap) = self.object_limit
-                && size > cap as u64
-            {
-                return Err(Error::Limit("object size"));
+            if !still_missing.is_empty() && self.db.borrow().promisor.is_some() {
+                for (oid, i) in still_missing {
+                    self.prefetch([oid])?;
+                    let (fetched, probed) = self.local_header_fast(oid)?;
+                    results[i] = match fetched {
+                        Some(h) => Some(h),
+                        None if !probed => self.retry_loose_header_on_miss(oid)?,
+                        None => None,
+                    };
+                }
+            }
+        }
+
+        if let Some(cap) = self.object_limit {
+            for (_, size) in results.iter().flatten() {
+                if *size > cap as u64 {
+                    return Err(Error::Limit("object size"));
+                }
             }
         }
         Ok(results)
@@ -2575,65 +3092,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
     /// Only local loose copies need a durability barrier at checkout.
     pub(crate) fn read_with_origin(&mut self, oid: Oid) -> Result<(Object, bool), Error> {
-        let oid = self.replacement_oid(oid)?;
-        let db = self.db.borrow();
-        if oid.kind() != db.kind {
-            return Err(Error::Malformed("object ID for this repository"));
-        }
-        let shard_present = self.shards().contains(oid);
-        let check_loose = shard_present
-            && (self.disable_loose_bloom
-                || self
-                    .loose_blooms
-                    .as_ref()
-                    .is_none_or(|blooms| blooms.may_contain(oid)));
-        if check_loose {
-            bump_loose_probe();
-            if let Some(object) =
-                loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
-            {
-                super::bump_odb_object_read(object.kind);
-                return Ok((object, true));
-            }
-            if !self.disable_loose_bloom {
-                let objects = &self.db.borrow().objects;
-                self.loose_blooms
-                    .get_or_insert_with(LooseShardBloomCache::new)
-                    .populate_on_miss(objects, oid);
-            }
-        }
-        let result = self.read_packed(oid);
-        // A fetch or concurrent loose writer can materialize a new loose
-        // object or shard during a session. On a packed miss, fall back to
-        // direct loose read whenever the initial loose probe was skipped.
-        if !check_loose && matches!(&result, Err(Error::MissingObject(id)) if *id == oid) {
-            let first = oid.as_bytes()[0];
-            let objects = &self.db.borrow().objects;
-            let should_probe = if !shard_present {
-                if objects.lstat(&rgit_kernel::oid::hex_byte(first))?.is_some() {
-                    self.loose_shards.get_or_insert_default().mark(first);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            };
-            if should_probe {
-                bump_loose_probe();
-                if let Some(object) = loose::read_bounded(objects, oid, self.object_limit)? {
-                    if let Some(blooms) = &mut self.loose_blooms {
-                        blooms.record_present(oid);
-                    }
-                    super::bump_odb_object_read(object.kind);
-                    return Ok((object, true));
-                }
-            }
-        }
-        if let Ok(object) = &result {
-            super::bump_odb_object_read(object.kind);
-        }
-        result.map(|object| (object, false))
+        let (object, loose) = self.read_arc_with_origin(oid)?;
+        Ok((Arc::unwrap_or_clone(object), loose))
     }
 
     pub(crate) fn read_packed(&mut self, oid: Oid) -> Result<Object, Error> {
@@ -2645,13 +3105,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 if self.db.borrow().promisor.is_none() {
                     return Err(Error::MissingObject(oid));
                 }
-                self.prefetch([oid])?;
-                if let Some(object) =
-                    loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
-                {
-                    return Ok(object);
-                }
-                self.read_packed_local(oid)
+                self.read_after_promisor_prefetch_arc(oid)
+                    .map(Arc::unwrap_or_clone)
             }
             result => result,
         }
@@ -2663,6 +3118,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
         // Another process may already have installed a promised pack.
         self.catalog = None;
+        self.pack_dir_stamp = None;
+        self.racy_pack_dir_checked = false;
         self.loose_shards = None;
         self.loose_blooms = None;
         let mut missing = BTreeSet::new();
@@ -2675,6 +3132,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             crate::transport::promisor::fetch_missing(repo, missing)?;
         }
         self.catalog = None;
+        self.pack_dir_stamp = None;
+        self.racy_pack_dir_checked = false;
         self.loose_shards = None;
         self.loose_blooms = None;
         Ok(())
@@ -2757,26 +3216,75 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     pub(crate) fn reader_lanes(&self, maximum: usize) -> usize {
-        let slots = match &self.catalog {
+        let mut any_opened = self.catalog.is_some();
+        let mut slots = match &self.catalog {
             Some(Some(catalog)) => catalog.slots.len(),
-            Some(None) => 0,
-            None => return 1,
+            Some(None) | None => 0,
         };
+        for alternate in &self.alternates {
+            if let Some(cat) = &alternate.catalog {
+                any_opened = true;
+                if let Some(catalog) = cat {
+                    slots = slots.saturating_add(catalog.slots.len());
+                }
+            }
+        }
+        if !any_opened {
+            return 1;
+        }
         let budget = reader_budget(crate::fsx::descriptor_limit(), slots);
         std::thread::available_parallelism().map_or(1, |n| n.get().min(maximum).min(budget))
     }
 
     fn pack_positions(&mut self, ids: &[Oid]) -> Result<Vec<(usize, u64)>, Error> {
-        self.with_points(|_, mut catalog| {
-            let mut positions = Vec::with_capacity(ids.len());
-            for &id in ids {
-                let entry = match &mut catalog {
-                    Some(c) => c.lookup(id)?,
-                    None => None,
-                };
-                positions.push(entry.map_or((usize::MAX, 0), |(slot, e)| (slot, e.offset)));
+        let mut positions = vec![(usize::MAX, 0u64); ids.len()];
+        let mut remaining = ids.len();
+        self.fill_local_pack_positions(0, ids, &mut positions, &mut remaining)?;
+        for (alt_idx, alternate) in self.alternates.iter_mut().enumerate() {
+            if remaining == 0 {
+                break;
             }
-            Ok(positions)
+            alternate.fill_local_pack_positions(
+                alt_idx + 1,
+                ids,
+                &mut positions,
+                &mut remaining,
+            )?;
+        }
+        Ok(positions)
+    }
+
+    fn fill_local_pack_positions(
+        &mut self,
+        store_idx: usize,
+        ids: &[Oid],
+        positions: &mut [(usize, u64)],
+        remaining: &mut usize,
+    ) -> Result<(), Error> {
+        if *remaining == 0 {
+            return Ok(());
+        }
+        let store_prefix = store_idx << 16;
+        self.with_points(|_, mut catalog| {
+            let Some(c) = catalog.as_deref_mut() else {
+                return Ok(());
+            };
+            for (pos, &id) in positions.iter_mut().zip(ids) {
+                if pos.0 != usize::MAX {
+                    continue;
+                }
+                if let Some((slot, e)) = c.lookup(id)? {
+                    // `PACK_LIMIT` is 4,096 (< 2^16) and `MAX_STORES` is 256,
+                    // so `(store_idx << 16) | slot` uniquely identifies every
+                    // `(store, pack_slot)` pair without colliding with `usize::MAX`.
+                    *pos = (store_prefix | (slot & 0xffff), e.offset);
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            Ok(())
         })
     }
 
@@ -2794,9 +3302,31 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 super::bump_odb_object_read(ObjectKind::Blob);
                 return Ok(true);
             }
-            if self.stream_packed_blob(oid, out)? {
-                super::bump_odb_object_read(ObjectKind::Blob);
-                return Ok(false);
+            match self.stream_packed_blob_status(oid, out)? {
+                StreamPackedBlob::Streamed => {
+                    super::bump_odb_object_read(ObjectKind::Blob);
+                    return Ok(false);
+                }
+                StreamPackedBlob::NeedsFallback => {}
+                StreamPackedBlob::NotFound => {
+                    for alternate in &mut self.alternates {
+                        if alternate.may_be_loose(oid) {
+                            if loose::stream_blob(&alternate.db.objects, oid, out)? {
+                                super::bump_odb_object_read(ObjectKind::Blob);
+                                return Ok(false);
+                            }
+                            break;
+                        }
+                        match alternate.stream_packed_blob_status(oid, out)? {
+                            StreamPackedBlob::Streamed => {
+                                super::bump_odb_object_read(ObjectKind::Blob);
+                                return Ok(false);
+                            }
+                            StreamPackedBlob::NotFound => {}
+                            StreamPackedBlob::NeedsFallback => break,
+                        }
+                    }
+                }
             }
         }
         // Replacements, alternate stores and reference deltas use the
@@ -2835,19 +3365,30 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         oid: Oid,
         out: &mut dyn std::io::Write,
     ) -> Result<bool, Error> {
+        Ok(matches!(
+            self.stream_packed_blob_status(oid, out)?,
+            StreamPackedBlob::Streamed
+        ))
+    }
+
+    fn stream_packed_blob_status(
+        &mut self,
+        oid: Oid,
+        out: &mut dyn std::io::Write,
+    ) -> Result<StreamPackedBlob, Error> {
         if self.replacement_oid(oid)? != oid
             || self.may_be_loose(oid)
             || self.verify_packs
             || self.object_limit.is_some()
         {
-            return Ok(false);
+            return Ok(StreamPackedBlob::NeedsFallback);
         }
         self.with_points(|db, catalog| {
             let Some(catalog) = catalog else {
-                return Ok(false);
+                return Ok(StreamPackedBlob::NotFound);
             };
             let Some((slot, entry)) = catalog.lookup(oid)? else {
-                return Ok(false);
+                return Ok(StreamPackedBlob::NotFound);
             };
             let mut decode = catalog.decode.take().unwrap_or_default();
             let direct =
@@ -2856,11 +3397,11 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     .stream_direct_blob(entry, oid, &mut decode, out)?;
             catalog.decode = Some(decode);
             if direct.is_some() {
-                return Ok(true);
+                return Ok(StreamPackedBlob::Streamed);
             }
             let (kind, delta) = catalog.read(slot, entry, None)?;
             let pack::Kind::Offset(offset) = kind else {
-                return Ok(false);
+                return Ok(StreamPackedBlob::NeedsFallback);
             };
             let base = catalog.at(slot, offset, None)?;
             let resolved = Self::resolve_entry(
@@ -2879,10 +3420,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 return Err(Error::Limit("delta chain instructions").into());
             }
             if resolved.object.kind != ObjectKind::Blob {
-                return Ok(false);
+                return Ok(StreamPackedBlob::NeedsFallback);
             }
             pack::stream_blob_delta(oid, &resolved.object.data, &delta, out)?;
-            Ok(true)
+            Ok(StreamPackedBlob::Streamed)
         })
     }
 
@@ -3515,6 +4056,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             })
         {
             self.catalog = None;
+            self.pack_dir_stamp = None;
+            self.racy_pack_dir_checked = false;
         }
         self.catalog_read(Catalog::open, read)
     }
@@ -3529,6 +4072,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         loop {
             let result = (|| {
                 if self.catalog.is_none() {
+                    // Capture the pack-dir / MIDX stamp BEFORE discovery so any
+                    // concurrent pack or MIDX publication racing with discovery
+                    // is visible to `refresh_catalog_if_changed`.
+                    let stamp = observe_pack_dir_stamp(&db.objects)?;
                     // Positional indexes open during discovery, so a repack
                     // may retire a file before even the first lookup.
                     self.catalog = Some(match open(&db.objects, db.kind) {
@@ -3539,6 +4086,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         }
                         result => result?,
                     });
+                    self.pack_dir_stamp = Some(stamp);
+                    self.racy_pack_dir_checked = false;
                     if let Some(Some(catalog)) = &mut self.catalog {
                         catalog.inspection = self.inspection;
                         catalog.connectivity = self.connectivity;
@@ -3556,6 +4105,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 // Restart the whole lookup so indexes, MIDX offsets, and
                 // delta slots are all from the same refreshed catalog.
                 self.catalog = None;
+                self.pack_dir_stamp = None;
+                self.racy_pack_dir_checked = false;
                 self.loose_shards = None;
                 self.loose_blooms = None;
                 if reloads > 0 {
@@ -10604,25 +11155,37 @@ mod tests {
             let mut db = ObjectDatabase::open(&common, hash)?;
             db.promisor = Some(Box::new(store_repo));
 
-            // Both `read_packed` and `read_packed_arc` fall back to loose storage after
-            // promisor `prefetch` (which sees the loose object already present and does
-            // no network fetch). A bounded session cap of 1024 bytes MUST fail closed.
+            // Both `read_packed` and `read_arc` share `read_after_promisor_prefetch_arc`
+            // for post-prefetch loose fallback. A bounded session cap of 1024 bytes MUST
+            // fail closed on `read_packed`, `read_arc`, and `read_after_promisor_prefetch_arc`.
             let mut bounded = ReadSession::bounded(&db, 1024);
             let res_packed = bounded.read_packed(blob_id);
             assert!(
                 matches!(res_packed, Err(Error::Limit(_))),
                 "{hash:?}: read_packed promisor loose fallback bypassed self.object_limit: {res_packed:?}"
             );
-            let res_arc = bounded.read_packed_arc(blob_id);
+            let res_prefetch = bounded.read_after_promisor_prefetch_arc(blob_id);
+            assert!(
+                matches!(res_prefetch, Err(Error::Limit(_))),
+                "{hash:?}: read_after_promisor_prefetch_arc bypassed self.object_limit: {res_prefetch:?}"
+            );
+            let res_arc = bounded.read_arc(blob_id);
             assert!(
                 matches!(res_arc, Err(Error::Limit(_))),
-                "{hash:?}: read_packed_arc promisor loose fallback bypassed self.object_limit: {res_arc:?}"
+                "{hash:?}: read_arc bypassed self.object_limit: {res_arc:?}"
             );
 
-            // Unbounded session still succeeds through the exact same path.
+            // Unbounded session still succeeds through every production path.
             let mut unbounded = ReadSession::new(&db);
             assert_eq!(unbounded.read_packed(blob_id)?.data.len(), 2048);
-            assert_eq!(unbounded.read_packed_arc(blob_id)?.data.len(), 2048);
+            assert_eq!(
+                unbounded
+                    .read_after_promisor_prefetch_arc(blob_id)?
+                    .data
+                    .len(),
+                2048
+            );
+            assert_eq!(unbounded.read_arc(blob_id)?.data.len(), 2048);
         }
         Ok(())
     }
@@ -11540,6 +12103,1435 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Wave 24 follow-up scaling proof: reading n/2n/4n headers & payloads from
+    /// `--shared` / alternate-backed repositories (both 1-alternate and 2-alternate
+    /// chains) across SHA-1 and SHA-256 performs strictly O(1) (zero per-object)
+    /// local and intermediate-alternate loose probes, while preserving the cold
+    /// 1-2 probe shortcut on standalone repos.
+    #[test]
+    fn shared_alternate_headers_and_reads_scale_with_o1_loose_probes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            let dir = tempfile::tempdir()?;
+            let alt1 = dir.path().join("alt1");
+            let alt0 = dir.path().join("alt0");
+            let shared1 = dir.path().join("shared1");
+            let shared2 = dir.path().join("shared2");
+            std::fs::create_dir_all(&alt1)?;
+            std::fs::create_dir_all(&alt0)?;
+            std::fs::create_dir_all(&shared1)?;
+            std::fs::create_dir_all(&shared2)?;
+
+            git(
+                &alt1,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+            git(
+                &alt0,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+            git(
+                &shared1,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+            git(
+                &shared2,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+
+            // Populate alt1 with 400 packed blobs (no loose objects).
+            let pack_dir = alt1.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let blobs: Vec<Vec<u8>> = (0..400u32)
+                .map(|i| format!("shared-scale-{hash_name}-blob-{i:04}\n").into_bytes())
+                .collect();
+            let (_, oids) = write_fixture_pack(&pack_dir, hash, &blobs, false)?;
+
+            // shared1 -> [alt1]; shared2 -> [alt0 (empty), alt1].
+            let alt1_objs = alt1.join(".git/objects");
+            let alt0_objs = alt0.join(".git/objects");
+            std::fs::create_dir_all(shared1.join(".git/objects/info"))?;
+            std::fs::write(
+                shared1.join(".git/objects/info/alternates"),
+                format!("{}\n", alt1_objs.display()),
+            )?;
+            std::fs::create_dir_all(shared2.join(".git/objects/info"))?;
+            std::fs::write(
+                shared2.join(".git/objects/info/alternates"),
+                format!("{}\n{}\n", alt0_objs.display(), alt1_objs.display()),
+            )?;
+
+            // 1. Standalone cold 1-2 shortcut preserved on alt1 directly.
+            {
+                let db = Repository::discover(&alt1)?.object_database()?;
+                let mut session = ReadSession::new(&db);
+                reset_odb_perf_counters();
+                super::super::reset_hotpath_counters();
+                assert_eq!(
+                    session.read_header(oids[0])?,
+                    (ObjectKind::Blob, blobs[0].len() as u64)
+                );
+                assert_eq!(
+                    session.read_header(oids[1])?,
+                    (ObjectKind::Blob, blobs[1].len() as u64)
+                );
+                let cold = odb_perf_counters();
+                assert_eq!(cold.loose_probes, 2, "{hash_name} cold shortcut: {cold:?}");
+                assert!(
+                    session.loose_shards.is_none(),
+                    "{hash_name}: cold 2 lookups must not scan objects/ dir"
+                );
+                // Lookups 3..400 scan shards once and do ZERO additional loose probes.
+                for (oid, body) in oids[2..].iter().zip(&blobs[2..]) {
+                    assert_eq!(
+                        session.read_header(*oid)?,
+                        (ObjectKind::Blob, body.len() as u64)
+                    );
+                }
+                let after = odb_perf_counters();
+                assert_eq!(
+                    after.loose_probes, 2,
+                    "{hash_name} standalone 400 lookups: {after:?}"
+                );
+                assert_eq!(super::super::hotpath_counters().loose_header_probes, 0);
+            }
+
+            // 2. Scaling n / 2n / 4n on 1-alternate and 2-alternate shared repos.
+            for (label, repo_path, max_cold_probes) in
+                [("1-alt", &shared1, 4usize), ("2-alt", &shared2, 6usize)]
+            {
+                let mut header_probes = Vec::new();
+                let mut header_lstats = Vec::new();
+                let mut batch_lstats = Vec::new();
+                let mut read_lstats = Vec::new();
+                for n in [100usize, 200, 400] {
+                    let db = Repository::discover(repo_path)?.object_database()?;
+
+                    // (a) Single-object `read_header` across n / 2n / 4n.
+                    {
+                        let mut session = ReadSession::new(&db);
+                        reset_odb_perf_counters();
+                        super::super::reset_hotpath_counters();
+                        let (res, io) = crate::fsx::measure_io(|| -> Result<(), Error> {
+                            for (oid, body) in oids[..n].iter().zip(&blobs[..n]) {
+                                assert_eq!(
+                                    session.read_header(*oid)?,
+                                    (ObjectKind::Blob, body.len() as u64)
+                                );
+                            }
+                            Ok(())
+                        });
+                        res?;
+                        let perf = odb_perf_counters();
+                        let hp = super::super::hotpath_counters();
+                        assert!(
+                            perf.loose_probes <= max_cold_probes,
+                            "{hash_name} {label} read_header n={n}: expected <= {max_cold_probes} O(1) loose probes, got {perf:?}"
+                        );
+                        assert_eq!(hp.loose_header_probes, 0);
+                        header_probes.push(perf.loose_probes);
+                        header_lstats.push(io.lstats);
+                    }
+
+                    // (b) Batch `read_headers_batch` across n / 2n / 4n -> strictly ZERO loose probes & O(1) lstats!
+                    {
+                        let mut session = ReadSession::new(&db);
+                        reset_odb_perf_counters();
+                        super::super::reset_hotpath_counters();
+                        let (headers, io) =
+                            crate::fsx::measure_io(|| session.read_headers_batch(&oids[..n]));
+                        let headers = headers?;
+                        assert_eq!(headers.len(), n);
+                        for (hdr, body) in headers.iter().zip(&blobs[..n]) {
+                            assert_eq!(*hdr, Some((ObjectKind::Blob, body.len() as u64)));
+                        }
+                        let perf = odb_perf_counters();
+                        let hp = super::super::hotpath_counters();
+                        assert_eq!(
+                            perf.loose_probes, 0,
+                            "{hash_name} {label} read_headers_batch n={n}: expected 0 loose probes, got {perf:?}"
+                        );
+                        assert_eq!(hp.loose_header_probes, 0);
+                        batch_lstats.push(io.lstats);
+                    }
+
+                    // (c) `read`, `read_arc`, and streamed `checkout_blob` across n / 2n / 4n:
+                    //     strictly O(1) `fsx::IoCounts::lstats` (catches any skipped-shard lstat)
+                    //     AND exact `streamed_blob_bytes` (proves streaming instead of buffering)!
+                    {
+                        let mut session = ReadSession::new(&db);
+                        let expected_streamed: usize = blobs[..n].iter().map(Vec::len).sum();
+                        reset_odb_perf_counters();
+                        super::super::reset_hotpath_counters();
+                        let (res, io) = crate::fsx::measure_io(|| -> Result<(), Error> {
+                            for (oid, body) in oids[..n].iter().zip(&blobs[..n]) {
+                                assert_eq!(session.read(*oid)?.data, *body);
+                                assert_eq!(session.read_arc(*oid)?.data, *body);
+                                let mut out = Vec::new();
+                                let local_loose = session.checkout_blob(*oid, &mut out)?;
+                                assert!(!local_loose);
+                                assert_eq!(out, *body);
+                            }
+                            Ok(())
+                        });
+                        res?;
+                        let perf = odb_perf_counters();
+                        let hp = super::super::hotpath_counters();
+                        assert_eq!(
+                            perf.loose_probes, 0,
+                            "{hash_name} {label} read/checkout_blob n={n}: expected 0 loose probes, got {perf:?}"
+                        );
+                        assert_eq!(
+                            hp.streamed_blob_bytes, expected_streamed,
+                            "{hash_name} {label} checkout_blob n={n}: expected streamed alternate bytes, got {hp:?}"
+                        );
+                        read_lstats.push(io.lstats);
+                    }
+                }
+                // Strictly constant across n, 2n, 4n!
+                assert_eq!(
+                    header_probes[0], header_probes[1],
+                    "{hash_name} {label}: probes grew from n to 2n: {header_probes:?}"
+                );
+                assert_eq!(
+                    header_probes[1], header_probes[2],
+                    "{hash_name} {label}: probes grew from 2n to 4n: {header_probes:?}"
+                );
+                assert_eq!(
+                    header_lstats[0], header_lstats[1],
+                    "{hash_name} {label}: read_header lstats grew from n to 2n: {header_lstats:?}"
+                );
+                assert_eq!(
+                    header_lstats[1], header_lstats[2],
+                    "{hash_name} {label}: read_header lstats grew from 2n to 4n: {header_lstats:?}"
+                );
+                assert_eq!(
+                    batch_lstats[0], batch_lstats[1],
+                    "{hash_name} {label}: read_headers_batch lstats grew from n to 2n: {batch_lstats:?}"
+                );
+                assert_eq!(
+                    batch_lstats[1], batch_lstats[2],
+                    "{hash_name} {label}: read_headers_batch lstats grew from 2n to 4n: {batch_lstats:?}"
+                );
+                assert_eq!(
+                    read_lstats[0], read_lstats[1],
+                    "{hash_name} {label}: read/checkout_blob lstats grew from n to 2n: {read_lstats:?}"
+                );
+                assert_eq!(
+                    read_lstats[1], read_lstats[2],
+                    "{hash_name} {label}: read/checkout_blob lstats grew from 2n to 4n: {read_lstats:?}"
+                );
+            }
+
+            // Spot-check black-box C Git parity on shared2.
+            let sample_hex = String::from_utf8(oids[17].to_hex().map_err(Error::from)?)?;
+            assert_eq!(git(&shared2, &["cat-file", "-t", &sample_hex])?, b"blob\n");
+            assert_eq!(
+                git(&shared2, &["cat-file", "-s", &sample_hex])?,
+                format!("{}\n", blobs[17].len()).as_bytes()
+            );
+            assert_eq!(
+                git(&shared2, &["cat-file", "blob", &sample_hex])?,
+                blobs[17]
+            );
+        }
+        Ok(())
+    }
+
+    /// Verify that loose objects written concurrently AFTER a `ReadSession`
+    /// starts and caches `loose_shards` (both into brand-new shards and into
+    /// pre-existing shards with a populated Bloom filter) are still found on
+    /// true miss across `read_header`, `read_headers_batch`, `read`, `read_arc`,
+    /// `checkout_blob`, and subsequent `disk_size` in both standalone and
+    /// alternate-backed repos (SHA-1 and SHA-256).
+    #[test]
+    fn concurrent_loose_object_visibility_standalone_and_shared()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let write_loose_via_git =
+            |repo: &std::path::Path, body: &[u8]| -> Result<Oid, Box<dyn std::error::Error>> {
+                let tmp = repo.join(".git/tmp-hash-input");
+                std::fs::write(&tmp, body)?;
+                let out = git(
+                    repo,
+                    &["hash-object", "-w", tmp.to_str().ok_or("utf8 path")?],
+                )?;
+                let _ = std::fs::remove_file(&tmp);
+                let hex = std::str::from_utf8(&out)?.trim();
+                Ok(Oid::from_hex(hex.as_bytes()).map_err(Error::from)?)
+            };
+
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            for shared in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let alt = dir.path().join("alt");
+                let repo = dir.path().join("repo");
+                std::fs::create_dir_all(&alt)?;
+                std::fs::create_dir_all(&repo)?;
+                git(
+                    &repo,
+                    &["init", "-q", "-b", "main", "--object-format", hash_name],
+                )?;
+
+                let pack_blobs: Vec<Vec<u8>> = (0..16u32)
+                    .map(|i| format!("base-{hash_name}-{shared}-{i:02}\n").into_bytes())
+                    .collect();
+                let packed_oids = if shared {
+                    git(
+                        &alt,
+                        &["init", "-q", "-b", "main", "--object-format", hash_name],
+                    )?;
+                    let pack_dir = alt.join(".git/objects/pack");
+                    std::fs::create_dir_all(&pack_dir)?;
+                    let (_, oids) = write_fixture_pack(&pack_dir, hash, &pack_blobs, false)?;
+                    std::fs::create_dir_all(repo.join(".git/objects/info"))?;
+                    std::fs::write(
+                        repo.join(".git/objects/info/alternates"),
+                        format!("{}\n", alt.join(".git/objects").display()),
+                    )?;
+                    oids
+                } else {
+                    let pack_dir = repo.join(".git/objects/pack");
+                    std::fs::create_dir_all(&pack_dir)?;
+                    let (_, oids) = write_fixture_pack(&pack_dir, hash, &pack_blobs, false)?;
+                    oids
+                };
+
+                // Pre-create one local loose object so one shard ALREADY exists.
+                let pre_body = format!("preexisting-loose-{hash_name}-{shared}\n").into_bytes();
+                let pre_oid = write_loose_via_git(&repo, &pre_body)?;
+                let existing_shard = pre_oid.as_bytes()[0];
+
+                // Find two candidate payloads: one landing in `existing_shard`
+                // (to test Bloom-filtered shard) and one in a DIFFERENT shard
+                // (to test newly created fanout directory).
+                let mut same_shard_body = None;
+                let mut new_shard_body = None;
+                for nonce in 0..20_000u32 {
+                    let cand = format!("conc-{hash_name}-{shared}-{nonce}\n").into_bytes();
+                    let oid = loose::object_id(hash, ObjectKind::Blob, &cand)?;
+                    if oid.as_bytes()[0] == existing_shard && same_shard_body.is_none() {
+                        same_shard_body = Some((oid, cand));
+                    } else if oid.as_bytes()[0] != existing_shard && new_shard_body.is_none() {
+                        new_shard_body = Some((oid, cand));
+                    }
+                    if same_shard_body.is_some() && new_shard_body.is_some() {
+                        break;
+                    }
+                }
+                let (same_oid, same_body) = same_shard_body.ok_or("same-shard candidate")?;
+                let (new_oid, new_body) = new_shard_body.ok_or("new-shard candidate")?;
+
+                let db = Repository::discover(&repo)?.object_database()?;
+                let mut session_hdr = ReadSession::new(&db);
+                let mut session_batch = ReadSession::new(&db);
+                let mut session_read = ReadSession::new(&db);
+
+                // Warm all three sessions BEFORE concurrent loose writes so
+                // `loose_shards` AND `loose_blooms[existing_shard]` are cached!
+                for &oid in &packed_oids[..4] {
+                    let _ = session_hdr.read_header(oid)?;
+                    let _ = session_read.read(oid)?;
+                }
+                let _ = session_batch.read_headers_batch(&packed_oids[..4])?;
+                // Probe an absent OID in `existing_shard` to force Bloom build on `existing_shard`.
+                assert!(matches!(
+                    session_hdr.read_header(same_oid),
+                    Err(Error::MissingObject(_))
+                ));
+                assert_eq!(session_batch.read_headers_batch(&[same_oid])?, vec![None]);
+                assert!(matches!(
+                    session_read.read(same_oid),
+                    Err(Error::MissingObject(_))
+                ));
+
+                // Concurrently write BOTH local loose objects AND (when shared)
+                // an alternate loose object AFTER all sessions cached their shards!
+                assert_eq!(write_loose_via_git(&repo, &same_body)?, same_oid);
+                assert_eq!(write_loose_via_git(&repo, &new_body)?, new_oid);
+                let alt_conc = if shared {
+                    let body = format!("conc-alt-loose-{hash_name}\n").into_bytes();
+                    let oid = write_loose_via_git(&alt, &body)?;
+                    Some((oid, body))
+                } else {
+                    None
+                };
+
+                // 1. `read_header` finds both concurrent local loose objects + alternate loose object
+                //    AND updates shard/Bloom caches so subsequent `disk_size` finds them too!
+                assert_eq!(
+                    session_hdr.read_header(same_oid)?,
+                    (ObjectKind::Blob, same_body.len() as u64)
+                );
+                assert_eq!(
+                    session_hdr.read_header(new_oid)?,
+                    (ObjectKind::Blob, new_body.len() as u64)
+                );
+                assert!(session_hdr.disk_size(new_oid)?.is_some());
+                assert_eq!(
+                    session_hdr.read_header(new_oid)?,
+                    (ObjectKind::Blob, new_body.len() as u64)
+                );
+                if let Some((alt_oid, alt_body)) = &alt_conc {
+                    assert_eq!(
+                        session_hdr.read_header(*alt_oid)?,
+                        (ObjectKind::Blob, alt_body.len() as u64)
+                    );
+                    assert!(session_hdr.disk_size(*alt_oid)?.is_some());
+                }
+
+                // 2. `read_headers_batch` with mixed packed, duplicate concurrent loose,
+                //    alternate concurrent loose, and truly missing OID.
+                let absent = loose::object_id(hash, ObjectKind::Blob, b"truly-absent-sentinel")?;
+                let mut batch_query = vec![
+                    packed_oids[0],
+                    same_oid,
+                    new_oid,
+                    new_oid, // duplicate concurrent loose OID
+                    absent,
+                ];
+                if let Some((alt_oid, _)) = &alt_conc {
+                    batch_query.push(*alt_oid);
+                }
+                let batch_res = session_batch.read_headers_batch(&batch_query)?;
+                assert_eq!(
+                    batch_res[0],
+                    Some((ObjectKind::Blob, pack_blobs[0].len() as u64))
+                );
+                assert_eq!(
+                    batch_res[1],
+                    Some((ObjectKind::Blob, same_body.len() as u64))
+                );
+                assert_eq!(
+                    batch_res[2],
+                    Some((ObjectKind::Blob, new_body.len() as u64))
+                );
+                assert_eq!(
+                    batch_res[3],
+                    Some((ObjectKind::Blob, new_body.len() as u64))
+                );
+                assert_eq!(batch_res[4], None);
+                if let Some((_, alt_body)) = &alt_conc {
+                    assert_eq!(
+                        batch_res[5],
+                        Some((ObjectKind::Blob, alt_body.len() as u64))
+                    );
+                }
+
+                // 3. `read`, `read_arc`, and `checkout_blob` find all concurrent loose objects.
+                let (obj_same, is_local_same) = session_read.read_with_origin(same_oid)?;
+                assert!(is_local_same);
+                assert_eq!(obj_same.data, same_body);
+                let (obj_new, is_local_new) = session_read.read_with_origin(new_oid)?;
+                assert!(is_local_new);
+                assert_eq!(obj_new.data, new_body);
+                assert_eq!(session_read.read_arc(new_oid)?.data, new_body);
+                let mut checked_out = Vec::new();
+                assert!(session_read.checkout_blob(new_oid, &mut checked_out)?);
+                assert_eq!(checked_out, new_body);
+                if let Some((alt_oid, alt_body)) = &alt_conc {
+                    let (obj_alt, is_local_alt) = session_read.read_with_origin(*alt_oid)?;
+                    assert!(!is_local_alt);
+                    assert_eq!(obj_alt.data, *alt_body);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify precedence across local loose, local pack, alternate loose, and
+    /// alternate pack matches black-box C Git (SHA-1 and SHA-256), including
+    /// fail-closed handling of corrupt/symlink local loose overrides and
+    /// `object_limit` enforcement on alternate objects.
+    #[test]
+    fn shared_precedence_local_loose_local_pack_alternate_matches_git()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            let dir = tempfile::tempdir()?;
+            let alt = dir.path().join("alt");
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(&alt)?;
+            std::fs::create_dir_all(&repo)?;
+            git(
+                &alt,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+            git(
+                &repo,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+
+            let alt_blobs = vec![
+                b"shared-overlap-blob\n".to_vec(),
+                b"alt-only-blob-with-longer-body-0123456789\n".to_vec(),
+            ];
+            let (_, alt_oids) =
+                write_fixture_pack(&alt.join(".git/objects/pack"), hash, &alt_blobs, false)?;
+            let local_blobs = vec![
+                b"shared-overlap-blob\n".to_vec(),
+                b"local-pack-only-blob\n".to_vec(),
+            ];
+            let (_, local_oids) =
+                write_fixture_pack(&repo.join(".git/objects/pack"), hash, &local_blobs, false)?;
+            assert_eq!(alt_oids[0], local_oids[0]);
+
+            std::fs::create_dir_all(repo.join(".git/objects/info"))?;
+            std::fs::write(
+                repo.join(".git/objects/info/alternates"),
+                format!("{}\n", alt.join(".git/objects").display()),
+            )?;
+
+            // All objects match C Git across single, batch, and read APIs.
+            let db = Repository::discover(&repo)?.object_database()?;
+            let mut session = ReadSession::new(&db);
+            for (oid, body) in [
+                (alt_oids[0], &alt_blobs[0]),
+                (alt_oids[1], &alt_blobs[1]),
+                (local_oids[1], &local_blobs[1]),
+            ] {
+                let hex = String::from_utf8(oid.to_hex().map_err(Error::from)?)?;
+                assert_eq!(
+                    git(&repo, &["cat-file", "-s", &hex])?,
+                    format!("{}\n", body.len()).as_bytes()
+                );
+                assert_eq!(
+                    session.read_header(oid)?,
+                    (ObjectKind::Blob, body.len() as u64)
+                );
+                assert_eq!(session.read(oid)?.data, *body);
+            }
+            let batch = session.read_headers_batch(&[alt_oids[0], alt_oids[1], local_oids[1]])?;
+            assert_eq!(
+                batch,
+                vec![
+                    Some((ObjectKind::Blob, alt_blobs[0].len() as u64)),
+                    Some((ObjectKind::Blob, alt_blobs[1].len() as u64)),
+                    Some((ObjectKind::Blob, local_blobs[1].len() as u64)),
+                ]
+            );
+
+            // `object_limit` enforced on alternate-backed objects for both
+            // `read_header` and `read_headers_batch`.
+            let mut bounded = ReadSession::bounded(&db, 24);
+            assert!(matches!(
+                bounded.read_header(alt_oids[1]),
+                Err(Error::Limit("object size"))
+            ));
+            assert!(matches!(
+                bounded.read_headers_batch(&[alt_oids[0], alt_oids[1]]),
+                Err(Error::Limit("object size"))
+            ));
+
+            // A corrupt local loose file for an OID present in alternate pack
+            // MUST take precedence and fail closed (never silently fall back to
+            // alternate pack), matching Git loose > packed > alternate precedence!
+            let hex = String::from_utf8(alt_oids[1].to_hex().map_err(Error::from)?)?;
+            let shard_dir = repo.join(".git/objects").join(&hex[..2]);
+            std::fs::create_dir_all(&shard_dir)?;
+            std::fs::write(shard_dir.join(&hex[2..]), b"not-valid-zlib")?;
+            let mut corrupt_session = ReadSession::new(&db);
+            assert!(corrupt_session.read_header(alt_oids[1]).is_err());
+            assert!(corrupt_session.read_headers_batch(&[alt_oids[1]]).is_err());
+            assert!(corrupt_session.read(alt_oids[1]).is_err());
+        }
+        Ok(())
+    }
+
+    /// Audit 1 (model-based-bug-hunt): SplitMix64 seeded sequences over 1..=3
+    /// alternates, local/alternate packs, concurrent loose writes into new and
+    /// existing shards, mid-session repacks, duplicate batch OIDs, and missing
+    /// OIDs across SHA-1 and SHA-256 compared against an independent model and
+    /// black-box C Git.
+    #[test]
+    fn mbt_shared_alternates_concurrent_loose_and_repack_oracle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        fn splitmix64(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        let write_loose = |repo: &std::path::Path,
+                           body: &[u8]|
+         -> Result<Oid, Box<dyn std::error::Error>> {
+            let tmp = repo.join(".git/tmp-mbt-loose");
+            std::fs::write(&tmp, body)?;
+            let out = git(repo, &["hash-object", "-w", tmp.to_str().ok_or("utf8")?])?;
+            let _ = std::fs::remove_file(&tmp);
+            Ok(Oid::from_hex(std::str::from_utf8(&out)?.trim().as_bytes()).map_err(Error::from)?)
+        };
+
+        let runs: usize = std::env::var("RGIT_MBT_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12);
+        for seed in 0..runs {
+            let mut rng = 0x54a2_ed0b_0000_0001u64 ^ (seed as u64).wrapping_mul(0x9e37_79b9);
+            let hash = if seed.is_multiple_of(2) {
+                HashKind::Sha1
+            } else {
+                HashKind::Sha256
+            };
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            let dir = tempfile::tempdir()?;
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(&repo)?;
+            git(
+                &repo,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+
+            let n_alts = 1 + (splitmix64(&mut rng) as usize % 3);
+            let mut alt_dirs = Vec::with_capacity(n_alts);
+            let mut alt_lines = String::new();
+            let mut oracle: BTreeMap<Oid, Vec<u8>> = BTreeMap::new();
+            let mut known: Vec<Oid> = Vec::new();
+            let mut last_alt_pack: Option<(Vec<u8>, Vec<Vec<u8>>)> = None;
+
+            for a in 0..n_alts {
+                let alt = dir.path().join(format!("alt{a}"));
+                std::fs::create_dir_all(&alt)?;
+                git(
+                    &alt,
+                    &["init", "-q", "-b", "main", "--object-format", hash_name],
+                )?;
+                // Half the time leave an earlier alternate completely empty to
+                // exercise multi-alternate fallthrough.
+                let populate_pack = a == n_alts - 1 || splitmix64(&mut rng).is_multiple_of(2);
+                if populate_pack {
+                    let count = 6 + (splitmix64(&mut rng) as usize % 12);
+                    let blobs: Vec<Vec<u8>> = (0..count)
+                        .map(|i| {
+                            format!("mbt-s{seed}-a{a}-b{i}-{:08x}\n", splitmix64(&mut rng))
+                                .into_bytes()
+                        })
+                        .collect();
+                    let (idx_name, oids) =
+                        write_fixture_pack(&alt.join(".git/objects/pack"), hash, &blobs, false)?;
+                    if a == n_alts - 1 {
+                        last_alt_pack = Some((idx_name, blobs.clone()));
+                    }
+                    for (oid, body) in oids.into_iter().zip(blobs) {
+                        oracle.insert(oid, body);
+                        known.push(oid);
+                    }
+                }
+                if splitmix64(&mut rng).is_multiple_of(2) {
+                    let body = format!("mbt-s{seed}-a{a}-loose\n").into_bytes();
+                    let oid = write_loose(&alt, &body)?;
+                    oracle.insert(oid, body);
+                    known.push(oid);
+                }
+                alt_lines.push_str(&format!("{}\n", alt.join(".git/objects").display()));
+                alt_dirs.push(alt);
+            }
+            std::fs::create_dir_all(repo.join(".git/objects/info"))?;
+            std::fs::write(repo.join(".git/objects/info/alternates"), alt_lines)?;
+
+            // Optionally seed local pack or local loose before session open.
+            if splitmix64(&mut rng).is_multiple_of(3) {
+                let local_blobs = vec![format!("mbt-s{seed}-local-pack\n").into_bytes()];
+                let (_, oids) =
+                    write_fixture_pack(&repo.join(".git/objects/pack"), hash, &local_blobs, false)?;
+                oracle.insert(oids[0], local_blobs[0].clone());
+                known.push(oids[0]);
+            }
+            if splitmix64(&mut rng).is_multiple_of(2) {
+                let body = format!("mbt-s{seed}-local-initial-loose\n").into_bytes();
+                let oid = write_loose(&repo, &body)?;
+                oracle.insert(oid, body);
+                known.push(oid);
+            }
+
+            let db = Repository::discover(&repo)?.object_database()?;
+            let mut session = ReadSession::new(&db);
+
+            // Step 1: initial queries warm shard & catalog caches.
+            for &oid in &known {
+                let expected = &oracle[&oid];
+                assert_eq!(
+                    session.read_header(oid)?,
+                    (ObjectKind::Blob, expected.len() as u64),
+                    "seed={seed}"
+                );
+                assert_eq!(session.read(oid)?.data, *expected, "seed={seed}");
+            }
+
+            // Step 2: mutate concurrently while `session` stays open — write new
+            // local loose objects, new alternate loose objects, and repack an alternate!
+            let mut concurrent_oids = Vec::new();
+            for step in 0..4usize {
+                let body =
+                    format!("mbt-s{seed}-conc-{step}-{:08x}\n", splitmix64(&mut rng)).into_bytes();
+                let target = if step.is_multiple_of(2) {
+                    &repo
+                } else {
+                    &alt_dirs[step % n_alts]
+                };
+                let oid = write_loose(target, &body)?;
+                oracle.insert(oid, body);
+                known.push(oid);
+                concurrent_oids.push(oid);
+            }
+            if seed.is_multiple_of(3)
+                && let Some((old_idx, mut repacked_blobs)) = last_alt_pack.take()
+            {
+                let extra = format!("mbt-s{seed}-repacked-extra\n").into_bytes();
+                repacked_blobs.push(extra.clone());
+                let pack_dir = alt_dirs[n_alts - 1].join(".git/objects/pack");
+                let (_, new_oids) = write_fixture_pack(&pack_dir, hash, &repacked_blobs, false)?;
+                let old_idx_s = std::str::from_utf8(&old_idx)?;
+                let old_pack_s = String::from_utf8(pack_name(&old_idx)?)?;
+                std::fs::remove_file(pack_dir.join(old_idx_s))?;
+                std::fs::remove_file(pack_dir.join(old_pack_s))?;
+                let extra_oid = *new_oids.last().ok_or("extra oid")?;
+                oracle.insert(extra_oid, extra);
+                known.push(extra_oid);
+            }
+
+            // Step 3: randomized single, batch (with duplicates + misses), read,
+            // read_arc, and checkout_blob checks against oracle.
+            let absent = loose::object_id(hash, ObjectKind::Blob, b"mbt-shared-absent")?;
+            let mut batch_ids = Vec::with_capacity(known.len() + 3);
+            for &oid in &known {
+                let expected = &oracle[&oid];
+                assert_eq!(
+                    session.read_header(oid)?,
+                    (ObjectKind::Blob, expected.len() as u64),
+                    "seed={seed} post-mutation read_header"
+                );
+                assert_eq!(
+                    session.read_arc(oid)?.data,
+                    *expected,
+                    "seed={seed} post-mutation read_arc"
+                );
+                let mut buf = Vec::new();
+                let _ = session.checkout_blob(oid, &mut buf)?;
+                assert_eq!(buf, *expected, "seed={seed} checkout_blob");
+                batch_ids.push(oid);
+            }
+            batch_ids.push(concurrent_oids[0]); // duplicate concurrent OID
+            batch_ids.push(absent);
+            assert!(matches!(
+                session.read_header(absent),
+                Err(Error::MissingObject(_))
+            ));
+            let batch_out = session.read_headers_batch(&batch_ids)?;
+            for (oid, got) in batch_ids.iter().zip(batch_out) {
+                let want = oracle
+                    .get(oid)
+                    .map(|body| (ObjectKind::Blob, body.len() as u64));
+                assert_eq!(got, want, "seed={seed} batch mismatch for {oid:?}");
+            }
+
+            // Step 4: spot-check black-box C Git parity on a concurrent loose OID and a packed OID.
+            for &spot in &[known[0], concurrent_oids[0]] {
+                let hex = String::from_utf8(spot.to_hex().map_err(Error::from)?)?;
+                assert_eq!(
+                    git(&repo, &["cat-file", "blob", &hex])?,
+                    oracle[&spot],
+                    "seed={seed} C Git parity"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Audit 3 (DST): replayable schedules for shared/alternate repositories
+    /// under concurrent alternate repack retirement, concurrent local loose
+    /// writes, and persistent missing alternate pack fail-closed behavior
+    /// across SHA-1 and SHA-256.
+    #[test]
+    fn dst_shared_alternate_concurrent_repack_and_loose_write_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            let dir = tempfile::tempdir()?;
+            let alt = dir.path().join("alt");
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(&alt)?;
+            std::fs::create_dir_all(&repo)?;
+            git(
+                &alt,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+            git(
+                &repo,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+
+            // Build 2 packs in alternate so a repack retires both into 1 new pack.
+            let pack_dir = alt.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let blobs_a: Vec<Vec<u8>> = (0..64u32)
+                .map(|i| format!("dst-alt-a-{hash_name}-{i:03}\n").into_bytes())
+                .collect();
+            let blobs_b: Vec<Vec<u8>> = (0..64u32)
+                .map(|i| format!("dst-alt-b-{hash_name}-{i:03}\n").into_bytes())
+                .collect();
+            let (idx_a, oids_a) = write_fixture_pack(&pack_dir, hash, &blobs_a, false)?;
+            let (idx_b, oids_b) = write_fixture_pack(&pack_dir, hash, &blobs_b, false)?;
+
+            std::fs::create_dir_all(repo.join(".git/objects/info"))?;
+            std::fs::write(
+                repo.join(".git/objects/info/alternates"),
+                format!("{}\n", alt.join(".git/objects").display()),
+            )?;
+
+            let db = Repository::discover(&repo)?.object_database()?;
+            let mut session = ReadSession::new(&db);
+
+            // Schedule 1: Warm session on pack A + pack B, tighten open_limit=1
+            // so pack A is evicted, then concurrently merge both alternate packs
+            // into one new pack while retiring the old packs AND creating a new
+            // local loose object!
+            assert_eq!(
+                session.read_header(oids_a[0])?,
+                (ObjectKind::Blob, blobs_a[0].len() as u64)
+            );
+            if let Some(Some(cat)) = session.alternates[0].catalog.as_mut() {
+                cat.open_limit = 1;
+            }
+            assert_eq!(session.read(oids_b[0])?.data, blobs_b[0]);
+
+            let mut merged_blobs = blobs_a.clone();
+            merged_blobs.extend(blobs_b.iter().cloned());
+            let (merged_idx, _) = write_fixture_pack(&pack_dir, hash, &merged_blobs, false)?;
+            for old_idx in [&idx_a, &idx_b] {
+                let idx_s = std::str::from_utf8(old_idx)?;
+                let pack_s = String::from_utf8(pack_name(old_idx)?)?;
+                std::fs::remove_file(pack_dir.join(idx_s))?;
+                std::fs::remove_file(pack_dir.join(pack_s))?;
+            }
+            // Write a concurrent local loose object while the session is open.
+            let conc_body = format!("dst-conc-local-{hash_name}\n").into_bytes();
+            let tmp = repo.join(".git/tmp-dst-loose");
+            std::fs::write(&tmp, &conc_body)?;
+            let conc_hex = String::from_utf8(git(
+                &repo,
+                &["hash-object", "-w", tmp.to_str().ok_or("utf8")?],
+            )?)?;
+            let _ = std::fs::remove_file(&tmp);
+            let conc_oid = Oid::from_hex(conc_hex.trim().as_bytes()).map_err(Error::from)?;
+
+            // Session must transparently reload the alternate catalog AND see the
+            // concurrent local loose object across both single & batch APIs!
+            assert_eq!(
+                session.read_header(oids_a[0])?,
+                (ObjectKind::Blob, blobs_a[0].len() as u64)
+            );
+            assert_eq!(session.read(oids_a[0])?.data, blobs_a[0]);
+            assert_eq!(
+                session.read_header(conc_oid)?,
+                (ObjectKind::Blob, conc_body.len() as u64)
+            );
+            assert_eq!(
+                session.read_headers_batch(&[oids_a[10], oids_b[10], conc_oid])?,
+                vec![
+                    Some((ObjectKind::Blob, blobs_a[10].len() as u64)),
+                    Some((ObjectKind::Blob, blobs_b[10].len() as u64)),
+                    Some((ObjectKind::Blob, conc_body.len() as u64)),
+                ]
+            );
+
+            // Schedule 2: Persistently remove the alternate's `.pack` file ->
+            // must fail closed on both `read_header` and `read` (never return MissingObject).
+            let merged_pack = String::from_utf8(pack_name(&merged_idx)?)?;
+            std::fs::remove_file(pack_dir.join(&merged_pack))?;
+            let mut fail_session = ReadSession::new(&db);
+            assert!(matches!(
+                fail_session.read_header(oids_a[0]),
+                Err(Error::Malformed("missing indexed pack"))
+            ));
+            assert!(matches!(
+                fail_session.read(oids_a[0]),
+                Err(Error::Malformed("missing indexed pack"))
+            ));
+        }
+        Ok(())
+    }
+
+    /// Review Finding #2: repeated point misses against an unchanged multi-pack
+    /// store (or bypassed large MIDX) must perform O(1) directory opens across
+    /// n / 2n / 4n misses instead of O(N × P) directory enumeration.
+    #[test]
+    fn repeated_misses_do_not_enumerate_pack_dir_linearly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // 1. 20-pack store: `dir_opens` across n=50, 2n=100, 4n=200 absent OIDs stays O(1).
+        {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(root, &["init", "-q", "-b", "main"])?;
+            let pack_dir = root.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let mut first_oid = None;
+            for p in 0..20u32 {
+                let blobs = vec![format!("miss-scale-p{p}").into_bytes()];
+                let (_, oids) = write_fixture_pack(&pack_dir, HashKind::Sha1, &blobs, false)?;
+                first_oid.get_or_insert(oids[0]);
+            }
+            let db = Repository::discover(root)?.object_database()?;
+            let absent: Vec<Oid> = (0..200u32)
+                .map(|i| {
+                    loose::object_id(
+                        HashKind::Sha1,
+                        ObjectKind::Blob,
+                        format!("absent-{i}").as_bytes(),
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            let mut dir_opens = Vec::new();
+            for n in [50usize, 100, 200] {
+                let mut session = ReadSession::new(&db);
+                // Warm catalog & loose_shards before measuring point misses.
+                let _ = session.read_header(first_oid.ok_or("first_oid")?)?;
+                let _ = session.read_header(first_oid.ok_or("first_oid")?)?;
+                let _ = session.read_header(first_oid.ok_or("first_oid")?)?;
+                super::super::reset_hotpath_counters();
+                let (_, io) = crate::fsx::measure_io(|| {
+                    for &oid in &absent[..n] {
+                        assert!(matches!(
+                            session.read_header(oid),
+                            Err(Error::MissingObject(_))
+                        ));
+                    }
+                });
+                assert_eq!(
+                    super::super::hotpath_counters().pack_catalog_opens,
+                    0,
+                    "n={n}: unchanged store must not reopen catalog"
+                );
+                assert!(
+                    io.dir_opens <= 1,
+                    "n={n}: expected <= 1 pack dir enumeration across {n} misses, got {io:?}"
+                );
+                assert!(
+                    io.lstats <= 2 * n + 20,
+                    "n={n}: expected <= 1 loose + 1 pack-dir lstat per miss on non-MIDX store, got {io:?}"
+                );
+                dir_opens.push(io.dir_opens);
+            }
+            assert_eq!(dir_opens[0], dir_opens[1], "{dir_opens:?}");
+            assert_eq!(dir_opens[1], dir_opens[2], "{dir_opens:?}");
+        }
+
+        // 2. Large (>= 1 MiB) covered MIDX with <= 4 packs is deliberately bypassed by
+        //    `open_points`, leaving `cat.midx` empty; repeated misses must NOT reopen
+        //    the catalog on every miss!
+        {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(root, &["init", "-q", "-b", "main"])?;
+            let pack_dir = root.join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let blobs: Vec<Vec<u8>> = (0..38_000u32)
+                .map(|i| format!("bypass-midx-blob-{i:05}").into_bytes())
+                .collect();
+            let (_, oids) = write_fixture_pack(&pack_dir, HashKind::Sha1, &blobs, false)?;
+            git(root, &["multi-pack-index", "write"])?;
+            assert!(
+                std::fs::metadata(pack_dir.join("multi-pack-index"))?.len() >= MIDX_POINT_THRESHOLD
+            );
+            let db = Repository::discover(root)?.object_database()?;
+            let mut session = ReadSession::new(&db);
+            for _ in 0..3 {
+                let _ = session.read_header(oids[0])?;
+            }
+            // Confirm `open_points` bypassed the single-pack large MIDX (`cat.midx` empty).
+            assert!(
+                session
+                    .catalog
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|c| c.midx.is_empty())
+            );
+            super::super::reset_hotpath_counters();
+            let (_, io) = crate::fsx::measure_io(|| {
+                for i in 0..32u32 {
+                    let miss = loose::object_id(
+                        HashKind::Sha1,
+                        ObjectKind::Blob,
+                        format!("bypass-miss-{i}").as_bytes(),
+                    )
+                    .unwrap_or(Oid::Sha1([0xff; 20]));
+                    assert!(matches!(
+                        session.read_header(miss),
+                        Err(Error::MissingObject(_))
+                    ));
+                }
+            });
+            assert_eq!(
+                super::super::hotpath_counters().pack_catalog_opens,
+                0,
+                "bypassed large MIDX must not trigger catalog reopen on misses"
+            );
+            assert!(io.dir_opens <= 1, "expected <= 1 dir_open, got {io:?}");
+        }
+        Ok(())
+    }
+
+    /// Review Finding #3: warm sessions detect standalone MIDX replacement and
+    /// incremental MIDX chain growth publishing MIDX-only packs (no new `.idx`).
+    #[test]
+    fn midx_replacement_and_chain_growth_refresh_on_miss() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        let pack_dir = root.join(".git/objects/pack");
+        std::fs::create_dir_all(&pack_dir)?;
+        let anchor = Anchor::open(&pack_dir, crate::fsx::Root::CommonDir)?;
+
+        let blobs1 = vec![b"midx-refresh-base-1\n".to_vec()];
+        let (idx1, oids1) = write_fixture_pack(&pack_dir, HashKind::Sha1, &blobs1, false)?;
+        let parsed1 = Index::parse(
+            HashKind::Sha1,
+            pack::read_index(&anchor, &idx1, HashKind::Sha1, PACK_INDEX_LIMIT)?.ok_or("idx1")?,
+        )?;
+        let rows1: BTreeMap<Oid, u64> = parsed1.rows().collect::<Result<_, _>>()?;
+        let raw_midx1 = crate::store::midx::encode(
+            HashKind::Sha1,
+            &BTreeMap::from([(idx1.clone(), rows1.clone())]),
+        )?;
+        std::fs::write(pack_dir.join("multi-pack-index"), &raw_midx1)?;
+
+        let db = Repository::discover(root)?.object_database()?;
+        let mut session = ReadSession::new(&db);
+        for _ in 0..3 {
+            assert_eq!(
+                session.read_header(oids1[0])?,
+                (ObjectKind::Blob, blobs1[0].len() as u64)
+            );
+        }
+
+        // 1. Standalone MIDX replacement publishing a MIDX-only pack (remove its `.idx`!).
+        let blobs2 = vec![b"midx-refresh-new-standalone\n".to_vec()];
+        let (idx2, oids2) = write_fixture_pack(&pack_dir, HashKind::Sha1, &blobs2, false)?;
+        let parsed2 = Index::parse(
+            HashKind::Sha1,
+            pack::read_index(&anchor, &idx2, HashKind::Sha1, PACK_INDEX_LIMIT)?.ok_or("idx2")?,
+        )?;
+        let rows2: BTreeMap<Oid, u64> = parsed2.rows().collect::<Result<_, _>>()?;
+        std::fs::remove_file(pack_dir.join(std::str::from_utf8(&idx2)?))?;
+        let raw_midx2 = crate::store::midx::encode(
+            HashKind::Sha1,
+            &BTreeMap::from([(idx1.clone(), rows1.clone()), (idx2.clone(), rows2.clone())]),
+        )?;
+        let tmp_midx = pack_dir.join("multi-pack-index.new");
+        std::fs::write(&tmp_midx, &raw_midx2)?;
+        std::fs::rename(&tmp_midx, pack_dir.join("multi-pack-index"))?;
+
+        assert_eq!(
+            session.read_header(oids2[0])?,
+            (ObjectKind::Blob, blobs2[0].len() as u64)
+        );
+        assert_eq!(session.read(oids2[0])?.data, blobs2[0]);
+
+        // 2. Incremental MIDX chain growth publishing a new MIDX-only layer (no new `.idx`).
+        let midx_dir = pack_dir.join("multi-pack-index.d");
+        std::fs::create_dir_all(&midx_dir)?;
+        std::fs::remove_file(pack_dir.join("multi-pack-index"))?;
+        let layer1 = crate::store::midx::encode_v2(
+            HashKind::Sha1,
+            &BTreeMap::from([(idx1.clone(), rows1)]),
+        )?;
+        let c1 =
+            Oid::from_bytes(HashKind::Sha1, &layer1[layer1.len() - 20..]).map_err(Error::from)?;
+        let h1 = String::from_utf8(c1.to_hex().map_err(Error::from)?)?;
+        std::fs::write(
+            midx_dir.join(format!("multi-pack-index-{h1}.midx")),
+            &layer1,
+        )?;
+        std::fs::write(midx_dir.join("multi-pack-index-chain"), format!("{h1}\n"))?;
+
+        let mut chain_session = ReadSession::new(&db);
+        for _ in 0..3 {
+            assert_eq!(
+                chain_session.read_header(oids1[0])?,
+                (ObjectKind::Blob, blobs1[0].len() as u64)
+            );
+        }
+        // Now append layer 2 (MIDX-only pack 2) to the chain atomically!
+        let layer2 =
+            crate::store::midx::encode_v2(HashKind::Sha1, &BTreeMap::from([(idx2, rows2)]))?;
+        let c2 =
+            Oid::from_bytes(HashKind::Sha1, &layer2[layer2.len() - 20..]).map_err(Error::from)?;
+        let h2 = String::from_utf8(c2.to_hex().map_err(Error::from)?)?;
+        std::fs::write(
+            midx_dir.join(format!("multi-pack-index-{h2}.midx")),
+            &layer2,
+        )?;
+        let tmp_chain = midx_dir.join("multi-pack-index-chain.new");
+        std::fs::write(&tmp_chain, format!("{h1}\n{h2}\n"))?;
+        std::fs::rename(&tmp_chain, midx_dir.join("multi-pack-index-chain"))?;
+
+        assert_eq!(
+            chain_session.read_header(oids2[0])?,
+            (ObjectKind::Blob, blobs2[0].len() as u64)
+        );
+        assert_eq!(
+            chain_session.read_headers_batch(&[oids1[0], oids2[0]])?,
+            vec![
+                Some((ObjectKind::Blob, blobs1[0].len() as u64)),
+                Some((ObjectKind::Blob, blobs2[0].len() as u64)),
+            ]
+        );
+        Ok(())
+    }
+
+    /// Review Finding #6: independent warm sessions exercise catalog refresh on
+    /// a newly published pack (while old packs stay intact) for `read_header`,
+    /// `read_arc` / `read`, and `read_headers_batch` as each API's FIRST reader.
+    #[test]
+    fn catalog_refresh_on_miss_works_independently_for_header_payload_and_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for shared in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let alt = dir.path().join("alt");
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(&alt)?;
+            std::fs::create_dir_all(&repo)?;
+            git(&repo, &["init", "-q", "-b", "main"])?;
+            let pack_target = if shared {
+                git(&alt, &["init", "-q", "-b", "main"])?;
+                std::fs::create_dir_all(repo.join(".git/objects/info"))?;
+                std::fs::write(
+                    repo.join(".git/objects/info/alternates"),
+                    format!("{}\n", alt.join(".git/objects").display()),
+                )?;
+                alt.join(".git/objects/pack")
+            } else {
+                repo.join(".git/objects/pack")
+            };
+            std::fs::create_dir_all(&pack_target)?;
+
+            let init_blobs = vec![format!("init-pack-{shared}\n").into_bytes()];
+            let (_, init_oids) =
+                write_fixture_pack(&pack_target, HashKind::Sha1, &init_blobs, false)?;
+
+            let db = Repository::discover(&repo)?.object_database()?;
+            let mut s_hdr = ReadSession::new(&db);
+            let mut s_arc = ReadSession::new(&db);
+            let mut s_batch = ReadSession::new(&db);
+            // Warm all three independent sessions on the initial pack.
+            for _ in 0..3 {
+                assert_eq!(
+                    s_hdr.read_header(init_oids[0])?,
+                    (ObjectKind::Blob, init_blobs[0].len() as u64)
+                );
+            }
+            assert_eq!(s_arc.read_arc(init_oids[0])?.data, init_blobs[0]);
+            assert_eq!(
+                s_batch.read_headers_batch(&init_oids)?,
+                vec![Some((ObjectKind::Blob, init_blobs[0].len() as u64))]
+            );
+
+            // Publish a brand-new incremental pack containing a novel OID while
+            // keeping the old pack completely intact!
+            let novel_blobs = vec![format!("novel-pack-object-{shared}\n").into_bytes()];
+            let (_, novel_oids) =
+                write_fixture_pack(&pack_target, HashKind::Sha1, &novel_blobs, false)?;
+
+            // Each API is the VERY FIRST reader of `novel_oids[0]` on its own session.
+            assert_eq!(
+                s_hdr.read_header(novel_oids[0])?,
+                (ObjectKind::Blob, novel_blobs[0].len() as u64)
+            );
+            assert_eq!(s_arc.read_arc(novel_oids[0])?.data, novel_blobs[0]);
+            assert_eq!(
+                s_batch.read_headers_batch(&[init_oids[0], novel_oids[0]])?,
+                vec![
+                    Some((ObjectKind::Blob, init_blobs[0].len() as u64)),
+                    Some((ObjectKind::Blob, novel_blobs[0].len() as u64)),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    /// Review Findings #7 & #10: `checkout_blob` continues streaming from a
+    /// later alternate when an earlier alternate has an unrelated pack, AND
+    /// handles a retired loose blob cleanly without returning NotFound.
+    #[test]
+    fn checkout_blob_streams_from_later_alternate_and_handles_retired_loose()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let alt_a = dir.path().join("alt_a");
+        let alt_b = dir.path().join("alt_b");
+        let repo = dir.path().join("repo");
+        for p in [&alt_a, &alt_b, &repo] {
+            std::fs::create_dir_all(p)?;
+            git(p, &["init", "-q", "-b", "main"])?;
+        }
+        // Alt A has an unrelated pack; Alt B holds the target direct blob.
+        let (_, _) = write_fixture_pack(
+            &alt_a.join(".git/objects/pack"),
+            HashKind::Sha1,
+            &[b"unrelated-in-alt-a\n".to_vec()],
+            false,
+        )?;
+        let target_body = vec![b'B'; 4096];
+        let (_, oids_b) = write_fixture_pack(
+            &alt_b.join(".git/objects/pack"),
+            HashKind::Sha1,
+            std::slice::from_ref(&target_body),
+            false,
+        )?;
+        std::fs::create_dir_all(repo.join(".git/objects/info"))?;
+        std::fs::write(
+            repo.join(".git/objects/info/alternates"),
+            format!(
+                "{}\n{}\n",
+                alt_a.join(".git/objects").display(),
+                alt_b.join(".git/objects").display()
+            ),
+        )?;
+
+        let db = Repository::discover(&repo)?.object_database()?;
+        let mut session = ReadSession::new(&db);
+        super::super::reset_hotpath_counters();
+        let mut out = Vec::new();
+        let local_loose = session.checkout_blob(oids_b[0], &mut out)?;
+        assert!(!local_loose);
+        assert_eq!(out, target_body);
+        assert_eq!(
+            super::super::hotpath_counters().streamed_blob_bytes,
+            target_body.len(),
+            "expected checkout_blob to stream from alt B after alt A pack miss"
+        );
+
+        // Finding #10: `loose::stream_blob` returns Ok(false) when the loose file
+        // is missing/retired before open, allowing checkout_blob to fall back cleanly
+        // to the packed copy in the alternate!
+        let alt_b_anchor = Anchor::open(&alt_b.join(".git/objects"), crate::fsx::Root::Alternate)?;
+        let mut sink = Vec::new();
+        assert!(!loose::stream_blob(&alt_b_anchor, oids_b[0], &mut sink)?);
+        assert!(sink.is_empty());
+        Ok(())
+    }
+
+    /// Review Finding #8: `can_order_by_pack` enables shared-repo ordering and
+    /// `order_by_pack` carries unresolved IDs across local + multiple alternates
+    /// with distinct `(store, slot)` keys.
+    #[test]
+    fn order_by_pack_orders_local_and_multi_alternate_stores()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let alt_a = dir.path().join("alt_a");
+        let alt_b = dir.path().join("alt_b");
+        let repo = dir.path().join("repo");
+        for p in [&alt_a, &alt_b, &repo] {
+            std::fs::create_dir_all(p)?;
+            git(p, &["init", "-q", "-b", "main"])?;
+        }
+        let local_blobs: Vec<Vec<u8>> = (0..4u32)
+            .map(|i| format!("order-local-{i}\n").into_bytes())
+            .collect();
+        let alt_a_blobs: Vec<Vec<u8>> = (0..4u32)
+            .map(|i| format!("order-alt-a-{i}\n").into_bytes())
+            .collect();
+        let alt_b_blobs: Vec<Vec<u8>> = (0..4u32)
+            .map(|i| format!("order-alt-b-{i}\n").into_bytes())
+            .collect();
+        let (_, local_oids) = write_fixture_pack(
+            &repo.join(".git/objects/pack"),
+            HashKind::Sha1,
+            &local_blobs,
+            false,
+        )?;
+        let (_, alt_a_oids) = write_fixture_pack(
+            &alt_a.join(".git/objects/pack"),
+            HashKind::Sha1,
+            &alt_a_blobs,
+            false,
+        )?;
+        let (_, alt_b_oids) = write_fixture_pack(
+            &alt_b.join(".git/objects/pack"),
+            HashKind::Sha1,
+            &alt_b_blobs,
+            false,
+        )?;
+        std::fs::create_dir_all(repo.join(".git/objects/info"))?;
+        std::fs::write(
+            repo.join(".git/objects/info/alternates"),
+            format!(
+                "{}\n{}\n",
+                alt_a.join(".git/objects").display(),
+                alt_b.join(".git/objects").display()
+            ),
+        )?;
+
+        let db = Repository::discover(&repo)?.object_database()?;
+        assert!(!db.local_only());
+        assert!(db.can_order_by_pack());
+        let mut session = ReadSession::new(&db);
+
+        // Interleave IDs in reverse store & reverse offset order.
+        let mut ids = vec![
+            alt_b_oids[3],
+            alt_a_oids[3],
+            local_oids[3],
+            alt_b_oids[0],
+            alt_a_oids[0],
+            local_oids[0],
+        ];
+        super::super::reset_hotpath_counters();
+        session.order_by_pack(&mut ids, || Ok::<_, Error>(()))?;
+        assert_eq!(super::super::hotpath_counters().pack_ordered_objects, 6);
+        // Must group by store (local -> alt_a -> alt_b) and ascending offset within each pack!
+        assert_eq!(
+            ids,
+            vec![
+                local_oids[0],
+                local_oids[3],
+                alt_a_oids[0],
+                alt_a_oids[3],
+                alt_b_oids[0],
+                alt_b_oids[3],
+            ]
+        );
+        Ok(())
+    }
+
+    /// Review Finding #9: exercise `InspectionObjects::batch_headers` (the sole
+    /// caller of `ObjectDatabase::parallel_headers`) with >= 32 alternate-backed
+    /// IDs across SHA-1 and SHA-256, proving the batch path is dispatched.
+    #[test]
+    fn inspection_batch_headers_dispatches_to_alternate_batch_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            let dir = tempfile::tempdir()?;
+            let alt = dir.path().join("alt");
+            let shared = dir.path().join("shared");
+            std::fs::create_dir_all(&alt)?;
+            std::fs::create_dir_all(&shared)?;
+            git(
+                &alt,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+            git(
+                &shared,
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+            let blobs: Vec<Vec<u8>> = (0..64u32)
+                .map(|i| format!("dispatch-{hash_name}-{i:03}\n").into_bytes())
+                .collect();
+            let (_, oids) =
+                write_fixture_pack(&alt.join(".git/objects/pack"), hash, &blobs, false)?;
+            std::fs::create_dir_all(shared.join(".git/objects/info"))?;
+            std::fs::write(
+                shared.join(".git/objects/info/alternates"),
+                format!("{}\n", alt.join(".git/objects").display()),
+            )?;
+
+            let db = Repository::discover(&shared)?.object_database()?;
+            assert!(
+                db.parallel_headers(),
+                "{hash_name}: parallel_headers() must enable batch dispatch on alternate-backed repos"
+            );
+
+            let core_repo = crate::Repository::discover(&shared)?;
+            let mut objects =
+                crate::inspection::InspectionObjects::new(&core_repo, &core_repo.common_anchor()?)?;
+            let ids: Vec<crate::ObjectId> = oids.iter().copied().map(Into::into).collect();
+            let mut headers = crate::inspection::IdMap::default();
+            reset_odb_perf_counters();
+            objects.batch_headers(&ids, &mut headers)?;
+            // `read_headers_batch` scans shards once and performs ZERO loose probes;
+            // reverting `parallel_headers()` would fall back to `self.header(id)` which
+            // performs 2+2 cold loose probes!
+            assert_eq!(
+                odb_perf_counters().loose_probes,
+                0,
+                "{hash_name}: expected batch_headers to dispatch to read_headers_batch (0 loose probes)"
+            );
+            assert_eq!(headers.len(), 64);
+            for (id, body) in ids.iter().zip(&blobs) {
+                assert_eq!(
+                    headers.get(id),
+                    Some(&(crate::ObjectKind::Blob, body.len() as u64))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Review Finding #4: `read_headers_batch` with bypassed loose Bloom filters
+    /// across multiple populated alternates resolves every OID accurately with
+    /// compacted O(|remaining|) bitmask tracking (no unbounded HashSet).
+    #[test]
+    fn header_batch_probe_tracking_bounded_across_alternates_and_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo)?;
+        git(&repo, &["init", "-q", "-b", "main"])?;
+        let mut alt_lines = String::new();
+        let mut last_oids = Vec::new();
+        let mut last_blobs = Vec::new();
+        for a in 0..4usize {
+            let alt = dir.path().join(format!("alt{a}"));
+            std::fs::create_dir_all(&alt)?;
+            git(&alt, &["init", "-q", "-b", "main"])?;
+            // Plant a loose object in shard `00`..`ff` for earlier alternates so
+            // `alt_no_loose` is false and every lookup probes loose when Bloom is bypassed.
+            let tmp = alt.join(".git/tmp-seed");
+            std::fs::write(&tmp, format!("seed-loose-alt-{a}\n"))?;
+            let _ = git(&alt, &["hash-object", "-w", tmp.to_str().ok_or("utf8")?])?;
+            let _ = std::fs::remove_file(&tmp);
+            if a == 3 {
+                last_blobs = (0..128u32)
+                    .map(|i| format!("last-alt-blob-{i:04}\n").into_bytes())
+                    .collect();
+                let (_, oids) = write_fixture_pack(
+                    &alt.join(".git/objects/pack"),
+                    HashKind::Sha1,
+                    &last_blobs,
+                    false,
+                )?;
+                last_oids = oids;
+            }
+            alt_lines.push_str(&format!("{}\n", alt.join(".git/objects").display()));
+        }
+        std::fs::create_dir_all(repo.join(".git/objects/info"))?;
+        std::fs::write(repo.join(".git/objects/info/alternates"), alt_lines)?;
+
+        let db = Repository::discover(&repo)?.object_database()?;
+        let mut session = ReadSession::for_writes(&db); // disables loose Bloom across all alternates
+        let missing = loose::object_id(HashKind::Sha1, ObjectKind::Blob, b"batch-bound-missing")?;
+        let mut query = last_oids.clone();
+        query.push(missing);
+        let got = session.read_headers_batch(&query)?;
+        assert_eq!(got.len(), last_oids.len() + 1);
+        for (hdr, body) in got[..last_oids.len()].iter().zip(&last_blobs) {
+            assert_eq!(*hdr, Some((ObjectKind::Blob, body.len() as u64)));
+        }
+        assert_eq!(got[last_oids.len()], None);
         Ok(())
     }
 }
