@@ -731,7 +731,7 @@ impl<'a> Walker<'a> {
             }
             let tree = self.graph.tree(pos)?;
             if parents.is_empty() {
-                let show = !self.changes.between_with(None, tree, specs)?.is_empty();
+                let show = !self.changes.treesame_opt(None, tree, specs)?;
                 (show, parents)
             } else {
                 let mut same = None;
@@ -1400,7 +1400,22 @@ impl TreeChanges {
         new: ObjectId,
         specs: &Pathspecs<'_>,
     ) -> Result<bool, Error> {
-        if old == new {
+        self.treesame_opt(Some(old), new, specs)
+    }
+
+    /// Simplification equality against an optional parent tree (`None` for a
+    /// root commit). Plain literal pathspecs compare shallow directory-entry
+    /// OIDs without descending into a terminal directory's subtree.
+    pub(crate) fn treesame_opt(
+        &mut self,
+        old: Option<ObjectId>,
+        new: ObjectId,
+        specs: &Pathspecs<'_>,
+    ) -> Result<bool, Error> {
+        if old == Some(new) {
+            return Ok(true);
+        }
+        if old.is_none() && new.is_empty_tree() {
             return Ok(true);
         }
         if specs.items().is_empty() {
@@ -1420,15 +1435,15 @@ impl TreeChanges {
                     || trimmed.ends_with(b"/")
                     || trimmed.windows(2).any(|w| w == b"//")
                 {
-                    return Ok(self.between_with(Some(old), new, specs)?.is_empty());
+                    return Ok(self.between_with(old, new, specs)?.is_empty());
                 }
-                if !self.literal_treesame(old, new, trimmed, must_be_dir)? {
+                if !self.literal_treesame_opt(old, new, trimmed, must_be_dir)? {
                     return Ok(false);
                 }
             }
             return Ok(true);
         }
-        Ok(self.between_with(Some(old), new, specs)?.is_empty())
+        Ok(self.between_with(old, new, specs)?.is_empty())
     }
 
     /// Whether the root-level slot for `(tree, path)` is already memoized.
@@ -1534,16 +1549,16 @@ impl TreeChanges {
     /// without descending into a terminal directory's subtree. Because Git
     /// trees are canonically content-addressed, differing non-empty subtree
     /// OIDs guarantee a change within that directory.
-    fn literal_treesame(
+    fn literal_treesame_opt(
         &mut self,
-        old: ObjectId,
+        old: Option<ObjectId>,
         new: ObjectId,
         path: &[u8],
         must_be_dir: bool,
     ) -> Result<bool, Error> {
         use rgit_kernel::tree::TreeMode;
-        let mut a = Some(old);
-        let mut b = Some(new);
+        let mut a = old.filter(|id| !id.is_empty_tree());
+        let mut b = (!new.is_empty_tree()).then_some(new);
         let mut start = 0;
         let initial = self.tree_rows;
         loop {
@@ -1751,8 +1766,15 @@ impl TreeChanges {
                         actual: kind,
                     });
                 }
-                owned = bytes;
-                &owned
+                if self.memo.paths.len() > 1 && bytes.len() <= super::RecentTrees::BYTES / 4 {
+                    let rc = Rc::new(bytes);
+                    self.recent.insert(tree, rc.clone());
+                    cached = rc;
+                    &cached
+                } else {
+                    owned = bytes;
+                    &owned
+                }
             };
             let target = &path[name.clone()];
             let hash = tree.kind();
@@ -1760,15 +1782,31 @@ impl TreeChanges {
             let mut rest = raw;
             let mut found = None;
             while !rest.is_empty() {
-                let space = rest
-                    .iter()
-                    .position(|&b| b == b' ')
-                    .ok_or(rgit_kernel::KernelError::InvalidTreeMode)?;
-                let mode = crate::inspection::read_tree_mode(&rest[..space])?;
-                let after_space = &rest[space + 1..];
-                let nul = after_space
-                    .iter()
-                    .position(|&b| b == 0)
+                let (mode, after_space) = if rest.len() > 6 && rest[6] == b' ' {
+                    let mode = match &rest[..6] {
+                        b"100644" => rgit_kernel::tree::TreeMode::File,
+                        b"100755" => rgit_kernel::tree::TreeMode::Executable,
+                        b"120000" => rgit_kernel::tree::TreeMode::Symlink,
+                        b"160000" => rgit_kernel::tree::TreeMode::Gitlink,
+                        other => crate::inspection::read_tree_mode(other)?,
+                    };
+                    (mode, &rest[7..])
+                } else if rest.len() > 5 && rest[5] == b' ' {
+                    let mode = if &rest[..5] == b"40000" {
+                        rgit_kernel::tree::TreeMode::Tree
+                    } else {
+                        crate::inspection::read_tree_mode(&rest[..5])?
+                    };
+                    (mode, &rest[6..])
+                } else {
+                    let space = rest
+                        .iter()
+                        .position(|&b| b == b' ')
+                        .ok_or(rgit_kernel::KernelError::InvalidTreeMode)?;
+                    let mode = crate::inspection::read_tree_mode(&rest[..space])?;
+                    (mode, &rest[space + 1..])
+                };
+                let nul = bstr::ByteSlice::find_byte(after_space, 0)
                     .ok_or(rgit_kernel::KernelError::InvalidPath)?;
                 let entry_name = &after_space[..nul];
                 let oid_start = nul + 1;

@@ -341,6 +341,13 @@ impl TreeChanges {
     pub(crate) fn new(repo: &Repository) -> Result<Self, Error> {
         let mut objects = InspectionObjects::new(repo, &repo.common_anchor()?)?;
         objects.expect_long_walk();
+        Self::with_reader_for_repo(repo, objects)
+    }
+
+    pub(crate) fn with_reader_for_repo(
+        repo: &Repository,
+        objects: InspectionObjects,
+    ) -> Result<Self, Error> {
         let mut changes = Self::with_reader(objects);
         changes.bomb_guard = crate::bomb_guard::BombGuardPolicy::for_repo(repo)?;
         Ok(changes)
@@ -2248,15 +2255,9 @@ impl Repository {
         {
             return Ok(entries);
         }
-        // All three readers inspect this same repository. Reuse the
-        // negative replacement snapshot for the auxiliary readers.
+        // Reuse the already-opened object reader for the lazy walk so pack
+        // catalogs and delta-base caches are never duplicated.
         let replaced = objects.has_replacements();
-        let make_changes = || TreeChanges::new(self);
-        let mut changes = if replaced {
-            make_changes()?
-        } else {
-            crate::replace::without_objects(make_changes)?
-        };
         let (tips, exclude) = self.log_starts(revisions, walk, &mut objects)?;
         let selection = self.log_graph_selection(revisions, walk, options.filters.since)?;
         if options.line_trace.is_some()
@@ -2288,11 +2289,14 @@ impl Repository {
                 "--follow requires one starting commit",
             ));
         }
-        if paths.is_empty()
-            && exclude.is_empty()
+        if exclude.is_empty()
             && !topo
             && !require_children
             && !options.follow
+            && !walk.full_history
+            && !walk.rewrite_merges()
+            && !options.show_pulls
+            && !walk.include_parents
             && !(walk.reverse && pickaxe.is_some())
             && !options.graph
             && !walk.boundary
@@ -2300,12 +2304,12 @@ impl Repository {
             && options.line_trace.is_none()
             && walk.max_count.is_some()
         {
+            let mut changes = TreeChanges::with_reader_for_repo(self, objects)?;
             return self.history_lazy_odb_fast(
                 &tips,
                 overrides,
                 options,
                 &specs,
-                &mut objects,
                 &mut changes,
                 &mut filter,
                 &mut pickaxe,
@@ -2314,6 +2318,12 @@ impl Repository {
                 limits,
             );
         }
+        let make_changes = || TreeChanges::new(self);
+        let mut changes = if replaced {
+            make_changes()?
+        } else {
+            crate::replace::without_objects(make_changes)?
+        };
         // Stored edges are what a commit-graph row describes. An author-date
         // order needs every commit itself.
         let rows = if rows
@@ -2532,13 +2542,10 @@ impl Repository {
                 show = false;
             } else if !limiting.is_empty() {
                 if parents.is_empty() {
-                    show = !changes.between_with(None, tree, &specs)?.is_empty();
+                    show = !changes.treesame_opt(None, tree, &specs)?;
                 }
                 for parent in &parents {
-                    if changes
-                        .between_with(Some(nodes[parent].tree), tree, &specs)?
-                        .is_empty()
-                    {
+                    if changes.treesame(nodes[parent].tree, tree, &specs)? {
                         parents = vec![*parent];
                         show = false;
                         break;
@@ -3656,6 +3663,9 @@ impl Repository {
 
     /// Lazy committer-date priority walk when no commit-graph is active and
     /// `max_count` is set, avoiding reading the entire reachable history.
+    /// Supports both unfiltered and default path-simplified walks with shallow
+    /// directory-entry OID comparison (`treesame_opt`) and TREESAME parent
+    /// pruning.
     #[allow(clippy::too_many_arguments)]
     fn history_lazy_odb_fast(
         &self,
@@ -3663,7 +3673,6 @@ impl Repository {
         mut overrides: crate::graph::ParentOverrides,
         options: &HistoryOptions<'_>,
         specs: &crate::pathspec::Pathspecs<'_>,
-        objects: &mut InspectionObjects,
         changes: &mut TreeChanges,
         filter: &mut Filter,
         pickaxe: &mut Option<HistoryPickaxe>,
@@ -3671,14 +3680,70 @@ impl Repository {
         mailmap: Option<&Mailmap>,
         limits: GraphLimits,
     ) -> Result<Vec<HistoryEntry>, Error> {
+        #[derive(Clone)]
+        enum LazyParents {
+            Zero,
+            One(ObjectId),
+            Two([ObjectId; 2]),
+            Many(Box<[ObjectId]>),
+        }
+        impl LazyParents {
+            fn from_vec(v: Vec<ObjectId>) -> Self {
+                match v.as_slice() {
+                    [] => Self::Zero,
+                    [a] => Self::One(*a),
+                    [a, b] => Self::Two([*a, *b]),
+                    _ => Self::Many(v.into_boxed_slice()),
+                }
+            }
+            fn from_slice(s: &[ObjectId]) -> Self {
+                match s {
+                    [] => Self::Zero,
+                    [a] => Self::One(*a),
+                    [a, b] => Self::Two([*a, *b]),
+                    _ => Self::Many(s.to_vec().into_boxed_slice()),
+                }
+            }
+            fn as_slice(&self) -> &[ObjectId] {
+                match self {
+                    Self::Zero => &[],
+                    Self::One(a) => std::slice::from_ref(a),
+                    Self::Two(pair) => pair.as_slice(),
+                    Self::Many(many) => many,
+                }
+            }
+            fn len(&self) -> usize {
+                self.as_slice().len()
+            }
+            fn to_vec(&self) -> Vec<ObjectId> {
+                self.as_slice().to_vec()
+            }
+        }
+        struct LazyNode {
+            shallow: bool,
+            data: Option<Vec<u8>>,
+            parents: LazyParents,
+            time: i64,
+            tree: ObjectId,
+        }
+        // Keep a bounded window of commit payloads so sparse path walks over
+        // tens of thousands of commits never accumulate commit bodies in RAM.
+        const RETAINED_BUDGET: usize = 4 * 1024 * 1024;
+
         let walk = &options.walk;
         let limit = walk.max_count.unwrap_or(usize::MAX);
-        let mut nodes: IdMap<Node> = IdMap::default();
+        let limited = !options.paths.is_empty();
+        let mut nodes: IdMap<LazyNode> = IdMap::default();
         let mut edges = 0usize;
-        // Commits read ahead of the walk, plus those kept for output.
-        let bytes = std::cell::Cell::new(0usize);
+        let mut retained = 0usize;
+        let mut emitted_bytes = 0usize;
         let hash = self.object_hash();
-        let mut load = |id: ObjectId, nodes: &mut IdMap<Node>| -> Result<(), Error> {
+        let mut load = |id: ObjectId,
+                        retain_data: bool,
+                        nodes: &mut IdMap<LazyNode>,
+                        objects: &mut InspectionObjects,
+                        retained: &mut usize|
+         -> Result<(), Error> {
             if nodes.contains_key(&id) {
                 return Ok(());
             }
@@ -3694,32 +3759,61 @@ impl Repository {
             let tree = commit.tree;
             let parents = overrides.take_parents(id, commit.parents);
             edges = edges.saturating_add(parents.len());
-            bytes.set(bytes.get().saturating_add(data.len()));
-            if nodes.len() >= limits.max_commits
-                || edges > limits.max_parent_links
-                || bytes.get() > 512 * 1024 * 1024
-            {
+            if nodes.len() >= limits.max_commits || edges > limits.max_parent_links {
                 return Err(store_corrupt("History query limit exceeded"));
             }
+            let keep = if retain_data && retained.saturating_add(data.len()) <= RETAINED_BUDGET {
+                *retained = retained.saturating_add(data.len());
+                Some(data)
+            } else {
+                None
+            };
             nodes.insert(
                 id,
-                Node {
+                LazyNode {
                     shallow: overrides.is_shallow(id),
-                    data,
-                    parents,
+                    data: keep,
+                    parents: LazyParents::from_vec(parents),
                     time,
                     tree,
                 },
             );
             Ok(())
         };
+        let take_or_read_commit = |id: ObjectId,
+                                   nodes: &mut IdMap<LazyNode>,
+                                   objects: &mut InspectionObjects,
+                                   retained: &mut usize|
+         -> Result<Vec<u8>, Error> {
+            if let Some(node) = nodes.get_mut(&id)
+                && let Some(data) = node.data.take()
+            {
+                *retained = retained.saturating_sub(data.len());
+                return Ok(data);
+            }
+            let (kind, data) = objects.read(id)?;
+            if kind != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual: kind,
+                });
+            }
+            Ok(data)
+        };
 
         let mut sources = IdMap::default();
         let mut ready = BinaryHeap::new();
         let mut queued = IdMap::default();
+        let retain_on_queue = !limited || options.filters.requires_commit();
         for (index, &(tip, _)) in tips.iter().enumerate() {
             sources.entry(tip).or_insert(index);
-            load(tip, &mut nodes)?;
+            load(
+                tip,
+                retain_on_queue,
+                &mut nodes,
+                &mut changes.objects,
+                &mut retained,
+            )?;
             let time = nodes[&tip].time;
             if !filter.too_old(time) && queued.insert(tip, ()).is_none() {
                 ready.push((time, Reverse(queued.len()), tip));
@@ -3734,29 +3828,68 @@ impl Repository {
 
         while let Some((time, _, id)) = ready.pop() {
             if filter.too_old(time) {
+                if let Some(node) = nodes.get_mut(&id)
+                    && let Some(dropped) = node.data.take()
+                {
+                    retained = retained.saturating_sub(dropped.len());
+                }
                 continue;
             }
             let source = sources[&id];
-            let all_parents = nodes[&id].parents.clone();
+            let (all_parents, tree, shallow) = {
+                let node = &nodes[&id];
+                (node.parents.clone(), node.tree, node.shallow)
+            };
             let follow_len = if walk.first_parent {
                 all_parents.len().min(1)
             } else {
                 all_parents.len()
             };
-            let follow = &all_parents[..follow_len];
+            let follow_candidates = &all_parents.as_slice()[..follow_len];
+            let (show, follow) = if limited {
+                if follow_candidates.is_empty() {
+                    let changed = !changes.treesame_opt(None, tree, specs)?;
+                    (changed, LazyParents::Zero)
+                } else {
+                    let mut pruned = None;
+                    for &parent in follow_candidates {
+                        load(
+                            parent,
+                            false,
+                            &mut nodes,
+                            &mut changes.objects,
+                            &mut retained,
+                        )?;
+                        let parent_tree = nodes[&parent].tree;
+                        if changes.treesame(parent_tree, tree, specs)? {
+                            pruned = Some(parent);
+                            break;
+                        }
+                    }
+                    match pruned {
+                        Some(parent) => (false, LazyParents::One(parent)),
+                        None => (true, LazyParents::from_slice(follow_candidates)),
+                    }
+                }
+            } else {
+                (true, LazyParents::from_slice(follow_candidates))
+            };
             let merge = all_parents.len() > 1;
-            if walk.selects_parent_count(all_parents.len())
-                && filter.within_date_filter(time)
-                && (!options.filters.requires_commit()
-                    || filter
-                        .matches_with_mailmap(&Commit::parse(&nodes[&id].data, hash)?, mailmap)?)
-                && past_skip(&mut skip)
-            {
+            let mut commit_data = None;
+            let mut selected = show
+                && walk.selects_parent_count(all_parents.len())
+                && filter.within_date_filter(time);
+            if selected && options.filters.requires_commit() {
+                let data = take_or_read_commit(id, &mut nodes, &mut changes.objects, &mut retained)?;
+                selected = filter.matches_with_mailmap(&Commit::parse(&data, hash)?, mailmap)?;
+                commit_data = Some(data);
+            }
+            if selected && past_skip(&mut skip) {
                 let first_parent_tree = if (!merge || walk.first_parent)
                     && (options.diff != HistoryDiff::None || pickaxe.is_some())
                 {
-                    if let Some(&p) = all_parents.first() {
-                        load(p, &mut nodes)?;
+                    if let Some(&p) = all_parents.as_slice().first() {
+                        load(p, false, &mut nodes, &mut changes.objects, &mut retained)?;
                         Some(nodes[&p].tree)
                     } else {
                         None
@@ -3769,7 +3902,7 @@ impl Repository {
                 {
                     changes.between_listing(
                         first_parent_tree,
-                        nodes[&id].tree,
+                        tree,
                         specs,
                         options.show_trees || options.find_object.is_some(),
                     )?
@@ -3777,7 +3910,10 @@ impl Repository {
                     Changes::new()
                 };
                 let detected = if (!classified || pickaxe.is_some())
-                    && options.similarity.history_threshold().is_some()
+                    && options
+                        .similarity
+                        .history_renames
+                        .unwrap_or(options.paths.is_empty())
                     && (pickaxe.is_some()
                         || matches!(
                             options.diff,
@@ -3798,22 +3934,38 @@ impl Repository {
                         after.before = before;
                     }
                 }
-                let tree = nodes[&id].tree;
                 let matched = match pickaxe.as_mut() {
-                    Some(pickaxe) => pickaxe.select(
-                        changes,
-                        &mut pair,
-                        all_parents.iter().map(|&p| {
-                            load(p, &mut nodes)?;
-                            Ok(nodes[&p].tree)
-                        }),
-                        tree,
-                        specs,
-                        options,
-                    )?,
+                    Some(pickaxe) => {
+                        let mut parent_trees = Vec::with_capacity(all_parents.len());
+                        for &p in all_parents.as_slice() {
+                            load(p, false, &mut nodes, &mut changes.objects, &mut retained)?;
+                            parent_trees.push(Ok(nodes[&p].tree));
+                        }
+                        pickaxe.select(
+                            changes,
+                            &mut pair,
+                            parent_trees.into_iter(),
+                            tree,
+                            specs,
+                            options,
+                        )?
+                    }
                     None => true,
                 };
                 if matched {
+                    let data = match commit_data {
+                        Some(data) => data,
+                        None => take_or_read_commit(
+                            id,
+                            &mut nodes,
+                            &mut changes.objects,
+                            &mut retained,
+                        )?,
+                    };
+                    emitted_bytes = emitted_bytes.saturating_add(data.len());
+                    if emitted_bytes > 512 * 1024 * 1024 {
+                        return Err(store_corrupt("History query limit exceeded"));
+                    }
                     let (diff, files) =
                         if classified && options.diff != HistoryDiff::None && pickaxe.is_none() {
                             render_classified_history(
@@ -3835,16 +3987,11 @@ impl Repository {
                         };
                     entries.push(HistoryEntry {
                         id,
-                        shallow: nodes[&id].shallow,
+                        shallow,
                         abbreviation: abbreviations.abbreviate(id)?,
                         source: tips[source].1.clone(),
-                        data: std::mem::take(
-                            &mut nodes
-                                .get_mut(&id)
-                                .ok_or_else(|| store_corrupt("missing log node"))?
-                                .data,
-                        ),
-                        display_parents: all_parents.clone(),
+                        data,
+                        display_parents: all_parents.to_vec(),
                         graph_parents: None,
                         skipped_graph_rows: Vec::new(),
                         decorations: decorations.remove(&id).unwrap_or_default(),
@@ -3858,19 +4005,26 @@ impl Repository {
                     }
                 }
             }
-            for &parent in follow {
+            for &parent in follow.as_slice() {
                 sources.entry(parent).or_insert(source);
                 if queued.insert(parent, ()).is_none() {
-                    load(parent, &mut nodes)?;
+                    load(
+                        parent,
+                        retain_on_queue,
+                        &mut nodes,
+                        &mut changes.objects,
+                        &mut retained,
+                    )?;
                     let parent_time = nodes[&parent].time;
                     if !filter.too_old(parent_time) {
                         ready.push((parent_time, Reverse(queued.len()), parent));
                     }
                 }
             }
-            // An empty buffer here means that an entry took the commit.
-            if let Some(node) = nodes.get_mut(&id) {
-                bytes.set(bytes.get() - std::mem::take(&mut node.data).len());
+            if let Some(node) = nodes.get_mut(&id)
+                && let Some(dropped) = node.data.take()
+            {
+                retained = retained.saturating_sub(dropped.len());
             }
         }
         if walk.reverse {

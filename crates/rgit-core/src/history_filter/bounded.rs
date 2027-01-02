@@ -193,14 +193,14 @@ impl crate::Repository {
                 let mut objects = InspectionObjects::new(self, &common)?;
                 let (tips, exclusions) = self.log_starts(revisions, walk, &mut objects)?;
                 if tips.len() == 1 && exclusions.is_empty() {
+                    let mut changes = TreeChanges::with_reader_for_repo(self, objects)?;
                     return self
                         .history_lazy_odb_fast(
                             &tips,
                             self.parent_overrides(&common, limits)?,
                             options,
                             &specs,
-                            &mut objects,
-                            &mut TreeChanges::new(self)?,
+                            &mut changes,
                             &mut options.filters.compile()?,
                             &mut None,
                             &mut self.abbreviations(options.abbreviation)?,
